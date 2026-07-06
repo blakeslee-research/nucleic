@@ -352,19 +352,12 @@ public actor SyncHost {
                 Task { await pushRelay.wake(deviceID: device.deviceID, question: question) }
             }
         }
-        // The mirror image: once an approval is resolved and nothing else is pending anywhere,
-        // recall the "waiting for your approval" tickle from phones that got it while away.
-        // Gated on the aggregate hitting zero so a still-pending approval's nudge isn't dropped
-        // (its own wake already fired and won't re-fire). A connected phone clears the tickle
-        // itself off the broadcast frame; these are the ones that never saw the resolution.
-        if case .approvalResolved = broadcast, let pushRelay, await totalPendingApprovals() == 0 {
-            let connected = await connectedDeviceIDs()
-            for device in await store.all() {
-                guard let token = device.pushToken, !token.isEmpty,
-                      !connected.contains(device.deviceID) else { continue }
-                Task { await pushRelay.clear(deviceID: device.deviceID) }
-            }
-        }
+        // Note: recalling the "waiting for your approval" tickle after a resolution is handled on the
+        // phone, not by a push from here. A connected phone clears the tickle off the `approvalResolved`
+        // broadcast (and reconciles the shared tickle when nothing's left); an away phone clears it on
+        // its next foreground. We deliberately do *not* send a silent background "clear" push: that
+        // relaunches a terminated app, and a background relaunch that reconnects into an empty session
+        // list can tear down a push-started Live Activity before the app re-adopts it.
         // Any change to a session's status, diff, or approvals shifts the aggregate glance —
         // refresh the Live Activity for phones registered for push. Off the fanout path (a
         // network round-trip must not stall broadcast delivery); the drainer coalesces and dedupes.
