@@ -532,6 +532,13 @@ public enum MacVMSettings {
     /// Only meaningful while the macOS-VM service (above) is on. Off by default.
     public static let exposeByDefaultKey = "nucleic.macvm.exposeByDefault"
 
+    /// When on, sandboxed sessions also expose `mac_vm_computer` — GUI computer-use (screenshots +
+    /// mouse/keyboard) driving the VM as a Mac dev simulator. A SEPARATE opt-in from `exposeByDefault`
+    /// because it needs a base image provisioned for it (auto-login, cliclick, pre-granted Screen
+    /// Recording + Accessibility TCC — see docs/MACOS_VM.md); a headless (exec-only) base image can't
+    /// serve it. Off by default; only meaningful while the service is on.
+    public static let computerUseByDefaultKey = "nucleic.macvm.computerUseByDefault"
+
     /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
     /// and present, the engine clones it directly and skips the install+provision path entirely. Empty
     /// → the engine builds its own golden base under the storage root (install from the restore image,
