@@ -1084,6 +1084,7 @@ public final class AppStore: ConflictArbiter {
         worktrees: any WorktreeManaging,
         transcriptsDir: URL,
         containerManager: ContainerManager? = nil,
+        macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
@@ -1092,6 +1093,7 @@ public final class AppStore: ConflictArbiter {
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
+        self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.now = now
         self.nvrsionGovernor = NvrsionReleaseGovernor(now: now)
