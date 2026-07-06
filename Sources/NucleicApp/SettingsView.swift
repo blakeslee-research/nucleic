@@ -32,7 +32,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .navigationSplitViewColumnWidth(min: 190, ideal: 204, max: 240)
+            .navigationSplitViewColumnWidth(min: 224, ideal: 224, max: 260)
             // Settings should always show its sidebar, so drop the collapse control.
             .toolbar(removing: .sidebarToggle)
         } detail: {
