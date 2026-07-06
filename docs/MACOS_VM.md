@@ -565,13 +565,15 @@ increasingly expects a real **app bundle**, so a bare CLI wrapped/exec'd through
 inherit the grant. Nucleic runs `screencapture` directly under `launchctl asuser` (so *it* is the
 responsible process), which is the supported shape — but keep this in mind if you customize the path.
 
-> **Planned evolution — the native in-guest agent.** The SSH + `screencapture`/`cliclick` path here is a
-> pragmatic first cut. The designed replacement is a native, signed in-guest agent reached over **vsock**
-> that drives the guest through the **Accessibility API** (semantic control — act on a control by
-> identity) + **ScreenCaptureKit** + **CGEvent**, with the SSH/CLI path kept as fallback. Crucially, the
-> Accessibility tree is **framebuffer-independent**, so AX observe+control keeps working on a Tahoe guest
-> *even when screenshots are blank* — the real fix for this §12.6 bug. See
-> [MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md) for the full design.
+> **The native in-guest agent (now built).** The SSH + `screencapture`/`cliclick` path here is the
+> fallback; the preferred path is the native, signed in-guest agent reached over **vsock**
+> (`guest/NucleicVMAgent`, host client in `MacVMAgentClient`) that drives the guest through the
+> **Accessibility API** (semantic control — act on a control by identity) + **ScreenCaptureKit** +
+> **CGEvent**, engaged automatically when its vsock `ping` answers. Crucially, the Accessibility tree
+> is **framebuffer-independent**, so AX observe+control keeps working on a Tahoe guest *even when
+> screenshots are blank* — the real fix for this §12.6 bug, and what makes the **latest guests
+> (26/27) first-class for computer-use**. Real-guest validation is still owed. See
+> [MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md).
 
 ---
 
