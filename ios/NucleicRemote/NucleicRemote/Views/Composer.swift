@@ -16,7 +16,6 @@ struct StartChatComposer: View {
     @State private var auto = false
     @State private var model: String?
     @State private var effort = MobileEfforts.fallback
-    @FocusState private var draftFocused: Bool
     // Advanced options (the Mac new-session sheet's base branch + worktree fields).
     @State private var showOptions = false
     @State private var baseBranch = ""
@@ -86,15 +85,14 @@ struct StartChatComposer: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
             HStack(alignment: .bottom, spacing: 8) {
-                // Plain, borderless field over the glass — matching the open session's chat bar
-                // rather than a boxed form control.
+                // Plain, borderless field — matching the open session's chat bar rather than a
+                // boxed form control.
                 TextField("Describe a task…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...5)
                     .padding(.vertical, 3)
                     .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && controlled)
                     .keyboardDismissable()
-                    .focused($draftFocused)
                 Button {
                     if let project = selected {
                         let branch = baseBranch.trimmingCharacters(in: .whitespaces)
@@ -115,9 +113,8 @@ struct StartChatComposer: View {
                 Text("This device is view-only.").font(.caption2).foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .glassSurface(cornerRadius: 26)
+        // No surface of its own — the controls sit directly on the sheet, which is already a
+        // distinct panel; a glass card here would just be a card-on-card.
         // Switching to a model with a lower effort cap can't leave an unsupported level selected.
         .onChange(of: model) { _, newModel in
             let levels = store.modelCatalog.offeredEfforts(forModel: newModel)
