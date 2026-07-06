@@ -197,8 +197,8 @@ public actor MCPApprovalServer {
     public enum MacVMComputerReply: Sendable {
         case denied(message: String)
         /// The action ran; `text` is a short summary (e.g. cursor position / screen size), and
-        /// `imagePNGBase64` is the post-action screenshot (nil only if capture failed).
-        case ok(text: String, imagePNGBase64: String?)
+        /// `imageBase64` is the post-action screenshot as base64 JPEG (nil only if capture failed).
+        case ok(text: String, imageBase64: String?)
 
         /// Denial JSON for the text-only failure path.
         public func deniedJSON() -> String {
