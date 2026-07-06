@@ -32,6 +32,9 @@ struct SettingsView: View {
             SandboxSettingsTab()
                 .tabItem { Label("Sandbox", systemImage: "shippingbox") }
                 .tag(6 as Int?)
+            MacVMSettingsTab()
+                .tabItem { Label("Virtual Machines", systemImage: "desktopcomputer") }
+                .tag(9 as Int?)
             ControlSettingsTab()
                 .tabItem { Label("Control", systemImage: "lock.shield") }
                 .tag(7 as Int?)
