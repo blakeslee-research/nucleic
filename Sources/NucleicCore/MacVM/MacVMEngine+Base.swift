@@ -156,6 +156,12 @@ extension MacVMEngine {
         net.attachment = VZNATNetworkDeviceAttachment()
         config.networkDevices = [net]
 
+        // vsock channel for the native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md §3): the host
+        // reaches the agent via VZVirtioSocketDevice.connect(toPort:), no NAT/DHCP/SSH involved.
+        // Exactly one socket device per VM (the framework's limit); harmless on a base image that
+        // doesn't run the agent — the engine's probe just falls back to SSH.
+        config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+
         config.graphicsDevices = [Self.makeGraphics()]
         config.keyboards = [VZMacKeyboardConfiguration()]
         config.pointingDevices = [VZMacTrackpadConfiguration()]
