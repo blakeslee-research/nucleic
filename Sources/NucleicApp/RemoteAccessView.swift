@@ -25,27 +25,6 @@ struct RemoteAccessSection: View {
 
     var body: some View {
         Section("Mesh") {
-            // Trusted-tester application. TestFlight builds are gated behind an approved
-            // application; this opens the web form (website/trusted-tester.html → the edge Worker).
-            // Hidden once a phone pairs — a paired iPhone already proves trusted-tester access.
-            if pairedPhones.isEmpty {
-                Link(destination: URL(string: "https://nucleic.blakeslee.xyz/trusted-tester.html")!) {
-                    Label("Apply to be a trusted tester", systemImage: "person.badge.shield.checkmark")
-                }
-                Text("Want earlier builds and a say in where the iPhone app goes? Apply for trusted-tester "
-                     + "access — we review your background and, if approved, add you to internal TestFlight.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            // Canary Macs only pair with the Canary iOS build, which is trusted-tester–gated.
-            // Same rationale as above: drop the warning once a phone has paired.
-            if isCanaryBuild && pairedPhones.isEmpty {
-                Text("The Canary iOS build is required to connect, and only Trusted Testers can access it.")
-                    .font(.caption).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
             // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
             // browser login can take minutes) instead of snapping back; toggling off
             // mid-start is honored at the start's commit point.
