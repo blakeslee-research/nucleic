@@ -113,14 +113,20 @@ public actor PushRelayClient {
         self.credential = RelayCredentialStore.load()
     }
 
-    /// Upload a phone's APNS token after its sync Hello. De-duped per (device, token).
-    public func registerToken(deviceID: String, token: String) async {
-        let key = "\(deviceID):\(token)"
+    /// Upload a phone's APNS token after its sync Hello, tagged with its APNs `topic` (the phone's
+    /// own bundle id) so the relay addresses wakes/glances to the right per-channel app. De-duped
+    /// per (device, token, topic) — a topic change (e.g. a channel switch) re-registers.
+    public func registerToken(deviceID: String, token: String, topic: String? = nil) async {
+        let key = "\(deviceID):\(token):\(topic ?? "")"
         guard !registered.contains(key) else { return }
-        let ok = await authedPost("/v1/push/register", body: [
-            "deviceId": deviceID, "token": token, "env": config.apnsEnv,
-        ])
-        if ok { registered.insert(key) }
+        var body = ["deviceId": deviceID, "token": token, "env": config.apnsEnv]
+        if let topic, !topic.isEmpty { body["topic"] = topic }
+        let ok = await authedPost("/v1/push/register", body: body)
+        if ok {
+            registered.insert(key)
+        } else {
+            pushLog.warning("relay token register failed for device \(deviceID, privacy: .public)")
+        }
     }
 
     /// Ask the relay to wake a phone (content-free APNS tickle). Throttled per device.
