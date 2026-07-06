@@ -685,11 +685,6 @@ private struct ControlSettingsTab: View {
                     Text("Anthropic API key").tag(ControlAuthMode.apiKey.rawValue)
                 }
                 .disabled(!containerServiceEnabled)
-                Text("How sessions in the shared Nucleic Control container sign Claude in. "
-                     + "“Claude subscription” reuses your host login; switch to “Anthropic API "
-                     + "key” if that login won’t authenticate in the container, or to bill an API "
-                     + "key instead.")
-                    .settingsCaption()
 
                 if authMode == ControlAuthMode.apiKey.rawValue {
                     SecureField("sk-ant-…", text: $apiKeyDraft)
