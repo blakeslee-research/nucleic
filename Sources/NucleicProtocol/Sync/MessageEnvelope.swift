@@ -438,6 +438,8 @@ extension HostMsg: Codable {
             self = .toolSummaries(try c.decode(ToolSummaryBatch.self, forKey: .toolSummaries))
         case "relayMembership":
             self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
+        case "pairingCode":
+            self = .pairingCode(try c.decodeIfPresent(String.self, forKey: .qr))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
