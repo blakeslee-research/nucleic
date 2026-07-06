@@ -29,6 +29,15 @@ struct SessionDetailView: View {
     /// genuine live turn-transition (animate the card open) from the status delta of a chat
     /// switch (snap, no animated slide of the transcript) without depending on onChange order.
     @State private var summaryStatusSession: SessionID?
+    /// Drives the composer's orchestra glow, which announces the mode when you switch a chat into
+    /// orchestra and then retires once you've actually run a turn under it — a permanent halo
+    /// would just be noise. `orchestraGlowSession` ties the flags to the open chat so switching
+    /// chats re-arms the announcement; `orchestraTurnStarted`/`orchestraTurnElapsed` track a turn
+    /// beginning and then finishing under orchestra (enabling it mid-turn doesn't count — orchestra
+    /// only affects the *next* turn).
+    @State private var orchestraGlowSession: SessionID?
+    @State private var orchestraTurnStarted = false
+    @State private var orchestraTurnElapsed = false
     /// Branch names for the open session's project, populated for the autoship
     /// destination picker inside `shipControl`.
     @State private var shipBranches: [String] = []
