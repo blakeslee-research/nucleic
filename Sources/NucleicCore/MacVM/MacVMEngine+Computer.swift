@@ -26,22 +26,28 @@ extension MacVMEngine {
         name: String, action: String, x: Int?, y: Int?, text: String?,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
-        // Helper: require a coordinate pair for pointer actions.
-        func requireXY() throws -> (Int, Int) {
-            guard let x, let y else {
-                throw MacVMError.startFailed("action '\(action)' requires x and y coordinates")
-            }
-            return (x, y)
-        }
-
         switch action {
         case "screenshot":
             break  // fall through to the capture below
 
-        case "left_click", "right_click", "double_click", "mouse_move", "left_click_drag":
-            let (px, py) = try requireXY()
+        case "left_click", "right_click", "double_click", "mouse_move":
+            guard let px = x, let py = y else {
+                return (nil, "\(action) requires x and y coordinates.")
+            }
             _ = try await run(
                 name: name, command: Self.pointerCommand(action: action, x: px, y: py), workdir: nil)
+
+        case "left_click_drag":
+            guard let tx = x, let ty = y else {
+                return (nil, "left_click_drag requires x and y coordinates (the drag target).")
+            }
+            // Drag from the CURRENT cursor to the target. `cliclick`'s `dd:`/`du:` need explicit
+            // coordinates (they don't accept the `.` current-position placeholder), so read the start.
+            let pos = try await run(name: name, command: Self.cursorPositionCommand(), workdir: nil)
+            let (sx, sy) = Self.parseCursor(pos.stdout) ?? (tx, ty)
+            _ = try await run(
+                name: name, command: Self.dragCommand(fromX: sx, fromY: sy, toX: tx, toY: ty),
+                workdir: nil)
 
         case "type":
             guard let text, !text.isEmpty else {
