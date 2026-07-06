@@ -91,6 +91,12 @@ public enum ClientMsg: Sendable, Equatable {
     /// Close the pairing window opened by `requestPairingCode` (the phone dismissed the sheet) so
     /// the one-time secret doesn't stay armed. Same gating as `requestPairingCode`.
     case cancelPairingCode
+    /// Approve or deny a Mac trying to join, forwarded here as `HostMsg.macPairRequested` — so the
+    /// phone that shared the join code can allow the join without walking to the Mac. `deviceID`
+    /// identifies the pending request; first responder wins (the accepting Mac can still answer on
+    /// its own screen). `.control` scope; send only when the host advertised
+    /// `WireCapabilities.canMintPairingCode`.
+    case respondMacPair(String, Bool)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
