@@ -456,11 +456,6 @@ private struct GitHubAccessSection: View {
             Button("Save SSH key") { saveSSHKey() }
                 .disabled(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        Text("An OpenSSH private key (e.g. ed25519) registered with GitHub. Choose its file, type "
-             + "its path, or paste the key above. Passphrase-protected keys are supported — give "
-             + "the passphrase so the sandbox can unlock the key non-interactively; it's kept in "
-             + "your login Keychain.")
-            .settingsCaption()
     }
 
     private func saveSSHKey() {
