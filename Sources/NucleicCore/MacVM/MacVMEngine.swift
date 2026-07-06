@@ -60,6 +60,9 @@ public actor MacVMEngine {
     /// settings panel. `nil` in the steady state (base already built, nothing installing). Mutated only
     /// on the actor; read via ``currentBaseProgress()``.
     var baseProgress: MacVMBaseProgress?
+    /// True while a base-image build is in flight, so a second ``buildBaseImage`` call can't remove the
+    /// shared `base.building` temp bundle out from under the running installer. Actor-guarded.
+    var baseBuilding = false
 
     public init(storageRoot: URL? = nil) {
         self.storageRoot = storageRoot ?? Self.defaultStorageRoot()
