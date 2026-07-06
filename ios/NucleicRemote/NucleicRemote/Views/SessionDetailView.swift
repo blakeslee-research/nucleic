@@ -325,8 +325,6 @@ struct SessionDetailView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
     }
 
     /// A queued follow-up shown above the composer: its text (or attachment names) with the
