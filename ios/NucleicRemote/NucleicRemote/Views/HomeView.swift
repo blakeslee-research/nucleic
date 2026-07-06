@@ -106,6 +106,12 @@ struct HomeView: View {
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.interactively)
             .refreshable { store.refreshSessions() }
+            // A floating "+" replaces the old inline start-chat card; opens the glass composer
+            // sheet. An iPad ⌘N (via focusNewChat) opens the same sheet.
+            .newChatAffordance(isPresented: $showNewChat)
+            .onChange(of: focusNewChat.wrappedValue) { _, want in
+                if want { showNewChat = true; focusNewChat.wrappedValue = false }
+            }
             .safeAreaInset(edge: .bottom) { ConnectionChip().padding(.bottom, 8) }
         }
     }
