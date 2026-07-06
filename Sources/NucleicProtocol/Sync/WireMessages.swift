@@ -91,7 +91,7 @@ public struct Hello: Sendable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case protocolVersion, deviceID, deviceLabel, scopeClaim, pushToken, channel
+        case protocolVersion, deviceID, deviceLabel, scopeClaim, pushToken, pushTopic, channel
         case deviceKind, clientCaps, addresses
     }
 
