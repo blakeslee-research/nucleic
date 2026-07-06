@@ -216,11 +216,21 @@ public actor SyncHost {
     /// registered phone whose last-pushed state differs. Deduped so an unchanged glance is skipped.
     private func performLiveActivityPush() async {
         guard let pushRelay, !liveActivityTokens.isEmpty else { return }
-        let snapshot = LiveActivitySnapshot.build(from: await bridge.sessionSummaries())
+        let summaries = await bridge.sessionSummaries()
+        let snapshot = LiveActivitySnapshot.build(from: summaries)
+        // When work just finished, the end push carries a "Done" glance (with a lingered dismissal
+        // baked in by the relay) so the run reads as finished for a beat before it clears — instead
+        // of vanishing the instant it ends. Nil ⇒ nothing completed to show ⇒ dismiss immediately.
+        let doneGlance = snapshot == nil ? LiveActivitySnapshot.done(from: summaries) : nil
         for (deviceID, token) in liveActivityTokens {
             let topic = deviceTopics[deviceID]
             if let snapshot {
-                guard lastLiveActivity[deviceID] != snapshot else { continue }
+                // Gate on the attention signature, not the whole snapshot: the churn totals change
+                // on every mid-turn transcript edit, and pushing those would hammer APNs and the
+                // phone's battery for no status change. Push when the *meaning* shifts (counts or a
+                // session's kind); the fresh churn rides along on that push.
+                guard lastLiveActivity[deviceID]?.attentionSignature != snapshot.attentionSignature
+                else { continue }
                 lastLiveActivity[deviceID] = snapshot
                 await pushRelay.updateLiveActivity(
                     deviceID: deviceID, token: token, topic: topic, snapshot: snapshot)
@@ -228,9 +238,16 @@ public actor SyncHost {
                 // Nothing running or waiting → end the glance, but only once.
                 guard lastLiveActivity[deviceID] != nil else { continue }
                 lastLiveActivity[deviceID] = nil
-                await pushRelay.endLiveActivity(deviceID: deviceID, token: token, topic: topic)
+                await pushRelay.endLiveActivity(
+                    deviceID: deviceID, token: token, topic: topic, done: doneGlance)
             }
         }
+    }
+
+    /// Pending approvals across every live session — the same aggregate the Live Activity glance
+    /// sums. Zero means no session is blocked on a human, so the wake tickle can be recalled.
+    private func totalPendingApprovals() async -> Int {
+        await bridge.sessionSummaries().reduce(0) { $0 + $1.pendingApprovalCount }
     }
 
     private func fanout(_ broadcast: HostBroadcast) async {
@@ -239,14 +256,24 @@ public actor SyncHost {
         // connected right now (a connected one already got the broadcast frame). The
         // push is a content-free tickle (UX_IOS §5.1); the relay throttles per device.
         if case .approvalRequested = broadcast, let pushRelay {
-            var connected: Set<String> = []
-            for handler in handlers {
-                connected.insert(await handler.connectedDeviceID())
-            }
+            let connected = await connectedDeviceIDs()
             for device in await store.all() {
                 guard let token = device.pushToken, !token.isEmpty,
                       !connected.contains(device.deviceID) else { continue }
                 Task { await pushRelay.wake(deviceID: device.deviceID) }
+            }
+        }
+        // The mirror image: once an approval is resolved and nothing else is pending anywhere,
+        // recall the "waiting for your approval" tickle from phones that got it while away.
+        // Gated on the aggregate hitting zero so a still-pending approval's nudge isn't dropped
+        // (its own wake already fired and won't re-fire). A connected phone clears the tickle
+        // itself off the broadcast frame; these are the ones that never saw the resolution.
+        if case .approvalResolved = broadcast, let pushRelay, await totalPendingApprovals() == 0 {
+            let connected = await connectedDeviceIDs()
+            for device in await store.all() {
+                guard let token = device.pushToken, !token.isEmpty,
+                      !connected.contains(device.deviceID) else { continue }
+                Task { await pushRelay.clear(deviceID: device.deviceID) }
             }
         }
         // Any change to a session's status, diff, or approvals shifts the aggregate glance —

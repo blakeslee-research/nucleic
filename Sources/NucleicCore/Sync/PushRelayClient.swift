@@ -137,6 +137,17 @@ public actor PushRelayClient {
         _ = await authedPost("/v1/push/notify", body: ["deviceId": deviceID])
     }
 
+    /// Ask the relay to recall a phone's approval tickle — the counterpart to `wake`, sent once an
+    /// approval is resolved (on any device) and nothing else is pending, so a backgrounded phone
+    /// still showing "A session is waiting for your approval" clears it. Unthrottled: it only fires
+    /// on the edge where pending approvals reach zero, so it's naturally single-shot. Also drops the
+    /// wake throttle for the device so the *next* approval can nudge immediately rather than waiting
+    /// out the 30-second window.
+    public func clear(deviceID: String) async {
+        lastWake[deviceID] = nil
+        _ = await authedPost("/v1/push/clear", body: ["deviceId": deviceID])
+    }
+
     /// Push a Live Activity content-state update to a phone's activity (UX_IOS §5.3). Unlike
     /// `wake`, this carries the aggregate glance so the lock screen stays fresh while the phone's
     /// socket is suspended — the relay forwards it to APNS as a `liveactivity` push. The `token`
@@ -150,10 +161,15 @@ public actor PushRelayClient {
             deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot)
     }
 
-    /// Tell the relay to end a phone's Live Activity (all idle / dismissed).
-    public func endLiveActivity(deviceID: String, token: String, topic: String? = nil) async {
+    /// Tell the relay to end a phone's Live Activity (all idle / dismissed). When `done` is
+    /// supplied, it rides along as the end push's content-state and the relay lingers the dismissal
+    /// a few seconds (UX_IOS §5.3) so a completed run flashes a "Done" glance before it clears; a
+    /// nil `done` dismisses immediately.
+    public func endLiveActivity(
+        deviceID: String, token: String, topic: String? = nil, done: LiveActivitySnapshot? = nil
+    ) async {
         await sendLiveActivity(
-            deviceID: deviceID, token: token, topic: topic, event: "end", snapshot: nil)
+            deviceID: deviceID, token: token, topic: topic, event: "end", snapshot: done)
     }
 
     private struct LiveActivityPushBody: Encodable {

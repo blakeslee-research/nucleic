@@ -8,7 +8,7 @@
 
 import type { Env } from "./env";
 import { parseHeartbeat, type Heartbeat } from "./heartbeat";
-import { apnsConfig, approvalPayload, liveActivityPayload, sendApns, sendLiveActivityApns } from "./apns";
+import { apnsConfig, approvalPayload, clearPayload, liveActivityPayload, sendApns, sendApnsClear, sendLiveActivityApns } from "./apns";
 import { authedHostId, enrollHost, registerPushToken, wakeableRecord, type PushRegisterBody } from "./push";
 import { handleApply, handleReview } from "./testers";
 import {
@@ -49,6 +49,7 @@ export default {
       return method(request, "POST", async () => enrollHost(env.NUCLEIC_PUSH_TOKENS));
     if (pathname === "/v1/push/register") return method(request, "POST", () => pushRegister(request, env));
     if (pathname === "/v1/push/notify") return method(request, "POST", () => pushNotify(request, env));
+    if (pathname === "/v1/push/clear") return method(request, "POST", () => pushClear(request, env));
     if (pathname === "/v1/push/liveActivity") return method(request, "POST", () => pushLiveActivity(request, env));
 
     // --- trusted-tester program (apply is open + CORS'd for the site form; review is HMAC-gated) ---
@@ -225,6 +226,27 @@ async function pushNotify(request: Request, env: Env): Promise<Response> {
   const topic = rec.topic ?? cfg.topic;
   const result = await sendApns({ ...cfg, env: apsEnv, topic }, rec.token, approvalPayload());
   logPush("notify", body.deviceId, topic, apsEnv, result);
+  return json(result, result.status === 200 ? 200 : 502);
+}
+
+/** Recall a device's approval wake tickle — the counterpart to `pushNotify`. The host calls this
+ * once an approval is resolved (on any device) and nothing else is pending, so a phone still
+ * showing "A session is waiting for your approval" clears it. Same ownership scoping as wake. */
+async function pushClear(request: Request, env: Env): Promise<Response> {
+  const caller = await pushCaller(request, env);
+  if (!caller) return unauthorized();
+  const cfg = apnsConfig(env);
+  if (!cfg) return new Response("apns not configured", { status: 503 });
+
+  const body = (await safeJson(request)) as { deviceId?: string } | null;
+  if (!body?.deviceId) return new Response("deviceId required", { status: 422 });
+  const rec = await wakeableRecord(env.NUCLEIC_PUSH_TOKENS, caller.hostId, body.deviceId, caller.isAdmin);
+  if (!rec) return new Response("no push token for device", { status: 404 });
+
+  const apsEnv = rec.env ?? cfg.env;
+  const topic = rec.topic ?? cfg.topic;
+  const result = await sendApnsClear({ ...cfg, env: apsEnv, topic }, rec.token, clearPayload());
+  logPush("clear", body.deviceId, topic, apsEnv, result);
   return json(result, result.status === 200 ? 200 : 502);
 }
 
