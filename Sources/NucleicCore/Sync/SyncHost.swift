@@ -210,7 +210,7 @@ public actor SyncHost {
             if !liveActivityTokens.isEmpty {
                 Task { [weak self] in await self?.pushLiveActivity() }
             }
-        case .events, .dashboard, .toolSummaries:
+        case .events, .dashboard, .toolSummaries, .macPairRequested, .macPairResolved:
             break
         }
     }
