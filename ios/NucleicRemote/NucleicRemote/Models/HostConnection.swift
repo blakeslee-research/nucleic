@@ -596,6 +596,10 @@ final class HostConnection {
                 pinnedHost?.relayMembershipToken = membership.token
                 pinnedHost?.relayURL = membership.url
             }
+        case .pairingCode(let qr):
+            // This Mac minted a join code we asked for ("add a device to this mesh") — hand it up
+            // to RemoteStore for the QR/copy sheet.
+            callbacks.pairingCodeReceived(qr)
         case .wireError(let error):
             if error.code == .channelMismatch {
                 connectivity = .failed(error.message)
