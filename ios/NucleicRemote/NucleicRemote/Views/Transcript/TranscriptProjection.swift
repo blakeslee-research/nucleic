@@ -421,7 +421,8 @@ enum TranscriptProjection {
             case .note(let note):
                 if note.lockEvent && !showLockEvents { break }
                 items.append(.init(id: "note-\(event.seq)", seq: event.seq,
-                                   kind: .note(text: note.text, icon: note.icon, lockEvent: note.lockEvent)))
+                                   kind: .note(text: note.text, icon: note.icon,
+                                               lockEvent: note.lockEvent, lock: note.lock)))
             case .raw(let raw):
                 guard showRaw else { break }
                 items.append(.init(id: "raw-\(event.seq)", seq: event.seq,
