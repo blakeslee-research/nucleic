@@ -80,6 +80,26 @@ public struct PeerAddresses: Sendable, Codable, Equatable, Hashable {
     /// Whether there is anything here to dial.
     public var isEmpty: Bool { lanHint == nil && tailnet == nil && relayRoomID == nil }
 
+    /// Fold an incoming snapshot onto this one **per field**: a present (non-nil) field in
+    /// `incoming` wins; a field `incoming` omits keeps the current value. This is deliberately
+    /// *not* a wholesale replace — the LAN hint is regenerated constantly (the OS-assigned
+    /// listener port rebinds late at startup and changes on every relaunch), and those frequent
+    /// LAN-only refreshes are often produced at a moment when the tailnet IP isn't in the snapshot
+    /// yet (the tsnet node is still coming up). A blob-replace on each one would erase a still-valid
+    /// `tailnet`/`relayRoomID`, leaving nothing to dial once the peers are no longer on one LAN.
+    /// `updatedAt` takes the incoming stamp when present so freshness ordering still advances.
+    ///
+    /// Trade-off: a field the peer genuinely dropped (e.g. it turned tailnet off) lingers until a
+    /// later snapshot carries a replacement, so a dial may hit a dead tailnet endpoint once and
+    /// time out — strictly better than never having a tailnet candidate at all.
+    public func merged(with incoming: PeerAddresses) -> PeerAddresses {
+        PeerAddresses(
+            lanHint: incoming.lanHint ?? lanHint,
+            tailnet: incoming.tailnet ?? tailnet,
+            relayRoomID: incoming.relayRoomID ?? relayRoomID,
+            updatedAt: incoming.updatedAt ?? updatedAt)
+    }
+
     private enum CodingKeys: String, CodingKey { case lanHint, tailnet, relayRoomID, updatedAt }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)

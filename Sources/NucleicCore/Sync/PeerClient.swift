@@ -289,6 +289,29 @@ public actor PeerClient {
         }
     }
 
+    /// React to a network path change (Wi-Fi ⇄ cellular ⇄ wired) by dropping any live connection
+    /// that can't survive it, so its `manage` loop redials at once over a still-valid path instead
+    /// of blocking on a half-open socket. This is the missing proactive signal behind "a Mac stays
+    /// stuck on LAN after leaving Wi-Fi": a dead LAN `NWConnection` typically only goes `.waiting`
+    /// (never `.failed`), so its `FrameChannel` stream never ends and `consume` waits forever —
+    /// TCP keepalive is the sole backstop, and up to a minute away.
+    ///
+    /// A LAN (or relay) connection is pinned to the interface it opened on, so leaving that network
+    /// makes it a guaranteed stall — drop it. A tailnet connection rides tsnet's userspace WireGuard,
+    /// which re-homes onto the new interface itself, so it's left intact (dropping a working tunnel
+    /// would only cost a needless reconnect). Disconnecting ends the channel's stream, which returns
+    /// `consume` and lets `manage` rebuild its candidate list — LAN first, then the tailnet fallback.
+    public func networkPathChanged() async {
+        for (deviceID, client) in liveClients {
+            switch presence[deviceID]?.transport {
+            case .lan, .relay:
+                await client.disconnect()
+            case .tailnet, .none:
+                break
+            }
+        }
+    }
+
     // MARK: - Session transfer channel (mesh P5)
 
     /// Whether a peer is connected and advertised that it can receive a session transfer.
@@ -806,7 +829,10 @@ public actor PeerClient {
         record.label = welcome.host.hostName
         record.lastSeenAt = Date()
         if let fresh = welcome.addresses, !fresh.isEmpty {
-            record.addresses = fresh
+            // Merge per-field, don't replace: a welcome sent while the peer's tailnet node is still
+            // coming up carries a LAN-only snapshot, and a blob-replace would wipe the tailnet IP we
+            // need to reach it once we're off its LAN. See `PeerAddresses.merged(with:)`.
+            record.addresses = record.addresses?.merged(with: fresh) ?? fresh
         }
         await store.upsert(record)
     }

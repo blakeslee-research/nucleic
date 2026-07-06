@@ -78,14 +78,18 @@ public enum MeshRosterMerge {
         return changed
     }
 
-    /// Prefer the addresses with the later `updatedAt` (a non-empty, fresher record wins); keep the
-    /// existing ones when the gossiped set is nil/empty or staler.
+    /// Merge two address sets per field, letting the one with the later `updatedAt` win each field
+    /// it actually carries while the other backfills the fields it omits. A blob-replace here would
+    /// let a fresher LAN-only gossip drop a still-valid tailnet IP (see `PeerAddresses.merged`),
+    /// which is exactly what strands a peer once it's no longer on the same LAN.
     private static func fresher(_ existing: PeerAddresses?, _ incoming: PeerAddresses?) -> PeerAddresses? {
         guard let incoming, !incoming.isEmpty else { return existing }
         guard let existing, !existing.isEmpty else { return incoming }
         let e = existing.updatedAt ?? .distantPast
         let i = incoming.updatedAt ?? .distantPast
-        return i >= e ? incoming : existing
+        // `merged(with:)` lets the argument's present fields win, so pass the fresher set as the
+        // argument and the staler as the receiver (which only fills the gaps).
+        return i >= e ? existing.merged(with: incoming) : incoming.merged(with: existing)
     }
 
     private static func later(_ a: Date?, _ b: Date?) -> Date? {

@@ -823,6 +823,11 @@ public final class AppStore: ConflictArbiter {
     /// without waiting for a stored-hint refresh. Runs only while the LAN method is active.
     #if canImport(Network)
     private var syncLANBrowser: LANBrowser?
+    /// Watches this Mac's network path and nudges the mesh dialer to re-plan transports the moment
+    /// the link changes (Wi-Fi ⇄ cellular/wired), so a peer connection stuck on a now-dead LAN socket
+    /// re-forms over the tailnet immediately instead of waiting out TCP keepalive. Rides the sync
+    /// server lifecycle alongside the peer client.
+    private var meshPathMonitor: MeshPathMonitor?
     #endif
     /// The host's relay account (mesh P2): PoP enrollment + membership minting. Built when
     /// the sync server starts with the Nucleic Private Relay method enabled; nil otherwise —
@@ -872,6 +877,11 @@ public final class AppStore: ConflictArbiter {
     /// while the sync server runs. Its lifecycle rides `startSyncServer`/`stopSyncServer`.
     private var peerClient: PeerClient?
     private var peerPresenceTask: Task<Void, Never>?
+    /// Watches the embedded tailnet node and re-publishes this Mac's dialable addresses to peers
+    /// each time the node reaches `.running` — the node usually finishes starting *after* the first
+    /// address snapshot goes out (which therefore carries no tailnet IP), and its IP can also change
+    /// across a reconnection, so without this a peer never learns where to reach us over the tailnet.
+    private var tailnetAddressTask: Task<Void, Never>?
     /// The shared paired-device store the running sync server + peer dialer both use (mesh "join").
     /// Held here so the roster merge / gossip can read and mutate it. Rides the server lifecycle.
     private var syncPairedStore: (any PairedDeviceStore)?
@@ -6094,6 +6104,8 @@ public final class AppStore: ConflictArbiter {
         resolveMacPairing(false)  // a confirm can't outlive the server it arrived on
         peerPresenceTask?.cancel()
         peerPresenceTask = nil
+        tailnetAddressTask?.cancel()
+        tailnetAddressTask = nil
         transcriptSyncTicker?.cancel()
         transcriptSyncTicker = nil
         transcriptSyncCoordinator = nil
@@ -6103,6 +6115,8 @@ public final class AppStore: ConflictArbiter {
         #if canImport(Network)
         syncLANBrowser?.stop()
         syncLANBrowser = nil
+        meshPathMonitor?.stop()
+        meshPathMonitor = nil
         #endif
         await syncHost?.stop()
         syncHost = nil
@@ -6207,6 +6221,38 @@ public final class AppStore: ConflictArbiter {
                 await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
             }
         }
+        // The tailnet counterpart to the LAN re-push above: the tsnet node registers/comes up
+        // asynchronously (a first-run browser login can take a while), so the initial address
+        // snapshot carries no tailnet IP. Watch the node's status and re-publish our addresses each
+        // time it reaches `.running`, so every connected peer's `addressUpdate` finally learns our
+        // tailnet endpoint — without which an off-LAN reconnect has nothing to dial.
+        if syncActiveTransports.contains(.tailnet) {
+            tailnetAddressTask?.cancel()
+            tailnetAddressTask = Task { [weak self] in
+                for await status in await TailnetNode.shared.statusStream() {
+                    guard let self, self.syncHost === host, !Task.isCancelled else { return }
+                    if case .running = status {
+                        await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
+                    }
+                }
+            }
+        }
+        // Proactively re-plan the mesh on a network path change (Fix for "connection doesn't re-form
+        // over tailnet after LAN → cellular"): drop connections orphaned by the switch so they redial
+        // over a still-valid path, and re-publish our own addresses (our LAN IP just changed / went
+        // away). Runs off the monitor's queue → bounce onto the main actor to touch `AppStore`.
+        #if canImport(Network)
+        meshPathMonitor?.stop()
+        let monitor = MeshPathMonitor { [weak self] in
+            Task { @MainActor in
+                guard let self, self.syncHost === host else { return }
+                await self.peerClient?.networkPathChanged()
+                await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
+            }
+        }
+        meshPathMonitor = monitor
+        monitor.start()
+        #endif
     }
 
     /// UserDefaults key holding the last LAN listener port, so a relaunch can reuse it and keep a
