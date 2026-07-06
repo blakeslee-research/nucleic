@@ -2,10 +2,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  APPROVAL_COLLAPSE_ID,
   apnsJwt,
   approvalPayload,
+  clearPayload,
   liveActivityPayload,
   sendApns,
+  sendApnsClear,
   sendLiveActivityApns,
   type ApnsConfig,
 } from "../src/apns.ts";
