@@ -84,7 +84,38 @@ test("sendApns posts to the sandbox host with APNS headers", async () => {
   assert.match(captured!.url, /^https:\/\/api\.sandbox\.push\.apple\.com\/3\/device\/devtoken$/);
   assert.equal(captured!.headers["apns-topic"], "xyz.blakeslee.nucleic.remote");
   assert.equal(captured!.headers["apns-push-type"], "alert");
+  // The tickle rides the shared collapse-id so wakes coalesce and stay recallable.
+  assert.equal(captured!.headers["apns-collapse-id"], APPROVAL_COLLAPSE_ID);
   assert.match(captured!.headers["authorization"], /^bearer /);
+});
+
+test("clearPayload is a content-free silent background push", () => {
+  const p = clearPayload() as { aps: Record<string, unknown>; clear?: unknown };
+  assert.equal(p.aps["content-available"], 1);
+  assert.equal(p.aps.alert, undefined);
+  assert.equal(p.aps.sound, undefined);
+  assert.equal(p.clear, 1);
+  assert.equal(/transcript|diff|prompt|secret/.test(JSON.stringify(p)), false);
+});
+
+test("sendApnsClear posts a background push at priority 5 on the tickle's collapse-id", async () => {
+  const { pem } = await freshKey();
+  const cfg: ApnsConfig = {
+    keyP8: pem, keyId: "ABCDE12345", teamId: "L7UDTQ6F5W", topic: "xyz.blakeslee.nucleic.remote", env: "production",
+  };
+  let captured: { url: string; headers: Record<string, string> } | null = null;
+  const fakeFetch = (async (url: string, init: { headers: Record<string, string> }) => {
+    captured = { url, headers: init.headers };
+    return new Response(null, { status: 200, headers: { "apns-id": "clr" } });
+  }) as unknown as typeof fetch;
+
+  const r = await sendApnsClear(cfg, "devtoken", clearPayload(), T0, fakeFetch);
+  assert.equal(r.status, 200);
+  assert.match(captured!.url, /^https:\/\/api\.push\.apple\.com\/3\/device\/devtoken$/);
+  assert.equal(captured!.headers["apns-topic"], "xyz.blakeslee.nucleic.remote");
+  assert.equal(captured!.headers["apns-push-type"], "background");
+  assert.equal(captured!.headers["apns-priority"], "5");
+  assert.equal(captured!.headers["apns-collapse-id"], APPROVAL_COLLAPSE_ID);
 });
 
 test("liveActivityPayload carries the content-state for an update, dismissal for an end", () => {
