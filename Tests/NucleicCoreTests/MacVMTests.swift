@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 import Testing
 
 @testable import NucleicCore
