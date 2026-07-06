@@ -845,6 +845,45 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Only advertise mac_vm_exec when this session opted into the macOS VM.
+            if macVMExecHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.macVMExecToolName),
+                        "description": .string(
+                            "Run a command inside this session's isolated macOS VM (Apple "
+                                + "Virtualization) — a real, disposable Mac separate from both this Linux "
+                                + "sandbox AND the shared host. Use it for macOS-only work that needs a "
+                                + "full Mac: `xcodebuild`, `xcrun simctl` (booting/driving iOS/other "
+                                + "simulators), running a built .app, `codesign`/notarization, or any "
+                                + "true end-to-end test of a Mac/iOS build. PREFER this over `host_exec` "
+                                + "for such work: each agent gets its OWN VM, so parallel agents never "
+                                + "collide on the host toolchain or a shared build directory (host_exec "
+                                + "escapes onto the ONE shared Mac and can corrupt a sibling's build). Do "
+                                + "NOT use it for work the Linux container already does (JavaScript, "
+                                + "Python, C/C++, ordinary shell/file/git) — that belongs in the "
+                                + "container. The command runs over SSH in the VM; the session's repo is "
+                                + "shared into the VM under \"/Volumes/My Shared Files/\". Pass a single "
+                                + "shell `command` (combine build + run, e.g. \"xcodebuild -scheme App "
+                                + "test\"), plus `reason`: why this needs the macOS VM specifically. "
+                                + "Returns {exit_code, stdout, stderr}. Every call needs explicit user "
+                                + "approval and is NEVER auto-approved."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "command": .object(["type": .string("string")]),
+                                "reason": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Why this command needs the macOS VM (a Mac-only toolchain: "
+                                            + "Xcode, the simulators, codesign) rather than the Linux "
+                                            + "container. Required; empty or vague reasons are rejected."),
+                                ]),
+                            ]),
+                            "required": .array([.string("command"), .string("reason")]),
+                        ]),
+                    ]))
+            }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
