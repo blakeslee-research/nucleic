@@ -305,6 +305,8 @@ extension ClientMsg: Codable {
                 try c.decode(String.self, forKey: .activityID))
         case "endLiveActivity":
             self = .endLiveActivity(try c.decode(String.self, forKey: .activityID))
+        case "registerPushToStartToken":
+            self = .registerPushToStartToken(try c.decode(String.self, forKey: .pushToStartToken))
         case "requestPairingCode": self = .requestPairingCode
         case "cancelPairingCode": self = .cancelPairingCode
         case "respondMacPair":
