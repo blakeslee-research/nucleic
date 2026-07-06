@@ -266,9 +266,6 @@ private struct SandboxSettingsTab: View {
             Section("New projects") {
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
                     .disabled(!containerServiceEnabled)
-                Text("New non-control projects start with their own per-session sandbox "
-                     + "container enabled. Requires the container service above.")
-                    .settingsCaption()
             }
 
             // Per-session sandbox resource controls aren't wired up yet; show them disabled and
