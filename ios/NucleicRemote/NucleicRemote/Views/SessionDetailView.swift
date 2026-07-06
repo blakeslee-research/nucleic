@@ -32,7 +32,8 @@ struct SessionDetailView: View {
             .navigationBarTitleDisplayMode(.inline)
             // With a session open the floating chat bar owns the bottom edge, so the compact
             // shell's `NucleicTabBar` slides away while this detail is pushed — driven by the
-            // `open`/`closeOpen` below toggling `store.openSessionID`, not a per-navigation tab-bar
+            // `open`/`closeOpen` below, which set `store.compactDetailPresented` (so the bar hides
+            // from any entry point, not just the Sessions list), not a per-navigation tab-bar
             // toolbar hide (which restored the system bar late and made the "+" jump). A no-op in
             // the iPad split, which has no tab bar.
             .toolbar {
