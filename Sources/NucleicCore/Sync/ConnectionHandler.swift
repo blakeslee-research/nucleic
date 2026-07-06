@@ -418,6 +418,12 @@ actor ConnectionHandler {
             // stay armed. Same gating as `requestPairingCode`.
             guard requireControl() else { return }
             await bridge.cancelPairingCode()
+        case .respondMacPair(let deviceID, let approve):
+            // The relaying phone answered a forwarded Mac-pair confirm. Control scope — approving a
+            // Mac join grants it control of this host. First responder wins; the host ignores a
+            // stale/mismatched deviceID.
+            guard requireControl() else { return }
+            await bridge.respondToMacPairing(deviceID: deviceID, approve: approve)
         case .registerLiveActivity(let token, _):
             // Read-only (scope ≥ view): it only lets the host push the same aggregate glance the
             // phone already renders, keeping the lock screen fresh while the phone is backgrounded
