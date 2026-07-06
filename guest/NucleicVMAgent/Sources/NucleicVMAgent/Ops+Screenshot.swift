@@ -60,7 +60,7 @@ extension ConnectionHandler {
                 "format": "jpeg",
                 "width": image.width,
                 "height": image.height,
-                "scale": Double(filter.pointPixelScale),
+                "scale": Double(scale),
             ])
         } catch {
             return AgentReply.err("ScreenCaptureKit capture failed: \(error)")
