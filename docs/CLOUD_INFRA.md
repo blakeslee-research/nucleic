@@ -242,6 +242,14 @@ waiting*; the phone wakes, connects over the encrypted channel, and pulls the re
 - Content-free payload, e.g.
   `{"aps":{"alert":{"loc-key":"approval.pending"},"interruption-level":"time-sensitive","sound":"default"},"roomID":"…","nudge":1}`.
   Optionally pair a `content-available:1` background push so the app can pre-connect silently.
+- **Recall (`/v1/push/clear`).** The tickle rides a stable `apns-collapse-id` (`approval-pending`),
+  so repeat wakes coalesce into one lock-screen alert *and* the delivered notification has a known
+  identifier. When an approval is resolved on any device and nothing else is pending, the host asks
+  the relay to send a content-free **silent `background` push** (`{"aps":{"content-available":1},"clear":1}`,
+  priority 5, same collapse-id) to the phones that were away; the app wakes in the background and
+  `removeDeliveredNotifications` the stale tickle. A phone that's connected clears it off the
+  `approvalResolved` frame instead, and any phone reconciles on next foreground — so the "waiting for
+  your approval" nudge never lingers after the work is handled.
 - Secrets (`wrangler secret put`): `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`,
   `APNS_ENV` (sandbox/production).
 
