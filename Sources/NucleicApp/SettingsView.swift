@@ -18,6 +18,12 @@ struct SettingsView: View {
     /// the initializer would fight the sidebar's selection binding on first render.
     @State private var selection: SettingsPane?
 
+    /// Pins the sidebar open: sets `canCollapse = false` on the AppKit split-view item so the column
+    /// never collapses on its own when the window narrows (see `SidebarColumnController`). Paired with
+    /// `.toolbar(removing: .sidebarToggle)` below, which drops the manual collapse button — together
+    /// they make the sidebar impossible to hide.
+    @State private var sidebarColumn = SidebarColumnController()
+
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
 
@@ -35,14 +41,16 @@ struct SettingsView: View {
                 sidebarSection(.connectivity)
             }
             .navigationSplitViewColumnWidth(min: 224, ideal: 224, max: 260)
-            // Settings should always show its sidebar, so drop the collapse control.
+            // Settings should always show its sidebar: drop the manual collapse control, and pin the
+            // AppKit split-view item open so a narrow window can't auto-collapse it either.
             .toolbar(removing: .sidebarToggle)
+            .background { SidebarColumnConfigurator(controller: sidebarColumn) }
         } detail: {
             detailPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 640, idealWidth: 660, maxWidth: 920, minHeight: 560, maxHeight: .infinity)
+        .frame(minWidth: 560, idealWidth: 580, maxWidth: 780, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
