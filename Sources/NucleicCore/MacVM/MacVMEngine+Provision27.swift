@@ -176,7 +176,9 @@ extension MacVMInstance {
                 provisioning.enablesRemoteLogin = true
                 let options = VZMacOSVirtualMachineStartOptions()
                 do {
-                    try options.setGuestProvisioningOptions(provisioning)
+                    // Swift imports the ObjC `setGuestProvisioningOptions:error:` as this throwing
+                    // form; it validates (VZError 40001–40003 on bad name/username/password).
+                    try options.setGuestProvisioning(provisioning)
                 } catch {
                     cont.resume(throwing: error)
                     return
