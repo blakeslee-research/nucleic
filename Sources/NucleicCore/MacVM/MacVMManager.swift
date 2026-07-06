@@ -113,12 +113,7 @@ public actor MacVMManager {
 
     /// The macOS VMs currently running this process, for the settings panel.
     public func runningVMs() async -> [MacVMEntry] {
-        var out: [MacVMEntry] = []
-        for name in await engine.list() {
-            let ip = await engine.sampleResourceUsage(name: name) != nil ? nil : nil  // placeholder
-            out.append(MacVMEntry(name: name, ipAddress: ip))
-        }
-        return out
+        await engine.runningVMs()
     }
 
     /// The one-time base-image build progress (download/install/provision), for the settings panel.
