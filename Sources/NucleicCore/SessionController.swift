@@ -297,7 +297,7 @@ public actor SessionController {
             unavailable: Swift packages and macOS apps cannot be built, run, or tested here. Do \
             not attempt `swift` or `xcodebuild` in the container — they are not installed. If a \
             task requires building or running a Swift/macOS target, say so rather than guessing.
-            """ + macVM
+            """ + macVM + computer
     }
 
     /// The nvrsion version-control guidance text (NVRSION). Separated like `sandboxBuildGuidance`
