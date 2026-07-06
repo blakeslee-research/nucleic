@@ -11,12 +11,6 @@ import NucleicTailnet
 struct RemoteAccessSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairing = false
-    @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
-
-    private var tailnetEnabled: Bool {
-        let parsed = SyncTransportSetting.parseEnabled(transportsRaw)
-        return (parsed.isEmpty ? SyncTransportSetting.resolveEnabled() : parsed).contains(.tailnet)
-    }
 
     /// Paired phones (Macs get their own section below).
     private var pairedPhones: [PairedDevice] {
