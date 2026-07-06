@@ -87,6 +87,29 @@ extension LiveActivitySnapshot {
             lines: active.prefix(maxLines).map(line(for:)))
     }
 
+    /// The terminal "all clear / Done" glance: the sessions that just finished, shown as `.done`
+    /// rows with the counts zeroed. `build` returns nil once nothing is running or waiting; the host
+    /// sends this as the *content* of the Live Activity's end push (with a short lingered dismissal,
+    /// see `PushRelayClient.endLiveActivity`) so a completed run reads as finished for a beat before
+    /// the glance clears, rather than vanishing the instant it ends. Mirrors the phone's
+    /// `LiveActivityManager.finishWithDoneGlance`. Nil when nothing completed is left to show (e.g.
+    /// the work was discarded or archived), in which case the host ends the glance immediately.
+    public static func done(from sessions: [SessionSummary]) -> LiveActivitySnapshot? {
+        let done = sessions
+            .filter { !$0.archived }
+            .filter { $0.status == .finished || ($0.status == .awaitingInput && $0.disposition == .completed) }
+            .sorted { lhs, rhs in
+                let l = rank(lhs), r = rank(rhs)
+                return l == r ? lhs.updatedAt > rhs.updatedAt : l < r
+            }
+            .prefix(maxLines)
+            .map(line(for:))
+        guard !done.isEmpty else { return nil }
+        return LiveActivitySnapshot(
+            runningCount: 0, needsYouCount: 0, approvalCount: 0,
+            filesChanged: 0, linesAdded: 0, linesRemoved: 0, lines: Array(done))
+    }
+
     /// "Needs you" vs background work — mirrors the phone's `SessionStatus.needsYou(_:)`.
     private static func sessionNeedsYou(_ s: SessionSummary) -> Bool {
         switch s.status {
