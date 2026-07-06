@@ -337,6 +337,16 @@ private struct MacVMSettingsTab: View {
                 }
                 Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
                     .disabled(!serviceEnabled || !supported)
+                Toggle("Enable computer use (screen + mouse/keyboard)", isOn: $computerUseByDefault)
+                    .disabled(!serviceEnabled || !supported)
+                if computerUseByDefault {
+                    Text("Lets agents SEE and drive the VM's GUI (the `mac_vm_computer` tool) as a Mac "
+                        + "dev simulator. Needs a base image provisioned for it (auto-login, cliclick, "
+                        + "Screen Recording + Accessibility permissions). On a macOS 26 guest, a known VZ "
+                        + "bug can blank app windows in screenshots — use a macOS 15 base image for "
+                        + "reliable app-debugging. See docs/MACOS_VM.md.")
+                        .settingsCaption()
+                }
             }
 
             Section("Base image") {
