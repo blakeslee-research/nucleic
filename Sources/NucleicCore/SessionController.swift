@@ -136,6 +136,16 @@ public actor SessionController {
         return isSandboxed
     }
 
+    /// Computer-use opt-in: exposes the `mac_vm_computer` tool (GUI screenshots + mouse/keyboard over
+    /// the session's macOS VM) when the user has opted in (`MacVMSettings.computerUseByDefault`), the
+    /// session is sandboxed, and the host is Apple silicon. Separate from `allowsMacVMExec` because
+    /// computer-use needs a base image provisioned for the GUI (auto-login, cliclick, TCC). See
+    /// docs/MACOS_VM.md.
+    private var allowsMacVMComputer: Bool {
+        guard MacVMSettings.computerUseByDefault, MacVMManager.isSupported else { return false }
+        return isSandboxed
+    }
+
     /// Whether this session's `claude` runs inside a container (the same gate `containerSpec()`
     /// uses, minus the side effects of building the spec). When false the agent runs on the host
     /// and already has the full toolchain, so no build-environment guidance is needed.
