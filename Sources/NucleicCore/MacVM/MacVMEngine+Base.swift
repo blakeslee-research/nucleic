@@ -57,6 +57,19 @@ extension MacVMEngine {
                 + "Build base image, or `scripts/build-macos-base.sh`.")
     }
 
+    /// The installed guest macOS version of the current base bundle (read from `bundle.json`), for the
+    /// settings panel. `nil` when no base exists, or when a prebuilt bundle was produced out-of-band
+    /// without version metadata.
+    public func baseImageOSVersion() -> String? {
+        let bundle = MacVMSettings.basePrebuiltPath.map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
+            ?? MacVMBundle(root: builtBaseDir)
+        guard bundle.isComplete,
+            let data = try? Data(contentsOf: bundle.metadataURL),
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return json["osVersion"] as? String
+    }
+
     // MARK: - Cloning
 
     /// Produce a per-session clone of `base`: copy the small identity + NVRAM files, copy-on-write the
@@ -240,10 +253,19 @@ extension MacVMEngine {
 
         let restoreURL = try await resolveRestoreImage(localPath: localRestoreImagePath)
         let restoreImage = try await Self.loadRestoreImage(at: restoreURL)
+        let osv = restoreImage.operatingSystemVersion
+        let guestVersion = "\(osv.majorVersion).\(osv.minorVersion).\(osv.patchVersion)"
         guard let requirements = restoreImage.mostFeaturefulSupportedConfiguration,
             requirements.hardwareModel.isSupported
         else {
-            throw MacVMError.installFailed("the restore image isn't supported on this Mac")
+            // The host's Virtualization framework can't run this image's hardware model — almost always
+            // because the guest macOS is newer than the host (a macOS N guest needs a macOS ≥N host).
+            let h = ProcessInfo.processInfo.operatingSystemVersion
+            throw MacVMError.installFailed(
+                "this restore image (macOS \(guestVersion)) can't run on this host "
+                    + "(macOS \(h.majorVersion).\(h.minorVersion).\(h.patchVersion)). A macOS "
+                    + "\(osv.majorVersion) guest requires a macOS \(osv.majorVersion)+ host — update the "
+                    + "host, or pin an older restore image (Settings ▸ Virtual Machines).")
         }
 
         baseProgress = MacVMBaseProgress(phase: .installing, fraction: 0)
@@ -272,7 +294,15 @@ extension MacVMEngine {
             }
             await instance.stop()
 
-            try? Data("{\"installed\":true,\"provisioned\":false}".utf8).write(to: tmpBundle.metadataURL)
+            // Record the installed guest macOS version so the app can display it and validate host
+            // compatibility on reload.
+            let meta: [String: Any] = [
+                "installed": true, "provisioned": false,
+                "osVersion": guestVersion, "buildVersion": restoreImage.buildVersion,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: meta) {
+                try? data.write(to: tmpBundle.metadataURL)
+            }
             // Publish.
             try? fm.removeItem(at: builtBaseDir)
             try fm.moveItem(at: tmpBundle.root, to: builtBaseDir)
@@ -281,7 +311,18 @@ extension MacVMEngine {
             try? fm.removeItem(at: tmpBundle.root)
             baseProgress = nil
             if let e = error as? MacVMError { throw e }
-            throw MacVMError.installFailed(String(describing: error))
+            // A newer-than-host guest can pass the hardware-model check yet still fail to install:
+            // `VZMacOSInstaller` can't install a guest newer than the host (and Apple has confirmed a
+            // 26-host↔27-IPSW installer incompatibility specifically). Add an actionable hint.
+            let hostMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+            var hint = ""
+            if osv.majorVersion > hostMajor {
+                hint = " — note: installing a macOS \(osv.majorVersion) guest from a macOS \(hostMajor) "
+                    + "host is not supported (a guest can't be newer than the host; macOS 26→27 install "
+                    + "is a known Apple limitation). Build the base on a macOS \(osv.majorVersion) host, "
+                    + "or pin an older restore image (Settings ▸ Virtual Machines)."
+            }
+            throw MacVMError.installFailed(String(describing: error) + hint)
         }
     }
 
@@ -303,8 +344,16 @@ extension MacVMEngine {
         try platform.machineIdentifier.dataRepresentation.write(to: bundle.machineIdentifierURL)
     }
 
-    /// Resolve the restore image to a local `.ipsw` path: use the configured local file if present,
-    /// otherwise fetch the latest supported and download it (cached under `restore/`).
+    /// Resolve the restore image to a local `.ipsw` path, choosing the guest macOS version (up to what
+    /// the host supports — a macOS N guest needs a macOS ≥N host). Precedence:
+    ///   1. an explicit local `.ipsw` (`localPath` arg or `restoreImagePath` setting) — pins a version;
+    ///   2. a configured remote `.ipsw` URL (`restoreImageURL` setting) — pins a version, downloaded;
+    ///   3. `VZMacOSRestoreImage.latestSupported` — the newest the host can run (macOS 27 on a 27 host).
+    ///
+    /// Downloads are cached **keyed by the IPSW's filename** (which encodes the version/build), NOT a
+    /// fixed `latest.ipsw`. That's the fix that lets the fetch path move up to macOS 27: when Apple
+    /// publishes a newer version, `latestSupported.url`'s filename changes, so a fresh image is fetched
+    /// instead of a stale one being reused forever.
     private func resolveRestoreImage(localPath: String?) async throws -> URL {
         if let localPath = localPath ?? MacVMSettings.restoreImagePath {
             let url = URL(fileURLWithPath: localPath)
@@ -313,15 +362,38 @@ extension MacVMEngine {
             }
             return url
         }
-        let cached = restoreDir.appendingPathComponent("latest.ipsw")
-        if FileManager.default.fileExists(atPath: cached.path) { return cached }
-
+        if let urlString = MacVMSettings.restoreImageURL, let remote = URL(string: urlString) {
+            return try await downloadRestoreImageIfNeeded(from: remote)
+        }
+        // Resolve the latest image's metadata first (a cheap network call) so the cache key tracks the
+        // actual image identity.
         baseProgress = MacVMBaseProgress(phase: .downloadingRestoreImage, fraction: 0)
         let latest = try await Self.fetchLatestRestoreImage()
-        try await downloadFile(from: latest.url, to: cached) { [weak self] fraction in
+        return try await downloadRestoreImageIfNeeded(from: latest.url)
+    }
+
+    /// Download `remote` into the version-keyed cache (`restore/<ipsw-filename>`) unless already present.
+    private func downloadRestoreImageIfNeeded(from remote: URL) async throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: restoreDir, withIntermediateDirectories: true)
+        let cached = restoreDir.appendingPathComponent(Self.restoreCacheName(for: remote))
+        if fm.fileExists(atPath: cached.path) { return cached }
+        baseProgress = MacVMBaseProgress(phase: .downloadingRestoreImage, fraction: 0)
+        try await downloadFile(from: remote, to: cached) { [weak self] fraction in
             Task { await self?.setBaseProgress(.init(phase: .downloadingRestoreImage, fraction: fraction)) }
         }
         return cached
+    }
+
+    /// A stable, filesystem-safe cache filename for a restore-image URL: the IPSW's own filename (which
+    /// encodes the macOS version/build, e.g. `UniversalMac_26.0_25A...ipsw`), so different versions land
+    /// in different cache files and re-selecting the same version reuses the download.
+    static func restoreCacheName(for url: URL) -> String {
+        var leaf = url.lastPathComponent
+        if leaf.isEmpty || leaf == "/" { leaf = "restore" }
+        // Sanitize any stray path separators / query artifacts.
+        leaf = leaf.map { ($0 == "/" || $0 == ":" || $0 == "?") ? "_" : $0 }.reduce(into: "") { $0.append($1) }
+        return leaf.hasSuffix(".ipsw") ? leaf : leaf + ".ipsw"
     }
 
     /// Retains a KVO observation across an async operation. `NSKeyValueObservation` stops firing the

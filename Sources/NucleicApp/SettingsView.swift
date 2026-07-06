@@ -306,6 +306,7 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = false
     @AppStorage(MacVMSettings.basePrebuiltPathKey) private var basePrebuiltPath = ""
     @AppStorage(MacVMSettings.restoreImagePathKey) private var restoreImagePath = ""
+    @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
     @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
     @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
     @AppStorage(MacVMSettings.maxConcurrentVMsKey)
@@ -313,6 +314,7 @@ private struct MacVMSettingsTab: View {
 
     @State private var baseProgress: MacVMBaseProgress?
     @State private var runningVMs: [MacVMEntry] = []
+    @State private var baseOSVersion: String?
     @State private var buildError: String?
     @State private var building = false
 
@@ -350,6 +352,9 @@ private struct MacVMSettingsTab: View {
             }
 
             Section("Base image") {
+                if let baseOSVersion {
+                    LabeledContent("Installed guest macOS", value: baseOSVersion)
+                }
                 if let baseProgress {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(baseProgress.label).font(.caption)
@@ -382,6 +387,14 @@ private struct MacVMSettingsTab: View {
                     TextField("optional local path", text: $restoreImagePath)
                         .textFieldStyle(.roundedBorder)
                 }
+                LabeledContent("Restore image URL") {
+                    TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
+                        .textFieldStyle(.roundedBorder)
+                }
+                Text("Leave the path and URL empty to install the newest macOS the host can run (a "
+                    + "macOS N guest needs a macOS N+ host). Supply a version-specific .ipsw or URL to "
+                    + "pin a version — e.g. a macOS 15 image for reliable computer-use. See docs/MACOS_VM.md.")
+                    .settingsCaption()
             }
             .disabled(!supported)
 
@@ -424,6 +437,7 @@ private struct MacVMSettingsTab: View {
         while !Task.isCancelled {
             baseProgress = await store.macVMBaseProgress()
             runningVMs = await store.runningMacVMs()
+            baseOSVersion = await store.macVMBaseOSVersion()
             try? await Task.sleep(for: .seconds(2))
         }
     }

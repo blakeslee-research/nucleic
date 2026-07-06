@@ -78,7 +78,7 @@ framework, and a policy actor above it that owns per-session lifecycle. All unde
         │    • the golden BASE bundle  (base/)                                  │
         │    • per-session CoW CLONES  (instances/<name>/)                      │
         │    • host SSH keypair        (ssh/id_ed25519[.pub])                   │
-        │    • cached restore image    (restore/latest.ipsw)                    │
+        │    • cached restore image(s) (restore/<ipsw>, keyed by filename)      │
         │  isSupported / unsupportedReason gate on `#if arch(arm64)`.           │
         └───────────────────────────┬──────────────────────────────────────────┘
                                      │ ssh over NAT (spawns /usr/bin/ssh via ChildProcess)
@@ -134,7 +134,7 @@ macvms/
 │   ├── MACAddress              (clones only) the pinned NAT MAC, for lease lookup
 │   └── bundle.json             {installed, provisioned} metadata
 ├── instances/<name>/           per-session clone bundles (same layout; GC'd on reconcile)
-├── restore/latest.ipsw         cached macOS restore image (~14 GB) when fetched
+├── restore/<UniversalMac_…>.ipsw  cached restore image(s), keyed by IPSW filename (~14 GB each)
 └── ssh/id_ed25519[.pub]        host SSH keypair; the .pub is baked into the base's agent account
 ```
 
@@ -180,9 +180,12 @@ missing base is never a surprise on an agent's first turn.
 
 ### 4.1 Install (`MacVMEngine.buildBaseImage`)
 
-1. Resolve a restore image: a configured local `.ipsw` (`MacVMSettings.restoreImagePath`), else
-   `VZMacOSRestoreImage.fetchLatestSupported` downloaded to `restore/latest.ipsw` (**~14 GB**, with a
-   determinate progress bar via `MacVMBaseProgress`).
+1. Resolve a restore image (which chooses the guest macOS version — see §4.4): a configured local
+   `.ipsw` (`MacVMSettings.restoreImagePath`), else a configured remote `.ipsw` URL
+   (`MacVMSettings.restoreImageURL`), else `VZMacOSRestoreImage.fetchLatestSupported` (**~14 GB**, with
+   a determinate progress bar). Downloads are cached **keyed by the IPSW filename** (which encodes the
+   version/build), not a fixed `latest.ipsw` — so when Apple publishes a newer macOS, the fetch path
+   picks it up instead of reusing a stale cached image.
 2. Create a fresh install-time platform (new aux storage bound to the image's hardware model, new
    machine identifier), a sparse `Disk.img` of `MacVMSettings.baseDiskGiB` (default 96 GiB), and
    install a **clean** macOS via `VZMacOSInstaller`.
@@ -218,6 +221,46 @@ straight in. `MacVMBaseProgress` (`downloadingRestoreImage` → `installing` →
 A user who already has a provisioned base can set `MacVMSettings.basePrebuiltPath` to its bundle
 directory. When it's complete, the engine clones it directly and skips install + provision entirely —
 useful for sharing one prepared base across machines, or for CI-produced bases.
+
+### 4.4 Guest macOS version (up to macOS 27)
+
+The guest's macOS version is whatever the **restore image** is. Three ways to choose it, in precedence
+order (`resolveRestoreImage`):
+
+1. **Local `.ipsw`** (`MacVMSettings.restoreImagePath`) — pins an exact version you downloaded.
+2. **Remote `.ipsw` URL** (`MacVMSettings.restoreImageURL`) — pins a version by URL; the engine
+   downloads + caches it (keyed by filename). `VZMacOSRestoreImage.load(from:)` is **local-file-only**
+   (it raises on a remote URL), so Nucleic always downloads to a local file first, then loads it.
+3. **`latestSupported`** (default) — the newest macOS **the host can run**.
+
+**The hard constraint: host ≥ guest.** A macOS *N* guest requires a macOS *N*-or-newer **host** — the
+set of runnable guests is gated by the host's installed `Virtualization` framework
+(`VZMacHardwareModel.isSupported`). So:
+
+| Host | Guests it can install/run | macOS 27 guest? |
+| --- | --- | --- |
+| macOS ≤ 25 | up to the host's own version | no |
+| macOS 26 | 12 … 26 | **no** — a 26 host can't install 27 (a guest can't be newer than the host; Apple has also confirmed a specific 26.6↔27-IPSW `VZMacOSInstaller` incompatibility) |
+| **macOS 27** | 12 … **27** | **yes** — the minimum host for a 27 guest |
+
+`latestSupported` is host-capped and always network-fetched, so on a macOS 27 host it returns a 27
+image and the filename-keyed cache picks it up automatically. When the host is too old for a requested
+image, `mostFeaturefulSupportedConfiguration` is `nil` / `hardwareModel.isSupported` is false and
+`buildBaseImage` throws a message naming the guest and host versions; a newer-than-host guest that
+slips past the model check still fails at install with the same hint.
+
+**Where per-version IPSWs come from:** Apple's `mesu`/`gdmf` feeds (look for the `VirtualMac2,1`
+model), or tooling like `ipsw.me`, the `ipsw` CLI, or `mist-cli`. The installed version + build are
+recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" in Settings.
+
+> **No macOS 27 SDK or deployment-target bump is needed** to install/run a 27 guest — the stable
+> `VZMacOSRestoreImage`/`VZMacOSInstaller`/`VZVirtualMachine` API (macOS 12→27) is version-agnostic and
+> `Virtualization.framework` is resolved at runtime from the host. The package stays at `.macOS(26)`.
+> macOS 27 does add *opt-in* APIs — notably **`VZMacGuestProvisioningOptions`** (declarative first-boot
+> that injects the account and enables auto-login + SSH, potentially retiring the manual Setup-Assistant
+> + kcpassword provisioning for 27 guests), plus DiskImageKit and USB pass-through — but these require
+> the macOS 27 SDK + `if #available(macOS 27, *)` and are beta-rough, so they're future work, not wired
+> in yet.
 
 ---
 
@@ -502,10 +545,21 @@ the framebuffer**. Screenshots show the **desktop and Dock**, but application wi
 or drive its UI). This is a guest-side rendering defect, not a Nucleic issue, and there is no known
 workaround on Tahoe.
 
-**Recommendation:** for computer-use / app-debugging work, build the base from a **macOS 15 (Sequoia)**
-restore image until the bug is fixed. Supply a Sequoia `.ipsw` via `MacVMSettings.restoreImagePath`
-(§9) so `buildBaseImage` installs Sequoia instead of fetching the latest (Tahoe) image. Headless
-`mac_vm_exec` work is unaffected by the bug; only the on-screen computer-use path needs Sequoia.
+**Status by guest version:** **macOS 26 (Tahoe) — broken** (app windows uncapturable). **macOS 15
+(Sequoia) — safe** (the bug is Tahoe-specific). **macOS 27 — unverified**: no source yet confirms
+whether 27 fixes it, and 27 introduces a *separate* reported display-resize regression
+(`automaticallyReconfiguresDisplay` ignored), so **test #912 on a real 27 guest before relying on it**.
+
+**Recommendation:** for computer-use / app-debugging work today, build the base from a **macOS 15
+(Sequoia)** restore image (pin it via `MacVMSettings.restoreImagePath` or `restoreImageURL` — §4.4)
+rather than the latest (Tahoe) image. Re-evaluate macOS 27 for computer-use once it's tested. Headless
+`mac_vm_exec` work is unaffected by the bug — it needs no framebuffer — so any guest version (incl. 26
+and, on a 27 host, 27) is fine there; only the on-screen computer-use path is version-sensitive.
+
+Also note a macOS 26.1+ TCC change: Screen Recording is evaluated against the *responsible* process and
+increasingly expects a real **app bundle**, so a bare CLI wrapped/exec'd through another binary may not
+inherit the grant. Nucleic runs `screencapture` directly under `launchctl asuser` (so *it* is the
+responsible process), which is the supported shape — but keep this in mind if you customize the path.
 
 ---
 

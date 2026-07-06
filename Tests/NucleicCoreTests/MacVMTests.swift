@@ -130,6 +130,32 @@ import Testing
         #expect(renamed.env == ["K": "V"])
     }
 
+    // MARK: - Restore image versioning
+
+    @Test func restoreCacheNameTracksImageIdentity() {
+        // The IPSW filename encodes the macOS version/build, so it IS the cache key — different
+        // versions land in different files (the fix that lets the fetch path move up to macOS 27).
+        let v26 = URL(string: "https://updates.cdn-apple.com/x/UniversalMac_26.0_25A123_Restore.ipsw")!
+        let v27 = URL(string: "https://updates.cdn-apple.com/y/UniversalMac_27.0_26A456_Restore.ipsw")!
+        #expect(MacVMEngine.restoreCacheName(for: v26) == "UniversalMac_26.0_25A123_Restore.ipsw")
+        #expect(MacVMEngine.restoreCacheName(for: v27) == "UniversalMac_27.0_26A456_Restore.ipsw")
+        #expect(MacVMEngine.restoreCacheName(for: v26) != MacVMEngine.restoreCacheName(for: v27))
+    }
+
+    @Test func restoreCacheNameAppendsIpswWhenMissing() {
+        let noExt = URL(string: "https://example.com/downloads/some-restore")!
+        #expect(MacVMEngine.restoreCacheName(for: noExt).hasSuffix(".ipsw"))
+    }
+
+    @Test func restoreImageURLSettingReads() async throws {
+        let suite = UserDefaults(suiteName: "macvm-url-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.restoreImageURL == nil)
+            suite.set("https://example.com/UniversalMac_27.0.ipsw", forKey: MacVMSettings.restoreImageURLKey)
+            #expect(MacVMSettings.restoreImageURL == "https://example.com/UniversalMac_27.0.ipsw")
+        }
+    }
+
     // MARK: - Capability
 
     @Test func supportedIffNoUnsupportedReason() {

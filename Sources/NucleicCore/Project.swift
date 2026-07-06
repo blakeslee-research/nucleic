@@ -547,7 +547,15 @@ public enum MacVMSettings {
 
     /// Optional path to a local macOS restore `.ipsw`. Empty → the engine fetches
     /// `VZMacOSRestoreImage.latestSupported` over the network (~14 GB) the first time it builds a base.
+    /// The `.ipsw` you supply pins the guest macOS version (e.g. a macOS 26 or 27 restore image).
     public static let restoreImagePathKey = "nucleic.macvm.restoreImagePath"
+
+    /// Optional **remote** `.ipsw` URL to pin a specific guest macOS version without pre-downloading it
+    /// by hand — e.g. a macOS 27 (or 26, or 15) UniversalMac restore image. The engine downloads it,
+    /// caches it keyed by filename (so switching versions doesn't collide), and installs from it.
+    /// Takes precedence over `latestSupported` but not over an explicit local `restoreImagePath`. Empty
+    /// → use `latestSupported` (the newest the host can run; see docs/MACOS_VM.md §guest versions).
+    public static let restoreImageURLKey = "nucleic.macvm.restoreImageURL"
 
     /// Per-session guest resource ceilings. Applied to the cloned VM at boot; `0`/unset → the defaults.
     public static let vmCPUsKey = "nucleic.macvm.cpus"
@@ -593,6 +601,13 @@ public enum MacVMSettings {
     /// Configured local restore-image path, or `nil`/empty when unset.
     public static var restoreImagePath: String? {
         let v = (defaults.string(forKey: restoreImagePathKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
+    /// Configured remote restore-image `.ipsw` URL (version pin), or `nil`/empty when unset.
+    public static var restoreImageURL: String? {
+        let v = (defaults.string(forKey: restoreImageURLKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
     }
