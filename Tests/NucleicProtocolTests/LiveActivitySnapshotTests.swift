@@ -76,6 +76,25 @@ import Testing
         #expect(grok?.lines.first?.kind == "provisioning")
     }
 
+    @Test func attentionSignatureIgnoresChurnButCatchesStatus() throws {
+        // Same session running, only the diff churn ticks up (a mid-turn transcript edit) — the
+        // signature must be unchanged so no Live Activity push fires.
+        let a = try #require(LiveActivitySnapshot.build(from: [
+            summary("run", status: .running, diff: DiffStat(filesChanged: 1, added: 3, removed: 0)),
+        ]))
+        let b = try #require(LiveActivitySnapshot.build(from: [
+            summary("run", status: .running, diff: DiffStat(filesChanged: 9, added: 99, removed: 42)),
+        ]))
+        #expect(a != b)                                        // the churn *did* change the snapshot…
+        #expect(a.attentionSignature == b.attentionSignature)  // …but not the push-worthy signature
+
+        // A real status change (running → needs approval) must flip the signature.
+        let c = try #require(LiveActivitySnapshot.build(from: [
+            summary("run", status: .awaitingApproval, approvals: 1),
+        ]))
+        #expect(a.attentionSignature != c.attentionSignature)
+    }
+
     @Test func registerCapabilityRoundTrips() throws {
         // The new ClientMsg cases + capability bit survive a CBOR round-trip.
         let reg = ClientMsg.registerLiveActivity("deadbeef", "activity-1")
