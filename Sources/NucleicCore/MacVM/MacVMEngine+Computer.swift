@@ -137,7 +137,7 @@ extension MacVMEngine {
                 + "macOS 15 base image for computer-use; see docs/MACOS_VM.md).")
     }
 
-    private func screenSummary(for action: String) -> String {
+    func screenSummary(for action: String) -> String {
         action == "screenshot" ? "Screenshot of the macOS VM screen." : "Did '\(action)'; here's the screen now."
     }
 
