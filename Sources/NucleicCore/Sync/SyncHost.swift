@@ -188,15 +188,17 @@ public actor SyncHost {
         guard let pushRelay, !liveActivityTokens.isEmpty else { return }
         let snapshot = LiveActivitySnapshot.build(from: await bridge.sessionSummaries())
         for (deviceID, token) in liveActivityTokens {
+            let topic = deviceTopics[deviceID]
             if let snapshot {
                 guard lastLiveActivity[deviceID] != snapshot else { continue }
                 lastLiveActivity[deviceID] = snapshot
-                await pushRelay.updateLiveActivity(deviceID: deviceID, token: token, snapshot: snapshot)
+                await pushRelay.updateLiveActivity(
+                    deviceID: deviceID, token: token, topic: topic, snapshot: snapshot)
             } else {
                 // Nothing running or waiting → end the glance, but only once.
                 guard lastLiveActivity[deviceID] != nil else { continue }
                 lastLiveActivity[deviceID] = nil
-                await pushRelay.endLiveActivity(deviceID: deviceID, token: token)
+                await pushRelay.endLiveActivity(deviceID: deviceID, token: token, topic: topic)
             }
         }
     }
