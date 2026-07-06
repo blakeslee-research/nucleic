@@ -180,7 +180,7 @@ EOF
 # additions MUST live in /etc/zshenv or the engine won't find node/npm/python/xcodebuild. This is the
 # single most load-bearing step in provisioning — get it wrong and remote builds fail with "command
 # not found" despite the tools being installed.
-echo "▸ [5/6] Appending toolchain PATH to /etc/zshenv (for non-login SSH shells) …"
+echo "▸ [5/8] Appending toolchain PATH to /etc/zshenv (for non-login SSH shells) …"
 BREW_PREFIX="$("$BREW" --prefix)"                       # /opt/homebrew (arm64) or /usr/local
 ZSHENV=/etc/zshenv
 MARKER="# >>> nucleic macvm toolchain PATH >>>"
