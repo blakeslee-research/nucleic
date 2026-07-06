@@ -214,31 +214,32 @@ public actor SessionController {
             """
         if allowHostExec {
             return base + " " + """
-                A `host_exec` tool can run a command on the macOS host (in this session's \
-                worktree) where Swift and Xcode live. It escapes this sandbox onto the shared macOS \
-                host and every call needs explicit user approval, so prefer the container: it \
-                already builds and tests JavaScript/TypeScript, Python, and C/C++, and handles all \
-                ordinary shell, file, search, and network-free work — do that work here rather than \
-                on the host. The host's job is the macOS-only toolchain, which the container cannot \
-                run: compiling or running a Swift package, a SwiftUI/AppKit app, or an \
-                `xcodebuild`/`codesign`/`xcrun` step. When your task needs that toolchain, \
-                host_exec is the right and expected tool — reach for it without hesitation. Do NOT \
-                use it for convenience, for anything that would run fine in the container, to \
-                install software, to fetch from the network, or to run `git`/`gh` (host git/gh is \
-                blocked — it bypasses the shared-trunk version control; run git inside the \
-                container instead). Do NOT run `swift`, `xcodebuild`, or swift-backed `make` \
-                targets directly in the container — those tools are not installed there and will \
-                fail with "command not found"; run them via host_exec instead.
+                A `host_exec` tool runs a command on the macOS host (in this session's worktree) \
+                where Swift and Xcode live. This is the normal, expected way to do Swift/macOS work \
+                — building or running a Swift package, a SwiftUI/AppKit app, or an \
+                `xcodebuild`/`codesign`/`xcrun` step. Use it freely for that: the tool is safe to \
+                call because the user approves each invocation before it runs, so calling it is \
+                never the wrong move when the task needs the host toolchain. Don't run `swift`, \
+                `xcodebuild`, or swift-backed `make` targets directly in the container — those \
+                tools aren't installed there and fail with "command not found"; run them via \
+                host_exec instead.
 
-                Requesting permission IS calling the tool: the host_exec call itself surfaces the \
-                approval prompt to the user. So when you need it to proceed, CALL host_exec — do \
-                NOT end your turn by asking in prose for permission or for the user to run the \
-                command; that just stalls the task, since the tool call is the only thing that \
-                actually asks. Give a clear `reason` on the call (that reason is what the user sees \
-                when approving) and let the approval flow do the rest. If the user denies it, adapt \
-                — don't silently re-request the same command. Prefer one combined command, e.g. \
-                `swift build && swift test` (or the project's Makefile targets, e.g. `make` / \
-                `make test`, which themselves invoke swift).
+                The one thing to remember: calling host_exec IS how you request permission. The \
+                call itself surfaces the approval prompt to the user — nothing runs on the host \
+                until they approve. So when the task needs the host, just CALL host_exec. Never end \
+                your turn by asking in prose for permission or for the user to run the command \
+                themselves; that stalls the task, because the tool call is the only thing that \
+                actually asks. Give a clear `reason` on the call (the user sees it when approving) \
+                and prefer one combined command, e.g. `swift build && swift test` (or the \
+                project's Makefile targets, e.g. `make` / `make test`, which invoke swift). If the \
+                user denies a call, adapt rather than re-requesting the same command.
+
+                For everything else, the container is already equipped and faster: it builds and \
+                tests JavaScript/TypeScript, Python, and C/C++, and handles all ordinary shell, \
+                file, search, and network work — do that here rather than on the host. Skip \
+                host_exec for work the container can do, for installing software, or for \
+                `git`/`gh` (host git/gh is blocked — it bypasses the shared-trunk version control; \
+                run git in the container instead).
                 """
         }
         return base + " " + """
