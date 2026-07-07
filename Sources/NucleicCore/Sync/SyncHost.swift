@@ -320,9 +320,10 @@ public actor SyncHost {
         }
 
         // Push-to-start (iOS 17.2+) for phones that gave us a push-to-start token. Only relevant for
-        // phones whose app isn't currently connected: a connected phone creates and registers the
-        // activity itself over the sync socket (the normal local path), so push-starting it would
-        // just risk a duplicate glance.
+        // phones that won't create the glance themselves: a *foreground* phone creates and registers
+        // the activity over the sync socket (the normal local path), so push-starting it would just
+        // risk a duplicate glance. A *backgrounded* or disconnected phone can't self-create, so it
+        // needs the push-to-start — even if its socket is briefly still alive after it suspended.
         guard !pushToStartTokens.isEmpty else { return }
         let connected = await connectedDeviceIDs()
 
@@ -332,10 +333,16 @@ public actor SyncHost {
         if let snapshot {
             let hostName = await bridge.hostInfo.hostName
             for (deviceID, token) in pushToStartTokens {
+                // A phone self-creates its glance only while foreground; a backgrounded (or suspended)
+                // one can't, even if its socket lingers. Trust the reported foreground flag, falling
+                // back to raw connectivity for a client that predates `setForeground` (unknown ⇒ a
+                // connected phone is assumed to self-create, the prior behavior). ANDed with
+                // `connected` so a stale flag can't mark a disconnected phone as self-creating.
+                let selfCreating = connected.contains(deviceID) && (deviceForeground[deviceID] ?? true)
                 // Skip devices that already have a live activity to update, ones already started (a
-                // second `start` push stacks a duplicate glance), and connected ones (they self-create).
+                // second `start` push stacks a duplicate glance), and ones that self-create.
                 guard liveActivityTokens[deviceID] == nil, !pushStarted.contains(deviceID),
-                      !connected.contains(deviceID) else { continue }
+                      !selfCreating else { continue }
                 pushStarted.insert(deviceID)
                 // Seed the dedup state so the first *update* push (once the activity's token arrives)
                 // is a no-op unless the glance actually moved on since this start.
