@@ -1230,6 +1230,27 @@ private struct AgentsSettingsTab: View {
     }
 }
 
+/// Usage: the subscription-limit gauges from the home dashboard, gathered into Settings so
+/// they're checkable without leaving the panel. Claude is live — the same `QuotaCard` the home
+/// view shows, reading `AppStore.subscriptionUsage`. Codex is a placeholder (`CodexUsageCard`)
+/// until its usage backend is wired up. Not a `Form`: the panes shows the dashboard cards
+/// verbatim so the two views stay identical.
+private struct UsageSettingsTab: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("The same account-wide subscription limits shown on the home dashboard.")
+                    .settingsCaption()
+
+                QuotaCard(title: "Claude")
+                CodexUsageCard()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
+    }
+}
+
 /// Apple Intelligence model choice (used for summaries and auto-named chats), the
 /// AI tool-call summarization options that depend on it, and its live availability
 /// status. Summarization preferences sync to `AppStore` via `pushDefaults()`.
