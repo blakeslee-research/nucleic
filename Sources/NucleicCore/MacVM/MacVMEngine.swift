@@ -397,6 +397,34 @@ public actor MacVMEngine {
             cpuPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: entry.memoryCeilingBytes)
     }
 
+    // MARK: - Host-side computer-use surface (SIP-free framebuffer capture + HID injection)
+
+    /// Whether `name` has a bound host-side surface — a computer-use VM booted with the app's surface
+    /// injected. When true, the computer-use dispatch drives it host-side (no in-guest agent/TCC/SIP).
+    func hasComputerSurface(_ name: String) -> Bool {
+        surfaceHost != nil && (live[name]?.computerUse ?? false)
+    }
+
+    /// Host-side framebuffer capture (JPEG base64, 1920×1200) for a computer-use VM, or `nil`.
+    func captureSurfaceBase64(name: String) async -> String? {
+        guard hasComputerSurface(name), let data = await surfaceHost?.capture(name: name) else {
+            return nil
+        }
+        return data.base64EncodedString()
+    }
+
+    /// Inject one host-side input action into a computer-use VM (no-op without a surface).
+    func sendSurfaceInput(name: String, _ input: MacVMSurfaceInput) async {
+        guard hasComputerSurface(name) else { return }
+        await surfaceHost?.send(name: name, input)
+    }
+
+    /// Host-tracked pointer position for a computer-use VM (we synthesize the moves).
+    func surfaceCursor(name: String) async -> Point? {
+        guard hasComputerSurface(name) else { return nil }
+        return await surfaceHost?.cursorPosition(name: name)
+    }
+
     /// Current GUI framebuffer of the named guest as a base64 JPEG, for the live **VM monitor** panel.
     /// Reuses the computer-use `screenshot` path — the native in-guest agent's ScreenCaptureKit capture
     /// when present, else SSH `screencapture` in the console user's Aqua session — but with no lifecycle
