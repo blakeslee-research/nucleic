@@ -177,6 +177,11 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// As ``hostExecSessionGranted``, for `mac_vm_exec` — set when the user picks "Allow for this
     /// session" on a macOS-VM prompt, so further in-VM commands run without re-prompting.
     private var macVMExecSessionGranted = false
+    /// Whether this session opted into computer use (`run.allowMacVMComputer`). Drives whether the
+    /// session's VM boots **computer-use-capable** (main queue + a host-side surface for SIP-free
+    /// capture/input) — set for BOTH the exec and computer specs so the VM boots consistently
+    /// regardless of which tool touches it first.
+    private var macVMComputerAllowed = false
     /// Name of the macOS VM the current session booted for `mac_vm_exec` (for the `finished` callback).
     private var activeMacVMName: String?
     public private(set) var backendSessionID: String?
