@@ -153,6 +153,17 @@ public actor MacVMManager {
         await engine.baseBundleRootPath()
     }
 
+    /// Claim the base for an exclusive Recovery boot; returns the base path. Throws if the base is
+    /// busy (building/Recovery) or missing. Pair with ``endBaseRecovery()`` when the window closes.
+    public func beginBaseRecovery() async throws -> String {
+        try await engine.beginBaseRecovery()
+    }
+
+    /// Release the base after the Recovery window's VM has powered off.
+    public func endBaseRecovery() async {
+        await engine.endBaseRecovery()
+    }
+
     /// Inject the app-layer host-side computer-use surface (VZVirtualMachineView capture + HID). Called
     /// once at startup; without it, computer use falls back to the SSH path.
     public func setSurfaceHost(_ host: any MacVMSurfaceHost) async {
