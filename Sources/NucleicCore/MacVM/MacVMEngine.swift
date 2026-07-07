@@ -505,7 +505,7 @@ public actor MacVMEngine {
 
     /// Poll the vmnet NAT DHCP lease file for `mac`'s address, then wait until sshd answers. Bounded so
     /// a guest that never comes up fails cleanly rather than hanging a turn.
-    private func awaitGuestReady(mac: String, user: String) async throws -> String {
+    func awaitGuestReady(mac: String, user: String) async throws -> String {
         let deadline = Date().addingTimeInterval(240)  // first boot: login window + launchd + sshd
         var ip: String?
         while Date() < deadline {
