@@ -890,9 +890,17 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
 
         // "Allow for this session" only ever blankets genuine host-only builds. An ambiguous
-        // command (make, bash -c "…", a bare script path) can't be shown to need the host, so it
-        // ALWAYS re-prompts — a prior session grant can never wave it through unseen.
-        let forceFreshPrompt = (decision == .ambiguous)
+        // command (make, bash -c "…", a bare script path) can't be shown to need the host, and a
+        // read-only inspection command — where a `-exec`/`-o`/`!cmd` escape could hide inside an
+        // otherwise-benign tool — is shown in full each time too; both ALWAYS re-prompt, so a prior
+        // session grant can never wave either through unseen.
+        let forceFreshPrompt: Bool
+        switch decision {
+        case .ambiguous, .readOnly:
+            forceFreshPrompt = true
+        case .hostOnly, .containerRunnable, .secretFileBlocked:
+            forceFreshPrompt = false
+        }
 
         if forceFreshPrompt || !hostExecSessionGranted {
             let request = ApprovalRequest(
