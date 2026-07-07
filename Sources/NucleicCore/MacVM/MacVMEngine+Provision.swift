@@ -195,13 +195,17 @@ extension MacVMEngine {
         let pq = Self.shQuote(password)
 
         // 1. Prime passwordless sudo so the multi-minute brew/toolchain install can't stall on a
-        //    sudo-timestamp expiry (and the script's non-interactive `sudo` never needs a tty).
+        //    sudo-timestamp expiry (and the script's non-interactive `sudo` never needs a tty). Ensure
+        //    /etc/sudoers actually includes sudoers.d first (guarded, idempotent) so the drop-in is
+        //    honored, then write it.
+        let primeInner =
+            "grep -q 'includedir /private/etc/sudoers.d' /etc/sudoers || "
+            + "printf '%s\\n' '@includedir /private/etc/sudoers.d' >> /etc/sudoers; "
+            + "printf '%s\\n' '\(user) ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/nucleic-provision; "
+            + "chmod 0440 /etc/sudoers.d/nucleic-provision"
         _ = await runKeySSH(
             ip: ip, user: user,
-            command: "printf '%s\\n' \(pq) | sudo -S sh -c "
-                + Self.shQuote(
-                    "printf '%s\\n' '\(user) ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/nucleic-provision"
-                        + " && chmod 0440 /etc/sudoers.d/nucleic-provision"))
+            command: "printf '%s\\n' \(pq) | sudo -S sh -c \(Self.shQuote(primeInner))")
 
         // 2. Run the provisioner unattended. Phase 7 skips the computer-use TCC writes when SIP is on.
         baseProgress = MacVMBaseProgress(
