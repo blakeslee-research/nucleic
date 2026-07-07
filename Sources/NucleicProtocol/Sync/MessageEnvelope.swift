@@ -89,6 +89,14 @@ public enum ClientMsg: Sendable, Equatable {
     /// does and survives app termination. Read-only (scope ≥ view) and same gating as
     /// `registerLiveActivity` — send only when the host advertised `WireCapabilities.canPushLiveActivity`.
     case registerPushToStartToken(String)
+    /// Report whether this device's app is currently **foreground** (`true`) or backgrounded
+    /// (`false`). The host uses it to pick the Live Activity path (UX_IOS §5.3): a foreground phone
+    /// creates the glance itself over the socket, so the host defers; a backgrounded phone can't
+    /// reliably start one — even while its socket lingers — so the host push-to-starts it instead.
+    /// Sent on connect and on every foreground/background transition. Read-only (scope ≥ view). Send
+    /// only when the host advertised `WireCapabilities.canReceiveForegroundState`; an older host
+    /// throws on the unknown tag.
+    case setForeground(Bool)
 
     /// Ask a connected Mac to open a pairing window and hand back its join code so the phone can
     /// display it — the "add a device to this mesh" button. The host answers with
