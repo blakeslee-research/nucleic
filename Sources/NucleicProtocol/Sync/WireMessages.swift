@@ -392,6 +392,15 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     /// the host sidebar. (Optional so summaries from a host that predates the field decode
     /// as "not a question".)
     public let pendingQuestionCount: Int?
+    /// The id of this session's single most-urgent pending approval (its oldest), so a remote surface
+    /// that resolves an approval without opening the transcript — the aggregate Live Activity's inline
+    /// Allow/Deny — knows which one to act on. Just the id, never the tool input: the glance stays
+    /// content-free. `nil` when nothing's pending (or a host that predates the field).
+    public let firstApprovalID: ApprovalID?
+    /// Whether that approval is high-risk (destructive / network / host-exec). A surface hides inline
+    /// Allow for a high-risk request and offers only Deny / open-the-app (§3.3). `nil` when there's
+    /// none, or unknown (a host that predates the field) — treated as "no inline Allow".
+    public let firstApprovalIsHighRisk: Bool?
     public let favorite: Bool
     public let archived: Bool
     /// A follow-up the user submitted while the agent was mid-turn, held to send the moment
@@ -437,6 +446,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         status: SessionStatus, disposition: TurnDisposition? = nil, title: String, branch: String,
         lastSeq: UInt64, diffStat: DiffStat?, pendingApprovalCount: Int = 0,
         pendingQuestionCount: Int? = nil,
+        firstApprovalID: ApprovalID? = nil, firstApprovalIsHighRisk: Bool? = nil,
         favorite: Bool = false, archived: Bool = false, queuedMessage: String? = nil,
         queuedMessages: [QueuedMessage] = [],
         model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
@@ -456,6 +466,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.diffStat = diffStat
         self.pendingApprovalCount = pendingApprovalCount
         self.pendingQuestionCount = pendingQuestionCount
+        self.firstApprovalID = firstApprovalID
+        self.firstApprovalIsHighRisk = firstApprovalIsHighRisk
         self.favorite = favorite
         self.archived = archived
         self.queuedMessage = queuedMessage
@@ -474,7 +486,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case sessionID, projectID, projectName, backend, status, disposition, title, branch
-        case lastSeq, diffStat, pendingApprovalCount, pendingQuestionCount, favorite, archived, queuedMessage
+        case lastSeq, diffStat, pendingApprovalCount, pendingQuestionCount
+        case firstApprovalID, firstApprovalIsHighRisk, favorite, archived, queuedMessage
         case queuedMessages
         case model, effort, auto, autoShip, shipBranch, contextInputTokens, updatedAt
         case lastUserMessageAt
@@ -495,6 +508,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.diffStat = try c.decodeIfPresent(DiffStat.self, forKey: .diffStat)
         self.pendingApprovalCount = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalCount) ?? 0
         self.pendingQuestionCount = try c.decodeIfPresent(Int.self, forKey: .pendingQuestionCount)
+        self.firstApprovalID = try c.decodeIfPresent(ApprovalID.self, forKey: .firstApprovalID)
+        self.firstApprovalIsHighRisk = try c.decodeIfPresent(Bool.self, forKey: .firstApprovalIsHighRisk)
         self.favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         self.archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         self.queuedMessage = try c.decodeIfPresent(String.self, forKey: .queuedMessage)

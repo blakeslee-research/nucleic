@@ -132,6 +132,25 @@ interface StartAttributes {
   attributes: unknown;
 }
 
+/** The localized `alert` an *alerting* Live Activity update carries so the glance itself makes the
+ * sound + haptic when a session newly needs the user — the host sends this in place of a separate
+ * push (the approval wake tickle) or an on-device banner for a phone that already has a Live Activity
+ * on screen, so an active session shows one surface (the glance), not "a Live Activity *and* a second
+ * notification" (UX_IOS §5.1/§5.3). `kind` picks the wording: an `approval` waits for a decision (its
+ * inline Allow/Deny live on the glance), an `input` waits for the user's next prompt. Reuses the
+ * on-device loc-keys so the wording stays in lockstep and content-free — the phone localizes it; the
+ * real approval is still pulled over the encrypted channel. `sound` drives the audio/haptic on iPhone
+ * (where the glance updates in place — the title/body only surface on Apple Watch, so no separate
+ * banner competes with the glance). */
+function liveActivityAlert(kind: string): Record<string, unknown> {
+  const input = kind === "input";
+  return {
+    title: { "loc-key": input ? "input.title" : "approval.title" },
+    body: { "loc-key": input ? "input.pending" : "approval.pending" },
+    sound: "default",
+  };
+}
+
 /** A Live Activity start/update/end push (UX_IOS §5.3). Unlike the wake tickle these carry the
  * aggregate glance (`content-state`) so the phone's lock screen stays fresh while backgrounded —
  * the relay therefore sees it, so the host only pushes non-sensitive session counts/titles here.
@@ -142,12 +161,18 @@ interface StartAttributes {
  *
  * An `end` normally dismisses at once. But an `end` that *carries* a content-state is a "Done"
  * flash: iOS shows that final glance until a future `dismissal-date`, so a completed run reads as
- * finished for a beat before it clears rather than vanishing the instant it ends. */
+ * finished for a beat before it clears rather than vanishing the instant it ends.
+ *
+ * `alert` (`"approval"` | `"input"`) makes an `update` sound/vibrate through the glance (a session
+ * newly needs the user while the phone was away) so the host can skip the redundant wake tickle /
+ * banner. Only an `update` alerts — a `start` brings a cold glance up (its tickle still fires) and an
+ * `end` never alerts. */
 export function liveActivityPayload(
   event: string,
   contentState: unknown | null,
   now = Date.now(),
   start: StartAttributes | null = null,
+  alert: string | null = null,
 ): Record<string, unknown> {
   const ts = Math.floor(now / 1000);
   const kind = event === "end" ? "end" : event === "start" ? "start" : "update";
@@ -162,6 +187,8 @@ export function liveActivityPayload(
       aps["attributes-type"] = start.type;
       aps["attributes"] = start.attributes;
     }
+    // An alerting update carries the sound/haptic itself, replacing the separate push/banner.
+    if (kind === "update" && alert) aps["alert"] = liveActivityAlert(alert);
   }
   return { aps };
 }

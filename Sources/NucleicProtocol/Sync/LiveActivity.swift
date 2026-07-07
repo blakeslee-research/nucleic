@@ -20,10 +20,19 @@ public struct LiveActivitySnapshot: Sendable, Codable, Equatable {
         public let backend: String
         public let kind: String
         public let detail: String
+        /// The session's single most-urgent pending approval, when it's blocked on one — the id the
+        /// glance's inline Allow/Deny resolve. Mirrors the phone's `SessionLine.approvalID`; the JSON
+        /// keys MUST match so a pushed content-state decodes there. `nil` (omitted) when the session
+        /// isn't awaiting approval, so a plain row falls back to a deep-link tap exactly as before.
+        public let approvalID: String?
+        /// Whether that approval is high-risk — the glance then hides inline Allow (§3.3). `nil` when
+        /// there's no inline approval.
+        public let approvalIsHighRisk: Bool?
 
         public init(
             id: String, title: String, project: String,
-            backend: String, kind: String, detail: String
+            backend: String, kind: String, detail: String,
+            approvalID: String? = nil, approvalIsHighRisk: Bool? = nil
         ) {
             self.id = id
             self.title = title
@@ -31,6 +40,8 @@ public struct LiveActivitySnapshot: Sendable, Codable, Equatable {
             self.backend = backend
             self.kind = kind
             self.detail = detail
+            self.approvalID = approvalID
+            self.approvalIsHighRisk = approvalIsHighRisk
         }
     }
 
@@ -146,13 +157,21 @@ extension LiveActivitySnapshot {
     }
 
     private static func line(for s: SessionSummary) -> Line {
-        Line(
+        // Carry the approval id/risk only for a session awaiting a *tool approval* — the row the
+        // glance renders inline Allow/Deny on. An `AskUserQuestion` block (pendingQuestionCount set)
+        // is excluded: it needs an answer selection the glance can't collect, so it deep-links to the
+        // app's picker card, exactly like the notification path. Other states leave it nil too.
+        let approvalID = (s.status == .awaitingApproval && s.pendingQuestionCount == nil)
+            ? s.firstApprovalID?.rawValue : nil
+        return Line(
             id: s.sessionID.rawValue,
             title: s.title.isEmpty ? s.projectName : s.title,
             project: s.projectName,
             backend: backendTag(s.backend),
             kind: kind(for: s),
-            detail: detail(for: s))
+            detail: detail(for: s),
+            approvalID: approvalID,
+            approvalIsHighRisk: approvalID == nil ? nil : s.firstApprovalIsHighRisk)
     }
 
     private static func kind(for s: SessionSummary) -> String {

@@ -303,7 +303,7 @@ extension SessionStatus {
 }
 
 extension Risk {
-    var isHigh: Bool { self == .destructive || self == .network || self == .hostExec }
+    // `isHigh` now lives on `Risk` in NucleicProtocol so the host and phone share one definition.
     var label: String { self == .hostExec ? "host machine" : rawValue }
     var color: Color {
         switch self {

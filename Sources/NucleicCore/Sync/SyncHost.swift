@@ -281,6 +281,9 @@ public actor SyncHost {
         // baked in by the relay) so the run reads as finished for a beat before it clears — instead
         // of vanishing the instant it ends. Nil ⇒ nothing completed to show ⇒ dismiss immediately.
         let doneGlance = snapshot == nil ? LiveActivitySnapshot.done(from: summaries) : nil
+        // Who's on the socket right now — steers both the alerting-update decision below and the
+        // push-to-start gate further down. Computed once so a single presence read drives both.
+        let connected = await connectedDeviceIDs()
         for (deviceID, token) in liveActivityTokens {
             let topic = deviceTopics[deviceID]
             if let snapshot {
@@ -297,8 +300,22 @@ public actor SyncHost {
                 guard signatureChanged || (previous != snapshot && churnRefreshDue) else { continue }
                 lastLiveActivity[deviceID] = snapshot
                 lastLiveActivityPushAt[deviceID] = Date()
+                // Make the glance *itself* sound/vibrate when a session newly needs the user on an
+                // away phone, so `fanout` can skip the separate wake tickle and the phone posts no
+                // banner — an active session then shows one surface (the glance), not a Live Activity
+                // *and* a second notification. Gated: only when the phone is off the socket (a
+                // connected one gets the in-app banner / its own local glance alert, so its pushed
+                // update stays silent), only when attention actually *rose* (churn, resolutions,
+                // finishes stay silent), and — implicitly — only for a phone with a Live Activity to
+                // alert through (this loop is over its tokens). An approval (its Allow/Deny live on the
+                // glance) outranks a needs-input for the wording.
+                let alert: PushRelayClient.LiveActivityAlert? = connected.contains(deviceID) ? nil
+                    : snapshot.approvalCount > (previous?.approvalCount ?? 0) ? .approval
+                    : snapshot.needsYouCount > (previous?.needsYouCount ?? 0) ? .input
+                    : nil
                 await pushRelay.updateLiveActivity(
-                    deviceID: deviceID, token: token, topic: topic, snapshot: snapshot)
+                    deviceID: deviceID, token: token, topic: topic, snapshot: snapshot,
+                    alert: alert)
             } else {
                 // Nothing running or waiting → end the glance, but only once.
                 guard lastLiveActivity[deviceID] != nil else { continue }
@@ -325,7 +342,6 @@ public actor SyncHost {
         // risk a duplicate glance. A *backgrounded* or disconnected phone can't self-create, so it
         // needs the push-to-start — even if its socket is briefly still alive after it suspended.
         guard !pushToStartTokens.isEmpty else { return }
-        let connected = await connectedDeviceIDs()
 
         // Create the glance over APNs when work exists and the app is closed — so a session starting
         // while the app is closed surfaces on the lock screen without the user opening the app first
@@ -379,7 +395,14 @@ public actor SyncHost {
             let connected = await connectedDeviceIDs()
             for device in await store.all() {
                 guard let token = device.pushToken, !token.isEmpty,
-                      !connected.contains(device.deviceID) else { continue }
+                      !connected.contains(device.deviceID),
+                      // A phone that already has a Live Activity on screen gets an *alerting* glance
+                      // update instead (performLiveActivityPush makes the same broadcast sound/vibrate
+                      // through the glance), so skip the separate tickle for it — no Live Activity
+                      // *and* a second push for one approval. Phones with only a push-to-start token
+                      // (no glance up yet) or no Live Activity at all still get the tickle: there's
+                      // nothing on screen to alert through.
+                      liveActivityTokens[device.deviceID] == nil else { continue }
                 Task { await pushRelay.wake(deviceID: device.deviceID, question: question) }
             }
         }

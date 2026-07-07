@@ -177,6 +177,37 @@ test("liveActivityPayload start carries attributes + type so ActivityKit can cre
   assert.equal(bare.aps.attributes, undefined);
 });
 
+test("liveActivityPayload alerts an update through the glance, never a start/end", () => {
+  // An alerting update carries the localized alert (sound + haptic) so the glance itself is the
+  // notification — the host sends this in place of a separate wake tickle / banner. `approval` and
+  // `input` pick the wording; both make the sound.
+  const approval = liveActivityPayload("update", { needsYouCount: 1, approvalCount: 1 }, T0, null, "approval") as {
+    aps: { alert?: { title?: { "loc-key"?: string }; body?: { "loc-key"?: string }; sound?: string } };
+  };
+  assert.equal(approval.aps.alert?.sound, "default");
+  assert.equal(approval.aps.alert?.body?.["loc-key"], "approval.pending");
+  // Content-free, exactly like the wake tickle it replaces.
+  assert.equal(/transcript|diff|prompt|secret/.test(JSON.stringify(approval)), false);
+
+  const input = liveActivityPayload("update", { needsYouCount: 1 }, T0, null, "input") as {
+    aps: { alert?: { body?: { "loc-key"?: string } } };
+  };
+  assert.equal(input.aps.alert?.body?.["loc-key"], "input.pending");
+
+  // A silent update (default) carries no alert — byte-identical to before.
+  const silent = liveActivityPayload("update", { approvalCount: 1 }, T0) as { aps: { alert?: unknown } };
+  assert.equal(silent.aps.alert, undefined);
+
+  // An alert is ignored for start/end: a start brings a cold glance up (its own tickle fires) and
+  // an end never alerts.
+  const start = liveActivityPayload("start", {}, T0, { type: "T", attributes: {} }, "approval") as {
+    aps: { alert?: unknown };
+  };
+  assert.equal(start.aps.alert, undefined);
+  const end = liveActivityPayload("end", null, T0, null, "approval") as { aps: { alert?: unknown } };
+  assert.equal(end.aps.alert, undefined);
+});
+
 test("sendLiveActivityApns uses the liveactivity push type and topic suffix", async () => {
   const { pem } = await freshKey();
   const cfg: ApnsConfig = {

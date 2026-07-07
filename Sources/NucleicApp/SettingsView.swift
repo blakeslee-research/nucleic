@@ -41,9 +41,13 @@ struct SettingsView: View {
                 sidebarSection(.connectivity)
             }
             // Fixed sidebar width: 1.3× the former 291pt minimum (≈378) — wide enough to
-            // fit every tab name without truncating to "…". Equal min/ideal/max pins the
-            // column so the divider can't be dragged and layout can't rescale it.
-            .navigationSplitViewColumnWidth(min: 378, ideal: 378, max: 378)
+            // fit every tab name without truncating to "…". Equal min/ideal/max sets the
+            // SwiftUI hint; the hard pin (non-draggable divider) is enforced in AppKit via
+            // SidebarColumnController.fixedWidth.
+            .navigationSplitViewColumnWidth(
+                min: SidebarColumnController.fixedWidth,
+                ideal: SidebarColumnController.fixedWidth,
+                max: SidebarColumnController.fixedWidth)
             // Settings should always show its sidebar: drop the manual collapse control, and pin the
             // AppKit split-view item open so a narrow window can't auto-collapse it either.
             .toolbar(removing: .sidebarToggle)
@@ -54,9 +58,9 @@ struct SettingsView: View {
         }
         .navigationSplitViewStyle(.balanced)
         // Fixed overall width so the settings window can't be resized narrow (which is what
-        // drove the sidebar's auto-collapse). 378pt sidebar + ~462pt detail = 840. Height stays
+        // drove the sidebar's auto-collapse). 378pt sidebar + ~382pt detail = 760. Height stays
         // flexible.
-        .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
+        .frame(minWidth: 760, idealWidth: 760, maxWidth: 760, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))

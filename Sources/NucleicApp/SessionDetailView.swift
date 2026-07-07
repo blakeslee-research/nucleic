@@ -61,6 +61,14 @@ struct SessionDetailView: View {
     /// instead of easing/oscillating into place as the initial measurements settle —
     /// the tiny up-and-down jitter on open. Cleared a few frames after the open.
     @State private var transcriptSettling = true
+    /// Live width of the chat column, captured from `body`'s outer VStack. The transcript
+    /// eases its width changes across a horizontal window resize (see the `.animation` in
+    /// `scrollableTranscript`), keyed to its own GeometryReader width. The composer, dividers,
+    /// and approval bars sit outside that reader, so they need the same live width to ease in
+    /// lockstep — otherwise they snap straight to the window edge while the transcript trails
+    /// behind, and the two look horizontally disconnected mid-drag. This mirrors that width so
+    /// `chatColumn` can key an identical animation off it.
+    @State private var columnWidth: CGFloat = 0
     /// Gates the transcript's visibility on open: false from the moment a chat opens until its
     /// transcript has loaded and its eager layout has pinned to the bottom, then flipped true to
     /// reveal it in one shot. The bottom anchor settles over a few layout passes; holding the
@@ -197,7 +205,7 @@ struct SessionDetailView: View {
             Divider()
             transcript
             if let approval = store.openApprovals.first {
-                Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
+                Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
                 Group {
                     if approval.toolName == AskUserQuestion.toolName,
                         let questions = AskUserQuestion.questions(from: approval.input)
@@ -207,11 +215,16 @@ struct SessionDetailView: View {
                         ApprovalBar(request: approval)
                     }
                 }
-                .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
+                .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
             }
-            Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
+            Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
             composer
         }
+        // Mirror the column's live width so the composer/divider/approval column (which live
+        // outside the transcript's GeometryReader) can ease their width in lockstep with the
+        // transcript during a horizontal window resize — keeping them horizontally locked
+        // instead of snapping ahead while the transcript's eased reflow trails behind.
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
         // The summary card auto-expands to show a finished turn's recap (idle, awaiting input)
         // or its live "Working…" progress (running). On a *live* transition within the chat
         // you're already viewing, that expand animates — a nice cue. But on a chat *switch* the
@@ -1251,6 +1264,8 @@ struct SessionDetailView: View {
         case "WebFetch":                             return "Fetching…"
         case "WebSearch":                            return "Searching the web…"
         case "Task":                                 return "Delegating…"
+        case MCPApprovalServer.qualifiedHostExecToolName:
+                                                     return "Running a command on host…"
         default:                                     return "Running \(name)…"
         }
     }
@@ -1449,7 +1464,7 @@ struct SessionDetailView: View {
         .padding(.bottom, 12)
         // Match the transcript's centered column so the input area and its
         // accessories never extend wider than the chat text above them.
-        .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
+        .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
     }
 
     /// A "message queued" pill shown above the composer while a follow-up waits for the current
@@ -2149,10 +2164,17 @@ private extension View {
     /// Constrains a view to the transcript's centered reading column: capped at
     /// `maxWidth`, padded by `inset`, then centered — so the composer, approval
     /// bars, and their dividers line up with the chat text and never run wider.
-    func chatColumn(maxWidth: CGFloat, inset: CGFloat) -> some View {
+    ///
+    /// `resizeWidth` is the live column width; keying an animation to it (with the same curve
+    /// and timing the transcript uses) eases these elements' width changes in lockstep with the
+    /// transcript's prose reflow during a horizontal window resize, so the composer never slides
+    /// ahead of the text above it. `settling` suppresses that easing while the chat is opening,
+    /// matching the transcript so a freshly opened chat snaps into place in one pass.
+    func chatColumn(maxWidth: CGFloat, inset: CGFloat, resizeWidth: CGFloat, settling: Bool) -> some View {
         self
             .frame(maxWidth: maxWidth, alignment: .leading)
             .padding(.horizontal, inset)
             .frame(maxWidth: .infinity)
+            .animation(settling ? nil : .easeOut(duration: 0.2), value: resizeWidth)
     }
 }
