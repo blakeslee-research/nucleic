@@ -508,6 +508,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.diffStat = try c.decodeIfPresent(DiffStat.self, forKey: .diffStat)
         self.pendingApprovalCount = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalCount) ?? 0
         self.pendingQuestionCount = try c.decodeIfPresent(Int.self, forKey: .pendingQuestionCount)
+        self.firstApprovalID = try c.decodeIfPresent(ApprovalID.self, forKey: .firstApprovalID)
+        self.firstApprovalIsHighRisk = try c.decodeIfPresent(Bool.self, forKey: .firstApprovalIsHighRisk)
         self.favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         self.archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         self.queuedMessage = try c.decodeIfPresent(String.self, forKey: .queuedMessage)
