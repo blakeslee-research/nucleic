@@ -1672,6 +1672,13 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.runningVMs()
     }
 
+    /// The current GUI screenshot (base64 JPEG) of a running per-session macOS VM, for the live monitor
+    /// panel. `nil` when the service isn't wired, the VM isn't running, or capture is unavailable.
+    public func captureMacVMScreen(name: String) async -> String? {
+        guard let macVMManager else { return nil }
+        return await macVMManager.captureScreen(name: name)
+    }
+
     /// Kick off the (long, one-time) golden base-image build — install macOS from the restore image
     /// and stamp the bundle. Provisioning the toolchain is a separate, documented step. Progress is
     /// polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
