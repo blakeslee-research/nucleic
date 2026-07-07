@@ -90,9 +90,6 @@ struct RootView: View {
                 // above it. It used to sit here in the VStack, outside the List's scroll.
                 sidebarList
             }
-            // No opaque fill here: like the Settings sidebar, let NavigationSplitView's
-            // built-in sidebar glass material show through. `.scrollContentBackground(.hidden)`
-            // on the list keeps the List from painting over it.
             .background {
                 GeometryReader { proxy in
                     Color.clear
@@ -100,6 +97,16 @@ struct RootView: View {
                         .onChange(of: proxy.size.width) { _, new in sidebarWidth = new }
                 }
             }
+            // Back the column with Safari's sidebar material (see `SidebarGlassBackground`).
+            // NavigationSplitView's built-in Liquid Glass pane mirrors the *detail pane's*
+            // content behind the sidebar, so the BuildBanner's saturated stripe refracted a
+            // smeared tint across the sidebar's top. This explicit backdrop sits between that
+            // mirror layer and the sidebar content: it blurs only what's behind the window
+            // (the desktop — the window is non-opaque, see `WindowTranslucencyConfigurator`),
+            // never in-window content, which is exactly how Safari's sidebar stays neutral
+            // beside vividly-colored page content. Extends through the safe area so the
+            // title-bar region above the list is shielded too.
+            .background { SidebarGlassBackground().ignoresSafeArea() }
             // Sample one recent-row's height (hidden) so the swappable section can cap
             // itself at eight cards regardless of the user's text-size setting.
             .background(alignment: .top) { cardHeightSampler }
@@ -223,6 +230,13 @@ struct RootView: View {
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
         .background { ToolbarGlassKeeper() }
+        // Make the window itself non-opaque so the sidebar's behind-window glass material
+        // samples the desktop, not the window's own content. Without this the main window
+        // stays opaque (the detail pane paints a full-bleed `AppTheme.background`), so the
+        // sidebar material has nothing behind it to blur and renders as a flat/opaque fill
+        // that smears in the adjacent BuildBanner color. The Settings window has no such
+        // opaque fill, which is why its identical sidebar material reads as clear glass.
+        .background { WindowTranslucencyConfigurator() }
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)
@@ -1248,5 +1262,45 @@ extension SessionStatus {
     func label(disposition: TurnDisposition?) -> String {
         if self == .awaitingInput, disposition == .completed { return "Done" }
         return displayName
+    }
+}
+
+/// The sidebar's explicit backdrop — the same glass Safari uses for its sidebar and top
+/// bar: the system `.sidebar` material with *behind-window* blending, which samples only
+/// what's behind the window (the desktop). The split view's own Liquid Glass sidebar pane
+/// samples in-window content too — it mirrors and blurs the detail pane's leading edge
+/// under the column — so the BuildBanner's bright channel stripe smeared a distorted tint
+/// across the sidebar (canary yellow at the top of a canary build). Layered as the column's
+/// background, this material draws over that mirror layer and replaces it with the neutral
+/// desktop blur, while staying visually identical to the built-in sidebar glass everywhere
+/// the detail content is calm.
+private struct SidebarGlassBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+/// Clears the host window's opaque backing so the sidebar's behind-window glass material
+/// blurs the desktop instead of the window's own content. The detail pane keeps its own
+/// opaque `AppTheme.background` fill, so only the material-backed sidebar region turns
+/// translucent — matching the Settings window, which is non-opaque for the same reason.
+private struct WindowTranslucencyConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        // Hop to the next runloop pass so `nsView.window` is resolved (same pattern as
+        // `SidebarColumnConfigurator` / `SettingsWindowConfigurator`). SwiftUI can reset
+        // these on relayout, so reapplying on each update keeps the window non-opaque.
+        DispatchQueue.main.async {
+            guard let window = nsView.window else { return }
+            window.isOpaque = false
+            window.backgroundColor = .clear
+        }
     }
 }
