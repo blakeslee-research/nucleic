@@ -132,6 +132,22 @@ interface StartAttributes {
   attributes: unknown;
 }
 
+/** The localized `alert` an *alerting* Live Activity update carries so the glance itself makes the
+ * sound + haptic when a new approval lands — the host sends this in place of the separate approval
+ * wake tickle for a phone that already has a Live Activity on screen, so an active session shows one
+ * surface (the glance), not "a Live Activity *and* a second push" (UX_IOS §5.1/§5.3). Reuses the
+ * tickle's body loc-key (`approval.pending`) so the wording stays in lockstep and stays content-free
+ * — the phone localizes it; the real approval is still pulled over the encrypted channel. `sound`
+ * drives the audio/haptic on iPhone (where the glance updates in place — the title/body only surface
+ * on Apple Watch, so no separate banner competes with the glance). */
+function liveActivityAlert(): Record<string, unknown> {
+  return {
+    title: { "loc-key": "approval.title" },
+    body: { "loc-key": "approval.pending" },
+    sound: "default",
+  };
+}
+
 /** A Live Activity start/update/end push (UX_IOS §5.3). Unlike the wake tickle these carry the
  * aggregate glance (`content-state`) so the phone's lock screen stays fresh while backgrounded —
  * the relay therefore sees it, so the host only pushes non-sensitive session counts/titles here.
@@ -142,12 +158,17 @@ interface StartAttributes {
  *
  * An `end` normally dismisses at once. But an `end` that *carries* a content-state is a "Done"
  * flash: iOS shows that final glance until a future `dismissal-date`, so a completed run reads as
- * finished for a beat before it clears rather than vanishing the instant it ends. */
+ * finished for a beat before it clears rather than vanishing the instant it ends.
+ *
+ * `alerting` makes an `update` sound/vibrate through the glance (a new approval arrived while the
+ * phone was away) so the host can skip the redundant wake tickle. Only an `update` alerts — a
+ * `start` brings a cold glance up (its tickle still fires) and an `end` never alerts. */
 export function liveActivityPayload(
   event: string,
   contentState: unknown | null,
   now = Date.now(),
   start: StartAttributes | null = null,
+  alerting = false,
 ): Record<string, unknown> {
   const ts = Math.floor(now / 1000);
   const kind = event === "end" ? "end" : event === "start" ? "start" : "update";
@@ -162,6 +183,8 @@ export function liveActivityPayload(
       aps["attributes-type"] = start.type;
       aps["attributes"] = start.attributes;
     }
+    // An alerting update carries the sound/haptic itself, replacing the separate approval push.
+    if (kind === "update" && alerting) aps["alert"] = liveActivityAlert();
   }
   return { aps };
 }
