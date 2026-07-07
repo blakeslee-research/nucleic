@@ -66,12 +66,11 @@ struct BuildInfo {
     }
 }
 
-/// Header strip warning that the window is a non-release build: a red tint for
-/// locally-built / pre-prod copies, canary-yellow for canary, blue for beta, gold for a release candidate. The
-/// leading edge names the channel; the commit hash and an all-caps "EXPERIMENTAL"
-/// badge sit on the trailing
-/// edge. The tint is kept translucent so it reads as a quiet marker rather than
-/// fighting the window background. Renders nothing for a shipping App Store release.
+/// Header strip warning that the window is a non-release build. The strip itself stays
+/// untinted; the channel color rides on the all-caps "EXPERIMENTAL" pill instead — red for
+/// locally-built / pre-prod copies, canary-yellow for canary, blue for beta, gold for a
+/// release candidate. The leading edge names the channel; the commit hash and the pill sit
+/// on the trailing edge. Renders nothing for a shipping App Store release.
 struct BuildBanner: View {
     var info: BuildInfo = .current
 
@@ -89,20 +88,15 @@ struct BuildBanner: View {
                 Text("EXPERIMENTAL")
                     .font(.caption2.weight(.heavy))
                     .tracking(0.9)
+                    .foregroundStyle(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(.white.opacity(0.16), in: .capsule)
+                    .background(style.tint, in: .capsule)
             }
-            .foregroundStyle(.white.opacity(0.92))
+            .foregroundStyle(.primary)
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity)
-            // A plain translucent tint, not its own glass: this strip sits directly
-            // under the window's unified toolbar, whose Liquid Glass samples and blurs it
-            // — so the *toolbar* is the glassy header and this is just its colored
-            // backdrop. Giving the strip its own `glassEffect` drew a bright glass edge on
-            // it; the toolbar's own glass is pinned visible in `RootView` instead.
-            .background(style.tint.opacity(0.5))
             .help(style.tooltip(version: info.version, build: info.buildLabel))
         }
     }
