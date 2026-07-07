@@ -338,7 +338,6 @@ public actor SyncHost {
         // risk a duplicate glance. A *backgrounded* or disconnected phone can't self-create, so it
         // needs the push-to-start — even if its socket is briefly still alive after it suspended.
         guard !pushToStartTokens.isEmpty else { return }
-        let connected = await connectedDeviceIDs()
 
         // Create the glance over APNs when work exists and the app is closed — so a session starting
         // while the app is closed surfaces on the lock screen without the user opening the app first
