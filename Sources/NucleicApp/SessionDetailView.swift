@@ -220,6 +220,11 @@ struct SessionDetailView: View {
             Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
             composer
         }
+        // Mirror the column's live width so the composer/divider/approval column (which live
+        // outside the transcript's GeometryReader) can ease their width in lockstep with the
+        // transcript during a horizontal window resize — keeping them horizontally locked
+        // instead of snapping ahead while the transcript's eased reflow trails behind.
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
         // The summary card auto-expands to show a finished turn's recap (idle, awaiting input)
         // or its live "Working…" progress (running). On a *live* transition within the chat
         // you're already viewing, that expand animates — a nice cue. But on a chat *switch* the
