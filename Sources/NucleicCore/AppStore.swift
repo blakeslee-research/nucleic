@@ -600,6 +600,21 @@ public final class AppStore: ConflictArbiter {
     /// Most recently issued tool-group summary task (one of possibly several per
     /// transcript update); drained by the settle helper alongside the others.
     private var toolGroupTask: Task<Void, Never>?
+    /// Trailing catch-up flush for the open session's display state, scheduled when events
+    /// arrive faster than `openDisplayRefreshInterval` (see `refreshOpenDisplayThrottled`).
+    /// Drained by the settle helper so tests observe the fully-applied transcript.
+    private var openDisplayCatchUpTask: Task<Void, Never>?
+    /// When the most recent display refresh began, driving the throttle window.
+    private var lastOpenDisplayRefreshAt: ContinuousClock.Instant?
+    /// The session whose `runFinished` is awaiting its display flush — carried across a
+    /// coalesced window so the trailing refresh still regenerates the turn summary. Keyed
+    /// by session so a chat switch mid-window can't leak a stale turn-end into the new chat.
+    private var openDisplayPendingTurnEnd: SessionID?
+    /// Minimum spacing between two open-display refreshes during an event burst. One frame
+    /// at ~12 fps: streaming text still reads as live, while a burst of hundreds of events
+    /// (a long tool run, a fat turn replay) collapses into a handful of O(n) passes instead
+    /// of one per event.
+    private static let openDisplayRefreshInterval: Duration = .milliseconds(80)
     /// Bumped whenever any of the tasks above is (re)issued; lets the settle helper
     /// detect work spawned while it was awaiting and loop until none remains.
     private var intelligenceWorkSeq = 0
