@@ -107,6 +107,9 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
     case sshUnavailable(String)
     /// Too many macOS guests are already running (host-resource / configured ceiling).
     case concurrencyLimit(Int)
+    /// The golden base is exclusively in use (a build/provisioning pass or a Recovery session has it
+    /// booted writable), so a new session clone can't be cut from it right now. Transient — retry.
+    case baseBusy(String)
 
     public var description: String {
         switch self {
@@ -119,6 +122,7 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
         case let .startFailed(msg): return "Failed to start the macOS VM: \(msg)"
         case let .sshUnavailable(msg): return "The macOS guest never became reachable: \(msg)"
         case let .concurrencyLimit(n): return "The macOS VM limit (\(n)) is already in use."
+        case let .baseBusy(why): return "The base macOS image is busy: \(why)"
         }
     }
 }
