@@ -294,9 +294,10 @@ public actor SyncHost {
         guard let pushRelay, !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty else { return }
         let summaries = await bridge.sessionSummaries()
         let snapshot = LiveActivitySnapshot.build(from: summaries)
-        // When work just finished, the end push carries a "Done" glance (with a lingered dismissal
-        // baked in by the relay) so the run reads as finished for a beat before it clears — instead
-        // of vanishing the instant it ends. Nil ⇒ nothing completed to show ⇒ dismiss immediately.
+        // When work just finished, the "Done" glance is the finished sessions to *hold* on an away
+        // phone's lock screen until the user opens the app and sees them (below) — so a completed run
+        // reads as finished and stays put, rather than vanishing the instant it ends. Nil ⇒ nothing
+        // completed to show ⇒ nothing to hold.
         let doneGlance = snapshot == nil ? LiveActivitySnapshot.done(from: summaries) : nil
         // Who's on the socket right now — steers both the alerting-update decision below and the
         // push-to-start gate further down. Computed once so a single presence read drives both.
