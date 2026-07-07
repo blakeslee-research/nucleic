@@ -1,5 +1,5 @@
 import AppIntents
-#if canImport(NucleicProtocol)
+#if NUCLEIC_APP
 import NucleicProtocol
 #endif
 
