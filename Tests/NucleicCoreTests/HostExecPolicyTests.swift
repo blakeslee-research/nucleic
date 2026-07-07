@@ -39,7 +39,46 @@ struct HostExecPolicyTests {
         #expect(HostExecPolicy.classify("python3 script.py") == .containerRunnable(program: "python3"))
         #expect(HostExecPolicy.classify("pytest -q") == .containerRunnable(program: "pytest"))
         #expect(HostExecPolicy.classify("cargo build") == .containerRunnable(program: "cargo"))
-        #expect(HostExecPolicy.classify("ls -la /tmp") == .containerRunnable(program: "ls"))
+    }
+
+    // MARK: - read-only inspection: allowed on the host (still approval-gated)
+
+    /// Read-only inspection utilities are permitted on the host — they can look at, but not mutate,
+    /// the machine — so they classify as `readOnly` (allowed) rather than being denied.
+    @Test func readOnlyInspectionToolsAreAllowed() {
+        #expect(HostExecPolicy.classify("ls -la /tmp") == .readOnly(program: "ls"))
+        #expect(HostExecPolicy.classify("cat /etc/hosts") == .readOnly(program: "cat"))
+        #expect(HostExecPolicy.classify("find . -name '*.swift'") == .readOnly(program: "find"))
+        #expect(HostExecPolicy.classify("grep -r TODO Sources") == .readOnly(program: "grep"))
+        #expect(HostExecPolicy.classify("stat Package.swift") == .readOnly(program: "stat"))
+    }
+
+    /// A container toolchain hidden behind a read-only tool still loses: the deny wins over the
+    /// allow, so `cat x | node -` doesn't launder `node` onto the host as "just a cat".
+    @Test func containerToolchainBeatsReadOnly() {
+        #expect(HostExecPolicy.classify("cat x.js | node -") == .containerRunnable(program: "node"))
+    }
+
+    // MARK: - .env secrets: hard-blocked, ahead of everything
+
+    /// Reading a `.env` file is forbidden outright, whatever tool does the reading and wherever the
+    /// file sits — this must win over the read-only allowance and over a host-only pipeline.
+    @Test func readingDotenvIsBlocked() {
+        #expect(HostExecPolicy.classify("cat .env") == .secretFileBlocked)
+        #expect(HostExecPolicy.classify("cat ./config/.env") == .secretFileBlocked)
+        #expect(HostExecPolicy.classify("head /app/.env.local") == .secretFileBlocked)
+        #expect(HostExecPolicy.classify("grep SECRET .env.production") == .secretFileBlocked)
+        // The block outranks a genuine host-only tool in the same pipeline.
+        #expect(HostExecPolicy.classify("cat .env | xcrun foo") == .secretFileBlocked)
+    }
+
+    /// The block keys on the *filename* `.env`, not the mere letters — a longer name that only
+    /// contains "env" (`.environment`, `.envrc`, `foo.env`) is not a `.env` secrets file and is not
+    /// blocked, so the guard doesn't over-reach into unrelated files.
+    @Test func nonDotenvNamesAreNotBlocked() {
+        #expect(HostExecPolicy.classify("cat .environment") == .readOnly(program: "cat"))
+        #expect(HostExecPolicy.classify("cat .envrc") == .readOnly(program: "cat"))
+        #expect(HostExecPolicy.classify("cat foo.env") == .readOnly(program: "cat"))
     }
 
     /// The write-a-script-then-run-it-by-filename shape (the documented git-shield bypass) hits the
