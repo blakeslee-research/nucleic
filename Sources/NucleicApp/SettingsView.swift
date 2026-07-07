@@ -134,6 +134,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
         case .orbital: "network"
+        case .usage: "gauge.with.dots.needle.67percent"
         }
     }
 }
