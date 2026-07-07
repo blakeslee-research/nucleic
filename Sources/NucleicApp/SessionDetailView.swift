@@ -205,7 +205,7 @@ struct SessionDetailView: View {
             Divider()
             transcript
             if let approval = store.openApprovals.first {
-                Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
+                Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
                 Group {
                     if approval.toolName == AskUserQuestion.toolName,
                         let questions = AskUserQuestion.questions(from: approval.input)
