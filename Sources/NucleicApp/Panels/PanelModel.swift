@@ -7,6 +7,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
     case fileExplorer
     case editor
     case terminal
+    case vmMonitor
 
     var id: String { rawValue }
 
@@ -15,6 +16,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .fileExplorer: "Files"
         case .editor: "Editor"
         case .terminal: "Terminal"
+        case .vmMonitor: "VM Monitor"
         }
     }
 
@@ -23,6 +25,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .fileExplorer: "folder"
         case .editor: "square.and.pencil"
         case .terminal: "terminal"
+        case .vmMonitor: "display"
         }
     }
 }
