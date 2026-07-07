@@ -307,8 +307,7 @@ if ProcessInfo.processInfo.environment["NUCLEIC_MACVM_SPIKE_HOSTIO"] == "1" {
     guard MacVMEngine.isSupported else { die(MacVMEngine.unsupportedReason ?? "unsupported") }
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let spike = HostIOSpike()
-    DispatchQueue.main.async { spike.start() }
+    Task { @MainActor in HostIOSpike().start() }
     app.run()
 } else {
     Task {
