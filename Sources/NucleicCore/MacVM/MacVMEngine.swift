@@ -601,8 +601,13 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
     /// Fired (once) when the guest powers itself off or stops with an error.
     private var onStop: (@Sendable () -> Void)? = nil
 
-    init(configuration: VZVirtualMachineConfiguration, label: String) {
-        let q = DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)")
+    init(configuration: VZVirtualMachineConfiguration, label: String, mainQueue: Bool = false) {
+        // Computer-use VMs run on the MAIN queue so a `VZVirtualMachineView` can bind to them (the
+        // view + its VM must share the main thread). Safe: `init` is called from the engine actor,
+        // which never runs on main, so `main.sync` below can't deadlock. Exec-only VMs keep a
+        // dedicated background queue. macOS caps concurrent macOS guests at 2, so main-queue VMs are
+        // not a scalability concern.
+        let q = mainQueue ? DispatchQueue.main : DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)")
         self.queue = q
         self.vm = q.sync { VZVirtualMachine(configuration: configuration, queue: q) }
         super.init()
