@@ -331,7 +331,9 @@ import NucleicProtocol
         s.user("u0", "go")
         s.raw("unknown native payload")
         s.approval("Bash")
-        s.add(.approvalResolved(ApprovalResolved(id: "appr-1", decision: .allow)))
+        s.add(.approvalResolved(ApprovalResolved(
+            id: ApprovalID(rawValue: "appr-1"), decision: .allow(),
+            decidedBy: "user", decidedAt: Date(timeIntervalSince1970: 1_750_000_000))))
         s.error("transient API error")
         s.add(.rateLimit(RateLimit(status: "allowed_warning")))
         s.textFinal("m0", "done anyway")
