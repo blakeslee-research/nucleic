@@ -114,15 +114,24 @@ func cloneBaseForSpike() throws -> MacVMBundle {
 
 /// Drives the host-IO spike on the main thread under an AppKit run loop (VZVirtualMachineView is
 /// main-thread + main-queue-VM only).
-final class HostIOSpike: NSObject, VZVirtualMachineDelegate {
+@MainActor
+final class HostIOSpike {
     let cloneBundle: MacVMBundle
     var vm: VZVirtualMachine!
     var vmView: VZVirtualMachineView!
     var window: NSWindow!
 
-    override init() {
+    init() {
         do { cloneBundle = try cloneBaseForSpike() } catch { die("clone failed: \(error)") }
-        super.init()
+    }
+
+    /// Run `block` on the main actor after `seconds` (Task-based; the NSApplication run loop drives
+    /// the main-actor executor).
+    func after(_ seconds: Double, _ block: @escaping @MainActor () -> Void) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(seconds))
+            block()
+        }
     }
 
     func start() {
