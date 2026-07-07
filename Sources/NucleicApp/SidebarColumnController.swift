@@ -27,7 +27,7 @@ final class FixedDividerSplitView: NSSplitView {
 final class SidebarColumnController {
     /// Fixed sidebar width. Pinned as both the AppKit item's minimum and maximum thickness so
     /// the divider can't be dragged to resize the column.
-    static let fixedWidth: CGFloat = 378
+    static let fixedWidth: CGFloat = 340
 
     private weak var item: NSSplitViewItem?
     private var resizeObserver: NSObjectProtocol?
