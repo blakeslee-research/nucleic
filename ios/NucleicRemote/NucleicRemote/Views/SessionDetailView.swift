@@ -142,7 +142,7 @@ struct SessionDetailView: View {
     private var contextPercent: Int? {
         let events = store.openEvents
         let cache = contextScanCache
-        if cache.count != events.count || cache.lastSeq != events.last?.seq ?? 0 {
+        if cache.count != events.count || cache.lastSeq != (events.last?.seq ?? 0) {
             cache.count = events.count
             cache.lastSeq = events.last?.seq ?? 0
             cache.used = events.reversed().lazy.compactMap { event -> Int? in
