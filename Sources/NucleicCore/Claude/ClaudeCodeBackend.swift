@@ -1085,7 +1085,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
             workdir: "/Volumes/My Shared Files/\(shareName)",
-            sshUser: MacVMSettings.sshUser)
+            sshUser: MacVMSettings.sshUser,
+            computerUse: macVMComputerAllowed)
         do {
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
