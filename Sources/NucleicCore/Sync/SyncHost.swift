@@ -330,12 +330,6 @@ public actor SyncHost {
         }
     }
 
-    /// Pending approvals across every live session — the same aggregate the Live Activity glance
-    /// sums. Zero means no session is blocked on a human, so the wake tickle can be recalled.
-    private func totalPendingApprovals() async -> Int {
-        await bridge.sessionSummaries().reduce(0) { $0 + $1.pendingApprovalCount }
-    }
-
     private func fanout(_ broadcast: HostBroadcast) async {
         for handler in handlers { await handler.deliver(broadcast) }
         // An approval blocks its session on a human — wake paired phones that aren't
@@ -367,6 +361,12 @@ public actor SyncHost {
                 Task { await pushRelay.clear(deviceID: device.deviceID) }
             }
         }
+        // Note: recalling the "waiting for your approval" tickle after a resolution is handled on the
+        // phone, not by a push from here. A connected phone clears the tickle off the `approvalResolved`
+        // broadcast (and reconciles the shared tickle when nothing's left); an away phone clears it on
+        // its next foreground. We deliberately do *not* send a silent background "clear" push: that
+        // relaunches a terminated app, and a background relaunch that reconnects into an empty session
+        // list can tear down a push-started Live Activity before the app re-adopts it.
         // Any change to a session's status, diff, or approvals shifts the aggregate glance —
         // refresh the Live Activity for phones registered for push. Off the fanout path (a
         // network round-trip must not stall broadcast delivery); the drainer coalesces and dedupes.
