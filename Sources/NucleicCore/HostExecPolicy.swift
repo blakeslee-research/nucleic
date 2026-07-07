@@ -33,10 +33,15 @@ public enum HostExecPolicy {
     public enum Decision: Equatable, Sendable {
         /// A macOS-only toolchain command — the one legitimate reason to escape the sandbox.
         case hostOnly
+        /// A read-only inspection utility (`cat`, `find`, `grep`, …) — permitted on the host, since
+        /// it can look at but not mutate the machine. The named program is the recognized utility.
+        case readOnly(program: String)
         /// A command that definitely runs inside the container; the named program is the offender.
         case containerRunnable(program: String)
         /// Can't be shown to need the host — force a fresh human decision rather than block or allow.
         case ambiguous
+        /// The command reads a `.env` secrets file — forbidden outright, no matter what else it does.
+        case secretFileBlocked
     }
 
     /// The macOS-only toolchain: Swift compilation, Xcode build/sign/package, the simulator. These
