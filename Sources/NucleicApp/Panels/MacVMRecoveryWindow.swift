@@ -16,22 +16,27 @@ import Virtualization
 @MainActor
 final class MacVMRecoveryWindowController: NSWindowController, NSWindowDelegate {
     private var vm: VZVirtualMachine?
+    /// Invoked once when the window closes (its VM powered off), so the engine can release the base.
+    private let onClose: () -> Void
     private static var shared: MacVMRecoveryWindowController?
 
     /// Boot the base at `baseRootPath` into recoveryOS and show its window (reuses an open one).
-    static func present(baseRootPath: String) {
+    /// `onClose` fires when the window closes so the caller can release its exclusive base claim.
+    static func present(baseRootPath: String, onClose: @escaping () -> Void) {
         if let existing = shared {
             existing.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            onClose()  // this call didn't open a new session; balance the caller's begin/claim
             return
         }
-        let controller = MacVMRecoveryWindowController(baseRootPath: baseRootPath)
+        let controller = MacVMRecoveryWindowController(baseRootPath: baseRootPath, onClose: onClose)
         shared = controller
         controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private init(baseRootPath: String) {
+    private init(baseRootPath: String, onClose: @escaping () -> Void) {
+        self.onClose = onClose
         let size = NSRect(x: 0, y: 0, width: 1280, height: 800)
         let vzView = VZVirtualMachineView(frame: size)
         vzView.capturesSystemKeys = true
@@ -77,11 +82,16 @@ final class MacVMRecoveryWindowController: NSWindowController, NSWindowDelegate 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     // Power the guest off when the operator closes the window so the base disk is released and the
-    // next `Build base image` (the reentrant re-provision) can boot it cleanly.
+    // next `Build base image` (the reentrant re-provision) can boot it cleanly, then release the
+    // engine's exclusive base claim.
     func windowWillClose(_ notification: Notification) {
-        if let vm, vm.canStop { vm.stop { _ in } }
-        vm = nil
         Self.shared = nil
+        if let vm, vm.canStop {
+            vm.stop { [onClose] _ in onClose() }
+        } else {
+            onClose()
+        }
+        vm = nil
     }
 }
 #endif

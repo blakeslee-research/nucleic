@@ -86,6 +86,25 @@ extension MacVMEngine {
         return bundle.isComplete ? bundle.root.path : nil
     }
 
+    /// Claim the base for an exclusive **Recovery** boot (the app-layer window boots it writable, so
+    /// the engine must know to refuse builds + fresh clones meanwhile). Returns the base path on
+    /// success; throws ``MacVMError/baseBusy(_:)`` if the base is already building or in Recovery, or
+    /// ``MacVMError/baseImageMissing(_:)`` when there's no base to boot. Pair with ``endBaseRecovery()``.
+    public func beginBaseRecovery() throws -> String {
+        guard !baseIsBusy else {
+            throw MacVMError.baseBusy(
+                baseBuilding ? "a base image build is in progress" : "a Recovery session is already open")
+        }
+        guard let path = baseBundleRootPath() else {
+            throw MacVMError.baseImageMissing("no base image has been built yet")
+        }
+        baseRecoveryActive = true
+        return path
+    }
+
+    /// Release the base after a Recovery window closes (its VM powered off), re-allowing builds/clones.
+    public func endBaseRecovery() { baseRecoveryActive = false }
+
     /// Read the base's provisioning status from `bundle.json` (all-false when absent/unreadable).
     func readBaseStatus(_ bundle: MacVMBundle) -> MacVMBaseStatus {
         guard let data = try? Data(contentsOf: bundle.metadataURL),
@@ -282,9 +301,13 @@ extension MacVMEngine {
             throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
         }
         // Serialize base builds: two concurrent ones share the `base.building` temp path and would
-        // delete each other's work-in-progress. The check+set is atomic on the actor (no await between).
-        guard !baseBuilding else {
-            throw MacVMError.installFailed("a base image build is already in progress")
+        // delete each other's work-in-progress; a Recovery session has the base booted writable. The
+        // check+set is atomic on the actor (no await between).
+        guard !baseIsBusy else {
+            throw MacVMError.installFailed(
+                baseRecoveryActive
+                    ? "the base image is open in a Recovery window — close it first"
+                    : "a base image build is already in progress")
         }
         baseBuilding = true
         defer { baseBuilding = false }

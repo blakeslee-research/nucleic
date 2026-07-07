@@ -82,6 +82,14 @@ public actor MacVMEngine {
     /// True while a base-image build is in flight, so a second ``buildBaseImage`` call can't remove the
     /// shared `base.building` temp bundle out from under the running installer. Actor-guarded.
     var baseBuilding = false
+    /// True while the base is booted writable for a **Recovery** session (`csrutil disable`), set via
+    /// ``beginBaseRecovery()``/``endBaseRecovery()``. Both flags block cutting a fresh session clone
+    /// from the base, since cloning reads the base disk that would then be mid-write.
+    var baseRecoveryActive = false
+
+    /// The base disk is being written (a build/provisioning pass, or a Recovery session), so it must
+    /// not be read for a copy-on-write clone right now (a torn read would corrupt the clone).
+    var baseIsBusy: Bool { baseBuilding || baseRecoveryActive }
 
     /// Host-side computer-use surface (VZVirtualMachineView framebuffer capture + HID injection),
     /// injected by the app layer at startup. `nil` in headless/spike contexts — computer use then
@@ -197,9 +205,16 @@ public actor MacVMEngine {
         let mac: String
         if bundle.isComplete {
             // Reuse an existing clone (idle-restart / relaunch): its identity + MAC persist on disk.
+            // This touches only the clone's own disk, so it's safe even while the base is busy.
             mac = (try? String(contentsOf: bundle.macAddressURL, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? Self.randomMAC()
         } else {
+            // Cutting a fresh clone READS the base disk — refuse while it's booted writable (a build/
+            // provisioning pass or a Recovery session), so the clone can't capture a torn state.
+            guard !baseIsBusy else {
+                throw MacVMError.baseBusy(
+                    "the base image is being provisioned or edited — retry once it's done")
+            }
             mac = try cloneBase(base, to: bundle)
         }
 
