@@ -1,5 +1,14 @@
 # Nucleic — Native in-guest automation agent (design)
 
+> **Superseded as the default; now an optional add-on.** Since the host-side virtual-IO path landed
+> (MACOS_VM.md §12.2 — capture the guest framebuffer via `VZVirtualMachineView` + inject `NSEvent`
+> HID, all host-side with no guest TCC and **no SIP**), that is the **default** computer-use path. This
+> native agent is retained as an **opt-in** (`MacVMSettings.axAgentEnabled`, OFF by default) for its
+> two unique wins: **semantic** Accessibility control (`ax_*` — act on an element by identity) and a
+> **framebuffer-independent** channel for a macOS 26 guest where the bug (§12.6) blanks app-window
+> pixels. Only this agent still needs the guest's TCC grants (hence the one-time SIP step). The pixel
+> ops it also implements are now redundant with the host-side surface.
+
 A **native in-guest agent** that observes and controls a macOS guest VM through Apple's frameworks
 directly — the **Accessibility API** (`AXUIElement`) for semantic control, **ScreenCaptureKit** for
 capture, **CGEvent** for raw input — reached from the host over **vsock**. It replaces the current
@@ -373,8 +382,15 @@ present.
   fields; the AX tree returns as text content (and screenshots as image content, as before).
 - **`scripts/provision-macos-guest.sh`** — Phase 7d installs the agent app + LaunchAgent + its three
   TCC grants (bundle-id-keyed rows), skipping gracefully when the app isn't staged or SIP is on.
+- **Shipped embedded + auto-installed.** `scripts/package-app.sh` bakes the signed `NucleicVMAgent.app`
+  (+ its LaunchAgent plist + the provisioner) into the host app under `Contents/Resources/macvm/`
+  (signed inside-out, so its designated requirement is stable across builds — the TCC rows key on it).
+  The one-click **Build base image** then stages it into the guest and runs Phase 7d over SSH
+  (`MacVMEngine+Provision.swift`, resolved via `resolveVMAgentApp()`; dev/SwiftPM runs fall back to
+  building it from source). No separate `scripts/build-vm-agent.sh` step for the operator.
 - **`MacVMSettings`** — no new toggle: the agent is auto-preferred when present (the ping probe is
-  the switch), and the SSH path engages transparently otherwise.
+  the switch), and the SSH path engages transparently otherwise. Whether the base *installs* the agent
+  is gated on the existing computer-use opt-in.
 
 ---
 

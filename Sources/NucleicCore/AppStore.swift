@@ -1666,6 +1666,23 @@ public final class AppStore: ConflictArbiter {
         await macVMManager?.baseImageOSVersion()
     }
 
+    /// The base image's provisioning status (installed / exec-ready / computer-use-ready), for the
+    /// panel — drives the "needs SIP disabled once" guidance and the Recovery button.
+    public func macVMBaseStatus() async -> MacVMBaseStatus {
+        await macVMManager?.baseStatus() ?? MacVMBaseStatus()
+    }
+
+    /// Filesystem path of the complete base bundle, for the Recovery helper. `nil` when none exists.
+    public func macVMBaseBundleRootPath() async -> String? {
+        await macVMManager?.baseBundleRootPath()
+    }
+
+    /// Inject the app-layer host-side computer-use surface (VZVirtualMachineView capture + HID),
+    /// wired once at app startup so computer use runs SIP-free through the guest's virtual display.
+    public func setMacVMSurfaceHost(_ host: any MacVMSurfaceHost) async {
+        await macVMManager?.setSurfaceHost(host)
+    }
+
     /// The macOS VMs currently running (per-session guests), for the panel's live list.
     public func runningMacVMs() async -> [MacVMEntry] {
         guard let macVMManager else { return [] }
@@ -1679,9 +1696,11 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.captureScreen(name: name)
     }
 
-    /// Kick off the (long, one-time) golden base-image build — install macOS from the restore image
-    /// and stamp the bundle. Provisioning the toolchain is a separate, documented step. Progress is
-    /// polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
+    /// Kick off the (long, one-time) golden base-image build: download + install macOS, create the
+    /// key-authorized `agent` account (macOS 27 declarative first boot), then provision the dev
+    /// toolchain and — when computer use is enabled — the native `NucleicVMAgent` over SSH. Reentrant:
+    /// on an already-installed base it re-runs only provisioning (the "disable SIP, Build again" path).
+    /// Progress is polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
     public func buildMacVMBaseImage(localRestoreImagePath: String? = nil) async throws {
         guard let macVMManager else {
             throw MacVMError.unavailable("the macOS VM service isn't wired in this build")

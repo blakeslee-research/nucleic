@@ -205,10 +205,11 @@ public actor PushRelayClient {
             attributes: LiveActivityAttributes(hostName: hostName))
     }
 
-    /// Tell the relay to end a phone's Live Activity (all idle / dismissed). When `done` is
-    /// supplied, it rides along as the end push's content-state and the relay lingers the dismissal
-    /// a few seconds (UX_IOS §5.3) so a completed run flashes a "Done" glance before it clears; a
-    /// nil `done` dismisses immediately.
+    /// Tell the relay to end a phone's Live Activity (all idle / dismissed). Normally called with a
+    /// nil `done`, which dismisses immediately — the "Done" glance is now *held* via ordinary updates
+    /// until the user opens the app (UX_IOS §5.3, `SyncHost.performLiveActivityPush`), not lingered on
+    /// the end push. A non-nil `done` still rides along as the end push's content-state and lingers the
+    /// dismissal a few seconds (legacy path, currently unused).
     public func endLiveActivity(
         deviceID: String, token: String, topic: String? = nil, done: LiveActivitySnapshot? = nil
     ) async {

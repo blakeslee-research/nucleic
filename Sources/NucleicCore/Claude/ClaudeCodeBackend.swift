@@ -177,6 +177,11 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// As ``hostExecSessionGranted``, for `mac_vm_exec` — set when the user picks "Allow for this
     /// session" on a macOS-VM prompt, so further in-VM commands run without re-prompting.
     private var macVMExecSessionGranted = false
+    /// Whether this session opted into computer use (`run.allowMacVMComputer`). Drives whether the
+    /// session's VM boots **computer-use-capable** (main queue + a host-side surface for SIP-free
+    /// capture/input) — set for BOTH the exec and computer specs so the VM boots consistently
+    /// regardless of which tool touches it first.
+    private var macVMComputerAllowed = false
     /// Name of the macOS VM the current session booted for `mac_vm_exec` (for the `finished` callback).
     private var activeMacVMName: String?
     public private(set) var backendSessionID: String?
@@ -387,6 +392,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             // macOS-VM computer-use bridge: when opted in, expose `mac_vm_computer` so the agent can
             // see and drive the VM's GUI. Actions run in the VM sandbox and are NOT per-action gated.
+            macVMComputerAllowed = run.allowMacVMComputer
             if run.allowMacVMComputer, macVMManager != nil {
                 let hostWorktree = run.worktree
                 await server.registerMacVMComputer(token: token) { [weak self] call in
@@ -1042,7 +1048,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
             workdir: guestWorkdir,
-            sshUser: MacVMSettings.sshUser)
+            sshUser: MacVMSettings.sshUser,
+            computerUse: macVMComputerAllowed)
         do {
             // First call boots the VM (a fresh clone can take a couple of minutes); later calls reuse it.
             let (name, _) = try await manager.ensureRunning(spec)
@@ -1078,7 +1085,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
             workdir: "/Volumes/My Shared Files/\(shareName)",
-            sshUser: MacVMSettings.sshUser)
+            sshUser: MacVMSettings.sshUser,
+            computerUse: macVMComputerAllowed)
         do {
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name

@@ -52,6 +52,13 @@ public actor SyncHost {
     /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
     /// (nil = nothing pushed / ended).
     private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
+    /// Devices whose glance is currently *held* on the terminal "Done" summary: work finished while
+    /// the phone was away, so instead of dismissing the glance we keep the Activity alive showing the
+    /// finished sessions until the phone reports it foregrounded — the user opened the app and saw
+    /// them (UX_IOS §5.3), rather than the run dropping off the lock screen after a few seconds unseen.
+    /// The per-activity update token is deliberately *kept* while held — it's what dismisses the glance
+    /// once the app comes forward. Cleared when work resumes, on foreground, or when the activity ends.
+    private var heldDoneGlance: Set<String> = []
     /// When the last glance was pushed per device — the clock for the mid-turn churn refresh. A
     /// status change (attention-signature shift) pushes immediately regardless; between those, a
     /// churn-only change (diff totals ticking as the agent edits) only re-pushes once
@@ -212,6 +219,7 @@ public actor SyncHost {
         guard pushRelay != nil, !deviceID.isEmpty, !token.isEmpty else { return }
         liveActivityTokens[deviceID] = token
         pushStarted.remove(deviceID)  // a push-started activity is now tracked via its update token
+        heldDoneGlance.remove(deviceID)  // a fresh activity voids any held "Done" glance state
         lastLiveActivity[deviceID] = nil  // force the next push to send the current state
         scheduleLiveActivityPush()
     }
@@ -236,12 +244,21 @@ public actor SyncHost {
     func setDeviceForeground(deviceID: String, foreground: Bool) {
         guard !deviceID.isEmpty else { return }
         deviceForeground[deviceID] = foreground
+        // The user just opened the app → dismiss any "Done" glance we were holding on the lock screen
+        // for them to see (UX_IOS §5.3). They're now on the in-app session list, so the finished run
+        // has been seen and the held glance can clear. `endLiveActivity` evicts the kept token and
+        // tells the relay to dismiss immediately; the phone also ends its own glance locally on
+        // foreground, so this converges rather than conflicts.
+        if foreground, heldDoneGlance.contains(deviceID) {
+            endLiveActivity(deviceID: deviceID)
+        }
         scheduleLiveActivityPush()
     }
 
     /// The phone's Live Activity ended — stop pushing and tell the relay to dismiss it.
     func endLiveActivity(deviceID: String) {
         pushStarted.remove(deviceID)  // a later run may push-to-start a fresh glance
+        heldDoneGlance.remove(deviceID)  // no longer holding a "Done" glance for this device
         guard let token = liveActivityTokens.removeValue(forKey: deviceID) else { return }
         lastLiveActivity[deviceID] = nil
         lastLiveActivityPushAt[deviceID] = nil
@@ -277,9 +294,10 @@ public actor SyncHost {
         guard let pushRelay, !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty else { return }
         let summaries = await bridge.sessionSummaries()
         let snapshot = LiveActivitySnapshot.build(from: summaries)
-        // When work just finished, the end push carries a "Done" glance (with a lingered dismissal
-        // baked in by the relay) so the run reads as finished for a beat before it clears — instead
-        // of vanishing the instant it ends. Nil ⇒ nothing completed to show ⇒ dismiss immediately.
+        // When work just finished, the "Done" glance is the finished sessions to *hold* on an away
+        // phone's lock screen until the user opens the app and sees them (below) — so a completed run
+        // reads as finished and stays put, rather than vanishing the instant it ends. Nil ⇒ nothing
+        // completed to show ⇒ nothing to hold.
         let doneGlance = snapshot == nil ? LiveActivitySnapshot.done(from: summaries) : nil
         // Who's on the socket right now — steers both the alerting-update decision below and the
         // push-to-start gate further down. Computed once so a single presence read drives both.
@@ -287,6 +305,7 @@ public actor SyncHost {
         for (deviceID, token) in liveActivityTokens {
             let topic = deviceTopics[deviceID]
             if let snapshot {
+                heldDoneGlance.remove(deviceID)  // work is active — no longer holding a "Done" glance
                 // Push immediately when the attention signature shifts (a start/finish/approval/
                 // input — the alert-worthy changes). Otherwise the only difference is mid-turn churn
                 // (diff totals ticking on each transcript edit); refresh that on a slow cadence so it
@@ -317,22 +336,42 @@ public actor SyncHost {
                     deviceID: deviceID, token: token, topic: topic, snapshot: snapshot,
                     alert: alert)
             } else {
-                // Nothing running or waiting → end the glance, but only once.
-                guard lastLiveActivity[deviceID] != nil else { continue }
-                lastLiveActivity[deviceID] = nil
-                lastLiveActivityPushAt[deviceID] = nil
-                // The activity is ending (after any "Done" linger), so its per-activity update token
-                // dies with it. Evict it and clear the push-started marker here — otherwise a phone
-                // that's away when work goes idle never sends `endLiveActivity`, the stale token
-                // lingers, and every later run's push-to-start is wedged by the `liveActivityTokens
-                // [deviceID] == nil` guard: the host would keep pushing updates to a dead activity
-                // instead of bringing up a fresh glance. A still-connected phone re-registers on its
-                // next self-create, so evicting here is safe. (This mirrors the phone-initiated
-                // `endLiveActivity(deviceID:)`, which the away phone can't send for us.)
-                liveActivityTokens[deviceID] = nil
-                pushStarted.remove(deviceID)
-                await pushRelay.endLiveActivity(
-                    deviceID: deviceID, token: token, topic: topic, done: doneGlance)
+                // Work just finished. Rather than dismiss the glance after a brief linger, HOLD the
+                // "Done" summary on the lock screen until the user opens the app and sees the finished
+                // sessions (UX_IOS §5.3) — a completed run shouldn't drop off unseen. An *away* phone
+                // keeps the Activity alive showing the Done glance; it's dismissed when the phone
+                // reports it foregrounded (`setDeviceForeground`). A *foreground* phone is already
+                // looking at the in-app list (and ends its own glance locally), so dismiss there.
+                let phoneForeground = connected.contains(deviceID) && (deviceForeground[deviceID] ?? true)
+                if let doneGlance, !phoneForeground {
+                    // Hold once: push the Done glance as an ordinary (non-terminal) update so the
+                    // Activity stays alive, keep the token (we need it to dismiss on foreground), and
+                    // dedupe on `heldDoneGlance` so a burst of idle broadcasts doesn't re-push it.
+                    guard !heldDoneGlance.contains(deviceID) else { continue }
+                    heldDoneGlance.insert(deviceID)
+                    lastLiveActivity[deviceID] = doneGlance
+                    lastLiveActivityPushAt[deviceID] = Date()
+                    await pushRelay.updateLiveActivity(
+                        deviceID: deviceID, token: token, topic: topic, snapshot: doneGlance)
+                } else {
+                    // Foreground phone (viewing in-app), or nothing finished to show → dismiss now,
+                    // but only once.
+                    guard lastLiveActivity[deviceID] != nil || heldDoneGlance.contains(deviceID)
+                    else { continue }
+                    lastLiveActivity[deviceID] = nil
+                    lastLiveActivityPushAt[deviceID] = nil
+                    heldDoneGlance.remove(deviceID)
+                    // The activity is ending, so its per-activity update token dies with it. Evict it
+                    // and clear the push-started marker here — otherwise a phone that's away when work
+                    // goes idle never sends `endLiveActivity`, the stale token lingers, and every later
+                    // run's push-to-start is wedged by the `liveActivityTokens[deviceID] == nil` guard:
+                    // the host would keep pushing updates to a dead activity instead of bringing up a
+                    // fresh glance. A still-connected phone re-registers on its next self-create, so
+                    // evicting here is safe. (This mirrors the phone-initiated `endLiveActivity`.)
+                    liveActivityTokens[deviceID] = nil
+                    pushStarted.remove(deviceID)
+                    await pushRelay.endLiveActivity(deviceID: deviceID, token: token, topic: topic)
+                }
             }
         }
 

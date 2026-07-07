@@ -48,6 +48,12 @@ public struct MacVMSpec: Sendable, Equatable {
     public let idleTimeout: TimeInterval
     /// The in-guest account Nucleic SSHes in as — the provisioned, key-authorized `agent` user.
     public let sshUser: String
+    /// When true this VM is booted **computer-use-capable**: created on the main queue with a
+    /// host-side `VZVirtualMachineView` bound to it, so Nucleic captures its framebuffer and injects
+    /// keyboard/mouse HID entirely host-side (no in-guest agent, no TCC, no SIP). Set from
+    /// `SessionController.allowsMacVMComputer`. Exec-only VMs leave this false and boot headless on a
+    /// background queue.
+    public let computerUse: Bool
 
     public init(
         name: String,
@@ -57,7 +63,8 @@ public struct MacVMSpec: Sendable, Equatable {
         workdir: String? = nil,
         env: [String: String] = [:],
         idleTimeout: TimeInterval = TimeInterval(MacVMSettings.defaultIdleTimeoutSeconds),
-        sshUser: String = MacVMSettings.defaultSSHUser
+        sshUser: String = MacVMSettings.defaultSSHUser,
+        computerUse: Bool = false
     ) {
         self.name = name
         self.cpus = max(1, cpus)
@@ -67,6 +74,7 @@ public struct MacVMSpec: Sendable, Equatable {
         self.env = env
         self.idleTimeout = idleTimeout
         self.sshUser = sshUser
+        self.computerUse = computerUse
     }
 
     /// A copy of this spec under a different VM `name` — mirrors ``ContainerSpec/renamed(_:)`` so the
@@ -74,7 +82,7 @@ public struct MacVMSpec: Sendable, Equatable {
     public func renamed(_ newName: String) -> MacVMSpec {
         MacVMSpec(
             name: newName, cpus: cpus, memoryGiB: memoryGiB, mounts: mounts, workdir: workdir,
-            env: env, idleTimeout: idleTimeout, sshUser: sshUser)
+            env: env, idleTimeout: idleTimeout, sshUser: sshUser, computerUse: computerUse)
     }
 }
 
@@ -145,6 +153,10 @@ public struct MacVMBaseProgress: Sendable, Equatable {
         /// created unattended (`VZMacGuestProvisioningOptions`), then Nucleic's key is authorized.
         case firstBootSetup
         case provisioning
+        /// Baking the native `NucleicVMAgent.app` (+ LaunchAgent + TCC grants) into the base.
+        case installingAgent
+        /// Reading back readiness + shutting the guest down cleanly so the base can be cloned.
+        case finalizing
         case ready
     }
     public let phase: Phase
@@ -163,7 +175,88 @@ public struct MacVMBaseProgress: Sendable, Equatable {
         case .installing: return "Installing macOS into the base VM"
         case .firstBootSetup: return "Setting up the guest account (first boot, unattended)"
         case .provisioning: return "Installing the dev toolchain (Xcode, simulators, node, python)"
+        case .installingAgent: return "Installing the in-guest agent + computer-use permissions"
+        case .finalizing: return "Finalizing the base image"
         case .ready: return "Base macOS image ready"
         }
+    }
+}
+
+/// Provisioning state of the golden base bundle, read from its `bundle.json`. Drives the VM settings
+/// panel. Computer use runs **host-side** (the guest's virtual display + HID), so it needs no
+/// provisioning at all — `computerUseReady` is just "installed". The optional in-guest **semantic AX
+/// agent** (`axAgentReady`) is the one thing that still needs SIP (docs/MACOS_VM.md §12.5). Tolerant
+/// of older bases missing the newer keys.
+public struct MacVMBaseStatus: Sendable, Equatable {
+    /// A clean macOS was installed into the bundle.
+    public var installed: Bool
+    /// The key-authorized `agent` account exists (macOS-27 declarative first boot, or the manual
+    /// Setup-Assistant path). Nucleic can SSH in — the precondition for the toolchain/agent pass.
+    public var accountProvisioned: Bool
+    /// The dev toolchain provisioning ran to completion (Xcode CLT, Homebrew, node/python, the
+    /// `/etc/zshenv` PATH) — the base is exec-ready.
+    public var provisioned: Bool
+    /// `NucleicVMAgent.app` + its LaunchAgent are installed in the guest (the optional AX add-on).
+    public var agentInstalled: Bool
+    /// SIP is disabled in the guest (required to write the AX agent's TCC grants).
+    public var sipDisabled: Bool
+    /// The AX agent is installed AND its TCC grants are in place — semantic `ax_*` control will work.
+    public var axAgentReady: Bool
+    /// Installed guest macOS version / build, for display + host-compatibility checks.
+    public var osVersion: String?
+    public var buildVersion: String?
+
+    /// Computer use (screenshot + click/type/scroll) works host-side on ANY installed base — no
+    /// provisioning, no SIP. So "computer-use-ready" is simply "installed".
+    public var computerUseReady: Bool { installed }
+
+    public init(
+        installed: Bool = false, accountProvisioned: Bool = false, provisioned: Bool = false,
+        agentInstalled: Bool = false, sipDisabled: Bool = false, axAgentReady: Bool = false,
+        osVersion: String? = nil, buildVersion: String? = nil
+    ) {
+        self.installed = installed
+        self.accountProvisioned = accountProvisioned
+        self.provisioned = provisioned
+        self.agentInstalled = agentInstalled
+        self.sipDisabled = sipDisabled
+        self.axAgentReady = axAgentReady
+        self.osVersion = osVersion
+        self.buildVersion = buildVersion
+    }
+
+    /// Parse from a decoded `bundle.json` dictionary, defaulting any keys an older base predates.
+    public init(json: [String: Any]) {
+        self.init(
+            installed: json["installed"] as? Bool ?? false,
+            accountProvisioned: json["accountProvisioned"] as? Bool ?? false,
+            provisioned: json["provisioned"] as? Bool ?? false,
+            agentInstalled: json["agentInstalled"] as? Bool ?? false,
+            sipDisabled: json["sipDisabled"] as? Bool ?? false,
+            // Accept the legacy `computerUseReady` key (its old meaning was the agent path).
+            axAgentReady: (json["axAgentReady"] as? Bool) ?? (json["computerUseReady"] as? Bool) ?? false,
+            osVersion: json["osVersion"] as? String,
+            buildVersion: json["buildVersion"] as? String)
+    }
+
+    /// Serialize back to the `bundle.json` dictionary shape (JSON-safe values only).
+    public var dictionary: [String: Any] {
+        var d: [String: Any] = [
+            "installed": installed, "accountProvisioned": accountProvisioned,
+            "provisioned": provisioned, "agentInstalled": agentInstalled,
+            "sipDisabled": sipDisabled, "axAgentReady": axAgentReady,
+        ]
+        if let osVersion { d["osVersion"] = osVersion }
+        if let buildVersion { d["buildVersion"] = buildVersion }
+        return d
+    }
+
+    /// A one-line human summary for the settings panel.
+    public var summary: String {
+        if !installed { return "No base image built yet." }
+        if !accountProvisioned { return "Installed — account setup incomplete." }
+        if axAgentReady { return "Ready — builds + computer use + semantic AX." }
+        if provisioned { return "Ready — builds + computer use." }
+        return "Installed — computer use ready; toolchain provisioning incomplete."
     }
 }

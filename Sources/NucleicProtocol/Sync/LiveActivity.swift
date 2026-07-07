@@ -115,9 +115,9 @@ extension LiveActivitySnapshot {
 
     /// The terminal "all clear / Done" glance: the sessions that just finished, shown as `.done`
     /// rows with the counts zeroed. `build` returns nil once nothing is running or waiting; the host
-    /// sends this as the *content* of the Live Activity's end push (with a short lingered dismissal,
-    /// see `PushRelayClient.endLiveActivity`) so a completed run reads as finished for a beat before
-    /// the glance clears, rather than vanishing the instant it ends. Mirrors the phone's
+    /// pushes this as an ordinary update to *hold* on an away phone's lock screen until the user opens
+    /// the app and sees the finished sessions (`SyncHost.performLiveActivityPush`), so a completed run
+    /// reads as finished and stays put rather than vanishing the instant it ends. Mirrors the phone's
     /// `LiveActivityManager.finishWithDoneGlance`. Nil when nothing completed is left to show (e.g.
     /// the work was discarded or archived), in which case the host ends the glance immediately.
     public static func done(from sessions: [SessionSummary]) -> LiveActivitySnapshot? {

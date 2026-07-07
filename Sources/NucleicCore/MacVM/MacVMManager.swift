@@ -141,6 +141,24 @@ public actor MacVMManager {
         await engine.baseImageOSVersion()
     }
 
+    /// The base image's provisioning status (installed / exec-ready / computer-use-ready), for the
+    /// settings panel — drives the "needs SIP disabled once" guidance.
+    public func baseStatus() async -> MacVMBaseStatus {
+        await engine.currentBaseStatus()
+    }
+
+    /// Filesystem path of the complete base bundle, for the Recovery helper (boot into recoveryOS to
+    /// `csrutil disable`). `nil` when no base exists.
+    public func baseBundleRootPath() async -> String? {
+        await engine.baseBundleRootPath()
+    }
+
+    /// Inject the app-layer host-side computer-use surface (VZVirtualMachineView capture + HID). Called
+    /// once at startup; without it, computer use falls back to the SSH path.
+    public func setSurfaceHost(_ host: any MacVMSurfaceHost) async {
+        await engine.setSurfaceHost(host)
+    }
+
     /// Kick off (or no-op if already present) the golden base image build. Long-running; progress is
     /// polled via ``baseProgress()``.
     public func buildBaseImage(localRestoreImagePath: String? = nil) async throws {

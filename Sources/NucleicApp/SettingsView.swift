@@ -450,6 +450,7 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.serviceEnabledKey) private var serviceEnabled = false
     @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = false
     @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = false
+    @AppStorage(MacVMSettings.axAgentEnabledKey) private var axAgentEnabled = false
     @AppStorage(MacVMSettings.basePrebuiltPathKey) private var basePrebuiltPath = ""
     @AppStorage(MacVMSettings.restoreImagePathKey) private var restoreImagePath = ""
     @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
@@ -461,8 +462,10 @@ private struct MacVMSettingsTab: View {
     @State private var baseProgress: MacVMBaseProgress?
     @State private var runningVMs: [MacVMEntry] = []
     @State private var baseOSVersion: String?
+    @State private var baseStatus: MacVMBaseStatus?
     @State private var buildError: String?
     @State private var building = false
+    @State private var recoveryBooting = false
 
     private var supported: Bool { store.macVMSupported }
 
@@ -494,11 +497,20 @@ private struct MacVMSettingsTab: View {
                     .disabled(!serviceEnabled || !supported)
                 if computerUseByDefault {
                     Text("Lets agents SEE and drive the VM's GUI (the `mac_vm_computer` tool) as a Mac "
-                        + "dev simulator. Needs a base image provisioned for it (auto-login, cliclick, "
-                        + "Screen Recording + Accessibility permissions). On a macOS 26 guest, a known VZ "
-                        + "bug can blank app windows in screenshots — use a macOS 15 base image for "
-                        + "reliable app-debugging. See docs/MACOS_VM.md.")
+                        + "dev simulator. Capture + input run **host-side** through the VM's virtual "
+                        + "display and virtual keyboard/mouse — no in-guest setup, no permissions, no "
+                        + "SIP. Works on any installed base. See docs/MACOS_VM.md.")
                         .settingsCaption()
+                    Toggle("Semantic AX agent (advanced — needs SIP disabled once)", isOn: $axAgentEnabled)
+                        .disabled(!serviceEnabled || !supported)
+                    if axAgentEnabled {
+                        Text("Also installs the in-guest NucleicVMAgent for **semantic** control (act on "
+                            + "a UI element by identity via `ax_*`) and to drive app windows on a macOS 26 "
+                            + "guest, where the VZ framebuffer bug blanks them in pixel screenshots. This "
+                            + "is the one path that needs the guest's TCC grants — hence a one-time SIP "
+                            + "step after building the base (below).")
+                            .settingsCaption()
+                    }
                 }
             }
 
@@ -519,13 +531,20 @@ private struct MacVMSettingsTab: View {
                     Button {
                         Task { await runBaseBuild() }
                     } label: {
-                        Label("Build base image", systemImage: "square.and.arrow.down.on.square")
+                        Label(
+                            baseStatus?.installed == true
+                                ? "Rebuild / re-provision base image" : "Build base image",
+                            systemImage: "square.and.arrow.down.on.square")
                     }
                     .disabled(!supported || building)
-                    Text("Installs macOS from Apple's restore image (~14 GB), then you provision the "
-                        + "dev toolchain (Xcode, simulators, node, python) once. See docs/MACOS_VM.md "
-                        + "and scripts/build-macos-base.sh. Or point at a prebuilt bundle below.")
+                    Text("One click: downloads + installs macOS (~14 GB), creates the agent account "
+                        + "(macOS 27), and installs the dev toolchain (Xcode, node, python) — plus the "
+                        + "in-guest agent when computer use is on. See docs/MACOS_VM.md. Or point at a "
+                        + "prebuilt bundle below.")
                         .settingsCaption()
+                    if let baseStatus, baseStatus.installed {
+                        baseStatusView(baseStatus)
+                    }
                 }
                 if let buildError {
                     Text(buildError).font(.caption).foregroundStyle(.red)
@@ -571,6 +590,44 @@ private struct MacVMSettingsTab: View {
         .task { await poll() }
     }
 
+    /// Post-build status: exec-ready vs. fully computer-use-ready, with the one-time SIP guidance +
+    /// Recovery button when computer use is enabled but SIP is still on in the guest.
+    @ViewBuilder
+    private func baseStatusView(_ status: MacVMBaseStatus) -> some View {
+        // Computer use works host-side on any installed base (no SIP). Show the readiness line, and the
+        // one-time SIP/Recovery step ONLY for the optional semantic AX agent when it's enabled but not
+        // yet ready.
+        if status.axAgentReady {
+            Label("Ready — builds + computer use + semantic AX.", systemImage: "checkmark.seal.fill")
+                .font(.caption).foregroundStyle(.green)
+        } else if status.provisioned {
+            Label("Ready — builds + computer use.", systemImage: "checkmark.seal.fill")
+                .font(.caption).foregroundStyle(.green)
+        } else {
+            Label("Computer use ready. Toolchain provisioning incomplete — rebuild.",
+                systemImage: "checkmark.circle").font(.caption)
+        }
+        if axAgentEnabled && !status.axAgentReady && status.accountProvisioned {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(
+                    "The optional semantic AX agent needs SIP disabled in the guest — a one-time step:",
+                    systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+                Text("1. Click **Boot base in Recovery**.\n"
+                    + "2. In the VM: **Utilities ▸ Terminal**, run `csrutil disable`.\n"
+                    + "3. Reboot, then shut the VM down.\n"
+                    + "4. Click **Build base image** again to apply the permissions.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    Task { await bootRecovery() }
+                } label: {
+                    Label("Boot base in Recovery", systemImage: "lifepreserver")
+                }
+                .disabled(recoveryBooting)
+            }
+        }
+    }
+
     private func runBaseBuild() async {
         building = true
         buildError = nil
@@ -583,12 +640,30 @@ private struct MacVMSettingsTab: View {
         }
     }
 
+    /// Boot the golden base into recoveryOS in an interactive window so the operator can
+    /// `csrutil disable` — the lone computer-use step that can't be scripted over SSH.
+    private func bootRecovery() async {
+        recoveryBooting = true
+        buildError = nil
+        defer { recoveryBooting = false }
+        guard let path = await store.macVMBaseBundleRootPath() else {
+            buildError = "No base image to boot into Recovery — build it first."
+            return
+        }
+        #if arch(arm64)
+        MacVMRecoveryWindowController.present(baseRootPath: path)
+        #else
+        buildError = "Recovery boot requires Apple silicon."
+        #endif
+    }
+
     /// Poll base-build progress + the live VM list while the tab is open.
     private func poll() async {
         while !Task.isCancelled {
             baseProgress = await store.macVMBaseProgress()
             runningVMs = await store.runningMacVMs()
             baseOSVersion = await store.macVMBaseOSVersion()
+            baseStatus = await store.macVMBaseStatus()
             try? await Task.sleep(for: .seconds(2))
         }
     }
