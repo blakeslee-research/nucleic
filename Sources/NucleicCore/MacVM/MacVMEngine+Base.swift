@@ -134,7 +134,11 @@ extension MacVMEngine {
     /// the framework's allowed range, and attach the standard device set. A display, keyboard, and
     /// trackpad are included so the *same* config can be shown in a window while provisioning the base
     /// (Setup Assistant needs a display); clones run headless and simply never present the view.
-    func buildConfiguration(
+    ///
+    /// `nonisolated static` on purpose: it reads only the (Sendable) bundle files and constructs VZ
+    /// objects — no engine-actor state — so both the actor and the main-actor GUI window (the Recovery
+    /// helper) can build a config from the same code without crossing isolation.
+    nonisolated static func makeConfiguration(
         bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount]
     ) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
