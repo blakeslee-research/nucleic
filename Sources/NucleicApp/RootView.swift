@@ -151,17 +151,17 @@ struct RootView: View {
             }
         } detail: {
             VStack(spacing: 0) {
-                // Pre-prod warning header (red dev / blue beta / gold rc). Scoped to the
-                // detail pane so the area above the sidebar keeps the plain window chrome;
-                // renders nothing on a shipping release.
+                // Pre-prod warning header (red dev / blue beta / gold rc). Renders nothing on
+                // a shipping release.
                 //
-                // Hold the banner's bright tint back from the sidebar's trailing edge with a
-                // small neutral gap. The sidebar's Liquid Glass edge-lenses whatever sits
-                // immediately beside it; butted right against the glass, the banner's color
-                // refracts into the sidebar. This inset keeps the detail's neutral background
-                // (not the tint) in the lensing zone. Tune this if any color still bleeds.
+                // Extend the strip's leading edge back under the sidebar (negative inset = the
+                // live column width) so its color runs the full window width behind the glass.
+                // The sidebar's Liquid Glass then refracts a uniform band across its whole top
+                // edge, rather than lensing only the corner where the banner used to butt against
+                // it. `sidebarWidth` tracks the column, so a collapsed sidebar (width → 0) leaves
+                // the strip flush at the detail edge.
                 BuildBanner()
-                    .padding(.leading, 20)
+                    .padding(.leading, -sidebarWidth)
                 Group {
                     if store.openSessionID != nil {
                         PaneledChatView()
