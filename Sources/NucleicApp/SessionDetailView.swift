@@ -215,9 +215,9 @@ struct SessionDetailView: View {
                         ApprovalBar(request: approval)
                     }
                 }
-                .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
+                .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
             }
-            Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
+            Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
             composer
         }
         // Mirror the column's live width so the composer/divider/approval column (which live
