@@ -38,25 +38,38 @@ struct ToolbarGlassKeeper: NSViewRepresentable {
         private weak var window: NSWindow?
         private var observers: [NSObjectProtocol] = []
 
-        /// Idempotent: registers once for the window's reveal / app-reactivation events.
+        /// Idempotent: registers once for the window / app events that leave the toolbar
+        /// material dormant.
         func attach(to window: NSWindow?) {
             guard observers.isEmpty, let window else { return }
             self.window = window
             let center = NotificationCenter.default
-            observers = [
-                // Fully-occluded → visible again: the material commonly drops while
-                // hidden and doesn't resume on reveal.
-                center.addObserver(
-                    forName: NSWindow.didChangeOcclusionStateNotification,
-                    object: window, queue: .main
-                ) { [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() } },
-                // Reactivating the app after it sat in the background is the other
-                // common trigger.
-                center.addObserver(
-                    forName: NSApplication.didBecomeActiveNotification,
-                    object: nil, queue: .main
-                ) { [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() } },
+            // Window-scoped triggers: the material commonly drops while the window is
+            // occluded, unfocused, minimized, or on another display, and doesn't resume
+            // when that resolves.
+            let windowEvents: [NSNotification.Name] = [
+                .init(rawValue: NSWindow.didChangeOcclusionStateNotification.rawValue),
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.didChangeScreenNotification,
             ]
+            // App-scoped triggers: reactivating or un-hiding the app after it sat in the
+            // background is the other common cause.
+            let appEvents: [NSNotification.Name] = [
+                NSApplication.didBecomeActiveNotification,
+                NSApplication.didUnhideNotification,
+            ]
+            observers =
+                windowEvents.map { name in
+                    center.addObserver(forName: name, object: window, queue: .main) {
+                        [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() }
+                    }
+                }
+                + appEvents.map { name in
+                    center.addObserver(forName: name, object: nil, queue: .main) {
+                        [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() }
+                    }
+                }
         }
 
         private func repairIfVisible() {
