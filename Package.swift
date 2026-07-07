@@ -171,6 +171,18 @@ let package = Package(
             name: "NucleicRemoteProjection",
             dependencies: ["NucleicProtocol"],
             path: "ios/NucleicRemote/NucleicRemote/Views/Transcript",
+            // The folder's other files are SwiftUI views compiled only by the Xcode iOS app
+            // target; excluding them keeps this host-testable library building just the two
+            // pure-projection sources and silences SwiftPM's "unhandled files" warning. Add
+            // any new sibling view here (or it re-triggers the warning).
+            exclude: [
+                "AskUserQuestionResultCard.swift",
+                "GitCommitCard.swift",
+                "HostCommandSummary.swift",
+                "HostExecCard.swift",
+                "MarkdownText.swift",
+                "ToolGroupRow.swift",
+            ],
             sources: ["TranscriptProjection.swift", "IncrementalTranscriptProjection.swift"]),
         .testTarget(
             name: "NucleicRemoteProjectionTests",
