@@ -258,6 +258,7 @@ public actor SyncHost {
     /// The phone's Live Activity ended — stop pushing and tell the relay to dismiss it.
     func endLiveActivity(deviceID: String) {
         pushStarted.remove(deviceID)  // a later run may push-to-start a fresh glance
+        heldDoneGlance.remove(deviceID)  // no longer holding a "Done" glance for this device
         guard let token = liveActivityTokens.removeValue(forKey: deviceID) else { return }
         lastLiveActivity[deviceID] = nil
         lastLiveActivityPushAt[deviceID] = nil
