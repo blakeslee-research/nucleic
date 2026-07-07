@@ -166,10 +166,14 @@ struct ComposerAttachmentChip: View {
     let attachment: ComposerAttachment
     var onRemove: (() -> Void)?
     @State private var hovering = false
+    /// Loaded once per attachment and cached: `thumbnail()` reads and decodes the file
+    /// from disk, and calling it in `body` re-did that IO on every re-render — including
+    /// each hover flicker of this very chip. The payload is immutable, so one load is final.
+    @State private var thumbnail: NSImage?
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(nsImage: attachment.thumbnail())
+            Image(nsImage: thumbnail ?? NSWorkspace.shared.icon(for: attachment.utType ?? .data))
                 .resizable()
                 .aspectRatio(contentMode: .fill)
                 .frame(width: 26, height: 26)
