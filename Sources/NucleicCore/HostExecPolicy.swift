@@ -79,7 +79,7 @@ public enum HostExecPolicy {
         "ls", "cat", "bat", "grep", "rg", "egrep", "fgrep", "find", "fd",
         "head", "tail", "wc", "sort", "uniq", "cut", "tr", "nl", "od", "xxd", "strings",
         "echo", "printf", "jq", "yq", "tree", "diff", "stat", "file", "du", "df",
-        "pwd", "which", "whoami", "date", "env", "printenv", "hostname", "uname", "less", "more",
+        "pwd", "which", "whoami", "date", "printenv", "hostname", "uname", "less", "more",
     ]
 
     /// Classify a `host_exec` command from its text alone.
