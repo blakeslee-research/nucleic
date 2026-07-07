@@ -290,7 +290,19 @@ func run() async throws {
 // run loop while the async work drives the VM (run() calls exit()).
 setbuf(stderr, nil)
 log("macvm-spike: starting")
-Task {
-    do { try await run() } catch { die("threw: \(error)") }
+
+if ProcessInfo.processInfo.environment["NUCLEIC_MACVM_SPIKE_HOSTIO"] == "1" {
+    // Host-side virtual-IO spike: needs an AppKit run loop (VZVirtualMachineView) rather than
+    // dispatchMain. Set up on the main thread and hand control to NSApplication.
+    guard MacVMEngine.isSupported else { die(MacVMEngine.unsupportedReason ?? "unsupported") }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let spike = HostIOSpike()
+    DispatchQueue.main.async { spike.start() }
+    app.run()
+} else {
+    Task {
+        do { try await run() } catch { die("threw: \(error)") }
+    }
+    dispatchMain()
 }
-dispatchMain()
