@@ -55,20 +55,31 @@ public enum HostExecPolicy {
         "pkgbuild", "productbuild", "agvtool",
     ]
 
-    /// Programs that plainly run inside the sandbox: the container's own toolchains (Node, Python,
-    /// Ruby, Go, Rust) and ordinary text/file utilities. There is no reason to run these on the host,
-    /// so a command whose only recognized program is one of these is denied with a pointer back to
-    /// the container. `git`/`gh` are here for a consistent message; they are already hard-blocked by
-    /// the `block-host-shims.mjs` PreToolUse shield before they reach this gate.
+    /// Programs that plainly run inside the sandbox: the container's own language toolchains (Node,
+    /// Python, Ruby, Go, Rust) and the VCS shims. There is no reason to run these on the host, so a
+    /// command whose only recognized program is one of these is denied with a pointer back to the
+    /// container. `git`/`gh` are here for a consistent message; they are already hard-blocked by the
+    /// `block-host-shims.mjs` PreToolUse shield before they reach this gate.
     static let containerRunnablePrograms: Set<String> = [
         "node", "nodejs", "npm", "npx", "pnpm", "yarn", "bun", "deno",
         "python", "python2", "python3", "pip", "pip3", "pipx", "poetry", "pytest", "tox",
         "ruby", "gem", "bundle", "rake", "php", "composer",
         "go", "cargo", "rustc", "rustup",
-        "ls", "cat", "grep", "rg", "egrep", "fgrep", "sed", "awk", "gawk", "find",
-        "head", "tail", "wc", "sort", "uniq", "cut", "tr", "echo", "printf",
-        "jq", "yq", "tree", "diff", "stat",
         "git", "gh",
+    ]
+
+    /// Read-only inspection utilities that are *permitted* on the host. These only look at the
+    /// machine — list, read, search, slice, and compare files — they can't mutate it, so letting the
+    /// agent run them (with the usual approval) is safe and often genuinely useful for inspecting
+    /// host-only state the container can't see. A command whose recognized programs are all in this
+    /// set classifies as ``Decision/readOnly`` and goes through the normal approval, not a denial.
+    /// (Reading a `.env` secrets file is still blocked outright — see ``referencesDotenvFile(_:)`` —
+    /// regardless of which of these tools would do the reading.)
+    static let readOnlyPrograms: Set<String> = [
+        "ls", "cat", "bat", "grep", "rg", "egrep", "fgrep", "find", "fd",
+        "head", "tail", "wc", "sort", "uniq", "cut", "tr", "nl", "od", "xxd", "strings",
+        "echo", "printf", "jq", "yq", "tree", "diff", "stat", "file", "du", "df",
+        "pwd", "which", "whoami", "date", "env", "printenv", "hostname", "uname", "less", "more",
     ]
 
     /// Classify a `host_exec` command from its text alone.
