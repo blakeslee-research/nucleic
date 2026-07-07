@@ -1690,9 +1690,11 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.captureScreen(name: name)
     }
 
-    /// Kick off the (long, one-time) golden base-image build — install macOS from the restore image
-    /// and stamp the bundle. Provisioning the toolchain is a separate, documented step. Progress is
-    /// polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
+    /// Kick off the (long, one-time) golden base-image build: download + install macOS, create the
+    /// key-authorized `agent` account (macOS 27 declarative first boot), then provision the dev
+    /// toolchain and — when computer use is enabled — the native `NucleicVMAgent` over SSH. Reentrant:
+    /// on an already-installed base it re-runs only provisioning (the "disable SIP, Build again" path).
+    /// Progress is polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
     public func buildMacVMBaseImage(localRestoreImagePath: String? = nil) async throws {
         guard let macVMManager else {
             throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
