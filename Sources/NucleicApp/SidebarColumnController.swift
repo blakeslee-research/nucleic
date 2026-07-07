@@ -32,8 +32,12 @@ final class SidebarColumnController {
     }
 
     private func lockCollapse() {
-        guard let item, item.canCollapse else { return }
-        item.canCollapse = false
+        guard let item else { return }
+        // Remove AppKit's automatic/divider collapsing…
+        if item.canCollapse { item.canCollapse = false }
+        // …and undo any collapse that already slipped through (e.g. a layout pass that
+        // narrowed the window before we pinned the item), so the column can never be stuck shut.
+        if item.isCollapsed { item.isCollapsed = false }
     }
 
     var hasItem: Bool { item != nil }
