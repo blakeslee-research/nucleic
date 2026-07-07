@@ -5367,6 +5367,10 @@ public final class AppStore: ConflictArbiter {
         var seq = intelligenceWorkSeq &- 1
         while seq != intelligenceWorkSeq {
             seq = intelligenceWorkSeq
+            // The coalesced display flush first: it's what fills `openTranscript` and issues
+            // the tool-group/summary work the tasks below drain (an event that landed inside
+            // the throttle window is applied by this trailing task, not its own ingest).
+            await openDisplayCatchUpTask?.value
             await reloadTask?.value
             await classifyTask?.value
             await summaryTask?.value
