@@ -311,6 +311,9 @@ async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
         // the type name they must decode into on the phone.
         attributes?: unknown;
         attributesType?: string;
+        // Set on an `update` that should sound/vibrate through the glance (a new approval arrived
+        // while the phone was away) — the host sends this instead of a separate wake tickle.
+        alert?: string;
       }
     | null;
   if (!body?.deviceId || !body.token) return new Response("deviceId and token required", { status: 422 });
