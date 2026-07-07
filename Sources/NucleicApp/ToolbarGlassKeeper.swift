@@ -76,10 +76,21 @@ struct ToolbarGlassKeeper: NSViewRepresentable {
                         [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() }
                     }
                 }
+
+            // Heartbeat for the dropouts no event announces (see the type doc). `.common`
+            // mode so it keeps firing during runloop tracking; `repairIfVisible` bails out
+            // when the window is hidden or being live-resized, so the beat is a no-op unless
+            // there's actually a visible, settled window to repair.
+            let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.repairIfVisible() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            heartbeat = timer
         }
 
         private func repairIfVisible() {
-            guard let window, window.occlusionState.contains(.visible) else { return }
+            guard let window, window.occlusionState.contains(.visible),
+                  !window.inLiveResize else { return }
             let frame = window.frame
             guard frame.height > 2 else { return }
             // Shrink by a pixel (anchored at the top edge — AppKit's origin is
