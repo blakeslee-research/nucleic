@@ -339,6 +339,7 @@ public actor MacVMEngine {
     /// `ensureRunning` reboots it without re-installing. Drops the registry entry; best-effort.
     public func stop(name: String) async {
         guard let entry = live[name] else { return }
+        if entry.computerUse { await surfaceHost?.detach(name: name) }
         #if arch(arm64)
         if case .available(let client) = entry.agent { await client.close() }
         await entry.instance.stop()
