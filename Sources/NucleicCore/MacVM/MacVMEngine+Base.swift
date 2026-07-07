@@ -157,7 +157,7 @@ extension MacVMEngine {
     /// `nonisolated static` on purpose: it reads only the (Sendable) bundle files and constructs VZ
     /// objects — no engine-actor state — so both the actor and the main-actor GUI window (the Recovery
     /// helper) can build a config from the same code without crossing isolation.
-    nonisolated static func makeConfiguration(
+    public nonisolated static func makeConfiguration(
         bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount]
     ) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
