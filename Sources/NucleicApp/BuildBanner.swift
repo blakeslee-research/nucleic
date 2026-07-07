@@ -81,6 +81,7 @@ struct BuildBanner: View {
                     .font(.system(size: style.iconSize, weight: .heavy))
                 Text(style.label)
                     .font(.body.weight(.semibold))
+                Spacer(minLength: 12)
                 Text(info.buildLabel)
                     .font(.caption.monospaced())
                     .opacity(0.85)
