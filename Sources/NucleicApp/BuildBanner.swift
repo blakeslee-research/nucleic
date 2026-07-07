@@ -112,7 +112,7 @@ struct BuildBanner: View {
         var icon: String
         // Most channels share the default glyph size; the canary bell-with-waves
         // glyph is unusually wide, so it's shrunk to sit in line with its label.
-        var iconSize: CGFloat = 17
+        var iconSize: CGFloat = 13
 
         init?(channel: BuildChannel) {
             switch channel {
