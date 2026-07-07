@@ -184,24 +184,14 @@ final class HostIOSpike: NSObject, VZVirtualMachineDelegate {
         if vm.canStop { vm.stop { _ in done() } } else { done() }
     }
 
-    /// Try the two host-side capture paths and write whichever produce PNGs; report uniformity.
+    /// Host-side capture via `cacheDisplay` (the ideal path — needs NO host permission, unlike SCK).
+    /// Writes a PNG and reports whether it's blank so we learn if Metal content renders this way.
     func capture(label: String) {
-        // (a) cacheDisplay into a bitmap rep (works for layer-backed views; may be blank for Metal).
-        if let rep = vmView.bitmapImageRepForCachingDisplay(in: vmView.bounds) {
-            vmView.cacheDisplay(in: vmView.bounds, to: rep)
-            writeRep(rep, path: "/tmp/nucleic-spike-hostio-\(label)-cachedisplay.png", how: "cacheDisplay")
+        guard let rep = vmView.bitmapImageRepForCachingDisplay(in: vmView.bounds) else {
+            log("      cacheDisplay: no bitmap rep"); return
         }
-        // (b) CGWindowListCreateImage of our own window (needs it on-screen; may need host Screen
-        //     Recording — a normal host grant, not guest SIP).
-        let wid = CGWindowID(window.windowNumber)
-        if let cg = CGWindowListCreateImage(
-            .null, .optionIncludingWindow, wid, [.boundsIgnoreFraming, .bestResolution])
-        {
-            let rep = NSBitmapImageRep(cgImage: cg)
-            writeRep(rep, path: "/tmp/nucleic-spike-hostio-\(label).png", how: "CGWindowList")
-        } else {
-            log("      CGWindowListCreateImage returned nil (host Screen Recording not granted?)")
-        }
+        vmView.cacheDisplay(in: vmView.bounds, to: rep)
+        writeRep(rep, path: "/tmp/nucleic-spike-hostio-\(label).png", how: "cacheDisplay")
     }
 
     func writeRep(_ rep: NSBitmapImageRep, path: String, how: String) {
