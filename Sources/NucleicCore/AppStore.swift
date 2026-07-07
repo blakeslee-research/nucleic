@@ -1666,6 +1666,17 @@ public final class AppStore: ConflictArbiter {
         await macVMManager?.baseImageOSVersion()
     }
 
+    /// The base image's provisioning status (installed / exec-ready / computer-use-ready), for the
+    /// panel — drives the "needs SIP disabled once" guidance and the Recovery button.
+    public func macVMBaseStatus() async -> MacVMBaseStatus {
+        await macVMManager?.baseStatus() ?? MacVMBaseStatus()
+    }
+
+    /// Filesystem path of the complete base bundle, for the Recovery helper. `nil` when none exists.
+    public func macVMBaseBundleRootPath() async -> String? {
+        await macVMManager?.baseBundleRootPath()
+    }
+
     /// The macOS VMs currently running (per-session guests), for the panel's live list.
     public func runningMacVMs() async -> [MacVMEntry] {
         guard let macVMManager else { return [] }
