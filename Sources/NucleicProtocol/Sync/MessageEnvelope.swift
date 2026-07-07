@@ -441,6 +441,9 @@ extension ClientMsg: Codable {
         case .registerPushToStartToken(let token):
             try c.encode("registerPushToStartToken", forKey: .t)
             try c.encode(token, forKey: .pushToStartToken)
+        case .setForeground(let foreground):
+            try c.encode("setForeground", forKey: .t)
+            try c.encode(foreground, forKey: .flag)
         case .requestPairingCode:
             try c.encode("requestPairingCode", forKey: .t)
         case .cancelPairingCode:
