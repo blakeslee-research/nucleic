@@ -392,6 +392,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             // macOS-VM computer-use bridge: when opted in, expose `mac_vm_computer` so the agent can
             // see and drive the VM's GUI. Actions run in the VM sandbox and are NOT per-action gated.
+            macVMComputerAllowed = run.allowMacVMComputer
             if run.allowMacVMComputer, macVMManager != nil {
                 let hostWorktree = run.worktree
                 await server.registerMacVMComputer(token: token) { [weak self] call in
