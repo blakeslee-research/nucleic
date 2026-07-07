@@ -124,7 +124,7 @@ struct BuildBanner: View {
                 tint = Color(red: 1.00, green: 0.87, blue: 0.00)   // bright canary yellow
                 label = "Canary Build"
                 icon = "bell.and.waves.left.and.right.fill"
-                iconSize = 13
+                iconSize = 10
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
                 label = "Public Beta"
