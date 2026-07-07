@@ -5127,21 +5127,11 @@ public final class AppStore: ConflictArbiter {
             return true
         }()
         if sessionID == openSessionID, eventChangesDisplay {
-            // Pull the full authoritative history *before* mutating any @Observable
-            // state (rather than appending the single event): combined with the
-            // monotonic guard below, this is robust against interleaving with
-            // reloadOpen (both only ever grow the list). Reading it up front also keeps
-            // `openSession` (which drives the "Working…" card) and `openTranscript` in
-            // the same synchronous main-actor turn — with the await sandwiched between
-            // the two writes, main-actor contention (many parallel sessions) let other
-            // work interleave there, rendering a running session over an empty
-            // transcript until ingest resumed.
-            let history = await controller.transcriptSoFar()
-            openSession = snapshot.session
-            applyOpenTranscript(history, for: sessionID)
-            openApprovals = snapshot.pendingApprovals
-            regenerateToolGroupSummaries()  // summarize any newly-settled tool-call groups
-            if case .runFinished = event.kind { regenerateSummary() }  // turn ended
+            // A turn end must regenerate the summary card even if its refresh is folded
+            // into a coalesced window — record it, keyed to the session so a chat switch
+            // mid-window can't leak the regen into the newly opened chat.
+            if case .runFinished = event.kind { openDisplayPendingTurnEnd = sessionID }
+            await refreshOpenDisplayThrottled(sessionID, controller)
         }
         // Record how far the observer has drained this session's event stream — any
         // work this event spawned (e.g. classification on runFinished) has been issued
