@@ -872,6 +872,9 @@ final class HostConnection {
         eventTask?.cancel(); eventTask = nil
         if let client { Task { await client.disconnect() } }
         client = nil
+        // A dropped connection loses the in-flight prefetch's remaining chunks — settle it empty
+        // so RemoteStore's queue isn't left waiting on a completion that will never arrive.
+        finishPrefetch(delivering: false)
     }
 }
 
