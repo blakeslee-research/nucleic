@@ -61,6 +61,14 @@ struct SessionDetailView: View {
     /// instead of easing/oscillating into place as the initial measurements settle —
     /// the tiny up-and-down jitter on open. Cleared a few frames after the open.
     @State private var transcriptSettling = true
+    /// Live width of the chat column, captured from `body`'s outer VStack. The transcript
+    /// eases its width changes across a horizontal window resize (see the `.animation` in
+    /// `scrollableTranscript`), keyed to its own GeometryReader width. The composer, dividers,
+    /// and approval bars sit outside that reader, so they need the same live width to ease in
+    /// lockstep — otherwise they snap straight to the window edge while the transcript trails
+    /// behind, and the two look horizontally disconnected mid-drag. This mirrors that width so
+    /// `chatColumn` can key an identical animation off it.
+    @State private var columnWidth: CGFloat = 0
     /// Gates the transcript's visibility on open: false from the moment a chat opens until its
     /// transcript has loaded and its eager layout has pinned to the bottom, then flipped true to
     /// reveal it in one shot. The bottom anchor settles over a few layout passes; holding the
