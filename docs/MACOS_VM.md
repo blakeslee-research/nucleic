@@ -266,9 +266,19 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 > password-auth SSH (askpass) and shuts the guest down — an **exec-ready base with zero manual
 > steps**, retiring the Setup-Assistant hand-work for the latest guests. The step is best-effort:
 > any failure publishes the installed base anyway and the classic manual path (§4.2) still works.
-> `bundle.json` records it as `accountProvisioned`. Toolchain + computer-use provisioning
-> (`provision-macos-guest.sh`) still follows, but can now run over SSH. Other 27 additions
-> (DiskImageKit, USB pass-through) remain future work.
+> `bundle.json` records it as `accountProvisioned`.
+>
+> **One-click full provisioning — wired in.** After the account exists, `buildBaseImage` runs the
+> **toolchain + native-agent provisioning over SSH itself** (`MacVMEngine+Provision.swift`): it boots
+> the base with `scripts/provision-macos-guest.sh` + the host key + the embedded `NucleicVMAgent.app`
+> staged over a virtiofs share, primes passwordless sudo, runs the provisioner unattended (dev
+> toolchain; and — when computer use is enabled — the agent app + LaunchAgent + its TCC grants), reads
+> back readiness, and powers off. So **Settings ▸ Virtual Machines ▸ Build base image** now produces a
+> fully golden, ready-to-plug-in base in one click. It's **reentrant**: on an already-installed base it
+> re-runs only provisioning, which is how the one-time SIP step (§12.5) completes — disable SIP once in
+> Recovery, click Build again, and the computer-use grants land. `bundle.json` carries the richer
+> `MacVMBaseStatus` (`provisioned`, `agentInstalled`, `sipDisabled`, `computerUseReady`). Other 27
+> additions (DiskImageKit, USB pass-through) remain future work.
 
 ---
 
