@@ -115,6 +115,28 @@ extension MacVMEngine {
 
 #if arch(arm64)
 extension MacVMEngine {
+    /// Run the toolchain/agent provisioning pass on an installed, account-provisioned base and fold
+    /// the result into its `bundle.json`. Best-effort on *content* — a SIP-on guest yields an
+    /// exec-ready-but-not-computer-use base — and throws only when the guest was unreachable, leaving
+    /// the published base intact for a retry (the reentrant "Build again" path).
+    func provisionAndFinalize(bundle: MacVMBundle, base: MacVMBaseStatus) async throws {
+        baseProgress = MacVMBaseProgress(phase: .provisioning, fraction: nil)
+        do {
+            let result = try await provisionBase(
+                bundle: bundle, installAgent: MacVMSettings.computerUseByDefault)
+            var status = base
+            status.provisioned = result.provisioned
+            status.agentInstalled = result.agentInstalled
+            status.sipDisabled = result.sipDisabled
+            status.computerUseReady = result.computerUseReady
+            writeBaseStatus(bundle, status)
+            baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
+        } catch {
+            baseProgress = nil
+            throw MacVMError.provisionFailed(String(describing: error))
+        }
+    }
+
     /// Boot the (installed, account-provisioned) base and run the toolchain + agent provisioning over
     /// SSH. Throws only when the guest can't be reached (boot/DHCP/sshd failure); a provisioner that
     /// runs but can't complete every step (e.g. SIP on ⇒ no TCC grants) returns partial flags rather
