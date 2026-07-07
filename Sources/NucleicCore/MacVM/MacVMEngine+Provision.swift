@@ -22,8 +22,8 @@ extension MacVMEngine {
     struct ProvisionResult: Sendable {
         var provisioned: Bool        // the toolchain script ran to completion (exec-ready)
         var agentInstalled: Bool     // NucleicVMAgent.app + LaunchAgent present in the guest
-        var sipDisabled: Bool        // SIP off (⇒ the computer-use TCC grants could be written)
-        var computerUseReady: Bool   // agent installed AND its TCC grants are in place
+        var sipDisabled: Bool        // SIP off (⇒ the AX agent's TCC grants could be written)
+        var axAgentReady: Bool       // AX agent installed AND its TCC grants are in place
     }
 
     /// Parsed readback of the `SIP=… APP=… LA=… TCC=…` line the guest echoes after provisioning.
