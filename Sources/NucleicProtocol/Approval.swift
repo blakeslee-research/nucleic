@@ -7,6 +7,13 @@ public enum Risk: String, Sendable, Codable {
     /// Run a command on the host machine, outside the sandbox container (HOST_EXEC).
     /// The highest-trust gate: always surfaced, never auto-approved.
     case hostExec
+
+    /// The high-trust gates a remote surface must never let you *allow* without opening the app's
+    /// biometric-gated card (destructive / network / host-exec). Every quick-resolve path — the
+    /// notification's inline Allow, the Live Activity's Allow button, the approval App Intents —
+    /// checks this so none is a softer gate than the app's card. Shared here (rather than defined
+    /// per surface) so the host that tags a summary and the phone that renders it agree.
+    public var isHigh: Bool { self == .destructive || self == .network || self == .hostExec }
 }
 
 public enum AlwaysScope: String, Sendable, Codable {
