@@ -1,5 +1,8 @@
+import AppKit
+import Darwin
 import Foundation
 import NucleicCore
+import Virtualization
 
 // Standalone de-risking spike for the macOS-VM rework (sibling of `container-spike`). NOT part of the
 // app. Drives the REAL `MacVMEngine` end-to-end to prove the Virtualization-framework path on a signed
