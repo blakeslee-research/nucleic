@@ -241,14 +241,16 @@ public actor PushRelayClient {
 
     private func sendLiveActivity(
         deviceID: String, token: String, topic: String?, event: String,
-        snapshot: LiveActivitySnapshot?, attributes: LiveActivityAttributes? = nil
+        snapshot: LiveActivitySnapshot?, attributes: LiveActivityAttributes? = nil,
+        alerting: Bool = false
     ) async {
         let body = LiveActivityPushBody(
             deviceId: deviceID, token: token,
             topic: (topic?.isEmpty == false) ? topic : nil, env: config.apnsEnv,
             event: event, contentState: snapshot,
             attributes: attributes,
-            attributesType: attributes == nil ? nil : Self.attributesTypeName)
+            attributesType: attributes == nil ? nil : Self.attributesTypeName,
+            alert: alerting ? "approval" : nil)
         guard let data = try? JSONEncoder().encode(body) else { return }
         let ok = await authedPostData("/v1/push/liveActivity", body: data)
         if !ok {
