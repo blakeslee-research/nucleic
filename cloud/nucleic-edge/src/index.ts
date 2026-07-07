@@ -311,8 +311,9 @@ async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
         // the type name they must decode into on the phone.
         attributes?: unknown;
         attributesType?: string;
-        // Set on an `update` that should sound/vibrate through the glance (a new approval arrived
-        // while the phone was away) — the host sends this instead of a separate wake tickle.
+        // Set on an `update` that should sound/vibrate through the glance (a session newly needs
+        // the user while the phone was away): "approval" | "input". The host sends this instead of
+        // a separate wake tickle / banner.
         alert?: string;
       }
     | null;
