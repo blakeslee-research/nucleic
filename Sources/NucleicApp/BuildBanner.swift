@@ -66,12 +66,11 @@ struct BuildInfo {
     }
 }
 
-/// Header strip warning that the window is a non-release build: a red tint for
-/// locally-built / pre-prod copies, canary-yellow for canary, blue for beta, gold for a release candidate. The
-/// leading edge names the channel; the commit hash and an all-caps "EXPERIMENTAL"
-/// badge sit on the trailing
-/// edge. The tint is kept translucent so it reads as a quiet marker rather than
-/// fighting the window background. Renders nothing for a shipping App Store release.
+/// Header strip warning that the window is a non-release build. The strip itself stays
+/// untinted; the channel color rides on the all-caps "EXPERIMENTAL" pill instead — red for
+/// locally-built / pre-prod copies, canary-yellow for canary, blue for beta, gold for a
+/// release candidate. The leading edge names the channel; the commit hash and the pill sit
+/// on the trailing edge. Renders nothing for a shipping App Store release.
 struct BuildBanner: View {
     var info: BuildInfo = .current
 
