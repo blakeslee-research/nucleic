@@ -278,6 +278,22 @@ extension MacVMEngine {
         defer { baseBuilding = false }
         try ensureSSHKey()
         let fm = FileManager.default
+
+        // Reentrancy: if the base is already installed + account-provisioned, skip the multi-GB
+        // install and (re)run only the toolchain/agent provisioning pass. This is the "disable SIP,
+        // click Build again" path, and lets a user re-provision after enabling computer use.
+        let existingBase = MacVMBundle(root: builtBaseDir)
+        if existingBase.isComplete, MacVMSettings.basePrebuiltPath == nil {
+            let status = readBaseStatus(existingBase)
+            guard status.accountProvisioned else {
+                throw MacVMError.provisionFailed(
+                    "the installed base has no key-authorized `agent` account yet — finish account "
+                        + "setup first (docs/MACOS_VM.md §4).")
+            }
+            try await provisionAndFinalize(bundle: existingBase, base: status)
+            return
+        }
+
         try fm.createDirectory(at: restoreDir, withIntermediateDirectories: true)
 
         let restoreURL = try await resolveRestoreImage(localPath: localRestoreImagePath)
