@@ -533,11 +533,19 @@ public enum MacVMSettings {
     public static let exposeByDefaultKey = "nucleic.macvm.exposeByDefault"
 
     /// When on, sandboxed sessions also expose `mac_vm_computer` — GUI computer-use (screenshots +
-    /// mouse/keyboard) driving the VM as a Mac dev simulator. A SEPARATE opt-in from `exposeByDefault`
-    /// because it needs a base image provisioned for it (auto-login, cliclick, pre-granted Screen
-    /// Recording + Accessibility TCC — see docs/MACOS_VM.md); a headless (exec-only) base image can't
-    /// serve it. Off by default; only meaningful while the service is on.
+    /// mouse/keyboard) driving the VM as a Mac dev simulator. A SEPARATE opt-in from `exposeByDefault`.
+    /// Capture + input run **host-side** through the guest's virtual display + virtual HID
+    /// (docs/MACOS_VM.md §12), so no in-guest permissions and no SIP are required. Off by default;
+    /// only meaningful while the service is on.
     public static let computerUseByDefaultKey = "nucleic.macvm.computerUseByDefault"
+
+    /// When on, the base image ALSO installs the optional in-guest **semantic AX agent**
+    /// (`NucleicVMAgent`): Accessibility-based control (act on a UI element by identity) and the only
+    /// channel that works on a macOS 26 guest where the framebuffer bug blanks app-window pixels. It
+    /// needs the guest's TCC grants — hence the one-time **SIP** step (docs/MACOS_VM.md §12.5). OFF by
+    /// default: the DEFAULT computer-use path is host-side virtual IO, which needs neither the agent
+    /// nor SIP. Only meaningful while the service is on.
+    public static let axAgentEnabledKey = "nucleic.macvm.axAgentEnabled"
 
     /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
     /// and present, the engine clones it directly and skips the install+provision path entirely. Empty
