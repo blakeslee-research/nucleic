@@ -594,9 +594,15 @@ public enum MacVMSettings {
     }
 
     /// Whether sandboxed sessions expose `mac_vm_computer` (GUI computer-use) by default (only while
-    /// the service is on). Requires a computer-use-provisioned base image.
+    /// the service is on). Host-side virtual IO, so any installed base can serve it — no provisioning.
     public static var computerUseByDefault: Bool {
         serviceEnabled && defaults.bool(forKey: computerUseByDefaultKey)
+    }
+
+    /// Whether the base image installs the optional in-guest semantic AX agent (the SIP-gated add-on;
+    /// see ``axAgentEnabledKey``). Only meaningful while the service is on.
+    public static var axAgentEnabled: Bool {
+        serviceEnabled && defaults.bool(forKey: axAgentEnabledKey)
     }
 
     /// Configured prebuilt-base path, or `nil`/empty when unset.
