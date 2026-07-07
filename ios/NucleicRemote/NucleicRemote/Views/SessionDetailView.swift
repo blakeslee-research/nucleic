@@ -31,56 +31,66 @@ struct SessionDetailView: View {
     }
 
     var body: some View {
-        TranscriptList(events: store.openEvents,
-                       scrollToBottomRequest: scrollToBottomRequest,
-                       isScrolledToBottom: $isScrolledToBottom)
-            // Measure the transcript's full height (the floating bar overlays it via safeAreaInset,
-            // so this frame is the whole screen area the card has to live within) and hand it to the
-            // action card so it can bound itself.
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(key: AvailableHeightKey.self, value: proxy.size.height)
+        // The detail's height comes from the enclosing GeometryReader — a value fixed by the parent
+        // (the navigation content area), never by anything inside it. The attention cards (approval /
+        // question) cap themselves to this so their buttons stay on-screen. Sourcing it from a
+        // GeometryReader — rather than measuring the transcript, whose height the cards' own bottom
+        // `safeAreaInset` resizes — makes the measurement categorically independent of the card, so
+        // the card can't feed its height back into the value it's sized from. That feedback was an
+        // unresolved layout cycle that pinned the main thread at 100% CPU during the push transition;
+        // it showed up intermittently because a feedback loop only diverges for some content/card-
+        // height combinations. It bit only the attention path (a card consumes this value; the plain
+        // composer doesn't), which is why a "Working" tap opened fine and an "attention" tap hung.
+        GeometryReader { proxy in
+            TranscriptList(events: store.openEvents,
+                           scrollToBottomRequest: scrollToBottomRequest,
+                           isScrolledToBottom: $isScrolledToBottom)
+                // The chat bar floats over the scrolling content on Liquid Glass instead of sitting
+                // in a boxed strip below it, so the transcript runs the full height of the screen.
+                .safeAreaInset(edge: .bottom) { actionArea }
+                .navigationTitle(summary?.title ?? "Session")
+                .navigationBarTitleDisplayMode(.inline)
+                // With a session open the floating chat bar owns the bottom edge, so the compact
+                // shell's `NucleicTabBar` slides away while this detail is pushed — driven by the
+                // `open`/`closeOpen` below, which set `store.compactDetailPresented` (so the bar hides
+                // from any entry point, not just the Sessions list), not a per-navigation tab-bar
+                // toolbar hide (which restored the system bar late and made the "+" jump). A no-op in
+                // the iPad split, which has no tab bar.
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) { sessionMenu }
                 }
-            }
-            .onPreferenceChange(AvailableHeightKey.self) { availableHeight = $0 }
-            // The chat bar floats over the scrolling content on Liquid Glass instead of sitting
-            // in a boxed strip below it, so the transcript runs the full height of the screen.
-            .safeAreaInset(edge: .bottom) { actionArea }
-            .navigationTitle(summary?.title ?? "Session")
-            .navigationBarTitleDisplayMode(.inline)
-            // With a session open the floating chat bar owns the bottom edge, so the compact
-            // shell's `NucleicTabBar` slides away while this detail is pushed — driven by the
-            // `open`/`closeOpen` below, which set `store.compactDetailPresented` (so the bar hides
-            // from any entry point, not just the Sessions list), not a per-navigation tab-bar
-            // toolbar hide (which restored the system bar late and made the "+" jump). A no-op in
-            // the iPad split, which has no tab bar.
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { sessionMenu }
-            }
-            .sheet(isPresented: $showDiff) { diffSheet }
-        .alert("Rename chat", isPresented: $showRename) {
-            TextField("Title", text: $renameDraft)
-            Button("Cancel", role: .cancel) {}
-            Button("Rename") { store.renameSession(sessionID, to: renameDraft) }
+                .sheet(isPresented: $showDiff) { diffSheet }
+                .alert("Rename chat", isPresented: $showRename) {
+                    TextField("Title", text: $renameDraft)
+                    Button("Cancel", role: .cancel) {}
+                    Button("Rename") { store.renameSession(sessionID, to: renameDraft) }
+                }
+                .confirmationDialog("Integrate this branch", isPresented: $showIntegrate, titleVisibility: .visible) {
+                    Button("Merge") { store.integrate(sessionID, .merge) }
+                    Button("Squash & merge") { store.integrate(sessionID, .squash) }
+                    Button("Rebase") { store.integrate(sessionID, .rebase) }
+                    Button("Cancel", role: .cancel) {}
+                }
+                .confirmationDialog(
+                    "Discard this session's branch and worktree? Unmerged work is lost.",
+                    isPresented: $showDiscard, titleVisibility: .visible
+                ) {
+                    Button("Discard", role: .destructive) { store.discard(sessionID) }
+                    Button("Cancel", role: .cancel) {}
+                }
+                .onAppear { store.open(sessionID) }
+                // Pass our own id so an iPad split-view A→B switch (which may mount B before A
+                // disappears) unsubscribes A without tearing down B's just-opened state.
+                .onDisappear { store.closeOpen(sessionID) }
+                .background { interruptShortcut }
+                // Publish the parent-determined height to the cards. `initial: true` seeds it on the
+                // first layout; it refreshes if the container resizes (rotation, keyboard, iPad split
+                // resize). Because `proxy.size.height` never depends on the card, updating this can't
+                // re-drive the measurement — no cycle.
+                .onChange(of: proxy.size.height, initial: true) { _, height in
+                    availableHeight = height
+                }
         }
-        .confirmationDialog("Integrate this branch", isPresented: $showIntegrate, titleVisibility: .visible) {
-            Button("Merge") { store.integrate(sessionID, .merge) }
-            Button("Squash & merge") { store.integrate(sessionID, .squash) }
-            Button("Rebase") { store.integrate(sessionID, .rebase) }
-            Button("Cancel", role: .cancel) {}
-        }
-        .confirmationDialog(
-            "Discard this session's branch and worktree? Unmerged work is lost.",
-            isPresented: $showDiscard, titleVisibility: .visible
-        ) {
-            Button("Discard", role: .destructive) { store.discard(sessionID) }
-            Button("Cancel", role: .cancel) {}
-        }
-        .onAppear { store.open(sessionID) }
-        // Pass our own id so an iPad split-view A→B switch (which may mount B before A
-        // disappears) unsubscribes A without tearing down B's just-opened state.
-        .onDisappear { store.closeOpen(sessionID) }
-        .background { interruptShortcut }
     }
 
     /// ⌘. interrupts a running session (the Mac's "stop" convention) — the action is otherwise
@@ -113,17 +123,37 @@ struct SessionDetailView: View {
             set: { store.setSessionEffort(sessionID, $0) })
     }
 
+    /// Memo for the context-occupancy scan below. The backward scan usually stops at the last
+    /// turn's usage event, but a stream with sparse (or no) usage reporting walks the whole
+    /// transcript — and `body` re-evaluates on every store change and keystroke, so an O(N) scan
+    /// per evaluation quietly compounds on long sessions. `(count, lastSeq)` pins the stream, as
+    /// in the projection cache; a class held in `@State` so updating it from `body` doesn't
+    /// itself invalidate the view.
+    private final class ContextScanCache {
+        var count = -1
+        var lastSeq: UInt64 = 0
+        var used: Int?
+    }
+    @State private var contextScanCache = ContextScanCache()
+
     /// Live context-window occupancy (newest turn's input tokens ÷ the model's window), read
-    /// from the transcript exactly as the Mac header does.
+    /// from the transcript exactly as the Mac header does. Only the token scan is memoized —
+    /// the window division stays live, so a model switch reflects immediately.
     private var contextPercent: Int? {
-        let used = store.openEvents.reversed().lazy.compactMap { event -> Int? in
-            switch event.kind {
-            case .turnCompleted(let turn): return turn.usage?.contextInputTokens
-            case .usage(let usage): return usage.contextInputTokens
-            default: return nil
-            }
-        }.first { $0 > 0 }
-        guard let used else { return nil }
+        let events = store.openEvents
+        let cache = contextScanCache
+        if cache.count != events.count || cache.lastSeq != (events.last?.seq ?? 0) {
+            cache.count = events.count
+            cache.lastSeq = events.last?.seq ?? 0
+            cache.used = events.reversed().lazy.compactMap { event -> Int? in
+                switch event.kind {
+                case .turnCompleted(let turn): return turn.usage?.contextInputTokens
+                case .usage(let usage): return usage.contextInputTokens
+                default: return nil
+                }
+            }.first { $0 > 0 }
+        }
+        guard let used = cache.used else { return nil }
         let window = store.modelCatalog.contextWindow(summary?.model)
         guard window > 0 else { return nil }
         return min(100, Int((Double(used) / Double(window)) * 100))
@@ -254,15 +284,6 @@ struct SessionDetailView: View {
     /// pending. Content scrolls beneath it; nothing renders when there's nothing to act on.
     private var actionArea: some View {
         VStack(spacing: 8) {
-            // The jump-to-bottom chevron rides here, immediately above the chat bar — not as a
-            // transcript overlay, which aligned to the scroll view's full-height bounds and so sat
-            // behind this floating bar at the screen's bottom edge. Shown only while scrolled up; a
-            // tap bumps the same scroll request the send button uses, so following resumes once the
-            // transcript reaches the bottom. Mirrors the Mac's `JumpToBottomButton`.
-            if !isScrolledToBottom {
-                JumpToBottomButton { scrollToBottomRequest += 1 }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
             // Interacting with a chat while the owning Mac is unreachable surfaces this first, so a
             // disabled composer reads as "offline / read-only history" rather than broken.
             if !store.connectivity.isLive { disconnectedBanner }
@@ -270,6 +291,29 @@ struct SessionDetailView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
+        // The jump-to-bottom chevron floats just above the chat bar as an *overlay* — deliberately
+        // not a stack member. This whole action area is the transcript's bottom `safeAreaInset`,
+        // so a stack-member chevron changed the scroll view's bottom inset by ~38pt every time it
+        // appeared — and its visibility is *decided by* that same scroll geometry
+        // (`isScrolledToBottom`). That geometry→chevron→geometry cycle could oscillate every
+        // frame near the follow threshold, re-layouting the whole eager transcript each time and
+        // pinning the main thread at 100% with the UI locked. An overlay contributes nothing to
+        // the inset height, so showing or hiding it can't move the scroll geometry at all.
+        // (It's not a transcript overlay either — that aligned to the scroll view's full-height
+        // bounds and sat behind this floating bar at the screen's bottom edge.) A tap bumps the
+        // same scroll request the send button uses, so following resumes once the transcript
+        // reaches the bottom. Mirrors the Mac's `JumpToBottomButton`.
+        .overlay(alignment: .top) {
+            if !isScrolledToBottom {
+                JumpToBottomButton { scrollToBottomRequest += 1 }
+                    // Hang the button fully *above* the bar: top-aligned, then shifted up by its
+                    // own 30pt height plus an 8pt gap. A render-time offset (not an alignment
+                    // guide, which misplaced it half-overlapping the bar's top edge) so the
+                    // placement is exact and — critically — contributes nothing to the inset.
+                    .offset(y: -38)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
         .animation(.easeInOut(duration: 0.15), value: isScrolledToBottom)
     }
 
@@ -352,6 +396,18 @@ struct SessionDetailView: View {
                                     .textFieldStyle(.plain)
                                     .lineLimit(1...4)
                                     .padding(.vertical, 3)
+                                // Stop the in-flight turn (the Mac's ⌘. / "Interrupt"). Shown only
+                                // while running and at control scope; send stays at the far right so
+                                // its position never shifts. Mirrors `interruptShortcut`.
+                                if running && store.canControl {
+                                    Button { store.interrupt(sessionID) } label: {
+                                        Image(systemName: "stop.circle.fill")
+                                            .font(.title2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .disabled(!store.connectivity.isLive)
+                                    .accessibilityLabel("Stop")
+                                }
                                 Button {
                                     store.sendInput(draft, to: sessionID)
                                     draft = ""
@@ -448,15 +504,6 @@ struct SessionDetailView: View {
     }
 }
 
-/// The transcript's measured height, fed to the floating action card so it can bound itself to the
-/// screen (see `availableHeight`).
-private struct AvailableHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat { 0 }
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
 struct TranscriptList: View {
     let events: [AgentEvent]
     /// Bumped by the parent when the user sends a message — a deliberate "show me what happens
@@ -481,14 +528,104 @@ struct TranscriptList: View {
     /// settling — a `.task(id:)` debounces it to detect when the opening layout has come to rest.
     @State private var transcriptContentHeight: CGFloat = 0
 
+    /// Incremental transcript projection (docs/TRANSCRIPT_INCREMENTAL_PROJECTION.md). Two layers:
+    /// a read memo that collapses the redundant `body` re-evaluations (settling layout bumps
+    /// `transcriptContentHeight` every frame while opening, and each bump re-runs `body` against
+    /// an unchanged stream), and — when the stream *has* grown — a stable-prefix fold that seals
+    /// everything before the live turn once and re-folds only the tail, so a streaming delta
+    /// costs O(live-tail) instead of re-folding all N events (which made long sessions cost
+    /// O(N²) over their lifetime). A class held in `@State` so reading/updating it from `body`
+    /// doesn't itself invalidate the view (SwiftUI stores the reference, never diffs interior).
+    @State private var projectionCache = IncrementalTranscriptProjection()
+
+    /// The in-flight background Markdown pre-warm (below), cancelled when a newer one supersedes
+    /// it or the transcript goes away — so a long warm can't outlive the view or stack up behind
+    /// row churn.
+    @State private var prewarmTask: Task<Void, Never>?
+
+    /// How many projected rows the pre-warm has already covered, so each later trigger snapshots
+    /// only the *new* rows instead of re-walking (and re-hashing) the whole transcript on every
+    /// row that lands — which would quietly re-introduce an O(N) main-thread pass per row. Held
+    /// in a box (not `@State` value) because updating it from `body`-adjacent code must not
+    /// invalidate the view.
+    private final class PrewarmProgress { var count = 0 }
+    @State private var prewarmProgress = PrewarmProgress()
+
     private var items: [TranscriptItem] {
-        TranscriptProjection.build(events, showRaw: showRaw, showLockEvents: showLockEvents)
+        projectionCache.items(for: events, showRaw: showRaw, showLockEvents: showLockEvents)
+    }
+
+    /// Kick off (or restart) the off-main Markdown pre-warm for the visible messages. `MarkdownText`
+    /// parses every prose line with `AttributedString(markdown:)` during the eager first layout — a
+    /// cost that lands on the main thread right as the session is pushed and the tab bar slides
+    /// away, jittering the load-in. Snapshot the message bodies here on the main actor (a cheap read
+    /// of the memoized projection), then parse them on a background task so that first layout finds
+    /// the caches already warm. Idempotent and self-cancelling; the parse results are the same
+    /// whichever thread fills the (thread-safe) caches. Incremental: only rows beyond the last
+    /// covered count are snapshotted (coalescing can shuffle nearby indices, but a missed body just
+    /// parses on first layout as before — the warm is an optimization, never a correctness gate).
+    private func prewarmMarkdown() {
+        let current = items
+        if current.count < prewarmProgress.count { prewarmProgress.count = 0 }  // stream reset
+        let bodies: [String] = current[prewarmProgress.count...].compactMap {
+            if case .message(_, let text) = $0.kind { return text } else { return nil }
+        }
+        prewarmProgress.count = current.count
+        guard !bodies.isEmpty else { return }
+        // Chain batches instead of cancelling the in-flight one: each batch covers *new* rows
+        // only, so cancelling a predecessor (say, the big open batch, superseded by the first
+        // streamed row) would permanently drop its coverage. `onDisappear` cancels the head of
+        // the chain; a predecessor mid-parse just finishes its bounded batch into shared caches.
+        prewarmTask = Task.detached(priority: .utility) { [previous = prewarmTask] in
+            await previous?.value
+            for body in bodies {
+                if Task.isCancelled { return }
+                MarkdownText.prewarm(body)
+            }
+        }
     }
 
     /// How much content may still sit below the viewport's bottom edge and still count as "at
     /// the bottom" — a little slack so streaming deltas and rounding never flip the gate. Mirrors
     /// the Mac's `bottomFollowThreshold`.
     private let bottomFollowThreshold: CGFloat = 24
+
+    /// How far a *user* scroll must move away from the bottom before following disengages. Wider
+    /// than the re-engage threshold above on purpose (hysteresis): the action bar's height isn't
+    /// constant (composer lines grow, the working row appears, the keyboard dismisses
+    /// interactively), and every inset change perturbs the scroll geometry by tens of points. A
+    /// single threshold read both ways let one such perturbation flip the gate, whose reactions
+    /// (anchor toggle, bar animation) perturbed the geometry again — an oscillation that
+    /// re-layouted the whole eager transcript every frame and pinned the main thread at 100%.
+    /// The band is wider than any bar-height delta, so only a deliberate scroll crosses it.
+    private let bottomUnfollowThreshold: CGFloat = 64
+
+    /// The live scroll phase, used to tell *user* scrolling (an active drag / flick decelerating)
+    /// from programmatic motion (autoscroll animations, anchor re-pins, inset changes). Only a
+    /// user-driven phase may disengage bottom-following — a programmatic perturbation can only
+    /// ever re-engage it — which structurally breaks every geometry→state→geometry feedback
+    /// cycle: no chain of layout reactions can take the gate false and sustain itself.
+    ///
+    /// `.tracking` (finger down, no displacement yet) deliberately does NOT count: a finger
+    /// resting on the transcript scrolls nothing, but touching down *stops a live deceleration*,
+    /// and that stop emits a final far-from-bottom geometry reading under `.tracking`. Tapping
+    /// the chevron mid-deceleration raced exactly that emission against the tap's "follow again"
+    /// — when the stop reading landed after it, following disengaged right back and the chevron
+    /// stuck until a second tap. Real scroll-aways always pass through `.interacting`.
+    @State private var scrollPhase: ScrollPhase = .idle
+    private var isUserScrolling: Bool {
+        scrollPhase == .interacting || scrollPhase == .decelerating
+    }
+
+    /// True from an explicit jump (chevron / send) until the scroll actually reaches the bottom.
+    /// While set, the unfollow branch is suppressed entirely: phase changes and geometry
+    /// emissions are delivered on separate callbacks with no ordering guarantee, so a stopping
+    /// fling could emit one last far-from-bottom reading whose *recorded* phase was still
+    /// user-driven (`.decelerating`) — landing after the tap's "follow again" and disengaging it,
+    /// which left the chevron up until a second tap. The latch outlives any stale emission and
+    /// clears on arrival at the bottom, or the moment the user genuinely grabs the transcript
+    /// again (`.interacting`), so a mid-jump scroll-away still works.
+    @State private var jumpingToBottom = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -527,22 +664,35 @@ struct TranscriptList: View {
             // they scroll away, which lets new content land off-screen below instead of dragging
             // the viewport, and restore `.bottom` once they're back at the end.
             .defaultScrollAnchor(isScrolledToBottom ? .bottom : nil)
+            .onScrollPhaseChange { _, newPhase in
+                scrollPhase = newPhase
+                // A real grab (drag displacement, not a mere touch-down) takes over from an
+                // in-flight programmatic jump: the user may scroll away again immediately.
+                if newPhase == .interacting { jumpingToBottom = false }
+            }
             // Track the live scroll position straight from the scroll view's geometry: how much
-            // content still sits below the viewport bottom. Within the slack threshold means the
-            // user is parked at the end (live output keeps following); scrolling up flips this
-            // false, which drops the anchor (above) and reveals the jump-to-bottom chevron.
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y
-                    <= bottomFollowThreshold
-            } action: { _, atBottom in
-                // While the chat is opening the layout grows over a few passes and the scroll
-                // offset lags each growth by a frame — sampling that frame reads "not at bottom"
-                // even though `.defaultScrollAnchor(.bottom)` is about to re-pin. So during the
-                // open window accept only "at bottom" readings; honor real scroll-ups after.
-                if transcriptSettling {
-                    if atBottom { isScrolledToBottom = true }
-                } else {
-                    isScrolledToBottom = atBottom
+            // content still sits below the viewport bottom. Parked within the follow threshold
+            // means live output keeps following; a *user* scroll past the (wider) unfollow
+            // threshold flips it false, which drops the anchor (above) and reveals the chevron.
+            // Asymmetric on purpose — see `bottomUnfollowThreshold` / `isUserScrolling`: a
+            // programmatic geometry change (anchor re-pin, bar resize, keyboard, autoscroll
+            // animation) may re-engage following but can never disengage it, so no layout
+            // feedback cycle through this gate can sustain itself. Tracking the rounded distance
+            // (not a Bool) also means every scroll emits fresh values, so the gate can't latch
+            // against a stale reading (the old settle-window latch bug).
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                (geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y).rounded()
+            } action: { _, distance in
+                if distance <= bottomFollowThreshold {
+                    isScrolledToBottom = true
+                    jumpingToBottom = false  // arrived — the jump is complete
+                } else if !transcriptSettling, distance > bottomUnfollowThreshold, isUserScrolling,
+                          !jumpingToBottom {
+                    // While the chat is opening the layout grows over a few passes and the offset
+                    // lags each growth by a frame — those frames read "not at bottom" even though
+                    // `.defaultScrollAnchor(.bottom)` is about to re-pin, so settling accepts
+                    // only re-engagement (the `!transcriptSettling` above).
+                    isScrolledToBottom = false
                 }
             }
             // Detect when the opening layout has come to rest: track the content height while
@@ -556,19 +706,54 @@ struct TranscriptList: View {
                 guard transcriptSettling, transcriptContentHeight > 0 else { return }
                 try? await Task.sleep(for: .milliseconds(80))
                 if Task.isCancelled { return }
+                // Pin to the true bottom before opening the gate. The settling layout lands a
+                // hair off the bottom, so the passive `.defaultScrollAnchor` alone leaves the
+                // scroll geometry reading "not at bottom" — and that stale reading latches
+                // `onScrollGeometryChange`'s tracked value at `false` while the gate above holds
+                // `isScrolledToBottom` at `true`. Because the callback only fires on a *change*,
+                // the user's first real scroll-up (still `false`) then never fires it: the chevron
+                // never appears and live output keeps yanking the view to the bottom, until a
+                // down-then-up round-trip finally re-emits the change. An explicit pin nudges the
+                // offset the last hair, forcing a fresh "at bottom" emission that re-syncs the
+                // tracker with the gate. Mirrors the Mac's reveal pin.
+                scrollToEnd(proxy, animated: false)
                 transcriptSettling = false
             }
             // Coalescing means item count lags event count; key the autoscroll on the raw stream
             // so every streamed delta keeps the view pinned to the bottom — but only while the
-            // user is already parked there. Scrolling up to read history is never yanked down.
+            // user is already parked there. Scrolling up to read history is never yanked down,
+            // and a finger actively on the transcript is never fought mid-drag (the drag that
+            // takes them past the unfollow threshold flips the gate; until then the native
+            // bottom anchor alone keeps content pinned, without a scroll grabbing the viewport
+            // back out of their hand). Never animated: while pinned, the bottom anchor provides
+            // the visual continuity and this call only closes the last few points — but a
+            // session still *opening* keeps receiving history merges (cached transcript,
+            // reconnect backfill) after the settle window closes, and animating those rode the
+            // viewport visibly down through the whole transcript instead of landing at the end.
             .onChange(of: events.count) {
-                if isScrolledToBottom { scrollToEnd(proxy, animated: !transcriptSettling) }
+                if isScrolledToBottom, !isUserScrolling {
+                    scrollToEnd(proxy, animated: false)
+                }
             }
-            // An explicit jump — the chevron or sending a message — always wins. The chevron
-            // itself lives in the parent's chat bar (above the composer), not as an overlay here,
-            // so it sits over the composer instead of behind the floating bar; a tap bumps this
-            // same request, and following resumes once the geometry reader sees the bottom.
-            .onChange(of: scrollToBottomRequest) { scrollToEnd(proxy) }
+            // An explicit jump — the chevron or sending a message — always wins, and it *is* the
+            // user saying "follow again": re-engage the gate directly rather than waiting for the
+            // geometry to confirm. The animated scroll can come to rest a few points short of the
+            // follow threshold (content padding, inset rounding), which sat inside the hysteresis
+            // band — following never re-engaged and the chevron lingered until the user manually
+            // scrolled the last few points. Setting the gate here hides the chevron immediately
+            // and hands pinning back to the bottom anchor; a later real scroll-up still
+            // disengages it as usual.
+            .onChange(of: scrollToBottomRequest) {
+                isScrolledToBottom = true
+                jumpingToBottom = true
+                scrollToEnd(proxy)
+            }
+            // Warm the Markdown parse caches off the main thread whenever the row set grows —
+            // `initial: true` fires it for the batch that lands on open (the expensive case), and
+            // each later new row tops it up. Keyed on the row *count*, so streaming deltas into an
+            // existing row (which don't change the count) never re-arm it. `items.count` is O(1).
+            .onChange(of: items.count, initial: true) { _, _ in prewarmMarkdown() }
+            .onDisappear { prewarmTask?.cancel() }
         }
     }
 

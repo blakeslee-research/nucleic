@@ -13,12 +13,18 @@ import Foundation
 ///   - ``Decision/hostOnly``            — a genuine macOS-only tool is in the pipeline; proceed
 ///                                         through the normal approval (and "Allow for session"
 ///                                         may blanket it).
+///   - ``Decision/readOnly``            — a read-only inspection utility (`cat`, `find`, `grep`, …)
+///                                         that can look at, but not mutate, the host; **allowed**
+///                                         through the normal approval, same as ``hostOnly``.
 ///   - ``Decision/containerRunnable``   — a program that definitely runs in the container; **deny**
 ///                                         with guidance to run it there, before any approval.
 ///   - ``Decision/ambiguous``           — nothing proves it needs the host (`make`, `bash -c "…"`,
 ///                                         a bare script path); **force a fresh approval prompt**
 ///                                         every time, so "Allow for session" can never wave it
 ///                                         through unseen.
+///   - ``Decision/secretFileBlocked``   — the command reads a `.env` secrets file; **hard-denied**,
+///                                         unconditionally, before anything else — it never reaches
+///                                         an approval prompt and no session grant can wave it past.
 ///
 /// The classification reuses ``HostCommandSummary`` (the same tested parser the approval UI uses)
 /// so it sees the *real* programs a pipeline runs — heredoc-, `sudo`-, and `cd`-aware — not a
@@ -27,10 +33,15 @@ public enum HostExecPolicy {
     public enum Decision: Equatable, Sendable {
         /// A macOS-only toolchain command — the one legitimate reason to escape the sandbox.
         case hostOnly
+        /// A read-only inspection utility (`cat`, `find`, `grep`, …) — permitted on the host, since
+        /// it can look at but not mutate the machine. The named program is the recognized utility.
+        case readOnly(program: String)
         /// A command that definitely runs inside the container; the named program is the offender.
         case containerRunnable(program: String)
         /// Can't be shown to need the host — force a fresh human decision rather than block or allow.
         case ambiguous
+        /// The command reads a `.env` secrets file — forbidden outright, no matter what else it does.
+        case secretFileBlocked
     }
 
     /// The macOS-only toolchain: Swift compilation, Xcode build/sign/package, the simulator. These
@@ -44,24 +55,40 @@ public enum HostExecPolicy {
         "pkgbuild", "productbuild", "agvtool",
     ]
 
-    /// Programs that plainly run inside the sandbox: the container's own toolchains (Node, Python,
-    /// Ruby, Go, Rust) and ordinary text/file utilities. There is no reason to run these on the host,
-    /// so a command whose only recognized program is one of these is denied with a pointer back to
-    /// the container. `git`/`gh` are here for a consistent message; they are already hard-blocked by
-    /// the `block-host-shims.mjs` PreToolUse shield before they reach this gate.
+    /// Programs that plainly run inside the sandbox: the container's own language toolchains (Node,
+    /// Python, Ruby, Go, Rust) and the VCS shims. There is no reason to run these on the host, so a
+    /// command whose only recognized program is one of these is denied with a pointer back to the
+    /// container. `git`/`gh` are here for a consistent message; they are already hard-blocked by the
+    /// `block-host-shims.mjs` PreToolUse shield before they reach this gate.
     static let containerRunnablePrograms: Set<String> = [
         "node", "nodejs", "npm", "npx", "pnpm", "yarn", "bun", "deno",
         "python", "python2", "python3", "pip", "pip3", "pipx", "poetry", "pytest", "tox",
         "ruby", "gem", "bundle", "rake", "php", "composer",
         "go", "cargo", "rustc", "rustup",
-        "ls", "cat", "grep", "rg", "egrep", "fgrep", "sed", "awk", "gawk", "find",
-        "head", "tail", "wc", "sort", "uniq", "cut", "tr", "echo", "printf",
-        "jq", "yq", "tree", "diff", "stat",
         "git", "gh",
+    ]
+
+    /// Read-only inspection utilities that are *permitted* on the host. These only look at the
+    /// machine — list, read, search, slice, and compare files — they can't mutate it, so letting the
+    /// agent run them (with the usual approval) is safe and often genuinely useful for inspecting
+    /// host-only state the container can't see. A command whose recognized programs are all in this
+    /// set classifies as ``Decision/readOnly`` and goes through the normal approval, not a denial.
+    /// (Reading a `.env` secrets file is still blocked outright — see ``referencesDotenvFile(_:)`` —
+    /// regardless of which of these tools would do the reading.)
+    static let readOnlyPrograms: Set<String> = [
+        "ls", "cat", "bat", "grep", "rg", "egrep", "fgrep", "find", "fd",
+        "head", "tail", "wc", "sort", "uniq", "cut", "tr", "nl", "od", "xxd", "strings",
+        "echo", "printf", "jq", "yq", "tree", "diff", "stat", "file", "du", "df",
+        "pwd", "which", "whoami", "date", "printenv", "hostname", "uname", "less", "more",
     ]
 
     /// Classify a `host_exec` command from its text alone.
     public static func classify(_ command: String) -> Decision {
+        // Absolute, and checked first: reading a `.env` secrets file is forbidden outright, ahead of
+        // every other consideration — so even `cat .env` piped through a genuine host tool, or a
+        // `.env` read hidden inside an otherwise-approvable command, is denied and never prompted.
+        if referencesDotenvFile(command) { return .secretFileBlocked }
+
         guard let summary = HostCommandSummary.summary(for: command) else { return .ambiguous }
         let programs = summary.invocations.map { $0.program.lowercased() }
         guard !programs.isEmpty else { return .ambiguous }
@@ -75,9 +102,49 @@ public enum HostExecPolicy {
             return .containerRunnable(program: offender)
         }
 
+        // No container toolchain either, but a recognized read-only inspection utility → allow it
+        // on the host (through the normal approval), rather than forcing it back to the container.
+        if let tool = programs.first(where: readOnlyPrograms.contains) {
+            return .readOnly(program: tool)
+        }
+
         // Nothing recognized either way — `make` (might invoke swift, might not), `bash -c "…"`,
         // a bare `./script.sh`. Can't prove it needs the host, so force a fresh human decision.
         return .ambiguous
+    }
+
+    /// Whether the command text references a `.env` secrets file — the dotenv family (`.env`,
+    /// `.env.local`, `.env.production`, …), at any path (`.env`, `./config/.env`, `/app/.env`).
+    /// Detection is a deterministic scan of the raw command for a `.env` filename token: a `.env`
+    /// that starts a filename (preceded by start-of-string, whitespace, `/`, a quote, `=`, or a
+    /// shell operator) and isn't part of a longer name — so `cat .env`, `grep X ./config/.env`, and
+    /// `head /app/.env.local` all match, while `.environment`, `.envrc`, and `foo.env` (basenames
+    /// that merely contain the letters) do not.
+    ///
+    /// This is a deterministic guardrail, not a sandbox: an obfuscated read (variable expansion,
+    /// `$(…)`, base64, a copy-then-read) can still slip past, exactly like every other text-level
+    /// check on this gate. It reliably stops the direct, common forms of reading a `.env`.
+    static func referencesDotenvFile(_ command: String) -> Bool {
+        guard let regex = dotenvReference else { return false }
+        let range = NSRange(command.startIndex..., in: command)
+        return regex.firstMatch(in: command, range: range) != nil
+    }
+
+    /// Matches a `.env` filename token: `\.env` not preceded by a name char (so it's the *start* of
+    /// a hidden filename, not the `.env` tail of `foo.env`) and not followed by a name char other
+    /// than `.` (so `.env` and `.env.local` match but `.environment`/`.envrc` don't). Case-
+    /// insensitive to also catch `.ENV`. A nil regex (never, for this static pattern) fails open.
+    private static let dotenvReference = try? NSRegularExpression(
+        pattern: "(?<![A-Za-z0-9_.\\-])\\.env(?![A-Za-z0-9_\\-])",
+        options: [.caseInsensitive])
+
+    /// The denial returned when a command tries to read a `.env` secrets file. This is a hard,
+    /// unconditional block — not friction to retry past — so the message says so plainly.
+    public static func secretFileBlockedDenial() -> String {
+        "Blocked host_exec: reading `.env` files is not permitted. `.env` files hold secrets "
+            + "(API keys, tokens, credentials), so host_exec refuses to read them — there is no "
+            + "reason and no approval that lifts this. Remove the `.env` reference; if you need a "
+            + "specific non-secret value, obtain it another way."
     }
 
     /// The denial returned when a clearly-container-runnable command is attempted on the host.

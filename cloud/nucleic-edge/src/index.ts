@@ -214,7 +214,7 @@ async function pushNotify(request: Request, env: Env): Promise<Response> {
   const cfg = apnsConfig(env);
   if (!cfg) return new Response("apns not configured", { status: 503 });
 
-  const body = (await safeJson(request)) as { deviceId?: string } | null;
+  const body = (await safeJson(request)) as { deviceId?: string; kind?: string } | null;
   if (!body?.deviceId) return new Response("deviceId required", { status: 422 });
   // Scoped: a host may only wake devices it registered (404 either way, so a probe can't
   // distinguish "unknown device" from "someone else's device").
@@ -225,7 +225,9 @@ async function pushNotify(request: Request, env: Env): Promise<Response> {
   // runs); the global APNS_ENV / APNS_TOPIC secrets only back records that predate them.
   const apsEnv = rec.env ?? cfg.env;
   const topic = rec.topic ?? cfg.topic;
-  const result = await sendApns({ ...cfg, env: apsEnv, topic }, rec.token, approvalPayload());
+  // `kind:"question"` ⇒ the block is an agent question, so the alert reads "waiting for your
+  // answer" rather than "…approval". Absent/any other value keeps the approval wording.
+  const result = await sendApns({ ...cfg, env: apsEnv, topic }, rec.token, approvalPayload(body.kind === "question"));
   logPush("notify", body.deviceId, topic, apsEnv, result);
   return json(result, result.status === 200 ? 200 : 502);
 }

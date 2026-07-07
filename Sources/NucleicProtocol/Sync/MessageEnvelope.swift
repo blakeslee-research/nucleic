@@ -89,6 +89,14 @@ public enum ClientMsg: Sendable, Equatable {
     /// does and survives app termination. Read-only (scope ≥ view) and same gating as
     /// `registerLiveActivity` — send only when the host advertised `WireCapabilities.canPushLiveActivity`.
     case registerPushToStartToken(String)
+    /// Report whether this device's app is currently **foreground** (`true`) or backgrounded
+    /// (`false`). The host uses it to pick the Live Activity path (UX_IOS §5.3): a foreground phone
+    /// creates the glance itself over the socket, so the host defers; a backgrounded phone can't
+    /// reliably start one — even while its socket lingers — so the host push-to-starts it instead.
+    /// Sent on connect and on every foreground/background transition. Read-only (scope ≥ view). Send
+    /// only when the host advertised `WireCapabilities.canReceiveForegroundState`; an older host
+    /// throws on the unknown tag.
+    case setForeground(Bool)
 
     /// Ask a connected Mac to open a pairing window and hand back its join code so the phone can
     /// display it — the "add a device to this mesh" button. The host answers with
@@ -307,6 +315,7 @@ extension ClientMsg: Codable {
             self = .endLiveActivity(try c.decode(String.self, forKey: .activityID))
         case "registerPushToStartToken":
             self = .registerPushToStartToken(try c.decode(String.self, forKey: .pushToStartToken))
+        case "setForeground": self = .setForeground(try c.decode(Bool.self, forKey: .flag))
         case "requestPairingCode": self = .requestPairingCode
         case "cancelPairingCode": self = .cancelPairingCode
         case "respondMacPair":
@@ -432,6 +441,9 @@ extension ClientMsg: Codable {
         case .registerPushToStartToken(let token):
             try c.encode("registerPushToStartToken", forKey: .t)
             try c.encode(token, forKey: .pushToStartToken)
+        case .setForeground(let foreground):
+            try c.encode("setForeground", forKey: .t)
+            try c.encode(foreground, forKey: .flag)
         case .requestPairingCode:
             try c.encode("requestPairingCode", forKey: .t)
         case .cancelPairingCode:

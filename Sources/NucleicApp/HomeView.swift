@@ -161,10 +161,9 @@ struct StreakBadge: View {
     static let showKey = "nucleic.home.showStreak"
     let days: Int
     /// Streak freezes in reserve (one earned per five days), each able to cover a missed day.
-    /// Shown as a small iced-blue snowflake tally beside the count when any are banked.
+    /// Surfaced only in the tooltip (`helpText`), not as an on-card counter.
     var freezes: Int = 0
 
-    @Environment(\.appPalette) private var palette
     /// Drives the repeating charge pulse; toggled on appear so the animation runs forever.
     @State private var charged = false
 
@@ -209,22 +208,16 @@ struct StreakBadge: View {
                 .animation(active ? .easeInOut(duration: pulsePeriod).repeatForever(autoreverses: true) : .default,
                            value: pulsing)
                 .onAppear { charged = true }
+                // A fixed leading slot pins the bolt in place: the glyph grows with the streak
+                // but its footprint doesn't, so it stays locked to the left of the count and
+                // never drifts into or overlaps the "day streak" label.
+                .frame(width: 32, alignment: .center)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(days)")
                     .font(.system(size: 26, weight: .semibold).monospacedDigit())
                 Text("day streak")
                     .font(.system(size: 26, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
-            }
-            // Banked freezes: a small iced-blue snowflake tally, shown only when the streak is
-            // live and at least one freeze is in reserve.
-            if active && freezes > 0 {
-                HStack(spacing: 3) {
-                    Image(systemName: "snowflake")
-                    Text("\(freezes)").monospacedDigit()
-                }
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(palette.frozen)
             }
         }
         .opacity(active ? 1 : 0.55)
@@ -311,6 +304,18 @@ struct ActivityGrid: View {
     /// Missed days a streak freeze kept alive — drawn in the frozen blue instead of the
     /// empty-day gray, so a bridged gap reads as "saved" rather than skipped.
     var frozenDays: Set<Date> = []
+    /// Brightness scales for the whole grid, computed once per data change (at init). This
+    /// used to be built inside the render pass, which re-derived both percentile scales on
+    /// every body evaluation — including each hover enter/leave over the grid's cells.
+    private let shading: ActivityShading
+
+    init(activityByDay: [Date: Int], tokensByDay: [Date: Int] = [:], frozenDays: Set<Date> = []) {
+        self.activityByDay = activityByDay
+        self.tokensByDay = tokensByDay
+        self.frozenDays = frozenDays
+        self.shading = ActivityShading(tokensByDay: tokensByDay, messagesByDay: activityByDay)
+    }
+
     private let cell: CGFloat = 16
     private let gap: CGFloat = 3
     private let minWeeks = 16
@@ -355,10 +360,8 @@ struct ActivityGrid: View {
         let startOfThisWeek = calendar.date(byAdding: .day, value: -(weekday - 1), to: today)!
         let gridStart = calendar.date(byAdding: .day, value: -7 * (weeks - 1), to: startOfThisWeek)!
         // Brightness is relative to *this user's* activity, with outliers excluded so a few
-        // marathon days don't crush the everyday range. Shades by tokens-per-day, falling back to
-        // message count for days without recorded usage. Computed once for the whole grid.
-        let shading = ActivityShading(tokensByDay: tokensByDay, messagesByDay: activityByDay)
-
+        // marathon days don't crush the everyday range. Shades by tokens-per-day, falling back
+        // to message count for days without recorded usage. `shading` is computed once at init.
         return HStack(alignment: .top, spacing: gap) {
             ForEach(0..<weeks, id: \.self) { column in
                 VStack(spacing: gap) {

@@ -68,6 +68,17 @@ test("approvalPayload carries no content", () => {
   assert.equal(/transcript|diff|prompt|secret/.test(JSON.stringify(p)), false);
 });
 
+test("approvalPayload picks the loc-key from the block category", () => {
+  const locKey = (p: Record<string, unknown>) =>
+    ((p.aps as { alert: { "loc-key": string } }).alert)["loc-key"];
+  // Default (a tool approval) waits for an approval; a question waits for an answer.
+  assert.equal(locKey(approvalPayload()), "approval.pending");
+  assert.equal(locKey(approvalPayload(false)), "approval.pending");
+  assert.equal(locKey(approvalPayload(true)), "question.pending");
+  // Still content-free either way.
+  assert.equal(/transcript|diff|prompt|secret/.test(JSON.stringify(approvalPayload(true))), false);
+});
+
 test("sendApns posts to the sandbox host with APNS headers", async () => {
   const { pem } = await freshKey();
   const cfg: ApnsConfig = {

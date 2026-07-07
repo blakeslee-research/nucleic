@@ -40,7 +40,10 @@ struct SettingsView: View {
                 sidebarSection(.environments)
                 sidebarSection(.connectivity)
             }
-            .navigationSplitViewColumnWidth(min: 291, ideal: 291, max: 338)
+            // Fixed sidebar width: 1.3× the former 291pt minimum (≈378) — wide enough to
+            // fit every tab name without truncating to "…". Equal min/ideal/max pins the
+            // column so the divider can't be dragged and layout can't rescale it.
+            .navigationSplitViewColumnWidth(min: 378, ideal: 378, max: 378)
             // Settings should always show its sidebar: drop the manual collapse control, and pin the
             // AppKit split-view item open so a narrow window can't auto-collapse it either.
             .toolbar(removing: .sidebarToggle)
@@ -50,7 +53,10 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 560, idealWidth: 580, maxWidth: 780, minHeight: 560, maxHeight: .infinity)
+        // Fixed overall width so the settings window can't be resized narrow (which is what
+        // drove the sidebar's auto-collapse). 378pt sidebar + ~462pt detail = 840. Height stays
+        // flexible.
+        .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
@@ -75,6 +81,7 @@ struct SettingsView: View {
         case .notifications: NotificationSettingsTab()
         case .chats: ChatSettingsTab()
         case .agents: AgentsSettingsTab()
+        case .usage: UsageSettingsTab()
         case .intelligence: IntelligenceSettingsTab()
         case .sandbox: SandboxSettingsTab()
         case .virtualMachines: MacVMSettingsTab()
@@ -99,6 +106,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case control = 8
     case git = 9
     case orbital = 10
+    case usage = 11
 
     var id: Int { rawValue }
 
@@ -115,6 +123,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .control: "Control"
         case .git: "Git"
         case .orbital: "Orbital"
+        case .usage: "Usage"
         }
     }
 
@@ -131,6 +140,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
         case .orbital: "network"
+        case .usage: "gauge.with.dots.needle.67percent"
         }
     }
 }
@@ -157,7 +167,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
     var panes: [SettingsPane] {
         switch self {
         case .interface: [.general, .appearance, .notifications, .chats]
-        case .agents: [.agents, .intelligence]
+        case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines, .control]
         case .connectivity: [.git, .orbital]
         }
@@ -338,11 +348,13 @@ private struct GeneralSettingsTab: View {
         .formStyle(.grouped)
     }
 
-    /// "Version 0.1.0 (build a1b2c3d)" — the marketing version (`CFBundleShortVersionString`)
-    /// and the commit the binary was built from, both resolved once by `BuildInfo`.
+    /// "Version 0.1.0 (build a1b2c3d 863)" — the marketing version (`CFBundleShortVersionString`),
+    /// the commit the binary was built from, and the monotonic `CFBundleVersion` build number,
+    /// all resolved once by `BuildInfo`.
     private static var versionFooter: String {
         let info = BuildInfo.current
-        return "Version \(info.version ?? "—") (build \(info.buildLabel))"
+        let build = [info.buildLabel, info.buildNumber].compactMap { $0 }.joined(separator: " ")
+        return "Version \(info.version ?? "—") (build \(build))"
     }
 
     /// The text/spinner shown next to the update button, reflecting the last manual check.
@@ -466,6 +478,11 @@ private struct MacVMSettingsTab: View {
                         + "Mac builds without colliding on the shared host. Heavy: several GB of RAM "
                         + "per VM, plus a one-time base-image install.")
                         .settingsCaption()
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "internaldrive.fill").foregroundStyle(.orange)
+                        Text("Keep at least **64 GB** of free disk space before enabling. The golden base image, its downloaded restore image, and each per-session VM disk add up fast — running low can stall builds or corrupt a VM mid-run.")
+                            .font(.caption)
+                    }
                 }
                 Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
                     .disabled(!serviceEnabled || !supported)
@@ -1221,6 +1238,27 @@ private struct AgentsSettingsTab: View {
                 if isOn { enabled.insert(provider) } else { enabled.remove(provider) }
                 store.setEnabledStatusProviders(enabled)
             })
+    }
+}
+
+/// Usage: the subscription-limit gauges from the home dashboard, gathered into Settings so
+/// they're checkable without leaving the panel. Claude is live — the same `QuotaCard` the home
+/// view shows, reading `AppStore.subscriptionUsage`. Codex is a placeholder (`CodexUsageCard`)
+/// until its usage backend is wired up. Not a `Form`: the pane shows the dashboard cards
+/// verbatim so the two views stay identical.
+private struct UsageSettingsTab: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("The same account-wide subscription limits shown on the home dashboard.")
+                    .settingsCaption()
+
+                QuotaCard(title: "Claude")
+                CodexUsageCard()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
     }
 }
 

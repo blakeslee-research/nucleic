@@ -30,6 +30,9 @@ struct BuildInfo {
     let buildLabel: String
     /// `CFBundleShortVersionString` when present, else `nil`.
     let version: String?
+    /// The monotonic `CFBundleVersion` build number (from `NUCLEIC_BUILD_NUMBER`),
+    /// or `nil` when not present in the bundle.
+    let buildNumber: String?
 
     /// Resolved once — none of this changes while the app is running.
     static let current = BuildInfo()
@@ -37,6 +40,7 @@ struct BuildInfo {
     init() {
         let info = Bundle.main.infoDictionary
         version = info?["CFBundleShortVersionString"] as? String
+        buildNumber = info?["CFBundleVersion"] as? String
         let commit = GitCommit.hash
         buildLabel = (commit == "unknown" ? nil : commit)
             ?? (info?["CFBundleVersion"] as? String)

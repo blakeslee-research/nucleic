@@ -43,6 +43,12 @@ public actor SyncHost {
     /// on the lock screen. Cleared when the update token arrives, when the activity ends, or when a
     /// fresh push-to-start token is registered.
     private var pushStarted: Set<String> = []
+    /// Per-connected-device foreground flag from `ClientMsg.setForeground` (absent = a client that
+    /// predates the message). A *foreground* phone creates its own Live Activity over the socket, so
+    /// the host defers; a *backgrounded* one can't reliably start one — even while its socket briefly
+    /// lingers after it suspends — so the host push-to-starts the glance instead. Cleared on
+    /// disconnect so a stale value can never suppress a reconnecting phone's push-to-start.
+    private var deviceForeground: [String: Bool] = [:]
     /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
     /// (nil = nothing pushed / ended).
     private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
@@ -164,6 +170,9 @@ public actor SyncHost {
         handlers.remove(handler)
         if !deviceID.isEmpty, handlersByDevice[deviceID] == handler {
             handlersByDevice[deviceID] = nil
+            // Drop the reported foreground flag so a stale value can't mark a now-disconnected phone
+            // as self-creating; the push-to-start gate then falls back to raw connectivity for it.
+            deviceForeground[deviceID] = nil
         }
         Task { [bridge] in await bridge.meshPeersChanged() }
     }
@@ -217,6 +226,16 @@ public actor SyncHost {
         // A fresh token voids any in-flight start (the old activity, if any, is unreachable by it).
         if pushToStartTokens[deviceID] != token { pushStarted.remove(deviceID) }
         pushToStartTokens[deviceID] = token
+        scheduleLiveActivityPush()
+    }
+
+    /// A phone reported whether its app is foreground or backgrounded (`ClientMsg.setForeground`).
+    /// Steers the push-to-start gate: a foreground phone self-creates its glance over the socket (the
+    /// host defers), a backgrounded one can't, so the host push-to-starts it. Re-evaluate the glance
+    /// now so backgrounding while work is already running brings the glance up over APNs.
+    func setDeviceForeground(deviceID: String, foreground: Bool) {
+        guard !deviceID.isEmpty else { return }
+        deviceForeground[deviceID] = foreground
         scheduleLiveActivityPush()
     }
 
@@ -284,15 +303,27 @@ public actor SyncHost {
                 // Nothing running or waiting → end the glance, but only once.
                 guard lastLiveActivity[deviceID] != nil else { continue }
                 lastLiveActivity[deviceID] = nil
+                lastLiveActivityPushAt[deviceID] = nil
+                // The activity is ending (after any "Done" linger), so its per-activity update token
+                // dies with it. Evict it and clear the push-started marker here — otherwise a phone
+                // that's away when work goes idle never sends `endLiveActivity`, the stale token
+                // lingers, and every later run's push-to-start is wedged by the `liveActivityTokens
+                // [deviceID] == nil` guard: the host would keep pushing updates to a dead activity
+                // instead of bringing up a fresh glance. A still-connected phone re-registers on its
+                // next self-create, so evicting here is safe. (This mirrors the phone-initiated
+                // `endLiveActivity(deviceID:)`, which the away phone can't send for us.)
+                liveActivityTokens[deviceID] = nil
+                pushStarted.remove(deviceID)
                 await pushRelay.endLiveActivity(
                     deviceID: deviceID, token: token, topic: topic, done: doneGlance)
             }
         }
 
         // Push-to-start (iOS 17.2+) for phones that gave us a push-to-start token. Only relevant for
-        // phones whose app isn't currently connected: a connected phone creates and registers the
-        // activity itself over the sync socket (the normal local path), so push-starting it would
-        // just risk a duplicate glance.
+        // phones that won't create the glance themselves: a *foreground* phone creates and registers
+        // the activity over the sync socket (the normal local path), so push-starting it would just
+        // risk a duplicate glance. A *backgrounded* or disconnected phone can't self-create, so it
+        // needs the push-to-start — even if its socket is briefly still alive after it suspended.
         guard !pushToStartTokens.isEmpty else { return }
         let connected = await connectedDeviceIDs()
 
@@ -302,10 +333,16 @@ public actor SyncHost {
         if let snapshot {
             let hostName = await bridge.hostInfo.hostName
             for (deviceID, token) in pushToStartTokens {
+                // A phone self-creates its glance only while foreground; a backgrounded (or suspended)
+                // one can't, even if its socket lingers. Trust the reported foreground flag, falling
+                // back to raw connectivity for a client that predates `setForeground` (unknown ⇒ a
+                // connected phone is assumed to self-create, the prior behavior). ANDed with
+                // `connected` so a stale flag can't mark a disconnected phone as self-creating.
+                let selfCreating = connected.contains(deviceID) && (deviceForeground[deviceID] ?? true)
                 // Skip devices that already have a live activity to update, ones already started (a
-                // second `start` push stacks a duplicate glance), and connected ones (they self-create).
+                // second `start` push stacks a duplicate glance), and ones that self-create.
                 guard liveActivityTokens[deviceID] == nil, !pushStarted.contains(deviceID),
-                      !connected.contains(deviceID) else { continue }
+                      !selfCreating else { continue }
                 pushStarted.insert(deviceID)
                 // Seed the dedup state so the first *update* push (once the activity's token arrives)
                 // is a no-op unless the glance actually moved on since this start.
@@ -330,30 +367,29 @@ public actor SyncHost {
         }
     }
 
-    /// Pending approvals across every live session — the same aggregate the Live Activity glance
-    /// sums. Zero means no session is blocked on a human, so the wake tickle can be recalled.
-    private func totalPendingApprovals() async -> Int {
-        await bridge.sessionSummaries().reduce(0) { $0 + $1.pendingApprovalCount }
-    }
-
     private func fanout(_ broadcast: HostBroadcast) async {
         for handler in handlers { await handler.deliver(broadcast) }
         // An approval blocks its session on a human — wake paired phones that aren't
         // connected right now (a connected one already got the broadcast frame). The
         // push is a content-free tickle (UX_IOS §5.1); the relay throttles per device.
-        if case .approvalRequested = broadcast, let pushRelay {
+        if case .approvalRequested(let req) = broadcast, let pushRelay {
+            // An `AskUserQuestion` block waits for an *answer*, not an approval — tag the wake so the
+            // phone's lock-screen alert reads accurately (the tickle stays content-free otherwise).
+            let question = req.toolName == AskUserQuestion.toolName
             let connected = await connectedDeviceIDs()
             for device in await store.all() {
                 guard let token = device.pushToken, !token.isEmpty,
                       !connected.contains(device.deviceID) else { continue }
-                Task { await pushRelay.wake(deviceID: device.deviceID) }
+                Task { await pushRelay.wake(deviceID: device.deviceID, question: question) }
             }
         }
-        // The mirror image: once an approval is resolved and nothing else is pending anywhere,
-        // recall the "waiting for your approval" tickle from phones that got it while away.
-        // Gated on the aggregate hitting zero so a still-pending approval's nudge isn't dropped
-        // (its own wake already fired and won't re-fire). A connected phone clears the tickle
-        // itself off the broadcast frame; these are the ones that never saw the resolution.
+        // The mirror image: once an approval is resolved and nothing else is pending anywhere, recall
+        // the "waiting for your approval" tickle from phones that got it while away — a silent clear
+        // push (the counterpart to the wake above). Instant recall matters: a stale "a session needs
+        // you" that's already been handled is exactly the nag this is meant to retire. Gated on the
+        // aggregate hitting zero so a still-pending approval's nudge isn't dropped (its own wake
+        // already fired and won't re-fire). A connected phone clears the tickle off the broadcast
+        // frame instead — these are the ones that never saw the resolution.
         if case .approvalResolved = broadcast, let pushRelay, await totalPendingApprovals() == 0 {
             let connected = await connectedDeviceIDs()
             for device in await store.all() {
@@ -362,6 +398,12 @@ public actor SyncHost {
                 Task { await pushRelay.clear(deviceID: device.deviceID) }
             }
         }
+        // Note: recalling the "waiting for your approval" tickle after a resolution is handled on the
+        // phone, not by a push from here. A connected phone clears the tickle off the `approvalResolved`
+        // broadcast (and reconciles the shared tickle when nothing's left); an away phone clears it on
+        // its next foreground. We deliberately do *not* send a silent background "clear" push: that
+        // relaunches a terminated app, and a background relaunch that reconnects into an empty session
+        // list can tear down a push-started Live Activity before the app re-adopts it.
         // Any change to a session's status, diff, or approvals shifts the aggregate glance —
         // refresh the Live Activity for phones registered for push. Off the fanout path (a
         // network round-trip must not stall broadcast delivery); the drainer coalesces and dedupes.
@@ -373,6 +415,13 @@ public actor SyncHost {
         case .events, .dashboard, .toolSummaries, .macPairRequested, .macPairResolved:
             break
         }
+    }
+
+    /// Pending approvals across *every* session, from the same summaries the glance is built
+    /// from. The recall push above is gated on this hitting zero: one session's resolution must
+    /// not retire the "needs you" tickle while another session still waits.
+    private func totalPendingApprovals() async -> Int {
+        await bridge.sessionSummaries().reduce(0) { $0 + $1.pendingApprovalCount }
     }
 
     // MARK: - Pairing (SYNC §4.2)

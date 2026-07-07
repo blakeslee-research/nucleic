@@ -173,7 +173,7 @@ export class Room implements DurableObject {
   // MARK: - Control plane (text JSON)
 
   private async handleControl(ws: WebSocket, raw: string): Promise<void> {
-    let msg: { t?: string; pushToken?: unknown; env?: unknown; topic?: unknown; deviceId?: unknown };
+    let msg: { t?: string; pushToken?: unknown; env?: unknown; topic?: unknown; deviceId?: unknown; kind?: unknown };
     try {
       msg = JSON.parse(raw);
     } catch {
@@ -206,7 +206,7 @@ export class Room implements DurableObject {
       case "wake": {
         // Only the host may ask the relay to wake a phone, and only when it isn't connected.
         if (me?.role === "host" && typeof msg.deviceId === "string") {
-          await this.wake(msg.deviceId);
+          await this.wake(msg.deviceId, msg.kind === "question");
         }
         break;
       }
@@ -221,7 +221,7 @@ export class Room implements DurableObject {
     }
   }
 
-  private async wake(deviceId: string): Promise<void> {
+  private async wake(deviceId: string, question = false): Promise<void> {
     const present = this.state.getWebSockets().some((w) => {
       const m = w.deserializeAttachment() as SocketMeta | null;
       return m?.deviceId === deviceId;
@@ -240,7 +240,7 @@ export class Room implements DurableObject {
     // The record's environment + topic win (set when the phone/host registered — they know the
     // build's env and per-channel bundle id); the global APNS_ENV / APNS_TOPIC only backstop
     // records that predate them. A wrong topic is `BadTopic`-rejected by APNs.
-    await sendApns({ ...cfg, env: env ?? cfg.env, topic: topic ?? cfg.topic }, token, approvalPayload());
+    await sendApns({ ...cfg, env: env ?? cfg.env, topic: topic ?? cfg.topic }, token, approvalPayload(question));
   }
 
   /** Recall a phone's approval tickle (silent background push). Unlike `wake` this is worth
