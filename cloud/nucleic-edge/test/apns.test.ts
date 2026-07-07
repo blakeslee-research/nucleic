@@ -179,26 +179,32 @@ test("liveActivityPayload start carries attributes + type so ActivityKit can cre
 
 test("liveActivityPayload alerts an update through the glance, never a start/end", () => {
   // An alerting update carries the localized alert (sound + haptic) so the glance itself is the
-  // approval notification — the host sends this in place of the separate wake tickle.
-  const alerting = liveActivityPayload("update", { needsYouCount: 1, approvalCount: 1 }, T0, null, true) as {
-    aps: { alert?: { title?: unknown; body?: { "loc-key"?: string }; sound?: string } };
+  // notification — the host sends this in place of a separate wake tickle / banner. `approval` and
+  // `input` pick the wording; both make the sound.
+  const approval = liveActivityPayload("update", { needsYouCount: 1, approvalCount: 1 }, T0, null, "approval") as {
+    aps: { alert?: { title?: { "loc-key"?: string }; body?: { "loc-key"?: string }; sound?: string } };
   };
-  assert.equal(alerting.aps.alert?.sound, "default");
-  assert.equal(alerting.aps.alert?.body?.["loc-key"], "approval.pending");
+  assert.equal(approval.aps.alert?.sound, "default");
+  assert.equal(approval.aps.alert?.body?.["loc-key"], "approval.pending");
   // Content-free, exactly like the wake tickle it replaces.
-  assert.equal(/transcript|diff|prompt|secret/.test(JSON.stringify(alerting)), false);
+  assert.equal(/transcript|diff|prompt|secret/.test(JSON.stringify(approval)), false);
+
+  const input = liveActivityPayload("update", { needsYouCount: 1 }, T0, null, "input") as {
+    aps: { alert?: { body?: { "loc-key"?: string } } };
+  };
+  assert.equal(input.aps.alert?.body?.["loc-key"], "input.pending");
 
   // A silent update (default) carries no alert — byte-identical to before.
   const silent = liveActivityPayload("update", { approvalCount: 1 }, T0) as { aps: { alert?: unknown } };
   assert.equal(silent.aps.alert, undefined);
 
-  // `alerting` is ignored for start/end: a start brings a cold glance up (its own tickle fires) and
+  // An alert is ignored for start/end: a start brings a cold glance up (its own tickle fires) and
   // an end never alerts.
-  const start = liveActivityPayload("start", {}, T0, { type: "T", attributes: {} }, true) as {
+  const start = liveActivityPayload("start", {}, T0, { type: "T", attributes: {} }, "approval") as {
     aps: { alert?: unknown };
   };
   assert.equal(start.aps.alert, undefined);
-  const end = liveActivityPayload("end", null, T0, null, true) as { aps: { alert?: unknown } };
+  const end = liveActivityPayload("end", null, T0, null, "approval") as { aps: { alert?: unknown } };
   assert.equal(end.aps.alert, undefined);
 });
 
