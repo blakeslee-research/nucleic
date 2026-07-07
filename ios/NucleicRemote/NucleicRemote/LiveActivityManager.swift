@@ -321,6 +321,7 @@ final class LiveActivityManager {
         dismissTask?.cancel()
         dismissTask = nil
         pendingState = nil
+        pendingAlert = nil
         lastState = nil
         lastPushAt = nil
         let tracked = activity
