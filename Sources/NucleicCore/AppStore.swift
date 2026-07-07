@@ -6676,7 +6676,8 @@ extension AppStore: SyncHostBridge {
             canSyncTranscripts: true,
             canPushLiveActivity: true,
             canPushToStartLiveActivity: true,
-            canMintPairingCode: true)
+            canMintPairingCode: true,
+            canReceiveForegroundState: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
