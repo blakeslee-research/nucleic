@@ -40,6 +40,9 @@ public actor MacVMEngine {
         let memoryCeilingBytes: UInt64
         /// When the VM was started (for a coarse CPU estimate / uptime).
         let startedAt: Date
+        /// True when this VM was booted computer-use-capable (main queue + a host-side surface bound),
+        /// so the computer-use dispatch prefers the SIP-free host-IO path over SSH/agent.
+        var computerUse: Bool = false
     }
 
     /// On-disk root for engine artifacts: the cached restore image, the host SSH keypair, the golden
