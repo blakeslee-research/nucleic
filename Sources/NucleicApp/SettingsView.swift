@@ -521,13 +521,20 @@ private struct MacVMSettingsTab: View {
                     Button {
                         Task { await runBaseBuild() }
                     } label: {
-                        Label("Build base image", systemImage: "square.and.arrow.down.on.square")
+                        Label(
+                            baseStatus?.installed == true
+                                ? "Rebuild / re-provision base image" : "Build base image",
+                            systemImage: "square.and.arrow.down.on.square")
                     }
                     .disabled(!supported || building)
-                    Text("Installs macOS from Apple's restore image (~14 GB), then you provision the "
-                        + "dev toolchain (Xcode, simulators, node, python) once. See docs/MACOS_VM.md "
-                        + "and scripts/build-macos-base.sh. Or point at a prebuilt bundle below.")
+                    Text("One click: downloads + installs macOS (~14 GB), creates the agent account "
+                        + "(macOS 27), and installs the dev toolchain (Xcode, node, python) — plus the "
+                        + "in-guest agent when computer use is on. See docs/MACOS_VM.md. Or point at a "
+                        + "prebuilt bundle below.")
                         .settingsCaption()
+                    if let baseStatus, baseStatus.installed {
+                        baseStatusView(baseStatus)
+                    }
                 }
                 if let buildError {
                     Text(buildError).font(.caption).foregroundStyle(.red)
