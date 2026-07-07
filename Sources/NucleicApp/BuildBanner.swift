@@ -95,12 +95,9 @@ struct BuildBanner: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 3)
             // The channel-colored stripe wraps only this row of content — channel name,
-            // commit, and the EXPERIMENTAL pill — instead of bleeding across the full window
-            // header, then sits at the leading edge with a little breathing room around it.
+            // commit, and the EXPERIMENTAL pill. It's hosted as the toolbar's principal item
+            // (see `RootView`), so it's sized to its content and centered in the title bar.
             .background(style.tint.opacity(0.9), in: .rect(cornerRadius: 8))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
             .help(style.tooltip(version: info.version, build: info.buildLabel))
         }
     }

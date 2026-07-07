@@ -151,10 +151,6 @@ struct RootView: View {
             }
         } detail: {
             VStack(spacing: 0) {
-                // Pre-prod warning header (red dev / blue beta / gold rc). Scoped to the
-                // detail pane so the area above the sidebar keeps the plain window chrome;
-                // renders nothing on a shipping release.
-                BuildBanner()
                 Group {
                     if store.openSessionID != nil {
                         PaneledChatView()
@@ -202,6 +198,14 @@ struct RootView: View {
             }
             .animation(.default, value: store.lastError)
             .navigationTitle(windowTitle)
+            // Pre-prod warning header (red dev / blue beta / gold rc). Hosted as the toolbar's
+            // principal item so the stripe sits horizontally centered and vertically in line
+            // with the window/project title; renders nothing on a shipping release.
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    BuildBanner()
+                }
+            }
             // Attach content sheets to the detail pane, not the split-view root. A sheet
             // hosted at the root scopes its presentation scrim to the whole window —
             // including the sidebar's title-bar region — which paints an odd overlay over
