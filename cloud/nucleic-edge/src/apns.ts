@@ -133,17 +133,20 @@ interface StartAttributes {
 }
 
 /** The localized `alert` an *alerting* Live Activity update carries so the glance itself makes the
- * sound + haptic when a new approval lands — the host sends this in place of the separate approval
- * wake tickle for a phone that already has a Live Activity on screen, so an active session shows one
- * surface (the glance), not "a Live Activity *and* a second push" (UX_IOS §5.1/§5.3). Reuses the
- * tickle's body loc-key (`approval.pending`) so the wording stays in lockstep and stays content-free
- * — the phone localizes it; the real approval is still pulled over the encrypted channel. `sound`
- * drives the audio/haptic on iPhone (where the glance updates in place — the title/body only surface
- * on Apple Watch, so no separate banner competes with the glance). */
-function liveActivityAlert(): Record<string, unknown> {
+ * sound + haptic when a session newly needs the user — the host sends this in place of a separate
+ * push (the approval wake tickle) or an on-device banner for a phone that already has a Live Activity
+ * on screen, so an active session shows one surface (the glance), not "a Live Activity *and* a second
+ * notification" (UX_IOS §5.1/§5.3). `kind` picks the wording: an `approval` waits for a decision (its
+ * inline Allow/Deny live on the glance), an `input` waits for the user's next prompt. Reuses the
+ * on-device loc-keys so the wording stays in lockstep and content-free — the phone localizes it; the
+ * real approval is still pulled over the encrypted channel. `sound` drives the audio/haptic on iPhone
+ * (where the glance updates in place — the title/body only surface on Apple Watch, so no separate
+ * banner competes with the glance). */
+function liveActivityAlert(kind: string): Record<string, unknown> {
+  const input = kind === "input";
   return {
-    title: { "loc-key": "approval.title" },
-    body: { "loc-key": "approval.pending" },
+    title: { "loc-key": input ? "input.title" : "approval.title" },
+    body: { "loc-key": input ? "input.pending" : "approval.pending" },
     sound: "default",
   };
 }
