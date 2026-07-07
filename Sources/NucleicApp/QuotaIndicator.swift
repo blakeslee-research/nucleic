@@ -301,3 +301,52 @@ struct QuotaCard: View {
         .frame(height: 6)
     }
 }
+
+// MARK: - Codex usage card (placeholder)
+
+/// A placeholder counterpart to `QuotaCard` for Codex (GPT) subscription limits. Codex has
+/// no usage endpoint wired up yet, so this card only reserves the shape: the same card chrome
+/// and 5-hour / weekly rows as the Claude card, dimmed, with a "Coming soon" note. When the
+/// Codex usage backend lands it can render live windows here exactly like `QuotaCard`.
+struct CodexUsageCard: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "gauge.with.dots.needle.67percent").foregroundStyle(.secondary)
+                Text("Codex").font(.headline)
+                Spacer()
+                Text("Coming soon")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(AppTheme.hairline, in: .capsule)
+            }
+            VStack(alignment: .leading, spacing: 14) {
+                placeholderRow("5-hour limit", icon: QuotaFormat.fiveHourIcon)
+                placeholderRow("Weekly limit", icon: QuotaFormat.weeklyIcon)
+            }
+            .opacity(0.5)
+            Text("Codex usage limits will appear here once support lands.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .padding(16)
+        .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+    }
+
+    /// A dimmed, dataless mirror of `QuotaCard.windowRow`: the label and an empty bar, with the
+    /// percentage shown as "—" so the row's shape reads without implying a real value.
+    private func placeholderRow(_ label: String, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
+                Text(label).font(.subheadline)
+                Spacer()
+                Text("—")
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            Capsule().fill(Color.secondary.opacity(0.18)).frame(height: 6)
+        }
+    }
+}
