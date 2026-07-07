@@ -392,6 +392,15 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     /// the host sidebar. (Optional so summaries from a host that predates the field decode
     /// as "not a question".)
     public let pendingQuestionCount: Int?
+    /// The id of this session's single most-urgent pending approval (its oldest), so a remote surface
+    /// that resolves an approval without opening the transcript — the aggregate Live Activity's inline
+    /// Allow/Deny — knows which one to act on. Just the id, never the tool input: the glance stays
+    /// content-free. `nil` when nothing's pending (or a host that predates the field).
+    public let firstApprovalID: ApprovalID?
+    /// Whether that approval is high-risk (destructive / network / host-exec). A surface hides inline
+    /// Allow for a high-risk request and offers only Deny / open-the-app (§3.3). `nil` when there's
+    /// none, or unknown (a host that predates the field) — treated as "no inline Allow".
+    public let firstApprovalIsHighRisk: Bool?
     public let favorite: Bool
     public let archived: Bool
     /// A follow-up the user submitted while the agent was mid-turn, held to send the moment
