@@ -23,11 +23,14 @@ extension MacVMEngine {
     /// captures; `cursor_position` returns the pointer location as text; `wait` pauses then captures.
     /// Invalid/missing coordinates yield a `denied`-style text with no image (the caller maps it).
     ///
-    /// Routing (docs/MACOS_VM_NATIVE_AGENT.md §10): the **native in-guest agent** is preferred when
-    /// its vsock `ping` answers — semantic AX actions, ScreenCaptureKit capture, CGEvent input —
-    /// and this SSH + screencapture/cliclick path is the transparent fallback, so a base image
-    /// without the agent behaves exactly as before. The `ax_*` actions are agent-only (the
-    /// accessibility tree has no SSH equivalent); `ref`/`value` are their arguments.
+    /// Routing (docs/MACOS_VM.md §12):
+    ///   1. `ax_*` semantic actions → the **native in-guest agent** (optional AX add-on; needs the
+    ///      agent + its TCC grants, i.e. SIP). No SSH/host equivalent.
+    ///   2. all **pixel** actions → the **host-side surface** (VZVirtualMachineView framebuffer capture
+    ///      + synthesized HID) when the VM has one — the default, SIP-free path. `launch_app` has no
+    ///      HID analogue, so it uses SSH `open -a` (which needs no TCC either).
+    ///   3. legacy fallback (a VM booted without a surface): the native agent's pixel ops, else the SSH
+    ///      `screencapture`/`cliclick` path.
     public func performComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
         ref: String? = nil, value: String? = nil,
@@ -37,15 +40,22 @@ extension MacVMEngine {
             guard let client = await agentClient(name: name) else {
                 return (
                     nil,
-                    "The '\(action)' action needs the native in-guest agent, which this VM doesn't "
-                        + "have (base image without NucleicVMAgent, or the agent isn't "
-                        + "running/authorized). Use screenshot + pixel actions instead."
+                    "The '\(action)' action needs the optional semantic AX agent, which this VM "
+                        + "doesn't have (enable it in Settings ▸ Virtual Machines — it needs the "
+                        + "one-time SIP step). Use screenshot + pixel actions instead."
                 )
             }
             return await performAXComputerAction(
                 name: name, client: client, action: action, x: x, y: y, text: text,
                 ref: ref, value: value)
         }
+        // Default: host-side virtual-IO (no in-guest agent, no TCC, no SIP).
+        if hasComputerSurface(name) {
+            return await performSurfaceComputerAction(
+                name: name, action: action, x: x, y: y, text: text,
+                scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
+        }
+        // Legacy fallback: a VM booted without a surface (agent pixel ops, then SSH).
         if let client = await agentClient(name: name),
             let native = await performAgentComputerAction(
                 name: name, client: client, action: action, x: x, y: y, text: text,
@@ -57,6 +67,85 @@ extension MacVMEngine {
         return try await performSSHComputerAction(
             name: name, action: action, x: x, y: y, text: text,
             scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
+    }
+
+    /// The default computer-use path: drive the VM entirely host-side through its
+    /// `VZVirtualMachineView` surface — framebuffer capture + synthesized keyboard/mouse HID. No guest
+    /// software, no TCC, no SIP. Every screen-affecting action returns a fresh screenshot.
+    func performSurfaceComputerAction(
+        name: String, action: String, x: Int?, y: Int?, text: String?,
+        scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
+    ) async -> (imageBase64: String?, summary: String) {
+        switch action {
+        case "screenshot":
+            break
+
+        case "mouse_move":
+            guard let px = x, let py = y else { return (nil, "mouse_move requires x and y.") }
+            await sendSurfaceInput(name: name, .move(x: px, y: py))
+
+        case "left_click", "right_click", "double_click":
+            guard let px = x, let py = y else { return (nil, "\(action) requires x and y.") }
+            let button: MacVMSurfaceInput.Button = action == "right_click" ? .right : .left
+            let count = action == "double_click" ? 2 : 1
+            await sendSurfaceInput(name: name, .click(x: px, y: py, button: button, count: count))
+
+        case "left_click_drag":
+            guard let tx = x, let ty = y else {
+                return (nil, "left_click_drag requires x and y (the drag target).")
+            }
+            let start = await surfaceCursor(name: name) ?? Point(x: tx, y: ty)
+            await sendSurfaceInput(name: name, .drag(fromX: start.x, fromY: start.y, toX: tx, toY: ty))
+
+        case "type":
+            guard let text, !text.isEmpty else { return (nil, "type requires non-empty `text`.") }
+            await sendSurfaceInput(name: name, .text(text))
+
+        case "key":
+            guard let chord = text, !chord.isEmpty else {
+                return (nil, "key requires a chord in `text` (e.g. \"cmd+s\").")
+            }
+            await sendSurfaceInput(name: name, .key(chord: chord))
+
+        case "scroll":
+            let (dx, dy) = Self.scrollDeltas(
+                direction: scrollDirection ?? "down", amount: max(1, min(scrollAmount ?? 3, 30)))
+            let pos = await surfaceCursor(name: name) ?? Point(x: 960, y: 600)
+            await sendSurfaceInput(name: name, .scroll(x: pos.x, y: pos.y, dx: dx, dy: dy))
+
+        case "launch_app":
+            guard let app = text, !app.isEmpty else {
+                return (nil, "launch_app requires an app name in `text`.")
+            }
+            _ = try? await run(name: name, command: Self.launchAppCommand(app), workdir: nil)
+
+        case "cursor_position":
+            let pos = await surfaceCursor(name: name)
+            return (nil, "Cursor position: \(pos.map { "\($0.x),\($0.y)" } ?? "unknown")")
+
+        case "wait":
+            let ms = max(0, min(durationMs ?? 1000, 30_000))
+            try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+
+        default:
+            return (nil, "Unknown action '\(action)'.")
+        }
+
+        if let shot = await captureSurfaceBase64(name: name) {
+            return (shot, screenSummary(for: action))
+        }
+        return (nil, "The action ran, but the host-side framebuffer capture came back empty.")
+    }
+
+    /// Map a scroll direction + line amount to `(dx, dy)` wheel deltas (positive dy = up, positive
+    /// dx = left), for the surface's `scrollWheel` synthesis.
+    static func scrollDeltas(direction: String, amount: Int) -> (Int, Int) {
+        switch direction.lowercased() {
+        case "up": return (0, amount)
+        case "left": return (amount, 0)
+        case "right": return (-amount, 0)
+        default: return (0, -amount)  // down
+        }
     }
 
     /// Today's SSH + `launchctl asuser` + screencapture/cliclick implementation — the fallback path
