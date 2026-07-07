@@ -125,6 +125,12 @@ public actor MacVMManager {
         await engine.runningVMs()
     }
 
+    /// Current GUI screenshot (base64 JPEG) of the named VM for the live monitor panel, or `nil` when
+    /// it isn't running / can't be captured. No lifecycle effect (doesn't boot or keep the VM alive).
+    public func captureScreen(name: String) async -> String? {
+        await engine.captureScreen(name: name)
+    }
+
     /// The one-time base-image build progress (download/install/provision), for the settings panel.
     public func baseProgress() async -> MacVMBaseProgress? {
         await engine.currentBaseProgress()
