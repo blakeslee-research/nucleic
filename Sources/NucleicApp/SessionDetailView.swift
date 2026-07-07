@@ -2162,10 +2162,17 @@ private extension View {
     /// Constrains a view to the transcript's centered reading column: capped at
     /// `maxWidth`, padded by `inset`, then centered — so the composer, approval
     /// bars, and their dividers line up with the chat text and never run wider.
-    func chatColumn(maxWidth: CGFloat, inset: CGFloat) -> some View {
+    ///
+    /// `resizeWidth` is the live column width; keying an animation to it (with the same curve
+    /// and timing the transcript uses) eases these elements' width changes in lockstep with the
+    /// transcript's prose reflow during a horizontal window resize, so the composer never slides
+    /// ahead of the text above it. `settling` suppresses that easing while the chat is opening,
+    /// matching the transcript so a freshly opened chat snaps into place in one pass.
+    func chatColumn(maxWidth: CGFloat, inset: CGFloat, resizeWidth: CGFloat, settling: Bool) -> some View {
         self
             .frame(maxWidth: maxWidth, alignment: .leading)
             .padding(.horizontal, inset)
             .frame(maxWidth: .infinity)
+            .animation(settling ? nil : .easeOut(duration: 0.2), value: resizeWidth)
     }
 }
