@@ -166,7 +166,7 @@ final class HostIOSpike {
         }
         window.makeFirstResponder(vmView)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [self] in step1() }
+        after(45) { self.step1() }
     }
 
     func step1() {
@@ -174,23 +174,28 @@ final class HostIOSpike {
         capture(label: "1")
         log("[hostio] injecting input: move → click (center), then type 'hello' + return …")
         injectInput()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [self] in step2() }
+        after(4) { self.step2() }
     }
 
     func step2() {
         log("[hostio] capture #2 (after input) …")
         capture(label: "2")
         log("[hostio] stopping guest + cleaning up clone …")
-        let done: () -> Void = { [self] in
-            try? FileManager.default.removeItem(at: cloneBundle.root)
-            log("")
-            log("─── HOST-IO RESULTS ───")
-            log("  PNGs: /tmp/nucleic-spike-hostio-1.png (initial), -2.png (after input)")
-            log("  Inspect them: capture non-blank ⇒ host-side framebuffer capture works (no SIP).")
-            log("               a change between #1 and #2 ⇒ host-side input reaches the guest.")
-            exit(0)
+        if vm.canStop {
+            vm.stop { _ in Task { @MainActor in self.finish() } }
+        } else {
+            finish()
         }
-        if vm.canStop { vm.stop { _ in done() } } else { done() }
+    }
+
+    func finish() {
+        try? FileManager.default.removeItem(at: cloneBundle.root)
+        log("")
+        log("─── HOST-IO RESULTS ───")
+        log("  PNGs: /tmp/nucleic-spike-hostio-1.png (initial), -2.png (after input)")
+        log("  Inspect them: capture non-blank ⇒ host-side framebuffer capture works (no SIP).")
+        log("               a change between #1 and #2 ⇒ host-side input reaches the guest.")
+        exit(0)
     }
 
     /// Host-side capture via `cacheDisplay` (the ideal path — needs NO host permission, unlike SCK).
