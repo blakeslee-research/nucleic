@@ -60,14 +60,33 @@ extension MacVMEngine {
     /// The installed guest macOS version of the current base bundle (read from `bundle.json`), for the
     /// settings panel. `nil` when no base exists, or when a prebuilt bundle was produced out-of-band
     /// without version metadata.
-    public func baseImageOSVersion() -> String? {
+    public func baseImageOSVersion() -> String? { currentBaseStatus().osVersion }
+
+    /// The current base bundle's provisioning status (installed / exec-ready / computer-use-ready),
+    /// for the settings panel. Prefers a configured prebuilt bundle, else the engine-built base;
+    /// all-false when neither is complete.
+    public func currentBaseStatus() -> MacVMBaseStatus {
         let bundle = MacVMSettings.basePrebuiltPath.map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
             ?? MacVMBundle(root: builtBaseDir)
-        guard bundle.isComplete,
-            let data = try? Data(contentsOf: bundle.metadataURL),
+        guard bundle.isComplete else { return MacVMBaseStatus() }
+        var status = readBaseStatus(bundle)
+        status.installed = true  // a complete bundle is installed even if it predates the metadata
+        return status
+    }
+
+    /// Read the base's provisioning status from `bundle.json` (all-false when absent/unreadable).
+    func readBaseStatus(_ bundle: MacVMBundle) -> MacVMBaseStatus {
+        guard let data = try? Data(contentsOf: bundle.metadataURL),
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        return json["osVersion"] as? String
+        else { return MacVMBaseStatus() }
+        return MacVMBaseStatus(json: json)
+    }
+
+    /// Persist the base's provisioning status to `bundle.json`.
+    func writeBaseStatus(_ bundle: MacVMBundle, _ status: MacVMBaseStatus) {
+        if let data = try? JSONSerialization.data(withJSONObject: status.dictionary) {
+            try? data.write(to: bundle.metadataURL)
+        }
     }
 
     // MARK: - Cloning
