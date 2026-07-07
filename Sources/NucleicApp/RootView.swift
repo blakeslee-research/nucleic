@@ -107,6 +107,7 @@ struct RootView: View {
             // beside vividly-colored page content. Extends through the safe area so the
             // title-bar region above the list is shielded too.
             //
+
             // The raw material read as a detached slab of desktop blur, so a wash of the
             // theme's sidebar color layers over it, densifying the glass a step to match
             // the weight of the rest of the chrome.
