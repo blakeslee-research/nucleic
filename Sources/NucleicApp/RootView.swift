@@ -107,28 +107,14 @@ struct RootView: View {
             // beside vividly-colored page content. Extends through the safe area so the
             // title-bar region above the list is shielded too.
             //
-            // Two refinements over the raw material, so the column doesn't read as a
-            // detached slab of desktop blur:
-            //  · A wash of the theme's sidebar color over it, densifying the glass a step
-            //    (the pure material was airier than the rest of the chrome).
-            //  · A narrow fade of the whole backdrop along the trailing edge, letting the
-            //    system glass's refraction of the detail pane ghost back in right at the
-            //    divider — enough to visually seat the sidebar against the content, thin
-            //    and attenuated enough that a bright BuildBanner reads as a faint cast at
-            //    the seam, not the smear this backdrop exists to prevent.
+
+            // The raw material read as a detached slab of desktop blur, so a wash of the
+            // theme's sidebar color layers over it, densifying the glass a step to match
+            // the weight of the rest of the chrome.
             .background {
                 ZStack {
                     SidebarGlassBackground()
                     AppTheme.sidebar.opacity(0.45)
-                }
-                .mask {
-                    HStack(spacing: 0) {
-                        Color.white
-                        LinearGradient(
-                            colors: [.white, .white.opacity(0.35)],
-                            startPoint: .leading, endPoint: .trailing)
-                            .frame(width: 16)
-                    }
                 }
                 .ignoresSafeArea()
             }
