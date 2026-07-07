@@ -390,6 +390,11 @@ extension MacVMEngine {
             }
             throw MacVMError.installFailed(String(describing: error) + hint)
         }
+
+        // The install + account are published; now provision the toolchain + native agent over SSH.
+        if let target = provisionTarget {
+            try await provisionAndFinalize(bundle: target.bundle, base: target.status)
+        }
     }
 
     func setBaseProgress(_ p: MacVMBaseProgress) { baseProgress = p }
