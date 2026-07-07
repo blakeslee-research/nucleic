@@ -871,6 +871,12 @@ public actor ClaudeCodeBackend: AgentBackend {
         // Sort the command before doing anything else.
         let decision = HostExecPolicy.classify(call.command)
 
+        // Reading a `.env` secrets file is forbidden outright — denied here, before anything else,
+        // and no session grant can ever wave it through.
+        if case .secretFileBlocked = decision {
+            return .denied(message: HostExecPolicy.secretFileBlockedDenial())
+        }
+
         // A command that plainly runs in the container is refused right here, with a pointer back
         // to the container — it never reaches an approval prompt.
         if case .containerRunnable(let program) = decision {
