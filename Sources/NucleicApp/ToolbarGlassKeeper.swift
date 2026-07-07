@@ -42,9 +42,10 @@ struct ToolbarGlassKeeper: NSViewRepresentable {
     final class Coordinator {
         private weak var window: NSWindow?
         private var observers: [NSObjectProtocol] = []
+        private var heartbeat: Timer?
 
         /// Idempotent: registers once for the window / app events that leave the toolbar
-        /// material dormant.
+        /// material dormant, and starts the heartbeat that catches dropouts no event covers.
         func attach(to window: NSWindow?) {
             guard observers.isEmpty, let window else { return }
             self.window = window
