@@ -9,13 +9,18 @@ import AppKit
 /// dormant.
 ///
 /// We can't observe the dropout directly, but it's reliably cured by a relayout (the
-/// resize the user reaches for). So on every event that's been seen to leave the material
-/// dormant — the window being revealed, refocused, un-minimized, or moved to another
-/// display, and the app reactivating or un-hiding — we reproduce that relayout by nudging
-/// the window frame a pixel and immediately back. The two `setFrame` calls coalesce within
-/// one runloop pass, so there's no visible jump, but the toolbar re-composites its glass.
-/// (A dropout that happens while the window stays key and frontmost isn't covered by any of
-/// these; it heals on the next focus change.)
+/// resize the user reaches for). So we reproduce that relayout by nudging the window frame a
+/// pixel and immediately back. The two `setFrame` calls coalesce within one runloop pass, so
+/// there's no visible jump, but the toolbar re-composites its glass.
+///
+/// The nudge runs on two schedules. Discrete AppKit events that are known to leave the
+/// material dormant — the window being revealed, refocused, un-minimized, or moved to another
+/// display, and the app reactivating or un-hiding — fire it immediately. But the material also
+/// drops *while the window stays key and frontmost* (the toolbar re-renders constantly as the
+/// sidebar tracks live session state, and any of those re-renders can drop it) with no
+/// notification to hang a repair on. A low-frequency heartbeat covers that gap: the same
+/// invisible nudge, reapplied every second-and-a-half while the window is up, so a mid-use
+/// dropout self-heals within a beat instead of sitting broken until the next focus change.
 struct ToolbarGlassKeeper: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
