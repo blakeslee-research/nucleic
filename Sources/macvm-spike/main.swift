@@ -302,6 +302,14 @@ if ProcessInfo.processInfo.environment["NUCLEIC_MACVM_SPIKE_HOSTIO"] == "1" {
     app.setActivationPolicy(.accessory)
     Task { @MainActor in HostIOSpike().start() }
     app.run()
+} else if ProcessInfo.processInfo.environment["NUCLEIC_MACVM_SPIKE_SURFACE"] == "1" {
+    // Surface spike: drive the REAL MacVMSurfaceHost protocol + MacVMKeyMap + JPEG capture (the
+    // shipping computer-use pipeline) against a live clone. Also an AppKit run loop.
+    guard MacVMEngine.isSupported else { die(MacVMEngine.unsupportedReason ?? "unsupported") }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    Task { @MainActor in SurfaceSpikeDriver().run() }
+    app.run()
 } else {
     Task {
         do { try await run() } catch { die("threw: \(error)") }
