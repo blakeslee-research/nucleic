@@ -113,6 +113,26 @@ for b in "$BIN_DIR"/*.bundle; do
 done
 shopt -u nullglob
 
+# ── macOS-VM service: in-guest agent + provisioner ───────────────────────────────────────
+# The one-click "Build base image" (Settings ▸ Virtual Machines) provisions the golden base fully:
+# it stages the native NucleicVMAgent.app (computer use over vsock) and scripts/provision-macos-guest.sh
+# into the guest over SSH. Bake both into Resources/macvm so the shipped app needs no Swift toolchain
+# at runtime — MacVMEngine+Provision.swift resolves them from there. Best-effort: a build host without
+# the Swift toolchain (or a non-arm64 build) ships without the agent, so computer use is unavailable
+# but the exec-only base still works. The .app is signed inside-out below (nested code).
+MACVM_RES="$CONTENTS/Resources/macvm"
+VMAGENT_OUT="$ROOT/dist/.vmagent"
+mkdir -p "$MACVM_RES"
+cp "$ROOT/scripts/provision-macos-guest.sh" "$MACVM_RES/"
+if NUCLEIC_VMAGENT_SIGN_IDENTITY="$SIGN_ID" "$ROOT/scripts/build-vm-agent.sh" "$VMAGENT_OUT" >/dev/null 2>&1 \
+   && [ -d "$VMAGENT_OUT/NucleicVMAgent.app" ]; then
+  cp -R "$VMAGENT_OUT/NucleicVMAgent.app" "$MACVM_RES/"
+  cp "$VMAGENT_OUT/xyz.blakeslee.nucleic.vmagent.plist" "$MACVM_RES/" 2>/dev/null || true
+  echo "  • embedded NucleicVMAgent.app + provisioner (macOS VM computer use)"
+else
+  echo "  • NucleicVMAgent.app not built (no Swift toolchain?) — computer use unavailable; provisioner still embedded"
+fi
+
 # Sparkle.framework — the in-app auto-updater (direct/non-App-Store distribution). SwiftPM
 # emits it into the build products dir; it must live in Contents/Frameworks and be reachable
 # from the executable via @executable_path/../Frameworks. It is deep-signed inside-out below.
