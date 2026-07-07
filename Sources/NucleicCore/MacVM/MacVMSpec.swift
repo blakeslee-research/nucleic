@@ -183,9 +183,10 @@ public struct MacVMBaseProgress: Sendable, Equatable {
 }
 
 /// Provisioning state of the golden base bundle, read from its `bundle.json`. Drives the VM settings
-/// panel: it distinguishes an **exec-ready** base (toolchain installed, `mac_vm_exec` works) from a
-/// fully **computer-use-ready** one (the native `NucleicVMAgent` plus its TCC grants, which need SIP
-/// disabled in the guest — docs/MACOS_VM.md §12.5). Tolerant of older bases missing the newer keys.
+/// panel. Computer use runs **host-side** (the guest's virtual display + HID), so it needs no
+/// provisioning at all — `computerUseReady` is just "installed". The optional in-guest **semantic AX
+/// agent** (`axAgentReady`) is the one thing that still needs SIP (docs/MACOS_VM.md §12.5). Tolerant
+/// of older bases missing the newer keys.
 public struct MacVMBaseStatus: Sendable, Equatable {
     /// A clean macOS was installed into the bundle.
     public var installed: Bool
@@ -195,19 +196,23 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     /// The dev toolchain provisioning ran to completion (Xcode CLT, Homebrew, node/python, the
     /// `/etc/zshenv` PATH) — the base is exec-ready.
     public var provisioned: Bool
-    /// `NucleicVMAgent.app` + its LaunchAgent are installed in the guest.
+    /// `NucleicVMAgent.app` + its LaunchAgent are installed in the guest (the optional AX add-on).
     public var agentInstalled: Bool
-    /// SIP is disabled in the guest (required to write the computer-use TCC grants).
+    /// SIP is disabled in the guest (required to write the AX agent's TCC grants).
     public var sipDisabled: Bool
-    /// The agent is installed AND its TCC grants are in place — computer use will work.
-    public var computerUseReady: Bool
+    /// The AX agent is installed AND its TCC grants are in place — semantic `ax_*` control will work.
+    public var axAgentReady: Bool
     /// Installed guest macOS version / build, for display + host-compatibility checks.
     public var osVersion: String?
     public var buildVersion: String?
 
+    /// Computer use (screenshot + click/type/scroll) works host-side on ANY installed base — no
+    /// provisioning, no SIP. So "computer-use-ready" is simply "installed".
+    public var computerUseReady: Bool { installed }
+
     public init(
         installed: Bool = false, accountProvisioned: Bool = false, provisioned: Bool = false,
-        agentInstalled: Bool = false, sipDisabled: Bool = false, computerUseReady: Bool = false,
+        agentInstalled: Bool = false, sipDisabled: Bool = false, axAgentReady: Bool = false,
         osVersion: String? = nil, buildVersion: String? = nil
     ) {
         self.installed = installed
@@ -215,7 +220,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         self.provisioned = provisioned
         self.agentInstalled = agentInstalled
         self.sipDisabled = sipDisabled
-        self.computerUseReady = computerUseReady
+        self.axAgentReady = axAgentReady
         self.osVersion = osVersion
         self.buildVersion = buildVersion
     }
@@ -228,7 +233,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             provisioned: json["provisioned"] as? Bool ?? false,
             agentInstalled: json["agentInstalled"] as? Bool ?? false,
             sipDisabled: json["sipDisabled"] as? Bool ?? false,
-            computerUseReady: json["computerUseReady"] as? Bool ?? false,
+            // Accept the legacy `computerUseReady` key (its old meaning was the agent path).
+            axAgentReady: (json["axAgentReady"] as? Bool) ?? (json["computerUseReady"] as? Bool) ?? false,
             osVersion: json["osVersion"] as? String,
             buildVersion: json["buildVersion"] as? String)
     }
@@ -238,7 +244,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         var d: [String: Any] = [
             "installed": installed, "accountProvisioned": accountProvisioned,
             "provisioned": provisioned, "agentInstalled": agentInstalled,
-            "sipDisabled": sipDisabled, "computerUseReady": computerUseReady,
+            "sipDisabled": sipDisabled, "axAgentReady": axAgentReady,
         ]
         if let osVersion { d["osVersion"] = osVersion }
         if let buildVersion { d["buildVersion"] = buildVersion }
@@ -249,8 +255,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     public var summary: String {
         if !installed { return "No base image built yet." }
         if !accountProvisioned { return "Installed — account setup incomplete." }
-        if computerUseReady { return "Ready — builds + computer use." }
-        if provisioned { return "Ready for builds. Computer use needs SIP disabled once." }
-        return "Installed — provisioning incomplete."
+        if axAgentReady { return "Ready — builds + computer use + semantic AX." }
+        if provisioned { return "Ready — builds + computer use." }
+        return "Installed — computer use ready; toolchain provisioning incomplete."
     }
 }
