@@ -1,5 +1,16 @@
 import SwiftUI
 import AppKit
+import ObjectiveC
+
+/// An `NSSplitView` that installs no divider cursor rects, so hovering the sidebar edge shows the
+/// normal arrow rather than the "move divider" resize cursor. The settings sidebar is a fixed width
+/// (see `SidebarColumnController`), so the resize affordance is misleading — the divider can't move.
+/// Applied to SwiftUI's live split view via `object_setClass` in `SidebarColumnConfigurator`.
+final class FixedDividerSplitView: NSSplitView {
+    override func resetCursorRects() {
+        // Intentionally empty: skip NSSplitView's default divider resize-cursor rects.
+    }
+}
 
 /// Owns the AppKit sidebar split-view item behind `NavigationSplitView` so the
 /// column only opens or closes on an explicit toggle — never on its own when the
