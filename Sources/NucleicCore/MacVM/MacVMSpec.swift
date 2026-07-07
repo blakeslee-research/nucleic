@@ -48,6 +48,12 @@ public struct MacVMSpec: Sendable, Equatable {
     public let idleTimeout: TimeInterval
     /// The in-guest account Nucleic SSHes in as — the provisioned, key-authorized `agent` user.
     public let sshUser: String
+    /// When true this VM is booted **computer-use-capable**: created on the main queue with a
+    /// host-side `VZVirtualMachineView` bound to it, so Nucleic captures its framebuffer and injects
+    /// keyboard/mouse HID entirely host-side (no in-guest agent, no TCC, no SIP). Set from
+    /// `SessionController.allowsMacVMComputer`. Exec-only VMs leave this false and boot headless on a
+    /// background queue.
+    public let computerUse: Bool
 
     public init(
         name: String,
@@ -57,7 +63,8 @@ public struct MacVMSpec: Sendable, Equatable {
         workdir: String? = nil,
         env: [String: String] = [:],
         idleTimeout: TimeInterval = TimeInterval(MacVMSettings.defaultIdleTimeoutSeconds),
-        sshUser: String = MacVMSettings.defaultSSHUser
+        sshUser: String = MacVMSettings.defaultSSHUser,
+        computerUse: Bool = false
     ) {
         self.name = name
         self.cpus = max(1, cpus)
@@ -67,6 +74,7 @@ public struct MacVMSpec: Sendable, Equatable {
         self.env = env
         self.idleTimeout = idleTimeout
         self.sshUser = sshUser
+        self.computerUse = computerUse
     }
 
     /// A copy of this spec under a different VM `name` — mirrors ``ContainerSpec/renamed(_:)`` so the
@@ -74,7 +82,7 @@ public struct MacVMSpec: Sendable, Equatable {
     public func renamed(_ newName: String) -> MacVMSpec {
         MacVMSpec(
             name: newName, cpus: cpus, memoryGiB: memoryGiB, mounts: mounts, workdir: workdir,
-            env: env, idleTimeout: idleTimeout, sshUser: sshUser)
+            env: env, idleTimeout: idleTimeout, sshUser: sshUser, computerUse: computerUse)
     }
 }
 
