@@ -93,6 +93,12 @@ struct SidebarColumnConfigurator: NSViewRepresentable {
               let splitController = splitView.delegate as? NSSplitViewController,
               let sidebar = splitController.splitViewItems.first
         else { return }
+        // Swap in a subclass that draws no divider resize cursor. Idempotent: only reclass once,
+        // then refresh so the (now absent) cursor rects take effect immediately.
+        if !(splitView is FixedDividerSplitView) {
+            object_setClass(splitView, FixedDividerSplitView.self)
+            splitView.window?.invalidateCursorRects(for: splitView)
+        }
         controller.adopt(sidebar, in: view.window)
     }
 
