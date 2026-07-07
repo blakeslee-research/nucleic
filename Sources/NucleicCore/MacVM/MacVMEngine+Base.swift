@@ -295,7 +295,7 @@ extension MacVMEngine {
             // The install MAC is reused for the (macOS 27+) first-boot provisioning pass below —
             // the DHCP lease keyed to it is how that pass finds the guest's IP.
             let installMAC = Self.randomMAC()
-            let config = try buildConfiguration(
+            let config = try Self.makeConfiguration(
                 bundle: tmpBundle,
                 cpus: max(requirements.minimumSupportedCPUCount, MacVMSettings.defaultVMCPUs),
                 memoryGiB: MacVMSettings.defaultVMMemoryGiB,
