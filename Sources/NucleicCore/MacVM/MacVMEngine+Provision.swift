@@ -244,10 +244,10 @@ extension MacVMEngine {
         await instance.awaitStopped(timeout: 90)
 
         let agentInstalled = agentStaged && flags.agentApp && flags.launchAgent
-        let computerUseReady = agentInstalled && flags.sipDisabled && flags.tccCount >= 3
+        let axAgentReady = agentInstalled && flags.sipDisabled && flags.tccCount >= 3
         return ProvisionResult(
             provisioned: provisioned, agentInstalled: agentInstalled,
-            sipDisabled: flags.sipDisabled, computerUseReady: computerUseReady)
+            sipDisabled: flags.sipDisabled, axAgentReady: axAgentReady)
     }
 
     /// Run one command in the guest over SSH with the host identity key (the account is already
