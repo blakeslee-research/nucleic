@@ -1265,6 +1265,27 @@ extension SessionStatus {
     }
 }
 
+/// The sidebar's explicit backdrop — the same glass Safari uses for its sidebar and top
+/// bar: the system `.sidebar` material with *behind-window* blending, which samples only
+/// what's behind the window (the desktop). The split view's own Liquid Glass sidebar pane
+/// samples in-window content too — it mirrors and blurs the detail pane's leading edge
+/// under the column — so the BuildBanner's bright channel stripe smeared a distorted tint
+/// across the sidebar (canary yellow at the top of a canary build). Layered as the column's
+/// background, this material draws over that mirror layer and replaces it with the neutral
+/// desktop blur, while staying visually identical to the built-in sidebar glass everywhere
+/// the detail content is calm.
+private struct SidebarGlassBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
 /// Clears the host window's opaque backing so the sidebar's behind-window glass material
 /// blurs the desktop instead of the window's own content. The detail pane keeps its own
 /// opaque `AppTheme.background` fill, so only the material-backed sidebar region turns
