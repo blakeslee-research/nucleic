@@ -170,6 +170,9 @@ public actor SyncHost {
         handlers.remove(handler)
         if !deviceID.isEmpty, handlersByDevice[deviceID] == handler {
             handlersByDevice[deviceID] = nil
+            // Drop the reported foreground flag so a stale value can't mark a now-disconnected phone
+            // as self-creating; the push-to-start gate then falls back to raw connectivity for it.
+            deviceForeground[deviceID] = nil
         }
         Task { [bridge] in await bridge.meshPeersChanged() }
     }
