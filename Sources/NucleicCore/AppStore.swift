@@ -5139,6 +5139,60 @@ public final class AppStore: ConflictArbiter {
         lastIngestedSeq[sessionID] = max(lastIngestedSeq[sessionID] ?? 0, event.seq)
     }
 
+    /// Refresh the open session's display state at most once per
+    /// `openDisplayRefreshInterval`. The refresh is the expensive tail of ingestion — a
+    /// full-history pull, the whole-transcript reassign (which forces the eager transcript
+    /// VStack to re-lay-out every row), and the O(transcript) tool-group summary pass — and
+    /// a streaming turn emits events far faster than any of it is worth repeating. The first
+    /// event after a quiet spell refreshes immediately (a lone approval or user message
+    /// appears with no added latency); events landing inside the window coalesce into one
+    /// trailing catch-up flush, so a burst costs a handful of O(n) passes instead of one per
+    /// event while the transcript still visibly streams.
+    private func refreshOpenDisplayThrottled(_ sessionID: SessionID, _ controller: SessionController) async {
+        if let last = lastOpenDisplayRefreshAt,
+           ContinuousClock.now - last < Self.openDisplayRefreshInterval {
+            // Inside the window — one pending flush covers every event that lands here.
+            guard openDisplayCatchUpTask == nil else { return }
+            openDisplayCatchUpTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.openDisplayRefreshInterval)
+                guard let self else { return }
+                self.openDisplayCatchUpTask = nil
+                guard let controller = self.controllers[sessionID] else { return }
+                await self.refreshOpenDisplayNow(sessionID, controller)
+            }
+            return
+        }
+        await refreshOpenDisplayNow(sessionID, controller)
+    }
+
+    /// The display refresh itself. Pulls the full authoritative history *before* mutating
+    /// any @Observable state (rather than appending single events): combined with
+    /// `applyOpenTranscript`'s monotonic guard, this is robust against interleaving with
+    /// reloadOpen (both only ever grow the list). Reading everything up front also keeps
+    /// `openSession` (which drives the "Working…" card) and `openTranscript` in the same
+    /// synchronous main-actor turn — an await sandwiched between the two writes let other
+    /// work interleave there under main-actor contention, rendering a running session over
+    /// an empty transcript until ingest resumed.
+    private func refreshOpenDisplayNow(_ sessionID: SessionID, _ controller: SessionController) async {
+        guard sessionID == openSessionID else { return }
+        // Stamp the window at the *start* so events arriving while the pulls below are in
+        // flight coalesce into the trailing flush instead of piling up their own refreshes.
+        lastOpenDisplayRefreshAt = .now
+        let turnEnded = openDisplayPendingTurnEnd == sessionID
+        openDisplayPendingTurnEnd = nil
+        let snapshot = await controller.snapshot
+        let history = await controller.transcriptSoFar()
+        guard sessionID == openSessionID else { return }
+        // Equality-gated writes: with @Observable, assigning an identical value still
+        // invalidates every view that read the property — and most events change the
+        // transcript without changing the session record or the approval queue.
+        if openSession != snapshot.session { openSession = snapshot.session }
+        applyOpenTranscript(history, for: sessionID)
+        if openApprovals != snapshot.pendingApprovals { openApprovals = snapshot.pendingApprovals }
+        regenerateToolGroupSummaries()  // summarize any newly-settled tool-call groups
+        if turnEnded { regenerateSummary() }
+    }
+
     private func reloadOpen() async {
         // A remote (peer Mac) session streams via `streamRemoteSession`, not a local controller.
         guard openHostID == nil else { return }
