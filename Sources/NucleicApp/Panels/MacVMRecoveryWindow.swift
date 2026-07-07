@@ -82,11 +82,16 @@ final class MacVMRecoveryWindowController: NSWindowController, NSWindowDelegate 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     // Power the guest off when the operator closes the window so the base disk is released and the
-    // next `Build base image` (the reentrant re-provision) can boot it cleanly.
+    // next `Build base image` (the reentrant re-provision) can boot it cleanly, then release the
+    // engine's exclusive base claim.
     func windowWillClose(_ notification: Notification) {
-        if let vm, vm.canStop { vm.stop { _ in } }
-        vm = nil
         Self.shared = nil
+        if let vm, vm.canStop {
+            vm.stop { [onClose] _ in onClose() }
+        } else {
+            onClose()
+        }
+        vm = nil
     }
 }
 #endif
