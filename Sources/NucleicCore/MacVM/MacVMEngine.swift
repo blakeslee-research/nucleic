@@ -212,7 +212,8 @@ public actor MacVMEngine {
             throw MacVMError.startFailed("configuration: \(error)")
         }
 
-        let instance = MacVMInstance(configuration: config, label: spec.name)
+        let instance = MacVMInstance(
+            configuration: config, label: spec.name, mainQueue: spec.computerUse)
         do {
             try await instance.start()
         } catch {
@@ -222,8 +223,17 @@ public actor MacVMEngine {
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
         live[spec.name] = LiveVM(
             instance: instance, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
-            ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date())
+            ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
+            computerUse: spec.computerUse)
         syncBackgroundActivity()
+
+        // Bind the host-side computer-use surface (framebuffer capture + HID) to this VM, so the
+        // agent can see/drive it with no in-guest software, no TCC, no SIP. Attaching right after
+        // start (before SSH is even up) lets the surface render the boot/login screen too.
+        if spec.computerUse, let host = surfaceHost {
+            await host.attach(
+                name: spec.name, virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
+        }
         // A guest that powers itself off (in-guest `shutdown`, panic, OOM) must not linger in `live`
         // — that would leak a concurrency slot and pin the app-activity assertion. Clear it when the
         // VZ delegate reports the stop. The hook hops back onto this actor.
