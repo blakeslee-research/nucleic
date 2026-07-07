@@ -374,6 +374,21 @@ public actor MacVMEngine {
             cpuPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: entry.memoryCeilingBytes)
     }
 
+    /// Current GUI framebuffer of the named guest as a base64 JPEG, for the live **VM monitor** panel.
+    /// Reuses the computer-use `screenshot` path — the native in-guest agent's ScreenCaptureKit capture
+    /// when present, else SSH `screencapture` in the console user's Aqua session — but with no lifecycle
+    /// effect, and returns `nil` (rather than throwing) when the VM isn't running or the capture is
+    /// empty/unavailable, so a passive monitor can poll it cheaply. Like computer-use, it needs a base
+    /// image provisioned for screen capture (Screen Recording TCC + auto-login); an unprovisioned guest
+    /// yields `nil` and the panel shows a "no signal" placeholder.
+    public func captureScreen(name: String) async -> String? {
+        guard live[name] != nil else { return nil }
+        return try? await performComputerAction(
+            name: name, action: "screenshot", x: nil, y: nil, text: nil,
+            scrollDirection: nil, scrollAmount: nil, durationMs: nil
+        ).imageBase64
+    }
+
     /// On app launch, reconcile on-disk clone bundles: keep only the active sessions' clones and drop
     /// the rest (daemonless — no live VM survives the process, so this is pure on-disk GC).
     public func reconcileDisk(keepNames: Set<String>) async {
