@@ -56,7 +56,7 @@ struct SettingsView: View {
         // Fixed overall width so the settings window can't be resized narrow (which is what
         // drove the sidebar's auto-collapse). 378pt sidebar + ~462pt detail = 840. Height stays
         // flexible.
-        .frame(width: 840, minHeight: 560, maxHeight: .infinity)
+        .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
