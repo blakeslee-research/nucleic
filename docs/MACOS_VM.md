@@ -547,7 +547,12 @@ Pre-granting TCC unattended is the sharp edge, and there's no clean path:
   when SIP is on rather than failing.
 - **`csrutil disable` is a one-time MANUAL step**: it must run from **recoveryOS**, which has no SSH
   and no scripting hook, so a human boots the base VM into recoveryOS once, runs `csrutil disable`,
-  and re-runs the provisioner. There is no way around this on stock macOS.
+  and re-runs the provisioner. There is no way around this on stock macOS. Nucleic makes it as easy as
+  it can: **Settings ▸ Virtual Machines** shows a **Boot base in Recovery** button
+  (`MacVMRecoveryWindowController`, `VZMacOSVirtualMachineStartOptions.startUpFromMacOSRecovery`) that
+  opens the base in an interactive window — the operator runs `csrutil disable`, reboots, shuts down,
+  and clicks **Build base image** again; the reentrant provisioning pass (§4.4) then writes the TCC
+  grants over SSH. Everything **except** this SIP toggle is automated by the button.
 
 If screenshots come back black or clicks no-op on a live base, check (in the guest) that SIP is
 disabled (`csrutil status`), the TCC rows exist and are allowed
