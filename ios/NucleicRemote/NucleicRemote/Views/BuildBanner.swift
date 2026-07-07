@@ -83,12 +83,12 @@ struct BuildInfo {
     }
 }
 
-/// Header strip warning that this is a non-release build — the same channel colors, icons,
-/// and copy as the Mac's `BuildBanner`. The strip stays untinted; the channel color rides on
-/// the all-caps "EXPERIMENTAL" pill instead: red for local builds, canary-yellow for canary,
-/// blue for beta, gold for a release candidate. The leading edge names the channel; the build
-/// label and the pill sit on the trailing edge. Renders nothing for a shipping App Store
-/// release.
+/// Header warning that this is a non-release build — the same channel colors, icons, and copy
+/// as the Mac's `BuildBanner`. A channel-colored stripe — red for local builds, canary-yellow
+/// for canary, blue for beta, gold for a release candidate — hugs just the one row it labels
+/// (channel name, build label, and an all-caps "EXPERIMENTAL" pill), pinned to the leading
+/// edge rather than bleeding across the full window header. Renders nothing for a shipping App
+/// Store release.
 struct BuildBanner: View {
     var info: BuildInfo = .current
 
@@ -100,22 +100,26 @@ struct BuildBanner: View {
                 Text(style.label)
                     .font(.footnote.weight(.semibold))
                     .lineLimit(1)
-                Spacer(minLength: 12)
                 Text(info.buildLabel)
                     .font(.caption.monospaced())
                     .opacity(0.85)
                 Text("EXPERIMENTAL")
                     .font(.caption2.weight(.heavy))
                     .tracking(0.9)
-                    .foregroundStyle(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(style.tint, in: .capsule)
+                    .background(.white.opacity(0.16), in: .capsule)
             }
-            .foregroundStyle(.primary)
+            .foregroundStyle(.white.opacity(0.92))
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .frame(maxWidth: .infinity)
+            // The channel-colored stripe wraps only this row of content — channel name, build
+            // label, and the EXPERIMENTAL pill — instead of bleeding across the full window
+            // header, then sits at the leading edge with a little breathing room around it.
+            .background(style.tint.opacity(0.9), in: .rect(cornerRadius: 8))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityLabel(style.tooltip(version: info.version, build: info.buildLabel))
         }
     }
