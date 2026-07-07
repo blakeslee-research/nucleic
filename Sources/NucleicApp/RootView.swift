@@ -90,7 +90,9 @@ struct RootView: View {
                 // above it. It used to sit here in the VStack, outside the List's scroll.
                 sidebarList
             }
-            .background(AppTheme.sidebar)
+            // No opaque fill here: like the Settings sidebar, let NavigationSplitView's
+            // built-in sidebar glass material show through. `.scrollContentBackground(.hidden)`
+            // on the list keeps the List from painting over it.
             .background {
                 GeometryReader { proxy in
                     Color.clear
