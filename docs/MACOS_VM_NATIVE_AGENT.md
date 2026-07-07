@@ -1,5 +1,14 @@
 # Nucleic — Native in-guest automation agent (design)
 
+> **Superseded as the default; now an optional add-on.** Since the host-side virtual-IO path landed
+> (MACOS_VM.md §12.2 — capture the guest framebuffer via `VZVirtualMachineView` + inject `NSEvent`
+> HID, all host-side with no guest TCC and **no SIP**), that is the **default** computer-use path. This
+> native agent is retained as an **opt-in** (`MacVMSettings.axAgentEnabled`, OFF by default) for its
+> two unique wins: **semantic** Accessibility control (`ax_*` — act on an element by identity) and a
+> **framebuffer-independent** channel for a macOS 26 guest where the bug (§12.6) blanks app-window
+> pixels. Only this agent still needs the guest's TCC grants (hence the one-time SIP step). The pixel
+> ops it also implements are now redundant with the host-side surface.
+
 A **native in-guest agent** that observes and controls a macOS guest VM through Apple's frameworks
 directly — the **Accessibility API** (`AXUIElement`) for semantic control, **ScreenCaptureKit** for
 capture, **CGEvent** for raw input — reached from the host over **vsock**. It replaces the current
