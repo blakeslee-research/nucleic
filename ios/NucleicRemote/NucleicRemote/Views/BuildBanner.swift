@@ -84,10 +84,11 @@ struct BuildInfo {
 }
 
 /// Header strip warning that this is a non-release build — the same channel colors, icons,
-/// and copy as the Mac's `BuildBanner`: red for local builds, canary-yellow for canary, blue
-/// for beta, gold for a release candidate. The leading edge names the channel; the build
-/// label and an all-caps "EXPERIMENTAL" badge sit on the trailing edge. Renders nothing for
-/// a shipping App Store release.
+/// and copy as the Mac's `BuildBanner`. The strip stays untinted; the channel color rides on
+/// the all-caps "EXPERIMENTAL" pill instead: red for local builds, canary-yellow for canary,
+/// blue for beta, gold for a release candidate. The leading edge names the channel; the build
+/// label and the pill sit on the trailing edge. Renders nothing for a shipping App Store
+/// release.
 struct BuildBanner: View {
     var info: BuildInfo = .current
 
