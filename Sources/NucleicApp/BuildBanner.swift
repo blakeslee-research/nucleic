@@ -93,7 +93,7 @@ struct BuildBanner: View {
             }
             .foregroundStyle(.white.opacity(0.92))
             .padding(.horizontal, 12)
-            .padding(.vertical, 5)
+            .padding(.vertical, 3)
             // The channel-colored stripe wraps only this row of content — channel name,
             // commit, and the EXPERIMENTAL pill — instead of bleeding across the full window
             // header, then sits at the leading edge with a little breathing room around it.
@@ -112,7 +112,7 @@ struct BuildBanner: View {
         var icon: String
         // Most channels share the default glyph size; the canary bell-with-waves
         // glyph is unusually wide, so it's shrunk to sit in line with its label.
-        var iconSize: CGFloat = 17
+        var iconSize: CGFloat = 13
 
         init?(channel: BuildChannel) {
             switch channel {
@@ -124,7 +124,7 @@ struct BuildBanner: View {
                 tint = Color(red: 1.00, green: 0.87, blue: 0.00)   // bright canary yellow
                 label = "Canary Build"
                 icon = "bell.and.waves.left.and.right.fill"
-                iconSize = 13
+                iconSize = 10
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
                 label = "Public Beta"

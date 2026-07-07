@@ -96,7 +96,7 @@ struct BuildBanner: View {
         if let style = Style(channel: info.channel) {
             HStack(spacing: 8) {
                 Image(systemName: style.icon)
-                    .font(.system(size: 15, weight: .heavy))
+                    .font(.system(size: 12, weight: .heavy))
                 Text(style.label)
                     .font(.footnote.weight(.semibold))
                     .lineLimit(1)
@@ -112,7 +112,7 @@ struct BuildBanner: View {
             }
             .foregroundStyle(.white.opacity(0.92))
             .padding(.horizontal, 12)
-            .padding(.vertical, 5)
+            .padding(.vertical, 3)
             // The channel-colored stripe wraps only this row of content — channel name, build
             // label, and the EXPERIMENTAL pill — instead of bleeding across the full window
             // header, then sits at the leading edge with a little breathing room around it.
