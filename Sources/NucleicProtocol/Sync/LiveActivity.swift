@@ -157,9 +157,12 @@ extension LiveActivitySnapshot {
     }
 
     private static func line(for s: SessionSummary) -> Line {
-        // Carry the approval id/risk only for a session actually awaiting approval — that's the row
-        // the glance renders inline Allow/Deny on. Other states leave it nil (plain deep-link row).
-        let approvalID = s.status == .awaitingApproval ? s.firstApprovalID?.rawValue : nil
+        // Carry the approval id/risk only for a session awaiting a *tool approval* — the row the
+        // glance renders inline Allow/Deny on. An `AskUserQuestion` block (pendingQuestionCount set)
+        // is excluded: it needs an answer selection the glance can't collect, so it deep-links to the
+        // app's picker card, exactly like the notification path. Other states leave it nil too.
+        let approvalID = (s.status == .awaitingApproval && s.pendingQuestionCount == nil)
+            ? s.firstApprovalID?.rawValue : nil
         return Line(
             id: s.sessionID.rawValue,
             title: s.title.isEmpty ? s.projectName : s.title,
