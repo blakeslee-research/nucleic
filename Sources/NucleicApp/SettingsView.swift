@@ -117,6 +117,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .control: "Control"
         case .git: "Git"
         case .orbital: "Orbital"
+        case .usage: "Usage"
         }
     }
 
