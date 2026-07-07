@@ -380,6 +380,13 @@ public actor SyncHost {
         }
     }
 
+    /// Pending approvals across *every* session, from the same summaries the glance is built
+    /// from. The recall push above is gated on this hitting zero: one session's resolution must
+    /// not retire the "needs you" tickle while another session still waits.
+    private func totalPendingApprovals() async -> Int {
+        await bridge.sessionSummaries().reduce(0) { $0 + $1.pendingApprovalCount }
+    }
+
     // MARK: - Pairing (SYNC §4.2)
 
     /// Begin a pairing window: mint a one-time secret and return the QR payload to display.
