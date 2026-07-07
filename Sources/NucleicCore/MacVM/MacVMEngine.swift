@@ -83,6 +83,14 @@ public actor MacVMEngine {
     /// shared `base.building` temp bundle out from under the running installer. Actor-guarded.
     var baseBuilding = false
 
+    /// Host-side computer-use surface (VZVirtualMachineView framebuffer capture + HID injection),
+    /// injected by the app layer at startup. `nil` in headless/spike contexts — computer use then
+    /// falls back to the SSH path. Only computer-use VMs (main-queue) get a surface bound.
+    private var surfaceHost: (any MacVMSurfaceHost)?
+
+    /// Wire the app-layer host-IO surface (called once at startup, like the manager injection).
+    public func setSurfaceHost(_ host: any MacVMSurfaceHost) { surfaceHost = host }
+
     public init(storageRoot: URL? = nil) {
         self.storageRoot = storageRoot ?? Self.defaultStorageRoot()
     }
