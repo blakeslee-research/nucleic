@@ -90,9 +90,6 @@ struct RootView: View {
                 // above it. It used to sit here in the VStack, outside the List's scroll.
                 sidebarList
             }
-            // No opaque fill here: like the Settings sidebar, let NavigationSplitView's
-            // built-in sidebar glass material show through. `.scrollContentBackground(.hidden)`
-            // on the list keeps the List from painting over it.
             .background {
                 GeometryReader { proxy in
                     Color.clear
@@ -100,6 +97,16 @@ struct RootView: View {
                         .onChange(of: proxy.size.width) { _, new in sidebarWidth = new }
                 }
             }
+            // Back the column with Safari's sidebar material (see `SidebarGlassBackground`).
+            // NavigationSplitView's built-in Liquid Glass pane mirrors the *detail pane's*
+            // content behind the sidebar, so the BuildBanner's saturated stripe refracted a
+            // smeared tint across the sidebar's top. This explicit backdrop sits between that
+            // mirror layer and the sidebar content: it blurs only what's behind the window
+            // (the desktop — the window is non-opaque, see `WindowTranslucencyConfigurator`),
+            // never in-window content, which is exactly how Safari's sidebar stays neutral
+            // beside vividly-colored page content. Extends through the safe area so the
+            // title-bar region above the list is shielded too.
+            .background { SidebarGlassBackground().ignoresSafeArea() }
             // Sample one recent-row's height (hidden) so the swappable section can cap
             // itself at eight cards regardless of the user's text-size setting.
             .background(alignment: .top) { cardHeightSampler }
