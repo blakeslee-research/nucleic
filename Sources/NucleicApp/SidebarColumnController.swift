@@ -14,6 +14,10 @@ import AppKit
 /// driving `isCollapsed` directly, which is honoured regardless of `canCollapse`.
 @MainActor
 final class SidebarColumnController {
+    /// Fixed sidebar width. Pinned as both the AppKit item's minimum and maximum thickness so
+    /// the divider can't be dragged to resize the column.
+    static let fixedWidth: CGFloat = 378
+
     private weak var item: NSSplitViewItem?
     private var resizeObserver: NSObjectProtocol?
 
