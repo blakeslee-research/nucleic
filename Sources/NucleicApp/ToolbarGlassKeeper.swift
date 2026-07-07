@@ -48,7 +48,7 @@ struct ToolbarGlassKeeper: NSViewRepresentable {
             // occluded, unfocused, minimized, or on another display, and doesn't resume
             // when that resolves.
             let windowEvents: [NSNotification.Name] = [
-                .init(rawValue: NSWindow.didChangeOcclusionStateNotification.rawValue),
+                NSWindow.didChangeOcclusionStateNotification,
                 NSWindow.didBecomeKeyNotification,
                 NSWindow.didDeminiaturizeNotification,
                 NSWindow.didChangeScreenNotification,
