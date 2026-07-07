@@ -541,7 +541,9 @@ sandbox, so the blast radius is contained to the guest. Instead it's **opt-in at
 
 ### 12.4 Base-image prerequisites
 
-Computer use needs three things baked into the golden base, all set up by
+**The default host-side path (§12.2) needs NONE of this** — it captures/injects host-side, so any
+installed base works. The prerequisites below apply only to the **legacy SSH+cliclick fallback** and
+the **optional in-guest AX agent** (§12.5), both of which run inside the guest. All are set up by
 `scripts/provision-macos-guest.sh` Phase 7 (§4.2):
 
 1. **`agent` auto-login** — so a headless clone boots straight into an Aqua session (no login window
