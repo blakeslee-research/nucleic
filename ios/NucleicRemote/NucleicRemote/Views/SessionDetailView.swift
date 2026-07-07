@@ -304,7 +304,7 @@ struct SessionDetailView: View {
         // same scroll request the send button uses, so following resumes once the transcript
         // reaches the bottom. Mirrors the Mac's `JumpToBottomButton`.
         .overlay(alignment: .top) {
-            if true {  // TEMP: force visible for screenshot verification
+            if !isScrolledToBottom {
                 JumpToBottomButton { scrollToBottomRequest += 1 }
                     // Hang the button fully *above* the bar: top-aligned, then shifted up by its
                     // own 30pt height plus an 8pt gap. A render-time offset (not an alignment
