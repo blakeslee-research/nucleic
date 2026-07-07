@@ -168,11 +168,54 @@ import Testing
 
     @Test func baseProgressLabelsAreDistinctAndNonEmpty() {
         let phases: [MacVMBaseProgress.Phase] = [
-            .downloadingRestoreImage, .installing, .provisioning, .ready,
+            .downloadingRestoreImage, .installing, .firstBootSetup, .provisioning,
+            .installingAgent, .finalizing, .ready,
         ]
         let labels = phases.map { MacVMBaseProgress(phase: $0).label }
         #expect(Set(labels).count == labels.count)
         #expect(labels.allSatisfy { !$0.isEmpty })
+    }
+
+    // MARK: - Base status (bundle.json ⇄ MacVMBaseStatus, provisioning readback)
+
+    @Test func baseStatusJSONRoundTripsAndDefaultsMissingKeys() {
+        let full = MacVMBaseStatus(
+            installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true,
+            sipDisabled: true, computerUseReady: true, osVersion: "27.0", buildVersion: "26A1")
+        // Round-trip through the dictionary the bundle.json is (de)serialized as.
+        let back = MacVMBaseStatus(json: full.dictionary)
+        #expect(back == full)
+        // An older base predating the new keys reads them as false, keeping osVersion.
+        let legacy = MacVMBaseStatus(json: ["installed": true, "osVersion": "26.0"])
+        #expect(legacy.installed)
+        #expect(!legacy.provisioned)
+        #expect(!legacy.agentInstalled)
+        #expect(!legacy.computerUseReady)
+        #expect(legacy.osVersion == "26.0")
+    }
+
+    @Test func baseStatusSummaryReflectsReadiness() {
+        #expect(MacVMBaseStatus().summary.contains("No base"))
+        #expect(MacVMBaseStatus(installed: true).summary.contains("account"))
+        #expect(MacVMBaseStatus(installed: true, accountProvisioned: true, provisioned: true)
+            .summary.contains("SIP"))
+        #expect(MacVMBaseStatus(
+            installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true,
+            sipDisabled: true, computerUseReady: true).summary.contains("computer use"))
+    }
+
+    @Test func parseProvisionStatusReadsGuestReadbackLine() {
+        let flags = MacVMEngine.parseProvisionStatus("SIP=1 APP=1 LA=1 TCC=3")
+        #expect(flags.sipDisabled)
+        #expect(flags.agentApp)
+        #expect(flags.launchAgent)
+        #expect(flags.tccCount == 3)
+        // Order-independent and tolerant of surrounding noise / SIP-on / partial grants.
+        let partial = MacVMEngine.parseProvisionStatus("noise\nTCC=0 APP=1 SIP=0 LA=0\nmore")
+        #expect(!partial.sipDisabled)
+        #expect(partial.agentApp)
+        #expect(!partial.launchAgent)
+        #expect(partial.tccCount == 0)
     }
 
     // MARK: - Settings (isolated task-local defaults suite)
