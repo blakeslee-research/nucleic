@@ -1257,3 +1257,22 @@ extension SessionStatus {
         return displayName
     }
 }
+
+/// Clears the host window's opaque backing so the sidebar's behind-window glass material
+/// blurs the desktop instead of the window's own content. The detail pane keeps its own
+/// opaque `AppTheme.background` fill, so only the material-backed sidebar region turns
+/// translucent — matching the Settings window, which is non-opaque for the same reason.
+private struct WindowTranslucencyConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        // Hop to the next runloop pass so `nsView.window` is resolved (same pattern as
+        // `SidebarColumnConfigurator` / `SettingsWindowConfigurator`). SwiftUI can reset
+        // these on relayout, so reapplying on each update keeps the window non-opaque.
+        DispatchQueue.main.async {
+            guard let window = nsView.window else { return }
+            window.isOpaque = false
+            window.backgroundColor = .clear
+        }
+    }
+}
