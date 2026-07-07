@@ -9,10 +9,13 @@ import AppKit
 /// dormant.
 ///
 /// We can't observe the dropout directly, but it's reliably cured by a relayout (the
-/// resize the user reaches for). So on the events that trigger it — the window being
-/// revealed, the app reactivating — we reproduce that relayout by nudging the window
-/// frame a pixel and immediately back. The two `setFrame` calls coalesce within one
-/// runloop pass, so there's no visible jump, but the toolbar re-composites its glass.
+/// resize the user reaches for). So on every event that's been seen to leave the material
+/// dormant — the window being revealed, refocused, un-minimized, or moved to another
+/// display, and the app reactivating or un-hiding — we reproduce that relayout by nudging
+/// the window frame a pixel and immediately back. The two `setFrame` calls coalesce within
+/// one runloop pass, so there's no visible jump, but the toolbar re-composites its glass.
+/// (A dropout that happens while the window stays key and frontmost isn't covered by any of
+/// these; it heals on the next focus change.)
 struct ToolbarGlassKeeper: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
@@ -35,25 +38,38 @@ struct ToolbarGlassKeeper: NSViewRepresentable {
         private weak var window: NSWindow?
         private var observers: [NSObjectProtocol] = []
 
-        /// Idempotent: registers once for the window's reveal / app-reactivation events.
+        /// Idempotent: registers once for the window / app events that leave the toolbar
+        /// material dormant.
         func attach(to window: NSWindow?) {
             guard observers.isEmpty, let window else { return }
             self.window = window
             let center = NotificationCenter.default
-            observers = [
-                // Fully-occluded → visible again: the material commonly drops while
-                // hidden and doesn't resume on reveal.
-                center.addObserver(
-                    forName: NSWindow.didChangeOcclusionStateNotification,
-                    object: window, queue: .main
-                ) { [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() } },
-                // Reactivating the app after it sat in the background is the other
-                // common trigger.
-                center.addObserver(
-                    forName: NSApplication.didBecomeActiveNotification,
-                    object: nil, queue: .main
-                ) { [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() } },
+            // Window-scoped triggers: the material commonly drops while the window is
+            // occluded, unfocused, minimized, or on another display, and doesn't resume
+            // when that resolves.
+            let windowEvents: [NSNotification.Name] = [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.didChangeScreenNotification,
             ]
+            // App-scoped triggers: reactivating or un-hiding the app after it sat in the
+            // background is the other common cause.
+            let appEvents: [NSNotification.Name] = [
+                NSApplication.didBecomeActiveNotification,
+                NSApplication.didUnhideNotification,
+            ]
+            observers =
+                windowEvents.map { name in
+                    center.addObserver(forName: name, object: window, queue: .main) {
+                        [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() }
+                    }
+                }
+                + appEvents.map { name in
+                    center.addObserver(forName: name, object: nil, queue: .main) {
+                        [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() }
+                    }
+                }
         }
 
         private func repairIfVisible() {
