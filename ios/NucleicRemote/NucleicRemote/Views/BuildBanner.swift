@@ -99,6 +99,7 @@ struct BuildBanner: View {
                 Text(style.label)
                     .font(.footnote.weight(.semibold))
                     .lineLimit(1)
+                Spacer(minLength: 12)
                 Text(info.buildLabel)
                     .font(.caption.monospaced())
                     .opacity(0.85)
