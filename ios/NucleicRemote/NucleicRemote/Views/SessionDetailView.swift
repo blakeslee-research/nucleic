@@ -745,6 +745,7 @@ struct TranscriptList: View {
             // disengages it as usual.
             .onChange(of: scrollToBottomRequest) {
                 isScrolledToBottom = true
+                jumpingToBottom = true
                 scrollToEnd(proxy)
             }
             // Warm the Markdown parse caches off the main thread whenever the row set grows —
