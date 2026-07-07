@@ -327,8 +327,7 @@ final class LiveActivityManager {
         updateTask = nil
         tokenObservation?.cancel()
         tokenObservation = nil
-        dismissTask?.cancel()
-        dismissTask = nil
+        showingDoneGlance = false
         pendingState = nil
         pendingAlert = nil
         lastState = nil
