@@ -213,13 +213,16 @@ struct QuotaCard: View {
     /// When > 0, the card stretches to at least this height (set to the activity
     /// chart's measured height so the two columns are the same height).
     var matchHeight: CGFloat = 0
+    /// The card's heading. Defaults to "Usage" for the home dashboard; the Settings ▸ Usage
+    /// pane passes the provider name ("Claude") so it reads alongside the Codex card.
+    var title: String = "Usage"
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 6) {
                     Image(systemName: "gauge.with.dots.needle.67percent").foregroundStyle(.secondary)
-                    Text("Usage").font(.headline)
+                    Text(title).font(.headline)
                 }
                 content(now: context.date)
             }
