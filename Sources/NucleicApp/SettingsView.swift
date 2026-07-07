@@ -580,6 +580,40 @@ private struct MacVMSettingsTab: View {
         .task { await poll() }
     }
 
+    /// Post-build status: exec-ready vs. fully computer-use-ready, with the one-time SIP guidance +
+    /// Recovery button when computer use is enabled but SIP is still on in the guest.
+    @ViewBuilder
+    private func baseStatusView(_ status: MacVMBaseStatus) -> some View {
+        if status.computerUseReady {
+            Label("Ready — builds + computer use.", systemImage: "checkmark.seal.fill")
+                .font(.caption).foregroundStyle(.green)
+        } else if status.provisioned {
+            Label("Ready for builds (mac_vm_exec).", systemImage: "checkmark.circle")
+                .font(.caption)
+            if computerUseByDefault {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(
+                        "Computer use needs SIP disabled in the guest — a one-time step:",
+                        systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.orange)
+                    Text("1. Click **Boot base in Recovery**.\n"
+                        + "2. In the VM: **Utilities ▸ Terminal**, run `csrutil disable`.\n"
+                        + "3. Reboot, then shut the VM down.\n"
+                        + "4. Click **Build base image** again to apply the permissions.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button {
+                        Task { await bootRecovery() }
+                    } label: {
+                        Label("Boot base in Recovery", systemImage: "lifepreserver")
+                    }
+                    .disabled(recoveryBooting)
+                }
+            }
+        } else {
+            Label(status.summary, systemImage: "hourglass").font(.caption)
+        }
+    }
+
     private func runBaseBuild() async {
         building = true
         buildError = nil
@@ -590,6 +624,23 @@ private struct MacVMSettingsTab: View {
         } catch {
             buildError = "\(error)"
         }
+    }
+
+    /// Boot the golden base into recoveryOS in an interactive window so the operator can
+    /// `csrutil disable` — the lone computer-use step that can't be scripted over SSH.
+    private func bootRecovery() async {
+        recoveryBooting = true
+        buildError = nil
+        defer { recoveryBooting = false }
+        guard let path = await store.macVMBaseBundleRootPath() else {
+            buildError = "No base image to boot into Recovery — build it first."
+            return
+        }
+        #if arch(arm64)
+        MacVMRecoveryWindowController.present(baseRootPath: path)
+        #else
+        buildError = "Recovery boot requires Apple silicon."
+        #endif
     }
 
     /// Poll base-build progress + the live VM list while the tab is open.
