@@ -100,6 +100,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case control = 8
     case git = 9
     case orbital = 10
+    case usage = 11
 
     var id: Int { rawValue }
 
