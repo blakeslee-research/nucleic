@@ -250,7 +250,7 @@ public actor PushRelayClient {
     private func sendLiveActivity(
         deviceID: String, token: String, topic: String?, event: String,
         snapshot: LiveActivitySnapshot?, attributes: LiveActivityAttributes? = nil,
-        alerting: Bool = false
+        alert: LiveActivityAlert? = nil
     ) async {
         let body = LiveActivityPushBody(
             deviceId: deviceID, token: token,
@@ -258,7 +258,7 @@ public actor PushRelayClient {
             event: event, contentState: snapshot,
             attributes: attributes,
             attributesType: attributes == nil ? nil : Self.attributesTypeName,
-            alert: alerting ? "approval" : nil)
+            alert: alert?.rawValue)
         guard let data = try? JSONEncoder().encode(body) else { return }
         let ok = await authedPostData("/v1/push/liveActivity", body: data)
         if !ok {
