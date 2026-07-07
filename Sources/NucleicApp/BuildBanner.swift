@@ -66,11 +66,12 @@ struct BuildInfo {
     }
 }
 
-/// Header warning that the window is a non-release build. A channel-colored stripe — red for
-/// locally-built / pre-prod copies, canary-yellow for canary, blue for beta, gold for a
-/// release candidate — spans the full width of the detail pane, with its content (channel
-/// name, commit hash, and an all-caps "EXPERIMENTAL" pill) held at the leading edge. Renders
-/// nothing for a shipping App Store release.
+/// Header strip warning that the window is a non-release build: a red tint for
+/// locally-built / pre-prod copies, canary-yellow for canary, blue for beta, gold for a release candidate. The
+/// leading edge names the channel; the commit hash and an all-caps "EXPERIMENTAL"
+/// badge sit on the trailing
+/// edge. The tint is kept translucent so it reads as a quiet marker rather than
+/// fighting the window background. Renders nothing for a shipping App Store release.
 struct BuildBanner: View {
     var info: BuildInfo = .current
 
@@ -94,12 +95,14 @@ struct BuildBanner: View {
             }
             .foregroundStyle(.white.opacity(0.92))
             .padding(.horizontal, 12)
-            .padding(.vertical, 3)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // The channel-colored stripe fills the full width and height of the top area, with
-            // the content (channel name, commit, and the EXPERIMENTAL pill) laid across it —
-            // the channel name at the leading edge, the commit and pill at the trailing edge.
-            .background(style.tint.opacity(0.9))
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity)
+            // A plain translucent tint, not its own glass: this strip sits directly
+            // under the window's unified toolbar, whose Liquid Glass samples and blurs it
+            // — so the *toolbar* is the glassy header and this is just its colored
+            // backdrop. Giving the strip its own `glassEffect` drew a bright glass edge on
+            // it; the toolbar's own glass is pinned visible in `RootView` instead.
+            .background(style.tint.opacity(0.5))
             .help(style.tooltip(version: info.version, build: info.buildLabel))
         }
     }
@@ -111,7 +114,7 @@ struct BuildBanner: View {
         var icon: String
         // Most channels share the default glyph size; the canary bell-with-waves
         // glyph is unusually wide, so it's shrunk to sit in line with its label.
-        var iconSize: CGFloat = 13
+        var iconSize: CGFloat = 17
 
         init?(channel: BuildChannel) {
             switch channel {
@@ -123,7 +126,7 @@ struct BuildBanner: View {
                 tint = Color(red: 1.00, green: 0.87, blue: 0.00)   // bright canary yellow
                 label = "Canary Build"
                 icon = "bell.and.waves.left.and.right.fill"
-                iconSize = 10
+                iconSize = 13
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
                 label = "Public Beta"
