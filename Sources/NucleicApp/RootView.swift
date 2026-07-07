@@ -154,7 +154,13 @@ struct RootView: View {
                 // Pre-prod warning header (red dev / blue beta / gold rc). Scoped to the
                 // detail pane so the area above the sidebar keeps the plain window chrome;
                 // renders nothing on a shipping release.
+                //
+                // Inset the strip past the sidebar: with the sidebar now a translucent glass
+                // panel, the detail content runs full-bleed underneath it, so without this the
+                // banner's bright tint shows through the sidebar's top. `sidebarWidth` tracks the
+                // live column width, so a collapsed sidebar (width → 0) lets it reclaim full width.
                 BuildBanner()
+                    .padding(.leading, sidebarWidth)
                 Group {
                     if store.openSessionID != nil {
                         PaneledChatView()
