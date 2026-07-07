@@ -5920,7 +5920,11 @@ public final class AppStore: ConflictArbiter {
 
     private func upsertSummary(_ summary: SessionSummary) {
         if let index = summaries.firstIndex(where: { $0.id == summary.id }) {
-            summaries[index] = summary
+            // Skip the no-op write: with @Observable, re-assigning an identical row still
+            // invalidates every view reading `summaries` (the whole sidebar, Recents, the
+            // dashboard), and this is called for *every* ingested event — most of which
+            // change the transcript without changing the summary row at all.
+            if summaries[index] != summary { summaries[index] = summary }
         } else {
             summaries.append(summary)
         }
