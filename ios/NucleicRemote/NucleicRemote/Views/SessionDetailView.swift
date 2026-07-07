@@ -369,7 +369,7 @@ struct SessionDetailView: View {
                                     Button { store.interrupt(sessionID) } label: {
                                         Image(systemName: "stop.circle.fill")
                                             .font(.title2)
-                                            .foregroundStyle(.red)
+                                            .foregroundStyle(.secondary)
                                     }
                                     .disabled(!store.connectivity.isLive)
                                     .accessibilityLabel("Stop")
