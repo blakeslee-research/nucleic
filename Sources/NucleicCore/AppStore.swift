@@ -1677,6 +1677,12 @@ public final class AppStore: ConflictArbiter {
         await macVMManager?.baseBundleRootPath()
     }
 
+    /// Inject the app-layer host-side computer-use surface (VZVirtualMachineView capture + HID),
+    /// wired once at app startup so computer use runs SIP-free through the guest's virtual display.
+    public func setMacVMSurfaceHost(_ host: any MacVMSurfaceHost) async {
+        await macVMManager?.setSurfaceHost(host)
+    }
+
     /// The macOS VMs currently running (per-session guests), for the panel's live list.
     public func runningMacVMs() async -> [MacVMEntry] {
         guard let macVMManager else { return [] }
