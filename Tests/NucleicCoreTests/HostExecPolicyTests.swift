@@ -4,9 +4,10 @@ import Testing
 @testable import NucleicCore
 
 /// `HostExecPolicy` is the code-enforced resistance behind `host_exec`: it sorts a command into
-/// host-only (proceed), container-runnable (deny), or ambiguous (force a fresh prompt), and judges
-/// whether the agent's justification is substantive. These tests pin the calibration so a later
-/// edit can't silently widen the escape hatch.
+/// host-only (proceed), read-only (allow, but re-prompt), container-runnable (deny), ambiguous
+/// (force a fresh prompt), or secret-file-blocked (hard deny a `.env` read), and judges whether the
+/// agent's justification is substantive. These tests pin the calibration so a later edit can't
+/// silently widen the escape hatch or unblock a `.env` read.
 @Suite("host_exec policy")
 struct HostExecPolicyTests {
 
