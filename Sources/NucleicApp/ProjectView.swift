@@ -496,10 +496,17 @@ private struct RecentWorkEntry: View {
     }
 }
 
-private func relativeTime(_ date: Date) -> String {
+/// Shared formatter: `RelativeDateTimeFormatter` is expensive to construct, and this is
+/// called per session row per render — allocate it once. (Formatters aren't Sendable, but
+/// all callers are SwiftUI views on the main actor.)
+@MainActor private let relativeTimeFormatter: RelativeDateTimeFormatter = {
     let formatter = RelativeDateTimeFormatter()
     formatter.unitsStyle = .abbreviated
-    return formatter.localizedString(for: date, relativeTo: Date())
+    return formatter
+}()
+
+@MainActor private func relativeTime(_ date: Date) -> String {
+    relativeTimeFormatter.localizedString(for: date, relativeTo: Date())
 }
 
 /// Renders a single line of inline Markdown (bold, `code`, em-dashes) as `Text`.
