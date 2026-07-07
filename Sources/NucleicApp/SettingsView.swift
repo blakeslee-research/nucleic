@@ -474,9 +474,7 @@ private struct MacVMSettingsTab: View {
                         .settingsCaption()
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "internaldrive.fill").foregroundStyle(.orange)
-                        Text("Keep at least **64 GB** of free disk space before enabling. The golden "
-                            + "base image, its downloaded restore image, and each per-session VM disk "
-                            + "add up fast — running low can stall builds or corrupt a VM mid-run.")
+                        Text("Keep at least **64 GB** of free disk space before enabling. The golden base image, its downloaded restore image, and each per-session VM disk add up fast — running low can stall builds or corrupt a VM mid-run.")
                             .font(.caption)
                     }
                 }
