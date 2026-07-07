@@ -201,6 +201,7 @@ struct ComposerAttachmentChip: View {
         .opacity(hovering ? 0.85 : 1)
         .onHover { hovering = $0 }
         .help(attachment.filename)
+        .task(id: attachment.id) { thumbnail = attachment.thumbnail() }
     }
 }
 
