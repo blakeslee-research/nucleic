@@ -446,6 +446,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         status: SessionStatus, disposition: TurnDisposition? = nil, title: String, branch: String,
         lastSeq: UInt64, diffStat: DiffStat?, pendingApprovalCount: Int = 0,
         pendingQuestionCount: Int? = nil,
+        firstApprovalID: ApprovalID? = nil, firstApprovalIsHighRisk: Bool? = nil,
         favorite: Bool = false, archived: Bool = false, queuedMessage: String? = nil,
         queuedMessages: [QueuedMessage] = [],
         model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
