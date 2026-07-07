@@ -13,12 +13,18 @@ import Foundation
 ///   - ``Decision/hostOnly``            — a genuine macOS-only tool is in the pipeline; proceed
 ///                                         through the normal approval (and "Allow for session"
 ///                                         may blanket it).
+///   - ``Decision/readOnly``            — a read-only inspection utility (`cat`, `find`, `grep`, …)
+///                                         that can look at, but not mutate, the host; **allowed**
+///                                         through the normal approval, same as ``hostOnly``.
 ///   - ``Decision/containerRunnable``   — a program that definitely runs in the container; **deny**
 ///                                         with guidance to run it there, before any approval.
 ///   - ``Decision/ambiguous``           — nothing proves it needs the host (`make`, `bash -c "…"`,
 ///                                         a bare script path); **force a fresh approval prompt**
 ///                                         every time, so "Allow for session" can never wave it
 ///                                         through unseen.
+///   - ``Decision/secretFileBlocked``   — the command reads a `.env` secrets file; **hard-denied**,
+///                                         unconditionally, before anything else — it never reaches
+///                                         an approval prompt and no session grant can wave it past.
 ///
 /// The classification reuses ``HostCommandSummary`` (the same tested parser the approval UI uses)
 /// so it sees the *real* programs a pipeline runs — heredoc-, `sudo`-, and `cd`-aware — not a
