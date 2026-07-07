@@ -106,7 +106,32 @@ struct RootView: View {
             // never in-window content, which is exactly how Safari's sidebar stays neutral
             // beside vividly-colored page content. Extends through the safe area so the
             // title-bar region above the list is shielded too.
-            .background { SidebarGlassBackground().ignoresSafeArea() }
+            //
+            // Two refinements over the raw material, so the column doesn't read as a
+            // detached slab of desktop blur:
+            //  · A wash of the theme's sidebar color over it, densifying the glass a step
+            //    (the pure material was airier than the rest of the chrome).
+            //  · A narrow fade of the whole backdrop along the trailing edge, letting the
+            //    system glass's refraction of the detail pane ghost back in right at the
+            //    divider — enough to visually seat the sidebar against the content, thin
+            //    and attenuated enough that a bright BuildBanner reads as a faint cast at
+            //    the seam, not the smear this backdrop exists to prevent.
+            .background {
+                ZStack {
+                    SidebarGlassBackground()
+                    AppTheme.sidebar.opacity(0.45)
+                }
+                .mask {
+                    HStack(spacing: 0) {
+                        Color.white
+                        LinearGradient(
+                            colors: [.white, .white.opacity(0.35)],
+                            startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 16)
+                    }
+                }
+                .ignoresSafeArea()
+            }
             // Sample one recent-row's height (hidden) so the swappable section can cap
             // itself at eight cards regardless of the user's text-size setting.
             .background(alignment: .top) { cardHeightSampler }
