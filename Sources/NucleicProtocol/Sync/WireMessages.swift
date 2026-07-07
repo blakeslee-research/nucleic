@@ -176,6 +176,13 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// host throws on the unknown tag (same gating contract as `canPushLiveActivity`). Omitted ⇒
     /// `false`.
     public let canMintPairingCode: Bool
+    /// Whether the host understands `ClientMsg.setForeground` — the phone reporting whether its app is
+    /// foreground (creating its own Live Activity over the socket) or backgrounded (unable to, so the
+    /// host should push-to-start the glance instead — UX_IOS §5.3). A *separate* bit from
+    /// `canPushToStartLiveActivity` on purpose: an already-deployed host advertises push-to-start yet
+    /// predates this tag and would throw on it, so the phone must gate `setForeground` on *this* bit,
+    /// not the older one. Omitted ⇒ `false`.
+    public let canReceiveForegroundState: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -183,7 +190,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false,
         canSyncRoster: Bool = false, canSyncTranscripts: Bool = false,
         canPushLiveActivity: Bool = false, canPushToStartLiveActivity: Bool = false,
-        canMintPairingCode: Bool = false
+        canMintPairingCode: Bool = false, canReceiveForegroundState: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
