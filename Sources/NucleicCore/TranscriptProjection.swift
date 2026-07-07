@@ -83,6 +83,42 @@ public enum TranscriptItem: Identifiable {
 /// whether it has finished, and — for a subagent spawn — the nested activity it produced.
 public typealias ToolEntry = (call: ToolCall, result: ToolResult?, finished: Bool, children: [TranscriptItem])
 
+// Manual conformance: `ToolEntry` is a tuple, and `[ToolEntry]` blocks synthesis (tuples
+// don't conform to Equatable). Equality lets the transcript view compare a row's item
+// across re-renders and skip the (closure-carrying, so otherwise never-equal) row body —
+// on a long chat, that's every settled row skipped on every streaming update.
+extension TranscriptItem: Equatable {
+    public static func == (lhs: TranscriptItem, rhs: TranscriptItem) -> Bool {
+        switch (lhs, rhs) {
+        case (.event(let a), .event(let b)):
+            return a == b
+        case (.assistant(let idA, let textA, let partialA), .assistant(let idB, let textB, let partialB)),
+             (.thinking(let idA, let textA, let partialA), .thinking(let idB, let textB, let partialB)):
+            return idA == idB && partialA == partialB && textA == textB
+        case (.tool(let idA, let callA, let resultA, let finishedA, let childrenA),
+              .tool(let idB, let callB, let resultB, let finishedB, let childrenB)):
+            return idA == idB && finishedA == finishedB && callA == callB
+                && resultA == resultB && childrenA == childrenB
+        case (.toolGroup(let idA, let sigA, let callsA), .toolGroup(let idB, let sigB, let callsB)):
+            return idA == idB && sigA == sigB && Self.entriesEqual(callsA, callsB)
+        case (.thinkingTokens(let idA, let totalA, let deltaA, let elapsedA),
+              .thinkingTokens(let idB, let totalB, let deltaB, let elapsedB)):
+            return idA == idB && totalA == totalB && deltaA == deltaB && elapsedA == elapsedB
+        default:
+            return false
+        }
+    }
+
+    private static func entriesEqual(_ a: [ToolEntry], _ b: [ToolEntry]) -> Bool {
+        guard a.count == b.count else { return false }
+        for (x, y) in zip(a, b) {
+            guard x.call == y.call, x.result == y.result, x.finished == y.finished,
+                  x.children == y.children else { return false }
+        }
+        return true
+    }
+}
+
 /// Collapses the raw canonical event stream into live, display-ready items: partial
 /// assistant/thinking deltas accumulate into one growing row (replaced by the
 /// finalized text when it arrives), and a tool call shows the moment it starts
