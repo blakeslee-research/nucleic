@@ -223,6 +223,13 @@ struct RootView: View {
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
         .background { ToolbarGlassKeeper() }
+        // Make the window itself non-opaque so the sidebar's behind-window glass material
+        // samples the desktop, not the window's own content. Without this the main window
+        // stays opaque (the detail pane paints a full-bleed `AppTheme.background`), so the
+        // sidebar material has nothing behind it to blur and renders as a flat/opaque fill
+        // that smears in the adjacent BuildBanner color. The Settings window has no such
+        // opaque fill, which is why its identical sidebar material reads as clear glass.
+        .background { WindowTranslucencyConfigurator() }
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)
