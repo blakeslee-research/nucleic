@@ -218,7 +218,9 @@ import Testing
     }
 
     @Test func keyMapTypesCharactersWithShiftForUppercaseAndSymbols() {
-        #expect(MacVMKeyMap.stroke(forCharacter: "a").map { ($0.keyCode, $0.shift) } ?? (0xFF, true) == (0x00, false))
+        let a = MacVMKeyMap.stroke(forCharacter: "a")
+        #expect(a?.keyCode == 0x00)
+        #expect(a?.shift == false)
         #expect(MacVMKeyMap.stroke(forCharacter: "A")?.shift == true)
         #expect(MacVMKeyMap.stroke(forCharacter: "A")?.keyCode == 0x00)
         // Shifted symbol: '!' is shift+'1'.
