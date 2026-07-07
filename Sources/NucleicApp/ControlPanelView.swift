@@ -46,9 +46,11 @@ struct SidebarControlPanel: View {
     }
 
     // Poll the aggregate snapshot while the pane is open. Cancels automatically on dismiss.
+    // Written only on change so a quiet pane doesn't re-render its whole card list every tick.
     private func poll() async {
         while !Task.isCancelled {
-            snapshot = await store.controlSnapshot()
+            let fresh = await store.controlSnapshot()
+            if snapshot != fresh { snapshot = fresh }
             try? await Task.sleep(for: .seconds(2))
         }
     }

@@ -600,6 +600,21 @@ public final class AppStore: ConflictArbiter {
     /// Most recently issued tool-group summary task (one of possibly several per
     /// transcript update); drained by the settle helper alongside the others.
     private var toolGroupTask: Task<Void, Never>?
+    /// Trailing catch-up flush for the open session's display state, scheduled when events
+    /// arrive faster than `openDisplayRefreshInterval` (see `refreshOpenDisplayThrottled`).
+    /// Drained by the settle helper so tests observe the fully-applied transcript.
+    private var openDisplayCatchUpTask: Task<Void, Never>?
+    /// When the most recent display refresh began, driving the throttle window.
+    private var lastOpenDisplayRefreshAt: ContinuousClock.Instant?
+    /// The session whose `runFinished` is awaiting its display flush — carried across a
+    /// coalesced window so the trailing refresh still regenerates the turn summary. Keyed
+    /// by session so a chat switch mid-window can't leak a stale turn-end into the new chat.
+    private var openDisplayPendingTurnEnd: SessionID?
+    /// Minimum spacing between two open-display refreshes during an event burst. One frame
+    /// at ~12 fps: streaming text still reads as live, while a burst of hundreds of events
+    /// (a long tool run, a fat turn replay) collapses into a handful of O(n) passes instead
+    /// of one per event.
+    private static let openDisplayRefreshInterval: Duration = .milliseconds(80)
     /// Bumped whenever any of the tasks above is (re)issued; lets the settle helper
     /// detect work spawned while it was awaiting and loop until none remains.
     private var intelligenceWorkSeq = 0
@@ -5075,15 +5090,19 @@ public final class AppStore: ConflictArbiter {
         await reconcileUnseenCompletion(sessionID, snapshot)
 
         // Project to any connected iPhone (SYNC §5): the event itself, the dedicated
-        // approval push for approval kinds, and the updated session summary.
-        broadcast(.events(sessionID, [event]))
-        switch event.kind {
-        case .approvalRequested(let req):
-            broadcast(.approvalRequested(req))
-        case .approvalResolved(let res): broadcast(.approvalResolved(res))
-        default: break
+        // approval push for approval kinds, and the updated session summary. Skipped
+        // entirely (including the wire-summary construction) when no sync server is up —
+        // the common case — so a streaming burst doesn't build wire records nobody reads.
+        if syncBroadcastContinuation != nil {
+            broadcast(.events(sessionID, [event]))
+            switch event.kind {
+            case .approvalRequested(let req):
+                broadcast(.approvalRequested(req))
+            case .approvalResolved(let res): broadcast(.approvalResolved(res))
+            default: break
+            }
+            broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         }
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         // A finished turn shifts the aggregate counts (active chats, messages); refresh the
         // dashboard caches and push so the phone's Home/Projects stay live without polling.
         if case .runFinished = event.kind, syncBroadcastContinuation != nil {
@@ -5108,26 +5127,70 @@ public final class AppStore: ConflictArbiter {
             return true
         }()
         if sessionID == openSessionID, eventChangesDisplay {
-            // Pull the full authoritative history *before* mutating any @Observable
-            // state (rather than appending the single event): combined with the
-            // monotonic guard below, this is robust against interleaving with
-            // reloadOpen (both only ever grow the list). Reading it up front also keeps
-            // `openSession` (which drives the "Working…" card) and `openTranscript` in
-            // the same synchronous main-actor turn — with the await sandwiched between
-            // the two writes, main-actor contention (many parallel sessions) let other
-            // work interleave there, rendering a running session over an empty
-            // transcript until ingest resumed.
-            let history = await controller.transcriptSoFar()
-            openSession = snapshot.session
-            applyOpenTranscript(history, for: sessionID)
-            openApprovals = snapshot.pendingApprovals
-            regenerateToolGroupSummaries()  // summarize any newly-settled tool-call groups
-            if case .runFinished = event.kind { regenerateSummary() }  // turn ended
+            // A turn end must regenerate the summary card even if its refresh is folded
+            // into a coalesced window — record it, keyed to the session so a chat switch
+            // mid-window can't leak the regen into the newly opened chat.
+            if case .runFinished = event.kind { openDisplayPendingTurnEnd = sessionID }
+            await refreshOpenDisplayThrottled(sessionID, controller)
         }
         // Record how far the observer has drained this session's event stream — any
         // work this event spawned (e.g. classification on runFinished) has been issued
         // by now, so awaitOpenSessionSettled can tell when it's safe to drain tasks.
         lastIngestedSeq[sessionID] = max(lastIngestedSeq[sessionID] ?? 0, event.seq)
+    }
+
+    /// Refresh the open session's display state at most once per
+    /// `openDisplayRefreshInterval`. The refresh is the expensive tail of ingestion — a
+    /// full-history pull, the whole-transcript reassign (which forces the eager transcript
+    /// VStack to re-lay-out every row), and the O(transcript) tool-group summary pass — and
+    /// a streaming turn emits events far faster than any of it is worth repeating. The first
+    /// event after a quiet spell refreshes immediately (a lone approval or user message
+    /// appears with no added latency); events landing inside the window coalesce into one
+    /// trailing catch-up flush, so a burst costs a handful of O(n) passes instead of one per
+    /// event while the transcript still visibly streams.
+    private func refreshOpenDisplayThrottled(_ sessionID: SessionID, _ controller: SessionController) async {
+        if let last = lastOpenDisplayRefreshAt,
+           ContinuousClock.now - last < Self.openDisplayRefreshInterval {
+            // Inside the window — one pending flush covers every event that lands here.
+            guard openDisplayCatchUpTask == nil else { return }
+            openDisplayCatchUpTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.openDisplayRefreshInterval)
+                guard let self else { return }
+                self.openDisplayCatchUpTask = nil
+                guard let controller = self.controllers[sessionID] else { return }
+                await self.refreshOpenDisplayNow(sessionID, controller)
+            }
+            return
+        }
+        await refreshOpenDisplayNow(sessionID, controller)
+    }
+
+    /// The display refresh itself. Pulls the full authoritative history *before* mutating
+    /// any @Observable state (rather than appending single events): combined with
+    /// `applyOpenTranscript`'s monotonic guard, this is robust against interleaving with
+    /// reloadOpen (both only ever grow the list). Reading everything up front also keeps
+    /// `openSession` (which drives the "Working…" card) and `openTranscript` in the same
+    /// synchronous main-actor turn — an await sandwiched between the two writes let other
+    /// work interleave there under main-actor contention, rendering a running session over
+    /// an empty transcript until ingest resumed.
+    private func refreshOpenDisplayNow(_ sessionID: SessionID, _ controller: SessionController) async {
+        guard sessionID == openSessionID else { return }
+        // Stamp the window at the *start* so events arriving while the pulls below are in
+        // flight coalesce into the trailing flush instead of piling up their own refreshes.
+        lastOpenDisplayRefreshAt = .now
+        let turnEnded = openDisplayPendingTurnEnd == sessionID
+        openDisplayPendingTurnEnd = nil
+        let snapshot = await controller.snapshot
+        let history = await controller.transcriptSoFar()
+        guard sessionID == openSessionID else { return }
+        // Equality-gated writes: with @Observable, assigning an identical value still
+        // invalidates every view that read the property — and most events change the
+        // transcript without changing the session record or the approval queue.
+        if openSession != snapshot.session { openSession = snapshot.session }
+        applyOpenTranscript(history, for: sessionID)
+        if openApprovals != snapshot.pendingApprovals { openApprovals = snapshot.pendingApprovals }
+        regenerateToolGroupSummaries()  // summarize any newly-settled tool-call groups
+        if turnEnded { regenerateSummary() }
     }
 
     private func reloadOpen() async {
@@ -5304,6 +5367,10 @@ public final class AppStore: ConflictArbiter {
         var seq = intelligenceWorkSeq &- 1
         while seq != intelligenceWorkSeq {
             seq = intelligenceWorkSeq
+            // The coalesced display flush first: it's what fills `openTranscript` and issues
+            // the tool-group/summary work the tasks below drain (an event that landed inside
+            // the throttle window is applied by this trailing task, not its own ingest).
+            await openDisplayCatchUpTask?.value
             await reloadTask?.value
             await classifyTask?.value
             await summaryTask?.value
@@ -5853,7 +5920,11 @@ public final class AppStore: ConflictArbiter {
 
     private func upsertSummary(_ summary: SessionSummary) {
         if let index = summaries.firstIndex(where: { $0.id == summary.id }) {
-            summaries[index] = summary
+            // Skip the no-op write: with @Observable, re-assigning an identical row still
+            // invalidates every view reading `summaries` (the whole sidebar, Recents, the
+            // dashboard), and this is called for *every* ingested event — most of which
+            // change the transcript without changing the summary row at all.
+            if summaries[index] != summary { summaries[index] = summary }
         } else {
             summaries.append(summary)
         }
@@ -6605,7 +6676,8 @@ extension AppStore: SyncHostBridge {
             canSyncTranscripts: true,
             canPushLiveActivity: true,
             canPushToStartLiveActivity: true,
-            canMintPairingCode: true)
+            canMintPairingCode: true,
+            canReceiveForegroundState: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg

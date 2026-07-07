@@ -442,6 +442,11 @@ actor ConnectionHandler {
             // aggregate glance the phone already renders — over APNs when work starts while the app
             // is closed, so it appears without the user opening the app first (UX_IOS §5.3).
             await host?.registerPushToStartToken(deviceID: deviceID, token: token)
+        case .setForeground(let foreground):
+            // Read-only: tells the host whether the app is foreground (creating its own Live Activity
+            // over the socket) or backgrounded (needs the host to push-to-start it). Steers only the
+            // glance path (UX_IOS §5.3); the host keys it by device.
+            await host?.setDeviceForeground(deviceID: deviceID, foreground: foreground)
         }
     }
 

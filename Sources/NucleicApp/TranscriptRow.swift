@@ -114,7 +114,7 @@ private struct LockLineRow: View {
 
 /// One transcript item rendered. Collapses tool calls/results to a compact line;
 /// assistant text reads as prose; thinking shows muted/italic (UX_MACOS "Session detail").
-struct TranscriptRow: View {
+struct TranscriptRow: View, Equatable {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     let item: TranscriptItem
@@ -124,6 +124,18 @@ struct TranscriptRow: View {
     /// Invoked when the "Log in" button on an authentication error is tapped. `nil` hides
     /// the button (falling back to a plain error line). Only the auth-error row uses it.
     var onLogin: (() -> Void)? = nil
+
+    /// Row identity for SwiftUI's diff (via `.equatable()` at the transcript's ForEach).
+    /// The closure properties make the default structural comparison always-false, so every
+    /// streaming update re-rendered *every* row of the transcript. Their behavior depends
+    /// only on presence (nil hides the control; the bodies are stable across renders), so
+    /// compare that plus the item's content. Environment-driven updates (palette, the
+    /// store's summary lines and lock lines) still invalidate a row independently.
+    nonisolated static func == (lhs: TranscriptRow, rhs: TranscriptRow) -> Bool {
+        lhs.item == rhs.item
+            && (lhs.onRevert == nil) == (rhs.onRevert == nil)
+            && (lhs.onLogin == nil) == (rhs.onLogin == nil)
+    }
 
     var body: some View {
         switch item {

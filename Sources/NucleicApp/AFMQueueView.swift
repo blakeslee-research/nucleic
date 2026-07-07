@@ -50,8 +50,13 @@ final class AFMActivityMonitor {
             // all the work is in the cloud queue, so summing keeps the toolbar honest.
             let onDevice = await AFMRequestQueue.shared.snapshot()
             let cloud = await AFMRequestQueue.sharedCloud.snapshot()
-            running = onDevice.running.count + cloud.running.count
-            waiting = onDevice.waiting.count + cloud.waiting.count
+            // Write only on change: an @Observable set of an identical value still
+            // invalidates the observing views, so an unguarded write re-rendered the
+            // sidebar mode switcher on every poll tick of a quiet queue, forever.
+            let newRunning = onDevice.running.count + cloud.running.count
+            let newWaiting = onDevice.waiting.count + cloud.waiting.count
+            if running != newRunning { running = newRunning }
+            if waiting != newWaiting { waiting = newWaiting }
             try? await Task.sleep(for: .milliseconds(hasActivity ? 400 : 1500))
         }
     }

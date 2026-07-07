@@ -137,18 +137,27 @@ struct ChatInputField: NSViewRepresentable {
     func updateNSView(_ scroll: HeightTrackingScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scroll.documentView as? ComposerTextView else { return }
-        if textView.string != text { textView.string = text }
+        let textChanged = textView.string != text
+        if textChanged { textView.string = text }
         apply(to: textView, coordinator: context.coordinator)
-        context.coordinator.recomputeHeight()
+        // The composer re-renders with every parent update — every streamed transcript
+        // event — so the height pass (a full `ensureLayout`) runs only when this update
+        // actually replaced the text. Typing recomputes via `textDidChange`, and window
+        // resizes via the scroll view's `onLayout`; nothing else can change the height.
+        if textChanged { context.coordinator.recomputeHeight() }
     }
 
     /// Push the current SwiftUI-side configuration onto the text view. Called from
-    /// both make/update so the two paths can't drift.
+    /// both make/update so the two paths can't drift. Each display-affecting property
+    /// is written only on change — an unconditional set (notably `placeholderString`,
+    /// whose didSet marks the view dirty) forced a redraw on every SwiftUI re-render.
     private func apply(to textView: ComposerTextView, coordinator: Coordinator) {
-        textView.placeholderString = placeholder
-        textView.isEditable = isEnabled
-        textView.isSelectable = isEnabled
-        textView.alphaValue = isEnabled ? 1 : 0.5
+        if textView.placeholderString != placeholder { textView.placeholderString = placeholder }
+        if textView.isEditable != isEnabled {
+            textView.isEditable = isEnabled
+            textView.isSelectable = isEnabled
+            textView.alphaValue = isEnabled ? 1 : 0.5
+        }
         textView.submitMode = submitMode
         textView.onSend = { [weak textView, weak coordinator] background in
             guard let textView, textView.isEditable else { return }

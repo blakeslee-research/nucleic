@@ -600,15 +600,32 @@ struct TranscriptList: View {
     /// The band is wider than any bar-height delta, so only a deliberate scroll crosses it.
     private let bottomUnfollowThreshold: CGFloat = 64
 
-    /// The live scroll phase, used to tell *user* scrolling (finger down / flick decelerating)
+    /// The live scroll phase, used to tell *user* scrolling (an active drag / flick decelerating)
     /// from programmatic motion (autoscroll animations, anchor re-pins, inset changes). Only a
     /// user-driven phase may disengage bottom-following — a programmatic perturbation can only
     /// ever re-engage it — which structurally breaks every geometry→state→geometry feedback
     /// cycle: no chain of layout reactions can take the gate false and sustain itself.
+    ///
+    /// `.tracking` (finger down, no displacement yet) deliberately does NOT count: a finger
+    /// resting on the transcript scrolls nothing, but touching down *stops a live deceleration*,
+    /// and that stop emits a final far-from-bottom geometry reading under `.tracking`. Tapping
+    /// the chevron mid-deceleration raced exactly that emission against the tap's "follow again"
+    /// — when the stop reading landed after it, following disengaged right back and the chevron
+    /// stuck until a second tap. Real scroll-aways always pass through `.interacting`.
     @State private var scrollPhase: ScrollPhase = .idle
     private var isUserScrolling: Bool {
-        scrollPhase == .tracking || scrollPhase == .interacting || scrollPhase == .decelerating
+        scrollPhase == .interacting || scrollPhase == .decelerating
     }
+
+    /// True from an explicit jump (chevron / send) until the scroll actually reaches the bottom.
+    /// While set, the unfollow branch is suppressed entirely: phase changes and geometry
+    /// emissions are delivered on separate callbacks with no ordering guarantee, so a stopping
+    /// fling could emit one last far-from-bottom reading whose *recorded* phase was still
+    /// user-driven (`.decelerating`) — landing after the tap's "follow again" and disengaging it,
+    /// which left the chevron up until a second tap. The latch outlives any stale emission and
+    /// clears on arrival at the bottom, or the moment the user genuinely grabs the transcript
+    /// again (`.interacting`), so a mid-jump scroll-away still works.
+    @State private var jumpingToBottom = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -647,7 +664,12 @@ struct TranscriptList: View {
             // they scroll away, which lets new content land off-screen below instead of dragging
             // the viewport, and restore `.bottom` once they're back at the end.
             .defaultScrollAnchor(isScrolledToBottom ? .bottom : nil)
-            .onScrollPhaseChange { _, newPhase in scrollPhase = newPhase }
+            .onScrollPhaseChange { _, newPhase in
+                scrollPhase = newPhase
+                // A real grab (drag displacement, not a mere touch-down) takes over from an
+                // in-flight programmatic jump: the user may scroll away again immediately.
+                if newPhase == .interacting { jumpingToBottom = false }
+            }
             // Track the live scroll position straight from the scroll view's geometry: how much
             // content still sits below the viewport bottom. Parked within the follow threshold
             // means live output keeps following; a *user* scroll past the (wider) unfollow
@@ -663,7 +685,9 @@ struct TranscriptList: View {
             } action: { _, distance in
                 if distance <= bottomFollowThreshold {
                     isScrolledToBottom = true
-                } else if !transcriptSettling, distance > bottomUnfollowThreshold, isUserScrolling {
+                    jumpingToBottom = false  // arrived — the jump is complete
+                } else if !transcriptSettling, distance > bottomUnfollowThreshold, isUserScrolling,
+                          !jumpingToBottom {
                     // While the chat is opening the layout grows over a few passes and the offset
                     // lags each growth by a frame — those frames read "not at bottom" even though
                     // `.defaultScrollAnchor(.bottom)` is about to re-pin, so settling accepts
@@ -700,11 +724,15 @@ struct TranscriptList: View {
             // user is already parked there. Scrolling up to read history is never yanked down,
             // and a finger actively on the transcript is never fought mid-drag (the drag that
             // takes them past the unfollow threshold flips the gate; until then the native
-            // bottom anchor alone keeps content pinned, without an animated scroll grabbing the
-            // viewport back out of their hand).
+            // bottom anchor alone keeps content pinned, without a scroll grabbing the viewport
+            // back out of their hand). Never animated: while pinned, the bottom anchor provides
+            // the visual continuity and this call only closes the last few points — but a
+            // session still *opening* keeps receiving history merges (cached transcript,
+            // reconnect backfill) after the settle window closes, and animating those rode the
+            // viewport visibly down through the whole transcript instead of landing at the end.
             .onChange(of: events.count) {
                 if isScrolledToBottom, !isUserScrolling {
-                    scrollToEnd(proxy, animated: !transcriptSettling)
+                    scrollToEnd(proxy, animated: false)
                 }
             }
             // An explicit jump — the chevron or sending a message — always wins, and it *is* the
@@ -717,6 +745,7 @@ struct TranscriptList: View {
             // disengages it as usual.
             .onChange(of: scrollToBottomRequest) {
                 isScrolledToBottom = true
+                jumpingToBottom = true
                 scrollToEnd(proxy)
             }
             // Warm the Markdown parse caches off the main thread whenever the row set grows —

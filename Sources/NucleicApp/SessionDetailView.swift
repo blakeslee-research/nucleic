@@ -1022,10 +1022,14 @@ struct SessionDetailView: View {
                         // Revert is a transcript rewrite, so it's only offered while idle —
                         // never mid-turn (the controller also refuses then) and never in an
                         // archived chat, where messages are read-only until unarchived.
+                        // `.equatable()` diffs rows by content (TranscriptRow.==): the settled
+                        // bulk of a long chat skips re-rendering on every streaming update,
+                        // and only the rows whose item actually changed re-evaluate.
                         TranscriptRow(
                             item: item,
                             onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
                             onLogin: startClaudeLogin)
+                            .equatable()
                             .id(item.id)
                     }
                     if isBusy {
