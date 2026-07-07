@@ -8,7 +8,10 @@ import Virtualization
 /// framework completion handler through a `CheckedContinuation` — the object is created inside the
 /// callback and touched nowhere else until it lands on the engine actor, so the transfer is a
 /// disconnected hand-off despite the type lacking a `Sendable` conformance.
-struct UncheckedSendableBox<T>: @unchecked Sendable { let value: T }
+public struct UncheckedSendableBox<T>: @unchecked Sendable {
+    public let value: T
+    public init(value: T) { self.value = value }
+}
 
 /// On-disk layout of one macOS **VM bundle** — the golden base or a per-session clone. Mirrors the
 /// bundle Apple's "Running macOS in a virtual machine on Apple silicon" sample uses: the platform
