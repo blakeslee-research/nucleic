@@ -75,6 +75,7 @@ struct SettingsView: View {
         case .notifications: NotificationSettingsTab()
         case .chats: ChatSettingsTab()
         case .agents: AgentsSettingsTab()
+        case .usage: UsageSettingsTab()
         case .intelligence: IntelligenceSettingsTab()
         case .sandbox: SandboxSettingsTab()
         case .virtualMachines: MacVMSettingsTab()
