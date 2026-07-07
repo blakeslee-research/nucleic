@@ -5090,15 +5090,19 @@ public final class AppStore: ConflictArbiter {
         await reconcileUnseenCompletion(sessionID, snapshot)
 
         // Project to any connected iPhone (SYNC §5): the event itself, the dedicated
-        // approval push for approval kinds, and the updated session summary.
-        broadcast(.events(sessionID, [event]))
-        switch event.kind {
-        case .approvalRequested(let req):
-            broadcast(.approvalRequested(req))
-        case .approvalResolved(let res): broadcast(.approvalResolved(res))
-        default: break
+        // approval push for approval kinds, and the updated session summary. Skipped
+        // entirely (including the wire-summary construction) when no sync server is up —
+        // the common case — so a streaming burst doesn't build wire records nobody reads.
+        if syncBroadcastContinuation != nil {
+            broadcast(.events(sessionID, [event]))
+            switch event.kind {
+            case .approvalRequested(let req):
+                broadcast(.approvalRequested(req))
+            case .approvalResolved(let res): broadcast(.approvalResolved(res))
+            default: break
+            }
+            broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         }
-        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         // A finished turn shifts the aggregate counts (active chats, messages); refresh the
         // dashboard caches and push so the phone's Home/Projects stay live without polling.
         if case .runFinished = event.kind, syncBroadcastContinuation != nil {
