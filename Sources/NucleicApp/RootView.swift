@@ -153,9 +153,7 @@ struct RootView: View {
             VStack(spacing: 0) {
                 // Pre-prod warning header (red dev / blue beta / gold rc). Scoped to the
                 // detail pane so the area above the sidebar keeps the plain window chrome;
-                // renders nothing on a shipping release. A matching full-width band is drawn
-                // behind the whole split view (see `.background` below) so the sidebar's glass
-                // refracts a uniform color across its top edge, continuous with this strip.
+                // renders nothing on a shipping release.
                 BuildBanner()
                 Group {
                     if store.openSessionID != nil {
@@ -214,12 +212,6 @@ struct RootView: View {
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
             .sheet(item: $convertingProject) { ConvertToControlSheet(project: $0) }
         }
-        // Extend the build banner behind the whole split view as a full-width top band. The
-        // split view's background spans the sidebar column too (the detail pane does not), so
-        // this is what puts the banner color behind the translucent sidebar — its glass then
-        // refracts a uniform band across the top edge, continuous with the detail's own strip
-        // (which draws on top of the opaque detail background). Renders nothing on release.
-        .background(alignment: .top) { BuildBanner() }
         // Pin the unified toolbar's glass so it always renders its material. Left to the
         // automatic scroll-edge behavior it intermittently dropped to a flat, unblurred
         // fill (showing the BuildBanner color flat beneath it) until a resize or sidebar
