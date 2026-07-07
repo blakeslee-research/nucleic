@@ -73,8 +73,9 @@ import NucleicProtocol
         }
         func approval(_ toolName: String) {
             add(.approvalRequested(ApprovalRequest(
-                id: "appr-\(seq)", sessionID: SessionID(rawValue: "s"), toolName: toolName,
-                input: .object([:]), risk: .low, requestedAt: Date(timeIntervalSince1970: 1_750_000_000))))
+                id: ApprovalID(rawValue: "appr-\(seq)"), sessionID: SessionID(rawValue: "s"),
+                toolCallID: nil, toolName: toolName, input: .object([:]), title: toolName,
+                risk: .execute, createdAt: Date(timeIntervalSince1970: 1_750_000_000))))
         }
         func raw(_ body: String) {
             add(.raw(Raw(native: .string(body))), nativeType: "mystery")
