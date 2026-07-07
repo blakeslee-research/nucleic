@@ -138,6 +138,15 @@ public enum HostExecPolicy {
         pattern: "(?<![A-Za-z0-9_.\\-])\\.env(?![A-Za-z0-9_\\-])",
         options: [.caseInsensitive])
 
+    /// The denial returned when a command tries to read a `.env` secrets file. This is a hard,
+    /// unconditional block — not friction to retry past — so the message says so plainly.
+    public static func secretFileBlockedDenial() -> String {
+        "Blocked host_exec: reading `.env` files is not permitted. `.env` files hold secrets "
+            + "(API keys, tokens, credentials), so host_exec refuses to read them — there is no "
+            + "reason and no approval that lifts this. Remove the `.env` reference; if you need a "
+            + "specific non-secret value, obtain it another way."
+    }
+
     /// The denial returned when a clearly-container-runnable command is attempted on the host.
     public static func containerRunnableDenial(program: String) -> String {
         "Blocked host_exec: `\(program)` runs inside the sandbox container — run it there, not on "
