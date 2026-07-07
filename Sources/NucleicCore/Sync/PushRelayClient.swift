@@ -174,13 +174,21 @@ public actor PushRelayClient {
     /// is the activity's per-activity APNS update token (distinct from the device token); the
     /// content-state is therefore visible to the relay/APNS, unlike the content-free wake tickle.
     /// Best-effort; the caller dedupes so an unchanged glance isn't re-sent.
+    /// Which alert an alerting Live Activity update carries so the glance itself sounds/vibrates in
+    /// place of a separate push/banner: `approval` (a decision is waited on — its Allow/Deny live on
+    /// the glance) or `input` (the session wants the user's next prompt). Raw values match the relay's
+    /// `alert` field and the phone's loc-keys.
+    public enum LiveActivityAlert: String, Sendable {
+        case approval, input
+    }
+
     public func updateLiveActivity(
         deviceID: String, token: String, topic: String? = nil, snapshot: LiveActivitySnapshot,
-        alerting: Bool = false
+        alert: LiveActivityAlert? = nil
     ) async {
         await sendLiveActivity(
             deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot,
-            alerting: alerting)
+            alert: alert)
     }
 
     /// Ask the relay to **start** a phone's Live Activity over APNs (iOS 17.2+ push-to-start) — used
