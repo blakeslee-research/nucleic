@@ -315,6 +315,7 @@ extension ClientMsg: Codable {
             self = .endLiveActivity(try c.decode(String.self, forKey: .activityID))
         case "registerPushToStartToken":
             self = .registerPushToStartToken(try c.decode(String.self, forKey: .pushToStartToken))
+        case "setForeground": self = .setForeground(try c.decode(Bool.self, forKey: .flag))
         case "requestPairingCode": self = .requestPairingCode
         case "cancelPairingCode": self = .cancelPairingCode
         case "respondMacPair":
