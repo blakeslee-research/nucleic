@@ -373,8 +373,15 @@ present.
   fields; the AX tree returns as text content (and screenshots as image content, as before).
 - **`scripts/provision-macos-guest.sh`** — Phase 7d installs the agent app + LaunchAgent + its three
   TCC grants (bundle-id-keyed rows), skipping gracefully when the app isn't staged or SIP is on.
+- **Shipped embedded + auto-installed.** `scripts/package-app.sh` bakes the signed `NucleicVMAgent.app`
+  (+ its LaunchAgent plist + the provisioner) into the host app under `Contents/Resources/macvm/`
+  (signed inside-out, so its designated requirement is stable across builds — the TCC rows key on it).
+  The one-click **Build base image** then stages it into the guest and runs Phase 7d over SSH
+  (`MacVMEngine+Provision.swift`, resolved via `resolveVMAgentApp()`; dev/SwiftPM runs fall back to
+  building it from source). No separate `scripts/build-vm-agent.sh` step for the operator.
 - **`MacVMSettings`** — no new toggle: the agent is auto-preferred when present (the ping probe is
-  the switch), and the SSH path engages transparently otherwise.
+  the switch), and the SSH path engages transparently otherwise. Whether the base *installs* the agent
+  is gated on the existing computer-use opt-in.
 
 ---
 
