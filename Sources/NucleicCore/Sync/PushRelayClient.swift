@@ -175,10 +175,12 @@ public actor PushRelayClient {
     /// content-state is therefore visible to the relay/APNS, unlike the content-free wake tickle.
     /// Best-effort; the caller dedupes so an unchanged glance isn't re-sent.
     public func updateLiveActivity(
-        deviceID: String, token: String, topic: String? = nil, snapshot: LiveActivitySnapshot
+        deviceID: String, token: String, topic: String? = nil, snapshot: LiveActivitySnapshot,
+        alerting: Bool = false
     ) async {
         await sendLiveActivity(
-            deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot)
+            deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot,
+            alerting: alerting)
     }
 
     /// Ask the relay to **start** a phone's Live Activity over APNs (iOS 17.2+ push-to-start) — used
