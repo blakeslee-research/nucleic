@@ -161,7 +161,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
     var panes: [SettingsPane] {
         switch self {
         case .interface: [.general, .appearance, .notifications, .chats]
-        case .agents: [.agents, .intelligence]
+        case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines, .control]
         case .connectivity: [.git, .orbital]
         }
