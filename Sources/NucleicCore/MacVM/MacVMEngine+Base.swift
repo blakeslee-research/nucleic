@@ -321,6 +321,11 @@ extension MacVMEngine {
         try? fm.removeItem(at: tmpBundle.root)
         try fm.createDirectory(at: tmpBundle.root, withIntermediateDirectories: true)
 
+        // Set inside the install do-block once the base is published; the toolchain/agent
+        // provisioning pass then runs AFTER the catch, so its (non-install) errors aren't wrapped
+        // with the install-failure host/guest hint.
+        var provisionTarget: (bundle: MacVMBundle, status: MacVMBaseStatus)?
+
         do {
             try createInstallPlatform(into: tmpBundle, requirements: requirements)
             try Self.createDiskImage(
