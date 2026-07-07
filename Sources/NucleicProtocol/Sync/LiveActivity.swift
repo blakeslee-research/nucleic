@@ -157,13 +157,18 @@ extension LiveActivitySnapshot {
     }
 
     private static func line(for s: SessionSummary) -> Line {
-        Line(
+        // Carry the approval id/risk only for a session actually awaiting approval — that's the row
+        // the glance renders inline Allow/Deny on. Other states leave it nil (plain deep-link row).
+        let approvalID = s.status == .awaitingApproval ? s.firstApprovalID?.rawValue : nil
+        return Line(
             id: s.sessionID.rawValue,
             title: s.title.isEmpty ? s.projectName : s.title,
             project: s.projectName,
             backend: backendTag(s.backend),
             kind: kind(for: s),
-            detail: detail(for: s))
+            detail: detail(for: s),
+            approvalID: approvalID,
+            approvalIsHighRisk: approvalID == nil ? nil : s.firstApprovalIsHighRisk)
     }
 
     private static func kind(for s: SessionSummary) -> String {
