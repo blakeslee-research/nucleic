@@ -244,6 +244,14 @@ public actor SyncHost {
     func setDeviceForeground(deviceID: String, foreground: Bool) {
         guard !deviceID.isEmpty else { return }
         deviceForeground[deviceID] = foreground
+        // The user just opened the app → dismiss any "Done" glance we were holding on the lock screen
+        // for them to see (UX_IOS §5.3). They're now on the in-app session list, so the finished run
+        // has been seen and the held glance can clear. `endLiveActivity` evicts the kept token and
+        // tells the relay to dismiss immediately; the phone also ends its own glance locally on
+        // foreground, so this converges rather than conflicts.
+        if foreground, heldDoneGlance.contains(deviceID) {
+            endLiveActivity(deviceID: deviceID)
+        }
         scheduleLiveActivityPush()
     }
 
