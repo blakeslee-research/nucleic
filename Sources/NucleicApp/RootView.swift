@@ -113,7 +113,7 @@ struct RootView: View {
             .background {
                 ZStack {
                     SidebarGlassBackground()
-                    AppTheme.sidebar.opacity(0.45)
+                    AppTheme.sidebar.opacity(0.55)
                 }
                 .ignoresSafeArea()
             }
