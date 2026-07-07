@@ -156,7 +156,6 @@ final class HostIOSpike {
         window.makeKeyAndOrderFront(nil)
 
         vm = VZVirtualMachine(configuration: config)  // main-queue (default) VM
-        vm.delegate = self
         vmView.virtualMachine = vm
         vmView.capturesSystemKeys = true
 
