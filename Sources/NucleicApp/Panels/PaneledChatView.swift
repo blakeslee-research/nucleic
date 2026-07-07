@@ -51,7 +51,7 @@ struct PaneledChatView: View {
     private func headerAccessory(for kind: PanelKind) -> AnyView {
         switch kind {
         case .editor: AnyView(EditorHeaderControls())
-        case .fileExplorer, .terminal: AnyView(EmptyView())
+        case .fileExplorer, .terminal, .vmMonitor: AnyView(EmptyView())
         }
     }
 
