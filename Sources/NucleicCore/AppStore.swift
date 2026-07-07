@@ -1677,6 +1677,21 @@ public final class AppStore: ConflictArbiter {
         await macVMManager?.baseBundleRootPath()
     }
 
+    /// Claim the base for an exclusive Recovery boot (blocks builds + fresh session clones meanwhile);
+    /// returns the base bundle path. Throws when the base is busy or missing. Pair with
+    /// ``endMacVMBaseRecovery()`` when the Recovery window closes.
+    public func beginMacVMBaseRecovery() async throws -> String {
+        guard let macVMManager else {
+            throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
+        }
+        return try await macVMManager.beginBaseRecovery()
+    }
+
+    /// Release the base after the Recovery window's VM powered off.
+    public func endMacVMBaseRecovery() async {
+        await macVMManager?.endBaseRecovery()
+    }
+
     /// Inject the app-layer host-side computer-use surface (VZVirtualMachineView capture + HID),
     /// wired once at app startup so computer use runs SIP-free through the guest's virtual display.
     public func setMacVMSurfaceHost(_ host: any MacVMSurfaceHost) async {
