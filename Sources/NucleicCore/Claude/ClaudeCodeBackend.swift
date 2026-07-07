@@ -1048,7 +1048,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
             workdir: guestWorkdir,
-            sshUser: MacVMSettings.sshUser)
+            sshUser: MacVMSettings.sshUser,
+            computerUse: macVMComputerAllowed)
         do {
             // First call boots the VM (a fresh clone can take a couple of minutes); later calls reuse it.
             let (name, _) = try await manager.ensureRunning(spec)
