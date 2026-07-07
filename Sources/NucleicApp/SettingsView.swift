@@ -646,13 +646,21 @@ private struct MacVMSettingsTab: View {
         recoveryBooting = true
         buildError = nil
         defer { recoveryBooting = false }
-        guard let path = await store.macVMBaseBundleRootPath() else {
-            buildError = "No base image to boot into Recovery — build it first."
+        // Claim the base exclusively so a build or a fresh session clone can't read its disk while the
+        // Recovery VM has it booted writable; released when the window closes.
+        let path: String
+        do {
+            path = try await store.beginMacVMBaseRecovery()
+        } catch {
+            buildError = "\(error)"
             return
         }
         #if arch(arm64)
-        MacVMRecoveryWindowController.present(baseRootPath: path)
+        MacVMRecoveryWindowController.present(baseRootPath: path) {
+            Task { await store.endMacVMBaseRecovery() }
+        }
         #else
+        await store.endMacVMBaseRecovery()
         buildError = "Recovery boot requires Apple silicon."
         #endif
     }
