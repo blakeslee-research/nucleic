@@ -273,12 +273,6 @@ final class HostIOSpike {
             }
         }
     }
-
-    // VZVirtualMachineDelegate
-    func guestDidStop(_ virtualMachine: VZVirtualMachine) { log("[hostio] guest stopped") }
-    func virtualMachine(_ vm: VZVirtualMachine, didStopWithError error: Error) {
-        log("[hostio] guest stopped with error: \(error)")
-    }
 }
 
 func run() async throws {
