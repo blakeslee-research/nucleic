@@ -360,10 +360,8 @@ struct ActivityGrid: View {
         let startOfThisWeek = calendar.date(byAdding: .day, value: -(weekday - 1), to: today)!
         let gridStart = calendar.date(byAdding: .day, value: -7 * (weeks - 1), to: startOfThisWeek)!
         // Brightness is relative to *this user's* activity, with outliers excluded so a few
-        // marathon days don't crush the everyday range. Shades by tokens-per-day, falling back to
-        // message count for days without recorded usage. Computed once for the whole grid.
-        let shading = ActivityShading(tokensByDay: tokensByDay, messagesByDay: activityByDay)
-
+        // marathon days don't crush the everyday range. Shades by tokens-per-day, falling back
+        // to message count for days without recorded usage. `shading` is computed once at init.
         return HStack(alignment: .top, spacing: gap) {
             ForEach(0..<weeks, id: \.self) { column in
                 VStack(spacing: gap) {
