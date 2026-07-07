@@ -300,18 +300,22 @@ public actor SyncHost {
                 guard signatureChanged || (previous != snapshot && churnRefreshDue) else { continue }
                 lastLiveActivity[deviceID] = snapshot
                 lastLiveActivityPushAt[deviceID] = Date()
-                // Make the glance *itself* sound/vibrate when a new approval lands on an away phone,
-                // so `fanout` can skip the separate wake tickle for it — an active session then shows
-                // one surface (the glance), not a Live Activity *and* a second push. Gated three ways:
-                // only when the phone is off the socket (a connected one gets the rich local
-                // notification instead, so its glance stays silent), only when the approval count
-                // actually *rose* (churn, resolutions, finishes stay silent), and — implicitly — only
-                // for a phone that has a Live Activity to alert through (this loop is over its tokens).
-                let alerting = !connected.contains(deviceID)
-                    && snapshot.approvalCount > (previous?.approvalCount ?? 0)
+                // Make the glance *itself* sound/vibrate when a session newly needs the user on an
+                // away phone, so `fanout` can skip the separate wake tickle and the phone posts no
+                // banner — an active session then shows one surface (the glance), not a Live Activity
+                // *and* a second notification. Gated: only when the phone is off the socket (a
+                // connected one gets the in-app banner / its own local glance alert, so its pushed
+                // update stays silent), only when attention actually *rose* (churn, resolutions,
+                // finishes stay silent), and — implicitly — only for a phone with a Live Activity to
+                // alert through (this loop is over its tokens). An approval (its Allow/Deny live on the
+                // glance) outranks a needs-input for the wording.
+                let alert: PushRelayClient.LiveActivityAlert? = connected.contains(deviceID) ? nil
+                    : snapshot.approvalCount > (previous?.approvalCount ?? 0) ? .approval
+                    : snapshot.needsYouCount > (previous?.needsYouCount ?? 0) ? .input
+                    : nil
                 await pushRelay.updateLiveActivity(
                     deviceID: deviceID, token: token, topic: topic, snapshot: snapshot,
-                    alerting: alerting)
+                    alert: alert)
             } else {
                 // Nothing running or waiting → end the glance, but only once.
                 guard lastLiveActivity[deviceID] != nil else { continue }
