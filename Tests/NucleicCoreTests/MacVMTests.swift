@@ -181,27 +181,56 @@ import Testing
     @Test func baseStatusJSONRoundTripsAndDefaultsMissingKeys() {
         let full = MacVMBaseStatus(
             installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true,
-            sipDisabled: true, computerUseReady: true, osVersion: "27.0", buildVersion: "26A1")
+            sipDisabled: true, axAgentReady: true, osVersion: "27.0", buildVersion: "26A1")
         // Round-trip through the dictionary the bundle.json is (de)serialized as.
         let back = MacVMBaseStatus(json: full.dictionary)
         #expect(back == full)
-        // An older base predating the new keys reads them as false, keeping osVersion.
-        let legacy = MacVMBaseStatus(json: ["installed": true, "osVersion": "26.0"])
+        // Computer use is host-side, so "ready" == installed (no provisioning / SIP).
+        #expect(MacVMBaseStatus(installed: true).computerUseReady)
+        #expect(!MacVMBaseStatus().computerUseReady)
+        // A legacy base's `computerUseReady` key maps onto the AX-agent readiness (its old meaning).
+        let legacy = MacVMBaseStatus(json: ["installed": true, "computerUseReady": true, "osVersion": "26.0"])
         #expect(legacy.installed)
-        #expect(!legacy.provisioned)
-        #expect(!legacy.agentInstalled)
-        #expect(!legacy.computerUseReady)
+        #expect(legacy.axAgentReady)
         #expect(legacy.osVersion == "26.0")
     }
 
     @Test func baseStatusSummaryReflectsReadiness() {
         #expect(MacVMBaseStatus().summary.contains("No base"))
-        #expect(MacVMBaseStatus(installed: true).summary.contains("account"))
+        #expect(MacVMBaseStatus(installed: true).summary.contains("computer use"))  // host-side, no SIP
         #expect(MacVMBaseStatus(installed: true, accountProvisioned: true, provisioned: true)
-            .summary.contains("SIP"))
+            .summary.contains("computer use"))
         #expect(MacVMBaseStatus(
             installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true,
-            sipDisabled: true, computerUseReady: true).summary.contains("computer use"))
+            sipDisabled: true, axAgentReady: true).summary.contains("AX"))
+    }
+
+    // MARK: - Host-side input keymap + scroll
+
+    @Test func keyMapParsesChordsWithModifiers() {
+        let s = MacVMKeyMap.stroke(forChord: "cmd+shift+s")
+        #expect(s?.keyCode == 0x01)  // 's'
+        #expect(s?.command == true)
+        #expect(s?.shift == true)
+        #expect(MacVMKeyMap.stroke(forChord: "return")?.keyCode == 0x24)
+        #expect(MacVMKeyMap.stroke(forChord: "enter")?.keyCode == 0x24)  // alias
+        #expect(MacVMKeyMap.stroke(forChord: "boguskey") == nil)
+    }
+
+    @Test func keyMapTypesCharactersWithShiftForUppercaseAndSymbols() {
+        #expect(MacVMKeyMap.stroke(forCharacter: "a").map { ($0.keyCode, $0.shift) } ?? (0xFF, true) == (0x00, false))
+        #expect(MacVMKeyMap.stroke(forCharacter: "A")?.shift == true)
+        #expect(MacVMKeyMap.stroke(forCharacter: "A")?.keyCode == 0x00)
+        // Shifted symbol: '!' is shift+'1'.
+        #expect(MacVMKeyMap.stroke(forCharacter: "!")?.shift == true)
+        #expect(MacVMKeyMap.stroke(forCharacter: "!")?.keyCode == 0x12)
+    }
+
+    @Test func scrollDeltasMapDirectionToSignedLines() {
+        #expect(MacVMEngine.scrollDeltas(direction: "down", amount: 3) == (0, -3))
+        #expect(MacVMEngine.scrollDeltas(direction: "up", amount: 5) == (0, 5))
+        #expect(MacVMEngine.scrollDeltas(direction: "left", amount: 2) == (2, 0))
+        #expect(MacVMEngine.scrollDeltas(direction: "right", amount: 2) == (-2, 0))
     }
 
     @Test func parseProvisionStatusReadsGuestReadbackLine() {
