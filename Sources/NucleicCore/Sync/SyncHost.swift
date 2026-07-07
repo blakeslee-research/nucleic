@@ -226,6 +226,16 @@ public actor SyncHost {
         scheduleLiveActivityPush()
     }
 
+    /// A phone reported whether its app is foreground or backgrounded (`ClientMsg.setForeground`).
+    /// Steers the push-to-start gate: a foreground phone self-creates its glance over the socket (the
+    /// host defers), a backgrounded one can't, so the host push-to-starts it. Re-evaluate the glance
+    /// now so backgrounding while work is already running brings the glance up over APNs.
+    func setDeviceForeground(deviceID: String, foreground: Bool) {
+        guard !deviceID.isEmpty else { return }
+        deviceForeground[deviceID] = foreground
+        scheduleLiveActivityPush()
+    }
+
     /// The phone's Live Activity ended — stop pushing and tell the relay to dismiss it.
     func endLiveActivity(deviceID: String) {
         pushStarted.remove(deviceID)  // a later run may push-to-start a fresh glance
