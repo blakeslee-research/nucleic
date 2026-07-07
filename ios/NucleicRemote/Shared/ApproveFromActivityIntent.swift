@@ -39,7 +39,7 @@ struct ApproveFromActivityIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        #if canImport(NucleicProtocol)
+        #if NUCLEIC_APP
         let store = RemoteStore.shared
         // §3.3 — a high-risk allow is never resolved inline; route to the app's biometric-gated card.
         // (Surfaces shouldn't render an inline Allow for high-risk in the first place; this is the
