@@ -1210,6 +1210,8 @@ final class RemoteStore: ObservableObject {
         compactDetailPresented = false
         openSessionHostID = nil
         // Persist the final transcript before clearing it, so it's warm for the next open / offline.
+        // Buffered streaming deltas are part of that transcript — publish them first.
+        drainPendingOpenEvents()
         flushOpenTranscript(target, openEvents)
         openEvents = []
         openApprovals = []
