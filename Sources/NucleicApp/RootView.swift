@@ -223,6 +223,13 @@ struct RootView: View {
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
         .background { ToolbarGlassKeeper() }
+        // Make the window itself non-opaque so the sidebar's behind-window glass material
+        // samples the desktop, not the window's own content. Without this the main window
+        // stays opaque (the detail pane paints a full-bleed `AppTheme.background`), so the
+        // sidebar material has nothing behind it to blur and renders as a flat/opaque fill
+        // that smears in the adjacent BuildBanner color. The Settings window has no such
+        // opaque fill, which is why its identical sidebar material reads as clear glass.
+        .background { WindowTranslucencyConfigurator() }
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)
@@ -1248,5 +1255,24 @@ extension SessionStatus {
     func label(disposition: TurnDisposition?) -> String {
         if self == .awaitingInput, disposition == .completed { return "Done" }
         return displayName
+    }
+}
+
+/// Clears the host window's opaque backing so the sidebar's behind-window glass material
+/// blurs the desktop instead of the window's own content. The detail pane keeps its own
+/// opaque `AppTheme.background` fill, so only the material-backed sidebar region turns
+/// translucent — matching the Settings window, which is non-opaque for the same reason.
+private struct WindowTranslucencyConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        // Hop to the next runloop pass so `nsView.window` is resolved (same pattern as
+        // `SidebarColumnConfigurator` / `SettingsWindowConfigurator`). SwiftUI can reset
+        // these on relayout, so reapplying on each update keeps the window non-opaque.
+        DispatchQueue.main.async {
+            guard let window = nsView.window else { return }
+            window.isOpaque = false
+            window.backgroundColor = .clear
+        }
     }
 }
