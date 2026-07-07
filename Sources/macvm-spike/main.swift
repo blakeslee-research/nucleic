@@ -247,9 +247,15 @@ final class HostIOSpike: NSObject, VZVirtualMachineDelegate {
         window.sendEvent(e)
     }
 
+    // Minimal ANSI keycodes for the spike's "hello" + return (the full table lives in
+    // VMAgentCore.KeyMap, a different package the spike can't import).
+    static let spikeKeyCodes: [Character: CGKeyCode] = [
+        "h": 0x04, "e": 0x0E, "l": 0x25, "o": 0x1F,
+    ]
+
     func postKey(_ ch: String) {
-        let code = KeyMap.stroke(forChord: ch)?.keyCode ?? 0
-        postKeyCode(CGKeyCode(code), chars: ch)
+        let code = ch.first.flatMap { Self.spikeKeyCodes[$0] } ?? 0
+        postKeyCode(code, chars: ch)
     }
 
     func postKeyCode(_ code: CGKeyCode, chars: String = "") {
