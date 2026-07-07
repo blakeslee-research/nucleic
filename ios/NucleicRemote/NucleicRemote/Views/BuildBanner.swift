@@ -107,15 +107,15 @@ struct BuildBanner: View {
                 Text("EXPERIMENTAL")
                     .font(.caption2.weight(.heavy))
                     .tracking(0.9)
+                    .foregroundStyle(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(.white.opacity(0.16), in: .capsule)
+                    .background(style.tint, in: .capsule)
             }
-            .foregroundStyle(.white.opacity(0.92))
+            .foregroundStyle(.primary)
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity)
-            .background(style.tint.opacity(0.5))
             .accessibilityLabel(style.tooltip(version: info.version, build: info.buildLabel))
         }
     }
