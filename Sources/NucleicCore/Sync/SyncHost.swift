@@ -336,22 +336,42 @@ public actor SyncHost {
                     deviceID: deviceID, token: token, topic: topic, snapshot: snapshot,
                     alert: alert)
             } else {
-                // Nothing running or waiting → end the glance, but only once.
-                guard lastLiveActivity[deviceID] != nil else { continue }
-                lastLiveActivity[deviceID] = nil
-                lastLiveActivityPushAt[deviceID] = nil
-                // The activity is ending (after any "Done" linger), so its per-activity update token
-                // dies with it. Evict it and clear the push-started marker here — otherwise a phone
-                // that's away when work goes idle never sends `endLiveActivity`, the stale token
-                // lingers, and every later run's push-to-start is wedged by the `liveActivityTokens
-                // [deviceID] == nil` guard: the host would keep pushing updates to a dead activity
-                // instead of bringing up a fresh glance. A still-connected phone re-registers on its
-                // next self-create, so evicting here is safe. (This mirrors the phone-initiated
-                // `endLiveActivity(deviceID:)`, which the away phone can't send for us.)
-                liveActivityTokens[deviceID] = nil
-                pushStarted.remove(deviceID)
-                await pushRelay.endLiveActivity(
-                    deviceID: deviceID, token: token, topic: topic, done: doneGlance)
+                // Work just finished. Rather than dismiss the glance after a brief linger, HOLD the
+                // "Done" summary on the lock screen until the user opens the app and sees the finished
+                // sessions (UX_IOS §5.3) — a completed run shouldn't drop off unseen. An *away* phone
+                // keeps the Activity alive showing the Done glance; it's dismissed when the phone
+                // reports it foregrounded (`setDeviceForeground`). A *foreground* phone is already
+                // looking at the in-app list (and ends its own glance locally), so dismiss there.
+                let phoneForeground = connected.contains(deviceID) && (deviceForeground[deviceID] ?? true)
+                if let doneGlance, !phoneForeground {
+                    // Hold once: push the Done glance as an ordinary (non-terminal) update so the
+                    // Activity stays alive, keep the token (we need it to dismiss on foreground), and
+                    // dedupe on `heldDoneGlance` so a burst of idle broadcasts doesn't re-push it.
+                    guard !heldDoneGlance.contains(deviceID) else { continue }
+                    heldDoneGlance.insert(deviceID)
+                    lastLiveActivity[deviceID] = doneGlance
+                    lastLiveActivityPushAt[deviceID] = Date()
+                    await pushRelay.updateLiveActivity(
+                        deviceID: deviceID, token: token, topic: topic, snapshot: doneGlance)
+                } else {
+                    // Foreground phone (viewing in-app), or nothing finished to show → dismiss now,
+                    // but only once.
+                    guard lastLiveActivity[deviceID] != nil || heldDoneGlance.contains(deviceID)
+                    else { continue }
+                    lastLiveActivity[deviceID] = nil
+                    lastLiveActivityPushAt[deviceID] = nil
+                    heldDoneGlance.remove(deviceID)
+                    // The activity is ending, so its per-activity update token dies with it. Evict it
+                    // and clear the push-started marker here — otherwise a phone that's away when work
+                    // goes idle never sends `endLiveActivity`, the stale token lingers, and every later
+                    // run's push-to-start is wedged by the `liveActivityTokens[deviceID] == nil` guard:
+                    // the host would keep pushing updates to a dead activity instead of bringing up a
+                    // fresh glance. A still-connected phone re-registers on its next self-create, so
+                    // evicting here is safe. (This mirrors the phone-initiated `endLiveActivity`.)
+                    liveActivityTokens[deviceID] = nil
+                    pushStarted.remove(deviceID)
+                    await pushRelay.endLiveActivity(deviceID: deviceID, token: token, topic: topic)
+                }
             }
         }
 
