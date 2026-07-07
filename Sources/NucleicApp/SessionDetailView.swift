@@ -1264,6 +1264,8 @@ struct SessionDetailView: View {
         case "WebFetch":                             return "Fetching…"
         case "WebSearch":                            return "Searching the web…"
         case "Task":                                 return "Delegating…"
+        case MCPApprovalServer.qualifiedHostExecToolName:
+                                                     return "Running a command on host…"
         default:                                     return "Running \(name)…"
         }
     }

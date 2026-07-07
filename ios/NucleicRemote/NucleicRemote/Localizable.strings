@@ -14,3 +14,11 @@
    a tool approval — the host tags the wake `kind:"question"` so the lock screen reads accurately.
    Still content-free: the real question is pulled over the encrypted channel on open. */
 "question.pending" = "A session is waiting for your answer";
+
+/* Title + body of an *alerting* Live Activity update for a session that finished its turn and is
+   waiting on the user's next prompt (apns.ts `liveActivityAlert("input")`, and the phone's local
+   `AlertConfiguration`). This is the needs-input counterpart to `approval.*`: when the phone is
+   backgrounded the glance itself carries the sound/haptic instead of a separate banner. Shown only
+   on Apple Watch on iPhone the glance updates in place. */
+"input.title" = "Your turn";
+"input.pending" = "A session is waiting for you";

@@ -24,6 +24,18 @@ final class LiveActivityManager {
 
     private var activity: Activity<NucleicSessionAttributes>?
 
+    /// Whether an aggregate glance is currently on screen — `RemoteStore` checks this to decide
+    /// whether to fall back to a banner (no glance ⇒ the banner is the only surface).
+    var hasLiveActivity: Bool { activity != nil }
+
+    /// Whether the app is foreground, mirrored from `RemoteStore` (its `isForeground`). Drives where
+    /// a "needs you" arrival is announced: **foreground** the app UI / a banner does it, so the glance
+    /// updates silently; **backgrounded** there's no banner (we prefer the glance), so the update
+    /// itself carries an `AlertConfiguration` (sound/haptic). Starts `true` — `onAppear` runs
+    /// foreground; the background adopt path flips it. Mirrors the host's connected-vs-away gate for
+    /// the pushed glance, but for the still-connected phone whose own socket is alive.
+    var foreground = true
+
     /// The last content we pushed. Updates that don't change it are skipped so we don't spend
     /// ActivityKit's update budget on no-ops — `sync` fires on every host message (dashboard,
     /// connectivity, pong, diff ticks…), most of which leave the aggregate identical. Burning the
@@ -42,6 +54,10 @@ final class LiveActivityManager {
     /// latest through one serial task means the newest data always wins — firing an unstructured
     /// `Task` per `sync` let a later update lose a race to an earlier one and freeze the glance.
     private var pendingState: NucleicSessionAttributes.ContentState?
+    /// The alert the next applied update should carry (sound/haptic when a backgrounded session newly
+    /// needs the user). Latched alongside `pendingState` so an update coalesced away by a fresher one
+    /// can't drop the alert; consumed (and cleared) when an update is applied.
+    private var pendingAlert: AlertConfiguration?
     private var updateTask: Task<Void, Never>?
 
     /// Set by `RemoteStore` to ship the activity's APNS push token to the paired Macs (and to tell
@@ -193,9 +209,35 @@ final class LiveActivityManager {
             Date().timeIntervalSince($0) >= Self.churnRefreshInterval
         } ?? true
         guard signatureChanged || (state != lastState && churnRefreshDue) else { return }
+        // When a session newly needs the user while we're backgrounded, this update carries the alert
+        // (sound/haptic) — there's no banner then, we prefer the glance. Foreground, the app UI / a
+        // banner announces it, so the glance updates silently. Computed against the *previous* state
+        // before `lastState` is overwritten.
+        let alert = foreground ? nil : Self.alert(from: lastState, to: state)
         lastState = state
         lastPushAt = Date()
-        enqueue(state)
+        enqueue(state, alert: alert)
+    }
+
+    /// The alert an update should carry when backgrounded: a session newly needs the user. An approval
+    /// (its Allow/Deny live on the glance) outranks a needs-input for the wording; a rise in neither ⇒
+    /// nil (silent update). Reuses the same localized keys as the host's pushed alert so a local and a
+    /// pushed alert read identically. Approvals/inputs that merely persist (or resolve) don't re-alert.
+    private static func alert(
+        from previous: NucleicSessionAttributes.ContentState?,
+        to next: NucleicSessionAttributes.ContentState
+    ) -> AlertConfiguration? {
+        if next.approvalCount > (previous?.approvalCount ?? 0) {
+            return AlertConfiguration(
+                title: LocalizedStringResource("approval.title"),
+                body: LocalizedStringResource("approval.pending"), sound: .default)
+        }
+        if next.needsYouCount > (previous?.needsYouCount ?? 0) {
+            return AlertConfiguration(
+                title: LocalizedStringResource("input.title"),
+                body: LocalizedStringResource("input.pending"), sound: .default)
+        }
+        return nil
     }
 
     /// Start the process-lived observers that make push-to-start work: the device's push-to-start
@@ -251,14 +293,20 @@ final class LiveActivityManager {
     }
 
     /// Hand the newest state to the serial drainer (starting it if idle).
-    private func enqueue(_ state: NucleicSessionAttributes.ContentState) {
+    private func enqueue(
+        _ state: NucleicSessionAttributes.ContentState, alert: AlertConfiguration? = nil
+    ) {
         pendingState = state
+        if let alert { pendingAlert = alert }  // latch — a coalesced-away update must not drop it
         guard updateTask == nil else { return }  // the running drainer will pick this up
         updateTask = Task { @MainActor [weak self] in
             guard let self else { return }
             while let next = self.pendingState {
                 self.pendingState = nil
-                await self.activity?.update(ActivityContent(state: next, staleDate: nil))
+                let alert = self.pendingAlert
+                self.pendingAlert = nil
+                await self.activity?.update(
+                    ActivityContent(state: next, staleDate: nil), alertConfiguration: alert)
             }
             self.updateTask = nil
         }
@@ -273,6 +321,7 @@ final class LiveActivityManager {
         dismissTask?.cancel()
         dismissTask = nil
         pendingState = nil
+        pendingAlert = nil
         lastState = nil
         lastPushAt = nil
         let tracked = activity
@@ -307,13 +356,22 @@ final class LiveActivityManager {
 
     /// Project a wire summary into the widget's self-contained row model.
     private static func line(for s: WireSessionSummary) -> NucleicSessionAttributes.SessionLine {
-        NucleicSessionAttributes.SessionLine(
+        // Carry the approval id/risk only for a session awaiting a *tool approval* — the row the
+        // glance renders inline Allow/Deny on (`ApproveFromActivityIntent`). An `AskUserQuestion`
+        // block (pendingQuestionCount set) is excluded: it needs an answer selection the glance can't
+        // collect, so it deep-links to the app's picker card, like the notification path. Other states
+        // leave it nil so the row stays a plain deep-link tap.
+        let approvalID = (s.status == .awaitingApproval && s.pendingQuestionCount == nil)
+            ? s.firstApprovalID?.rawValue : nil
+        return NucleicSessionAttributes.SessionLine(
             id: s.sessionID.rawValue,
             title: s.title.isEmpty ? s.projectName : s.title,
             project: s.projectName,
             backend: backend(s.backend),
             kind: kind(for: s),
-            detail: detail(for: s))
+            detail: detail(for: s),
+            approvalID: approvalID,
+            approvalIsHighRisk: approvalID == nil ? nil : s.firstApprovalIsHighRisk)
     }
 
     private static func kind(for s: WireSessionSummary) -> NucleicSessionAttributes.Kind {

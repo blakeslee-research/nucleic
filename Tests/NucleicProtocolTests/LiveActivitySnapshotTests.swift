@@ -11,12 +11,17 @@ import Testing
     private func summary(
         _ id: String, status: SessionStatus, disposition: TurnDisposition? = nil,
         backend: BackendID = .claudeCode, title: String = "T", project: String = "ProjA",
-        approvals: Int = 0, diff: DiffStat? = nil, updated: TimeInterval = 1_700_000_000
+        approvals: Int = 0, questions: Int? = nil,
+        firstApprovalID: String? = nil, firstApprovalIsHighRisk: Bool? = nil,
+        diff: DiffStat? = nil, updated: TimeInterval = 1_700_000_000
     ) -> SessionSummary {
         SessionSummary(
             sessionID: SessionID(rawValue: id), projectID: "p1", projectName: project,
             backend: backend, status: status, disposition: disposition, title: title,
             branch: "b", lastSeq: 1, diffStat: diff, pendingApprovalCount: approvals,
+            pendingQuestionCount: questions,
+            firstApprovalID: firstApprovalID.map(ApprovalID.init(rawValue:)),
+            firstApprovalIsHighRisk: firstApprovalIsHighRisk,
             updatedAt: Date(timeIntervalSince1970: updated))
     }
 
@@ -36,7 +41,39 @@ import Testing
             "filesChanged", "linesAdded", "linesRemoved", "lines",
         ])
         let line = (obj["lines"] as! [[String: Any]])[0]
+        // A row with no inline approval omits the optional keys (byte-compatible with older phones).
         #expect(Set(line.keys) == ["id", "title", "project", "backend", "kind", "detail"])
+    }
+
+    @Test func awaitingApprovalRowCarriesTheApprovalIDAndRisk() throws {
+        // The oldest pending approval's id + risk ride the row so the glance's inline Allow/Deny know
+        // which one to resolve; a high-risk one is flagged so the surface hides inline Allow.
+        let snap = try #require(LiveActivitySnapshot.build(from: [
+            summary("appr", status: .awaitingApproval, approvals: 1,
+                    firstApprovalID: "ap-9", firstApprovalIsHighRisk: true),
+        ]))
+        let line = try #require(snap.lines.first)
+        #expect(line.approvalID == "ap-9")
+        #expect(line.approvalIsHighRisk == true)
+        // The keys must match the phone's `SessionLine` so a pushed content-state decodes there.
+        let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snap)) as! [String: Any]
+        let json = (obj["lines"] as! [[String: Any]])[0]
+        #expect(json["approvalID"] as? String == "ap-9")
+        #expect(json["approvalIsHighRisk"] as? Bool == true)
+
+        // A running session carries no inline approval even if one is somehow attached — only the
+        // awaiting-approval row renders buttons, so other rows stay plain (id omitted).
+        let running = try #require(LiveActivitySnapshot.build(from: [
+            summary("run", status: .running, firstApprovalID: "ap-1"),
+        ]))
+        #expect(running.lines.first?.approvalID == nil)
+
+        // An AskUserQuestion block (pendingQuestionCount set) is excluded from inline resolution —
+        // it needs an answer selection the glance can't collect, so the row deep-links to the app.
+        let question = try #require(LiveActivitySnapshot.build(from: [
+            summary("q", status: .awaitingApproval, approvals: 1, questions: 2, firstApprovalID: "ap-q"),
+        ]))
+        #expect(question.lines.first?.approvalID == nil)
     }
 
     @Test func buildOrdersAttentionFirstAndAggregates() throws {

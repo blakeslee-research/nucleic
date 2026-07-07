@@ -174,13 +174,21 @@ public actor PushRelayClient {
     /// is the activity's per-activity APNS update token (distinct from the device token); the
     /// content-state is therefore visible to the relay/APNS, unlike the content-free wake tickle.
     /// Best-effort; the caller dedupes so an unchanged glance isn't re-sent.
+    /// Which alert an alerting Live Activity update carries so the glance itself sounds/vibrates in
+    /// place of a separate push/banner: `approval` (a decision is waited on — its Allow/Deny live on
+    /// the glance) or `input` (the session wants the user's next prompt). Raw values match the relay's
+    /// `alert` field and the phone's loc-keys.
+    public enum LiveActivityAlert: String, Sendable {
+        case approval, input
+    }
+
     public func updateLiveActivity(
         deviceID: String, token: String, topic: String? = nil, snapshot: LiveActivitySnapshot,
-        alerting: Bool = false
+        alert: LiveActivityAlert? = nil
     ) async {
         await sendLiveActivity(
             deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot,
-            alerting: alerting)
+            alert: alert)
     }
 
     /// Ask the relay to **start** a phone's Live Activity over APNs (iOS 17.2+ push-to-start) — used
@@ -228,10 +236,10 @@ public actor PushRelayClient {
         /// when nil, so update/end bodies stay byte-for-byte as before.
         let attributes: LiveActivityAttributes?
         let attributesType: String?
-        /// Set to "approval" on an `update` that should sound/vibrate through the glance (a new
-        /// approval landed while the phone was away) — the relay then attaches the alert that
-        /// replaces the separate wake tickle. A synthesized `Encodable` omits it when nil, so silent
-        /// updates (and every start/end) stay byte-for-byte as before.
+        /// Set on an `update` that should sound/vibrate through the glance (a session newly needs the
+        /// user while the phone was away): "approval" | "input". The relay then attaches the alert
+        /// that replaces the separate wake tickle / banner. A synthesized `Encodable` omits it when
+        /// nil, so silent updates (and every start/end) stay byte-for-byte as before.
         let alert: String?
     }
 
@@ -242,7 +250,7 @@ public actor PushRelayClient {
     private func sendLiveActivity(
         deviceID: String, token: String, topic: String?, event: String,
         snapshot: LiveActivitySnapshot?, attributes: LiveActivityAttributes? = nil,
-        alerting: Bool = false
+        alert: LiveActivityAlert? = nil
     ) async {
         let body = LiveActivityPushBody(
             deviceId: deviceID, token: token,
@@ -250,7 +258,7 @@ public actor PushRelayClient {
             event: event, contentState: snapshot,
             attributes: attributes,
             attributesType: attributes == nil ? nil : Self.attributesTypeName,
-            alert: alerting ? "approval" : nil)
+            alert: alert?.rawValue)
         guard let data = try? JSONEncoder().encode(body) else { return }
         let ok = await authedPostData("/v1/push/liveActivity", body: data)
         if !ok {

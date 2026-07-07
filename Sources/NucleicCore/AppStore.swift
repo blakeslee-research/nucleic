@@ -6604,6 +6604,11 @@ public final class AppStore: ConflictArbiter {
             diffStat: session.diffStat,
             pendingApprovalCount: pendingApprovals.count,
             pendingQuestionCount: SessionSummary.questionCount(of: pendingApprovals.first),
+            // The oldest pending approval's id + risk, so the phone's Live Activity can resolve it
+            // inline (Allow/Deny on the glance) without opening the transcript. Just id/risk — the
+            // tool input never rides the summary.
+            firstApprovalID: pendingApprovals.first?.id,
+            firstApprovalIsHighRisk: pendingApprovals.first.map(\.risk.isHigh),
             favorite: session.favorite,
             archived: session.archived,
             queuedMessage: session.queuedMessage,

@@ -698,8 +698,15 @@ final class RemoteStore: ObservableObject {
                !self.openApprovals.contains(where: { $0.id == req.id }) {
                 self.openApprovals.append(req)
             }
-            // Post for any host; the router suppresses the banner if the user is on this session.
-            NotificationRouter.shared.postApproval(req, sessionTitle: title)
+            // Prefer the Live Activity: when backgrounded with a glance on screen, the glance itself
+            // carries the approval (its inline Allow/Deny) and alerts (sound/haptic) via the local
+            // update path — so don't also post a banner. In-app the glance isn't the surface (it
+            // doesn't show over the app that controls it), so the banner is; and if there's no glance
+            // at all (Live Activities off) the banner is the only surface, so keep it as the fallback.
+            // willPresent still suppresses the banner when the user is already on this session.
+            if self.isForeground || !LiveActivityManager.shared.hasLiveActivity {
+                NotificationRouter.shared.postApproval(req, sessionTitle: title)
+            }
         }
         cb.approvalResolved = { [weak self] resolved in
             guard let self else { return }
@@ -708,7 +715,12 @@ final class RemoteStore: ObservableObject {
         }
         cb.sessionBecameWaiting = { [weak self] summary in
             guard let self, !self.isActive else { return }
-            NotificationRouter.shared.postSessionUpdate(summary)
+            // Backgrounded: prefer the glance — it shows the waiting session and alerts through the
+            // local update (sound/haptic). Only fall back to a banner when there's no glance at all
+            // (Live Activities off), so a needs-input arrival is never silent.
+            if !LiveActivityManager.shared.hasLiveActivity {
+                NotificationRouter.shared.postSessionUpdate(summary)
+            }
         }
         cb.wireError = { [weak self] error in
             self?.showError(error.message, sessionID: error.sessionID)
@@ -1530,7 +1542,11 @@ final class RemoteStore: ObservableObject {
     /// so they know whether to defer to the phone's own Live Activity creation (foreground) or
     /// push-to-start the glance themselves (backgrounded — the phone can't reliably start one). Starts
     /// `true`: `onAppear` runs in the foreground; the background adopt-wake flips it first (§5.3).
-    private var isForeground = true
+    /// Mirrored to `LiveActivityManager` so it knows whether a "needs you" arrival should alert
+    /// through the glance (backgrounded) or stay silent while a banner announces it (foreground).
+    private var isForeground = true {
+        didSet { LiveActivityManager.shared.foreground = isForeground }
+    }
     /// Host ids already told the *current* `isForeground` value — cleared whenever it flips so the
     /// next sync re-notifies every host (mirrors `pushToStartSentTo`).
     private var foregroundSentTo: Set<String> = []
