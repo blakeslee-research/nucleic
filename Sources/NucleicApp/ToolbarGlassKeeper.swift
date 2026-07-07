@@ -9,10 +9,13 @@ import AppKit
 /// dormant.
 ///
 /// We can't observe the dropout directly, but it's reliably cured by a relayout (the
-/// resize the user reaches for). So on the events that trigger it — the window being
-/// revealed, the app reactivating — we reproduce that relayout by nudging the window
-/// frame a pixel and immediately back. The two `setFrame` calls coalesce within one
-/// runloop pass, so there's no visible jump, but the toolbar re-composites its glass.
+/// resize the user reaches for). So on every event that's been seen to leave the material
+/// dormant — the window being revealed, refocused, un-minimized, or moved to another
+/// display, and the app reactivating or un-hiding — we reproduce that relayout by nudging
+/// the window frame a pixel and immediately back. The two `setFrame` calls coalesce within
+/// one runloop pass, so there's no visible jump, but the toolbar re-composites its glass.
+/// (A dropout that happens while the window stays key and frontmost isn't covered by any of
+/// these; it heals on the next focus change.)
 struct ToolbarGlassKeeper: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
