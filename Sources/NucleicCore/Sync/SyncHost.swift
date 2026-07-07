@@ -281,6 +281,9 @@ public actor SyncHost {
         // baked in by the relay) so the run reads as finished for a beat before it clears — instead
         // of vanishing the instant it ends. Nil ⇒ nothing completed to show ⇒ dismiss immediately.
         let doneGlance = snapshot == nil ? LiveActivitySnapshot.done(from: summaries) : nil
+        // Who's on the socket right now — steers both the alerting-update decision below and the
+        // push-to-start gate further down. Computed once so a single presence read drives both.
+        let connected = await connectedDeviceIDs()
         for (deviceID, token) in liveActivityTokens {
             let topic = deviceTopics[deviceID]
             if let snapshot {
@@ -297,8 +300,18 @@ public actor SyncHost {
                 guard signatureChanged || (previous != snapshot && churnRefreshDue) else { continue }
                 lastLiveActivity[deviceID] = snapshot
                 lastLiveActivityPushAt[deviceID] = Date()
+                // Make the glance *itself* sound/vibrate when a new approval lands on an away phone,
+                // so `fanout` can skip the separate wake tickle for it — an active session then shows
+                // one surface (the glance), not a Live Activity *and* a second push. Gated three ways:
+                // only when the phone is off the socket (a connected one gets the rich local
+                // notification instead, so its glance stays silent), only when the approval count
+                // actually *rose* (churn, resolutions, finishes stay silent), and — implicitly — only
+                // for a phone that has a Live Activity to alert through (this loop is over its tokens).
+                let alerting = !connected.contains(deviceID)
+                    && snapshot.approvalCount > (previous?.approvalCount ?? 0)
                 await pushRelay.updateLiveActivity(
-                    deviceID: deviceID, token: token, topic: topic, snapshot: snapshot)
+                    deviceID: deviceID, token: token, topic: topic, snapshot: snapshot,
+                    alerting: alerting)
             } else {
                 // Nothing running or waiting → end the glance, but only once.
                 guard lastLiveActivity[deviceID] != nil else { continue }
