@@ -305,6 +305,7 @@ public actor SyncHost {
         for (deviceID, token) in liveActivityTokens {
             let topic = deviceTopics[deviceID]
             if let snapshot {
+                heldDoneGlance.remove(deviceID)  // work is active — no longer holding a "Done" glance
                 // Push immediately when the attention signature shifts (a start/finish/approval/
                 // input — the alert-worthy changes). Otherwise the only difference is mid-turn churn
                 // (diff totals ticking on each transcript edit); refresh that on a slow cadence so it
