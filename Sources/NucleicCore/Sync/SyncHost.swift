@@ -346,6 +346,21 @@ public actor SyncHost {
                 Task { await pushRelay.wake(deviceID: device.deviceID, question: question) }
             }
         }
+        // The mirror image: once an approval is resolved and nothing else is pending anywhere, recall
+        // the "waiting for your approval" tickle from phones that got it while away — a silent clear
+        // push (the counterpart to the wake above). Instant recall matters: a stale "a session needs
+        // you" that's already been handled is exactly the nag this is meant to retire. Gated on the
+        // aggregate hitting zero so a still-pending approval's nudge isn't dropped (its own wake
+        // already fired and won't re-fire). A connected phone clears the tickle off the broadcast
+        // frame instead — these are the ones that never saw the resolution.
+        if case .approvalResolved = broadcast, let pushRelay, await totalPendingApprovals() == 0 {
+            let connected = await connectedDeviceIDs()
+            for device in await store.all() {
+                guard let token = device.pushToken, !token.isEmpty,
+                      !connected.contains(device.deviceID) else { continue }
+                Task { await pushRelay.clear(deviceID: device.deviceID) }
+            }
+        }
         // Note: recalling the "waiting for your approval" tickle after a resolution is handled on the
         // phone, not by a push from here. A connected phone clears the tickle off the `approvalResolved`
         // broadcast (and reconciles the shared tickle when nothing's left); an away phone clears it on
