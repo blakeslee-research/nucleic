@@ -304,6 +304,18 @@ struct ActivityGrid: View {
     /// Missed days a streak freeze kept alive — drawn in the frozen blue instead of the
     /// empty-day gray, so a bridged gap reads as "saved" rather than skipped.
     var frozenDays: Set<Date> = []
+    /// Brightness scales for the whole grid, computed once per data change (at init). This
+    /// used to be built inside the render pass, which re-derived both percentile scales on
+    /// every body evaluation — including each hover enter/leave over the grid's cells.
+    private let shading: ActivityShading
+
+    init(activityByDay: [Date: Int], tokensByDay: [Date: Int] = [:], frozenDays: Set<Date> = []) {
+        self.activityByDay = activityByDay
+        self.tokensByDay = tokensByDay
+        self.frozenDays = frozenDays
+        self.shading = ActivityShading(tokensByDay: tokensByDay, messagesByDay: activityByDay)
+    }
+
     private let cell: CGFloat = 16
     private let gap: CGFloat = 3
     private let minWeeks = 16
