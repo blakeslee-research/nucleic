@@ -236,10 +236,10 @@ public actor PushRelayClient {
         /// when nil, so update/end bodies stay byte-for-byte as before.
         let attributes: LiveActivityAttributes?
         let attributesType: String?
-        /// Set to "approval" on an `update` that should sound/vibrate through the glance (a new
-        /// approval landed while the phone was away) — the relay then attaches the alert that
-        /// replaces the separate wake tickle. A synthesized `Encodable` omits it when nil, so silent
-        /// updates (and every start/end) stay byte-for-byte as before.
+        /// Set on an `update` that should sound/vibrate through the glance (a session newly needs the
+        /// user while the phone was away): "approval" | "input". The relay then attaches the alert
+        /// that replaces the separate wake tickle / banner. A synthesized `Encodable` omits it when
+        /// nil, so silent updates (and every start/end) stay byte-for-byte as before.
         let alert: String?
     }
 
