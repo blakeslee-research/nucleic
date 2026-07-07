@@ -1462,7 +1462,7 @@ struct SessionDetailView: View {
         .padding(.bottom, 12)
         // Match the transcript's centered column so the input area and its
         // accessories never extend wider than the chat text above them.
-        .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset)
+        .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
     }
 
     /// A "message queued" pill shown above the composer while a follow-up waits for the current
