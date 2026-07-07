@@ -20,10 +20,19 @@ public struct LiveActivitySnapshot: Sendable, Codable, Equatable {
         public let backend: String
         public let kind: String
         public let detail: String
+        /// The session's single most-urgent pending approval, when it's blocked on one — the id the
+        /// glance's inline Allow/Deny resolve. Mirrors the phone's `SessionLine.approvalID`; the JSON
+        /// keys MUST match so a pushed content-state decodes there. `nil` (omitted) when the session
+        /// isn't awaiting approval, so a plain row falls back to a deep-link tap exactly as before.
+        public let approvalID: String?
+        /// Whether that approval is high-risk — the glance then hides inline Allow (§3.3). `nil` when
+        /// there's no inline approval.
+        public let approvalIsHighRisk: Bool?
 
         public init(
             id: String, title: String, project: String,
-            backend: String, kind: String, detail: String
+            backend: String, kind: String, detail: String,
+            approvalID: String? = nil, approvalIsHighRisk: Bool? = nil
         ) {
             self.id = id
             self.title = title
@@ -31,6 +40,8 @@ public struct LiveActivitySnapshot: Sendable, Codable, Equatable {
             self.backend = backend
             self.kind = kind
             self.detail = detail
+            self.approvalID = approvalID
+            self.approvalIsHighRisk = approvalIsHighRisk
         }
     }
 
