@@ -153,6 +153,12 @@ public actor MacVMManager {
         await engine.baseBundleRootPath()
     }
 
+    /// Inject the app-layer host-side computer-use surface (VZVirtualMachineView capture + HID). Called
+    /// once at startup; without it, computer use falls back to the SSH path.
+    public func setSurfaceHost(_ host: any MacVMSurfaceHost) async {
+        await engine.setSurfaceHost(host)
+    }
+
     /// Kick off (or no-op if already present) the golden base image build. Long-running; progress is
     /// polled via ``baseProgress()``.
     public func buildBaseImage(localRestoreImagePath: String? = nil) async throws {
