@@ -497,11 +497,20 @@ private struct MacVMSettingsTab: View {
                     .disabled(!serviceEnabled || !supported)
                 if computerUseByDefault {
                     Text("Lets agents SEE and drive the VM's GUI (the `mac_vm_computer` tool) as a Mac "
-                        + "dev simulator. Needs a base image provisioned for it (auto-login, cliclick, "
-                        + "Screen Recording + Accessibility permissions). On a macOS 26 guest, a known VZ "
-                        + "bug can blank app windows in screenshots — use a macOS 15 base image for "
-                        + "reliable app-debugging. See docs/MACOS_VM.md.")
+                        + "dev simulator. Capture + input run **host-side** through the VM's virtual "
+                        + "display and virtual keyboard/mouse — no in-guest setup, no permissions, no "
+                        + "SIP. Works on any installed base. See docs/MACOS_VM.md.")
                         .settingsCaption()
+                    Toggle("Semantic AX agent (advanced — needs SIP disabled once)", isOn: $axAgentEnabled)
+                        .disabled(!serviceEnabled || !supported)
+                    if axAgentEnabled {
+                        Text("Also installs the in-guest NucleicVMAgent for **semantic** control (act on "
+                            + "a UI element by identity via `ax_*`) and to drive app windows on a macOS 26 "
+                            + "guest, where the VZ framebuffer bug blanks them in pixel screenshots. This "
+                            + "is the one path that needs the guest's TCC grants — hence a one-time SIP "
+                            + "step after building the base (below).")
+                            .settingsCaption()
+                    }
                 }
             }
 
