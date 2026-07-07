@@ -197,9 +197,11 @@ import Testing
 
     @Test func baseStatusSummaryReflectsReadiness() {
         #expect(MacVMBaseStatus().summary.contains("No base"))
-        #expect(MacVMBaseStatus(installed: true).summary.contains("computer use"))  // host-side, no SIP
-        #expect(MacVMBaseStatus(installed: true, accountProvisioned: true, provisioned: true)
-            .summary.contains("computer use"))
+        #expect(MacVMBaseStatus(installed: true).summary.contains("account"))  // installed, no account yet
+        // A provisioned base: computer use works host-side (no SIP mentioned).
+        let provisioned = MacVMBaseStatus(installed: true, accountProvisioned: true, provisioned: true)
+        #expect(provisioned.summary.contains("computer use"))
+        #expect(!provisioned.summary.contains("SIP"))
         #expect(MacVMBaseStatus(
             installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true,
             sipDisabled: true, axAgentReady: true).summary.contains("AX"))
