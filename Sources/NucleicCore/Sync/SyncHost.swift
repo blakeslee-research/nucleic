@@ -391,7 +391,14 @@ public actor SyncHost {
             let connected = await connectedDeviceIDs()
             for device in await store.all() {
                 guard let token = device.pushToken, !token.isEmpty,
-                      !connected.contains(device.deviceID) else { continue }
+                      !connected.contains(device.deviceID),
+                      // A phone that already has a Live Activity on screen gets an *alerting* glance
+                      // update instead (performLiveActivityPush makes the same broadcast sound/vibrate
+                      // through the glance), so skip the separate tickle for it — no Live Activity
+                      // *and* a second push for one approval. Phones with only a push-to-start token
+                      // (no glance up yet) or no Live Activity at all still get the tickle: there's
+                      // nothing on screen to alert through.
+                      liveActivityTokens[device.deviceID] == nil else { continue }
                 Task { await pushRelay.wake(deviceID: device.deviceID, question: question) }
             }
         }
