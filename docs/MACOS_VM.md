@@ -480,9 +480,30 @@ what it actually did.
 
 ### 12.2 How it works
 
-Each screen/input command is dispatched into the console user's **Aqua GUI session** — not just any
-SSH shell — because screencapture and input synthesis only work against a live window server. The
-engine composes, over the same SSH channel as §5:
+**The default path is host-side virtual IO — no in-guest software, no permissions, no SIP.** Apple's
+Virtualization framework exposes the guest's **display** and **keyboard/pointer** as ordinary virtual
+hardware, which Nucleic drives entirely from the host:
+
+- A computer-use VM (`MacVMSpec.computerUse`, set from `allowsMacVMComputer`) boots on the **main
+  queue** with a `VZVirtualMachineView` bound to it (`MacVMComputerSurface`, injected into the engine
+  at app startup). macOS caps concurrent macOS guests at 2, so main-queue VMs are not a scale concern.
+- **Screenshots** — the view's framebuffer via `cacheDisplay`, normalized to a **1920×1200 JPEG**
+  (the guest display size), so image pixels map 1:1 to input coordinates.
+- **Input** — synthesized `NSEvent`s (mouse down/up/moved/dragged, real `scrollWheel`, keyDown/keyUp
+  with modifiers) delivered straight to the view, which forwards them to the guest's virtual HID. The
+  keycodes come from `MacVMKeyMap` (host-side mirror of the agent's `KeyMap`).
+- **Apps** — `launch_app` has no HID analogue, so it still uses SSH `open -a` (which needs no TCC).
+
+Because the guest grants nothing, this works on **any installed base** — no auto-login, no cliclick,
+no TCC, no SIP. Proven end-to-end by `macvm-spike`'s `NUCLEIC_MACVM_SPIKE_HOSTIO=1` mode. The
+`VZVirtualMachineView` is dispatched by `MacVMEngine.performSurfaceComputerAction`; `ax_*` semantic
+actions go to the optional in-guest agent (§12.5), and the legacy SSH+cliclick path below is a
+fallback for a VM booted without a surface.
+
+**Legacy fallback (SSH + `screencapture`/`cliclick`).** Each screen/input command is dispatched into
+the console user's **Aqua GUI session** — not just any SSH shell — because screencapture and input
+synthesis only work against a live window server. The engine composes, over the same SSH channel as
+§5:
 
 ```
 launchctl asuser $(id -u) <ABSOLUTE-PATH> …
