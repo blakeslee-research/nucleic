@@ -122,13 +122,15 @@ extension MacVMEngine {
     func provisionAndFinalize(bundle: MacVMBundle, base: MacVMBaseStatus) async throws {
         baseProgress = MacVMBaseProgress(phase: .provisioning, fraction: nil)
         do {
+            // The optional in-guest AX agent is installed only when the user opted into it (the one
+            // path that still needs SIP); default computer use is host-side and needs nothing here.
             let result = try await provisionBase(
-                bundle: bundle, installAgent: MacVMSettings.computerUseByDefault)
+                bundle: bundle, installAgent: MacVMSettings.axAgentEnabled)
             var status = base
             status.provisioned = result.provisioned
             status.agentInstalled = result.agentInstalled
             status.sipDisabled = result.sipDisabled
-            status.computerUseReady = result.computerUseReady
+            status.axAgentReady = result.axAgentReady
             writeBaseStatus(bundle, status)
             baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
         } catch {
