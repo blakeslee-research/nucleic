@@ -392,6 +392,12 @@ for nested in "$CONTENTS/Frameworks"/*.framework; do
 done
 shopt -u nullglob
 
+# The embedded in-guest agent is nested code — sign it inside-out (like Sparkle) so the app's final
+# --deep --strict verify passes and, for a real identity, its designated requirement is STABLE across
+# builds (the guest's pre-granted TCC rows key on it; an ad-hoc DR changes every build — see
+# scripts/build-vm-agent.sh). sign_one is a no-op when the agent wasn't built into the bundle.
+sign_one "$CONTENTS/Resources/macvm/NucleicVMAgent.app"
+
 # Finally the app bundle itself — signs the main executable with the virtualization
 # entitlement and seals the bundle.
 codesign --force ${RT_FLAG[@]+"${RT_FLAG[@]}"} "${TS_FLAG[@]}" \
