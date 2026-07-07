@@ -131,7 +131,7 @@ struct TranscriptRow: View, Equatable {
     /// only on presence (nil hides the control; the bodies are stable across renders), so
     /// compare that plus the item's content. Environment-driven updates (palette, the
     /// store's summary lines and lock lines) still invalidate a row independently.
-    static func == (lhs: TranscriptRow, rhs: TranscriptRow) -> Bool {
+    nonisolated static func == (lhs: TranscriptRow, rhs: TranscriptRow) -> Bool {
         lhs.item == rhs.item
             && (lhs.onRevert == nil) == (rhs.onRevert == nil)
             && (lhs.onLogin == nil) == (rhs.onLogin == nil)
