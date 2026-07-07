@@ -43,6 +43,12 @@ public actor SyncHost {
     /// on the lock screen. Cleared when the update token arrives, when the activity ends, or when a
     /// fresh push-to-start token is registered.
     private var pushStarted: Set<String> = []
+    /// Per-connected-device foreground flag from `ClientMsg.setForeground` (absent = a client that
+    /// predates the message). A *foreground* phone creates its own Live Activity over the socket, so
+    /// the host defers; a *backgrounded* one can't reliably start one — even while its socket briefly
+    /// lingers after it suspends — so the host push-to-starts the glance instead. Cleared on
+    /// disconnect so a stale value can never suppress a reconnecting phone's push-to-start.
+    private var deviceForeground: [String: Bool] = [:]
     /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
     /// (nil = nothing pushed / ended).
     private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
