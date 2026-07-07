@@ -219,6 +219,7 @@ public actor SyncHost {
         guard pushRelay != nil, !deviceID.isEmpty, !token.isEmpty else { return }
         liveActivityTokens[deviceID] = token
         pushStarted.remove(deviceID)  // a push-started activity is now tracked via its update token
+        heldDoneGlance.remove(deviceID)  // a fresh activity voids any held "Done" glance state
         lastLiveActivity[deviceID] = nil  // force the next push to send the current state
         scheduleLiveActivityPush()
     }
