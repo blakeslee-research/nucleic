@@ -41,9 +41,13 @@ struct SettingsView: View {
                 sidebarSection(.connectivity)
             }
             // Fixed sidebar width: 1.3× the former 291pt minimum (≈378) — wide enough to
-            // fit every tab name without truncating to "…". Equal min/ideal/max pins the
-            // column so the divider can't be dragged and layout can't rescale it.
-            .navigationSplitViewColumnWidth(min: 378, ideal: 378, max: 378)
+            // fit every tab name without truncating to "…". Equal min/ideal/max sets the
+            // SwiftUI hint; the hard pin (non-draggable divider) is enforced in AppKit via
+            // SidebarColumnController.fixedWidth.
+            .navigationSplitViewColumnWidth(
+                min: SidebarColumnController.fixedWidth,
+                ideal: SidebarColumnController.fixedWidth,
+                max: SidebarColumnController.fixedWidth)
             // Settings should always show its sidebar: drop the manual collapse control, and pin the
             // AppKit split-view item open so a narrow window can't auto-collapse it either.
             .toolbar(removing: .sidebarToggle)
