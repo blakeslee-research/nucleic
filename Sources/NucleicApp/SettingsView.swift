@@ -594,33 +594,37 @@ private struct MacVMSettingsTab: View {
     /// Recovery button when computer use is enabled but SIP is still on in the guest.
     @ViewBuilder
     private func baseStatusView(_ status: MacVMBaseStatus) -> some View {
-        if status.computerUseReady {
-            Label("Ready — builds + computer use.", systemImage: "checkmark.seal.fill")
+        // Computer use works host-side on any installed base (no SIP). Show the readiness line, and the
+        // one-time SIP/Recovery step ONLY for the optional semantic AX agent when it's enabled but not
+        // yet ready.
+        if status.axAgentReady {
+            Label("Ready — builds + computer use + semantic AX.", systemImage: "checkmark.seal.fill")
                 .font(.caption).foregroundStyle(.green)
         } else if status.provisioned {
-            Label("Ready for builds (mac_vm_exec).", systemImage: "checkmark.circle")
-                .font(.caption)
-            if computerUseByDefault {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label(
-                        "Computer use needs SIP disabled in the guest — a one-time step:",
-                        systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(.orange)
-                    Text("1. Click **Boot base in Recovery**.\n"
-                        + "2. In the VM: **Utilities ▸ Terminal**, run `csrutil disable`.\n"
-                        + "3. Reboot, then shut the VM down.\n"
-                        + "4. Click **Build base image** again to apply the permissions.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button {
-                        Task { await bootRecovery() }
-                    } label: {
-                        Label("Boot base in Recovery", systemImage: "lifepreserver")
-                    }
-                    .disabled(recoveryBooting)
-                }
-            }
+            Label("Ready — builds + computer use.", systemImage: "checkmark.seal.fill")
+                .font(.caption).foregroundStyle(.green)
         } else {
-            Label(status.summary, systemImage: "hourglass").font(.caption)
+            Label("Computer use ready. Toolchain provisioning incomplete — rebuild.",
+                systemImage: "checkmark.circle").font(.caption)
+        }
+        if axAgentEnabled && !status.axAgentReady && status.accountProvisioned {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(
+                    "The optional semantic AX agent needs SIP disabled in the guest — a one-time step:",
+                    systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+                Text("1. Click **Boot base in Recovery**.\n"
+                    + "2. In the VM: **Utilities ▸ Terminal**, run `csrutil disable`.\n"
+                    + "3. Reboot, then shut the VM down.\n"
+                    + "4. Click **Build base image** again to apply the permissions.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    Task { await bootRecovery() }
+                } label: {
+                    Label("Boot base in Recovery", systemImage: "lifepreserver")
+                }
+                .disabled(recoveryBooting)
+            }
         }
     }
 
