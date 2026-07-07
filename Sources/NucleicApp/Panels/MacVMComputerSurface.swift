@@ -1,0 +1,189 @@
+#if arch(arm64)
+import AppKit
+import NucleicCore
+import Virtualization
+
+/// The **host-side computer-use surface** (docs/MACOS_VM.md §12): the app-layer implementation of
+/// `MacVMSurfaceHost`. For each computer-use VM it owns a `VZVirtualMachineView` bound to the
+/// (main-queue) guest and drives it entirely host-side — capturing the guest **framebuffer** via
+/// `cacheDisplay` and injecting **keyboard/mouse HID** via synthesized `NSEvent`s delivered to the
+/// view. The guest grants nothing (no in-guest agent, no TCC, no SIP); these are ordinary virtual
+/// hardware. Proven end-to-end by `macvm-spike`'s host-IO mode.
+///
+/// The view lives in an **off-screen** borderless window so it renders (the WindowServer composites
+/// ordered-in windows regardless of position) without showing a VM window to the user. Everything runs
+/// on the main actor, as `VZVirtualMachineView` requires.
+@MainActor
+final class MacVMComputerSurface: MacVMSurfaceHost {
+    /// Guest framebuffer size (matches `MacVMEngine.makeGraphics` — 1920×1200 @ 1×). Screenshots are
+    /// normalized to this so image pixels == input coordinates == guest pixels, all 1:1.
+    static let fbWidth = 1920
+    static let fbHeight = 1200
+
+    private struct Entry {
+        let window: NSWindow
+        let view: VZVirtualMachineView
+        /// Host-tracked pointer position in guest space (top-left origin), since we synthesize moves.
+        var cursor: CGPoint
+    }
+    private var entries: [String: Entry] = [:]
+
+    init() {}
+
+    // MARK: - MacVMSurfaceHost
+
+    func attach(name: String, virtualMachine box: UncheckedSendableBox<AnyObject>) async {
+        guard let vm = box.value as? VZVirtualMachine else { return }
+        let frame = NSRect(x: 0, y: 0, width: Self.fbWidth, height: Self.fbHeight)
+        let view = VZVirtualMachineView(frame: frame)
+        view.virtualMachine = vm
+        view.capturesSystemKeys = true
+
+        // Off-screen host window: ordered-in (so the view's Metal layer renders) but positioned far
+        // off any display, and never made key (so it never steals focus). If a future macOS ever
+        // refuses to render an off-screen window, host this view in the VM monitor instead.
+        let window = NSWindow(
+            contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = view
+        window.isReleasedWhenClosed = false
+        window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+        window.orderFrontRegardless()
+        window.makeFirstResponder(view)
+
+        entries[name] = Entry(
+            window: window, view: view,
+            cursor: CGPoint(x: Self.fbWidth / 2, y: Self.fbHeight / 2))
+    }
+
+    func detach(name: String) async {
+        guard let e = entries.removeValue(forKey: name) else { return }
+        e.view.virtualMachine = nil
+        e.window.orderOut(nil)
+    }
+
+    func cursorPosition(name: String) async -> Point? {
+        guard let e = entries[name] else { return nil }
+        return Point(x: Int(e.cursor.x), y: Int(e.cursor.y))
+    }
+
+    /// Capture the framebuffer and normalize to a 1920×1200 JPEG (`cacheDisplay` returns the view's
+    /// backing-scale bitmap; downscaling keeps the 1:1 coordinate contract).
+    func capture(name: String) async -> Data? {
+        guard let e = entries[name] else { return nil }
+        let view = e.view
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+
+        let target = NSSize(width: CGFloat(Self.fbWidth), height: CGFloat(Self.fbHeight))
+        guard let out = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Self.fbWidth, pixelsHigh: Self.fbHeight,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else { return nil }
+        out.size = target
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: out)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        let img = NSImage(size: target)
+        img.addRepresentation(rep)
+        img.draw(in: NSRect(origin: .zero, size: target))
+        NSGraphicsContext.restoreGraphicsState()
+
+        return out.representation(using: .jpeg, properties: [.compressionFactor: 0.7])
+    }
+
+    func send(name: String, _ input: MacVMSurfaceInput) async {
+        guard var e = entries[name] else { return }
+        let view = e.view, window = e.window
+        switch input {
+        case let .move(x, y):
+            postMouse(.mouseMoved, at: guestPoint(x, y), window: window, view: view)
+            e.cursor = CGPoint(x: x, y: y)
+
+        case let .click(x, y, button, count):
+            let p = guestPoint(x, y)
+            postMouse(.mouseMoved, at: p, window: window, view: view)
+            let (down, up): (NSEvent.EventType, NSEvent.EventType) =
+                button == .right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
+            postMouse(down, at: p, window: window, view: view, clickCount: count)
+            postMouse(up, at: p, window: window, view: view, clickCount: count)
+            e.cursor = CGPoint(x: x, y: y)
+
+        case let .drag(fromX, fromY, toX, toY):
+            let from = guestPoint(fromX, fromY), to = guestPoint(toX, toY)
+            postMouse(.leftMouseDown, at: from, window: window, view: view)
+            postMouse(.leftMouseDragged, at: to, window: window, view: view)
+            postMouse(.leftMouseUp, at: to, window: window, view: view)
+            e.cursor = CGPoint(x: toX, y: toY)
+
+        case let .scroll(_, _, dx, dy):
+            postScroll(dx: dx, dy: dy, view: view)
+
+        case let .key(chord):
+            if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s, window: window, view: view) }
+
+        case let .text(text):
+            for ch in text {
+                if let s = MacVMKeyMap.stroke(forCharacter: ch) {
+                    postStroke(s, window: window, view: view, characters: String(ch))
+                }
+            }
+        }
+        entries[name] = e
+    }
+
+    // MARK: - NSEvent synthesis (delivered to the view; no system event posting ⇒ no permissions)
+
+    /// Guest (top-left origin) → window/view point (AppKit bottom-left origin).
+    private func guestPoint(_ x: Int, _ y: Int) -> NSPoint {
+        NSPoint(x: CGFloat(x), y: CGFloat(Self.fbHeight - y))
+    }
+
+    private func postMouse(
+        _ type: NSEvent.EventType, at p: NSPoint, window: NSWindow, view: NSView, clickCount: Int = 1
+    ) {
+        guard let e = NSEvent.mouseEvent(
+            with: type, location: p, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: clickCount, pressure: type.isMouseDown ? 1 : 0)
+        else { return }
+        window.sendEvent(e)
+    }
+
+    private func postScroll(dx: Int, dy: Int, view: NSView) {
+        // NSEvent has no scroll constructor; build a line-unit scroll CGEvent and wrap it (we deliver
+        // it to the view directly, never posting it to the system, so no accessibility grant needed).
+        guard let cg = CGEvent(
+            scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+            wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0),
+            let e = NSEvent(cgEvent: cg)
+        else { return }
+        view.scrollWheel(with: e)
+    }
+
+    private func postStroke(
+        _ s: MacVMKeyStroke, window: NSWindow, view: NSView, characters: String = ""
+    ) {
+        var flags: NSEvent.ModifierFlags = []
+        if s.command { flags.insert(.command) }
+        if s.shift { flags.insert(.shift) }
+        if s.option { flags.insert(.option) }
+        if s.control { flags.insert(.control) }
+        if s.function { flags.insert(.function) }
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            if let e = NSEvent.keyEvent(
+                with: type, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                isARepeat: false, keyCode: s.keyCode)
+            {
+                window.sendEvent(e)
+            }
+        }
+    }
+}
+
+extension NSEvent.EventType {
+    fileprivate var isMouseDown: Bool { self == .leftMouseDown || self == .rightMouseDown }
+}
+#endif
