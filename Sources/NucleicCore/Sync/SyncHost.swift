@@ -52,6 +52,13 @@ public actor SyncHost {
     /// The last glance pushed per device, so an unchanged aggregate doesn't burn APNS budget
     /// (nil = nothing pushed / ended).
     private var lastLiveActivity: [String: LiveActivitySnapshot] = [:]
+    /// Devices whose glance is currently *held* on the terminal "Done" summary: work finished while
+    /// the phone was away, so instead of dismissing the glance we keep the Activity alive showing the
+    /// finished sessions until the phone reports it foregrounded — the user opened the app and saw
+    /// them (UX_IOS §5.3), rather than the run dropping off the lock screen after a few seconds unseen.
+    /// The per-activity update token is deliberately *kept* while held — it's what dismisses the glance
+    /// once the app comes forward. Cleared when work resumes, on foreground, or when the activity ends.
+    private var heldDoneGlance: Set<String> = []
     /// When the last glance was pushed per device — the clock for the mid-turn churn refresh. A
     /// status change (attention-signature shift) pushes immediately regardless; between those, a
     /// churn-only change (diff totals ticking as the agent edits) only re-pushes once
