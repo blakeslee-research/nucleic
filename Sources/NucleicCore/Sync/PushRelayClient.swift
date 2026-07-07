@@ -175,10 +175,12 @@ public actor PushRelayClient {
     /// content-state is therefore visible to the relay/APNS, unlike the content-free wake tickle.
     /// Best-effort; the caller dedupes so an unchanged glance isn't re-sent.
     public func updateLiveActivity(
-        deviceID: String, token: String, topic: String? = nil, snapshot: LiveActivitySnapshot
+        deviceID: String, token: String, topic: String? = nil, snapshot: LiveActivitySnapshot,
+        alerting: Bool = false
     ) async {
         await sendLiveActivity(
-            deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot)
+            deviceID: deviceID, token: token, topic: topic, event: "update", snapshot: snapshot,
+            alerting: alerting)
     }
 
     /// Ask the relay to **start** a phone's Live Activity over APNs (iOS 17.2+ push-to-start) — used
@@ -226,6 +228,11 @@ public actor PushRelayClient {
         /// when nil, so update/end bodies stay byte-for-byte as before.
         let attributes: LiveActivityAttributes?
         let attributesType: String?
+        /// Set to "approval" on an `update` that should sound/vibrate through the glance (a new
+        /// approval landed while the phone was away) — the relay then attaches the alert that
+        /// replaces the separate wake tickle. A synthesized `Encodable` omits it when nil, so silent
+        /// updates (and every start/end) stay byte-for-byte as before.
+        let alert: String?
     }
 
     /// The phone's `ActivityAttributes` conformer name — the `attributes-type` a push-to-start push
@@ -234,14 +241,16 @@ public actor PushRelayClient {
 
     private func sendLiveActivity(
         deviceID: String, token: String, topic: String?, event: String,
-        snapshot: LiveActivitySnapshot?, attributes: LiveActivityAttributes? = nil
+        snapshot: LiveActivitySnapshot?, attributes: LiveActivityAttributes? = nil,
+        alerting: Bool = false
     ) async {
         let body = LiveActivityPushBody(
             deviceId: deviceID, token: token,
             topic: (topic?.isEmpty == false) ? topic : nil, env: config.apnsEnv,
             event: event, contentState: snapshot,
             attributes: attributes,
-            attributesType: attributes == nil ? nil : Self.attributesTypeName)
+            attributesType: attributes == nil ? nil : Self.attributesTypeName,
+            alert: alerting ? "approval" : nil)
         guard let data = try? JSONEncoder().encode(body) else { return }
         let ok = await authedPostData("/v1/push/liveActivity", body: data)
         if !ok {

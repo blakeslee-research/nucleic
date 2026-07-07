@@ -311,6 +311,9 @@ async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
         // the type name they must decode into on the phone.
         attributes?: unknown;
         attributesType?: string;
+        // Set on an `update` that should sound/vibrate through the glance (a new approval arrived
+        // while the phone was away) — the host sends this instead of a separate wake tickle.
+        alert?: string;
       }
     | null;
   if (!body?.deviceId || !body.token) return new Response("deviceId and token required", { status: 422 });
@@ -328,7 +331,10 @@ async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
     body.event === "start" && body.attributesType
       ? { type: body.attributesType, attributes: body.attributes ?? {} }
       : null;
-  const payload = liveActivityPayload(body.event ?? "update", body.contentState ?? null, Date.now(), start);
+  // An alerting update sounds/vibrates through the glance (replaces the wake tickle for a phone that
+  // already has a Live Activity); the payload builder ignores it for start/end.
+  const alerting = body.alert === "approval";
+  const payload = liveActivityPayload(body.event ?? "update", body.contentState ?? null, Date.now(), start, alerting);
   const result = await sendLiveActivityApns({ ...cfg, env: apsEnv, topic }, body.token, payload);
   logPush("liveActivity", body.deviceId, `${topic}.push-type.liveactivity`, apsEnv, result);
   return json(result, result.status === 200 ? 200 : 502);

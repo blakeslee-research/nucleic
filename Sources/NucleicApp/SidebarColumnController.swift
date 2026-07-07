@@ -14,6 +14,10 @@ import AppKit
 /// driving `isCollapsed` directly, which is honoured regardless of `canCollapse`.
 @MainActor
 final class SidebarColumnController {
+    /// Fixed sidebar width. Pinned as both the AppKit item's minimum and maximum thickness so
+    /// the divider can't be dragged to resize the column.
+    static let fixedWidth: CGFloat = 378
+
     private weak var item: NSSplitViewItem?
     private var resizeObserver: NSObjectProtocol?
 
@@ -38,6 +42,12 @@ final class SidebarColumnController {
         // …and undo any collapse that already slipped through (e.g. a layout pass that
         // narrowed the window before we pinned the item), so the column can never be stuck shut.
         if item.isCollapsed { item.isCollapsed = false }
+        // Pin the column to a single width. Equal minimum/maximum thickness makes AppKit refuse
+        // to move the divider, so the sidebar can't be resized by dragging. A high holding
+        // priority keeps the fixed width even as the window (and detail pane) resize.
+        if item.minimumThickness != Self.fixedWidth { item.minimumThickness = Self.fixedWidth }
+        if item.maximumThickness != Self.fixedWidth { item.maximumThickness = Self.fixedWidth }
+        item.holdingPriority = .defaultHigh + 1
     }
 
     var hasItem: Bool { item != nil }

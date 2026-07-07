@@ -43,8 +43,9 @@ struct TranscriptRow: View {
             InfoLine(icon: "play.circle", text: "Session started · \(modelLabel(model))", detail: cwd)
         case .usage(let usage):
             UsageRow(usage: usage)
-        case .rateLimit(let limit):
-            RateLimitRow(limit: limit)
+        case .rateLimit:
+            // Rate-limit notices are intentionally hidden from the transcript.
+            EmptyView()
         case .turnBoundary:
             TurnBoundaryRow()
         case .approval(let toolName):
