@@ -205,9 +205,16 @@ public actor MacVMEngine {
         let mac: String
         if bundle.isComplete {
             // Reuse an existing clone (idle-restart / relaunch): its identity + MAC persist on disk.
+            // This touches only the clone's own disk, so it's safe even while the base is busy.
             mac = (try? String(contentsOf: bundle.macAddressURL, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? Self.randomMAC()
         } else {
+            // Cutting a fresh clone READS the base disk — refuse while it's booted writable (a build/
+            // provisioning pass or a Recovery session), so the clone can't capture a torn state.
+            guard !baseIsBusy else {
+                throw MacVMError.baseBusy(
+                    "the base image is being provisioned or edited — retry once it's done")
+            }
             mac = try cloneBase(base, to: bundle)
         }
 
