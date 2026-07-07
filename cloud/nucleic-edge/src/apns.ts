@@ -163,15 +163,16 @@ function liveActivityAlert(kind: string): Record<string, unknown> {
  * flash: iOS shows that final glance until a future `dismissal-date`, so a completed run reads as
  * finished for a beat before it clears rather than vanishing the instant it ends.
  *
- * `alerting` makes an `update` sound/vibrate through the glance (a new approval arrived while the
- * phone was away) so the host can skip the redundant wake tickle. Only an `update` alerts — a
- * `start` brings a cold glance up (its tickle still fires) and an `end` never alerts. */
+ * `alert` (`"approval"` | `"input"`) makes an `update` sound/vibrate through the glance (a session
+ * newly needs the user while the phone was away) so the host can skip the redundant wake tickle /
+ * banner. Only an `update` alerts — a `start` brings a cold glance up (its tickle still fires) and an
+ * `end` never alerts. */
 export function liveActivityPayload(
   event: string,
   contentState: unknown | null,
   now = Date.now(),
   start: StartAttributes | null = null,
-  alerting = false,
+  alert: string | null = null,
 ): Record<string, unknown> {
   const ts = Math.floor(now / 1000);
   const kind = event === "end" ? "end" : event === "start" ? "start" : "update";
@@ -186,8 +187,8 @@ export function liveActivityPayload(
       aps["attributes-type"] = start.type;
       aps["attributes"] = start.attributes;
     }
-    // An alerting update carries the sound/haptic itself, replacing the separate approval push.
-    if (kind === "update" && alerting) aps["alert"] = liveActivityAlert();
+    // An alerting update carries the sound/haptic itself, replacing the separate push/banner.
+    if (kind === "update" && alert) aps["alert"] = liveActivityAlert(alert);
   }
   return { aps };
 }
