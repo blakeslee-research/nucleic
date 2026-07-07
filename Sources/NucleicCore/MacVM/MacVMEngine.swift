@@ -267,6 +267,7 @@ public actor MacVMEngine {
         guard let entry = live[name] else { return }
         live[name] = nil
         syncBackgroundActivity()
+        if entry.computerUse { Task { await surfaceHost?.detach(name: name) } }
         #if arch(arm64)
         if case .available(let client) = entry.agent {
             Task { await client.close() }
