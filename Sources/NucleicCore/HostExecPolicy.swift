@@ -84,6 +84,11 @@ public enum HostExecPolicy {
 
     /// Classify a `host_exec` command from its text alone.
     public static func classify(_ command: String) -> Decision {
+        // Absolute, and checked first: reading a `.env` secrets file is forbidden outright, ahead of
+        // every other consideration — so even `cat .env` piped through a genuine host tool, or a
+        // `.env` read hidden inside an otherwise-approvable command, is denied and never prompted.
+        if referencesDotenvFile(command) { return .secretFileBlocked }
+
         guard let summary = HostCommandSummary.summary(for: command) else { return .ambiguous }
         let programs = summary.invocations.map { $0.program.lowercased() }
         guard !programs.isEmpty else { return .ambiguous }
@@ -97,10 +102,41 @@ public enum HostExecPolicy {
             return .containerRunnable(program: offender)
         }
 
+        // No container toolchain either, but a recognized read-only inspection utility → allow it
+        // on the host (through the normal approval), rather than forcing it back to the container.
+        if let tool = programs.first(where: readOnlyPrograms.contains) {
+            return .readOnly(program: tool)
+        }
+
         // Nothing recognized either way — `make` (might invoke swift, might not), `bash -c "…"`,
         // a bare `./script.sh`. Can't prove it needs the host, so force a fresh human decision.
         return .ambiguous
     }
+
+    /// Whether the command text references a `.env` secrets file — the dotenv family (`.env`,
+    /// `.env.local`, `.env.production`, …), at any path (`.env`, `./config/.env`, `/app/.env`).
+    /// Detection is a deterministic scan of the raw command for a `.env` filename token: a `.env`
+    /// that starts a filename (preceded by start-of-string, whitespace, `/`, a quote, `=`, or a
+    /// shell operator) and isn't part of a longer name — so `cat .env`, `grep X ./config/.env`, and
+    /// `head /app/.env.local` all match, while `.environment`, `.envrc`, and `foo.env` (basenames
+    /// that merely contain the letters) do not.
+    ///
+    /// This is a deterministic guardrail, not a sandbox: an obfuscated read (variable expansion,
+    /// `$(…)`, base64, a copy-then-read) can still slip past, exactly like every other text-level
+    /// check on this gate. It reliably stops the direct, common forms of reading a `.env`.
+    static func referencesDotenvFile(_ command: String) -> Bool {
+        guard let regex = dotenvReference else { return false }
+        let range = NSRange(command.startIndex..., in: command)
+        return regex.firstMatch(in: command, range: range) != nil
+    }
+
+    /// Matches a `.env` filename token: `\.env` not preceded by a name char (so it's the *start* of
+    /// a hidden filename, not the `.env` tail of `foo.env`) and not followed by a name char other
+    /// than `.` (so `.env` and `.env.local` match but `.environment`/`.envrc` don't). Case-
+    /// insensitive to also catch `.ENV`. A nil regex (never, for this static pattern) fails open.
+    private static let dotenvReference = try? NSRegularExpression(
+        pattern: "(?<![A-Za-z0-9_.\\-])\\.env(?![A-Za-z0-9_\\-])",
+        options: [.caseInsensitive])
 
     /// The denial returned when a clearly-container-runnable command is attempted on the host.
     public static func containerRunnableDenial(program: String) -> String {
