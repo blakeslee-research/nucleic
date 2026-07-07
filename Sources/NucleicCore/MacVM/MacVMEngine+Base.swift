@@ -356,20 +356,23 @@ extension MacVMEngine {
                 accountProvisioned = await firstBootProvisionAccount(config: config, mac: installMAC)
             }
 
-            // Record the installed guest macOS version so the app can display it and validate host
-            // compatibility on reload.
-            let meta: [String: Any] = [
-                "installed": true, "provisioned": false,
-                "accountProvisioned": accountProvisioned,
-                "osVersion": guestVersion, "buildVersion": restoreImage.buildVersion,
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: meta) {
-                try? data.write(to: tmpBundle.metadataURL)
-            }
-            // Publish.
+            // Record the installed guest macOS version + account state, then publish the base FIRST
+            // (so a later provisioning failure can't discard the multi-GB install) and provision it
+            // in place afterwards.
+            let installedStatus = MacVMBaseStatus(
+                installed: true, accountProvisioned: accountProvisioned,
+                osVersion: guestVersion, buildVersion: restoreImage.buildVersion)
+            writeBaseStatus(tmpBundle, installedStatus)
             try? fm.removeItem(at: builtBaseDir)
             try fm.moveItem(at: tmpBundle.root, to: builtBaseDir)
-            baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
+
+            if accountProvisioned {
+                provisionTarget = (MacVMBundle(root: builtBaseDir), installedStatus)
+            } else {
+                // ≤26 / first-boot-failed: no SSH-reachable account yet, so provisioning can't run.
+                // Leave the installed base for the manual Setup-Assistant path (docs/MACOS_VM.md §4.2).
+                baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
+            }
         } catch {
             try? fm.removeItem(at: tmpBundle.root)
             baseProgress = nil
