@@ -74,6 +74,15 @@ extension MacVMEngine {
         return status
     }
 
+    /// Filesystem path of the current (complete) base bundle — the prebuilt one if configured, else
+    /// the engine-built base — or `nil` when none exists. The Recovery helper builds a VZ config from
+    /// it (via ``makeConfiguration``) to boot the base into recoveryOS for the one-time `csrutil disable`.
+    public func baseBundleRootPath() -> String? {
+        let bundle = MacVMSettings.basePrebuiltPath.map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
+            ?? MacVMBundle(root: builtBaseDir)
+        return bundle.isComplete ? bundle.root.path : nil
+    }
+
     /// Read the base's provisioning status from `bundle.json` (all-false when absent/unreadable).
     func readBaseStatus(_ bundle: MacVMBundle) -> MacVMBaseStatus {
         guard let data = try? Data(contentsOf: bundle.metadataURL),
