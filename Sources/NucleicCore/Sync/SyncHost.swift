@@ -284,6 +284,17 @@ public actor SyncHost {
                 // Nothing running or waiting → end the glance, but only once.
                 guard lastLiveActivity[deviceID] != nil else { continue }
                 lastLiveActivity[deviceID] = nil
+                lastLiveActivityPushAt[deviceID] = nil
+                // The activity is ending (after any "Done" linger), so its per-activity update token
+                // dies with it. Evict it and clear the push-started marker here — otherwise a phone
+                // that's away when work goes idle never sends `endLiveActivity`, the stale token
+                // lingers, and every later run's push-to-start is wedged by the `liveActivityTokens
+                // [deviceID] == nil` guard: the host would keep pushing updates to a dead activity
+                // instead of bringing up a fresh glance. A still-connected phone re-registers on its
+                // next self-create, so evicting here is safe. (This mirrors the phone-initiated
+                // `endLiveActivity(deviceID:)`, which the away phone can't send for us.)
+                liveActivityTokens[deviceID] = nil
+                pushStarted.remove(deviceID)
                 await pushRelay.endLiveActivity(
                     deviceID: deviceID, token: token, topic: topic, done: doneGlance)
             }
