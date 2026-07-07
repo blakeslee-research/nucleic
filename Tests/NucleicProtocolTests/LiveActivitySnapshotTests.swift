@@ -11,13 +11,15 @@ import Testing
     private func summary(
         _ id: String, status: SessionStatus, disposition: TurnDisposition? = nil,
         backend: BackendID = .claudeCode, title: String = "T", project: String = "ProjA",
-        approvals: Int = 0, firstApprovalID: String? = nil, firstApprovalIsHighRisk: Bool? = nil,
+        approvals: Int = 0, questions: Int? = nil,
+        firstApprovalID: String? = nil, firstApprovalIsHighRisk: Bool? = nil,
         diff: DiffStat? = nil, updated: TimeInterval = 1_700_000_000
     ) -> SessionSummary {
         SessionSummary(
             sessionID: SessionID(rawValue: id), projectID: "p1", projectName: project,
             backend: backend, status: status, disposition: disposition, title: title,
             branch: "b", lastSeq: 1, diffStat: diff, pendingApprovalCount: approvals,
+            pendingQuestionCount: questions,
             firstApprovalID: firstApprovalID.map(ApprovalID.init(rawValue:)),
             firstApprovalIsHighRisk: firstApprovalIsHighRisk,
             updatedAt: Date(timeIntervalSince1970: updated))
