@@ -191,7 +191,7 @@ extension MacVMEngine {
     }
 
     /// Reconstruct the Mac platform from a bundle's persisted identity + this bundle's aux storage.
-    private func loadMacPlatform(bundle: MacVMBundle) throws -> VZMacPlatformConfiguration {
+    nonisolated private static func loadMacPlatform(bundle: MacVMBundle) throws -> VZMacPlatformConfiguration {
         let platform = VZMacPlatformConfiguration()
         platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: bundle.auxiliaryStorageURL)
 
