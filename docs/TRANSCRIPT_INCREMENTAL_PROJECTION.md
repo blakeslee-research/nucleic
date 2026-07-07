@@ -1,6 +1,26 @@
 # Incremental Transcript Projection (iOS)
 
-Status: **planned** — not yet implemented. This is the build spec.
+Status: **implemented.** `IncrementalTranscriptProjection`
+(`ios/NucleicRemote/NucleicRemote/Views/Transcript/IncrementalTranscriptProjection.swift`)
+replaces `ProjectionCache` in `TranscriptList`; `TranscriptProjection.buildSegment` is the
+segment-aware fold. The equivalence safety net lives in
+`Tests/NucleicRemoteProjectionTests` (a `NucleicRemoteProjection` SwiftPM target compiles the
+projection sources host-side, since the Xcode project has no test target) — run with
+`swift test --filter NucleicRemoteProjectionTests`.
+
+Two implementation findings that refined the spec (see the code for detail):
+
+- **Lock `released` notes are NOT within-turn** — they land when the file lands in the parent,
+  potentially many turns after the edit (AppStore's release-on-land reconcile). A finite lag `L`
+  can't absorb that, so cross-seam folding is handled *exactly* instead: sealed edit-class calls
+  stay reachable through a registry (`PriorEdit`), and a late note patches the sealed card just
+  where a whole-stream fold would put it.
+- **"Superseded by a later item" is not a safe seal rule for messages** — Claude's whole-message
+  decode re-emits a messageID's authoritative non-partial text *after* that message's tool items.
+  Sealing instead uses an exact id-interval check over the current stream plus closure fences
+  (result arrived / next message started in scope / turn completed), and any premise violation —
+  a tail event referencing a sealed id — is detected and answered with a full refold, so
+  correctness never rests on decoder behavior.
 
 ## Problem
 

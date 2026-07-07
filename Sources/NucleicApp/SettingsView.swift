@@ -75,6 +75,7 @@ struct SettingsView: View {
         case .notifications: NotificationSettingsTab()
         case .chats: ChatSettingsTab()
         case .agents: AgentsSettingsTab()
+        case .usage: UsageSettingsTab()
         case .intelligence: IntelligenceSettingsTab()
         case .sandbox: SandboxSettingsTab()
         case .virtualMachines: MacVMSettingsTab()
@@ -99,6 +100,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case control = 8
     case git = 9
     case orbital = 10
+    case usage = 11
 
     var id: Int { rawValue }
 
@@ -115,6 +117,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .control: "Control"
         case .git: "Git"
         case .orbital: "Orbital"
+        case .usage: "Usage"
         }
     }
 
@@ -131,6 +134,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
         case .orbital: "network"
+        case .usage: "gauge.with.dots.needle.67percent"
         }
     }
 }
@@ -157,7 +161,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
     var panes: [SettingsPane] {
         switch self {
         case .interface: [.general, .appearance, .notifications, .chats]
-        case .agents: [.agents, .intelligence]
+        case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines, .control]
         case .connectivity: [.git, .orbital]
         }
@@ -468,6 +472,11 @@ private struct MacVMSettingsTab: View {
                         + "Mac builds without colliding on the shared host. Heavy: several GB of RAM "
                         + "per VM, plus a one-time base-image install.")
                         .settingsCaption()
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "internaldrive.fill").foregroundStyle(.orange)
+                        Text("Keep at least **64 GB** of free disk space before enabling. The golden base image, its downloaded restore image, and each per-session VM disk add up fast — running low can stall builds or corrupt a VM mid-run.")
+                            .font(.caption)
+                    }
                 }
                 Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
                     .disabled(!serviceEnabled || !supported)
@@ -1223,6 +1232,27 @@ private struct AgentsSettingsTab: View {
                 if isOn { enabled.insert(provider) } else { enabled.remove(provider) }
                 store.setEnabledStatusProviders(enabled)
             })
+    }
+}
+
+/// Usage: the subscription-limit gauges from the home dashboard, gathered into Settings so
+/// they're checkable without leaving the panel. Claude is live — the same `QuotaCard` the home
+/// view shows, reading `AppStore.subscriptionUsage`. Codex is a placeholder (`CodexUsageCard`)
+/// until its usage backend is wired up. Not a `Form`: the pane shows the dashboard cards
+/// verbatim so the two views stay identical.
+private struct UsageSettingsTab: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("The same account-wide subscription limits shown on the home dashboard.")
+                    .settingsCaption()
+
+                QuotaCard(title: "Claude")
+                CodexUsageCard()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
     }
 }
 

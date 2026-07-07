@@ -160,6 +160,21 @@ let package = Package(
         // `ssh` a command in, and stream stdout (the `mac_vm_exec` agent path); `NUCLEIC_MACVM_BUILD_BASE=1`
         // runs the one-time macOS install instead. Run signed with signing/spike.entitlements; not shipped.
         .executableTarget(name: "macvm-spike", dependencies: ["NucleicCore"]),
+        // The iPhone app's transcript projection (pure Foundation + NucleicProtocol model
+        // folding), compiled here as a host-testable library. The iOS app target compiles these
+        // same sources directly via its file-system-synchronized group; this target exists so the
+        // incremental projector's prefix-equivalence suite (a required safety net —
+        // docs/TRANSCRIPT_INCREMENTAL_PROJECTION.md) runs under plain `swift test`, where the
+        // Xcode project has no test target. `sources` is an explicit allowlist: the folder's
+        // other files are SwiftUI views this library must not build.
+        .target(
+            name: "NucleicRemoteProjection",
+            dependencies: ["NucleicProtocol"],
+            path: "ios/NucleicRemote/NucleicRemote/Views/Transcript",
+            sources: ["TranscriptProjection.swift", "IncrementalTranscriptProjection.swift"]),
+        .testTarget(
+            name: "NucleicRemoteProjectionTests",
+            dependencies: ["NucleicRemoteProjection", "NucleicProtocol"]),
         .testTarget(
             name: "NucleicProtocolTests",
             dependencies: ["NucleicProtocol"]
