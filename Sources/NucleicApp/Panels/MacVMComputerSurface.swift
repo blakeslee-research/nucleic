@@ -40,9 +40,12 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         view.capturesSystemKeys = true
 
         // Off-screen host window: ordered-in (so the view's Metal layer renders) but positioned far
-        // off any display, and never made key (so it never steals focus). If a future macOS ever
-        // refuses to render an off-screen window, host this view in the VM monitor instead.
-        let window = NSWindow(
+        // off any display, and not made key by default (so it never steals focus). It CAN become key
+        // on demand (`KeyableWindow` overrides `canBecomeKey`) — the base-build bootstrap needs that,
+        // because VZVirtualMachineView only forwards keyboard to the guest from a key window, and a
+        // plain `.borderless` window can never become key. If a future macOS ever refuses to render an
+        // off-screen window, host this view in the VM monitor instead.
+        let window = KeyableWindow(
             contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = view
         window.isReleasedWhenClosed = false
