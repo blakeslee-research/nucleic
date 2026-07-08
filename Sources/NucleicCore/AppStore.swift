@@ -3010,6 +3010,14 @@ public final class AppStore: ConflictArbiter {
             .map(ConflictDetector.normalize).filter { !$0.isEmpty }
         guard !candidateFiles.isEmpty else { return ArbitrationOutcome(.noConflict) }  // nothing predicted to lock yet
 
+        // Remember which edit is acquiring these paths so the lock-lifecycle notes the LockManager
+        // emits (keyed only by session + path) can be attributed back to that edit — and thus nest
+        // in the subagent's card when the edit belongs to one. Only the real edit gate carries a
+        // tool-use id; the pre-edit `check_conflict` probe passes nil and leaves the map untouched.
+        if let toolUseID, !toolUseID.isEmpty {
+            for path in candidateFiles { editToolUseByPath[sessionID, default: [:]][path] = toolUseID }
+        }
+
         let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
         if willWait {
             sessionsWaitingForAccess.insert(sessionID)
