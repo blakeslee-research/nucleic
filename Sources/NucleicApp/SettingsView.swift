@@ -527,6 +527,16 @@ private struct MacVMSettingsTab: View {
                         LearnMoreLink("Set up AX-based computer use", url: SupportURL.macVMAXAgent)
                     }
                 }
+
+                DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
+                    Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
+                        .disabled(!serviceEnabled || !supported)
+                    Text("Automatically opens the live guest-screen monitor for every macOS VM the "
+                        + "instant it boots — whatever launched it. Normally the monitor is opened on "
+                        + "demand (the Control panel's \"Observe\"); this forces it always-on. Useful "
+                        + "for Nucleic developers, or anyone diagnosing a VM that won't behave.")
+                        .settingsCaption()
+                }
             }
 
             Section("Base image") {
