@@ -28,7 +28,7 @@ extension MacVMEngine {
     ///
     /// Routing (docs/MACOS_VM.md §12) — every path is network-free:
     ///   1. `ax_*` semantic actions → the **native in-guest agent** over vsock (needs the AX TCC
-    ///      grants, i.e. SIP). No host equivalent.
+    ///      grants, written automatically during the base build). No host equivalent.
     ///   2. all **pixel** actions → the **host-side surface** (VZVirtualMachineView framebuffer capture
     ///      + synthesized HID) when the VM has one — the default, SIP-free path. `launch_app` has no
     ///      HID analogue, so it uses the agent's vsock exec `open -a` (which needs no TCC either).
