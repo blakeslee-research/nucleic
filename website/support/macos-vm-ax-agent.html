@@ -208,7 +208,7 @@
         </tr>
         <tr>
           <td>Semantic AX<br>(this guide)</td>
-          <td>An in-guest agent (<code>NucleicVMAgent</code>) exposes the guest's <strong>accessibility tree</strong> — every control's role, title, value, and frame — so an agent can act on an element <em>by identity</em>. It also captures screenshots from inside the guest, which keeps working when the host-side framebuffer is blank. This is the only path that needs the guest to grant permissions.</td>
+          <td>An in-guest agent (<code>NucleicVMAgent</code>) exposes the guest's <strong>accessibility tree</strong> — every control's role, title, value, and frame — so an agent can act on an element <em>by identity</em>. It also captures screenshots from inside the guest. This is the only path that needs the guest to grant permissions, which provisioning handles automatically on macOS&nbsp;27.</td>
         </tr>
       </tbody>
     </table>
