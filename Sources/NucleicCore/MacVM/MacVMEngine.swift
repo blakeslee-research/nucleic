@@ -498,6 +498,14 @@ public actor MacVMEngine {
         return await surfaceHost?.cursorPosition(name: name)
     }
 
+    /// Show/hide the operator-assist viewer for a computer-use VM: bring its live, interactive
+    /// `VZVirtualMachineView` on-screen so the user can drive the guest by hand (`mac_vm_request_operator`),
+    /// or send it back off-screen. No-op without a computer-use surface for `name`.
+    func presentOperatorAssist(name: String, visible: Bool) async {
+        guard hasComputerSurface(name) else { return }
+        await surfaceHost?.presentOperatorAssist(name: name, visible: visible)
+    }
+
     /// Current GUI framebuffer of the named guest as a base64 JPEG, for the live **VM monitor** panel.
     /// Reuses the computer-use `screenshot` path — the native in-guest agent's ScreenCaptureKit capture
     /// when present, else SSH `screencapture` in the console user's Aqua session — but with no lifecycle
