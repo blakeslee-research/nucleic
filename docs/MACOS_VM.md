@@ -235,13 +235,12 @@ order (`resolveRestoreImage`):
 
 **The hard constraint: host ≥ guest.** A macOS *N* guest requires a macOS *N*-or-newer **host** — the
 set of runnable guests is gated by the host's installed `Virtualization` framework
-(`VZMacHardwareModel.isSupported`). So:
+(`VZMacHardwareModel.isSupported`). Because the only supported guest is **macOS 27**, that makes
+**macOS 27 the minimum and only supported host**:
 
 | Host | Guests it can install/run | macOS 27 guest? |
 | --- | --- | --- |
-| macOS ≤ 25 | up to the host's own version | no |
-| macOS 26 | 12 … 26 | **no** — a 26 host can't install 27 (a guest can't be newer than the host; Apple has also confirmed a specific 26.6↔27-IPSW `VZMacOSInstaller` incompatibility) |
-| **macOS 27** | 12 … **27** | **yes** — the minimum host for a 27 guest |
+| **macOS 27** | **27** (the supported guest) | **yes** — the minimum host for a 27 guest |
 
 `latestSupported` is host-capped and always network-fetched, so on a macOS 27 host it returns a 27
 image and the filename-keyed cache picks it up automatically. When the host is too old for a requested
