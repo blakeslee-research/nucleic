@@ -201,6 +201,22 @@ extension MacVMEngine {
     /// objects — no engine-actor state — so both the actor and the main-actor GUI window (the Recovery
     /// helper) can build a config from the same code without crossing isolation.
     public nonisolated static func makeConfiguration(
+        bundle: MacVMBundle, os: GuestOS = .macOS, cpus: Int, memoryGiB: Int, mac: String,
+        mounts: [MacVMSpec.Mount]
+    ) throws -> VZVirtualMachineConfiguration {
+        switch os {
+        case .macOS:
+            return try makeMacConfiguration(
+                bundle: bundle, cpus: cpus, memoryGiB: memoryGiB, mac: mac, mounts: mounts)
+        case .linux:
+            return try makeLinuxConfiguration(
+                bundle: bundle, cpus: cpus, memoryGiB: memoryGiB, mac: mac, mounts: mounts)
+        }
+    }
+
+    /// Assemble the config for a **macOS** guest (the original ``makeConfiguration`` body): the Mac
+    /// platform + `VZMacOSBootLoader` + `VZMac*` graphics/keyboard/trackpad.
+    public nonisolated static func makeMacConfiguration(
         bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount]
     ) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
