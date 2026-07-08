@@ -38,7 +38,7 @@
 # (useful for a throwaway build, or to pin the VM tree somewhere other than $HOME).
 #
 # Usage
-#   SCRATCH_ARGS="$(scripts/lib/build-scratch.sh)"     # "" or "--scratch-path /…/<hash>"
+#   SCRATCH_ARGS="$(bash scripts/lib/build-scratch.sh)" # "" or "--scratch-path /…/<hash>"
 #   swift build $SCRATCH_ARGS ...                       # leave $SCRATCH_ARGS UNQUOTED
 #   swift build $SCRATCH_ARGS --show-bin-path           # …and pass it to --show-bin-path too
 #
