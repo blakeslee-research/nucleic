@@ -156,7 +156,7 @@ ios-release: ios-release-beta
 
 ## test: run the test suite
 test:
-	swift test $(BUILDSYS)
+	swift test $(SCRATCH) $(BUILDSYS)
 
 ## clean: remove build products
 clean:
