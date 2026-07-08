@@ -13,6 +13,10 @@ import NucleicCore
 /// it shows a status placeholder rather than a stale image.
 struct VMMonitorPanel: View {
     let session: Session?
+    /// When set, the monitor tracks this exact VM by name instead of the open chat's guest. Used by the
+    /// floating guest-display windows the "Always open VM guest display" setting opens, which target a
+    /// specific running VM regardless of which chat (if any) is in the foreground.
+    var explicitVMName: String? = nil
     @Environment(AppStore.self) private var store
 
     @State private var frame: NSImage?
