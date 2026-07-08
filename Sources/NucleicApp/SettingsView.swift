@@ -504,12 +504,12 @@ private struct MacVMSettingsTab: View {
                         + "**host-side**: no in-guest setup, no permissions, works on any base.")
                         .settingsCaption()
                     LearnMoreLink(url: SupportURL.macVMComputerUse)
-                    Toggle("Semantic AX agent (advanced — needs SIP disabled once)", isOn: $axAgentEnabled)
+                    Toggle("Semantic AX agent (advanced — by-identity control)", isOn: $axAgentEnabled)
                         .disabled(!serviceEnabled || !supported)
                     if axAgentEnabled {
                         Text("Adds the in-guest agent for **semantic** control — act on a UI element by "
-                            + "identity, and drive app windows on a macOS 26 guest. Needs a one-time SIP "
-                            + "step after building the base (below).")
+                            + "identity rather than screen coordinates. The required grants are written "
+                            + "automatically while the base image builds; no extra setup.")
                             .settingsCaption()
                         LearnMoreLink("Set up AX-based computer use", url: SupportURL.macVMAXAgent)
                     }
