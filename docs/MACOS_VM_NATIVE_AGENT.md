@@ -48,15 +48,13 @@ Three concrete wins, not just tidiness:
    `AXValue`). This is how professional macOS UI automation works, and it's dramatically more reliable
    than pixel targeting.
 
-2. **The Accessibility tree is framebuffer-independent** — the headline finding (§9). The confirmed
-   macOS 26 (Tahoe) VZ bug ([trycua/cua #912](https://github.com/trycua/cua/issues/912)) blanks the
-   *rendered framebuffer* (windows have no backing store), which kills `screencapture`,
-   ScreenCaptureKit, and VNC alike. But the AX tree is vended by AppKit from the app's *semantic* view
-   model, in-process, independent of compositing — so an AX-driven agent can still observe and drive
-   app UIs on a Tahoe guest **when screenshots come back blank**. The bug's own reporters confirm this:
-   [#870](https://github.com/trycua/cua/issues/870) notes the accessibility tree works for verifying UI
-   state and that click/type work while screenshots are blank. AX control is the workaround for the very
-   bug that pushed us toward a Sequoia guest.
+2. **The Accessibility tree is framebuffer-independent** — a robustness property of AX (§9). The AX
+   tree is vended by AppKit from the app's *semantic* view model, in-process, independent of
+   compositing and of any pixel readback — so an AX-driven agent observes and drives app UIs from the
+   app's own state rather than from a captured image. This makes control robust even when a *capture*
+   API returns nothing useful (a compositor hiccup, an off-screen or occluded window), and it's what
+   lets you inspect an app's live AX tree when debugging. It's fundamentally more reliable than
+   guessing coordinates off a screenshot.
 
 3. **vsock, not SSH.** No NAT/DHCP/lease-parsing, no SSH keys, no `launchctl asuser` gymnastics, no
    macOS incoming-connection prompts — a VM device channel handled by `Virtualization.framework`
@@ -65,9 +63,7 @@ Three concrete wins, not just tidiness:
 
 **What it does *not* solve (honesty):** TCC is still required — the agent needs **Accessibility** and
 **Screen Recording** grants (§8); an active **Aqua/GUI session** is still required (AX, SCK and CGEvent
-all need WindowServer), so auto-login and a per-user **LaunchAgent** stay; and **screenshots are still
-blank on a Tahoe framebuffer bug** (SCK can't fix a compositor defect — but AX *control* still works, so
-you drive by AX and accept blank pixels on Tahoe).
+all need WindowServer), so auto-login and a per-user **LaunchAgent** stay.
 
 ---
 
