@@ -397,9 +397,12 @@ extension MacVMEngine {
             throw MacVMError.installFailed(String(describing: error) + hint)
         }
 
-        // The install + account are published; now provision the toolchain + native agent over SSH.
+        // The clean install is published; now create the account (declarative first boot) and provision
+        // the toolchain + native agent — all host-side (HID bootstrap) + VirtioFS, no network.
         if let target = provisionTarget {
-            try await provisionAndFinalize(bundle: target.bundle, base: target.status)
+            try await provisionAndFinalize(
+                bundle: target.bundle, base: target.status,
+                declarativeFirstBoot: target.declarativeFirstBoot)
         }
     }
 
