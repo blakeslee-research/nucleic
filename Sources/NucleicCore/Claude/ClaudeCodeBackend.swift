@@ -1005,7 +1005,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: HostExecPolicy.missingReasonMessage())
         }
 
-        if !macVMExecSessionGranted {
+        // Auto mode waves every macOS-VM command through: the VM is isolated and disposable and can't
+        // reach the shared host, so there's nothing a per-command prompt would protect.
+        if !autoApprove, !macVMExecSessionGranted {
             let request = ApprovalRequest(
                 id: .generate(),
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"),
