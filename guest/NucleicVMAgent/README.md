@@ -24,7 +24,7 @@ NUCLEIC_VMAGENT_SIGN_IDENTITY="Developer ID Application: …" ../../scripts/buil
 
 # Stage dist/* next to scripts/provision-macos-guest.sh inside the guest and run the provisioner —
 # Phase 7d installs the app, the LaunchAgent, and the three TCC grants (Accessibility, PostEvent,
-# ScreenCapture; needs SIP off, same as the rest of Phase 7).
+# ScreenCapture). On the supported macOS 27 build these grants are written automatically.
 ```
 
 The host side (`MacVMAgentClient` in `Sources/NucleicCore/MacVM/`) probes the agent with a vsock
