@@ -481,6 +481,9 @@ private struct MacVMSettingsTab: View {
     @State private var buildError: String?
     @State private var building = false
     @State private var recoveryBooting = false
+    @State private var deleting = false
+    /// Drives the "Delete base image" destructive confirmation dialog.
+    @State private var confirmingBaseDelete = false
     /// Whether the "Advanced" restore-source overrides are expanded. Driven open by picking the
     /// "Custom" base-version option (or by finding a manual override already stored on appearance).
     @State private var advancedExpanded = false
@@ -556,7 +559,8 @@ private struct MacVMSettingsTab: View {
                             buildStageRow(
                                 phase,
                                 active: phase == baseProgress.phase && phase != .ready,
-                                fraction: baseProgress.fraction)
+                                fraction: baseProgress.fraction,
+                                detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                         }
                     }
                 } else {
@@ -569,10 +573,20 @@ private struct MacVMSettingsTab: View {
                             systemImage: "square.and.arrow.down.on.square")
                             .padding(.vertical, 4)
                     }
-                    .disabled(!supported || building)
+                    .disabled(!supported || building || deleting)
                     LearnMoreLink("How base-image builds work", url: SupportURL.macVMBaseImage)
                     if let baseStatus, baseStatus.installed {
                         baseStatusView(baseStatus)
+                        Button(role: .destructive) {
+                            confirmingBaseDelete = true
+                        } label: {
+                            Label("Delete base image…", systemImage: "trash")
+                        }
+                        .disabled(!supported || building || deleting)
+                        Text("Removes the installed base so the next build reinstalls macOS from "
+                            + "scratch — unlike Rebuild, which only re-runs provisioning on the existing "
+                            + "install. Re-downloads the ~14 GB restore image.")
+                            .settingsCaption()
                     }
                 }
                 if let buildError {
@@ -613,6 +627,19 @@ private struct MacVMSettingsTab: View {
                 }
             }
             .disabled(!supported)
+            .confirmationDialog(
+                "Delete the installed base image?", isPresented: $confirmingBaseDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Delete & rebuild from scratch", role: .destructive) {
+                    Task { await deleteBaseImage() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This removes the installed macOS base and the cached restore image. The next "
+                    + "build downloads macOS again and reinstalls it from scratch — a lengthy, one-time "
+                    + "operation. Running sessions and any prebuilt base you configured are unaffected.")
+            }
 
             Section("Per-session VM resources") {
                 Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
@@ -776,6 +803,21 @@ private struct MacVMSettingsTab: View {
         }
     }
 
+    /// Delete the installed base (and cached restore image) so the next build reinstalls macOS from
+    /// scratch. Refreshes status immediately so the panel flips back to "Build base image".
+    private func deleteBaseImage() async {
+        deleting = true
+        buildError = nil
+        defer { deleting = false }
+        do {
+            try await store.deleteMacVMBaseImage(includingRestoreImages: true)
+            baseStatus = await store.macVMBaseStatus()
+            baseOSVersion = await store.macVMBaseOSVersion()
+        } catch {
+            buildError = "\(error)"
+        }
+    }
+
     /// Boot the golden base into recoveryOS in an interactive window so the operator can
     /// `csrutil disable` — the lone computer-use step that can't be scripted over SSH.
     private func bootRecovery() async {
@@ -832,7 +874,7 @@ private struct MacVMSettingsTab: View {
     /// the stage in progress.
     @ViewBuilder
     private func buildStageRow(
-        _ phase: MacVMBaseProgress.Phase, active: Bool, fraction: Double?
+        _ phase: MacVMBaseProgress.Phase, active: Bool, fraction: Double?, detail: String? = nil
     ) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: active ? "circle.fill" : "checkmark.circle.fill")
@@ -850,6 +892,13 @@ private struct MacVMSettingsTab: View {
                         ProgressView(value: fraction).progressViewStyle(.linear)
                     } else {
                         ProgressView().progressViewStyle(.linear)
+                    }
+                    if let detail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .textSelection(.enabled)
                     }
                 }
             }

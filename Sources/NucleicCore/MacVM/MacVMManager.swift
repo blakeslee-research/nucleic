@@ -183,6 +183,13 @@ public actor MacVMManager {
         try await engine.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
     }
 
+    /// Delete the built base image so the next ``buildBaseImage`` reinstalls macOS from scratch.
+    /// `includingRestoreImages` also clears the cached `.ipsw` (forces a fresh download). Throws while
+    /// the base is busy (building / Recovery).
+    public func deleteBaseImage(includingRestoreImages: Bool) async throws {
+        try await engine.deleteBaseImage(includingRestoreImages: includingRestoreImages)
+    }
+
     /// On launch, reconcile on-disk clone bundles — keep only the active sessions' clones (daemonless,
     /// so this is on-disk GC).
     public func reconcile(activeSessions: [SessionID]) async {

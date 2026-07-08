@@ -168,10 +168,16 @@ public struct MacVMBaseProgress: Sendable, Equatable {
     /// 0…1 within the current phase when known (install/download report a fraction); `nil` for the
     /// indeterminate provisioning phase.
     public let fraction: Double?
+    /// A live sub-step for the indeterminate provisioning phases — the tail of the guest's
+    /// `provision.log` (e.g. "▸ [4/8] Installing Homebrew + dev tools …") so the (long, fraction-less)
+    /// toolchain install shows real progress instead of a frozen spinner. `nil` when there's nothing
+    /// finer to report.
+    public let detail: String?
 
-    public init(phase: Phase, fraction: Double? = nil) {
+    public init(phase: Phase, fraction: Double? = nil, detail: String? = nil) {
         self.phase = phase
         self.fraction = fraction
+        self.detail = detail
     }
 
     public var label: String {
