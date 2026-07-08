@@ -24,6 +24,19 @@ public protocol MacVMSurfaceHost: AnyObject, Sendable {
     func send(name: String, _ input: MacVMSurfaceInput) async
     /// The host-tracked pointer position (we synthesize the moves, so we know it), for `cursor_position`.
     func cursorPosition(name: String) async -> Point?
+    /// Give (`focused: true`) or release (`false`) key-window focus for `name`'s surface, so
+    /// `VZVirtualMachineView` forwards synthesized **keyboard** to the guest — VZ routes keys only when
+    /// its window is the *key* window, and mouse-only injection doesn't need it. The window is
+    /// off-screen, so nothing appears, but the app's active window loses key while focus is held. Used
+    /// by the one-time base-build HID bootstrap (which types a command into the guest's Terminal);
+    /// per-session computer-use VMs never call it. Default: no-op.
+    func setKeyboardFocus(name: String, focused: Bool) async
+}
+
+extension MacVMSurfaceHost {
+    /// Surfaces that don't need explicit key management (e.g. the `macvm-spike` harness, whose lone
+    /// window becomes key on its own) inherit a no-op.
+    public func setKeyboardFocus(name: String, focused: Bool) async {}
 }
 
 /// A guest-space point (1920×1200 framebuffer coordinates).
