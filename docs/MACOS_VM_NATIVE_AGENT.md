@@ -22,11 +22,10 @@ SwiftPM package, macOS 14 floor — vsock listener, all §4 ops), the host side 
 the `VZVirtioSocketDevice` config + the ping-probe/fallback routing in `MacVMEngine+ComputerAgent`),
 the extended `mac_vm_computer` tool surface (`ax_*` actions + `ref`/`value`), the app-bundle build
 (`scripts/build-vm-agent.sh`), and provisioning Phase 7d (`scripts/provision-macos-guest.sh`). The
-empirical claims to validate on a real guest (guest-side vsock `listen`, and AX/CGEvent behaviour
-under the Tahoe framebuffer bug) are called out in §9 and §10 — until then the SSH path remains the
-proven default and the agent is strictly additive. Companion to [MACOS_VM](MACOS_VM.md) (which this
-augments) and [VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) (Nucleic's existing vsock work for the
-Linux container).
+empirical claims to validate on a real guest (guest-side vsock `listen`, and AX/CGEvent behaviour) are
+called out in §9 and §10 — until then the SSH path remains the proven default and the agent is
+strictly additive. Companion to [MACOS_VM](MACOS_VM.md) (which this augments) and
+[VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) (Nucleic's existing vsock work for the Linux container).
 
 ---
 
