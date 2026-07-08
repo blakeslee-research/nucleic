@@ -538,11 +538,11 @@ private struct MacVMSettingsTab: View {
                             systemImage: "square.and.arrow.down.on.square")
                     }
                     .disabled(!supported || building)
-                    Text("One click: downloads + installs macOS (~14 GB), creates the agent account "
-                        + "(macOS 27), and installs the dev toolchain (Xcode, node, python) — plus the "
-                        + "in-guest agent when computer use is on. See docs/MACOS_VM.md. Or point at a "
-                        + "prebuilt bundle below.")
+                    Text("One click: downloads + installs macOS (~14 GB), creates the agent account, "
+                        + "and installs the dev toolchain (Xcode, node, python) — plus the in-guest "
+                        + "agent when computer use is on. Or point at a prebuilt bundle below.")
                         .settingsCaption()
+                    LearnMoreLink("How base-image builds work", url: SupportURL.macVMBaseImage)
                     if let baseStatus, baseStatus.installed {
                         baseStatusView(baseStatus)
                     }
