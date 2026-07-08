@@ -103,27 +103,55 @@ fi
 # simulators are a separate, larger, Apple-ID-gated download — automated below via `xcodes` but left
 # for the operator to trigger, since it needs credentials.
 echo "▸ [3/8] Installing the Xcode Command Line Tools …"
-if xcode-select -p >/dev/null 2>&1; then
+# CLT are "present" only when the developer dir is set AND clang is actually resolvable. `xcode-select
+# -p` alone can succeed against a half-registered dir, so check `xcrun --find clang` too.
+clt_present() { /usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/xcrun --find clang >/dev/null 2>&1; }
+
+if clt_present; then
   echo "  ✓ CLT already installed at $(xcode-select -p)."
 else
-  # `xcode-select --install` shows a GUI installer; `softwareupdate` can do it headless on newer OSes.
-  # Use the softwareupdate "label" trick so this can complete without a click when possible.
-  touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress 2>/dev/null || true
-  CLT_LABEL="$(softwareupdate -l 2>/dev/null \
-    | grep -E 'Command Line Tools' | tail -1 | sed -E 's/^[* ]*Label: //')" || true
-  if [ -n "${CLT_LABEL:-}" ]; then
+  # Install HEADLESSLY via softwareupdate — never `xcode-select --install`, which pops a GUI dialog
+  # that would block this unattended build. The magic on-demand trigger file makes the CLT package
+  # appear in `softwareupdate -l`; it MUST exist *before* we query, and the label can take a few
+  # seconds to show up, so poll for it.
+  TRIGGER=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+  sudo touch "$TRIGGER" 2>/dev/null || touch "$TRIGGER" 2>/dev/null || true
+  CLT_LABEL=""
+  for attempt in 1 2 3 4 5 6; do
+    CLT_LABEL="$(softwareupdate -l 2>/dev/null \
+      | grep -E 'Command Line Tools' \
+      | sed -E 's/^[[:space:]]*[*-] Label: //' | tail -1)"
+    [ -n "$CLT_LABEL" ] && break
+    echo "  (waiting for softwareupdate to list the CLT package — attempt $attempt) …"
+    sleep 10
+  done
+  if [ -n "$CLT_LABEL" ]; then
     echo "  installing via softwareupdate: $CLT_LABEL"
-    sudo softwareupdate -i "$CLT_LABEL" --verbose || xcode-select --install || true
+    sudo softwareupdate -i "$CLT_LABEL" --verbose || true
   else
-    echo "  triggering the GUI CLT installer (complete it in the VM window if it appears) …"
-    xcode-select --install || true
+    echo "  ⚠ softwareupdate never listed a CLT package. Kicking off xcode-select --install in the"
+    echo "    background (the on-demand trigger lets it download without the GUI 'Install' click)." >&2
+    sudo xcode-select --install >/dev/null 2>&1 || xcode-select --install >/dev/null 2>&1 || true
   fi
-  rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress 2>/dev/null || true
+  sudo rm -f "$TRIGGER" 2>/dev/null || rm -f "$TRIGGER" 2>/dev/null || true
+
+  # Block until the tools actually land (≤15 min) BEFORE anything invokes xcodebuild/xcrun — calling
+  # those while the CLT are absent is exactly what pops the "command line developer tools" GUI prompt.
+  for i in $(seq 1 60); do
+    clt_present && { echo "  ✓ CLT installed at $(xcode-select -p)."; break; }
+    sleep 15
+  done
 fi
 
-# Accept license + run first-launch for whatever developer tools are selected. Harmless if CLT-only.
-sudo xcodebuild -runFirstLaunch 2>/dev/null || true
-sudo xcodebuild -license accept 2>/dev/null || true
+# Accept license + run first-launch ONLY once the CLT are present — invoking `xcodebuild` without them
+# triggers the interactive "install the command line developer tools" dialog that stalls the build.
+# (With CLT-only and no full Xcode these just no-op on stderr, which we swallow.)
+if clt_present; then
+  sudo xcodebuild -runFirstLaunch 2>/dev/null || true
+  sudo xcodebuild -license accept 2>/dev/null || true
+else
+  echo "  ⚠ CLT still not present after waiting — skipping xcodebuild first-launch to avoid a GUI prompt." >&2
+fi
 
 # ── Phase 4: Homebrew + dev tools ────────────────────────────────────────────────────────────────
 echo "▸ [4/8] Installing Homebrew + dev tools …"
