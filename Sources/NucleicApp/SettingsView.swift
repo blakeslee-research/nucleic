@@ -645,10 +645,6 @@ private struct MacVMSettingsTab: View {
     /// Hardcoded list of guest macOS restore images offered in the picker. Selecting one writes its
     /// `url` into the `restoreImageURL` setting (empty → clears it, i.e. latest supported).
     private static let ipswCatalog: [IPSWSection] = [
-        IPSWSection(title: "", choices: [
-            IPSWChoice(id: "macos15", label: "macOS 15 (Compatibility)", url: ""),
-            IPSWChoice(id: "macos26", label: "macOS 26", url: ""),
-        ]),
         IPSWSection(title: "macOS 27", choices: [
             IPSWChoice(
                 id: "macos27-devbeta3",
