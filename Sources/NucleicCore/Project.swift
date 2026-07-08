@@ -540,11 +540,10 @@ public enum MacVMSettings {
     public static let computerUseByDefaultKey = "nucleic.macvm.computerUseByDefault"
 
     /// When on, the base image ALSO installs the optional in-guest **semantic AX agent**
-    /// (`NucleicVMAgent`): Accessibility-based control (act on a UI element by identity) and the only
-    /// channel that works on a macOS 26 guest where the framebuffer bug blanks app-window pixels. It
-    /// needs the guest's TCC grants — hence the one-time **SIP** step (docs/MACOS_VM.md §12.5). OFF by
-    /// default: the DEFAULT computer-use path is host-side virtual IO, which needs neither the agent
-    /// nor SIP. Only meaningful while the service is on.
+    /// (`NucleicVMAgent`): Accessibility-based control (act on a UI element by identity rather than
+    /// screen coordinates). It needs the guest's TCC grants, which are written automatically during the
+    /// base build (docs/MACOS_VM.md §12.5). OFF by default: the DEFAULT computer-use path is host-side
+    /// virtual IO, which needs neither the agent nor those grants. Only meaningful while the service is on.
     public static let axAgentEnabledKey = "nucleic.macvm.axAgentEnabled"
 
     /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
@@ -555,11 +554,11 @@ public enum MacVMSettings {
 
     /// Optional path to a local macOS restore `.ipsw`. Empty → the engine fetches
     /// `VZMacOSRestoreImage.latestSupported` over the network (~14 GB) the first time it builds a base.
-    /// The `.ipsw` you supply pins the guest macOS version (e.g. a macOS 26 or 27 restore image).
+    /// The `.ipsw` you supply pins the guest macOS version (e.g. a macOS 27 restore image).
     public static let restoreImagePathKey = "nucleic.macvm.restoreImagePath"
 
     /// Optional **remote** `.ipsw` URL to pin a specific guest macOS version without pre-downloading it
-    /// by hand — e.g. a macOS 27 (or 26, or 15) UniversalMac restore image. The engine downloads it,
+    /// by hand — e.g. a macOS 27 UniversalMac restore image. The engine downloads it,
     /// caches it keyed by filename (so switching versions doesn't collide), and installs from it.
     /// Takes precedence over `latestSupported` but not over an explicit local `restoreImagePath`. Empty
     /// → use `latestSupported` (the newest the host can run; see docs/MACOS_VM.md §guest versions).

@@ -5,7 +5,7 @@ import Virtualization
 #if arch(arm64)
 
 /// A ``ProcessHandle`` whose remote process runs **inside a macOS guest, driven entirely over vsock**
-/// (docs/MACOS_VM_NATIVE_AGENT.md §6) — the direct replacement for the retired `ssh` exec handle.
+/// (docs/MACOS_VM_NATIVE_AGENT.md §4.4) — the direct replacement for the retired `ssh` exec handle.
 ///
 /// It owns one **dedicated** `VZVirtioSocketConnection` to the in-guest agent (port 2035). On init it
 /// sends a single `{"op":"exec","command":…}` line; from then on the connection carries the streaming

@@ -212,7 +212,7 @@
     <ul>
       <li><strong>Nothing runs inside the guest.</strong> No helper app, no login agent — capture and input live in the framework on your Mac.</li>
       <li><strong>The guest grants no permissions.</strong> No <span class="ui">Accessibility</span>, no <span class="ui">Screen Recording</span> — because no in-guest software is asking for them.</li>
-      <li><strong>System Integrity Protection (SIP) stays on.</strong> The guest keeps its default security posture untouched.</li>
+      <li><strong>The guest's security posture stays untouched.</strong> No in-guest changes are made to capture the screen or inject input.</li>
     </ul>
     <p>Because it depends only on the virtual display and input devices, the default path works on <strong>any installed base image</strong> — there's no special build variant to produce first.</p>
   </section>
@@ -246,7 +246,7 @@
     <p>The default pixel path is enough for most GUI work. There's also an optional in-guest <strong>semantic AX agent</strong> you can layer on top. Add it when you want to:</p>
     <ul>
       <li><strong>Act on a UI element by identity</strong> — press a specific button by its role and title — rather than guessing and clicking pixel coordinates.</li>
-      <li><strong>Keep working on a macOS&nbsp;26 guest</strong>, where app windows can come back blank in host-side screenshots.</li>
+      <li><strong>Inspect an app's accessibility tree</strong> — roles, values, and focus state — when debugging a Mac or iOS app's UI.</li>
     </ul>
     <p>The two paths differ mainly in setup versus capability:</p>
     <table class="ftable">
@@ -254,11 +254,11 @@
       <tbody>
         <tr>
           <td>Host-side pixel<br>(default)</td>
-          <td><strong>Zero setup.</strong> Screenshot-and-click through the virtual display and input devices — no in-guest software, no permissions, SIP untouched.</td>
+          <td><strong>Zero setup.</strong> Screenshot-and-click through the virtual display and input devices — no in-guest software and no permissions.</td>
         </tr>
         <tr>
           <td>Semantic AX<br>(optional)</td>
-          <td>Adds <strong>by-identity control</strong> and framebuffer-independent capture, so it keeps working when the pixels are blank — at the cost of a <strong>one-time in-guest setup</strong>.</td>
+          <td>Adds <strong>by-identity control</strong> and lets an agent inspect the guest's accessibility tree — at the cost of an <strong>in-guest agent</strong> baked into the base image, provisioned automatically on macOS&nbsp;27.</td>
         </tr>
       </tbody>
     </table>

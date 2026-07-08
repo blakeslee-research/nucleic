@@ -3,7 +3,7 @@ import Foundation
 import VMAgentCore
 
 extension ConnectionHandler {
-    /// Handle a streaming **`exec`** request (docs/MACOS_VM_NATIVE_AGENT.md §6): spawn the command and
+    /// Handle a streaming **`exec`** request (docs/MACOS_VM_NATIVE_AGENT.md §4.4): spawn the command and
     /// pump its stdio over this connection as base64 NDJSON frames until it exits, forwarding any
     /// host→guest `stdin`/`signal`/`eof` frames to the child. Owns ``fd`` for the whole run; the caller
     /// closes the connection afterwards (exec connections are single-use).

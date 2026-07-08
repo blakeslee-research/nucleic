@@ -19,7 +19,7 @@ enum MacVMAgentWire {
     /// Mirror of `VMAgentCore.AgentWire.version`; keep the two in lockstep.
     static let version = 2
 
-    /// The streaming **`exec`** sub-protocol (docs/MACOS_VM_NATIVE_AGENT.md §6), mirror of
+    /// The streaming **`exec`** sub-protocol (docs/MACOS_VM_NATIVE_AGENT.md §4.4), mirror of
     /// `VMAgentCore.AgentWire.Exec`. After the single `{"op":"exec","command":…}` request line, the
     /// (dedicated) connection carries one-JSON-object-per-line *frames* tagged by ``tagKey``. Payload
     /// bytes are base64 in ``dataKey``. See ``MacVMExecChannel``.

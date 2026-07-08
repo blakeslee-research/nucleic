@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>AX-based computer use for macOS VMs — Nucleic Support</title>
-<meta name="description" content="Set up the optional in-guest Accessibility agent for Nucleic's macOS VMs: semantic control by UI element, framebuffer-independent screenshots, and the one-time SIP step." />
+<meta name="description" content="Set up the optional in-guest Accessibility agent for Nucleic's macOS VMs: semantic control by UI element, fully automated on macOS 27." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -174,7 +174,7 @@
   <div class="wrap">
     <div class="kicker">Virtual Machines · Advanced</div>
     <h1>Setting up <span class="em">AX-based computer use</span></h1>
-    <p class="lede">By default, an agent drives a macOS VM host-side — screenshots and clicks with no setup. The optional in-guest agent adds <strong>semantic</strong> control: act on a button by identity instead of by pixel, and keep working when a guest's screenshots come back blank. This guide sets it up.</p>
+    <p class="lede">By default, an agent drives a macOS VM host-side — screenshots and clicks with no setup. The optional in-guest agent adds <strong>semantic</strong> control: act on a button by identity instead of by pixel, and inspect an app's full accessibility tree. On macOS&nbsp;27 it's fully automated. This guide sets it up.</p>
   </div>
 </section>
 
@@ -187,7 +187,6 @@
       <li><a href="#what">What gets installed</a></li>
       <li><a href="#before">Before you start</a></li>
       <li><a href="#enable">Turn it on and build the base</a></li>
-      <li><a href="#sip">The one-time SIP step</a></li>
       <li><a href="#verify">Verify it's working</a></li>
       <li><a href="#model">How an agent uses it</a></li>
     </ol>
@@ -209,7 +208,7 @@
         </tr>
         <tr>
           <td>Semantic AX<br>(this guide)</td>
-          <td>An in-guest agent (<code>NucleicVMAgent</code>) exposes the guest's <strong>accessibility tree</strong> — every control's role, title, value, and frame — so an agent can act on an element <em>by identity</em>. It also captures screenshots from inside the guest, which keeps working when the host-side framebuffer is blank. This is the only path that needs the guest to grant permissions.</td>
+          <td>An in-guest agent (<code>NucleicVMAgent</code>) exposes the guest's <strong>accessibility tree</strong> — every control's role, title, value, and frame — so an agent can act on an element <em>by identity</em>. It also captures screenshots from inside the guest. This is the only path that needs the guest to grant permissions, which provisioning handles automatically on macOS&nbsp;27.</td>
         </tr>
       </tbody>
     </table>
@@ -221,10 +220,9 @@
     <p>The default host-side path is enough for most GUI work. Reach for the semantic agent when one of these applies:</p>
     <ul>
       <li><strong>You want robust, semantic control.</strong> Instead of guessing pixel coordinates and clicking blind, the agent reads the accessibility tree and acts on a control by its identity — the way professional macOS UI automation works. It's far less fragile than pixel targeting.</li>
-      <li><strong>Your guest is macOS&nbsp;26 and app windows show up blank in screenshots.</strong> On a macOS&nbsp;26 (Tahoe) guest, a Virtualization-framework framebuffer bug can blank rendered app windows in pixel screenshots. The accessibility tree is produced from the app's semantic model, independent of what's on screen — so semantic control keeps working when the pixels don't.</li>
       <li><strong>You're debugging a Mac or iOS app's UI</strong> and want the full accessibility tree — roles, values, focus state — the way a developer expects to inspect it.</li>
     </ul>
-    <div class="callout tip"><span class="lbl">Rule of thumb</span>If your guest is macOS&nbsp;27 and screenshots look fine, the default path is simpler and needs no setup. Enable the semantic agent when you specifically want by-identity control or you're on a macOS&nbsp;26 guest.</div>
+    <div class="callout tip"><span class="lbl">Rule of thumb</span>The default path is simpler and needs no setup, so it's the right default for most GUI work. Enable the semantic agent when you specifically want robust, by-identity control or you're inspecting an app's accessibility tree.</div>
   </section>
 
   <section id="what">
@@ -235,14 +233,14 @@
       <li><strong>ScreenCaptureKit</strong> — captures screenshots from inside the guest.</li>
       <li><strong>CGEvent</strong> — synthesizes raw mouse, keyboard, and scroll input.</li>
     </ul>
-    <p>Because those APIs are privacy-sensitive, the guest account must grant the agent three permissions — <strong>Accessibility</strong>, <strong>Screen&nbsp;Recording</strong>, and input (post-event) rights. Nucleic writes these grants for you during provisioning; the only wrinkle is that on some guests it needs System Integrity Protection (SIP) turned off once to do so, which is the manual step below.</p>
+    <p>Because those APIs are privacy-sensitive, the guest account must grant the agent three permissions — <strong>Accessibility</strong>, <strong>Screen&nbsp;Recording</strong>, and input (post-event) rights. On macOS&nbsp;27, Nucleic writes these grants for you automatically during the one-click base build — there's nothing to do by hand.</p>
   </section>
 
   <section id="before">
     <h2><span class="n">04</span>Before you start</h2>
     <p>Make sure the basics are in place first:</p>
     <ul>
-      <li><strong>Apple silicon Mac running macOS&nbsp;26 or later.</strong> Running macOS guests requires Apple silicon.</li>
+      <li><strong>Apple silicon Mac running macOS&nbsp;27 or later.</strong> Running macOS guests requires Apple silicon.</li>
       <li><strong>The macOS VM service is on.</strong> In <span class="ui">Settings ▸ Virtual Machines</span>, turn on <span class="ui">Enable macOS VM service</span>. See <a href="/support/virtual-machines.html">the overview</a> for requirements and disk space.</li>
       <li><strong>Computer use is on.</strong> In the same section, turn on <span class="ui">Enable computer use (screen&nbsp;+&nbsp;mouse/keyboard)</span>. The semantic-agent toggle only appears once computer use is enabled.</li>
     </ul>
@@ -254,7 +252,7 @@
     <ol class="steps">
       <li>
         <h3>Enable the semantic agent</h3>
-        <p>In <span class="ui">Settings ▸ Virtual Machines</span>, with computer use already on, turn on <span class="ui">Semantic AX agent (advanced — needs SIP disabled once)</span>.</p>
+        <p>In <span class="ui">Settings ▸ Virtual Machines</span>, with computer use already on, turn on <span class="ui">Semantic AX agent (advanced)</span>.</p>
       </li>
       <li>
         <h3>Build (or rebuild) the base image</h3>
@@ -262,54 +260,28 @@
       </li>
       <li>
         <h3>Check readiness</h3>
-        <p>When the build finishes, the base-image status tells you where you stand. If it reads <span class="ui">Ready — builds + computer use + semantic AX.</span>, you're done — skip to <a href="#verify">Verify</a>. If it still shows a one-time SIP step, continue below.</p>
+        <p>When the build finishes, the base-image status reads <span class="ui">Ready — builds + computer use + semantic AX.</span> and you're done — the permission grants landed automatically during the build. Head to <a href="#verify">Verify</a>.</p>
       </li>
     </ol>
-    <div class="callout note"><span class="lbl">macOS 27 host + guest</span>On a macOS&nbsp;27 host with a macOS&nbsp;27 guest, provisioning is fully automated — the permission grants land during the one-click build and there's <strong>no SIP step</strong>. The manual step below is only needed on older guests.</div>
-  </section>
-
-  <section id="sip">
-    <h2><span class="n">06</span>The one-time SIP step</h2>
-    <p>On a macOS&nbsp;26 guest, writing the agent's permission grants requires System Integrity Protection to be disabled in the guest once. Nucleic can't script this — turning SIP off can only be done from recoveryOS — so it's a short manual pass. Nucleic shows these exact steps in-app when they're needed:</p>
-    <ol class="steps">
-      <li>
-        <h3>Boot the base into Recovery</h3>
-        <p>In the base-image status, click <span class="ui">Boot base in Recovery</span>. Nucleic boots the golden base into recoveryOS in a window.</p>
-      </li>
-      <li>
-        <h3>Disable SIP from the guest's Terminal</h3>
-        <p>In the VM, open <span class="ui">Utilities ▸ Terminal</span> and run:</p>
-        <pre><code>csrutil disable</code></pre>
-      </li>
-      <li>
-        <h3>Reboot, then shut the VM down</h3>
-        <p>Reboot the guest so the change takes effect, then shut the VM down and close the window.</p>
-      </li>
-      <li>
-        <h3>Build the base again</h3>
-        <p>Back in <span class="ui">Settings ▸ Virtual Machines</span>, click <span class="ui">Build base image</span> once more. Provisioning now detects that SIP is off and writes the agent's permission grants. That's the last step — the base is agent-ready.</p>
-      </li>
-    </ol>
-    <div class="callout tip"><span class="lbl">This affects the VM only</span>SIP is disabled <em>inside the disposable guest</em>, not on your Mac. Your host's security is untouched — the default host-side computer-use path never needs SIP at all.</div>
+    <div class="callout note"><span class="lbl">Fully automated on macOS 27</span>On macOS&nbsp;27, provisioning is fully automated — the agent's permission grants land during the one-click base build. There's nothing to configure by hand.</div>
   </section>
 
   <section id="verify">
-    <h2><span class="n">07</span>Verify it's working</h2>
+    <h2><span class="n">06</span>Verify it's working</h2>
     <p>The base-image status line is the quickest signal:</p>
     <ul>
       <li><span class="ui">Ready — builds + computer use + semantic AX.</span> — the agent is installed and fully granted. You're set.</li>
-      <li><span class="ui">Ready — builds + computer use.</span> — builds and host-side computer use work, but the semantic agent isn't ready yet. Re-check that the SIP step completed, then rebuild.</li>
+      <li><span class="ui">Ready — builds + computer use.</span> — builds and host-side computer use work, but the semantic agent isn't ready yet. Rebuild the base with the semantic agent toggle on.</li>
     </ul>
     <p>If an agent gets blank screenshots or clicks that don't register once it's running, the usual causes are:</p>
     <ul>
-      <li><strong>SIP still on in the guest.</strong> Confirm with <code>csrutil status</code> in the guest — it should say disabled.</li>
-      <li><strong>Grants didn't land.</strong> Rebuild the base after the SIP step so provisioning can write them.</li>
+      <li><strong>Grants didn't land.</strong> Rebuild the base with the semantic agent enabled so provisioning can write them.</li>
       <li><strong>The guest isn't logged in.</strong> The agent runs in the desktop session, so the guest account must be logged in (not sitting at the login window). The base is configured to auto-log-in, so this normally just works.</li>
     </ul>
   </section>
 
   <section id="model">
-    <h2><span class="n">08</span>How an agent uses it</h2>
+    <h2><span class="n">07</span>How an agent uses it</h2>
     <p>Once the semantic agent is present, the <code>mac_vm_computer</code> tool advertises both pixel actions (screenshot, click, type, key, scroll) and semantic ones. The typical loop is <strong>dump the tree, then act by identity</strong>:</p>
     <pre><code><span class="c"># read the frontmost app's accessibility tree</span>
 ax_dump  → { role:"AXButton", title:"Build", ref:"e17", … }
@@ -318,9 +290,9 @@ ax_dump  → { role:"AXButton", title:"Build", ref:"e17", … }
 ax_press  ref=e17</code></pre>
     <p>Guidance the agent follows:</p>
     <ul>
-      <li><strong>On a macOS&nbsp;26 guest, prefer <code>ax_dump</code> + act-by-ref</strong> — pixel screenshots may be blank, and the tree keeps working.</li>
+      <li><strong>Prefer <code>ax_dump</code> + act-by-ref for robust control</strong> — acting on an element by identity is far less fragile than targeting pixels.</li>
       <li><strong>Fall back to screenshot + pixel click</strong> when a control has no accessibility action or isn't in the tree.</li>
-      <li><strong>On a macOS&nbsp;27 guest, either path works</strong> — semantic is more robust, screenshot-first is simpler.</li>
+      <li><strong>Either path works</strong> — semantic is more robust, screenshot-first is simpler.</li>
     </ul>
     <p>You don't drive any of this by hand — this is what the agent does through the tool. Enabling the semantic path just makes the reliable, by-identity actions available to it.</p>
   </section>

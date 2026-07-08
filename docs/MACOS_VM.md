@@ -298,7 +298,7 @@ is exactly why it's a more fluid experience than SSH-over-NAT.
 - **The channel** — `VZVirtioSocketDeviceConfiguration` on every VM; the host reaches the agent via
   `VZVirtioSocketDevice.connect(toPort: 2035)`. The `AF_VSOCK` driver ships in the guest kernel, so it
   works from first boot with nothing to install driver-side.
-- **The exec** — the agent's streaming **`exec`** op (docs/MACOS_VM_NATIVE_AGENT.md §6). Each exec
+- **The exec** — the agent's streaming **`exec`** op (docs/MACOS_VM_NATIVE_AGENT.md §4.4). Each exec
   opens its **own** vsock connection (the agent listener is one thread per connection), so a
   multi-minute build never blocks the control channel and concurrent execs don't interfere.
   `MacVMExecChannel` (host) sends `{"op":"exec","command":…}` — the command composed by `remoteScript`

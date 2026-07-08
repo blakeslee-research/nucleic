@@ -994,7 +994,7 @@ public actor MCPApprovalServer {
                                 + "ax_dump → act on a ref → ax_dump again (refs go stale after the UI "
                                 + "changes). The ax_* actions need the VM's native agent; if the reply "
                                 + "says it's unavailable, use screenshots + pixel actions. If screenshots "
-                                + "come back blank (a macOS 26 guest), rely on `ax_dump` — it is "
+                                + "come back blank or unavailable, rely on `ax_dump` — it is "
                                 + "framebuffer-independent. This runs in the VM sandbox, so actions are "
                                 + "NOT individually approval-gated. Prefer `mac_vm_exec` for headless "
                                 + "build/test commands; use this when you need to look at or operate the "
