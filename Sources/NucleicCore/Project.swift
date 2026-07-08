@@ -615,9 +615,10 @@ public enum MacVMSettings {
     }
 
     /// Whether the base image installs the optional in-guest semantic AX agent (the by-identity
-    /// control add-on; see ``axAgentEnabledKey``). Only meaningful while the service is on.
+    /// control add-on; see ``axAgentEnabledKey``). Builds on virtual computer use, so it requires
+    /// both the service and ``computerUseByDefault`` to be on.
     public static var axAgentEnabled: Bool {
-        serviceEnabled && defaults.bool(forKey: axAgentEnabledKey)
+        computerUseByDefault && defaults.bool(forKey: axAgentEnabledKey)
     }
 
     /// Whether the guest-screen monitor should auto-open for every session VM as it boots (see
