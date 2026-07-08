@@ -503,19 +503,19 @@ private struct MacVMSettingsTab: View {
                 }
                 Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
                     .disabled(!serviceEnabled || !supported)
-                Toggle("Virtualized computer use", isOn: $computerUseByDefault)
+                Toggle("Virtual computer use", isOn: $computerUseByDefault)
                     .disabled(!serviceEnabled || !supported)
                 if computerUseByDefault {
-                    Text("Lets agents see and drive the VM's screen — clicks, keys, scrolling. Runs "
-                        + "host-side: no in-guest setup, no permissions, works on any base.")
+                    Text("Uses virtual drivers to work in the background, without opening a window, "
+                        + "capturing your mouse, or locking your keyboard. Requires no additional setup.")
                         .settingsCaption()
                     LearnMoreLink(url: SupportURL.macVMComputerUse)
                     Toggle("Semantic computer use", isOn: $axAgentEnabled)
                         .disabled(!serviceEnabled || !supported)
                     if axAgentEnabled {
-                        Text("Adds the in-guest agent for semantic control — act on a UI element by "
-                            + "identity rather than screen coordinates. The required grants are written "
-                            + "automatically while the base image builds; no extra setup.")
+                        Text("Improves the agent's understanding of human interfaces. Uses the guest's "
+                            + "software systems to read and act on the UI at the element level. Requires "
+                            + "some additional setup.")
                             .settingsCaption()
                         LearnMoreLink("Set up AX-based computer use", url: SupportURL.macVMAXAgent)
                     }
