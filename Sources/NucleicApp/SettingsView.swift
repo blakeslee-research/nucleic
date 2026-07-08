@@ -513,9 +513,9 @@ private struct MacVMSettingsTab: View {
                     Toggle("Semantic computer use", isOn: $axAgentEnabled)
                         .disabled(!serviceEnabled || !supported)
                     if axAgentEnabled {
-                        Text("Adds the in-guest agent for semantic control — act on a UI element by "
-                            + "identity rather than screen coordinates. The required grants are written "
-                            + "automatically while the base image builds; no extra setup.")
+                        Text("Improves the agent's understanding of human interfaces. Uses the guest's "
+                            + "software systems to read and act on the UI at the element level. Requires "
+                            + "some additional setup.")
                             .settingsCaption()
                         LearnMoreLink("Set up AX-based computer use", url: SupportURL.macVMAXAgent)
                     }
