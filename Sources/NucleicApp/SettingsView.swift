@@ -490,27 +490,27 @@ private struct MacVMSettingsTab: View {
                         + "simulators, and codesign — so parallel Mac builds never collide on the "
                         + "shared host.")
                         .settingsCaption()
-                    LearnMoreLink(url: SupportURL.macVMs)
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "internaldrive.fill").foregroundStyle(.orange)
-                        Text("Keep at least **64 GB** of free disk space before enabling — the base "
+                        Text("Keep at least 64 GB of free disk space before enabling — the base "
                             + "image, restore image, and per-session VM disks add up fast.")
                             .font(.caption)
                     }
+                    LearnMoreLink(url: SupportURL.macVMs)
                 }
                 Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
                     .disabled(!serviceEnabled || !supported)
-                Toggle("Enable computer use (screen + mouse/keyboard)", isOn: $computerUseByDefault)
+                Toggle("Virtualized computer use", isOn: $computerUseByDefault)
                     .disabled(!serviceEnabled || !supported)
                 if computerUseByDefault {
                     Text("Lets agents see and drive the VM's screen — clicks, keys, scrolling. Runs "
-                        + "**host-side**: no in-guest setup, no permissions, works on any base.")
+                        + "host-side: no in-guest setup, no permissions, works on any base.")
                         .settingsCaption()
                     LearnMoreLink(url: SupportURL.macVMComputerUse)
-                    Toggle("Semantic AX agent (advanced — by-identity control)", isOn: $axAgentEnabled)
+                    Toggle("Semantic computer use", isOn: $axAgentEnabled)
                         .disabled(!serviceEnabled || !supported)
                     if axAgentEnabled {
-                        Text("Adds the in-guest agent for **semantic** control — act on a UI element by "
+                        Text("Adds the in-guest agent for semantic control — act on a UI element by "
                             + "identity rather than screen coordinates. The required grants are written "
                             + "automatically while the base image builds; no extra setup.")
                             .settingsCaption()
