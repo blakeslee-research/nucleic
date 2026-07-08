@@ -481,6 +481,9 @@ private struct MacVMSettingsTab: View {
     @State private var buildError: String?
     @State private var building = false
     @State private var recoveryBooting = false
+    @State private var deleting = false
+    /// Drives the "Delete base image" destructive confirmation dialog.
+    @State private var confirmingBaseDelete = false
     /// Whether the "Advanced" restore-source overrides are expanded. Driven open by picking the
     /// "Custom" base-version option (or by finding a manual override already stored on appearance).
     @State private var advancedExpanded = false
