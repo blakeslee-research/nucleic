@@ -1873,7 +1873,7 @@ struct ApprovalBar: View {
                         .textSelection(.enabled)
                     // The host-exec and conflict cards name the tool in their own headers, so the
                     // generic `mcp__…__host_exec · hostExec` line would only repeat it less legibly.
-                    if hostExecCommand == nil, hostCommandConflict == nil {
+                    if hostExecCommand == nil, hostCommandConflict == nil, !isOperatorAssist {
                         Text("\(request.toolName) · \(request.risk.rawValue)")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
