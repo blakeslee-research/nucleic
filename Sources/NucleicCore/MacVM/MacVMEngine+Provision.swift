@@ -232,12 +232,15 @@ extension MacVMEngine {
             virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
 
         // ── 3–4. Drive HID → launch the bootstrap → poll STATUS on the share.
-        baseProgress = MacVMBaseProgress(
-            phase: declarativeFirstBoot ? .firstBootSetup : .installingAgent, fraction: nil)
+        let activePhase: MacVMBaseProgress.Phase =
+            declarativeFirstBoot ? .firstBootSetup : .installingAgent
+        baseProgress = MacVMBaseProgress(phase: activePhase, fraction: nil)
         let statusURL = stageDir.appendingPathComponent("STATUS")
         let startedURL = stageDir.appendingPathComponent("STARTED")
+        let logURL = stageDir.appendingPathComponent("provision.log")
         let flags = await driveHIDBootstrap(
-            surface: surface, name: surfaceName, startedURL: startedURL, statusURL: statusURL)
+            surface: surface, name: surfaceName, phase: activePhase,
+            startedURL: startedURL, statusURL: statusURL, logURL: logURL)
 
         baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
         await surface.detach(name: surfaceName)
