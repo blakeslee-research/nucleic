@@ -60,8 +60,25 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
     func detach(name: String) async {
         guard let e = entries.removeValue(forKey: name) else { return }
+        if e.window.isKeyWindow { e.window.resignKey() }
         e.view.virtualMachine = nil
         e.window.orderOut(nil)
+    }
+
+    func setKeyboardFocus(name: String, focused: Bool) async {
+        guard let e = entries[name] else { return }
+        if focused {
+            // VZVirtualMachineView forwards keys to the guest only from a key window; take key (the
+            // window is off-screen, so nothing shows) and make the VM view first responder so keyDowns
+            // route into it.
+            e.window.makeKeyAndOrderFront(nil)
+            e.window.makeFirstResponder(e.view)
+        } else if e.window.isKeyWindow {
+            // Hand key back to the app's active window so the user regains the keyboard once we're done
+            // typing (the long toolchain install that follows needs no more input).
+            e.window.resignKey()
+            NSApp.mainWindow?.makeKey()
+        }
     }
 
     func cursorPosition(name: String) async -> Point? {
