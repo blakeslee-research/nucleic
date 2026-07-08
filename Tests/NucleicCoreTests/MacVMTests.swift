@@ -95,18 +95,28 @@ import Testing
         #expect(script == "echo hi")
     }
 
-    @Test func sshArgsAreIdentityOnlyBatchModeWithCommandLast() {
-        let args = MacVMEngine.sshArgs(
-            ip: "192.168.64.5", user: "agent", keyPath: "/keys/id_ed25519",
-            remoteCommand: "echo ok")
-        #expect(args.contains("BatchMode=yes"))
-        #expect(args.contains("IdentitiesOnly=yes"))
-        #expect(args.contains("StrictHostKeyChecking=no"))
-        #expect(args.contains("agent@192.168.64.5"))
-        #expect(args.last == "echo ok")
-        // The identity file follows a `-i`.
-        if let i = args.firstIndex(of: "-i") { #expect(args[i + 1] == "/keys/id_ed25519") }
-        else { Issue.record("expected -i in ssh args") }
+    // MARK: - vsock exec framing (the SSH exec path was retired for the in-guest agent)
+
+    @Test func execRequestLineCarriesOpAndCommand() throws {
+        let line = MacVMAgentWire.requestLine(
+            op: MacVMAgentWire.Exec.op,
+            fields: [MacVMAgentWire.Exec.commandKey: .string("echo ok")])
+        #expect(line.last == 0x0A)  // NDJSON: one object per line
+        let obj = try JSONValue(parsing: line.dropLast()).objectValue
+        #expect(obj?["op"]?.stringValue == "exec")
+        #expect(obj?[MacVMAgentWire.Exec.commandKey]?.stringValue == "echo ok")
+    }
+
+    @Test func execFrameLineHasTagButNoOp() throws {
+        // Streaming frames carry a `t` tag, not an `op` — `requestLineRaw` must not inject one.
+        let frame = MacVMAgentWire.requestLineRaw([
+            MacVMAgentWire.Exec.tagKey: .string(MacVMAgentWire.Exec.signal),
+            MacVMAgentWire.Exec.signalKey: .number(9),
+        ])
+        let obj = try JSONValue(parsing: frame.dropLast()).objectValue
+        #expect(obj?["op"] == nil)
+        #expect(obj?[MacVMAgentWire.Exec.tagKey]?.stringValue == "sig")
+        #expect(obj?[MacVMAgentWire.Exec.signalKey]?.intValue == 9)  // whole number renders as int
     }
 
     // MARK: - Spec
