@@ -3895,13 +3895,17 @@ public final class AppStore: ConflictArbiter {
             }
         }
 
-        // Walk the live controllers once: count Control sessions and build their autoship entries.
+        // Walk the live controllers once: count Control sessions, build their autoship entries, and
+        // index every session by its macOS-VM name so a running VM below can show its chat's title
+        // and be observable (mapping covers all sessions, not just Control ones — VMs are per-session).
         let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
         let nowDate = now()
         var activeSessions = 0
         var autoship: [AutoshipEntry] = []
+        var sessionByVMName: [String: (id: SessionID, title: String)] = [:]
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
+            sessionByVMName[MacVMManager.vmName(for: session.id)] = (session.id, session.title)
             guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
             activeSessions += 1
             // Show a session when autoship is armed or the queue has acted on it (so the section
