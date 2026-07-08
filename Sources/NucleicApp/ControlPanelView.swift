@@ -21,6 +21,7 @@ struct SidebarControlPanel: View {
     /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
     let bodyHeight: CGFloat
     @Environment(AppStore.self) private var store
+    @Environment(PanelLayoutStore.self) private var panels
     @Environment(\.appPalette) private var palette
 
     @State private var snapshot: ControlSnapshot?
