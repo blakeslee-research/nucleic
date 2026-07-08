@@ -217,26 +217,55 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
     private func postStroke(_ s: MacVMKeyStroke, view: NSView) {
         // Deliver keystrokes to the guest in the BACKGROUND, exactly like the mouse path — hand the
-        // events straight to the VZVirtualMachineView's responder (`keyDown`/`keyUp`) instead of
-        // routing them through `NSApp`/key-window dispatch. That routing is what forced the app to
-        // activate and steal focus (AppKit sends key events only to the *key* window); calling the
-        // view's methods directly bypasses it, so the surface window never needs to be key or on-screen.
+        // events straight to the VZVirtualMachineView's responder instead of routing them through
+        // `NSApp`/key-window dispatch. That routing is what forced the app to activate and steal focus
+        // (AppKit sends key events only to the *key* window); calling the view's methods directly
+        // bypasses it, so the surface window never needs to be key or on-screen.
         //
-        // CGEvent backing is still required: VZVirtualMachineView derives the guest HID scancode from
-        // the event's underlying CGEvent (a hand-built `NSEvent.keyEvent` has none and types nothing).
-        // Modifiers ride on `CGEvent.flags`.
-        var cgFlags: CGEventFlags = []
-        if s.command { cgFlags.insert(.maskCommand) }
-        if s.shift { cgFlags.insert(.maskShift) }
-        if s.option { cgFlags.insert(.maskAlternate) }
-        if s.control { cgFlags.insert(.maskControl) }
-        if s.function { cgFlags.insert(.maskSecondaryFn) }
-        for down in [true, false] {
-            guard let cg = CGEvent(keyboardEventSource: nil, virtualKey: s.keyCode, keyDown: down)
-            else { continue }
-            if !cgFlags.isEmpty { cg.flags = cgFlags }
-            guard let e = NSEvent(cgEvent: cg) else { continue }
-            if down { view.keyDown(with: e) } else { view.keyUp(with: e) }
+        // Two subtleties:
+        //  • CGEvent backing — VZVirtualMachineView derives the guest HID scancode from the event's
+        //    underlying CGEvent (a hand-built `NSEvent.keyEvent` has none and types nothing).
+        //  • Modifiers are their OWN `flagsChanged` events — the view tracks the guest's modifier state
+        //    from those, NOT from a `.command` flag on a keyDown. So ⌘Space must be: press ⌘
+        //    (flagsChanged) → Space down/up → release ⌘, or it arrives as a bare Space.
+
+        // (virtualKey, flag) for each held modifier, in a stable press order.
+        var mods: [(UInt16, CGEventFlags)] = []
+        if s.command { mods.append((0x37, .maskCommand)) }   // kVK_Command
+        if s.shift { mods.append((0x38, .maskShift)) }       // kVK_Shift
+        if s.option { mods.append((0x3A, .maskAlternate)) }  // kVK_Option
+        if s.control { mods.append((0x3B, .maskControl)) }   // kVK_Control
+        if s.function { mods.append((0x3F, .maskSecondaryFn)) }  // kVK_Function
+
+        var flags: CGEventFlags = []
+        // Press modifiers: accumulate the flag and emit a flagsChanged for each.
+        for (code, flag) in mods {
+            flags.insert(flag)
+            postCGKey(virtualKey: code, keyDown: true, flags: flags, type: .flagsChanged, to: view)
+        }
+        // The key itself, down then up, with the modifiers held.
+        postCGKey(virtualKey: s.keyCode, keyDown: true, flags: flags, type: .keyDown, to: view)
+        postCGKey(virtualKey: s.keyCode, keyDown: false, flags: flags, type: .keyUp, to: view)
+        // Release modifiers in reverse: clear the flag and emit a flagsChanged for each.
+        for (code, flag) in mods.reversed() {
+            flags.remove(flag)
+            postCGKey(virtualKey: code, keyDown: false, flags: flags, type: .flagsChanged, to: view)
+        }
+    }
+
+    /// Build one CGEvent-backed key/modifier event and hand it straight to the VM view's responder.
+    private func postCGKey(
+        virtualKey: UInt16, keyDown: Bool, flags: CGEventFlags, type: CGEventType, to view: NSView
+    ) {
+        guard let cg = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: keyDown)
+        else { return }
+        cg.flags = flags
+        cg.type = type  // a modifier press is a flagsChanged, not a keyDown
+        guard let e = NSEvent(cgEvent: cg) else { return }
+        switch type {
+        case .flagsChanged: view.flagsChanged(with: e)
+        case .keyUp: view.keyUp(with: e)
+        default: view.keyDown(with: e)
         }
     }
 }
