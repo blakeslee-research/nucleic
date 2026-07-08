@@ -499,20 +499,18 @@ private struct MacVMSettingsTab: View {
                 Toggle("Enable computer use (screen + mouse/keyboard)", isOn: $computerUseByDefault)
                     .disabled(!serviceEnabled || !supported)
                 if computerUseByDefault {
-                    Text("Lets agents SEE and drive the VM's GUI (the `mac_vm_computer` tool) as a Mac "
-                        + "dev simulator. Capture + input run **host-side** through the VM's virtual "
-                        + "display and virtual keyboard/mouse — no in-guest setup, no permissions, no "
-                        + "SIP. Works on any installed base. See docs/MACOS_VM.md.")
+                    Text("Lets agents see and drive the VM's screen — clicks, keys, scrolling. Runs "
+                        + "**host-side**: no in-guest setup, no permissions, works on any base.")
                         .settingsCaption()
+                    LearnMoreLink(url: SupportURL.macVMComputerUse)
                     Toggle("Semantic AX agent (advanced — needs SIP disabled once)", isOn: $axAgentEnabled)
                         .disabled(!serviceEnabled || !supported)
                     if axAgentEnabled {
-                        Text("Also installs the in-guest NucleicVMAgent for **semantic** control (act on "
-                            + "a UI element by identity via `ax_*`) and to drive app windows on a macOS 26 "
-                            + "guest, where the VZ framebuffer bug blanks them in pixel screenshots. This "
-                            + "is the one path that needs the guest's TCC grants — hence a one-time SIP "
+                        Text("Adds the in-guest agent for **semantic** control — act on a UI element by "
+                            + "identity, and drive app windows on a macOS 26 guest. Needs a one-time SIP "
                             + "step after building the base (below).")
                             .settingsCaption()
+                        LearnMoreLink("Set up AX-based computer use", url: SupportURL.macVMAXAgent)
                     }
                 }
             }
