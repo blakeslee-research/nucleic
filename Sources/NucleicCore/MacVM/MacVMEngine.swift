@@ -687,15 +687,6 @@ public actor MacVMEngine {
             .map { String(format: "%02x", $0) }.joined(separator: ":")
     }
 
-    /// One quick SSH probe — `true` when the guest answers `true` over SSH within the connect timeout.
-    private func probeSSH(ip: String, user: String) async -> Bool {
-        let args = Self.sshArgs(ip: ip, user: user, keyPath: sshKeyURL.path, remoteCommand: "true")
-        guard let handle = try? ChildProcess(spec: ProcessSpec(
-            executable: "/usr/bin/ssh", args: args, cwd: NSTemporaryDirectory(), stdinMode: .closed))
-        else { return false }
-        return await handle.wait() == 0
-    }
-
     /// A fresh locally-administered MAC (the U/L bit set, multicast bit clear) as a colon string.
     static func randomMAC() -> String {
         #if arch(arm64)
