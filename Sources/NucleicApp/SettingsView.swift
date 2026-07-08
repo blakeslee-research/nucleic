@@ -482,14 +482,15 @@ private struct MacVMSettingsTab: View {
                         Text("Running macOS guests requires Apple silicon.").font(.caption)
                     }
                 } else {
-                    Text("Gives each sandboxed agent its own isolated macOS VM (the `mac_vm_exec` "
-                        + "tool) for Xcode, the simulators, and codesign — so parallel agents run "
-                        + "Mac builds without colliding on the shared host. Heavy: several GB of RAM "
-                        + "per VM, plus a one-time base-image install.")
+                    Text("Gives each sandboxed agent its own isolated macOS VM for Xcode, the "
+                        + "simulators, and codesign — so parallel Mac builds never collide on the "
+                        + "shared host.")
                         .settingsCaption()
+                    LearnMoreLink(url: SupportURL.macVMs)
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "internaldrive.fill").foregroundStyle(.orange)
-                        Text("Keep at least **64 GB** of free disk space before enabling. The golden base image, its downloaded restore image, and each per-session VM disk add up fast — running low can stall builds or corrupt a VM mid-run.")
+                        Text("Keep at least **64 GB** of free disk space before enabling — the base "
+                            + "image, restore image, and per-session VM disks add up fast.")
                             .font(.caption)
                     }
                 }
