@@ -493,10 +493,6 @@ private struct MacVMSettingsTab: View {
                         Text("Running macOS guests requires Apple silicon.").font(.caption)
                     }
                 } else {
-                    Text("Gives each sandboxed agent its own isolated macOS VM for Xcode, the "
-                        + "simulators, and codesign — so parallel Mac builds never collide on the "
-                        + "shared host.")
-                        .settingsCaption()
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "internaldrive.fill").foregroundStyle(.orange)
                         Text("Keep at least 64 GB of free disk space before enabling — the base "
