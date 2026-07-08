@@ -399,6 +399,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                     guard let self else { return .denied(message: "Session terminated") }
                     return await self.handleMacVMComputerCall(call, hostWorktree: hostWorktree)
                 }
+                // macOS-VM operator-assist bridge: rides on computer-use (the interactive host-side
+                // surface only exists for a computer-use VM). Its handler is the sole gate — every
+                // `mac_vm_request_operator` call surfaces an approval (never auto-approved) and, once
+                // the user accepts, hands them an interactive viewer to operate the VM by hand.
+                await server.registerMacVMOperator(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMOperatorCall(call, hostWorktree: hostWorktree)
+                }
             }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
