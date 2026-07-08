@@ -68,7 +68,7 @@ fi
 # Per-mount scratch dir (empty on host, --scratch-path redirect on the /Volumes VM share)
 # so host and VM builds don't share/poison one .build/. Same flag on the build and the
 # --show-bin-path query. See scripts/lib/build-scratch.sh and BUILD.md.
-SCRATCH_ARGS="$("$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
+SCRATCH_ARGS="$(bash "$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
 
 echo "▸ [1/3] Building $PRODUCT …"
 swift build $SCRATCH_ARGS --product "$PRODUCT"

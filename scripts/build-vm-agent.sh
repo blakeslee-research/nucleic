@@ -24,7 +24,7 @@ IDENTITY="${NUCLEIC_VMAGENT_SIGN_IDENTITY:-}"
 
 # Per-mount scratch dir (keyed on the guest package's own path) so a build off the /Volumes
 # VM share doesn't poison the host's guest/NucleicVMAgent/.build. See scripts/lib/build-scratch.sh.
-SCRATCH_ARGS="$("$REPO_ROOT/scripts/lib/build-scratch.sh" "$PKG_DIR")"
+SCRATCH_ARGS="$(bash "$REPO_ROOT/scripts/lib/build-scratch.sh" "$PKG_DIR")"
 
 echo "▸ Building NucleicVMAgent (release) …"
 swift build $SCRATCH_ARGS --package-path "$PKG_DIR" -c release
