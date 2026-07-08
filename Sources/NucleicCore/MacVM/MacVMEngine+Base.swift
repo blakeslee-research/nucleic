@@ -288,7 +288,6 @@ extension MacVMEngine {
         }
         baseBuilding = true
         defer { baseBuilding = false }
-        try ensureSSHKey()
         let fm = FileManager.default
 
         // Reentrancy: if the base is already installed + account-provisioned, skip the multi-GB
