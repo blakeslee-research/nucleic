@@ -340,7 +340,7 @@ present.
   (CGEvent input synthesis — surfaced under the "Accessibility" list but a distinct row;
   `CGPreflightPostEventAccess`/`CGRequestPostEventAccess`), and `kTCCServiceScreenCapture` (ScreenCaptureKit
   — `CGPreflight/CGRequestScreenCaptureAccess`). A proper signed **`.app` bundle** with a **native Mach-O**
-  main executable is the *correct* shape (TCC mis-handles script-based executables, and macOS 26.1+ wants a
+  main executable is the *correct* shape (TCC mis-handles script-based executables, and recent macOS wants a
   real bundle for Screen Recording, attributed to the responsible process) — an improvement over granting a
   bare CLI. Pre-grant all three to the agent's bundle-id / code requirement via the same direct
   system-`TCC.db` write the provisioner does automatically on the supported macOS 27 base build
