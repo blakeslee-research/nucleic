@@ -125,13 +125,17 @@ public actor MacVMManager {
     /// removed, else `nil` (including when no such VM existed).
     @discardableResult
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? {
-        let name = Self.vmName(for: session)
-        if waitForActive { await waitUntilIdle(name) }
-        cancelIdleTimer(name)
-        active[name] = nil
-        idleTimeouts[name] = nil
-        let removed = await engine.remove(name: name)
-        return removed ? nil : name
+        // A session may have booted a macOS VM, a Linux VM, or neither — tear down both clone names.
+        var failed: String?
+        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+            if waitForActive { await waitUntilIdle(name) }
+            cancelIdleTimer(name)
+            active[name] = nil
+            idleTimeouts[name] = nil
+            let removed = await engine.remove(name: name)
+            if !removed, await engine.vmExists(name) { failed = name }
+        }
+        return failed
     }
 
     /// Restart the session's VM in place (reclaims host RAM). Skips if a turn is in flight.
