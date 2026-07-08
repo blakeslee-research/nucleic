@@ -582,8 +582,18 @@ public actor MacVMEngine {
         name: String, workdir: String?, env: [String: String], remoteBody: String
     ) async throws -> MacVMExecChannel {
         guard let entry = live[name] else { throw MacVMError.notRunning(name) }
+        return try await openExecChannel(
+            instance: entry.instance, label: name, workdir: workdir, env: env, remoteBody: remoteBody)
+    }
+
+    /// Open an exec channel directly on a ``MacVMInstance`` — for VMs the engine boots OUTSIDE the
+    /// `live` registry (the base app-injection boot), which have no name to look up. `label` is used
+    /// only in the error message.
+    func openExecChannel(
+        instance: MacVMInstance, label: String, workdir: String?, env: [String: String],
+        remoteBody: String
+    ) async throws -> MacVMExecChannel {
         let script = Self.remoteScript(workdir: workdir, env: env, body: remoteBody)
-        let instance = entry.instance
         let box: UncheckedSendableBox<VZVirtioSocketConnection>
         do {
             box = try await withAgentTimeout(seconds: 10) {
@@ -591,7 +601,7 @@ public actor MacVMEngine {
             }
         } catch {
             throw MacVMError.agentUnavailable(
-                "could not open an exec channel to \"\(name)\": \(error)")
+                "could not open an exec channel to \"\(label)\": \(error)")
         }
         return MacVMExecChannel(connection: box, command: script)
     }
