@@ -80,7 +80,7 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
     func sendSignal(_ sig: Int32) {
         let frame = MacVMAgentWire.requestLineRaw([
             MacVMAgentWire.Exec.tagKey: .string(MacVMAgentWire.Exec.signal),
-            MacVMAgentWire.Exec.signalKey: .int(Int(sig)),
+            MacVMAgentWire.Exec.signalKey: .number(Double(sig)),
         ])
         writeFrame(frame)
     }
