@@ -98,6 +98,14 @@ public actor MacVMManager {
         try await engine.installApps(name: name, appPaths: appPaths)
     }
 
+    /// Inject `.app` bundles into the golden base image without a full rebuild: the engine briefly boots
+    /// the base, copies the apps into `/Applications`, and powers it off (forwards to the engine).
+    /// Returns the bundle names that landed; new session clones include them afterward.
+    @discardableResult
+    public func installAppsIntoBase(appPaths: [String]) async throws -> [String] {
+        try await engine.installAppsIntoBase(appPaths: appPaths)
+    }
+
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
     public func finished(name: String) { finishBookkeeping(name) }
 
