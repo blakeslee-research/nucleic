@@ -552,6 +552,33 @@ sandbox, so the blast radius is contained to the guest. Instead it's **opt-in at
 - `ClaudeCodeBackend.handleMacVMComputerCall` handles the calls (booting/reusing this session's VM
   exactly like the exec path, then dispatching the action).
 
+### 12.3a Operator hand-off — `mac_vm_request_operator`
+
+Some GUI steps a computer-use agent hits genuinely require a human: a CAPTCHA, a login / 2FA prompt,
+an interactive OS dialog. For these the agent can hand the wheel to the **user** via a second gated
+tool, `mac_vm_request_operator` (`mcp__nucleic__mac_vm_request_operator`), modeled on `host_exec`:
+
+- **Gating.** It rides on the computer-use opt-in — advertised whenever `mac_vm_computer` is (same
+  `run.allowMacVMComputer` guard), because the interactive viewer *is* the host-side
+  `MacVMComputerSurface` (§12.2), which only exists for a computer-use VM. Registered alongside the
+  computer handler in `ClaudeCodeBackend` and pre-allowed so it reaches our handler directly.
+- **Request.** The agent must pass truthful `instructions` (exactly what the user should do) and a
+  `reason` (why a human is required). `ClaudeCodeBackend.handleMacVMOperatorCall` enforces both
+  (empty instructions rejected; `reason` validated by the shared `HostExecPolicy.isAcceptableReason`),
+  boots/keeps the VM alive, then surfaces an `ApprovalRequest` (`risk: .hostExec`, so it's always
+  surfaced and never auto-approved) and **suspends** on `approvals.waitForDecision` — exactly the
+  host_exec seam.
+- **In-app flow.** `ApprovalBar` renders a `MacVMOperatorRequestCard` (instructions + the agent's
+  unverified reason) with **Decline** / **Open viewer & help**. "Open viewer & help" hands off to
+  `MacVMOperatorAssistController`, which brings the live, interactive guest window on-screen
+  (`AppStore.presentMacVMOperatorViewer` → `MacVMComputerSurface.presentOperatorAssist`, the
+  user-facing sibling of the diagnostic `setObserverVisible`) and floats a walkthrough popup over it.
+- **Resolution.** The popup — not the "Open viewer" button — resolves the still-pending approval:
+  **I did it** / **Couldn't do it** → `.allow(updatedInput: {completed, note})`; closing the popup →
+  `.deny`. The backend maps that to the tool result `{completed, note}` the agent reads, then the
+  viewer returns off-screen. Because the handler blocks on one `ApprovalRequest` for the whole
+  hand-off, the agent's call stays suspended until the user is genuinely done.
+
 ### 12.4 Base-image prerequisites
 
 **The default host-side path (§12.2) needs NONE of this** — it captures/injects host-side, so any
