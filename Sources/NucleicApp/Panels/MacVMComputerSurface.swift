@@ -168,9 +168,11 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             postScroll(dx: dx, dy: dy, view: view)
 
         case let .key(chord):
+            logHID(name, e, "key chord=\(chord) stroke=\(MacVMKeyMap.stroke(forChord: chord) != nil)")
             if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s) }
 
         case let .text(text):
+            logHID(name, e, "text \"\(text.prefix(40))\"")
             for ch in text {
                 if let s = MacVMKeyMap.stroke(forCharacter: ch) { postStroke(s) }
             }
