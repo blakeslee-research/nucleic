@@ -188,6 +188,27 @@ A `node` is:
   "children": [ … ] }
 ```
 
+### 4.4 Streaming exec (protocol v2) — the vsock replacement for SSH exec
+
+`exec` is the one **streaming** op and the transport for `mac_vm_exec` (retiring SSH-over-NAT). Unlike
+every request/reply op above, it takes over its connection for the life of the command, so the host
+opens a **dedicated** vsock connection per exec (the listener is one thread per connection → concurrent
+execs + the control channel never interfere).
+
+- **Request** (one line): `{"op":"exec","command":<shell script>}`. The host composes env exports +
+  `cd <workdir>` + the body into `command` and the guest runs it under `/bin/zsh -c` (so `/etc/zshenv`'s
+  toolchain PATH resolves), exactly as sshd used to invoke it.
+- **Frames** (one JSON object per line, tagged by `t`), guest→host: `{"t":"o","d":<b64 stdout>}`,
+  `{"t":"e","d":<b64 stderr>}`, then terminal `{"t":"x","code":<int>}` (or `{"t":"err","m":<msg>}` if the
+  spawn failed). Payload bytes are **base64** so arbitrary binary output can't break the NDJSON framing.
+- **Frames**, host→guest: `{"t":"i","d":<b64 stdin>}`, `{"t":"eof"}`, `{"t":"sig","n":<signal>}`.
+
+Host side is `MacVMExecChannel` (a `ProcessHandle` that re-splits the base64 chunks into newline
+lines); guest side is `ConnectionHandler.runExec` (spawns the process, pumps its pipes as frames, polls
+the connection for input frames). Constants are mirrored in `MacVMAgentWire.Exec` (host) and
+`VMAgentCore.AgentWire.Exec` (guest) — keep them in lockstep. The protocol version is bumped to **2**
+because a v1 agent doesn't speak `exec`.
+
 ---
 
 ## 5. The in-guest agent — `NucleicVMAgent`
