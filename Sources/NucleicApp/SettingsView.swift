@@ -469,6 +469,9 @@ private struct MacVMSettingsTab: View {
     @State private var buildError: String?
     @State private var building = false
     @State private var recoveryBooting = false
+    /// Whether the "Advanced" restore-source overrides are expanded. Driven open by picking the
+    /// "Custom" base-version option (or by finding a manual override already stored on appearance).
+    @State private var advancedExpanded = false
 
     private var supported: Bool { store.macVMSupported }
 
