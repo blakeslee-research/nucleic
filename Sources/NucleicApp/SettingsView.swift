@@ -483,9 +483,6 @@ private struct MacVMSettingsTab: View {
     @State private var confirmingBaseDelete = false
     /// Whether the base-build diagnostic monitor window is currently shown.
     @State private var observingBaseVM = false
-    /// Whether the "Advanced" restore-source overrides are expanded. Driven open by picking the
-    /// "Custom" base-version option (or by finding a manual override already stored on appearance).
-    @State private var advancedExpanded = false
     /// Whether the "Advanced" power-user toggles under the service section are expanded.
     @State private var serviceAdvancedExpanded = false
 
