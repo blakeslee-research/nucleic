@@ -279,9 +279,9 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 > The native agent is now installed on **every** base (it is the sole exec + computer-use channel), so
 > `mac_vm_exec` and computer use both ride vsock. Best-effort: any failure publishes the installed base
 > anyway. **Reentrant**: on an already-installed base it re-runs only provisioning (a normal boot, no
-> declarative options) — which is how the one-time SIP step (§12.5) completes: disable SIP once in
-> Recovery, click Build again, and the agent's AX grants land. `bundle.json` carries `MacVMBaseStatus`
-> (`accountProvisioned`, `provisioned`, `agentInstalled`, `sipDisabled`, `axAgentReady`).
+> declarative options), so clicking Build again is safe and idempotent. `bundle.json` carries
+> `MacVMBaseStatus` (`accountProvisioned`, `provisioned`, `agentInstalled`, `sipDisabled`,
+> `axAgentReady`).
 
 ---
 
