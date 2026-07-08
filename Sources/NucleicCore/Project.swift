@@ -533,11 +533,19 @@ public enum MacVMSettings {
     public static let exposeByDefaultKey = "nucleic.macvm.exposeByDefault"
 
     /// When on, sandboxed sessions also expose `mac_vm_computer` — GUI computer-use (screenshots +
-    /// mouse/keyboard) driving the VM as a Mac dev simulator. A SEPARATE opt-in from `exposeByDefault`
-    /// because it needs a base image provisioned for it (auto-login, cliclick, pre-granted Screen
-    /// Recording + Accessibility TCC — see docs/MACOS_VM.md); a headless (exec-only) base image can't
-    /// serve it. Off by default; only meaningful while the service is on.
+    /// mouse/keyboard) driving the VM as a Mac dev simulator. A SEPARATE opt-in from `exposeByDefault`.
+    /// Capture + input run **host-side** through the guest's virtual display + virtual HID
+    /// (docs/MACOS_VM.md §12), so no in-guest permissions and no SIP are required. Off by default;
+    /// only meaningful while the service is on.
     public static let computerUseByDefaultKey = "nucleic.macvm.computerUseByDefault"
+
+    /// When on, the base image ALSO installs the optional in-guest **semantic AX agent**
+    /// (`NucleicVMAgent`): Accessibility-based control (act on a UI element by identity) and the only
+    /// channel that works on a macOS 26 guest where the framebuffer bug blanks app-window pixels. It
+    /// needs the guest's TCC grants — hence the one-time **SIP** step (docs/MACOS_VM.md §12.5). OFF by
+    /// default: the DEFAULT computer-use path is host-side virtual IO, which needs neither the agent
+    /// nor SIP. Only meaningful while the service is on.
+    public static let axAgentEnabledKey = "nucleic.macvm.axAgentEnabled"
 
     /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
     /// and present, the engine clones it directly and skips the install+provision path entirely. Empty
@@ -556,6 +564,12 @@ public enum MacVMSettings {
     /// Takes precedence over `latestSupported` but not over an explicit local `restoreImagePath`. Empty
     /// → use `latestSupported` (the newest the host can run; see docs/MACOS_VM.md §guest versions).
     public static let restoreImageURLKey = "nucleic.macvm.restoreImageURL"
+
+    /// UI-only: which entry is selected in the guest-image picker (a stable id from the hardcoded
+    /// IPSW catalog, or "" for “latest supported”). The engine reads `restoreImageURL` /
+    /// `restoreImagePath`; this just remembers the picker position so a chosen entry stays selected
+    /// across launches (including placeholder entries whose `.ipsw` isn't published yet).
+    public static let restoreImageChoiceKey = "nucleic.macvm.restoreImageChoice"
 
     /// Per-session guest resource ceilings. Applied to the cloned VM at boot; `0`/unset → the defaults.
     public static let vmCPUsKey = "nucleic.macvm.cpus"
@@ -586,9 +600,15 @@ public enum MacVMSettings {
     }
 
     /// Whether sandboxed sessions expose `mac_vm_computer` (GUI computer-use) by default (only while
-    /// the service is on). Requires a computer-use-provisioned base image.
+    /// the service is on). Host-side virtual IO, so any installed base can serve it — no provisioning.
     public static var computerUseByDefault: Bool {
         serviceEnabled && defaults.bool(forKey: computerUseByDefaultKey)
+    }
+
+    /// Whether the base image installs the optional in-guest semantic AX agent (the SIP-gated add-on;
+    /// see ``axAgentEnabledKey``). Only meaningful while the service is on.
+    public static var axAgentEnabled: Bool {
+        serviceEnabled && defaults.bool(forKey: axAgentEnabledKey)
     }
 
     /// Configured prebuilt-base path, or `nil`/empty when unset.

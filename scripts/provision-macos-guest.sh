@@ -497,6 +497,13 @@ echo "✓ Provisioning complete. This guest is now Nucleic's golden base."
 echo "  Shutting DOWN cleanly so the host can clone the base bundle (a running/dirty guest can't be)."
 echo "  After it powers off, verify from the host with the default macvm-spike round-trip."
 echo "────────────────────────────────────────────────────────────────────────────────────────────────"
+# When Nucleic drives this over SSH it wants to read back the provisioning result (SIP/TCC/agent
+# state) BEFORE the guest powers off, so it sets NUCLEIC_PROVISION_NO_SHUTDOWN=1 and owns the
+# shutdown itself. A hands-on run leaves it unset and shuts down here as before.
+if [ "${NUCLEIC_PROVISION_NO_SHUTDOWN:-0}" = "1" ]; then
+  echo "▸ [8/8] Skipping shutdown (NUCLEIC_PROVISION_NO_SHUTDOWN=1 — the caller will power off)."
+  exit 0
+fi
 echo "▸ [8/8] Shutting down …"
 # `shutdown -h now` requires root; run last so nothing after it matters.
 sudo shutdown -h now

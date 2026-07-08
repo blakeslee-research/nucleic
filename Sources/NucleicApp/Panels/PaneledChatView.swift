@@ -39,7 +39,7 @@ struct PaneledChatView: View {
     /// Per-kind subtitle shown under the title in each pane's chat-matching header.
     private func subtitle(for kind: PanelKind) -> String {
         switch kind {
-        case .fileExplorer, .terminal:
+        case .fileExplorer, .terminal, .vmMonitor:
             worktreeName
         case .editor:
             fileSelection.selected.map { ($0.path as NSString).lastPathComponent } ?? "No file open"
@@ -51,7 +51,7 @@ struct PaneledChatView: View {
     private func headerAccessory(for kind: PanelKind) -> AnyView {
         switch kind {
         case .editor: AnyView(EditorHeaderControls())
-        case .fileExplorer, .terminal: AnyView(EmptyView())
+        case .fileExplorer, .terminal, .vmMonitor: AnyView(EmptyView())
         }
     }
 

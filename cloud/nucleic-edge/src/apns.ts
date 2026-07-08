@@ -119,9 +119,11 @@ export function adoptLiveActivityPayload(): Record<string, unknown> {
   };
 }
 
-/** How long a "Done" end push lingers on screen before iOS dismisses it — long enough to read the
- * finished glance, short enough not to loiter (UX_IOS §5.3). Kept in step with the phone's
- * `LiveActivityManager.doneLinger`. */
+/** How long an `end`-push that carries a "Done" content-state lingers before iOS dismisses it. The
+ * host no longer uses this path — a finished run is now *held* on the lock screen via ordinary
+ * updates until the user opens the app (UX_IOS §5.3, `SyncHost.performLiveActivityPush`), and the
+ * end push it then sends is bare (immediate dismissal). Retained only so a content-bearing end still
+ * lingers rather than flashing, should any caller send one. */
 const DONE_LINGER_SECONDS = 4;
 
 /** Static attributes + type name a push-to-start push must carry (iOS 17.2+) so ActivityKit knows

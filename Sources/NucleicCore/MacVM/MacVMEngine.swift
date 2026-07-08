@@ -40,6 +40,9 @@ public actor MacVMEngine {
         let memoryCeilingBytes: UInt64
         /// When the VM was started (for a coarse CPU estimate / uptime).
         let startedAt: Date
+        /// True when this VM was booted computer-use-capable (main queue + a host-side surface bound),
+        /// so the computer-use dispatch prefers the SIP-free host-IO path over SSH/agent.
+        var computerUse: Bool = false
     }
 
     /// On-disk root for engine artifacts: the cached restore image, the host SSH keypair, the golden
@@ -79,6 +82,22 @@ public actor MacVMEngine {
     /// True while a base-image build is in flight, so a second ``buildBaseImage`` call can't remove the
     /// shared `base.building` temp bundle out from under the running installer. Actor-guarded.
     var baseBuilding = false
+    /// True while the base is booted writable for a **Recovery** session (`csrutil disable`), set via
+    /// ``beginBaseRecovery()``/``endBaseRecovery()``. Both flags block cutting a fresh session clone
+    /// from the base, since cloning reads the base disk that would then be mid-write.
+    var baseRecoveryActive = false
+
+    /// The base disk is being written (a build/provisioning pass, or a Recovery session), so it must
+    /// not be read for a copy-on-write clone right now (a torn read would corrupt the clone).
+    var baseIsBusy: Bool { baseBuilding || baseRecoveryActive }
+
+    /// Host-side computer-use surface (VZVirtualMachineView framebuffer capture + HID injection),
+    /// injected by the app layer at startup. `nil` in headless/spike contexts — computer use then
+    /// falls back to the SSH path. Only computer-use VMs (main-queue) get a surface bound.
+    private var surfaceHost: (any MacVMSurfaceHost)?
+
+    /// Wire the app-layer host-IO surface (called once at startup, like the manager injection).
+    public func setSurfaceHost(_ host: any MacVMSurfaceHost) { surfaceHost = host }
 
     public init(storageRoot: URL? = nil) {
         self.storageRoot = storageRoot ?? Self.defaultStorageRoot()
@@ -186,22 +205,30 @@ public actor MacVMEngine {
         let mac: String
         if bundle.isComplete {
             // Reuse an existing clone (idle-restart / relaunch): its identity + MAC persist on disk.
+            // This touches only the clone's own disk, so it's safe even while the base is busy.
             mac = (try? String(contentsOf: bundle.macAddressURL, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? Self.randomMAC()
         } else {
+            // Cutting a fresh clone READS the base disk — refuse while it's booted writable (a build/
+            // provisioning pass or a Recovery session), so the clone can't capture a torn state.
+            guard !baseIsBusy else {
+                throw MacVMError.baseBusy(
+                    "the base image is being provisioned or edited — retry once it's done")
+            }
             mac = try cloneBase(base, to: bundle)
         }
 
         let config: VZVirtualMachineConfiguration
         do {
-            config = try buildConfiguration(
+            config = try Self.makeConfiguration(
                 bundle: bundle, cpus: spec.cpus, memoryGiB: spec.memoryGiB, mac: mac,
                 mounts: spec.mounts)
         } catch {
             throw MacVMError.startFailed("configuration: \(error)")
         }
 
-        let instance = MacVMInstance(configuration: config, label: spec.name)
+        let instance = MacVMInstance(
+            configuration: config, label: spec.name, mainQueue: spec.computerUse)
         do {
             try await instance.start()
         } catch {
@@ -211,8 +238,17 @@ public actor MacVMEngine {
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
         live[spec.name] = LiveVM(
             instance: instance, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
-            ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date())
+            ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
+            computerUse: spec.computerUse)
         syncBackgroundActivity()
+
+        // Bind the host-side computer-use surface (framebuffer capture + HID) to this VM, so the
+        // agent can see/drive it with no in-guest software, no TCC, no SIP. Attaching right after
+        // start (before SSH is even up) lets the surface render the boot/login screen too.
+        if spec.computerUse, let host = surfaceHost {
+            await host.attach(
+                name: spec.name, virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
+        }
         // A guest that powers itself off (in-guest `shutdown`, panic, OOM) must not linger in `live`
         // — that would leak a concurrency slot and pin the app-activity assertion. Clear it when the
         // VZ delegate reports the stop. The hook hops back onto this actor.
@@ -246,6 +282,7 @@ public actor MacVMEngine {
         guard let entry = live[name] else { return }
         live[name] = nil
         syncBackgroundActivity()
+        if entry.computerUse { Task { await surfaceHost?.detach(name: name) } }
         #if arch(arm64)
         if case .available(let client) = entry.agent {
             Task { await client.close() }
@@ -318,6 +355,7 @@ public actor MacVMEngine {
     /// `ensureRunning` reboots it without re-installing. Drops the registry entry; best-effort.
     public func stop(name: String) async {
         guard let entry = live[name] else { return }
+        if entry.computerUse { await surfaceHost?.detach(name: name) }
         #if arch(arm64)
         if case .available(let client) = entry.agent { await client.close() }
         await entry.instance.stop()
@@ -372,6 +410,49 @@ public actor MacVMEngine {
         guard let entry = live[name] else { return nil }
         return MacVMResourceSample(
             cpuPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: entry.memoryCeilingBytes)
+    }
+
+    // MARK: - Host-side computer-use surface (SIP-free framebuffer capture + HID injection)
+
+    /// Whether `name` has a bound host-side surface — a computer-use VM booted with the app's surface
+    /// injected. When true, the computer-use dispatch drives it host-side (no in-guest agent/TCC/SIP).
+    func hasComputerSurface(_ name: String) -> Bool {
+        surfaceHost != nil && (live[name]?.computerUse ?? false)
+    }
+
+    /// Host-side framebuffer capture (JPEG base64, 1920×1200) for a computer-use VM, or `nil`.
+    func captureSurfaceBase64(name: String) async -> String? {
+        guard hasComputerSurface(name), let data = await surfaceHost?.capture(name: name) else {
+            return nil
+        }
+        return data.base64EncodedString()
+    }
+
+    /// Inject one host-side input action into a computer-use VM (no-op without a surface).
+    func sendSurfaceInput(name: String, _ input: MacVMSurfaceInput) async {
+        guard hasComputerSurface(name) else { return }
+        await surfaceHost?.send(name: name, input)
+    }
+
+    /// Host-tracked pointer position for a computer-use VM (we synthesize the moves).
+    func surfaceCursor(name: String) async -> Point? {
+        guard hasComputerSurface(name) else { return nil }
+        return await surfaceHost?.cursorPosition(name: name)
+    }
+
+    /// Current GUI framebuffer of the named guest as a base64 JPEG, for the live **VM monitor** panel.
+    /// Reuses the computer-use `screenshot` path — the native in-guest agent's ScreenCaptureKit capture
+    /// when present, else SSH `screencapture` in the console user's Aqua session — but with no lifecycle
+    /// effect, and returns `nil` (rather than throwing) when the VM isn't running or the capture is
+    /// empty/unavailable, so a passive monitor can poll it cheaply. Like computer-use, it needs a base
+    /// image provisioned for screen capture (Screen Recording TCC + auto-login); an unprovisioned guest
+    /// yields `nil` and the panel shows a "no signal" placeholder.
+    public func captureScreen(name: String) async -> String? {
+        guard live[name] != nil else { return nil }
+        return try? await performComputerAction(
+            name: name, action: "screenshot", x: nil, y: nil, text: nil,
+            scrollDirection: nil, scrollAmount: nil, durationMs: nil
+        ).imageBase64
     }
 
     /// On app launch, reconcile on-disk clone bundles: keep only the active sessions' clones and drop
@@ -490,7 +571,7 @@ public actor MacVMEngine {
 
     /// Poll the vmnet NAT DHCP lease file for `mac`'s address, then wait until sshd answers. Bounded so
     /// a guest that never comes up fails cleanly rather than hanging a turn.
-    private func awaitGuestReady(mac: String, user: String) async throws -> String {
+    func awaitGuestReady(mac: String, user: String) async throws -> String {
         let deadline = Date().addingTimeInterval(240)  // first boot: login window + launchd + sshd
         var ip: String?
         while Date() < deadline {
@@ -575,8 +656,13 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
     /// Fired (once) when the guest powers itself off or stops with an error.
     private var onStop: (@Sendable () -> Void)? = nil
 
-    init(configuration: VZVirtualMachineConfiguration, label: String) {
-        let q = DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)")
+    init(configuration: VZVirtualMachineConfiguration, label: String, mainQueue: Bool = false) {
+        // Computer-use VMs run on the MAIN queue so a `VZVirtualMachineView` can bind to them (the
+        // view + its VM must share the main thread). Safe: `init` is called from the engine actor,
+        // which never runs on main, so `main.sync` below can't deadlock. Exec-only VMs keep a
+        // dedicated background queue. macOS caps concurrent macOS guests at 2, so main-queue VMs are
+        // not a scalability concern.
+        let q = mainQueue ? DispatchQueue.main : DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)")
         self.queue = q
         self.vm = q.sync { VZVirtualMachine(configuration: configuration, queue: q) }
         super.init()

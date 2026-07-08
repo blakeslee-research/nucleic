@@ -106,7 +106,18 @@ struct RootView: View {
             // never in-window content, which is exactly how Safari's sidebar stays neutral
             // beside vividly-colored page content. Extends through the safe area so the
             // title-bar region above the list is shielded too.
-            .background { SidebarGlassBackground().ignoresSafeArea() }
+            //
+
+            // The raw material read as a detached slab of desktop blur, so a wash of the
+            // theme's sidebar color layers over it, densifying the glass a step to match
+            // the weight of the rest of the chrome.
+            .background {
+                ZStack {
+                    SidebarGlassBackground()
+                    AppTheme.sidebar.opacity(0.55)
+                }
+                .ignoresSafeArea()
+            }
             // Sample one recent-row's height (hidden) so the swappable section can cap
             // itself at eight cards regardless of the user's text-size setting.
             .background(alignment: .top) { cardHeightSampler }

@@ -8,7 +8,10 @@ import Virtualization
 /// framework completion handler through a `CheckedContinuation` — the object is created inside the
 /// callback and touched nowhere else until it lands on the engine actor, so the transfer is a
 /// disconnected hand-off despite the type lacking a `Sendable` conformance.
-struct UncheckedSendableBox<T>: @unchecked Sendable { let value: T }
+public struct UncheckedSendableBox<T>: @unchecked Sendable {
+    public let value: T
+    public init(value: T) { self.value = value }
+}
 
 /// On-disk layout of one macOS **VM bundle** — the golden base or a per-session clone. Mirrors the
 /// bundle Apple's "Running macOS in a virtual machine on Apple silicon" sample uses: the platform
@@ -60,14 +63,61 @@ extension MacVMEngine {
     /// The installed guest macOS version of the current base bundle (read from `bundle.json`), for the
     /// settings panel. `nil` when no base exists, or when a prebuilt bundle was produced out-of-band
     /// without version metadata.
-    public func baseImageOSVersion() -> String? {
+    public func baseImageOSVersion() -> String? { currentBaseStatus().osVersion }
+
+    /// The current base bundle's provisioning status (installed / exec-ready / computer-use-ready),
+    /// for the settings panel. Prefers a configured prebuilt bundle, else the engine-built base;
+    /// all-false when neither is complete.
+    public func currentBaseStatus() -> MacVMBaseStatus {
         let bundle = MacVMSettings.basePrebuiltPath.map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
             ?? MacVMBundle(root: builtBaseDir)
-        guard bundle.isComplete,
-            let data = try? Data(contentsOf: bundle.metadataURL),
+        guard bundle.isComplete else { return MacVMBaseStatus() }
+        var status = readBaseStatus(bundle)
+        status.installed = true  // a complete bundle is installed even if it predates the metadata
+        return status
+    }
+
+    /// Filesystem path of the current (complete) base bundle — the prebuilt one if configured, else
+    /// the engine-built base — or `nil` when none exists. The Recovery helper builds a VZ config from
+    /// it (via ``makeConfiguration``) to boot the base into recoveryOS for the one-time `csrutil disable`.
+    public func baseBundleRootPath() -> String? {
+        let bundle = MacVMSettings.basePrebuiltPath.map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
+            ?? MacVMBundle(root: builtBaseDir)
+        return bundle.isComplete ? bundle.root.path : nil
+    }
+
+    /// Claim the base for an exclusive **Recovery** boot (the app-layer window boots it writable, so
+    /// the engine must know to refuse builds + fresh clones meanwhile). Returns the base path on
+    /// success; throws ``MacVMError/baseBusy(_:)`` if the base is already building or in Recovery, or
+    /// ``MacVMError/baseImageMissing(_:)`` when there's no base to boot. Pair with ``endBaseRecovery()``.
+    public func beginBaseRecovery() throws -> String {
+        guard !baseIsBusy else {
+            throw MacVMError.baseBusy(
+                baseBuilding ? "a base image build is in progress" : "a Recovery session is already open")
+        }
+        guard let path = baseBundleRootPath() else {
+            throw MacVMError.baseImageMissing("no base image has been built yet")
+        }
+        baseRecoveryActive = true
+        return path
+    }
+
+    /// Release the base after a Recovery window closes (its VM powered off), re-allowing builds/clones.
+    public func endBaseRecovery() { baseRecoveryActive = false }
+
+    /// Read the base's provisioning status from `bundle.json` (all-false when absent/unreadable).
+    func readBaseStatus(_ bundle: MacVMBundle) -> MacVMBaseStatus {
+        guard let data = try? Data(contentsOf: bundle.metadataURL),
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        return json["osVersion"] as? String
+        else { return MacVMBaseStatus() }
+        return MacVMBaseStatus(json: json)
+    }
+
+    /// Persist the base's provisioning status to `bundle.json`.
+    func writeBaseStatus(_ bundle: MacVMBundle, _ status: MacVMBaseStatus) {
+        if let data = try? JSONSerialization.data(withJSONObject: status.dictionary) {
+            try? data.write(to: bundle.metadataURL)
+        }
     }
 
     // MARK: - Cloning
@@ -134,7 +184,11 @@ extension MacVMEngine {
     /// the framework's allowed range, and attach the standard device set. A display, keyboard, and
     /// trackpad are included so the *same* config can be shown in a window while provisioning the base
     /// (Setup Assistant needs a display); clones run headless and simply never present the view.
-    func buildConfiguration(
+    ///
+    /// `nonisolated static` on purpose: it reads only the (Sendable) bundle files and constructs VZ
+    /// objects — no engine-actor state — so both the actor and the main-actor GUI window (the Recovery
+    /// helper) can build a config from the same code without crossing isolation.
+    public nonisolated static func makeConfiguration(
         bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount]
     ) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
@@ -187,7 +241,7 @@ extension MacVMEngine {
     }
 
     /// Reconstruct the Mac platform from a bundle's persisted identity + this bundle's aux storage.
-    private func loadMacPlatform(bundle: MacVMBundle) throws -> VZMacPlatformConfiguration {
+    nonisolated private static func loadMacPlatform(bundle: MacVMBundle) throws -> VZMacPlatformConfiguration {
         let platform = VZMacPlatformConfiguration()
         platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: bundle.auxiliaryStorageURL)
 
@@ -247,14 +301,34 @@ extension MacVMEngine {
             throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
         }
         // Serialize base builds: two concurrent ones share the `base.building` temp path and would
-        // delete each other's work-in-progress. The check+set is atomic on the actor (no await between).
-        guard !baseBuilding else {
-            throw MacVMError.installFailed("a base image build is already in progress")
+        // delete each other's work-in-progress; a Recovery session has the base booted writable. The
+        // check+set is atomic on the actor (no await between).
+        guard !baseIsBusy else {
+            throw MacVMError.installFailed(
+                baseRecoveryActive
+                    ? "the base image is open in a Recovery window — close it first"
+                    : "a base image build is already in progress")
         }
         baseBuilding = true
         defer { baseBuilding = false }
         try ensureSSHKey()
         let fm = FileManager.default
+
+        // Reentrancy: if the base is already installed + account-provisioned, skip the multi-GB
+        // install and (re)run only the toolchain/agent provisioning pass. This is the "disable SIP,
+        // click Build again" path, and lets a user re-provision after enabling computer use.
+        let existingBase = MacVMBundle(root: builtBaseDir)
+        if existingBase.isComplete, MacVMSettings.basePrebuiltPath == nil {
+            let status = readBaseStatus(existingBase)
+            guard status.accountProvisioned else {
+                throw MacVMError.provisionFailed(
+                    "the installed base has no key-authorized `agent` account yet — finish account "
+                        + "setup first (docs/MACOS_VM.md §4).")
+            }
+            try await provisionAndFinalize(bundle: existingBase, base: status)
+            return
+        }
+
         try fm.createDirectory(at: restoreDir, withIntermediateDirectories: true)
 
         let restoreURL = try await resolveRestoreImage(localPath: localRestoreImagePath)
@@ -282,6 +356,11 @@ extension MacVMEngine {
         try? fm.removeItem(at: tmpBundle.root)
         try fm.createDirectory(at: tmpBundle.root, withIntermediateDirectories: true)
 
+        // Set inside the install do-block once the base is published; the toolchain/agent
+        // provisioning pass then runs AFTER the catch, so its (non-install) errors aren't wrapped
+        // with the install-failure host/guest hint.
+        var provisionTarget: (bundle: MacVMBundle, status: MacVMBaseStatus)?
+
         do {
             try createInstallPlatform(into: tmpBundle, requirements: requirements)
             try Self.createDiskImage(
@@ -291,7 +370,7 @@ extension MacVMEngine {
             // The install MAC is reused for the (macOS 27+) first-boot provisioning pass below —
             // the DHCP lease keyed to it is how that pass finds the guest's IP.
             let installMAC = Self.randomMAC()
-            let config = try buildConfiguration(
+            let config = try Self.makeConfiguration(
                 bundle: tmpBundle,
                 cpus: max(requirements.minimumSupportedCPUCount, MacVMSettings.defaultVMCPUs),
                 memoryGiB: MacVMSettings.defaultVMMemoryGiB,
@@ -312,20 +391,23 @@ extension MacVMEngine {
                 accountProvisioned = await firstBootProvisionAccount(config: config, mac: installMAC)
             }
 
-            // Record the installed guest macOS version so the app can display it and validate host
-            // compatibility on reload.
-            let meta: [String: Any] = [
-                "installed": true, "provisioned": false,
-                "accountProvisioned": accountProvisioned,
-                "osVersion": guestVersion, "buildVersion": restoreImage.buildVersion,
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: meta) {
-                try? data.write(to: tmpBundle.metadataURL)
-            }
-            // Publish.
+            // Record the installed guest macOS version + account state, then publish the base FIRST
+            // (so a later provisioning failure can't discard the multi-GB install) and provision it
+            // in place afterwards.
+            let installedStatus = MacVMBaseStatus(
+                installed: true, accountProvisioned: accountProvisioned,
+                osVersion: guestVersion, buildVersion: restoreImage.buildVersion)
+            writeBaseStatus(tmpBundle, installedStatus)
             try? fm.removeItem(at: builtBaseDir)
             try fm.moveItem(at: tmpBundle.root, to: builtBaseDir)
-            baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
+
+            if accountProvisioned {
+                provisionTarget = (MacVMBundle(root: builtBaseDir), installedStatus)
+            } else {
+                // ≤26 / first-boot-failed: no SSH-reachable account yet, so provisioning can't run.
+                // Leave the installed base for the manual Setup-Assistant path (docs/MACOS_VM.md §4.2).
+                baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
+            }
         } catch {
             try? fm.removeItem(at: tmpBundle.root)
             baseProgress = nil
@@ -342,6 +424,11 @@ extension MacVMEngine {
                     + "or pin an older restore image (Settings ▸ Virtual Machines)."
             }
             throw MacVMError.installFailed(String(describing: error) + hint)
+        }
+
+        // The install + account are published; now provision the toolchain + native agent over SSH.
+        if let target = provisionTarget {
+            try await provisionAndFinalize(bundle: target.bundle, base: target.status)
         }
     }
 

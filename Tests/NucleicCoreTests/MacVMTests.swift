@@ -168,11 +168,87 @@ import Testing
 
     @Test func baseProgressLabelsAreDistinctAndNonEmpty() {
         let phases: [MacVMBaseProgress.Phase] = [
-            .downloadingRestoreImage, .installing, .provisioning, .ready,
+            .downloadingRestoreImage, .installing, .firstBootSetup, .provisioning,
+            .installingAgent, .finalizing, .ready,
         ]
         let labels = phases.map { MacVMBaseProgress(phase: $0).label }
         #expect(Set(labels).count == labels.count)
         #expect(labels.allSatisfy { !$0.isEmpty })
+    }
+
+    // MARK: - Base status (bundle.json ⇄ MacVMBaseStatus, provisioning readback)
+
+    @Test func baseStatusJSONRoundTripsAndDefaultsMissingKeys() {
+        let full = MacVMBaseStatus(
+            installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true,
+            sipDisabled: true, axAgentReady: true, osVersion: "27.0", buildVersion: "26A1")
+        // Round-trip through the dictionary the bundle.json is (de)serialized as.
+        let back = MacVMBaseStatus(json: full.dictionary)
+        #expect(back == full)
+        // Computer use is host-side, so "ready" == installed (no provisioning / SIP).
+        #expect(MacVMBaseStatus(installed: true).computerUseReady)
+        #expect(!MacVMBaseStatus().computerUseReady)
+        // A legacy base's `computerUseReady` key maps onto the AX-agent readiness (its old meaning).
+        let legacy = MacVMBaseStatus(json: ["installed": true, "computerUseReady": true, "osVersion": "26.0"])
+        #expect(legacy.installed)
+        #expect(legacy.axAgentReady)
+        #expect(legacy.osVersion == "26.0")
+    }
+
+    @Test func baseStatusSummaryReflectsReadiness() {
+        #expect(MacVMBaseStatus().summary.contains("No base"))
+        #expect(MacVMBaseStatus(installed: true).summary.contains("account"))  // installed, no account yet
+        // A provisioned base: computer use works host-side (no SIP mentioned).
+        let provisioned = MacVMBaseStatus(installed: true, accountProvisioned: true, provisioned: true)
+        #expect(provisioned.summary.contains("computer use"))
+        #expect(!provisioned.summary.contains("SIP"))
+        #expect(MacVMBaseStatus(
+            installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true,
+            sipDisabled: true, axAgentReady: true).summary.contains("AX"))
+    }
+
+    // MARK: - Host-side input keymap + scroll
+
+    @Test func keyMapParsesChordsWithModifiers() {
+        let s = MacVMKeyMap.stroke(forChord: "cmd+shift+s")
+        #expect(s?.keyCode == 0x01)  // 's'
+        #expect(s?.command == true)
+        #expect(s?.shift == true)
+        #expect(MacVMKeyMap.stroke(forChord: "return")?.keyCode == 0x24)
+        #expect(MacVMKeyMap.stroke(forChord: "enter")?.keyCode == 0x24)  // alias
+        #expect(MacVMKeyMap.stroke(forChord: "boguskey") == nil)
+    }
+
+    @Test func keyMapTypesCharactersWithShiftForUppercaseAndSymbols() {
+        let a = MacVMKeyMap.stroke(forCharacter: "a")
+        #expect(a?.keyCode == 0x00)
+        #expect(a?.shift == false)
+        #expect(MacVMKeyMap.stroke(forCharacter: "A")?.shift == true)
+        #expect(MacVMKeyMap.stroke(forCharacter: "A")?.keyCode == 0x00)
+        // Shifted symbol: '!' is shift+'1'.
+        #expect(MacVMKeyMap.stroke(forCharacter: "!")?.shift == true)
+        #expect(MacVMKeyMap.stroke(forCharacter: "!")?.keyCode == 0x12)
+    }
+
+    @Test func scrollDeltasMapDirectionToSignedLines() {
+        #expect(MacVMEngine.scrollDeltas(direction: "down", amount: 3) == (0, -3))
+        #expect(MacVMEngine.scrollDeltas(direction: "up", amount: 5) == (0, 5))
+        #expect(MacVMEngine.scrollDeltas(direction: "left", amount: 2) == (2, 0))
+        #expect(MacVMEngine.scrollDeltas(direction: "right", amount: 2) == (-2, 0))
+    }
+
+    @Test func parseProvisionStatusReadsGuestReadbackLine() {
+        let flags = MacVMEngine.parseProvisionStatus("SIP=1 APP=1 LA=1 TCC=3")
+        #expect(flags.sipDisabled)
+        #expect(flags.agentApp)
+        #expect(flags.launchAgent)
+        #expect(flags.tccCount == 3)
+        // Order-independent and tolerant of surrounding noise / SIP-on / partial grants.
+        let partial = MacVMEngine.parseProvisionStatus("noise\nTCC=0 APP=1 SIP=0 LA=0\nmore")
+        #expect(!partial.sipDisabled)
+        #expect(partial.agentApp)
+        #expect(!partial.launchAgent)
+        #expect(partial.tccCount == 0)
     }
 
     // MARK: - Settings (isolated task-local defaults suite)

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import NucleicCore
 import NucleicProtocol
 
@@ -450,9 +451,11 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.serviceEnabledKey) private var serviceEnabled = false
     @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = false
     @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = false
+    @AppStorage(MacVMSettings.axAgentEnabledKey) private var axAgentEnabled = false
     @AppStorage(MacVMSettings.basePrebuiltPathKey) private var basePrebuiltPath = ""
     @AppStorage(MacVMSettings.restoreImagePathKey) private var restoreImagePath = ""
     @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
+    @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = ""
     @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
     @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
     @AppStorage(MacVMSettings.maxConcurrentVMsKey)
@@ -461,8 +464,10 @@ private struct MacVMSettingsTab: View {
     @State private var baseProgress: MacVMBaseProgress?
     @State private var runningVMs: [MacVMEntry] = []
     @State private var baseOSVersion: String?
+    @State private var baseStatus: MacVMBaseStatus?
     @State private var buildError: String?
     @State private var building = false
+    @State private var recoveryBooting = false
 
     private var supported: Bool { store.macVMSupported }
 
@@ -494,11 +499,20 @@ private struct MacVMSettingsTab: View {
                     .disabled(!serviceEnabled || !supported)
                 if computerUseByDefault {
                     Text("Lets agents SEE and drive the VM's GUI (the `mac_vm_computer` tool) as a Mac "
-                        + "dev simulator. Needs a base image provisioned for it (auto-login, cliclick, "
-                        + "Screen Recording + Accessibility permissions). On a macOS 26 guest, a known VZ "
-                        + "bug can blank app windows in screenshots — use a macOS 15 base image for "
-                        + "reliable app-debugging. See docs/MACOS_VM.md.")
+                        + "dev simulator. Capture + input run **host-side** through the VM's virtual "
+                        + "display and virtual keyboard/mouse — no in-guest setup, no permissions, no "
+                        + "SIP. Works on any installed base. See docs/MACOS_VM.md.")
                         .settingsCaption()
+                    Toggle("Semantic AX agent (advanced — needs SIP disabled once)", isOn: $axAgentEnabled)
+                        .disabled(!serviceEnabled || !supported)
+                    if axAgentEnabled {
+                        Text("Also installs the in-guest NucleicVMAgent for **semantic** control (act on "
+                            + "a UI element by identity via `ax_*`) and to drive app windows on a macOS 26 "
+                            + "guest, where the VZ framebuffer bug blanks them in pixel screenshots. This "
+                            + "is the one path that needs the guest's TCC grants — hence a one-time SIP "
+                            + "step after building the base (below).")
+                            .settingsCaption()
+                    }
                 }
             }
 
@@ -519,33 +533,62 @@ private struct MacVMSettingsTab: View {
                     Button {
                         Task { await runBaseBuild() }
                     } label: {
-                        Label("Build base image", systemImage: "square.and.arrow.down.on.square")
+                        Label(
+                            baseStatus?.installed == true
+                                ? "Rebuild / re-provision base image" : "Build base image",
+                            systemImage: "square.and.arrow.down.on.square")
                     }
                     .disabled(!supported || building)
-                    Text("Installs macOS from Apple's restore image (~14 GB), then you provision the "
-                        + "dev toolchain (Xcode, simulators, node, python) once. See docs/MACOS_VM.md "
-                        + "and scripts/build-macos-base.sh. Or point at a prebuilt bundle below.")
+                    Text("One click: downloads + installs macOS (~14 GB), creates the agent account "
+                        + "(macOS 27), and installs the dev toolchain (Xcode, node, python) — plus the "
+                        + "in-guest agent when computer use is on. See docs/MACOS_VM.md. Or point at a "
+                        + "prebuilt bundle below.")
                         .settingsCaption()
+                    if let baseStatus, baseStatus.installed {
+                        baseStatusView(baseStatus)
+                    }
                 }
                 if let buildError {
                     Text(buildError).font(.caption).foregroundStyle(.red)
                 }
-                LabeledContent("Prebuilt base bundle") {
-                    TextField("optional path", text: $basePrebuiltPath)
-                        .textFieldStyle(.roundedBorder)
+                Picker("Guest macOS image", selection: $restoreImageChoice) {
+                    Text("Latest supported (default)").tag("")
+                    ForEach(Self.ipswCatalog) { choice in
+                        Text(choice.label).tag(choice.id)
+                    }
                 }
-                LabeledContent("Restore image (.ipsw)") {
-                    TextField("optional local path", text: $restoreImagePath)
-                        .textFieldStyle(.roundedBorder)
+                .onChange(of: restoreImageChoice) { _, newValue in
+                    applyIPSWChoice(newValue)
                 }
-                LabeledContent("Restore image URL") {
-                    TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
-                        .textFieldStyle(.roundedBorder)
-                }
-                Text("Leave the path and URL empty to install the newest macOS the host can run (a "
-                    + "macOS N guest needs a macOS N+ host). Supply a version-specific .ipsw or URL to "
-                    + "pin a version — e.g. a macOS 15 image for reliable computer-use. See docs/MACOS_VM.md.")
+                Text("Pick a guest macOS to install, or leave on **Latest supported** for the newest the "
+                    + "host can run (a macOS N guest needs a macOS N+ host). Entries whose image isn't "
+                    + "published yet fall back to the latest until their `.ipsw` ships. Override with an "
+                    + "explicit path or URL under **Advanced**. See docs/MACOS_VM.md.")
                     .settingsCaption()
+
+                DisclosureGroup("Advanced") {
+                    LabeledContent("Prebuilt base bundle") {
+                        HStack {
+                            TextField("optional path", text: $basePrebuiltPath)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Browse…") { chooseBasePrebuiltBundle() }
+                        }
+                    }
+                    LabeledContent("Restore image (.ipsw)") {
+                        HStack {
+                            TextField("optional local path", text: $restoreImagePath)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Browse…") { chooseRestoreImage() }
+                        }
+                    }
+                    LabeledContent("Restore image URL") {
+                        TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    Text("A local path or URL takes precedence over the picker above. Leave all empty to "
+                        + "install the newest macOS the host can run. See docs/MACOS_VM.md.")
+                        .settingsCaption()
+                }
             }
             .disabled(!supported)
 
@@ -571,6 +614,97 @@ private struct MacVMSettingsTab: View {
         .task { await poll() }
     }
 
+    // MARK: - Guest-image (.ipsw) catalog
+
+    /// One selectable restore image in the hardcoded catalog. `url` is the remote `.ipsw`; an empty
+    /// `url` is a placeholder (image not published yet) that falls back to "latest supported".
+    private struct IPSWChoice: Identifiable, Hashable {
+        let id: String
+        let label: String
+        let url: String
+    }
+
+    /// Hardcoded list of guest macOS restore images offered in the picker. Selecting one writes its
+    /// `url` into the `restoreImageURL` setting (empty → clears it, i.e. latest supported).
+    private static let ipswCatalog: [IPSWChoice] = [
+        IPSWChoice(
+            id: "macos27-devbeta",
+            label: "macOS 27 Developer Beta",
+            url: "https://updates.cdn-apple.com/2026SummerSeed/fullrestores/140-36017/"
+                + "0F8D2136-7924-4F3E-A9AA-99722A9EFB39/UniversalMac_27.0_26A5378j_Restore.ipsw"),
+        IPSWChoice(id: "macos27-publicbeta", label: "macOS 27 Public Beta", url: ""),
+    ]
+
+    /// Look up a catalog choice by its picker id.
+    private static func ipswChoice(for id: String) -> IPSWChoice? {
+        ipswCatalog.first { $0.id == id }
+    }
+
+    /// Apply a picker selection: write the chosen image's URL into the restore-image URL setting
+    /// (empty for the default entry or a not-yet-published placeholder).
+    private func applyIPSWChoice(_ id: String) {
+        restoreImageURL = Self.ipswChoice(for: id)?.url ?? ""
+    }
+
+    /// Browse for a local `.ipsw` restore image and store its path.
+    private func chooseRestoreImage() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "ipsw")].compactMap { $0 }
+        panel.message = "Choose a macOS restore image (.ipsw)"
+        if panel.runModal() == .OK, let url = panel.url { restoreImagePath = url.path }
+    }
+
+    /// Browse for a prebuilt golden base VM bundle (a directory/package) and store its path.
+    private func chooseBasePrebuiltBundle() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a prebuilt base VM bundle"
+        if panel.runModal() == .OK, let url = panel.url { basePrebuiltPath = url.path }
+    }
+
+    /// Post-build status: exec-ready vs. fully computer-use-ready, with the one-time SIP guidance +
+    /// Recovery button when computer use is enabled but SIP is still on in the guest.
+    @ViewBuilder
+    private func baseStatusView(_ status: MacVMBaseStatus) -> some View {
+        // Computer use works host-side on any installed base (no SIP). Show the readiness line, and the
+        // one-time SIP/Recovery step ONLY for the optional semantic AX agent when it's enabled but not
+        // yet ready.
+        if status.axAgentReady {
+            Label("Ready — builds + computer use + semantic AX.", systemImage: "checkmark.seal.fill")
+                .font(.caption).foregroundStyle(.green)
+        } else if status.provisioned {
+            Label("Ready — builds + computer use.", systemImage: "checkmark.seal.fill")
+                .font(.caption).foregroundStyle(.green)
+        } else {
+            Label("Computer use ready. Toolchain provisioning incomplete — rebuild.",
+                systemImage: "checkmark.circle").font(.caption)
+        }
+        if axAgentEnabled && !status.axAgentReady && status.accountProvisioned {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(
+                    "The optional semantic AX agent needs SIP disabled in the guest — a one-time step:",
+                    systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+                Text("1. Click **Boot base in Recovery**.\n"
+                    + "2. In the VM: **Utilities ▸ Terminal**, run `csrutil disable`.\n"
+                    + "3. Reboot, then shut the VM down.\n"
+                    + "4. Click **Build base image** again to apply the permissions.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    Task { await bootRecovery() }
+                } label: {
+                    Label("Boot base in Recovery", systemImage: "lifepreserver")
+                }
+                .disabled(recoveryBooting)
+            }
+        }
+    }
+
     private func runBaseBuild() async {
         building = true
         buildError = nil
@@ -583,12 +717,38 @@ private struct MacVMSettingsTab: View {
         }
     }
 
+    /// Boot the golden base into recoveryOS in an interactive window so the operator can
+    /// `csrutil disable` — the lone computer-use step that can't be scripted over SSH.
+    private func bootRecovery() async {
+        recoveryBooting = true
+        buildError = nil
+        defer { recoveryBooting = false }
+        // Claim the base exclusively so a build or a fresh session clone can't read its disk while the
+        // Recovery VM has it booted writable; released when the window closes.
+        let path: String
+        do {
+            path = try await store.beginMacVMBaseRecovery()
+        } catch {
+            buildError = "\(error)"
+            return
+        }
+        #if arch(arm64)
+        MacVMRecoveryWindowController.present(baseRootPath: path) {
+            Task { await store.endMacVMBaseRecovery() }
+        }
+        #else
+        await store.endMacVMBaseRecovery()
+        buildError = "Recovery boot requires Apple silicon."
+        #endif
+    }
+
     /// Poll base-build progress + the live VM list while the tab is open.
     private func poll() async {
         while !Task.isCancelled {
             baseProgress = await store.macVMBaseProgress()
             runningVMs = await store.runningMacVMs()
             baseOSVersion = await store.macVMBaseOSVersion()
+            baseStatus = await store.macVMBaseStatus()
             try? await Task.sleep(for: .seconds(2))
         }
     }

@@ -125,6 +125,12 @@ public actor MacVMManager {
         await engine.runningVMs()
     }
 
+    /// Current GUI screenshot (base64 JPEG) of the named VM for the live monitor panel, or `nil` when
+    /// it isn't running / can't be captured. No lifecycle effect (doesn't boot or keep the VM alive).
+    public func captureScreen(name: String) async -> String? {
+        await engine.captureScreen(name: name)
+    }
+
     /// The one-time base-image build progress (download/install/provision), for the settings panel.
     public func baseProgress() async -> MacVMBaseProgress? {
         await engine.currentBaseProgress()
@@ -133,6 +139,35 @@ public actor MacVMManager {
     /// The installed guest macOS version of the current base bundle, for the settings panel.
     public func baseImageOSVersion() async -> String? {
         await engine.baseImageOSVersion()
+    }
+
+    /// The base image's provisioning status (installed / exec-ready / computer-use-ready), for the
+    /// settings panel — drives the "needs SIP disabled once" guidance.
+    public func baseStatus() async -> MacVMBaseStatus {
+        await engine.currentBaseStatus()
+    }
+
+    /// Filesystem path of the complete base bundle, for the Recovery helper (boot into recoveryOS to
+    /// `csrutil disable`). `nil` when no base exists.
+    public func baseBundleRootPath() async -> String? {
+        await engine.baseBundleRootPath()
+    }
+
+    /// Claim the base for an exclusive Recovery boot; returns the base path. Throws if the base is
+    /// busy (building/Recovery) or missing. Pair with ``endBaseRecovery()`` when the window closes.
+    public func beginBaseRecovery() async throws -> String {
+        try await engine.beginBaseRecovery()
+    }
+
+    /// Release the base after the Recovery window's VM has powered off.
+    public func endBaseRecovery() async {
+        await engine.endBaseRecovery()
+    }
+
+    /// Inject the app-layer host-side computer-use surface (VZVirtualMachineView capture + HID). Called
+    /// once at startup; without it, computer use falls back to the SSH path.
+    public func setSurfaceHost(_ host: any MacVMSurfaceHost) async {
+        await engine.setSurfaceHost(host)
     }
 
     /// Kick off (or no-op if already present) the golden base image build. Long-running; progress is

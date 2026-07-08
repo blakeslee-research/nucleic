@@ -170,6 +170,12 @@ struct NucleicApp: App {
                     // (Settings ▸ General ▸ Power). The assertion is in-memory only, so a relaunch
                     // otherwise drops it silently.
                     SleepBlocker.shared.applyStoredSetting()
+                    // Wire the host-side computer-use surface (VZVirtualMachineView framebuffer capture
+                    // + HID) so macOS-VM computer use runs SIP-free through the guest's virtual display
+                    // (docs/MACOS_VM.md §12). Lives in the app layer because it needs AppKit.
+                    #if arch(arm64)
+                    await store.setMacVMSurfaceHost(MacVMComputerSurface())
+                    #endif
                     await store.activateConflictArbitration()
                     // loadProjects() also reconciles the container-service lock: it pins the
                     // service on when a Control project exists and, on a fresh install, adopts any

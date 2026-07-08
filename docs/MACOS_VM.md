@@ -266,9 +266,21 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 > password-auth SSH (askpass) and shuts the guest down — an **exec-ready base with zero manual
 > steps**, retiring the Setup-Assistant hand-work for the latest guests. The step is best-effort:
 > any failure publishes the installed base anyway and the classic manual path (§4.2) still works.
-> `bundle.json` records it as `accountProvisioned`. Toolchain + computer-use provisioning
-> (`provision-macos-guest.sh`) still follows, but can now run over SSH. Other 27 additions
-> (DiskImageKit, USB pass-through) remain future work.
+> `bundle.json` records it as `accountProvisioned`.
+>
+> **One-click full provisioning — wired in.** After the account exists, `buildBaseImage` runs the
+> **toolchain + native-agent provisioning over SSH itself** (`MacVMEngine+Provision.swift`): it boots
+> the base with `scripts/provision-macos-guest.sh` + the host key + the embedded `NucleicVMAgent.app`
+> staged over a virtiofs share, primes passwordless sudo, runs the provisioner unattended (dev
+> toolchain; and — only when the optional **semantic AX agent** is enabled — the agent app +
+> LaunchAgent + its TCC grants), reads back readiness, and powers off. So **Settings ▸ Virtual
+> Machines ▸ Build base image** produces a fully golden, ready-to-plug-in base in one click, and
+> **computer use works on it with no SIP** (host-side virtual IO, §12.2). It's **reentrant**: on an
+> already-installed base it re-runs only provisioning — which is how the one-time SIP step (§12.5)
+> completes *if you opted into the AX agent*: disable SIP once in Recovery, click Build again, and the
+> agent's grants land. `bundle.json` carries the richer `MacVMBaseStatus` (`provisioned`,
+> `agentInstalled`, `sipDisabled`, `axAgentReady`). Other 27 additions (DiskImageKit, USB pass-through)
+> remain future work.
 
 ---
 
@@ -470,9 +482,30 @@ what it actually did.
 
 ### 12.2 How it works
 
-Each screen/input command is dispatched into the console user's **Aqua GUI session** — not just any
-SSH shell — because screencapture and input synthesis only work against a live window server. The
-engine composes, over the same SSH channel as §5:
+**The default path is host-side virtual IO — no in-guest software, no permissions, no SIP.** Apple's
+Virtualization framework exposes the guest's **display** and **keyboard/pointer** as ordinary virtual
+hardware, which Nucleic drives entirely from the host:
+
+- A computer-use VM (`MacVMSpec.computerUse`, set from `allowsMacVMComputer`) boots on the **main
+  queue** with a `VZVirtualMachineView` bound to it (`MacVMComputerSurface`, injected into the engine
+  at app startup). macOS caps concurrent macOS guests at 2, so main-queue VMs are not a scale concern.
+- **Screenshots** — the view's framebuffer via `cacheDisplay`, normalized to a **1920×1200 JPEG**
+  (the guest display size), so image pixels map 1:1 to input coordinates.
+- **Input** — synthesized `NSEvent`s (mouse down/up/moved/dragged, real `scrollWheel`, keyDown/keyUp
+  with modifiers) delivered straight to the view, which forwards them to the guest's virtual HID. The
+  keycodes come from `MacVMKeyMap` (host-side mirror of the agent's `KeyMap`).
+- **Apps** — `launch_app` has no HID analogue, so it still uses SSH `open -a` (which needs no TCC).
+
+Because the guest grants nothing, this works on **any installed base** — no auto-login, no cliclick,
+no TCC, no SIP. Proven end-to-end by `macvm-spike`'s `NUCLEIC_MACVM_SPIKE_HOSTIO=1` mode. The
+`VZVirtualMachineView` is dispatched by `MacVMEngine.performSurfaceComputerAction`; `ax_*` semantic
+actions go to the optional in-guest agent (§12.5), and the legacy SSH+cliclick path below is a
+fallback for a VM booted without a surface.
+
+**Legacy fallback (SSH + `screencapture`/`cliclick`).** Each screen/input command is dispatched into
+the console user's **Aqua GUI session** — not just any SSH shell — because screencapture and input
+synthesis only work against a live window server. The engine composes, over the same SSH channel as
+§5:
 
 ```
 launchctl asuser $(id -u) <ABSOLUTE-PATH> …
@@ -510,7 +543,9 @@ sandbox, so the blast radius is contained to the guest. Instead it's **opt-in at
 
 ### 12.4 Base-image prerequisites
 
-Computer use needs three things baked into the golden base, all set up by
+**The default host-side path (§12.2) needs NONE of this** — it captures/injects host-side, so any
+installed base works. The prerequisites below apply only to the **legacy SSH+cliclick fallback** and
+the **optional in-guest AX agent** (§12.5), both of which run inside the guest. All are set up by
 `scripts/provision-macos-guest.sh` Phase 7 (§4.2):
 
 1. **`agent` auto-login** — so a headless clone boots straight into an Aqua session (no login window
@@ -522,9 +557,15 @@ Computer use needs three things baked into the golden base, all set up by
    Accessibility (`kTCCServiceAccessibility`) for `/usr/local/bin/cliclick`, written into the system
    TCC.db.
 
-### 12.5 The TCC / SIP reality (honest)
+### 12.5 The TCC / SIP reality (honest) — only for the optional AX agent
 
-Pre-granting TCC unattended is the sharp edge, and there's no clean path:
+**This section no longer applies to default computer use.** Host-side virtual IO (§12.2) needs no
+guest TCC, so **SIP stays on** for the normal computer-use experience. TCC/SIP matters only when you
+opt into the **semantic AX agent** (`MacVMSettings.axAgentEnabled`) — the in-guest `NucleicVMAgent`
+that adds Accessibility control and drives app windows on a macOS 26 guest where the framebuffer bug
+blanks them in pixel screenshots (§12.6). That agent reads/drives the guest with Apple's frameworks
+*inside* the VM, so it needs the guest's TCC grants, and pre-granting them unattended is the sharp
+edge with no clean path:
 
 - The grants live in the **system** db `/Library/Application Support/com.apple.TCC/TCC.db`, which SIP
   protects from writes.
@@ -537,7 +578,12 @@ Pre-granting TCC unattended is the sharp edge, and there's no clean path:
   when SIP is on rather than failing.
 - **`csrutil disable` is a one-time MANUAL step**: it must run from **recoveryOS**, which has no SSH
   and no scripting hook, so a human boots the base VM into recoveryOS once, runs `csrutil disable`,
-  and re-runs the provisioner. There is no way around this on stock macOS.
+  and re-runs the provisioner. There is no way around this on stock macOS. Nucleic makes it as easy as
+  it can: **Settings ▸ Virtual Machines** shows a **Boot base in Recovery** button
+  (`MacVMRecoveryWindowController`, `VZMacOSVirtualMachineStartOptions.startUpFromMacOSRecovery`) that
+  opens the base in an interactive window — the operator runs `csrutil disable`, reboots, shuts down,
+  and clicks **Build base image** again; the reentrant provisioning pass (§4.4) then writes the TCC
+  grants over SSH. Everything **except** this SIP toggle is automated by the button.
 
 If screenshots come back black or clicks no-op on a live base, check (in the guest) that SIP is
 disabled (`csrutil status`), the TCC rows exist and are allowed
@@ -587,11 +633,13 @@ responsible process), which is the supported shape — but keep this in mind if 
 
 ## 13. Limitations & future work
 
-1. **Base build/provisioning is partly manual — except on macOS 27.** Setup Assistant has no
-   unattended path outside MDM/DEP, so producing the golden base on a **≤26 guest** needs a human once
-   (§4.2); the GUI window helper for that phase is the rough edge. On a **macOS 27 host + 27 guest**,
-   declarative first-boot provisioning (`VZMacGuestProvisioningOptions`, §4.4) creates the account +
-   auto-login + SSH unattended, so this rough edge is gone for the latest guests. 🟡
+1. **Base build/provisioning is one-click on macOS 27; SIP is never needed for the default path.** On a
+   **macOS 27 host + 27 guest**, **Build base image** does the whole thing hands-off: install,
+   declarative account (`VZMacGuestProvisioningOptions`, §4.4), and toolchain provisioning over SSH
+   (`MacVMEngine+Provision.swift`). **Computer use needs no SIP** — it runs host-side (§12.2). The only
+   thing that still wants `csrutil disable` is the **optional** semantic AX agent (§12.5), guided by the
+   **Boot base in Recovery** button. On a **≤26 guest**, Setup Assistant still needs a human once
+   (§4.2); after the account exists the same SSH provisioning pass applies. 🟡
 2. **~14 GB restore-image download** on first build unless a local `.ipsw` is supplied. One-time, but
    heavy. 🟡
 3. **The 2-concurrent-macOS-guest OS cap** (§10.1) is enforced from a configured default; the exact

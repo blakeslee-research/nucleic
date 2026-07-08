@@ -24,6 +24,8 @@ struct PanelHost: View {
             EditorPanel()
         case .terminal:
             TerminalPanel(workingDirectory: session?.worktreePath)
+        case .vmMonitor:
+            VMMonitorPanel(session: session)
         }
     }
 
