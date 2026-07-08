@@ -227,10 +227,12 @@ extension MacVMEngine {
                 provisioned: false, agentInstalled: false, sipDisabled: false, axAgentReady: false)
         }
 
-        let surfaceName = "base-provision"
+        let surfaceName = Self.baseProvisionSurfaceName
         await surface.attach(
             name: surfaceName,
             virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
+        // If the operator opted to watch this build, bring the monitor up now that the view is bound.
+        if baseObserverRequested { await surface.setObserverVisible(name: surfaceName, visible: true) }
 
         // ── 3–4. Drive HID → launch the bootstrap → poll STATUS on the share.
         let activePhase: MacVMBaseProgress.Phase =
