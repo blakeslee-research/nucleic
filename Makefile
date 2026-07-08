@@ -72,7 +72,7 @@ rc: $(TAILSCALE_XCFRAMEWORK)
 
 ## stable: build the stable/prod channel, release-optimized (process: nucleic)
 stable: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=stable swift build -c release $(BUILDSYS) --product nucleic
+	NUCLEIC_CHANNEL=stable swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic
 
 ## app-dev: package the dev channel as dist/Nucleic Dev.app
 app-dev: $(TAILSCALE_XCFRAMEWORK)
