@@ -556,7 +556,8 @@ private struct MacVMSettingsTab: View {
                             buildStageRow(
                                 phase,
                                 active: phase == baseProgress.phase && phase != .ready,
-                                fraction: baseProgress.fraction)
+                                fraction: baseProgress.fraction,
+                                detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                         }
                     }
                 } else {
