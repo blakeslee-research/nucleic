@@ -280,8 +280,7 @@ When AX has no action for a target (custom-drawn UI): `CGEvent(mouseEventSource:
 virtualKey:keyDown:)` with `.flags` for keystrokes and chords; `CGEvent(scrollWheelEvent2Source:…)` for
 **real** scroll (a proper wheel event — the current cliclick path fakes scroll with arrow keys). CGEvent
 needs Accessibility TCC and the Aqua session. Note CGEvent clicks target pixel coordinates, so they lean
-on window geometry being correct (it is, even under the framebuffer bug — the window server keeps
-geometry) but are less framebuffer-independent than AX actions; prefer AX.
+on window geometry being correct but are less framebuffer-independent than AX actions; prefer AX.
 
 ---
 
