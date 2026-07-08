@@ -272,7 +272,8 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 >    can't help until the agent exists.
 > 3. **Provision over VirtioFS** — the bootstrap primes passwordless sudo and runs
 >    `scripts/provision-macos-guest.sh` (dev toolchain + the embedded `NucleicVMAgent.app` + its
->    LaunchAgent +, when SIP is off, the AX TCC grants), writes a `STATUS` readback to the share, and
+>    LaunchAgent + the AX TCC grants for the optional semantic agent, written automatically), writes a
+>    `STATUS` readback to the share, and
 >    powers off. The host **polls the `STATUS` file** (also its proof the desktop came up), then awaits
 >    shutdown — no host↔guest network, ever.
 >
