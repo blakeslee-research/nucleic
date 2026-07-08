@@ -1065,27 +1065,10 @@ public actor ClaudeCodeBackend: AgentBackend {
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         do {
-            // Narrate the wait so a cold start doesn't read as a hang (mirrors the host-command wait
-            // notes): a fresh clone's first boot can take a couple of minutes — see
-            // MacVMEngine.performBoot. Only announce the boot when the VM isn't already up; a reuse is
-            // quick and needs no note.
-            let alreadyRunning = await manager.isRunning(name: vmName)
-            if !alreadyRunning {
-                emit(
-                    .note(NoteEvent(
-                        text: "Booting the macOS VM (a first boot can take a couple of minutes)…",
-                        icon: "hourglass")),
-                    nativeType: nil)
-            }
             // First call boots the VM (a fresh clone can take a couple of minutes); later calls reuse it.
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }  // re-arm the idle timer after the turn
-            emit(
-                .note(NoteEvent(
-                    text: "Running in the macOS VM: \(Self.oneLine(call.command))",
-                    icon: "play.fill")),
-                nativeType: nil)
             let result = try await manager.run(
                 name: name, command: call.command, workdir: guestWorkdir)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)

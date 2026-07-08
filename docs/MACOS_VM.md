@@ -1,9 +1,5 @@
 # Nucleic — macOS guest VMs (Virtualization framework)
 
-> The same VM service also boots **Linux** guests (full GUI + computer-use) — see
-> [LINUX_VM.md](LINUX_VM.md). This document covers the macOS-guest specifics; the vsock control plane,
-> the host-side computer-use surface, and the clone/lifecycle policy are shared between the two.
-
 Per-session, isolated **macOS** virtual machines built directly on Apple's `Virtualization`
 framework — the Mac-native counterpart to the Linux container sandbox. Where the container gives an
 agent an isolated Linux userland (see [RUNTIME_ARCHITECTURE](RUNTIME_ARCHITECTURE.md) §3,

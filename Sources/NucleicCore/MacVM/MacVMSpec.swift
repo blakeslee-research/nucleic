@@ -1,20 +1,6 @@
 import Foundation
 
-/// Which guest operating system a VM boots. The VM service began macOS-only (`VZMac*` platform,
-/// restore-image install, native AppKit agent) and now also boots **Linux** guests directly on the
-/// Virtualization framework (`VZGenericPlatformConfiguration` + `VZLinuxBootLoader`, a downloaded
-/// kernel + rootfs, and a small vsock agent). The two share the whole control plane (vsock exec,
-/// host-side computer-use surface, NAT, clone-on-boot, idle/ceiling policy); only the platform +
-/// bootloader + device set, the base acquisition/provisioning, and the exec shell fork on this kind.
-///
-/// NB: the surrounding types keep their `MacVM*` names for now to bound churn — a neutral `VMEngine`
-/// rename is a deliberate follow-up. Treat these types as "the VM service," not "the macOS VM service."
-public enum GuestOS: String, Sendable, Equatable, Codable {
-    case macOS
-    case linux
-}
-
-/// Request to bring up a **guest VM** (Apple's `Virtualization` framework) for a session, so
+/// Request to bring up a **macOS guest VM** (Apple's `Virtualization` framework) for a session, so
 /// an agent can run Mac-only work — `xcodebuild`, `xcrun simctl`, `codesign`, simulator-driven
 /// end-to-end tests — inside an isolated, per-session Mac instead of on the one shared host. The
 /// macOS analogue of ``ContainerSpec``: `MacVMManager` owns its lifecycle and `MacVMEngine` clones
@@ -46,10 +32,6 @@ public struct MacVMSpec: Sendable, Equatable {
     /// Stable logical VM name for this session (e.g. `nucleic-mac-<sessionID.short>`). Doubles as
     /// the per-VM on-disk clone directory name and the network-lookup key.
     public let name: String
-    /// Which guest OS this VM boots. Defaults to ``GuestOS/macOS`` so every existing call site keeps
-    /// its behavior; a Linux session sets `.linux`, which selects the Linux platform/bootloader/device
-    /// set, the Linux base bundle, and the `/bin/sh` exec shell.
-    public let os: GuestOS
     /// Virtual CPU count for the guest. Clamped to the framework's allowed range at boot.
     public let cpus: Int
     /// Guest memory ceiling in GiB. Clamped to the framework's allowed range at boot.
@@ -75,7 +57,6 @@ public struct MacVMSpec: Sendable, Equatable {
 
     public init(
         name: String,
-        os: GuestOS = .macOS,
         cpus: Int = MacVMSettings.defaultVMCPUs,
         memoryGiB: Int = MacVMSettings.defaultVMMemoryGiB,
         mounts: [Mount] = [],
@@ -86,7 +67,6 @@ public struct MacVMSpec: Sendable, Equatable {
         computerUse: Bool = false
     ) {
         self.name = name
-        self.os = os
         self.cpus = max(1, cpus)
         self.memoryGiB = max(1, memoryGiB)
         self.mounts = mounts
@@ -101,7 +81,7 @@ public struct MacVMSpec: Sendable, Equatable {
     /// policy layer can run a VM under a distinct physical clone name while keeping a stable key.
     public func renamed(_ newName: String) -> MacVMSpec {
         MacVMSpec(
-            name: newName, os: os, cpus: cpus, memoryGiB: memoryGiB, mounts: mounts, workdir: workdir,
+            name: newName, cpus: cpus, memoryGiB: memoryGiB, mounts: mounts, workdir: workdir,
             env: env, idleTimeout: idleTimeout, sshUser: sshUser, computerUse: computerUse)
     }
 }
@@ -133,9 +113,6 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
     case baseBusy(String)
     /// Copying user-provided apps into a running guest's `/Applications` over vsock failed.
     case appInstallFailed(String)
-    /// A Linux base build could not resolve its boot kernel / initrd / rootfs artifacts (bad URL,
-    /// download failure, or a configured prebuilt bundle missing its files).
-    case kernelMissing(String)
 
     public var description: String {
         switch self {
@@ -150,7 +127,6 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
         case let .concurrencyLimit(n): return "The macOS VM limit (\(n)) is already in use."
         case let .baseBusy(why): return "The base macOS image is busy: \(why)"
         case let .appInstallFailed(msg): return "Failed to copy apps into the macOS VM: \(msg)"
-        case let .kernelMissing(why): return "No Linux boot artifacts available: \(why)"
         }
     }
 }
@@ -240,13 +216,9 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     public var sipDisabled: Bool
     /// The AX agent is installed AND its TCC grants are in place — semantic `ax_*` control will work.
     public var axAgentReady: Bool
-    /// Installed guest OS version / build, for display + host-compatibility checks (a macOS version
-    /// like `26.0`, or an Ubuntu release like `24.04`).
+    /// Installed guest macOS version / build, for display + host-compatibility checks.
     public var osVersion: String?
     public var buildVersion: String?
-    /// Which guest OS this base holds. Defaults to macOS so older `bundle.json` files (which predate
-    /// the key) read back correctly.
-    public var os: GuestOS
 
     /// Computer use (screenshot + click/type/scroll) works host-side on ANY installed base — no
     /// provisioning, no SIP. So "computer-use-ready" is simply "installed".
@@ -255,7 +227,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     public init(
         installed: Bool = false, accountProvisioned: Bool = false, provisioned: Bool = false,
         agentInstalled: Bool = false, sipDisabled: Bool = false, axAgentReady: Bool = false,
-        osVersion: String? = nil, buildVersion: String? = nil, os: GuestOS = .macOS
+        osVersion: String? = nil, buildVersion: String? = nil
     ) {
         self.installed = installed
         self.accountProvisioned = accountProvisioned
@@ -265,7 +237,6 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         self.axAgentReady = axAgentReady
         self.osVersion = osVersion
         self.buildVersion = buildVersion
-        self.os = os
     }
 
     /// Parse from a decoded `bundle.json` dictionary, defaulting any keys an older base predates.
@@ -279,8 +250,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             // Accept the legacy `computerUseReady` key (its old meaning was the agent path).
             axAgentReady: (json["axAgentReady"] as? Bool) ?? (json["computerUseReady"] as? Bool) ?? false,
             osVersion: json["osVersion"] as? String,
-            buildVersion: json["buildVersion"] as? String,
-            os: (json["os"] as? String).flatMap(GuestOS.init(rawValue:)) ?? .macOS)
+            buildVersion: json["buildVersion"] as? String)
     }
 
     /// Serialize back to the `bundle.json` dictionary shape (JSON-safe values only).
@@ -289,7 +259,6 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             "installed": installed, "accountProvisioned": accountProvisioned,
             "provisioned": provisioned, "agentInstalled": agentInstalled,
             "sipDisabled": sipDisabled, "axAgentReady": axAgentReady,
-            "os": os.rawValue,
         ]
         if let osVersion { d["osVersion"] = osVersion }
         if let buildVersion { d["buildVersion"] = buildVersion }
@@ -298,15 +267,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
 
     /// A one-line human summary for the settings panel.
     public var summary: String {
-        if !installed {
-            return os == .linux ? "No Linux base image built yet." : "No base image built yet."
-        }
-        if os == .linux {
-            // Linux computer-use + exec are host-side + vsock — no account/SIP/AX concepts apply.
-            return provisioned
-                ? "Ready — Linux desktop + builds + computer use."
-                : "Installed — provisioning the Linux desktop + toolchain is incomplete."
-        }
+        if !installed { return "No base image built yet." }
         if !accountProvisioned { return "Installed — account setup incomplete." }
         if axAgentReady { return "Ready — builds + computer use + semantic AX." }
         if provisioned { return "Ready — builds + computer use." }

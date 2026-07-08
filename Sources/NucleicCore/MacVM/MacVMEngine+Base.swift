@@ -22,37 +22,18 @@ public struct MacVMBundle: Sendable, Equatable {
     public let root: URL
     public init(root: URL) { self.root = root }
 
-    // macOS-guest artifacts (Mac platform identity + NVRAM).
     public var hardwareModelURL: URL { root.appendingPathComponent("HardwareModel") }
     public var machineIdentifierURL: URL { root.appendingPathComponent("MachineIdentifier") }
     public var auxiliaryStorageURL: URL { root.appendingPathComponent("AuxiliaryStorage") }
-    /// The system disk — the macOS install, or (for a Linux guest) the ext4 root filesystem.
     public var diskImageURL: URL { root.appendingPathComponent("Disk.img") }
     public var macAddressURL: URL { root.appendingPathComponent("MACAddress") }
     public var metadataURL: URL { root.appendingPathComponent("bundle.json") }
 
-    // Linux-guest artifacts (`VZLinuxBootLoader` boots an external kernel + initrd; there is no
-    // in-disk bootloader). The kernel is an *uncompressed* arm64 `Image`; the cmdline is persisted so
-    // a clone boots with the exact command line the base was provisioned under.
-    public var kernelURL: URL { root.appendingPathComponent("vmlinux") }
-    public var initrdURL: URL { root.appendingPathComponent("initrd.img") }
-    public var cmdlineURL: URL { root.appendingPathComponent("cmdline") }
-
-    /// True when every artifact needed to boot a **macOS** guest is present.
-    public var isComplete: Bool { isComplete(for: .macOS) }
-
-    /// True when every artifact needed to boot `os` is present. A macOS guest needs the Mac platform
-    /// identity + NVRAM + disk; a Linux guest needs the kernel + initrd + rootfs disk.
-    public func isComplete(for os: GuestOS) -> Bool {
+    /// True when every artifact needed to boot the guest is present.
+    public var isComplete: Bool {
         let fm = FileManager.default
-        let required: [URL]
-        switch os {
-        case .macOS:
-            required = [hardwareModelURL, machineIdentifierURL, auxiliaryStorageURL, diskImageURL]
-        case .linux:
-            required = [kernelURL, initrdURL, diskImageURL]
-        }
-        return required.allSatisfy { fm.fileExists(atPath: $0.path) }
+        return [hardwareModelURL, machineIdentifierURL, auxiliaryStorageURL, diskImageURL]
+            .allSatisfy { fm.fileExists(atPath: $0.path) }
     }
 }
 
@@ -65,8 +46,7 @@ extension MacVMEngine {
     /// pointer to the explicit build path — the ~14 GB install + toolchain provisioning is a deliberate
     /// one-time action (Settings ▸ Virtual Machines ▸ Build base image, `macvm-spike`, or
     /// `scripts/build-macos-base.sh`), never a surprise on an agent's first turn.
-    func ensureBaseBundle(for os: GuestOS = .macOS) async throws -> MacVMBundle {
-        if os == .linux { return try ensureLinuxBaseBundle() }
+    func ensureBaseBundle() async throws -> MacVMBundle {
         if let prebuilt = MacVMSettings.basePrebuiltPath {
             let bundle = MacVMBundle(root: URL(fileURLWithPath: prebuilt))
             if bundle.isComplete { return bundle }
@@ -164,28 +144,17 @@ extension MacVMEngine {
     /// Produce a per-session clone of `base`: copy the small identity + NVRAM files, copy-on-write the
     /// large system disk (instant + space-efficient on APFS), and assign a fresh NAT MAC. Returns the
     /// assigned MAC. The clone is what the session actually boots — the base stays pristine.
-    func cloneBase(_ base: MacVMBundle, to dest: MacVMBundle, os: GuestOS = .macOS) throws -> String {
+    func cloneBase(_ base: MacVMBundle, to dest: MacVMBundle) throws -> String {
         let fm = FileManager.default
         do {
             try? fm.removeItem(at: dest.root)
             try fm.createDirectory(at: dest.root, withIntermediateDirectories: true)
-            switch os {
-            case .macOS:
-                try fm.copyItem(at: base.hardwareModelURL, to: dest.hardwareModelURL)
-                try fm.copyItem(at: base.machineIdentifierURL, to: dest.machineIdentifierURL)
-                // Aux storage (NVRAM) must be per-VM writable, so each clone gets its own copy.
-                try fm.copyItem(at: base.auxiliaryStorageURL, to: dest.auxiliaryStorageURL)
-            case .linux:
-                // No Mac platform identity/NVRAM. The kernel + initrd + cmdline are read-only and
-                // small, so copy them straight through (the clone boots the same kernel as the base).
-                try fm.copyItem(at: base.kernelURL, to: dest.kernelURL)
-                try fm.copyItem(at: base.initrdURL, to: dest.initrdURL)
-                if fm.fileExists(atPath: base.cmdlineURL.path) {
-                    try fm.copyItem(at: base.cmdlineURL, to: dest.cmdlineURL)
-                }
-            }
-            // The multi-GB system disk (macOS install / Linux rootfs): clone copy-on-write via
-            // clonefile(2). Falls back to a full copy on a non-APFS volume (clonefile returns non-zero).
+            try fm.copyItem(at: base.hardwareModelURL, to: dest.hardwareModelURL)
+            try fm.copyItem(at: base.machineIdentifierURL, to: dest.machineIdentifierURL)
+            // Aux storage (NVRAM) must be per-VM writable, so each clone gets its own copy.
+            try fm.copyItem(at: base.auxiliaryStorageURL, to: dest.auxiliaryStorageURL)
+            // The multi-GB system disk: clone copy-on-write via clonefile(2). Falls back to a full
+            // copy on a non-APFS volume (clonefile returns non-zero).
             if clonefile(base.diskImageURL.path, dest.diskImageURL.path, 0) != 0 {
                 try fm.copyItem(at: base.diskImageURL, to: dest.diskImageURL)
             }
@@ -213,22 +182,6 @@ extension MacVMEngine {
     /// objects — no engine-actor state — so both the actor and the main-actor GUI window (the Recovery
     /// helper) can build a config from the same code without crossing isolation.
     public nonisolated static func makeConfiguration(
-        bundle: MacVMBundle, os: GuestOS = .macOS, cpus: Int, memoryGiB: Int, mac: String,
-        mounts: [MacVMSpec.Mount]
-    ) throws -> VZVirtualMachineConfiguration {
-        switch os {
-        case .macOS:
-            return try makeMacConfiguration(
-                bundle: bundle, cpus: cpus, memoryGiB: memoryGiB, mac: mac, mounts: mounts)
-        case .linux:
-            return try makeLinuxConfiguration(
-                bundle: bundle, cpus: cpus, memoryGiB: memoryGiB, mac: mac, mounts: mounts)
-        }
-    }
-
-    /// Assemble the config for a **macOS** guest (the original ``makeConfiguration`` body): the Mac
-    /// platform + `VZMacOSBootLoader` + `VZMac*` graphics/keyboard/trackpad.
-    public nonisolated static func makeMacConfiguration(
         bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount]
     ) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
@@ -553,9 +506,8 @@ extension MacVMEngine {
     }
 
     /// Download a URL to `dest`, reporting `\.fractionCompleted` as it streams (the restore image is
-    /// ~14 GB, so a determinate bar matters). Internal (not private) so the Linux base build reuses it
-    /// for the kernel / initrd / rootfs downloads.
-    func downloadFile(
+    /// ~14 GB, so a determinate bar matters).
+    private func downloadFile(
         from url: URL, to dest: URL, onFraction: @escaping @Sendable (Double) -> Void
     ) async throws {
         let retainer = ProgressRetainer()

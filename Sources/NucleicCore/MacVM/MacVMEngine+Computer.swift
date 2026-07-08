@@ -40,15 +40,6 @@ extension MacVMEngine {
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
         if Self.axActions.contains(action) {
-            // Semantic AX ops are macOS-only (Accessibility via the native agent). A Linux guest has no
-            // equivalent — its computer-use is host-side pixels — so steer the caller to those instead.
-            if live[name]?.os == .linux {
-                return (
-                    nil,
-                    "The '\(action)' semantic AX action isn't available on Linux guests. Use screenshot "
-                        + "+ pixel actions (left_click / type / scroll) instead."
-                )
-            }
             guard let client = await agentClient(name: name) else {
                 return (
                     nil,
