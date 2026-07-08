@@ -257,30 +257,32 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 > `VZMacOSRestoreImage`/`VZMacOSInstaller`/`VZVirtualMachine` API (macOS 12→27) is version-agnostic and
 > `Virtualization.framework` is resolved at runtime from the host. The package stays at `.macOS(26)`.
 >
-> **Declarative first-boot provisioning (macOS 27) — wired in.** On a macOS 27 host installing a
-> macOS 27+ guest, `buildBaseImage` now runs an unattended first boot with
-> **`VZMacGuestProvisioningOptions`** (`MacVMEngine+Provision27.swift`, gated
-> `#available(macOS 27, *)`): the guest creates the `agent` account (password from
-> `MacVMSettings.agentPassword`, else generated and persisted at `macvms/ssh/agent-password`),
-> enables **auto-login** and **Remote Login**, then Nucleic authorizes its SSH key over one
-> password-auth SSH (askpass) and shuts the guest down — an **exec-ready base with zero manual
-> steps**, retiring the Setup-Assistant hand-work for the latest guests. The step is best-effort:
-> any failure publishes the installed base anyway and the classic manual path (§4.2) still works.
-> `bundle.json` records it as `accountProvisioned`.
+> **Declarative first boot + host-side (HID) bootstrap — network-free.** On a macOS 27 host
+> installing a macOS 27+ guest, `buildBaseImage` publishes the clean install, then runs ONE
+> provisioning boot that does everything host-side + VirtioFS, **with no network at any point**
+> (`MacVMEngine+Provision27.swift` + `MacVMEngine+Provision.swift`):
 >
-> **One-click full provisioning — wired in.** After the account exists, `buildBaseImage` runs the
-> **toolchain + native-agent provisioning over SSH itself** (`MacVMEngine+Provision.swift`): it boots
-> the base with `scripts/provision-macos-guest.sh` + the host key + the embedded `NucleicVMAgent.app`
-> staged over a virtiofs share, primes passwordless sudo, runs the provisioner unattended (dev
-> toolchain; and — only when the optional **semantic AX agent** is enabled — the agent app +
-> LaunchAgent + its TCC grants), reads back readiness, and powers off. So **Settings ▸ Virtual
-> Machines ▸ Build base image** produces a fully golden, ready-to-plug-in base in one click, and
-> **computer use works on it with no SIP** (host-side virtual IO, §12.2). It's **reentrant**: on an
-> already-installed base it re-runs only provisioning — which is how the one-time SIP step (§12.5)
-> completes *if you opted into the AX agent*: disable SIP once in Recovery, click Build again, and the
-> agent's grants land. `bundle.json` carries the richer `MacVMBaseStatus` (`provisioned`,
-> `agentInstalled`, `sipDisabled`, `axAgentReady`). Other 27 additions (DiskImageKit, USB pass-through)
-> remain future work.
+> 1. **Account** — the boot carries **`VZMacGuestProvisioningOptions`** (gated `#available(macOS 27,
+>    *)`) to create the `agent` account with **auto-login**. **Remote Login is deliberately NOT
+>    enabled** — the control plane is vsock. The password is `MacVMSettings.agentPassword`, else
+>    generated and persisted at `macvms/credentials/agent-password`.
+> 2. **HID bootstrap** — because a brand-new guest has no vsock listener yet (the agent is what we're
+>    installing), the host binds a `VZVirtualMachineView` **surface** (framebuffer + synthesized HID —
+>    needs no guest software) and, after auto-login, types one short command to run a staged bootstrap
+>    script from a **read-write virtiofs share**. This is the only irreducible bootstrap step; vsock
+>    can't help until the agent exists.
+> 3. **Provision over VirtioFS** — the bootstrap primes passwordless sudo and runs
+>    `scripts/provision-macos-guest.sh` (dev toolchain + the embedded `NucleicVMAgent.app` + its
+>    LaunchAgent +, when SIP is off, the AX TCC grants), writes a `STATUS` readback to the share, and
+>    powers off. The host **polls the `STATUS` file** (also its proof the desktop came up), then awaits
+>    shutdown — no host↔guest network, ever.
+>
+> The native agent is now installed on **every** base (it is the sole exec + computer-use channel), so
+> `mac_vm_exec` and computer use both ride vsock. Best-effort: any failure publishes the installed base
+> anyway. **Reentrant**: on an already-installed base it re-runs only provisioning (a normal boot, no
+> declarative options) — which is how the one-time SIP step (§12.5) completes: disable SIP once in
+> Recovery, click Build again, and the agent's AX grants land. `bundle.json` carries `MacVMBaseStatus`
+> (`accountProvisioned`, `provisioned`, `agentInstalled`, `sipDisabled`, `axAgentReady`).
 
 ---
 
