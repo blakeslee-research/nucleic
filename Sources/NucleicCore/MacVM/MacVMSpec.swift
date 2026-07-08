@@ -121,7 +121,7 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
         case let .provisionFailed(msg): return "Failed to provision the base macOS VM: \(msg)"
         case let .cloneFailed(msg): return "Failed to clone the base macOS VM: \(msg)"
         case let .startFailed(msg): return "Failed to start the macOS VM: \(msg)"
-        case let .sshUnavailable(msg): return "The macOS guest never became reachable: \(msg)"
+        case let .agentUnavailable(msg): return "The macOS guest agent never became reachable: \(msg)"
         case let .concurrencyLimit(n): return "The macOS VM limit (\(n)) is already in use."
         case let .baseBusy(why): return "The base macOS image is busy: \(why)"
         }
