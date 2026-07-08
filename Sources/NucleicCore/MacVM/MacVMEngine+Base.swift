@@ -164,17 +164,28 @@ extension MacVMEngine {
     /// Produce a per-session clone of `base`: copy the small identity + NVRAM files, copy-on-write the
     /// large system disk (instant + space-efficient on APFS), and assign a fresh NAT MAC. Returns the
     /// assigned MAC. The clone is what the session actually boots — the base stays pristine.
-    func cloneBase(_ base: MacVMBundle, to dest: MacVMBundle) throws -> String {
+    func cloneBase(_ base: MacVMBundle, to dest: MacVMBundle, os: GuestOS = .macOS) throws -> String {
         let fm = FileManager.default
         do {
             try? fm.removeItem(at: dest.root)
             try fm.createDirectory(at: dest.root, withIntermediateDirectories: true)
-            try fm.copyItem(at: base.hardwareModelURL, to: dest.hardwareModelURL)
-            try fm.copyItem(at: base.machineIdentifierURL, to: dest.machineIdentifierURL)
-            // Aux storage (NVRAM) must be per-VM writable, so each clone gets its own copy.
-            try fm.copyItem(at: base.auxiliaryStorageURL, to: dest.auxiliaryStorageURL)
-            // The multi-GB system disk: clone copy-on-write via clonefile(2). Falls back to a full
-            // copy on a non-APFS volume (clonefile returns non-zero).
+            switch os {
+            case .macOS:
+                try fm.copyItem(at: base.hardwareModelURL, to: dest.hardwareModelURL)
+                try fm.copyItem(at: base.machineIdentifierURL, to: dest.machineIdentifierURL)
+                // Aux storage (NVRAM) must be per-VM writable, so each clone gets its own copy.
+                try fm.copyItem(at: base.auxiliaryStorageURL, to: dest.auxiliaryStorageURL)
+            case .linux:
+                // No Mac platform identity/NVRAM. The kernel + initrd + cmdline are read-only and
+                // small, so copy them straight through (the clone boots the same kernel as the base).
+                try fm.copyItem(at: base.kernelURL, to: dest.kernelURL)
+                try fm.copyItem(at: base.initrdURL, to: dest.initrdURL)
+                if fm.fileExists(atPath: base.cmdlineURL.path) {
+                    try fm.copyItem(at: base.cmdlineURL, to: dest.cmdlineURL)
+                }
+            }
+            // The multi-GB system disk (macOS install / Linux rootfs): clone copy-on-write via
+            // clonefile(2). Falls back to a full copy on a non-APFS volume (clonefile returns non-zero).
             if clonefile(base.diskImageURL.path, dest.diskImageURL.path, 0) != 0 {
                 try fm.copyItem(at: base.diskImageURL, to: dest.diskImageURL)
             }
