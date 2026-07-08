@@ -544,6 +544,20 @@ struct RootView: View {
         return "Nucleic"
     }
 
+    /// Drive the floating VM guest-display windows for the life of the window. When "Always open VM
+    /// guest display" is on, this reconciles a window per running macOS VM a couple of times a second;
+    /// when it's off (or no VM is running) `sync` tears any windows down. Runs regardless of what the
+    /// detail pane is showing, so a guest is visible even with no chat open. No-op on unsupported hosts.
+    private func watchGuestDisplays() async {
+        guard store.macVMSupported else { return }
+        while !Task.isCancelled {
+            let enabled = MacVMSettings.alwaysOpenGuestDisplay
+            let running = enabled ? await store.runningMacVMs() : []
+            MacVMGuestDisplayController.shared.sync(running: running, enabled: enabled, store: store)
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
     /// Below this sidebar width, the trailing swipe shows Archive only (no Delete),
     /// so neither button clips. Above the 320 `minWidth` to leave a comfortable margin.
     private let narrowSidebarThreshold: CGFloat = 360
