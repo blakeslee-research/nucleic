@@ -222,6 +222,47 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `mac_vm_request_operator` tool call: the agent — while driving the session's macOS VM via
+    /// `mac_vm_computer` — hits a step only a human can clear (a CAPTCHA, a login / 2FA prompt, an
+    /// interactive OS dialog) and asks the *user* to take the wheel. Modeled on `host_exec`: the agent
+    /// must justify the request (`reason`) and say exactly what it needs done (`instructions`). The
+    /// handler suspends (like `host_exec`) until the user finishes operating the VM or declines, then
+    /// returns the outcome. Always gated; never auto-approved.
+    public struct MacVMOperatorCall: Sendable {
+        /// The agent's stated justification for why a human is required (rather than the agent driving
+        /// the VM itself). Required by the schema and enforced at the choke point; surfaced on the
+        /// request card as an *unverified claim*.
+        public let reason: String
+        /// What, concretely, the agent needs the user to do in the VM (e.g. "solve the CAPTCHA in the
+        /// Safari window, then click Continue"). Required; shown to the user in the walkthrough popup.
+        public let instructions: String
+        public init(reason: String = "", instructions: String = "") {
+            self.reason = reason
+            self.instructions = instructions
+        }
+    }
+
+    public enum MacVMOperatorReply: Sendable {
+        case denied(message: String)
+        /// The user finished (or gave up on) the hand-off. `completed` is whether they say they did
+        /// what was asked; `note` is an optional free-text message back to the agent.
+        case resolved(completed: Bool, note: String)
+
+        /// Text-block JSON the agent reads back from the tool result.
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .resolved(let completed, let note):
+                return JSONValue.object([
+                    "completed": .bool(completed), "note": .string(note),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
     /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
