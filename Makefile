@@ -160,7 +160,7 @@ test:
 
 ## clean: remove build products
 clean:
-	swift package clean
+	swift package clean $(SCRATCH)
 
 # --- nucleic-edge cloud service (Cloudflare Worker; cloud/nucleic-edge) -------
 # Build = typecheck + bundle via wrangler's dry-run (no upload, no auth).
