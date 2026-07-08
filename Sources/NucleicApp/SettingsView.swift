@@ -573,10 +573,20 @@ private struct MacVMSettingsTab: View {
                             systemImage: "square.and.arrow.down.on.square")
                             .padding(.vertical, 4)
                     }
-                    .disabled(!supported || building)
+                    .disabled(!supported || building || deleting)
                     LearnMoreLink("How base-image builds work", url: SupportURL.macVMBaseImage)
                     if let baseStatus, baseStatus.installed {
                         baseStatusView(baseStatus)
+                        Button(role: .destructive) {
+                            confirmingBaseDelete = true
+                        } label: {
+                            Label("Delete base image…", systemImage: "trash")
+                        }
+                        .disabled(!supported || building || deleting)
+                        Text("Removes the installed base so the next build reinstalls macOS from "
+                            + "scratch — unlike Rebuild, which only re-runs provisioning on the existing "
+                            + "install. Re-downloads the ~14 GB restore image.")
+                            .settingsCaption()
                     }
                 }
                 if let buildError {
