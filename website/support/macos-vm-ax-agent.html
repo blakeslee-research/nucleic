@@ -233,7 +233,7 @@
       <li><strong>ScreenCaptureKit</strong> — captures screenshots from inside the guest.</li>
       <li><strong>CGEvent</strong> — synthesizes raw mouse, keyboard, and scroll input.</li>
     </ul>
-    <p>Because those APIs are privacy-sensitive, the guest account must grant the agent three permissions — <strong>Accessibility</strong>, <strong>Screen&nbsp;Recording</strong>, and input (post-event) rights. Nucleic writes these grants for you during provisioning; the only wrinkle is that on some guests it needs System Integrity Protection (SIP) turned off once to do so, which is the manual step below.</p>
+    <p>Because those APIs are privacy-sensitive, the guest account must grant the agent three permissions — <strong>Accessibility</strong>, <strong>Screen&nbsp;Recording</strong>, and input (post-event) rights. On macOS&nbsp;27, Nucleic writes these grants for you automatically during the one-click base build — there's nothing to do by hand.</p>
   </section>
 
   <section id="before">
