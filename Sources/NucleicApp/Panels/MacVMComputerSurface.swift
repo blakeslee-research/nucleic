@@ -38,6 +38,9 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         let view = VZVirtualMachineView(frame: frame)
         view.virtualMachine = vm
         view.capturesSystemKeys = true
+        // Scale with the window so the diagnostic monitor can present at a smaller size (the view
+        // letterboxes the guest to fit); off-screen it stays at native 1920×1200 for capture/HID.
+        view.autoresizingMask = [.width, .height]
 
         // Off-screen host window: ordered-in (so the view's Metal layer renders) but positioned far
         // off any display, and not made key by default (so it never steals focus). It CAN become key
