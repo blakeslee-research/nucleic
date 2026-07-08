@@ -29,6 +29,9 @@ public actor MacVMEngine {
         /// lazily by ``MacVMEngine/agentClient(name:)`` and cached here for the VM's lifetime.
         var agent: MacVMAgentState = .unprobed
         #endif
+        /// Which guest OS this VM is running — selects the exec shell and gates macOS-only computer-use
+        /// paths (the semantic AX ops have no Linux equivalent).
+        let os: GuestOS
         /// The clone bundle this VM booted from (its writable disk + aux storage live here).
         let bundle: MacVMBundle
         /// Locally-administered MAC assigned to this clone, used only to find its NAT DHCP lease for
