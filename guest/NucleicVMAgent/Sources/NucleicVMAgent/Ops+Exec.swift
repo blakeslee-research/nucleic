@@ -110,7 +110,9 @@ extension ConnectionHandler {
         }
 
         // Any host→guest frames pipelined right after the request line are already buffered.
-        while let line = lines.nextLine() where !line.isEmpty { handleHostFrame(line) }
+        while let line = lines.nextLine() {
+            if !line.isEmpty { handleHostFrame(line) }
+        }
 
         // Pump the connection until the process has exited AND both output pipes have drained. A short
         // poll tick lets us notice the exit even when the host sends no more input frames.
