@@ -2990,7 +2990,9 @@ public final class AppStore: ConflictArbiter {
     /// Acquire their locks in the session's root-tree domain — granted instantly if free, else the
     /// call parks in the queue (all-or-nothing + demotion) until every file is free, then resumes.
     /// No prompt (automatic). Fail-open on any gap so a coordination miss never blocks an agent.
-    public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ArbitrationOutcome {
+    public func arbitrate(
+        sessionID: SessionID, task: String, files: [String], toolUseID: String? = nil
+    ) async -> ArbitrationOutcome {
         guard let controller = controllers[sessionID] else { return ArbitrationOutcome(.noConflict) }
         let session = await controller.snapshot.session
         guard let domain = lockDomain(for: session) else { return ArbitrationOutcome(.noConflict) }
