@@ -271,12 +271,11 @@
     <p>The base-image status line is the quickest signal:</p>
     <ul>
       <li><span class="ui">Ready — builds + computer use + semantic AX.</span> — the agent is installed and fully granted. You're set.</li>
-      <li><span class="ui">Ready — builds + computer use.</span> — builds and host-side computer use work, but the semantic agent isn't ready yet. Re-check that the SIP step completed, then rebuild.</li>
+      <li><span class="ui">Ready — builds + computer use.</span> — builds and host-side computer use work, but the semantic agent isn't ready yet. Rebuild the base with the semantic agent toggle on.</li>
     </ul>
     <p>If an agent gets blank screenshots or clicks that don't register once it's running, the usual causes are:</p>
     <ul>
-      <li><strong>SIP still on in the guest.</strong> Confirm with <code>csrutil status</code> in the guest — it should say disabled.</li>
-      <li><strong>Grants didn't land.</strong> Rebuild the base after the SIP step so provisioning can write them.</li>
+      <li><strong>Grants didn't land.</strong> Rebuild the base with the semantic agent enabled so provisioning can write them.</li>
       <li><strong>The guest isn't logged in.</strong> The agent runs in the desktop session, so the guest account must be logged in (not sitting at the login window). The base is configured to auto-log-in, so this normally just works.</li>
     </ul>
   </section>
