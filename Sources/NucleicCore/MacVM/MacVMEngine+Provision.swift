@@ -265,8 +265,14 @@ extension MacVMEngine {
     /// `STATUS` readback. Re-attempts the launch (open Spotlight → Terminal → run) until a `STARTED`
     /// sentinel proves the bootstrap is running (so we stop typing into a live install), then just
     /// waits for `STATUS`. Returns `nil` if neither appears before the deadline.
+    ///
+    /// Each poll it republishes ``baseProgress`` with a live `detail`: before `STARTED`, that we're
+    /// still trying to reach the desktop and launch the provisioner (the blind-HID step is the usual
+    /// place a build wedges); after, the tail of the guest's `provision.log`, so the long, fraction-less
+    /// toolchain install shows the step it's actually on instead of a frozen spinner.
     private func driveHIDBootstrap(
-        surface: any MacVMSurfaceHost, name: String, startedURL: URL, statusURL: URL
+        surface: any MacVMSurfaceHost, name: String, phase: MacVMBaseProgress.Phase,
+        startedURL: URL, statusURL: URL, logURL: URL
     ) async -> ProvisionStatusFlags? {
         let fm = FileManager.default
         let deadline = Date().addingTimeInterval(1800)  // ≤30 min: first login + toolchain install
@@ -283,9 +289,25 @@ extension MacVMEngine {
                 await Self.typeBootstrapLaunch(surface: surface, name: name)
                 nextLaunch = Date().addingTimeInterval(40)  // retry login-timing until STARTED appears
             }
+            let detail = running
+                ? (Self.lastProvisionLogLine(at: logURL) ?? "Running the provisioner in the guest…")
+                : "Waiting for the guest desktop, then launching the provisioner…"
+            baseProgress = MacVMBaseProgress(phase: phase, fraction: nil, detail: detail)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
         return nil
+    }
+
+    /// The last non-empty line of the guest's `provision.log`, trimmed and length-bounded — the live
+    /// step to surface as base-build progress while the (indeterminate) toolchain install runs. `nil`
+    /// when the log isn't readable yet.
+    static func lastProvisionLogLine(at url: URL) -> String? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        guard let line = text.split(whereSeparator: \.isNewline)
+            .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+        else { return nil }
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        return trimmed.count > 140 ? String(trimmed.prefix(140)) + "…" : trimmed
     }
 
     /// Synthesize the keystrokes that open Terminal via Spotlight and run the staged bootstrap. Timed
