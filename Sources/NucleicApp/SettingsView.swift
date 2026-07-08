@@ -1090,6 +1090,7 @@ private struct MacVMSettingsTab: View {
             runningVMs = await store.runningMacVMs()
             baseOSVersion = await store.macVMBaseOSVersion()
             baseStatus = await store.macVMBaseStatus()
+            linuxBaseStatus = await store.linuxVMBaseStatus()
             try? await Task.sleep(for: .seconds(2))
         }
     }
