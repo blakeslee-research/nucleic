@@ -786,6 +786,33 @@
   .ncard p{margin:0;color:var(--ink-soft);font-size:13.5px;line-height:1.55}
   .native .foot-note{margin:22px 0 0;font-family:var(--mono);font-size:12px;color:var(--ink-faint);text-align:center}
 
+  /* ---------- virtualization (the isolation pillar) ---------- */
+  .virt{padding:56px 0 16px}
+  .virt .head{max-width:56ch;margin:0 0 30px}
+  .virt .head h2{font-size:clamp(24px,3.4vw,34px);font-weight:600;letter-spacing:-.025em;margin:8px 0 12px}
+  .virt .head h2 .em{
+    background:linear-gradient(100deg,var(--rust),var(--pink) 45%,var(--magenta) 70%,var(--blue));
+    -webkit-background-clip:text;background-clip:text;color:transparent;
+  }
+  .virt .head p{margin:0;color:var(--ink-soft);font-size:15.5px;max-width:54ch}
+  /* Two-up cards — bigger than the plain feature tiles, to read as an architectural pillar. */
+  .virt-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+  @media (max-width:760px){.virt-grid{grid-template-columns:1fr}}
+  .vcard{
+    position:relative;border:1px solid var(--line);border-radius:16px;background:var(--panel);
+    padding:24px 24px 26px;overflow:hidden;
+  }
+  /* a faint corner wash so the pillar reads a touch richer than the plain cards */
+  .vcard::after{
+    content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;
+    background:radial-gradient(120% 130% at 100% 0%, color-mix(in srgb,var(--blue) 7%,transparent), transparent 46%);
+  }
+  .vcard .ic{width:26px;height:26px;display:block;margin-bottom:15px}
+  .vcard h3{font-size:17px;font-weight:600;letter-spacing:-.01em;margin:0 0 7px}
+  .vcard p{margin:0;color:var(--ink-soft);font-size:14px;line-height:1.6}
+  .vcard code{font-family:var(--mono);font-size:.88em;color:var(--ink);background:var(--panel-2);border-radius:5px;padding:1px 5px}
+  .virt .foot-note{margin:24px 0 0;font-family:var(--mono);font-size:12px;color:var(--ink-faint);text-align:center}
+
   /* ---------- trust line (inside the access card) ---------- */
   .panel-trust{max-width:80ch;margin:22px auto 0;font-size:12.5px;color:var(--ink-soft);letter-spacing:.01em;line-height:1.6}
 
