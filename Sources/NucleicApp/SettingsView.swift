@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import NucleicCore
 import NucleicProtocol
 
@@ -484,6 +485,19 @@ private struct MacVMSettingsTab: View {
     @State private var observingBaseVM = false
     /// Whether the "Advanced" power-user toggles under the service section are expanded.
     @State private var serviceAdvancedExpanded = false
+    /// Host paths of the user-picked `.app` bundles to bake into the base image's `/Applications`
+    /// (Settings → "Included apps"). Loaded from / written back to `MacVMSettings.bundledAppPaths`.
+    @State private var bundledApps: [String] = []
+    /// Whether an app bundle is currently being dragged over the "Included apps" drop zone.
+    @State private var appDropTargeted = false
+    /// True while a "Copy to running VMs" push is in flight (disables the button).
+    @State private var pushingApps = false
+    /// The outcome of the last "Copy to running VMs" push, shown beneath the button.
+    @State private var appPushStatus: String?
+    /// True while an "Add to base image" injection (boot base → copy → power off) is in flight.
+    @State private var addingToBase = false
+    /// The outcome of the last "Add to base image" injection, shown beneath the button.
+    @State private var baseAddStatus: String?
 
     private var supported: Bool { store.macVMSupported }
 
@@ -632,6 +646,95 @@ private struct MacVMSettingsTab: View {
                     + "clean slate. Running sessions and any configured prebuilt base are unaffected.")
             }
 
+            Section("Included apps") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Drag in — or browse for — “.app” bundles to bake into the base image's "
+                        + "Applications folder, so every session VM has them. They're included when you "
+                        + "build the base — or add them to an existing base (or running VMs) with the "
+                        + "buttons below, no full rebuild needed.")
+                        .settingsCaption()
+
+                    if bundledApps.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.down")
+                                .foregroundStyle(.secondary)
+                            Text("Drop “.app” bundles here, or use “Add app…”.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
+                    } else {
+                        ForEach(bundledApps, id: \.self) { path in
+                            includedAppRow(path)
+                        }
+                    }
+
+                    HStack {
+                        Button {
+                            chooseApps()
+                        } label: {
+                            Label("Add app…", systemImage: "plus")
+                        }
+                        if !bundledApps.isEmpty {
+                            Spacer()
+                            Text("^[\(bundledApps.count) app](inflect: true)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(
+                            appDropTargeted ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear),
+                            style: StrokeStyle(lineWidth: 2, dash: [5]))
+                )
+                .dropDestination(for: URL.self) { urls, _ in
+                    addApps(urls)
+                } isTargeted: { appDropTargeted = $0 }
+
+                if let baseStatus, baseStatus.installed {
+                    Button {
+                        Task { await addAppsToBase() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if addingToBase { ProgressView().controlSize(.small) }
+                            Label("Add to base image", systemImage: "square.and.arrow.down.on.square")
+                        }
+                    }
+                    .disabled(addingToBase || building || deleting || bundledApps.isEmpty)
+                    Text("Adds the apps above to the existing base image without a full rebuild: boots "
+                        + "the base briefly, copies them into its Applications folder, and powers it "
+                        + "off. New session VMs then include them. (Takes a minute or two.)")
+                        .settingsCaption()
+                    if let baseAddStatus {
+                        Text(baseAddStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
+                if !runningVMs.isEmpty {
+                    Button {
+                        Task { await pushAppsToRunningVMs() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if pushingApps { ProgressView().controlSize(.small) }
+                            Label(
+                                "Copy to \(runningVMs.count) running VM\(runningVMs.count == 1 ? "" : "s")",
+                                systemImage: "arrow.down.app")
+                        }
+                    }
+                    .disabled(pushingApps || bundledApps.isEmpty)
+                    Text("Also streams the apps into each already-running VM's Applications folder over "
+                        + "the guest agent (no restart). Existing copies are replaced.")
+                        .settingsCaption()
+                    if let appPushStatus {
+                        Text(appPushStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(!serviceEnabled || !supported)
+
             Section("Per-session VM resources") {
                 Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
                 Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
@@ -652,7 +755,100 @@ private struct MacVMSettingsTab: View {
         }
         .formStyle(.grouped)
         .task { await poll() }
-        .onAppear { reconcileBaseImageChoice() }
+        .onAppear {
+            reconcileBaseImageChoice()
+            bundledApps = MacVMSettings.bundledAppPaths
+        }
+    }
+
+    // MARK: - Included apps (baked into the base image's /Applications)
+
+    /// One row in the "Included apps" list: the app's Finder icon, its name, its full path, and a
+    /// remove control.
+    @ViewBuilder
+    private func includedAppRow(_ path: String) -> some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                .resizable()
+                .frame(width: 22, height: 22)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(Self.appDisplayName(path)).font(.callout)
+                Text(path)
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer()
+            Button {
+                removeApp(path)
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Remove")
+        }
+    }
+
+    /// The user-facing app name (bundle name minus the `.app` extension).
+    private static func appDisplayName(_ path: String) -> String {
+        ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+    }
+
+    /// Add dragged/browsed URLs, keeping only existing `.app` bundles and de-duplicating against the
+    /// current list. Returns whether anything was accepted (also the `.dropDestination` result).
+    @discardableResult
+    private func addApps(_ urls: [URL]) -> Bool {
+        let fm = FileManager.default
+        let apps = urls.filter {
+            $0.pathExtension.lowercased() == "app" && fm.fileExists(atPath: $0.path)
+        }
+        guard !apps.isEmpty else { return false }
+        var updated = bundledApps
+        for url in apps where !updated.contains(url.path) {
+            updated.append(url.path)
+        }
+        guard updated != bundledApps else { return false }
+        bundledApps = updated
+        MacVMSettings.setBundledAppPaths(bundledApps)
+        return true
+    }
+
+    /// Drop an app from the include list (does not touch the source bundle on disk).
+    private func removeApp(_ path: String) {
+        bundledApps.removeAll { $0 == path }
+        MacVMSettings.setBundledAppPaths(bundledApps)
+    }
+
+    /// Copy the configured apps into every running VM over vsock (no rebuild), surfacing the outcome.
+    private func pushAppsToRunningVMs() async {
+        pushingApps = true
+        appPushStatus = nil
+        defer { pushingApps = false }
+        appPushStatus = await store.pushIncludedAppsToRunningMacVMs()
+    }
+
+    /// Inject the configured apps into the existing base image (boot → copy → power off), so new VMs
+    /// include them without a full rebuild. Refreshes base status afterward.
+    private func addAppsToBase() async {
+        addingToBase = true
+        baseAddStatus = nil
+        defer { addingToBase = false }
+        baseAddStatus = await store.addIncludedAppsToMacVMBase()
+        baseStatus = await store.macVMBaseStatus()
+    }
+
+    /// Browse for one or more `.app` bundles to include, defaulting to `/Applications`.
+    private func chooseApps() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.application]
+        panel.treatsFilePackagesAsDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.message = "Choose “.app” bundles to include in the macOS VM base image"
+        panel.prompt = "Add"
+        if panel.runModal() == .OK { addApps(panel.urls) }
     }
 
     // MARK: - Guest-image (.ipsw) catalog

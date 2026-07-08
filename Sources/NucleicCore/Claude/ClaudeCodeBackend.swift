@@ -399,6 +399,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                     guard let self else { return .denied(message: "Session terminated") }
                     return await self.handleMacVMComputerCall(call, hostWorktree: hostWorktree)
                 }
+                // macOS-VM operator-assist bridge: rides on computer-use (the interactive host-side
+                // surface only exists for a computer-use VM). Its handler is the sole gate — every
+                // `mac_vm_request_operator` call surfaces an approval (never auto-approved) and, once
+                // the user accepts, hands them an interactive viewer to operate the VM by hand.
+                await server.registerMacVMOperator(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMOperatorCall(call, hostWorktree: hostWorktree)
+                }
             }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
@@ -472,6 +480,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             // prompt (the VM sandbox is the safety boundary).
             if run.allowMacVMComputer, macVMManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedMacVMComputerToolName)
+                // Pre-allow `mac_vm_request_operator` too (rides on computer-use); our handler gates it.
+                allowedTools.append(MCPApprovalServer.qualifiedMacVMOperatorToolName)
             }
             // Orchestra: pre-allow the subagent-spawn tools so a fan-out runs without an approval
             // prompt on every spawn. Only the *spawn* is auto-approved — the subagent's own inner
@@ -1103,6 +1113,96 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .ok(text: summary, imageBase64: image)
         } catch {
             return .denied(message: "macOS VM error: \(String(describing: error))")
+        }
+    }
+
+    /// Gate a `mac_vm_request_operator` call: the agent asks the *user* to operate this session's macOS
+    /// VM by hand for a step only a human can clear (CAPTCHA / login / interactive dialog). Modeled on
+    /// `handleHostExecCall` — surface an approval carrying the agent's (unverified) `reason` +
+    /// `instructions`, and suspend until the user finishes or declines. The VM is booted/kept alive for
+    /// the whole hand-off so the interactive host-side surface exists when the user opens the viewer; the
+    /// in-app card + walkthrough popup drive the viewer and resolve this approval. Never auto-approved.
+    private func handleMacVMOperatorCall(
+        _ call: MCPApprovalServer.MacVMOperatorCall, hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMOperatorReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The macOS VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the macOS VM.")
+        }
+        // The user needs to know what to do — an empty instruction set is refused (the agent retries
+        // with real instructions), and the reason must justify why a human is required (reuse the
+        // host_exec reason gate — same "deliberate, well-explained" intent).
+        let instructions = call.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !instructions.isEmpty else {
+            return .denied(
+                message: "Provide `instructions`: exactly what the user should do in the VM.")
+        }
+        guard HostExecPolicy.isAcceptableReason(call.reason) else {
+            return .denied(message: HostExecPolicy.missingReasonMessage())
+        }
+
+        // Boot/reuse this session's VM with the computer-use surface so the viewer the user opens is
+        // the real, interactive guest. `ensureRunning` marks the turn busy (disarming the idle timer);
+        // the matching `finished` runs only when this handler returns — i.e. after the user is done — so
+        // the VM stays alive for the whole hand-off.
+        let vmName = MacVMManager.vmName(for: sid)
+        let shareName = "workspace"
+        let spec = MacVMSpec(
+            name: vmName,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            workdir: "/Volumes/My Shared Files/\(shareName)",
+            sshUser: MacVMSettings.sshUser,
+            computerUse: macVMComputerAllowed)
+        let runningName: String
+        do {
+            let (name, _) = try await manager.ensureRunning(spec)
+            runningName = name
+            activeMacVMName = name
+        } catch {
+            return .denied(message: "macOS VM error: \(String(describing: error))")
+        }
+        defer { Task { await manager.finished(name: runningName) } }
+
+        let request = ApprovalRequest(
+            id: .generate(),
+            sessionID: sid,
+            toolCallID: nil,
+            toolName: MCPApprovalServer.qualifiedMacVMOperatorToolName,
+            input: .object([
+                "reason": .string(call.reason),
+                "instructions": .string(instructions),
+                // The VM the viewer should open, so the in-app card can present the right guest.
+                "vm_name": .string(runningName),
+            ]),
+            title: "VM help needed: \(Self.oneLine(instructions))",
+            // Reuse the host-exec risk so the request is always surfaced, never auto-approved, and
+            // offers no "Allow Always" — each hand-off is a one-off. The card is chosen by toolName.
+            risk: .hostExec,
+            createdAt: configuration.now())
+
+        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+        let resolved = await approvals.waitForDecision(request)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        switch resolved.decision {
+        case .deny(let reason):
+            return .denied(message: reason ?? "The user declined to operate the VM.")
+        case .cancelRun:
+            interruptRequested = true
+            handle?.sendSignal(SIGINT)
+            return .denied(message: "The user cancelled the run.")
+        case .allow(let updatedInput):
+            // The walkthrough popup resolves with {completed, note}; default to completed when absent
+            // (a plain Allow with no payload reads as "the user handled it").
+            let completed = updatedInput?["completed"]?.boolValue ?? true
+            let note = updatedInput?["note"]?.stringValue ?? ""
+            return .resolved(completed: completed, note: note)
+        case .allowAlways:
+            return .resolved(completed: true, note: "")
         }
     }
 

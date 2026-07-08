@@ -670,6 +670,27 @@ public enum MacVMSettings {
         return v.isEmpty ? nil : v
     }
 
+    /// Absolute host paths to user-provided `.app` bundles to bake into the base image's
+    /// `/Applications`. Chosen in Settings ("Base image" → "Included apps", drag-drop or browse) and
+    /// applied during the base build/re-provision: the engine stages each into the provisioning share
+    /// and the guest provisioner copies them into `/Applications` (docs/MACOS_VM.md §4.4). Stored as a
+    /// plain `[String]` (UserDefaults persists string arrays natively).
+    public static let bundledAppPathsKey = "nucleic.macvm.bundledAppPaths"
+
+    /// Configured `.app` bundle paths to include in the base, filtered to those that still exist on
+    /// disk and end in `.app` (a bundle the user moved/deleted since selecting it is silently dropped).
+    public static var bundledAppPaths: [String] {
+        let fm = FileManager.default
+        return (defaults.stringArray(forKey: bundledAppPathsKey) ?? []).filter { path in
+            path.hasSuffix(".app") && fm.fileExists(atPath: path)
+        }
+    }
+
+    /// Persist the list of `.app` bundle paths to include in the base image (see ``bundledAppPaths``).
+    public static func setBundledAppPaths(_ paths: [String]) {
+        defaults.set(paths, forKey: bundledAppPathsKey)
+    }
+
     private static func resource(_ key: String, default fallback: Int) -> Int {
         let v = defaults.integer(forKey: key)
         return v > 0 ? v : fallback

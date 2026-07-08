@@ -87,9 +87,15 @@ clean_icloud_dupes() {
 }
 clean_icloud_dupes
 
+# Per-mount scratch dir so a build from the VM share doesn't poison the host's .build/
+# (and vice versa). Empty on the host; a --scratch-path redirect on the /Volumes share.
+# Must be passed to BOTH the build and the --show-bin-path query so they agree. See
+# scripts/lib/build-scratch.sh and BUILD.md "Cross-environment builds".
+SCRATCH_ARGS="$("$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
+
 echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
-NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --product "$PRODUCT"
-BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build -c "$CONFIG" --product "$PRODUCT" --show-bin-path)"
+NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS -c "$CONFIG" --product "$PRODUCT"
+BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS -c "$CONFIG" --product "$PRODUCT" --show-bin-path)"
 
 # Build number: ./VERSION (release-maintained, monotonic) → env override → git commit count.
 BUILD_NUMBER="${NUCLEIC_BUILD:-${NUCLEIC_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}}"

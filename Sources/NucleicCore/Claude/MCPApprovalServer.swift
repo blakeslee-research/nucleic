@@ -222,6 +222,47 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `mac_vm_request_operator` tool call: the agent — while driving the session's macOS VM via
+    /// `mac_vm_computer` — hits a step only a human can clear (a CAPTCHA, a login / 2FA prompt, an
+    /// interactive OS dialog) and asks the *user* to take the wheel. Modeled on `host_exec`: the agent
+    /// must justify the request (`reason`) and say exactly what it needs done (`instructions`). The
+    /// handler suspends (like `host_exec`) until the user finishes operating the VM or declines, then
+    /// returns the outcome. Always gated; never auto-approved.
+    public struct MacVMOperatorCall: Sendable {
+        /// The agent's stated justification for why a human is required (rather than the agent driving
+        /// the VM itself). Required by the schema and enforced at the choke point; surfaced on the
+        /// request card as an *unverified claim*.
+        public let reason: String
+        /// What, concretely, the agent needs the user to do in the VM (e.g. "solve the CAPTCHA in the
+        /// Safari window, then click Continue"). Required; shown to the user in the walkthrough popup.
+        public let instructions: String
+        public init(reason: String = "", instructions: String = "") {
+            self.reason = reason
+            self.instructions = instructions
+        }
+    }
+
+    public enum MacVMOperatorReply: Sendable {
+        case denied(message: String)
+        /// The user finished (or gave up on) the hand-off. `completed` is whether they say they did
+        /// what was asked; `note` is an optional free-text message back to the agent.
+        case resolved(completed: Bool, note: String)
+
+        /// Text-block JSON the agent reads back from the tool result.
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .resolved(let completed, let note):
+                return JSONValue.object([
+                    "completed": .bool(completed), "note": .string(note),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
     /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
@@ -308,6 +349,7 @@ public actor MCPApprovalServer {
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
     public typealias MacVMExecHandler = @Sendable (MacVMExecCall) async -> MacVMExecReply
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
+    public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
     public typealias GitReportHandler = @Sendable (GitReportCall) -> Void
@@ -343,6 +385,10 @@ public actor MCPApprovalServer {
     /// Fully-qualified name — pre-allowed so the computer-use action reaches our handler directly
     /// (no per-action prompt). Only advertised when a handler is registered.
     public static let qualifiedMacVMComputerToolName = "mcp__nucleic__mac_vm_computer"
+    public static let macVMOperatorToolName = "mac_vm_request_operator"
+    /// Fully-qualified name — pre-allowed like `host_exec` so the operator-help request reaches our
+    /// handler directly (the handler is the sole gate). Only advertised when a handler is registered.
+    public static let qualifiedMacVMOperatorToolName = "mcp__nucleic__mac_vm_request_operator"
 
     private var listener: NWListener?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
@@ -357,6 +403,7 @@ public actor MCPApprovalServer {
     private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var macVMComputerHandlers: [String: MacVMComputerHandler] = [:]
+    private var macVMOperatorHandlers: [String: MacVMOperatorHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
@@ -597,6 +644,7 @@ public actor MCPApprovalServer {
         hostExecHandlers.removeAll()
         macVMExecHandlers.removeAll()
         macVMComputerHandlers.removeAll()
+        macVMOperatorHandlers.removeAll()
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
@@ -629,6 +677,12 @@ public actor MCPApprovalServer {
         macVMComputerHandlers[token] = handler
     }
 
+    /// Register the per-session `mac_vm_request_operator` handler. Registering it both advertises the
+    /// tool in `tools/list` for this token and routes operator-help requests to the assist coordinator.
+    public func registerMacVMOperator(token: String, handler: @escaping MacVMOperatorHandler) {
+        macVMOperatorHandlers[token] = handler
+    }
+
     /// Register the per-session `git` interceptor report handler under the same bearer token.
     /// Called for the `POST /git-event` route the in-container shim uses.
     public func registerGitReport(token: String, handler: @escaping GitReportHandler) {
@@ -652,6 +706,7 @@ public actor MCPApprovalServer {
         hostExecHandlers.removeValue(forKey: token)
         macVMExecHandlers.removeValue(forKey: token)
         macVMComputerHandlers.removeValue(forKey: token)
+        macVMOperatorHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
@@ -1037,6 +1092,50 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Only advertise mac_vm_request_operator when this session opted into VM computer-use.
+            if macVMOperatorHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.macVMOperatorToolName),
+                        "description": .string(
+                            "Ask the Nucleic USER to take the wheel and operate this session's macOS VM "
+                                + "by hand — a LAST-RESORT hand-off for the rare step you cannot do "
+                                + "yourself with `mac_vm_computer`, because it genuinely requires a human: "
+                                + "solving a CAPTCHA, completing a login / two-factor prompt, accepting a "
+                                + "one-time interactive OS dialog. Do NOT use it for ordinary GUI work you "
+                                + "can drive yourself (clicking, typing, launching apps) — that is what "
+                                + "`mac_vm_computer` is for; use this ONLY when a real person is required. "
+                                + "When you call it, Nucleic shows the user a request card, and if they "
+                                + "accept, opens an interactive viewer of the VM they can click and type "
+                                + "into, with your `instructions` shown alongside. The call BLOCKS until "
+                                + "the user finishes or declines. Pass `instructions`: exactly what the "
+                                + "user should do in the VM, specific and self-contained (name the window "
+                                + "/ page and the concrete action). Pass `reason`: why a human is required "
+                                + "rather than you doing it. Returns {completed, note}: `completed` is "
+                                + "whether the user says they did it, `note` is any message they left — "
+                                + "read both, then continue (re-screenshot the VM to confirm state). Every "
+                                + "call needs explicit user consent and is NEVER auto-approved."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "instructions": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "What the user should do in the VM, concretely and "
+                                            + "self-contained (e.g. \"solve the CAPTCHA in the Safari "
+                                            + "window, then click Continue\"). Required."),
+                                ]),
+                                "reason": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Why this step needs a human rather than you driving the VM "
+                                            + "yourself. Required; empty or vague reasons are rejected."),
+                                ]),
+                            ]),
+                            "required": .array([.string("instructions"), .string("reason")]),
+                        ]),
+                    ]))
+            }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
@@ -1122,6 +1221,20 @@ public actor MCPApprovalServer {
                     }
                     return toolResult(id: id, text: text)
                 }
+
+            case Self.macVMOperatorToolName:
+                let call = MacVMOperatorCall(
+                    reason: arguments?["reason"]?.stringValue ?? "",
+                    instructions: arguments?["instructions"]?.stringValue ?? "")
+                guard let macVMOperatorHandler = macVMOperatorHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMOperatorReply.denied(message: "The macOS VM is not enabled.")
+                            .wireJSON())
+                }
+                // Suspends until the user finishes operating the VM (or declines).
+                let reply = await macVMOperatorHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
 
             default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")

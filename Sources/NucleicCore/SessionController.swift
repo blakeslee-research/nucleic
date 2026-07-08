@@ -266,7 +266,13 @@ public actor SessionController {
             action or the reply says the native agent is unavailable. These actions run in \
             the VM sandbox and are NOT individually approved, so you can move quickly. Prefer \
             `mac_vm_exec` for headless build/test; use `mac_vm_computer` when you need to look at or \
-            operate the screen.
+            operate the screen. If you hit a GUI step only a human can clear — a CAPTCHA, a login or \
+            two-factor prompt, an interactive OS dialog — do NOT get stuck: call \
+            `mac_vm_request_operator` to ask the USER to take the wheel. Pass `instructions` (exactly \
+            what they should do in the VM) and a `reason` (why a human is required); Nucleic shows \
+            them the request and, if they accept, hands them an interactive viewer of this VM. The \
+            call blocks until they finish and returns {completed, note} — read both, then \
+            re-screenshot to confirm the state before continuing.
             """ : ""
         if allowHostExec {
             return base + " " + """

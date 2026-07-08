@@ -318,6 +318,68 @@ import Testing
         #expect(text == #"{"exit_code":0,"stderr":"","stdout":"built\n"}"#)
     }
 
+    @Test func advertisesAndServesMacVMOperatorOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // Token without an operator handler: tool is hidden, and a direct call is refused.
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+        let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("mac_vm_request_operator"))
+
+        let refused = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "mac_vm_request_operator",
+                    "arguments": ["instructions": "solve the captcha", "reason": "a human is needed"],
+                ],
+            ], port: port, token: "plain")
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"denied":true,"message":"The macOS VM is not enabled."}"#)
+
+        // Token with an operator handler: tool is advertised and routed to the handler; the reply's
+        // {completed, note} shape threads back to the agent.
+        await server.register(token: "vm") { _ in .deny(message: "n/a") }
+        await server.registerMacVMOperator(token: "vm") { call in
+            #expect(call.instructions == "solve the captcha in the Safari window")
+            #expect(call.reason == "the login shows a CAPTCHA only a human can solve")
+            return .resolved(completed: true, note: "done, logged in")
+        }
+        let vmList = try await post(
+            ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "vm")
+        let vmNames = (vmList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(vmNames.contains("mac_vm_request_operator"))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "mac_vm_request_operator",
+                    "arguments": [
+                        "instructions": "solve the captcha in the Safari window",
+                        "reason": "the login shows a CAPTCHA only a human can solve",
+                    ],
+                ],
+            ], port: port, token: "vm")
+        #expect(call.status == 200)
+        let text = call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+        #expect(text == #"{"completed":true,"note":"done, logged in"}"#)
+    }
+
+    /// The reply's wire JSON: a denial and a resolved outcome each serialize to the shape the agent reads.
+    @Test func macVMOperatorReplyWireJSON() {
+        #expect(MCPApprovalServer.MacVMOperatorReply.denied(message: "no").wireJSON()
+            == #"{"denied":true,"message":"no"}"#)
+        #expect(MCPApprovalServer.MacVMOperatorReply.resolved(completed: false, note: "gave up").wireJSON()
+            == #"{"completed":false,"note":"gave up"}"#)
+    }
+
     @Test func rejectsBadBearerToken() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()

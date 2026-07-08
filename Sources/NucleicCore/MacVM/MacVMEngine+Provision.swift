@@ -202,6 +202,20 @@ extension MacVMEngine {
                 atPath: stageDir.appendingPathComponent("NucleicVMAgent.app").path)
         }
 
+        // Stage any user-picked `.app` bundles (Settings → "Included apps") into a `user-apps/`
+        // subdir of the share; the provisioner copies each into the guest's `/Applications`. Best
+        // effort per bundle — a copy that fails (bad/huge bundle) just doesn't make it into the base.
+        let userApps = MacVMSettings.bundledAppPaths
+        if !userApps.isEmpty {
+            let userAppsDir = stageDir.appendingPathComponent("user-apps", isDirectory: true)
+            try? fm.createDirectory(at: userAppsDir, withIntermediateDirectories: true)
+            for path in userApps {
+                let src = URL(fileURLWithPath: path)
+                try? fm.copyItem(
+                    at: src, to: userAppsDir.appendingPathComponent(src.lastPathComponent))
+            }
+        }
+
         let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
         try Self.provisionBootstrapScript(user: user).write(
             to: bootstrapURL, atomically: true, encoding: .utf8)

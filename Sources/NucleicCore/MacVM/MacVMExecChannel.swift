@@ -73,6 +73,19 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
         sendControl(tag: MacVMAgentWire.Exec.stdin, dataKey: payload.base64EncodedString())
     }
 
+    /// Stream one **raw binary** stdin payload as a single `stdin` frame — for bulk transfers (an app
+    /// tarball) where ``writeLine``'s appended `0x0A` would corrupt the byte stream. Unlike the
+    /// control-frame writers, it does NOT silently give up after a fixed spin budget: it blocks against
+    /// `deadline`, so sustained guest backpressure (a slow `tar` draining stdin) throttles the sender
+    /// instead of dropping a chunk. Returns `false` if the channel is torn down or the deadline passes.
+    func writeStdinRaw(_ data: Data, deadline: Date) -> Bool {
+        let frame = MacVMAgentWire.requestLineRaw([
+            MacVMAgentWire.Exec.tagKey: .string(MacVMAgentWire.Exec.stdin),
+            MacVMAgentWire.Exec.dataKey: .string(data.base64EncodedString()),
+        ])
+        return writeFrameBlocking(frame, deadline: deadline)
+    }
+
     func closeStdin() {
         sendControl(tag: MacVMAgentWire.Exec.stdinEOF, dataKey: nil)
     }
@@ -212,6 +225,33 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
         var fields: [String: JSONValue] = [MacVMAgentWire.Exec.tagKey: .string(tag)]
         if let dataKey { fields[MacVMAgentWire.Exec.dataKey] = .string(dataKey) }
         writeFrame(MacVMAgentWire.requestLineRaw(fields))
+    }
+
+    /// Fully write one frame, blocking on backpressure until done or `deadline` passes — the reliable
+    /// counterpart to ``writeFrame`` for bulk stdin (``writeStdinRaw``), which must never drop a chunk.
+    /// Returns whether the whole frame was written.
+    private func writeFrameBlocking(_ data: Data, deadline: Date) -> Bool {
+        lock.lock()
+        let done = finished
+        lock.unlock()
+        if done { return false }
+        var remaining = data
+        while !remaining.isEmpty {
+            let written = remaining.withUnsafeBytes { raw in write(fd, raw.baseAddress, raw.count) }
+            if written > 0 {
+                remaining = remaining.dropFirst(written)
+            } else if written < 0, errno == EAGAIN || errno == EINTR {
+                if Date() >= deadline { return false }
+                lock.lock()
+                let torn = finished
+                lock.unlock()
+                if torn { return false }
+                usleep(2000)
+            } else {
+                return false  // fd error — the read loop surfaces the teardown
+            }
+        }
+        return true
     }
 
     /// Blocking-ish write of a whole control frame (tiny), serialized against other writers. Spins on

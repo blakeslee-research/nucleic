@@ -20,6 +20,15 @@
 # if ever necessary, e.g. `make dev BUILDSYS='--build-system native'`.
 # dev is a debug build; canary/beta/rc/stable are release-optimized.
 
+# SwiftPM/SwiftBuild bake the repo's ABSOLUTE path into .build/, but the same trunk is
+# reachable at different paths depending on where the build runs (host: /Users/…; the
+# per-session macOS VM: /Volumes/My Shared Files/…). A single shared .build/ gets poisoned
+# by whichever mount built last. scripts/lib/build-scratch.sh gives each mount its own
+# scratch tree: nothing extra on the host (default .build/), a `--scratch-path` redirect
+# onto the VM's local disk when building from the /Volumes share. See BUILD.md
+# "Cross-environment builds". Appended to every swift build/run/test below.
+SCRATCH := $(shell ./scripts/lib/build-scratch.sh)
+
 BUILDSYS :=
 
 # TailscaleKit (the embedded tsnet node behind the Tailnet sync transport) has no SwiftPM
@@ -43,27 +52,27 @@ tailscalekit: $(TAILSCALE_XCFRAMEWORK)
 
 ## dev: build the dev channel (process: nucleic-local)
 dev: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=dev swift build $(BUILDSYS) --product nucleic-local
+	NUCLEIC_CHANNEL=dev swift build $(SCRATCH) $(BUILDSYS) --product nucleic-local
 
 ## run: build + launch the dev channel
 run: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=dev swift run $(BUILDSYS) nucleic-local
+	NUCLEIC_CHANNEL=dev swift run $(SCRATCH) $(BUILDSYS) nucleic-local
 
 ## canary: build the canary channel, release-optimized (process: nucleic-canary)
 canary: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=canary swift build -c release $(BUILDSYS) --product nucleic-canary
+	NUCLEIC_CHANNEL=canary swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic-canary
 
 ## beta: build the beta channel, release-optimized (process: nucleic-beta)
 beta: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=beta swift build -c release $(BUILDSYS) --product nucleic-beta
+	NUCLEIC_CHANNEL=beta swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic-beta
 
 ## rc: build the release-candidate channel, release-optimized (process: nucleic-rc)
 rc: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=rc swift build -c release $(BUILDSYS) --product nucleic-rc
+	NUCLEIC_CHANNEL=rc swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic-rc
 
 ## stable: build the stable/prod channel, release-optimized (process: nucleic)
 stable: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=stable swift build -c release $(BUILDSYS) --product nucleic
+	NUCLEIC_CHANNEL=stable swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic
 
 ## app-dev: package the dev channel as dist/Nucleic Dev.app
 app-dev: $(TAILSCALE_XCFRAMEWORK)
@@ -147,11 +156,11 @@ ios-release: ios-release-beta
 
 ## test: run the test suite
 test:
-	swift test $(BUILDSYS)
+	swift test $(SCRATCH) $(BUILDSYS)
 
 ## clean: remove build products
 clean:
-	swift package clean
+	swift package clean $(SCRATCH)
 
 # --- nucleic-edge cloud service (Cloudflare Worker; cloud/nucleic-edge) -------
 # Build = typecheck + bundle via wrangler's dry-run (no upload, no auth).

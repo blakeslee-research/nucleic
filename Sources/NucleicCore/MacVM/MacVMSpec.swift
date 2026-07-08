@@ -111,6 +111,8 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
     /// The golden base is exclusively in use (a build/provisioning pass or a Recovery session has it
     /// booted writable), so a new session clone can't be cut from it right now. Transient — retry.
     case baseBusy(String)
+    /// Copying user-provided apps into a running guest's `/Applications` over vsock failed.
+    case appInstallFailed(String)
 
     public var description: String {
         switch self {
@@ -124,6 +126,7 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
         case let .agentUnavailable(msg): return "The macOS guest agent never became reachable: \(msg)"
         case let .concurrencyLimit(n): return "The macOS VM limit (\(n)) is already in use."
         case let .baseBusy(why): return "The base macOS image is busy: \(why)"
+        case let .appInstallFailed(msg): return "Failed to copy apps into the macOS VM: \(msg)"
         }
     }
 }

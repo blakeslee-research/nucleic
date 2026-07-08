@@ -90,6 +90,22 @@ public actor MacVMManager {
             scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
     }
 
+    /// Copy `.app` bundles into a running guest's `/Applications` over vsock (forwards to the engine;
+    /// no lifecycle effect) — pushing Settings' "Included apps" into a live clone without a base
+    /// rebuild. Returns the bundle names that landed.
+    @discardableResult
+    public func installApps(name: String, appPaths: [String]) async throws -> [String] {
+        try await engine.installApps(name: name, appPaths: appPaths)
+    }
+
+    /// Inject `.app` bundles into the golden base image without a full rebuild: the engine briefly boots
+    /// the base, copies the apps into `/Applications`, and powers it off (forwards to the engine).
+    /// Returns the bundle names that landed; new session clones include them afterward.
+    @discardableResult
+    public func installAppsIntoBase(appPaths: [String]) async throws -> [String] {
+        try await engine.installAppsIntoBase(appPaths: appPaths)
+    }
+
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
     public func finished(name: String) { finishBookkeeping(name) }
 
@@ -193,6 +209,13 @@ public actor MacVMManager {
     /// Show or hide the diagnostic monitor window for the in-flight base build (watch a stuck build).
     public func setBaseProvisionObserver(visible: Bool) async {
         await engine.setBaseProvisionObserver(visible: visible)
+    }
+
+    /// Show or hide the **operator-assist viewer** for the named session VM: bring its live, interactive
+    /// guest window on-screen so the user can operate it by hand (`mac_vm_request_operator`), or send it
+    /// back off-screen. No lifecycle effect.
+    public func presentOperatorAssist(name: String, visible: Bool) async {
+        await engine.presentOperatorAssist(name: name, visible: visible)
     }
 
     /// On launch, reconcile on-disk clone bundles — keep only the active sessions' clones (daemonless,

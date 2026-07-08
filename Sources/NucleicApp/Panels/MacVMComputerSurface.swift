@@ -69,14 +69,27 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     }
 
     func setObserverVisible(name: String, visible: Bool) async {
+        setWindowOnScreen(name, visible: visible, title: "Nucleic base VM — diagnostic monitor")
+    }
+
+    func presentOperatorAssist(name: String, visible: Bool) async {
+        // Same on-screen mechanism as the diagnostic monitor, but titled for the user-facing hand-off
+        // (`mac_vm_request_operator`): the user drives the guest by hand to clear a captcha / login.
+        setWindowOnScreen(name, visible: visible, title: "macOS VM — you're driving (agent needs help)")
+    }
+
+    /// Bring the surface's live `VZVirtualMachineView` on-screen in a titled window (or send it back
+    /// off-screen). Shared by the diagnostic monitor and the operator-assist viewer — both just need
+    /// the normally-invisible HID window to become a real, clickable, key window.
+    private func setWindowOnScreen(_ name: String, visible: Bool, title: String) {
         guard let e = entries[name] else { return }
         let w = e.window
         if visible {
             // Give the (normally off-screen, borderless) HID window real chrome and bring it on-screen
-            // so the operator can watch — and click into — a base build that's stuck. The VM view
-            // scales to fit (autoresizing), so a 1280×800 window shows the whole 1920×1200 guest.
+            // so the user can watch — and click into — the guest. The VM view scales to fit
+            // (autoresizing), so a 1280×800 window shows the whole 1920×1200 guest.
             w.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-            w.title = "Nucleic base VM — diagnostic monitor"
+            w.title = title
             w.setContentSize(NSSize(width: 1280, height: 800))
             w.center()
             w.makeFirstResponder(e.view)

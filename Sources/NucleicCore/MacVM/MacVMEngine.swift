@@ -88,13 +88,18 @@ public actor MacVMEngine {
     /// ``beginBaseRecovery()``/``endBaseRecovery()``. Both flags block cutting a fresh session clone
     /// from the base, since cloning reads the base disk that would then be mid-write.
     var baseRecoveryActive = false
+    /// True while the base is booted writable to **inject user apps** into its `/Applications`
+    /// (``installAppsIntoBase(appPaths:)`` — the "add an app without a full rebuild" path). Like the
+    /// build/Recovery flags it must block cutting a fresh clone while the base disk is mid-write.
+    var baseAppInstalling = false
     /// Whether the operator asked to watch the base-build VM in a diagnostic monitor window. Applied
     /// when the provisioning surface attaches, and toggled live via ``setBaseProvisionObserver(visible:)``.
     var baseObserverRequested = false
 
-    /// The base disk is being written (a build/provisioning pass, or a Recovery session), so it must
-    /// not be read for a copy-on-write clone right now (a torn read would corrupt the clone).
-    var baseIsBusy: Bool { baseBuilding || baseRecoveryActive }
+    /// The base disk is being written (a build/provisioning pass, a Recovery session, or an app
+    /// injection), so it must not be read for a copy-on-write clone right now (a torn read would
+    /// corrupt the clone).
+    var baseIsBusy: Bool { baseBuilding || baseRecoveryActive || baseAppInstalling }
 
     /// Host-side computer-use surface (VZVirtualMachineView framebuffer capture + HID injection),
     /// injected by the app layer at startup. `nil` in headless/spike contexts. Bound to computer-use
@@ -498,6 +503,14 @@ public actor MacVMEngine {
         return await surfaceHost?.cursorPosition(name: name)
     }
 
+    /// Show/hide the operator-assist viewer for a computer-use VM: bring its live, interactive
+    /// `VZVirtualMachineView` on-screen so the user can drive the guest by hand (`mac_vm_request_operator`),
+    /// or send it back off-screen. No-op without a computer-use surface for `name`.
+    func presentOperatorAssist(name: String, visible: Bool) async {
+        guard hasComputerSurface(name) else { return }
+        await surfaceHost?.presentOperatorAssist(name: name, visible: visible)
+    }
+
     /// Current GUI framebuffer of the named guest as a base64 JPEG, for the live **VM monitor** panel.
     /// Reuses the computer-use `screenshot` path — the native in-guest agent's ScreenCaptureKit capture
     /// when present, else SSH `screencapture` in the console user's Aqua session — but with no lifecycle
@@ -554,9 +567,33 @@ public actor MacVMEngine {
         name: String, workdir: String?, env: [String: String], remoteBody: String
     ) async throws -> any ProcessHandle {
         #if arch(arm64)
+        return try await openExecChannel(name: name, workdir: workdir, env: env, remoteBody: remoteBody)
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
+
+    #if arch(arm64)
+    /// Open a dedicated vsock exec channel to the named guest and dispatch `remoteBody` (wrapped with
+    /// env/workdir by ``remoteScript``). Returns the concrete ``MacVMExecChannel`` so bulk callers can
+    /// stream binary stdin (``MacVMExecChannel/writeStdinRaw(_:deadline:)``); ``execHandle`` erases it
+    /// to `any ProcessHandle` for the ordinary exec path.
+    func openExecChannel(
+        name: String, workdir: String?, env: [String: String], remoteBody: String
+    ) async throws -> MacVMExecChannel {
         guard let entry = live[name] else { throw MacVMError.notRunning(name) }
+        return try await openExecChannel(
+            instance: entry.instance, label: name, workdir: workdir, env: env, remoteBody: remoteBody)
+    }
+
+    /// Open an exec channel directly on a ``MacVMInstance`` — for VMs the engine boots OUTSIDE the
+    /// `live` registry (the base app-injection boot), which have no name to look up. `label` is used
+    /// only in the error message.
+    func openExecChannel(
+        instance: MacVMInstance, label: String, workdir: String?, env: [String: String],
+        remoteBody: String
+    ) async throws -> MacVMExecChannel {
         let script = Self.remoteScript(workdir: workdir, env: env, body: remoteBody)
-        let instance = entry.instance
         let box: UncheckedSendableBox<VZVirtioSocketConnection>
         do {
             box = try await withAgentTimeout(seconds: 10) {
@@ -564,13 +601,11 @@ public actor MacVMEngine {
             }
         } catch {
             throw MacVMError.agentUnavailable(
-                "could not open an exec channel to \"\(name)\": \(error)")
+                "could not open an exec channel to \"\(label)\": \(error)")
         }
         return MacVMExecChannel(connection: box, command: script)
-        #else
-        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
-        #endif
     }
+    #endif
 
     /// Compose the remote shell script: export the extra env, `cd` into the working directory, then
     /// run the body. The guest's toolchain PATH is made available to non-login shells by provisioning
