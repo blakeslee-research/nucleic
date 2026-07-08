@@ -553,8 +553,9 @@ extension MacVMEngine {
     }
 
     /// Download a URL to `dest`, reporting `\.fractionCompleted` as it streams (the restore image is
-    /// ~14 GB, so a determinate bar matters).
-    private func downloadFile(
+    /// ~14 GB, so a determinate bar matters). Internal (not private) so the Linux base build reuses it
+    /// for the kernel / initrd / rootfs downloads.
+    func downloadFile(
         from url: URL, to dest: URL, onFraction: @escaping @Sendable (Double) -> Void
     ) async throws {
         let retainer = ProgressRetainer()
