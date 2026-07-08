@@ -8,9 +8,11 @@ import NucleicCore
 /// Unlike the in-chat VM Monitor panel — which tracks whichever chat is open — these are **app-level
 /// windows**, decoupled from the session UI: one per running guest, opened the instant a VM boots and
 /// closed when it stops, regardless of which chat (if any) is in the foreground, and regardless of how
-/// the VM was launched (`mac_vm_exec`, `mac_vm_computer`, or base-image setup/provisioning). That makes
-/// the guest screen visible even from Home, a project overview, or with no chat open at all — the point
-/// of the setting, which exists for Nucleic developers and for diagnosing a VM that won't behave.
+/// the VM was launched (`mac_vm_exec` or `mac_vm_computer`). That makes the guest screen visible even
+/// from Home, a project overview, or with no chat open at all — the point of the setting, which exists
+/// for Nucleic developers and for diagnosing a VM that won't behave. (Source of truth is
+/// `AppStore.runningMacVMs()`, the engine's live per-session registry; the one-time base-image build
+/// runs on a separate path with its own progress view + Recovery window, so it isn't mirrored here.)
 ///
 /// A central watcher in `RootView` polls the running VMs and calls ``sync(running:enabled:store:)`` a
 /// couple of times a second; this reconciles the open windows against that set. The window contents are
