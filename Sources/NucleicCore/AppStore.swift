@@ -1817,6 +1817,34 @@ public final class AppStore: ConflictArbiter {
         await macVMManager?.setBaseProvisionObserver(visible: visible)
     }
 
+    // MARK: - Linux VM base image (settings panel)
+
+    /// The **Linux** base image's provisioning status (installed / desktop+toolchain provisioned), for
+    /// the settings panel. Shares the build-progress bar with the macOS base via ``macVMBaseProgress()``
+    /// (only one base builds at a time).
+    public func linuxVMBaseStatus() async -> MacVMBaseStatus {
+        await macVMManager?.linuxBaseStatus() ?? MacVMBaseStatus(os: .linux)
+    }
+
+    /// Kick off the (long, one-time) golden **Linux** base-image build: download the kernel + rootfs,
+    /// assemble the root filesystem in-guest, then provision the minimal Wayland desktop + toolchain.
+    /// Progress is polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
+    public func buildLinuxVMBaseImage() async throws {
+        guard let macVMManager else {
+            throw MacVMError.unavailable("the Linux VM service isn't wired in this build")
+        }
+        try await macVMManager.buildLinuxBaseImage()
+    }
+
+    /// Delete the built Linux base so the next ``buildLinuxVMBaseImage()`` rebuilds from scratch.
+    /// Throws if the base is busy (a build in flight).
+    public func deleteLinuxVMBaseImage() async throws {
+        guard let macVMManager else {
+            throw MacVMError.unavailable("the Linux VM service isn't wired in this build")
+        }
+        try await macVMManager.deleteLinuxBaseImage()
+    }
+
     public func renameProject(_ id: ProjectID, to name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var project = projectsByID[id] else { return }
