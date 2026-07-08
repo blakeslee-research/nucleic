@@ -195,6 +195,13 @@ public actor MacVMManager {
         await engine.setBaseProvisionObserver(visible: visible)
     }
 
+    /// Show or hide the **operator-assist viewer** for the named session VM: bring its live, interactive
+    /// guest window on-screen so the user can operate it by hand (`mac_vm_request_operator`), or send it
+    /// back off-screen. No lifecycle effect.
+    public func presentOperatorAssist(name: String, visible: Bool) async {
+        await engine.presentOperatorAssist(name: name, visible: visible)
+    }
+
     /// On launch, reconcile on-disk clone bundles — keep only the active sessions' clones (daemonless,
     /// so this is on-disk GC).
     public func reconcile(activeSessions: [SessionID]) async {
