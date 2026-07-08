@@ -284,7 +284,7 @@ extension MacVMEngine {
         config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
 
         if !shares.isEmpty {
-            config.directorySharingDevices = try shares.map { share in
+            config.directorySharingDevices = shares.map { share in
                 let fs = VZVirtioFileSystemDeviceConfiguration(tag: share.tag)
                 fs.share = VZSingleDirectoryShare(
                     directory: VZSharedDirectory(url: share.dir, readOnly: share.readOnly))
