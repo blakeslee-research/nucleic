@@ -84,6 +84,31 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         }
     }
 
+    func setObserverVisible(name: String, visible: Bool) async {
+        guard let e = entries[name] else { return }
+        let w = e.window
+        if visible {
+            // Give the (normally off-screen, borderless) HID window real chrome and bring it on-screen
+            // so the operator can watch — and click into — a base build that's stuck. The VM view
+            // scales to fit (autoresizing), so a 1280×800 window shows the whole 1920×1200 guest.
+            w.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+            w.title = "Nucleic base VM — diagnostic monitor"
+            w.setContentSize(NSSize(width: 1280, height: 800))
+            w.center()
+            w.makeFirstResponder(e.view)
+            w.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            // Back to the invisible, native-size, borderless HID/capture window.
+            if w.isKeyWindow { w.resignKey() }
+            w.orderOut(nil)
+            w.styleMask = [.borderless]
+            w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
+            w.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+            w.orderFrontRegardless()
+        }
+    }
+
     func cursorPosition(name: String) async -> Point? {
         guard let e = entries[name] else { return nil }
         return Point(x: Int(e.cursor.x), y: Int(e.cursor.y))
