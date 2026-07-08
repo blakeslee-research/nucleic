@@ -1127,6 +1127,7 @@ private struct ControlSettingsTab: View {
 
                 Toggle("Enable Nucleic Control on all projects", isOn: $controlByDefault)
                     .disabled(!containerServiceEnabled)
+                LearnMoreLink("What is Nucleic Control?", url: SupportURL.nucleicControl)
             }
 
             Section {
