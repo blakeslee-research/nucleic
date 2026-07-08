@@ -3271,7 +3271,7 @@ public final class AppStore: ConflictArbiter {
                     // what landed (a `.noop` changed nothing, so it stays silent).
                     await controller.note(
                         "\(NoteEvent.nvrsionPrefix) landed \(rel) · \(sha.prefix(7))",
-                        icon: "checkmark.circle")
+                        icon: "checkmark.circle", toolCallID: change.toolCallID)
                 }
                 // Keep-warm (NVRSION §4): the file is landed but stays held; mark it warm so the
                 // sweep releases it once it goes idle past the project's keepWarmIdle (or at turn-end).
