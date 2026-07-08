@@ -106,6 +106,18 @@ final class PanelLayoutStore {
         add(.terminal, to: .bottom)
     }
 
+    /// Surface a VM Monitor panel — used by the Control panel's "Observe" action so the user can watch
+    /// the just-opened session's macOS guest screen. A monitor already placed anywhere is left where it
+    /// is (it re-roots onto the newly open chat's VM on its own); otherwise a fresh one is docked in the
+    /// right column, where a display reads best.
+    func revealVMMonitor() {
+        let hasMonitor = PanelSlot.allCases.contains {
+            working.instances(in: $0).contains { $0.kind == .vmMonitor }
+        }
+        guard !hasMonitor else { return }
+        add(.vmMonitor, to: .right)
+    }
+
     func remove(_ instanceID: UUID) {
         for slot in PanelSlot.allCases {
             modify(slot) { $0.removeAll { $0.id == instanceID } }
