@@ -713,7 +713,82 @@ private struct MacVMSettingsTab: View {
         }
         .formStyle(.grouped)
         .task { await poll() }
-        .onAppear { reconcileBaseImageChoice() }
+        .onAppear {
+            reconcileBaseImageChoice()
+            bundledApps = MacVMSettings.bundledAppPaths
+        }
+    }
+
+    // MARK: - Included apps (baked into the base image's /Applications)
+
+    /// One row in the "Included apps" list: the app's Finder icon, its name, its full path, and a
+    /// remove control.
+    @ViewBuilder
+    private func includedAppRow(_ path: String) -> some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                .resizable()
+                .frame(width: 22, height: 22)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(Self.appDisplayName(path)).font(.callout)
+                Text(path)
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer()
+            Button {
+                removeApp(path)
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Remove")
+        }
+    }
+
+    /// The user-facing app name (bundle name minus the `.app` extension).
+    private static func appDisplayName(_ path: String) -> String {
+        ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+    }
+
+    /// Add dragged/browsed URLs, keeping only existing `.app` bundles and de-duplicating against the
+    /// current list. Returns whether anything was accepted (also the `.dropDestination` result).
+    @discardableResult
+    private func addApps(_ urls: [URL]) -> Bool {
+        let fm = FileManager.default
+        let apps = urls.filter {
+            $0.pathExtension.lowercased() == "app" && fm.fileExists(atPath: $0.path)
+        }
+        guard !apps.isEmpty else { return false }
+        var updated = bundledApps
+        for url in apps where !updated.contains(url.path) {
+            updated.append(url.path)
+        }
+        guard updated != bundledApps else { return false }
+        bundledApps = updated
+        MacVMSettings.setBundledAppPaths(bundledApps)
+        return true
+    }
+
+    /// Drop an app from the include list (does not touch the source bundle on disk).
+    private func removeApp(_ path: String) {
+        bundledApps.removeAll { $0 == path }
+        MacVMSettings.setBundledAppPaths(bundledApps)
+    }
+
+    /// Browse for one or more `.app` bundles to include, defaulting to `/Applications`.
+    private func chooseApps() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.application]
+        panel.treatsFilePackagesAsDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.message = "Choose “.app” bundles to include in the macOS VM base image"
+        panel.prompt = "Add"
+        if panel.runModal() == .OK { addApps(panel.urls) }
     }
 
     // MARK: - Guest-image (.ipsw) catalog
