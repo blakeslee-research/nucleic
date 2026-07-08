@@ -15,7 +15,7 @@ public enum AgentWire {
     /// v2 adds the streaming ``Exec`` op — the vsock replacement for the retired SSH exec path.
     public static let version = 2
 
-    /// The streaming **`exec`** sub-protocol (docs/MACOS_VM_NATIVE_AGENT.md §6). Unlike every other
+    /// The streaming **`exec`** sub-protocol (docs/MACOS_VM_NATIVE_AGENT.md §4.4). Unlike every other
     /// op (one request line → one reply line), `exec` takes over its vsock connection for the life of
     /// the command: after the single request line the connection carries a bidirectional stream of
     /// one-JSON-object-per-line *frames*, each tagged by ``tagKey``. The host opens a **dedicated**
@@ -29,7 +29,7 @@ public enum AgentWire {
         /// The request op: `{"op":"exec","command":<shell script>}`. The host composes any working
         /// directory + env exports into `command` itself, so the guest just runs one script.
         public static let op = "exec"
-        /// Field on the request line carrying the `/bin/bash -c` script to run.
+        /// Field on the request line carrying the `/bin/zsh -c` script to run.
         public static let commandKey = "command"
 
         /// Common frame discriminator key.
