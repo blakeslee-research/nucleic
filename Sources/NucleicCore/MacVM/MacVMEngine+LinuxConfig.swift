@@ -76,7 +76,7 @@ extension MacVMEngine {
         // Serial console → a per-clone log file, so a boot that never reaches the agent is diagnosable.
         let console = VZVirtioConsoleDeviceSerialPortConfiguration()
         let logURL = bundle.root.appendingPathComponent("console.log")
-        console.attachment = VZFileSerialPortAttachment(url: logURL, append: false)
+        console.attachment = try VZFileSerialPortAttachment(url: logURL, append: false)
         config.serialPorts = [console]
 
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
