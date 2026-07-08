@@ -1504,3 +1504,40 @@ private extension View {
             .fixedSize(horizontal: false, vertical: true)
     }
 }
+
+/// Canonical links into the public support site (`nucleic.blakeslee.xyz/support`). The full
+/// how-to lives on the web, so a toggle keeps a one-line hint here and defers the detail —
+/// setup steps, requirements, gotchas — to the matching article via `LearnMoreLink`.
+enum SupportURL {
+    private static let base = "https://nucleic.blakeslee.xyz"
+    static let home = URL(string: "\(base)/support.html")!
+    static let nucleicControl = URL(string: "\(base)/support/nucleic-control.html")!
+    static let sandboxes = URL(string: "\(base)/support/sandboxes.html")!
+    static let macVMs = URL(string: "\(base)/support/virtual-machines.html")!
+    static let macVMBaseImage = URL(string: "\(base)/support/macos-vm-base-image.html")!
+    static let macVMComputerUse = URL(string: "\(base)/support/macos-vm-computer-use.html")!
+    static let macVMAXAgent = URL(string: "\(base)/support/macos-vm-ax-agent.html")!
+}
+
+/// A compact, caption-weight "Learn more" link to a support article. Sits directly under a
+/// toggle's short hint, replacing the long inline instructions that used to clutter the UI.
+struct LearnMoreLink: View {
+    private let label: String
+    private let url: URL
+
+    init(_ label: String = "Learn more", url: URL) {
+        self.label = label
+        self.url = url
+    }
+
+    var body: some View {
+        Link(destination: url) {
+            HStack(spacing: 3) {
+                Text(label)
+                Image(systemName: "arrow.up.right").imageScale(.small)
+            }
+            .font(.caption)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
