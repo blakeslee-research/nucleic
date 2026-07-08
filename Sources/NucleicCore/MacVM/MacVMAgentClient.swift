@@ -15,7 +15,33 @@ enum MacVMAgentWire {
     /// The Nucleic-reserved vsock port the guest agent listens on.
     static let port: UInt32 = 2035
     /// Protocol version this client speaks; the agent reports its own in the `ping` reply.
-    static let version = 1
+    /// v2 adds the streaming ``Exec`` op — the vsock replacement for the retired SSH exec path.
+    /// Mirror of `VMAgentCore.AgentWire.version`; keep the two in lockstep.
+    static let version = 2
+
+    /// The streaming **`exec`** sub-protocol (docs/MACOS_VM_NATIVE_AGENT.md §6), mirror of
+    /// `VMAgentCore.AgentWire.Exec`. After the single `{"op":"exec","command":…}` request line, the
+    /// (dedicated) connection carries one-JSON-object-per-line *frames* tagged by ``tagKey``. Payload
+    /// bytes are base64 in ``dataKey``. See ``MacVMExecChannel``.
+    enum Exec {
+        static let op = "exec"
+        static let commandKey = "command"
+        static let tagKey = "t"
+        // guest → host
+        static let stdout = "o"
+        static let stderr = "e"
+        static let exit = "x"
+        static let spawnError = "err"
+        // host → guest
+        static let stdin = "i"
+        static let stdinEOF = "eof"
+        static let signal = "sig"
+        // frame field keys
+        static let dataKey = "d"
+        static let codeKey = "code"
+        static let messageKey = "m"
+        static let signalKey = "n"
+    }
     /// Default per-request deadline. Generous enough for a full-display SCK screenshot or a deep
     /// AX walk; a hung agent surfaces as `.timeout` instead of wedging the tool call.
     static let requestTimeout: TimeInterval = 20
