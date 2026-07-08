@@ -809,12 +809,12 @@ private struct MacVMSettingsTab: View {
 
     /// Delete the installed base (and cached restore image) so the next build reinstalls macOS from
     /// scratch. Refreshes status immediately so the panel flips back to "Build base image".
-    private func deleteBaseImage() async {
+    private func deleteBaseImage(includingRestoreImages: Bool) async {
         deleting = true
         buildError = nil
         defer { deleting = false }
         do {
-            try await store.deleteMacVMBaseImage(includingRestoreImages: true)
+            try await store.deleteMacVMBaseImage(includingRestoreImages: includingRestoreImages)
             baseStatus = await store.macVMBaseStatus()
             baseOSVersion = await store.macVMBaseOSVersion()
         } catch {
