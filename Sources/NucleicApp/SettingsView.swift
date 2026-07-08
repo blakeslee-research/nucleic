@@ -638,6 +638,61 @@ private struct MacVMSettingsTab: View {
                     + "clean slate. Running sessions and any configured prebuilt base are unaffected.")
             }
 
+            Section("Included apps") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Drag in — or browse for — “.app” bundles to bake into the base image's "
+                        + "Applications folder, so every session VM has them. They're copied in when "
+                        + "you build or re-provision the base image above.")
+                        .settingsCaption()
+
+                    if bundledApps.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.down")
+                                .foregroundStyle(.secondary)
+                            Text("Drop “.app” bundles here, or use “Add app…”.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
+                    } else {
+                        ForEach(bundledApps, id: \.self) { path in
+                            includedAppRow(path)
+                        }
+                    }
+
+                    HStack {
+                        Button {
+                            chooseApps()
+                        } label: {
+                            Label("Add app…", systemImage: "plus")
+                        }
+                        if !bundledApps.isEmpty {
+                            Spacer()
+                            Text("^[\(bundledApps.count) app](inflect: true)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(
+                            appDropTargeted ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear),
+                            style: StrokeStyle(lineWidth: 2, dash: [5]))
+                )
+                .dropDestination(for: URL.self) { urls, _ in
+                    addApps(urls)
+                } isTargeted: { appDropTargeted = $0 }
+
+                if let baseStatus, baseStatus.installed {
+                    Text("Rebuild / re-provision the base image above to apply changes to the "
+                        + "already-installed base.")
+                        .settingsCaption()
+                }
+            }
+            .disabled(!serviceEnabled || !supported)
+
             Section("Per-session VM resources") {
                 Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
                 Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
