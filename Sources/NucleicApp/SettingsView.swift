@@ -468,6 +468,15 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.maxConcurrentVMsKey)
     private var maxConcurrent = MacVMSettings.defaultMaxConcurrentVMs
 
+    // Linux VM service (a separate, independently-gated guest OS on the same Virtualization stack).
+    @AppStorage(MacVMSettings.linuxServiceEnabledKey) private var linuxServiceEnabled = false
+    @AppStorage(MacVMSettings.linuxExposeByDefaultKey) private var linuxExposeByDefault = true
+    @AppStorage(MacVMSettings.linuxComputerUseByDefaultKey) private var linuxComputerUseByDefault = true
+    @AppStorage(MacVMSettings.linuxKernelURLKey) private var linuxKernelURL = ""
+    @AppStorage(MacVMSettings.linuxInitrdURLKey) private var linuxInitrdURL = ""
+    @AppStorage(MacVMSettings.linuxRootfsURLKey) private var linuxRootfsURL = ""
+    @State private var linuxAdvancedExpanded = false
+
     @State private var baseProgress: MacVMBaseProgress?
     /// Ordered list of build phases observed so far in the current build, so completed steps stay
     /// on screen as a checklist and the whole thing visibly advances (rather than one lone spinner
