@@ -550,22 +550,54 @@ private struct MacVMSettingsTab: View {
                 if let buildError {
                     Text(buildError).font(.caption).foregroundStyle(.red)
                 }
-                LabeledContent("Prebuilt base bundle") {
-                    TextField("optional path", text: $basePrebuiltPath)
-                        .textFieldStyle(.roundedBorder)
+                Picker("Guest macOS image", selection: $restoreImageChoice) {
+                    Text("Latest supported (default)").tag("")
+                    ForEach(Self.ipswCatalog) { section in
+                        if section.title.isEmpty {
+                            ForEach(section.choices) { choice in
+                                Text(choice.label).tag(choice.id)
+                            }
+                        } else {
+                            Section(section.title) {
+                                ForEach(section.choices) { choice in
+                                    Text(choice.label).tag(choice.id)
+                                }
+                            }
+                        }
+                    }
                 }
-                LabeledContent("Restore image (.ipsw)") {
-                    TextField("optional local path", text: $restoreImagePath)
-                        .textFieldStyle(.roundedBorder)
+                .onChange(of: restoreImageChoice) { _, newValue in
+                    applyIPSWChoice(newValue)
                 }
-                LabeledContent("Restore image URL") {
-                    TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
-                        .textFieldStyle(.roundedBorder)
-                }
-                Text("Leave the path and URL empty to install the newest macOS the host can run (a "
-                    + "macOS N guest needs a macOS N+ host). Supply a version-specific .ipsw or URL to "
-                    + "pin a version — e.g. a macOS 15 image for reliable computer-use. See docs/MACOS_VM.md.")
+                Text("Pick a guest macOS to install, or leave on **Latest supported** for the newest the "
+                    + "host can run (a macOS N guest needs a macOS N+ host). Entries whose image isn't "
+                    + "published yet fall back to the latest until their `.ipsw` ships. Override with an "
+                    + "explicit path or URL under **Advanced**. See docs/MACOS_VM.md.")
                     .settingsCaption()
+
+                DisclosureGroup("Advanced") {
+                    LabeledContent("Prebuilt base bundle") {
+                        HStack {
+                            TextField("optional path", text: $basePrebuiltPath)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Browse…") { chooseBasePrebuiltBundle() }
+                        }
+                    }
+                    LabeledContent("Restore image (.ipsw)") {
+                        HStack {
+                            TextField("optional local path", text: $restoreImagePath)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Browse…") { chooseRestoreImage() }
+                        }
+                    }
+                    LabeledContent("Restore image URL") {
+                        TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    Text("A local path or URL takes precedence over the picker above. Leave all empty to "
+                        + "install the newest macOS the host can run. See docs/MACOS_VM.md.")
+                        .settingsCaption()
+                }
             }
             .disabled(!supported)
 
