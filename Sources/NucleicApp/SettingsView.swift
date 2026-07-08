@@ -551,21 +551,17 @@ private struct MacVMSettingsTab: View {
                 if let buildError {
                     Text(buildError).font(.caption).foregroundStyle(.red)
                 }
-                Picker("Guest macOS image", selection: $restoreImageChoice) {
-                    Text("Latest supported (default)").tag("")
+                Picker("Base macOS version", selection: $restoreImageChoice) {
                     ForEach(Self.ipswCatalog) { choice in
                         Text(choice.label).tag(choice.id)
                     }
+                    Text("Custom").tag("custom")
                 }
                 .onChange(of: restoreImageChoice) { _, newValue in
                     applyIPSWChoice(newValue)
                 }
-                Text("Pick a guest macOS to install, or leave on **Latest supported** for the newest "
-                    + "the host can run (a macOS N guest needs a macOS N+ host). Override with an "
-                    + "explicit path or URL under **Advanced**.")
-                    .settingsCaption()
 
-                DisclosureGroup("Advanced") {
+                DisclosureGroup("Advanced", isExpanded: $advancedExpanded) {
                     LabeledContent("Prebuilt base bundle") {
                         HStack {
                             TextField("optional path", text: $basePrebuiltPath)
