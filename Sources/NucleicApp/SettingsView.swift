@@ -748,11 +748,9 @@ private struct MacVMSettingsTab: View {
                     Label("Boot base in Recovery", systemImage: "lifepreserver")
                 }
                 .disabled(recoveryBooting)
-                Label(
-                    "The semantic AX agent isn't ready. Its grants normally apply automatically during "
+                Text("The semantic AX agent isn't ready. Its grants normally apply automatically during "
                         + "the base build; if it's still not ready, apply them manually with the steps in "
-                        + "the setup guide.",
-                    systemImage: "exclamationmark.triangle.fill")
+                        + "the setup guide.")
                     .font(.caption).foregroundStyle(.orange)
                 LearnMoreLink("Setup guide", url: SupportURL.macVMAXAgent)
             }
