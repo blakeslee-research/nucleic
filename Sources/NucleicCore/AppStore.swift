@@ -1750,6 +1750,12 @@ public final class AppStore: ConflictArbiter {
         try await macVMManager.deleteBaseImage(includingRestoreImages: includingRestoreImages)
     }
 
+    /// Show or hide the diagnostic monitor window for the in-flight base build — a live
+    /// `VZVirtualMachineView` of the provisioning guest, for watching a build that's stuck.
+    public func setMacVMBaseObserver(visible: Bool) async {
+        await macVMManager?.setBaseProvisionObserver(visible: visible)
+    }
+
     public func renameProject(_ id: ProjectID, to name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var project = projectsByID[id] else { return }
