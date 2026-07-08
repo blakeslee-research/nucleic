@@ -694,6 +694,7 @@ private struct MacVMSettingsTab: View {
                     + "3. Reboot, then shut the VM down.\n"
                     + "4. Click **Build base image** again to apply the permissions.")
                     .font(.caption).foregroundStyle(.secondary)
+                LearnMoreLink("Full setup guide", url: SupportURL.macVMAXAgent)
                 Button {
                     Task { await bootRecovery() }
                 } label: {
