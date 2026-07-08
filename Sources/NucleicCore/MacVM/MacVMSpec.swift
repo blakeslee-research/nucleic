@@ -1,6 +1,20 @@
 import Foundation
 
-/// Request to bring up a **macOS guest VM** (Apple's `Virtualization` framework) for a session, so
+/// Which guest operating system a VM boots. The VM service began macOS-only (`VZMac*` platform,
+/// restore-image install, native AppKit agent) and now also boots **Linux** guests directly on the
+/// Virtualization framework (`VZGenericPlatformConfiguration` + `VZLinuxBootLoader`, a downloaded
+/// kernel + rootfs, and a small vsock agent). The two share the whole control plane (vsock exec,
+/// host-side computer-use surface, NAT, clone-on-boot, idle/ceiling policy); only the platform +
+/// bootloader + device set, the base acquisition/provisioning, and the exec shell fork on this kind.
+///
+/// NB: the surrounding types keep their `MacVM*` names for now to bound churn — a neutral `VMEngine`
+/// rename is a deliberate follow-up. Treat these types as "the VM service," not "the macOS VM service."
+public enum GuestOS: String, Sendable, Equatable, Codable {
+    case macOS
+    case linux
+}
+
+/// Request to bring up a **guest VM** (Apple's `Virtualization` framework) for a session, so
 /// an agent can run Mac-only work — `xcodebuild`, `xcrun simctl`, `codesign`, simulator-driven
 /// end-to-end tests — inside an isolated, per-session Mac instead of on the one shared host. The
 /// macOS analogue of ``ContainerSpec``: `MacVMManager` owns its lifecycle and `MacVMEngine` clones
