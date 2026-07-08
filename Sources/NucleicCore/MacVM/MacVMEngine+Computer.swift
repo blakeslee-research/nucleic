@@ -26,14 +26,14 @@ extension MacVMEngine {
     /// captures; `cursor_position` returns the pointer location as text; `wait` pauses then captures.
     /// Invalid/missing coordinates yield a `denied`-style text with no image (the caller maps it).
     ///
-    /// Routing (docs/MACOS_VM.md §12):
-    ///   1. `ax_*` semantic actions → the **native in-guest agent** (optional AX add-on; needs the
-    ///      agent + its TCC grants, i.e. SIP). No SSH/host equivalent.
+    /// Routing (docs/MACOS_VM.md §12) — every path is network-free:
+    ///   1. `ax_*` semantic actions → the **native in-guest agent** over vsock (needs the AX TCC
+    ///      grants, i.e. SIP). No host equivalent.
     ///   2. all **pixel** actions → the **host-side surface** (VZVirtualMachineView framebuffer capture
     ///      + synthesized HID) when the VM has one — the default, SIP-free path. `launch_app` has no
-    ///      HID analogue, so it uses SSH `open -a` (which needs no TCC either).
-    ///   3. legacy fallback (a VM booted without a surface): the native agent's pixel ops, else the SSH
-    ///      `screencapture`/`cliclick` path.
+    ///      HID analogue, so it uses the agent's vsock exec `open -a` (which needs no TCC either).
+    ///   3. legacy fallback (a VM booted without a surface): the native agent's pixel ops, else the
+    ///      vsock-exec `screencapture`/`cliclick` path.
     public func performComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
         ref: String? = nil, value: String? = nil,
