@@ -59,9 +59,15 @@ if ! /usr/bin/dscl . -read "/Users/$AGENT_USER" >/dev/null 2>&1; then
   echo "✗ account '$AGENT_USER' does not exist. Create it in Setup Assistant first (short name: $AGENT_USER)." >&2
   exit 1
 fi
-# We sudo repeatedly; prompt once up front so the rest flows.
-echo "▸ This uses sudo for system settings — you may be prompted for the $AGENT_USER password."
-sudo -v
+# We sudo repeatedly. Under a host-driven base build the bootstrap has already primed passwordless
+# sudo (a NOPASSWD sudoers drop-in), so `sudo -v` returns without a prompt; a hands-on run may be
+# asked for the password once here.
+if sudo -n true 2>/dev/null; then
+  echo "▸ sudo is already primed (passwordless) — continuing without a prompt."
+else
+  echo "▸ This uses sudo for system settings — you may be asked for the $AGENT_USER password once."
+  sudo -v
+fi
 
 # ── Phases 1–2: legacy SSH access (OFF by default — the control plane is vsock) ───────────────────
 # Nucleic reaches the guest entirely over vsock now (exec + computer-use via the native in-guest
@@ -190,8 +196,16 @@ eval "$("$BREW" shellenv)"
 echo "  installing packages via brew …"
 # node → node/npm/npx; python → python3/pip3; git + common CLI dev tools. `brew install` is idempotent.
 "$BREW" install node python git jq ripgrep coreutils || true
-# Tooling for the FULL Xcode path (documented below): `xcodes` + `aria2` for fast, resumable downloads.
-"$BREW" install xcodesorg/made/xcodes aria2 2>/dev/null || "$BREW" install xcodes aria2 || true
+# OPTIONAL tooling for the FULL Xcode path (documented below): `xcodes` + `aria2` for fast, resumable
+# downloads. Purely best-effort — `xcodes` has no prebuilt bottle on beta macOS, so Homebrew would try
+# to build it from source and fail (harmless `make` error); we don't need it for the base to work.
+# Keep it fully quiet so a build-from-source failure never looks like a provisioning error.
+if "$BREW" install --quiet aria2 xcodesorg/made/xcodes >/dev/null 2>&1; then
+  echo "  ✓ installed xcodes + aria2 (optional full-Xcode helpers)."
+else
+  echo "  (skipped xcodes — optional, only for the manual full-Xcode install; no beta bottle. aria2 …)"
+  "$BREW" install --quiet aria2 >/dev/null 2>&1 || true
+fi
 
 cat <<'EOF'
   ── FULL Xcode + iOS simulators (optional, needs an Apple ID) ─────────────────────────────────
