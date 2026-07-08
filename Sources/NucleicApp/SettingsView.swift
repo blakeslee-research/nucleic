@@ -408,7 +408,7 @@ private struct SandboxSettingsTab: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "lock.fill")
                             .foregroundStyle(.secondary)
-                        Text("Required by your Nucleic Control projects, so it stays on. Remove or "
+                        Text("Required by your Nucleic Control projects. Remove or "
                              + "convert every Control project to turn it off.")
                             .font(.caption)
                     }
