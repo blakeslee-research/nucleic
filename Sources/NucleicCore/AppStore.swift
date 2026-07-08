@@ -2927,13 +2927,24 @@ public final class AppStore: ConflictArbiter {
         // fold it onto the edit's tool card it brackets (LOCKING §4) instead of leaving it as a
         // standalone row — which, anchored after the tool-use start, otherwise always renders
         // after the call. The plain text/icon remain the fallback for an unfoldable note.
+        //
+        // `waiting`/`acquired` are also tagged with the edit that acquired the lock (looked up by
+        // path), so a subagent's contention notes nest in its transcript card rather than leaking
+        // to the main transcript. `released` is left untagged: it fires at land/turn-end — after
+        // the editing subagent has returned — so it is a session-level moment, and tagging a note
+        // emitted outside its subagent's live scope would also risk the incremental projector
+        // diverging across a seal seam.
+        let owner = editToolUseByPath[sessionID]
+        func editOf(_ paths: [String]) -> String? { paths.lazy.compactMap { owner?[$0] }.first }
         switch event {
         case .waiting(let paths):
             await controller.note("Waiting for a lock on \(Self.lockPathList(paths))…", icon: "hourglass",
-                                  lockEvent: true, lock: NoteLock(state: .waiting, paths: paths))
+                                  lockEvent: true, lock: NoteLock(state: .waiting, paths: paths),
+                                  toolCallID: editOf(paths))
         case .acquired(let paths):
             await controller.note("Lock acquired on \(Self.lockPathList(paths)).", icon: "lock.fill",
-                                  lockEvent: true, lock: NoteLock(state: .acquired, paths: paths))
+                                  lockEvent: true, lock: NoteLock(state: .acquired, paths: paths),
+                                  toolCallID: editOf(paths))
         case .released(let paths):
             await controller.note("Lock released on \(Self.lockPathList(paths)).", icon: "lock.open",
                                   lockEvent: true, lock: NoteLock(state: .released, paths: paths))
