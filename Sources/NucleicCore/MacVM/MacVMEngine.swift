@@ -403,13 +403,67 @@ public actor MacVMEngine {
     /// ceiling before booting another (macOS caps simultaneous macOS guests).
     public func runningCount() async -> Int { live.count }
 
-    /// Best-effort resource sample for the VM panel. CPU is not exposed by the framework for Mac
-    /// guests, so it's reported as `0`; memory total is the configured ceiling and `used` is best-effort
-    /// via the guest (left at `0` here — a future revision can SSH `vm_stat`). `nil` when not running.
+    /// Best-effort resource sample for the VM panel. The Virtualization framework exposes no CPU or
+    /// memory figures for a macOS guest, so we probe from *inside* it over SSH: `vm_stat` for memory
+    /// (instantaneous and reliable) and a two-sample `top` for CPU (the first `top` sample is
+    /// meaningless, hence `-l 2`). Both ride one round-trip. Memory total is the configured ceiling
+    /// (= `hw.memsize` in the guest), so it needs no probe. Returns a ceiling-only sample (used/CPU
+    /// zero) when the guest isn't reachable yet, and `nil` when the VM isn't running at all.
+    ///
+    /// This is called off the Control panel's critical path (a background refresh that caches the
+    /// result), never inline — the `top -l 2` read alone sleeps ~1 s in the guest.
     public func sampleResourceUsage(name: String) async -> MacVMResourceSample? {
         guard let entry = live[name] else { return nil }
+        let total = entry.memoryCeilingBytes
+        // No IP yet → still booting; skip the SSH probe and report the ceiling only.
+        guard entry.ipAddress != nil else {
+            return MacVMResourceSample(cpuPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: total)
+        }
+        let probe = "vm_stat; echo __CPU__; top -l 2 -n 0 | awk '/CPU usage/{c=$0} END{print c}'"
+        let stdout = (try? await run(name: name, command: probe, workdir: nil))?.stdout ?? ""
+        return Self.parseResourceProbe(stdout, memoryTotal: total)
+    }
+
+    /// Parse the guest resource probe (`vm_stat` + a `top` "CPU usage" line) into a sample. Used
+    /// memory is `(active + wired + compressed) × page-size`; CPU is `100 − idle%` from `top`. Pure
+    /// and total-driven so it's unit-testable without a live guest — a blank/garbled probe yields a
+    /// ceiling-only sample (zeros) rather than throwing.
+    static func parseResourceProbe(_ output: String, memoryTotal: UInt64) -> MacVMResourceSample {
+        var pageSize: UInt64 = 4096
+        var active: UInt64 = 0, wired: UInt64 = 0, compressed: UInt64 = 0
+        var cpuPercent = 0.0
+
+        for raw in output.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            // `vm_stat` header carries the page size, e.g. "… (page size of 16384 bytes)".
+            if line.contains("page size of"), let n = Self.trailingUInt(in: line) { pageSize = n }
+            else if line.hasPrefix("Pages active:"), let n = Self.trailingUInt(in: line) { active = n }
+            else if line.hasPrefix("Pages wired down:"), let n = Self.trailingUInt(in: line) { wired = n }
+            else if line.hasPrefix("Pages occupied by compressor:"),
+                let n = Self.trailingUInt(in: line) { compressed = n }
+            else if line.contains("CPU usage"), let idle = Self.idlePercent(in: line) {
+                cpuPercent = max(0, 100 - idle)
+            }
+        }
+
+        let used = (active &+ wired &+ compressed) &* pageSize
         return MacVMResourceSample(
-            cpuPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: entry.memoryCeilingBytes)
+            cpuPercent: cpuPercent, memoryUsedBytes: used, memoryTotalBytes: memoryTotal)
+    }
+
+    /// The integer formed by the digits at the end of a `vm_stat` line (e.g. "Pages active: 123456."
+    /// → 123456, "…page size of 16384 bytes)" picks up 16384 since it's the only run of digits).
+    private static func trailingUInt(in line: String) -> UInt64? {
+        let digits = String(line.unicodeScalars.filter { CharacterSet.decimalDigits.contains($0) })
+        return UInt64(digits)
+    }
+
+    /// The idle percentage from a `top` "CPU usage: 4.76% user, 9.52% sys, 85.71% idle" line.
+    private static func idlePercent(in line: String) -> Double? {
+        guard let range = line.range(of: "% idle") else { return nil }
+        let number = line[..<range.lowerBound]
+            .reversed().prefix { $0.isNumber || $0 == "." }.reversed()
+        return Double(String(number))
     }
 
     // MARK: - Host-side computer-use surface (SIP-free framebuffer capture + HID injection)
