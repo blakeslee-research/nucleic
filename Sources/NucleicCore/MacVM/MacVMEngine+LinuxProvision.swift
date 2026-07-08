@@ -63,33 +63,26 @@ extension MacVMEngine {
     }
 
     /// Boot `config` on a background queue and resume once the guest powers itself off (its `/init`
-    /// calls `poweroff`). Force-stops and throws on the timeout.
+    /// calls `poweroff`). Force-stops and throws on the timeout. The VZ stop delegate and the timeout
+    /// race to a one-shot resumer, so no cooperative thread is ever blocked on a semaphore.
     private func bootAndAwaitPowerOff(
         config: VZVirtualMachineConfiguration, label: String, timeout: TimeInterval, onTimeout: String
     ) async throws {
         let instance = MacVMInstance(configuration: config, label: label)
-        // Bridge the VZ stop delegate to a one-shot continuation.
-        let stopped = UncheckedSendableBox(value: DispatchSemaphore(value: 0))
-        instance.setOnStop { stopped.value.signal() }
+        let resumer = OnceResumer()
+        // Register the stop hook BEFORE start so a fast poweroff can't be missed.
+        instance.setOnStop { resumer.fire(true) }
         try await instance.start()
 
-        let done = await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-                    stopped.value.wait()
-                    c.resume()
-                }
-                return true
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                return false
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            resumer.fire(false)
         }
-        if !done {
+        let poweredOff = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            resumer.attach(c)
+        }
+        timeoutTask.cancel()
+        if !poweredOff {
             await instance.stop()
             throw MacVMError.installFailed(onTimeout)
         }
