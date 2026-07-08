@@ -129,7 +129,9 @@ extension ConnectionHandler {
                 let n = read(fd, &scratch, scratch.count)
                 if n > 0 {
                     lines.append(Data(bytes: scratch, count: n))
-                    while let line = lines.nextLine() where !line.isEmpty { handleHostFrame(line) }
+                    while let line = lines.nextLine() {
+                        if !line.isEmpty { handleHostFrame(line) }
+                    }
                 } else if n == 0 {
                     // Host hung up — kill the command and stop streaming.
                     kill(process.processIdentifier, SIGKILL)
