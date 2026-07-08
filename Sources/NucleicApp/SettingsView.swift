@@ -833,7 +833,7 @@ private struct MacVMSettingsTab: View {
     /// the stage in progress.
     @ViewBuilder
     private func buildStageRow(
-        _ phase: MacVMBaseProgress.Phase, active: Bool, fraction: Double?
+        _ phase: MacVMBaseProgress.Phase, active: Bool, fraction: Double?, detail: String? = nil
     ) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: active ? "circle.fill" : "checkmark.circle.fill")
