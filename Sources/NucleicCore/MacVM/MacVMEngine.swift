@@ -536,44 +536,36 @@ public actor MacVMEngine {
         }
     }
 
-    // MARK: - SSH plumbing
+    // MARK: - vsock exec plumbing
 
-    /// Build a `ProcessHandle` for a command run inside the guest over SSH. The local `ssh` client is
-    /// spawned via a plain host ``ChildProcess`` — so all the robust line-buffered stdio + signal
-    /// plumbing is reused, and the backend decode loop can't tell a guest exec from a host one.
-    private func sshHandle(
+    /// Build a `ProcessHandle` for a command run inside the guest **over vsock** — a dedicated
+    /// connection to the in-guest agent's streaming `exec` op (docs/MACOS_VM_NATIVE_AGENT.md §6). This
+    /// replaced the `ssh`-over-NAT handle: no IP discovery, no host-key churn, no Remote Login, no
+    /// network permission surface. The composed script is identical to what sshd used to run, so the
+    /// guest's toolchain PATH (via `/etc/zshenv`) resolves the same way.
+    ///
+    /// Each exec gets its OWN vsock connection (the agent listener is one thread per connection), so a
+    /// multi-minute build never blocks the control channel and concurrent execs don't interfere.
+    private func execHandle(
         name: String, workdir: String?, env: [String: String], remoteBody: String
-    ) throws -> any ProcessHandle {
-        guard let entry = live[name], let ip = entry.ipAddress else {
-            throw MacVMError.notRunning(name)
-        }
+    ) async throws -> any ProcessHandle {
+        #if arch(arm64)
+        guard let entry = live[name] else { throw MacVMError.notRunning(name) }
         let script = Self.remoteScript(workdir: workdir, env: env, body: remoteBody)
-        let args = Self.sshArgs(
-            ip: ip, user: entry.sshUser, keyPath: sshKeyURL.path, remoteCommand: script)
-        // Spawn `ssh` from a scratch cwd on the host; the working directory that matters is the
-        // guest-side `cd` baked into `script`.
-        let spec = ProcessSpec(
-            executable: "/usr/bin/ssh", args: args, cwd: NSTemporaryDirectory(), stdinMode: .pipe)
-        return try ChildProcess(spec: spec)
-    }
-
-    /// The `ssh` argv Nucleic uses to reach a guest: identity-only auth against the per-run key, no
-    /// host-key persistence (a fresh clone rotates its host key, so pinning would spuriously fail),
-    /// batch mode (never prompt), and a short connect timeout. The remote command is passed as one
-    /// argument so the guest's login shell runs it verbatim.
-    static func sshArgs(ip: String, user: String, keyPath: String, remoteCommand: String) -> [String] {
-        [
-            "-i", keyPath,
-            "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "LogLevel=ERROR",
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=10",
-            "-o", "ServerAliveInterval=15",
-            "\(user)@\(ip)",
-            remoteCommand,
-        ]
+        let instance = entry.instance
+        let box: UncheckedSendableBox<VZVirtioSocketConnection>
+        do {
+            box = try await withAgentTimeout(seconds: 10) {
+                try await instance.connectAgent(port: MacVMAgentWire.port)
+            }
+        } catch {
+            throw MacVMError.agentUnavailable(
+                "could not open an exec channel to \"\(name)\": \(error)")
+        }
+        return MacVMExecChannel(connection: box, command: script)
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
     }
 
     /// Compose the remote shell script: export the extra env, `cd` into the working directory, then
