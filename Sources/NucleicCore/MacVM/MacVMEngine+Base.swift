@@ -332,10 +332,11 @@ extension MacVMEngine {
         try? fm.removeItem(at: tmpBundle.root)
         try fm.createDirectory(at: tmpBundle.root, withIntermediateDirectories: true)
 
-        // Set inside the install do-block once the base is published; the toolchain/agent
-        // provisioning pass then runs AFTER the catch, so its (non-install) errors aren't wrapped
-        // with the install-failure host/guest hint.
-        var provisionTarget: (bundle: MacVMBundle, status: MacVMBaseStatus)?
+        // Set inside the install do-block once the base is published; the provisioning pass then runs
+        // AFTER the catch, so its (non-install) errors aren't wrapped with the install-failure hint.
+        // `declarativeFirstBoot` is true for a macOS-27 guest: the provisioning boot IS the first boot
+        // after restore, so it carries `VZMacGuestProvisioningOptions` to create the `agent` account.
+        var provisionTarget: (bundle: MacVMBundle, status: MacVMBaseStatus, declarativeFirstBoot: Bool)?
 
         do {
             try createInstallPlatform(into: tmpBundle, requirements: requirements)
