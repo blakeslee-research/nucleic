@@ -234,15 +234,16 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         }
     }
 
-    private func postStroke(_ s: MacVMKeyStroke) {
-        // Two things are load-bearing here:
-        //  • CGEvent backing — `VZVirtualMachineView` derives the guest HID scancode from the event's
-        //    underlying CGEvent; a hand-built `NSEvent.keyEvent` has none (`cgEvent == nil`) and types
-        //    nothing. Modifiers ride on `CGEvent.flags`.
-        //  • Delivery via `NSApp.sendEvent` — the view captures keyboard through a LOCAL event monitor,
-        //    which fires only for events dispatched through `-[NSApplication sendEvent:]`.
-        //    `window.sendEvent` bypasses monitors (that's why mouse, a responder override, worked but
-        //    keyboard didn't).
+    private func postStroke(_ s: MacVMKeyStroke, view: NSView) {
+        // Deliver keystrokes to the guest in the BACKGROUND, exactly like the mouse path — hand the
+        // events straight to the VZVirtualMachineView's responder (`keyDown`/`keyUp`) instead of
+        // routing them through `NSApp`/key-window dispatch. That routing is what forced the app to
+        // activate and steal focus (AppKit sends key events only to the *key* window); calling the
+        // view's methods directly bypasses it, so the surface window never needs to be key or on-screen.
+        //
+        // CGEvent backing is still required: VZVirtualMachineView derives the guest HID scancode from
+        // the event's underlying CGEvent (a hand-built `NSEvent.keyEvent` has none and types nothing).
+        // Modifiers ride on `CGEvent.flags`.
         var cgFlags: CGEventFlags = []
         if s.command { cgFlags.insert(.maskCommand) }
         if s.shift { cgFlags.insert(.maskShift) }
@@ -253,7 +254,8 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             guard let cg = CGEvent(keyboardEventSource: nil, virtualKey: s.keyCode, keyDown: down)
             else { continue }
             if !cgFlags.isEmpty { cg.flags = cgFlags }
-            if let e = NSEvent(cgEvent: cg) { NSApp.sendEvent(e) }
+            guard let e = NSEvent(cgEvent: cg) else { continue }
+            if down { view.keyDown(with: e) } else { view.keyUp(with: e) }
         }
     }
 }
