@@ -621,7 +621,6 @@ public actor MacVMEngine {
     /// On success the live `ping` channel is cached as the VM's control client, so the first
     /// computer-use op doesn't pay a second probe. Non-sticky: a failed probe just retries (unlike the
     /// lazy ``agentClient(name:)``, whose `.unavailable` is sticky for the VM's lifetime).
-    @available(macOS 14, *)
     func awaitAgentReady(name: String) async throws {
         #if arch(arm64)
         guard let instance = live[name]?.instance else { throw MacVMError.notRunning(name) }
