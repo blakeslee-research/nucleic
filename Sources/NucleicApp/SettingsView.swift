@@ -639,10 +639,47 @@ private struct MacVMSettingsTab: View {
         ipswCatalog.first { $0.id == id }
     }
 
-    /// Apply a picker selection: write the chosen image's URL into the restore-image URL setting
-    /// (empty for the default entry or a not-yet-published placeholder).
+    /// Apply a picker selection. "Custom" just pops open the Advanced overrides so the user can type
+    /// a source. A concrete catalog pick owns the restore source: it clears any manual overrides and
+    /// points the URL at the chosen image (empty for a not-yet-published placeholder).
     private func applyIPSWChoice(_ id: String) {
+        if id == "custom" {
+            advancedExpanded = true
+            return
+        }
+        basePrebuiltPath = ""
+        restoreImagePath = ""
         restoreImageURL = Self.ipswChoice(for: id)?.url ?? ""
+    }
+
+    /// True when the Advanced overrides describe a source no catalog entry covers — a manual prebuilt
+    /// bundle, a local `.ipsw`, or a restore URL that isn't one of the catalog images.
+    private func hasCustomAdvancedSource() -> Bool {
+        if !basePrebuiltPath.trimmingCharacters(in: .whitespaces).isEmpty { return true }
+        if !restoreImagePath.trimmingCharacters(in: .whitespaces).isEmpty { return true }
+        let url = restoreImageURL.trimmingCharacters(in: .whitespaces)
+        guard !url.isEmpty else { return false }
+        return !Self.ipswCatalog.contains { $0.url == url }
+    }
+
+    /// Flip the picker to "Custom" whenever the Advanced fields hold an override that isn't one of the
+    /// catalog images, so the selector always reflects what will actually be installed.
+    private func reconcileCustomSelection() {
+        if hasCustomAdvancedSource() && restoreImageChoice != "custom" {
+            restoreImageChoice = "custom"
+        }
+    }
+
+    /// Resolve the picker selection on appearance: a custom override wins (and opens Advanced), an
+    /// unknown/legacy value falls back to the default image, and the chosen image's URL is kept in sync.
+    private func reconcileBaseImageChoice() {
+        if hasCustomAdvancedSource() {
+            restoreImageChoice = "custom"
+            advancedExpanded = true
+        } else {
+            if Self.ipswChoice(for: restoreImageChoice) == nil { restoreImageChoice = "macos27-devbeta" }
+            applyIPSWChoice(restoreImageChoice)
+        }
     }
 
     /// Browse for a local `.ipsw` restore image and store its path.
