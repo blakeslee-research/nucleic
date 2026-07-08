@@ -439,10 +439,8 @@ present.
 ## 15. Cross-references
 
 - [MACOS_VM](MACOS_VM.md) — the macOS-VM subsystem this augments (§12 computer-use, §4.4 guest versions,
-  §12.5 TCC/SIP reality, §12.6 the Tahoe framebuffer bug).
+  §12.5 TCC reality).
 - [VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) — Nucleic's existing vsock control plane for the Linux
   container (the pattern this reuses for the macOS VM).
 - Apple: `VZVirtioSocketDevice` / `VZVirtioSocketConnection` / `VZVirtioSocketDeviceConfiguration`;
   `AXUIElement` (ApplicationServices/HIServices); `ScreenCaptureKit` (`SCScreenshotManager`); `CGEvent`.
-- [trycua/cua #912](https://github.com/trycua/cua/issues/912) & [#870](https://github.com/trycua/cua/issues/870)
-  — the Tahoe framebuffer bug and the field observation that AX still works when capture is blank.
