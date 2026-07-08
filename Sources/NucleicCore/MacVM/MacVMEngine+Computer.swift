@@ -44,8 +44,8 @@ extension MacVMEngine {
                 return (
                     nil,
                     "The '\(action)' action needs the optional semantic AX agent, which this VM "
-                        + "doesn't have (enable it in Settings ▸ Virtual Machines — it needs the "
-                        + "one-time SIP step). Use screenshot + pixel actions instead."
+                        + "doesn't have (enable it in Settings ▸ Virtual Machines and rebuild the base). "
+                        + "Use screenshot + pixel actions instead."
                 )
             }
             return await performAXComputerAction(
