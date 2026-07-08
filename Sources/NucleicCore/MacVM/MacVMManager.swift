@@ -212,6 +212,25 @@ public actor MacVMManager {
         try await engine.deleteBaseImage(includingRestoreImages: includingRestoreImages)
     }
 
+    // MARK: - Linux base image
+
+    /// Kick off (or no-op if already built) the golden **Linux** base image build (download kernel +
+    /// rootfs, assemble in-guest, provision the desktop + toolchain). Long-running; progress is polled
+    /// via ``baseProgress()`` (shared with the macOS build — only one base builds at a time).
+    public func buildLinuxBaseImage() async throws {
+        try await engine.buildLinuxBaseImage()
+    }
+
+    /// The Linux base image's provisioning status (installed / desktop+toolchain provisioned).
+    public func linuxBaseStatus() async -> MacVMBaseStatus {
+        await engine.currentLinuxBaseStatus()
+    }
+
+    /// Delete the built Linux base so the next ``buildLinuxBaseImage`` rebuilds from scratch.
+    public func deleteLinuxBaseImage() async throws {
+        try await engine.deleteLinuxBaseImage()
+    }
+
     /// Show or hide the diagnostic monitor window for the in-flight base build (watch a stuck build).
     public func setBaseProvisionObserver(visible: Bool) async {
         await engine.setBaseProvisionObserver(visible: visible)
