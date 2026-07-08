@@ -59,64 +59,44 @@ fi
 echo "▸ This uses sudo for system settings — you may be prompted for the $AGENT_USER password."
 sudo -v
 
-# ── Phase 1: enable Remote Login (sshd) ──────────────────────────────────────────────────────────
-# Nucleic reaches the guest over SSH; without this the base is unreachable. On recent macOS,
-# `systemsetup -setremotelogin on` may require the caller (Terminal) to have Full Disk Access and can
-# prompt interactively — if it fails, enable it by hand in System Settings ▸ General ▸ Sharing.
-echo "▸ [1/8] Enabling Remote Login (sshd) …"
-if sudo systemsetup -setremotelogin on 2>/dev/null; then
-  echo "  ✓ Remote Login on."
+# ── Phases 1–2: legacy SSH access (OFF by default — the control plane is vsock) ───────────────────
+# Nucleic reaches the guest entirely over vsock now (exec + computer-use via the native in-guest
+# agent installed in Phase 7d); Remote Login and an authorized SSH key are no longer part of the
+# control plane and are NOT enabled. Set NUCLEIC_PROVISION_ENABLE_SSH=1 to opt back into the old
+# SSH-over-NAT surface (e.g. for manual debugging) — then a public key may be passed as $1.
+if [ "${NUCLEIC_PROVISION_ENABLE_SSH:-0}" = "1" ]; then
+  echo "▸ [1/8] Enabling Remote Login (sshd) [opt-in] …"
+  if sudo systemsetup -setremotelogin on 2>/dev/null; then
+    echo "  ✓ Remote Login on."
+  else
+    echo "  ⚠ Could not toggle Remote Login via systemsetup (needs Full Disk Access for Terminal)." >&2
+  fi
+
+  echo "▸ [2/8] Installing Nucleic's host public key into $AGENT_HOME/.ssh/authorized_keys …"
+  PUBKEY_SRC=""
+  if [ -n "$PUBKEY_ARG" ] && [ -f "$PUBKEY_ARG" ]; then
+    PUBKEY_SRC="$PUBKEY_ARG"
+  else
+    for cand in \
+      "$(cd "$(dirname "$0")" && pwd)/id_ed25519.pub" \
+      "$AGENT_HOME/id_ed25519.pub" \
+      "$SHARED_WORKSPACE/id_ed25519.pub"; do
+      [ -f "$cand" ] && { PUBKEY_SRC="$cand"; break; }
+    done
+  fi
+  if [ -n "$PUBKEY_SRC" ] && grep -Eq '^(ssh-ed25519|ssh-rsa|ecdsa-|sk-) ' "$PUBKEY_SRC"; then
+    SSH_DIR="$AGENT_HOME/.ssh"; AUTH_KEYS="$SSH_DIR/authorized_keys"
+    mkdir -p "$SSH_DIR"; touch "$AUTH_KEYS"
+    KEY_LINE="$(tr -d '\r' < "$PUBKEY_SRC")"
+    grep -qxF "$KEY_LINE" "$AUTH_KEYS" || printf '%s\n' "$KEY_LINE" >> "$AUTH_KEYS"
+    chmod 700 "$SSH_DIR"; chmod 600 "$AUTH_KEYS"; sudo chown -R "$AGENT_USER":staff "$SSH_DIR"
+    echo "  ✓ key authorized."
+  else
+    echo "  ⚠ NUCLEIC_PROVISION_ENABLE_SSH=1 but no valid public key found — skipping key authorization." >&2
+  fi
 else
-  echo "  ⚠ Could not toggle Remote Login via systemsetup (needs Full Disk Access for Terminal, or a"
-  echo "    GUI prompt). Enable it manually: System Settings ▸ General ▸ Sharing ▸ Remote Login." >&2
+  echo "▸ [1–2/8] Skipping Remote Login + SSH key (vsock-only base; set NUCLEIC_PROVISION_ENABLE_SSH=1 to opt in)."
 fi
-
-# ── Phase 2: authorize Nucleic's host public key ─────────────────────────────────────────────────
-echo "▸ [2/8] Installing Nucleic's host public key into $AGENT_HOME/.ssh/authorized_keys …"
-PUBKEY_SRC=""
-if [ -n "$PUBKEY_ARG" ] && [ -f "$PUBKEY_ARG" ]; then
-  PUBKEY_SRC="$PUBKEY_ARG"
-else
-  # Look in a few obvious places the operator may have staged the key.
-  for cand in \
-    "$(cd "$(dirname "$0")" && pwd)/id_ed25519.pub" \
-    "$(cd "$(dirname "$0")" && pwd)/nucleic-id_ed25519.pub" \
-    "$AGENT_HOME/id_ed25519.pub" \
-    "$AGENT_HOME/nucleic-id_ed25519.pub" \
-    "$SHARED_WORKSPACE/id_ed25519.pub"; do
-    [ -f "$cand" ] && { PUBKEY_SRC="$cand"; break; }
-  done
-fi
-
-if [ -z "$PUBKEY_SRC" ]; then
-  echo "✗ No Nucleic public key found. Pass it as the first argument, e.g." >&2
-  echo "    ./provision-macos-guest.sh /path/to/id_ed25519.pub" >&2
-  echo "  The host prints its path (…/Nucleic/macvms/ssh/id_ed25519.pub) in build-macos-base.sh." >&2
-  exit 1
-fi
-
-# Basic shape check so we don't authorize garbage.
-if ! grep -Eq '^(ssh-ed25519|ssh-rsa|ecdsa-|sk-) ' "$PUBKEY_SRC"; then
-  echo "✗ $PUBKEY_SRC doesn't look like an OpenSSH public key." >&2
-  exit 1
-fi
-
-SSH_DIR="$AGENT_HOME/.ssh"
-AUTH_KEYS="$SSH_DIR/authorized_keys"
-mkdir -p "$SSH_DIR"
-touch "$AUTH_KEYS"
-# Idempotent: only append if this exact key isn't already authorized.
-KEY_LINE="$(tr -d '\r' < "$PUBKEY_SRC")"
-if grep -qxF "$KEY_LINE" "$AUTH_KEYS"; then
-  echo "  ✓ key already authorized."
-else
-  printf '%s\n' "$KEY_LINE" >> "$AUTH_KEYS"
-  echo "  ✓ key appended."
-fi
-# Ownership + perms sshd insists on (StrictModes): 700 dir, 600 file, owned by agent.
-chmod 700 "$SSH_DIR"
-chmod 600 "$AUTH_KEYS"
-sudo chown -R "$AGENT_USER":staff "$SSH_DIR"
 
 # ── Phase 3: Xcode Command Line Tools (the minimum toolchain) ────────────────────────────────────
 # The CLT give us clang, git, and (crucially) `xcodebuild`/`xcrun`/`simctl`. FULL Xcode + iOS

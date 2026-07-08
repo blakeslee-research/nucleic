@@ -12,7 +12,44 @@ public enum AgentWire {
     /// The Nucleic-reserved vsock port the agent listens on and the host connects to.
     public static let port: UInt32 = 2035
     /// Protocol version reported in the `ping` reply, bumped on incompatible wire changes.
-    public static let version = 1
+    /// v2 adds the streaming ``Exec`` op — the vsock replacement for the retired SSH exec path.
+    public static let version = 2
+
+    /// The streaming **`exec`** sub-protocol (docs/MACOS_VM_NATIVE_AGENT.md §4.4). Unlike every other
+    /// op (one request line → one reply line), `exec` takes over its vsock connection for the life of
+    /// the command: after the single request line the connection carries a bidirectional stream of
+    /// one-JSON-object-per-line *frames*, each tagged by ``tagKey``. The host opens a **dedicated**
+    /// connection per exec, so a multi-minute build never blocks the control channel and several
+    /// execs run concurrently (the listener is one thread per connection).
+    ///
+    /// Payload bytes (`stdout`/`stderr`/`stdin`) are **base64** in ``dataKey`` so arbitrary binary
+    /// output can't break the NDJSON line framing. The connection closes after the ``exit`` (or
+    /// ``spawnError``) frame.
+    public enum Exec {
+        /// The request op: `{"op":"exec","command":<shell script>}`. The host composes any working
+        /// directory + env exports into `command` itself, so the guest just runs one script.
+        public static let op = "exec"
+        /// Field on the request line carrying the `/bin/zsh -c` script to run.
+        public static let commandKey = "command"
+
+        /// Common frame discriminator key.
+        public static let tagKey = "t"
+        // guest → host
+        public static let stdout = "o"       // {"t":"o","d":<base64 chunk>}
+        public static let stderr = "e"       // {"t":"e","d":<base64 chunk>}
+        public static let exit = "x"         // {"t":"x","code":<int>}
+        public static let spawnError = "err" // {"t":"err","m":<string>}
+        // host → guest
+        public static let stdin = "i"        // {"t":"i","d":<base64 chunk>}
+        public static let stdinEOF = "eof"   // {"t":"eof"}
+        public static let signal = "sig"     // {"t":"sig","n":<int>}
+
+        /// Frame field keys.
+        public static let dataKey = "d"      // base64 payload (stdout/stderr/stdin frames)
+        public static let codeKey = "code"   // exit status (exit frame)
+        public static let messageKey = "m"   // human message (spawnError frame)
+        public static let signalKey = "n"    // signal number (signal frame)
+    }
 }
 
 /// Accumulates raw bytes and yields complete newline-terminated lines — the NDJSON framing both

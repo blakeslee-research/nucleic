@@ -1083,6 +1083,14 @@ public final class AppStore: ConflictArbiter {
     private var controlUsageSample: ContainerResourceSample?
     private var controlUsageProbe: Task<Void, Never>?
 
+    /// Last-known resource samples for the Control panel's per-session macOS-VM meters, keyed by VM
+    /// name and refreshed *off* the snapshot's critical path — same rationale as `controlUsageSample`:
+    /// the probe SSHes into the guest (a two-sample `top` sleeps ~1 s), so `controlSnapshot` serves the
+    /// cached reading and a background task keeps it fresh. `macVMUsageProbes` is the per-name
+    /// single-flight guard, and both are pruned to the currently-running set each snapshot.
+    private var macVMUsageSamples: [String: MacVMResourceSample] = [:]
+    private var macVMUsageProbes: Set<String> = []
+
     /// The shared sandbox container's in-flight first-run download (kernel / runtime / image pull +
     /// unpack), or `nil` when nothing is downloading — the steady state once everything is cached.
     /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
@@ -3887,13 +3895,17 @@ public final class AppStore: ConflictArbiter {
             }
         }
 
-        // Walk the live controllers once: count Control sessions and build their autoship entries.
+        // Walk the live controllers once: count Control sessions, build their autoship entries, and
+        // index every session by its macOS-VM name so a running VM below can show its chat's title
+        // and be observable (mapping covers all sessions, not just Control ones — VMs are per-session).
         let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
         let nowDate = now()
         var activeSessions = 0
         var autoship: [AutoshipEntry] = []
+        var sessionByVMName: [String: (id: SessionID, title: String)] = [:]
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
+            sessionByVMName[MacVMManager.vmName(for: session.id)] = (session.id, session.title)
             guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
             activeSessions += 1
             // Show a session when autoship is armed or the queue has acted on it (so the section
@@ -3921,12 +3933,49 @@ public final class AppStore: ConflictArbiter {
             activeSessions: activeSessions, controlProjects: controlProjectIDs.count,
             usage: usage)
 
+        // Per-session macOS guest VMs. Each running VM becomes a row with its session title, live
+        // status (booting until it has an IP), and a cached CPU/RAM sample the background probe keeps
+        // fresh. Only attempted on a host that can run macOS guests; the caches are pruned to the
+        // running set so a stopped VM's last reading doesn't linger.
+        var vms: [ControlVMEntry] = []
+        if macVMSupported, let macVMManager {
+            let running = await macVMManager.runningVMs()
+            let liveNames = Set(running.map(\.name))
+            macVMUsageSamples = macVMUsageSamples.filter { liveNames.contains($0.key) }
+            macVMUsageProbes = macVMUsageProbes.filter { liveNames.contains($0) }
+            for entry in running {
+                let mapped = sessionByVMName[entry.name]
+                vms.append(ControlVMEntry(
+                    sessionID: mapped?.id, name: entry.name,
+                    title: mapped?.title ?? "macOS VM",
+                    booting: entry.ipAddress == nil,
+                    usage: macVMUsageSamples[entry.name]))
+                refreshMacVMUsageInBackground(name: entry.name)
+            }
+            vms.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
+
         return ControlSnapshot(
             container: container, autoship: autoship,
             locks: await lockQueueSnapshot(), activity: gitInterceptorEvents,
             // The store keeps a deeper history (for the log), but the panel only renders the recent
             // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
-            commands: Array(commandInterceptorEvents.prefix(80)))
+            commands: Array(commandInterceptorEvents.prefix(80)),
+            vms: vms)
+    }
+
+    /// Refresh one VM's cached resource sample off the snapshot's critical path. Single-flight per VM
+    /// (a probe already in flight for `name` is left to finish), so a slow guest `top` can't pile up a
+    /// new probe on every 2 s poll. Mirrors `refreshControlUsageInBackground` for the container.
+    private func refreshMacVMUsageInBackground(name: String) {
+        guard !macVMUsageProbes.contains(name), let macVMManager else { return }
+        macVMUsageProbes.insert(name)
+        Task { [weak self] in
+            let sample = await macVMManager.sampleResourceUsage(name: name)
+            guard let self else { return }
+            if let sample { self.macVMUsageSamples[name] = sample }
+            self.macVMUsageProbes.remove(name)
+        }
     }
 
     /// Refresh the cached container resource sample off the snapshot's critical path. Single-flight:

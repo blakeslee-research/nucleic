@@ -147,32 +147,6 @@ extension MacVMEngine {
         return mac
     }
 
-    // MARK: - Host SSH key
-
-    /// Ensure the host SSH keypair exists (generating an ed25519 pair with `ssh-keygen` on first use);
-    /// return the public key text, which provisioning bakes into the base's `agent` account so Nucleic
-    /// can log in without a password.
-    @discardableResult
-    func ensureSSHKey() throws -> String {
-        let fm = FileManager.default
-        try fm.createDirectory(
-            at: sshKeyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !fm.fileExists(atPath: sshKeyURL.path) {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-            p.arguments = ["-t", "ed25519", "-N", "", "-C", "nucleic-macvm", "-f", sshKeyURL.path]
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = pipe
-            try p.run()
-            p.waitUntilExit()
-            guard p.terminationStatus == 0 else {
-                throw MacVMError.provisionFailed("ssh-keygen exited \(p.terminationStatus)")
-            }
-        }
-        return try String(contentsOf: sshPublicKeyURL, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 }
 
 #if arch(arm64)
@@ -202,18 +176,21 @@ extension MacVMEngine {
         let attachment = try VZDiskImageStorageDeviceAttachment(url: bundle.diskImageURL, readOnly: false)
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
 
-        // NAT networking with this clone's pinned MAC (so its DHCP lease is discoverable). NAT needs
-        // no restricted entitlement — deliberately NOT bridged (`com.apple.vm.networking` would get an
-        // ad-hoc-signed binary killed at launch; see signing/spike.entitlements).
+        // NAT networking — kept **only for the guest's own outbound internet** (brew / npm / xcodebuild
+        // dependencies). It is NOT part of the host↔guest control plane anymore: that is 100% vsock (no
+        // SSH, no DHCP-lease discovery, no incoming-connection/local-network permission surface). NAT
+        // needs no restricted entitlement — deliberately NOT bridged (`com.apple.vm.networking` would
+        // get an ad-hoc-signed binary killed at launch; see signing/spike.entitlements). The pinned MAC
+        // is still used for the best-effort IP shown in the settings panel.
         let net = VZVirtioNetworkDeviceConfiguration()
         net.macAddress = VZMACAddress(string: mac) ?? VZMACAddress.randomLocallyAdministered()
         net.attachment = VZNATNetworkDeviceAttachment()
         config.networkDevices = [net]
 
-        // vsock channel for the native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md §3): the host
-        // reaches the agent via VZVirtioSocketDevice.connect(toPort:), no NAT/DHCP/SSH involved.
-        // Exactly one socket device per VM (the framework's limit); harmless on a base image that
-        // doesn't run the agent — the engine's probe just falls back to SSH.
+        // vsock channel for the native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md §3) — the **sole**
+        // host↔guest channel: the host reaches the agent via VZVirtioSocketDevice.connect(toPort:) for
+        // exec, computer-use, and readiness. Exactly one socket device per VM (the framework's limit);
+        // harmless on the clean install during a base build, before the agent is installed.
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
 
         config.graphicsDevices = [Self.makeGraphics()]
@@ -311,7 +288,6 @@ extension MacVMEngine {
         }
         baseBuilding = true
         defer { baseBuilding = false }
-        try ensureSSHKey()
         let fm = FileManager.default
 
         // Reentrancy: if the base is already installed + account-provisioned, skip the multi-GB
@@ -325,7 +301,10 @@ extension MacVMEngine {
                     "the installed base has no key-authorized `agent` account yet — finish account "
                         + "setup first (docs/MACOS_VM.md §4).")
             }
-            try await provisionAndFinalize(bundle: existingBase, base: status)
+            // Reentrant re-provision: the account already exists, so this is a normal boot (no
+            // declarative first-boot options).
+            try await provisionAndFinalize(
+                bundle: existingBase, base: status, declarativeFirstBoot: false)
             return
         }
 
@@ -356,10 +335,11 @@ extension MacVMEngine {
         try? fm.removeItem(at: tmpBundle.root)
         try fm.createDirectory(at: tmpBundle.root, withIntermediateDirectories: true)
 
-        // Set inside the install do-block once the base is published; the toolchain/agent
-        // provisioning pass then runs AFTER the catch, so its (non-install) errors aren't wrapped
-        // with the install-failure host/guest hint.
-        var provisionTarget: (bundle: MacVMBundle, status: MacVMBaseStatus)?
+        // Set inside the install do-block once the base is published; the provisioning pass then runs
+        // AFTER the catch, so its (non-install) errors aren't wrapped with the install-failure hint.
+        // `declarativeFirstBoot` is true for a macOS-27 guest: the provisioning boot IS the first boot
+        // after restore, so it carries `VZMacGuestProvisioningOptions` to create the `agent` account.
+        var provisionTarget: (bundle: MacVMBundle, status: MacVMBaseStatus, declarativeFirstBoot: Bool)?
 
         do {
             try createInstallPlatform(into: tmpBundle, requirements: requirements)
@@ -382,30 +362,24 @@ extension MacVMEngine {
             }
             await instance.stop()
 
-            // macOS 27 host + 27 guest: declarative first-boot provisioning creates the agent
-            // account, auto-login, and Remote Login unattended, and authorizes Nucleic's key —
-            // retiring the manual Setup-Assistant step for the latest guests (docs/MACOS_VM.md
-            // §4.4). Best-effort: a failure leaves the installed base for the manual path.
-            var accountProvisioned = false
-            if #available(macOS 27.0, *), osv.majorVersion >= 27 {
-                accountProvisioned = await firstBootProvisionAccount(config: config, mac: installMAC)
-            }
-
-            // Record the installed guest macOS version + account state, then publish the base FIRST
-            // (so a later provisioning failure can't discard the multi-GB install) and provision it
-            // in place afterwards.
+            // Publish the clean install FIRST (so a later provisioning failure can't discard the
+            // multi-GB install), then provision it in place. `accountProvisioned` starts false and is
+            // set true by the provisioning pass once the declarative first boot has created the account.
             let installedStatus = MacVMBaseStatus(
-                installed: true, accountProvisioned: accountProvisioned,
+                installed: true, accountProvisioned: false,
                 osVersion: guestVersion, buildVersion: restoreImage.buildVersion)
             writeBaseStatus(tmpBundle, installedStatus)
             try? fm.removeItem(at: builtBaseDir)
             try fm.moveItem(at: tmpBundle.root, to: builtBaseDir)
 
-            if accountProvisioned {
-                provisionTarget = (MacVMBundle(root: builtBaseDir), installedStatus)
+            if #available(macOS 27.0, *), osv.majorVersion >= 27 {
+                // macOS 27 guest: the provisioning boot is the first boot after restore and carries
+                // `VZMacGuestProvisioningOptions` to create the `agent` account + auto-login (no Remote
+                // Login — the control plane is vsock). See `provisionBase` (docs/MACOS_VM.md §4.4).
+                provisionTarget = (MacVMBundle(root: builtBaseDir), installedStatus, true)
             } else {
-                // ≤26 / first-boot-failed: no SSH-reachable account yet, so provisioning can't run.
-                // Leave the installed base for the manual Setup-Assistant path (docs/MACOS_VM.md §4.2).
+                // ≤26: no unattended account-creation path (no declarative provisioning, and we don't
+                // drive Setup Assistant). Leave the installed base for the manual path (§4.2).
                 baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
             }
         } catch {
@@ -426,9 +400,12 @@ extension MacVMEngine {
             throw MacVMError.installFailed(String(describing: error) + hint)
         }
 
-        // The install + account are published; now provision the toolchain + native agent over SSH.
+        // The clean install is published; now create the account (declarative first boot) and provision
+        // the toolchain + native agent — all host-side (HID bootstrap) + VirtioFS, no network.
         if let target = provisionTarget {
-            try await provisionAndFinalize(bundle: target.bundle, base: target.status)
+            try await provisionAndFinalize(
+                bundle: target.bundle, base: target.status,
+                declarativeFirstBoot: target.declarativeFirstBoot)
         }
     }
 

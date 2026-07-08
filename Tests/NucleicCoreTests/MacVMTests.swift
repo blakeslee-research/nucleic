@@ -95,18 +95,28 @@ import Testing
         #expect(script == "echo hi")
     }
 
-    @Test func sshArgsAreIdentityOnlyBatchModeWithCommandLast() {
-        let args = MacVMEngine.sshArgs(
-            ip: "192.168.64.5", user: "agent", keyPath: "/keys/id_ed25519",
-            remoteCommand: "echo ok")
-        #expect(args.contains("BatchMode=yes"))
-        #expect(args.contains("IdentitiesOnly=yes"))
-        #expect(args.contains("StrictHostKeyChecking=no"))
-        #expect(args.contains("agent@192.168.64.5"))
-        #expect(args.last == "echo ok")
-        // The identity file follows a `-i`.
-        if let i = args.firstIndex(of: "-i") { #expect(args[i + 1] == "/keys/id_ed25519") }
-        else { Issue.record("expected -i in ssh args") }
+    // MARK: - vsock exec framing (the SSH exec path was retired for the in-guest agent)
+
+    @Test func execRequestLineCarriesOpAndCommand() throws {
+        let line = MacVMAgentWire.requestLine(
+            op: MacVMAgentWire.Exec.op,
+            fields: [MacVMAgentWire.Exec.commandKey: .string("echo ok")])
+        #expect(line.last == 0x0A)  // NDJSON: one object per line
+        let obj = try JSONValue(parsing: line.dropLast()).objectValue
+        #expect(obj?["op"]?.stringValue == "exec")
+        #expect(obj?[MacVMAgentWire.Exec.commandKey]?.stringValue == "echo ok")
+    }
+
+    @Test func execFrameLineHasTagButNoOp() throws {
+        // Streaming frames carry a `t` tag, not an `op` — `requestLineRaw` must not inject one.
+        let frame = MacVMAgentWire.requestLineRaw([
+            MacVMAgentWire.Exec.tagKey: .string(MacVMAgentWire.Exec.signal),
+            MacVMAgentWire.Exec.signalKey: .number(9),
+        ])
+        let obj = try JSONValue(parsing: frame.dropLast()).objectValue
+        #expect(obj?["op"] == nil)
+        #expect(obj?[MacVMAgentWire.Exec.tagKey]?.stringValue == "sig")
+        #expect(obj?[MacVMAgentWire.Exec.signalKey]?.intValue == 9)  // whole number renders as int
     }
 
     // MARK: - Spec
@@ -237,18 +247,56 @@ import Testing
         #expect(MacVMEngine.scrollDeltas(direction: "right", amount: 2) == (-2, 0))
     }
 
+    // MARK: - Resource probe parsing (Control panel VM meters)
+
+    @Test func parseResourceProbeComputesUsedMemoryAndCPUFromIdle() {
+        // vm_stat (16 KiB pages) + a `top` "CPU usage" line, as the guest emits them.
+        let probe = """
+        Mach Virtual Memory Statistics: (page size of 16384 bytes)
+        Pages free:                                1000.
+        Pages active:                              2000.
+        Pages inactive:                             500.
+        Pages wired down:                          1000.
+        Pages occupied by compressor:               500.
+        __CPU__
+        CPU usage: 4.76% user, 9.52% sys, 85.71% idle
+        """
+        let total: UInt64 = 8 * 1_073_741_824  // 8 GiB ceiling
+        let sample = MacVMEngine.parseResourceProbe(probe, memoryTotal: total)
+        // used = (active + wired + compressed) × page size = 3500 × 16384.
+        #expect(sample.memoryUsedBytes == 3500 * 16384)
+        #expect(sample.memoryTotalBytes == total)
+        // CPU = 100 − idle, within float tolerance.
+        #expect(abs(sample.cpuPercent - (100 - 85.71)) < 0.01)
+    }
+
+    @Test func parseResourceProbeDegradesToCeilingOnBlankOutput() {
+        // A missing/garbled probe must not throw — it yields a ceiling-only sample (zeros).
+        let total: UInt64 = 4 * 1_073_741_824
+        let sample = MacVMEngine.parseResourceProbe("", memoryTotal: total)
+        #expect(sample.memoryUsedBytes == 0)
+        #expect(sample.cpuPercent == 0)
+        #expect(sample.memoryTotalBytes == total)
+        #expect(sample.memoryPercent == 0)
+    }
+
     @Test func parseProvisionStatusReadsGuestReadbackLine() {
-        let flags = MacVMEngine.parseProvisionStatus("SIP=1 APP=1 LA=1 TCC=3")
+        // The guest bootstrap writes `CODE=… SIP=… APP=… LA=… TCC=…` to STATUS on the share.
+        let flags = MacVMEngine.parseProvisionStatus("CODE=0 SIP=1 APP=1 LA=1 TCC=3")
+        #expect(flags.exitCode == 0)
         #expect(flags.sipDisabled)
         #expect(flags.agentApp)
         #expect(flags.launchAgent)
         #expect(flags.tccCount == 3)
-        // Order-independent and tolerant of surrounding noise / SIP-on / partial grants.
-        let partial = MacVMEngine.parseProvisionStatus("noise\nTCC=0 APP=1 SIP=0 LA=0\nmore")
+        // Order-independent and tolerant of surrounding noise / SIP-on / partial grants / bad code.
+        let partial = MacVMEngine.parseProvisionStatus("noise\nCODE=1 TCC=0 APP=1 SIP=0 LA=0\nmore")
+        #expect(partial.exitCode == 1)
         #expect(!partial.sipDisabled)
         #expect(partial.agentApp)
         #expect(!partial.launchAgent)
         #expect(partial.tccCount == 0)
+        // A missing CODE defaults to -1 (never mistaken for success).
+        #expect(MacVMEngine.parseProvisionStatus("SIP=0").exitCode == -1)
     }
 
     // MARK: - Settings (isolated task-local defaults suite)
@@ -427,29 +475,17 @@ import Testing
 
     // MARK: - macOS 27 declarative first-boot provisioning (docs/MACOS_VM.md §4.4)
 
-    @Test func passwordSSHArgsAllowPasswordAuthAndCarryCommandLast() {
-        let args = MacVMEngine.passwordSSHArgs(
-            ip: "192.168.64.5", user: "agent", remoteCommand: "true")
-        // BatchMode would forbid password prompts — it must NOT appear on this path.
-        #expect(!args.contains("BatchMode=yes"))
-        #expect(args.contains("PreferredAuthentications=password,keyboard-interactive"))
-        #expect(args.contains("agent@192.168.64.5"))
-        #expect(args.last == "true")
-    }
-
-    @Test func askpassScriptPrintsTheQuotedPassword() {
-        let script = MacVMEngine.askpassScript(password: "p'w")
-        #expect(script.hasPrefix("#!/bin/sh\n"))
-        #expect(script.contains("printf '%s' 'p'\\''w'"))
-    }
-
-    @Test func authorizeKeyCommandAppendsWithStrictPerms() {
-        let cmd = MacVMEngine.authorizeKeyCommand(publicKey: "ssh-ed25519 AAAA nucleic-macvm")
-        #expect(cmd.contains("mkdir -p ~/.ssh"))
-        #expect(cmd.contains("chmod 700 ~/.ssh"))
-        #expect(cmd.contains("'ssh-ed25519 AAAA nucleic-macvm'"))
-        #expect(cmd.contains(">> ~/.ssh/authorized_keys"))
-        #expect(cmd.contains("chmod 600 ~/.ssh/authorized_keys"))
+    @Test func provisionBootstrapScriptIsNetworkFreeAndReportsStatus() {
+        // The host-composed bootstrap the guest runs via HID: reads the password from the share,
+        // runs the provisioner, and writes a CODE/SIP/APP/LA/TCC readback + powers off. No network.
+        let script = MacVMEngine.provisionBootstrapScript(user: "agent")
+        #expect(script.contains("touch \"$SHARE/STARTED\""))              // "running" sentinel
+        #expect(script.contains("cat \"$SHARE/password\""))               // no typed password
+        #expect(script.contains("provision-macos-guest.sh"))              // runs the provisioner
+        #expect(script.contains("agent ALL=(ALL) NOPASSWD: ALL"))         // primes sudo for the user
+        #expect(script.contains("> \"$SHARE/STATUS\""))                   // writes the readback
+        #expect(script.contains("shutdown -h now"))                       // powers off when done
+        #expect(!script.contains("ssh"))                                  // never touches SSH
     }
 
     @Test func randomPasswordIsHexAndLongEnough() {

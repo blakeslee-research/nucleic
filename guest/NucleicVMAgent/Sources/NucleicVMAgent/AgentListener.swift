@@ -49,8 +49,12 @@ final class AgentListener {
 /// writes the one-line JSON reply. Everything for this connection (including the AX element
 /// registry) is confined to this thread — requests on a connection are strictly serial.
 final class ConnectionHandler {
-    private let fd: Int32
-    private var lines = LineSplitBuffer()
+    /// The accepted vsock connection fd. Internal (not private) so the ``runExec`` streamer — which
+    /// takes the connection over for the life of one command — can poll and write it directly.
+    let fd: Int32
+    /// NDJSON line framer for this connection. Internal so ``runExec`` can keep draining host→guest
+    /// frames (stdin / signal) from the same buffer after the request line.
+    var lines = LineSplitBuffer()
     /// AX element handles (`ref` → live `AXUIElement`) issued by the last dump on this connection.
     let axRegistry = AXRegistry()
 
@@ -74,6 +78,13 @@ final class ConnectionHandler {
             lines.append(Data(bytes: scratch, count: n))
             while let line = lines.nextLine() {
                 guard !line.isEmpty else { continue }
+                // `exec` is the one streaming op: it takes over this connection for the life of the
+                // command (bidirectional NDJSON frames, §6), then the connection is done — exec
+                // connections are single-use, so return and let `defer` close the fd.
+                if Self.isExecRequest(line) {
+                    runExec(requestLine: line)
+                    return
+                }
                 var reply = handle(requestLine: line)
                 reply.append(0x0A)
                 guard writeAll(reply) else { return }
@@ -83,7 +94,16 @@ final class ConnectionHandler {
         }
     }
 
-    private func writeAll(_ data: Data) -> Bool {
+    /// Peek a framed request line for `"op":"exec"` without disturbing dispatch of every other op.
+    private static func isExecRequest(_ line: Data) -> Bool {
+        guard
+            let parsed = try? JSONSerialization.jsonObject(with: line),
+            let request = parsed as? [String: Any]
+        else { return false }
+        return (request["op"] as? String) == AgentWire.Exec.op
+    }
+
+    func writeAll(_ data: Data) -> Bool {
         var remaining = data
         while !remaining.isEmpty {
             let written = remaining.withUnsafeBytes { raw in

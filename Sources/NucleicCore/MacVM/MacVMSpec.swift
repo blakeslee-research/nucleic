@@ -97,14 +97,15 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
     case baseImageMissing(String)
     /// Installing macOS from the restore image failed. Carries the underlying message.
     case installFailed(String)
-    /// Provisioning the golden base (dev toolchain, SSH account) failed.
+    /// Provisioning the golden base (dev toolchain, in-guest agent) failed.
     case provisionFailed(String)
     /// Cloning the base bundle for a per-session VM failed.
     case cloneFailed(String)
     /// The guest VM failed to create/start. Carries the underlying message.
     case startFailed(String)
-    /// The guest never became reachable over SSH within the boot deadline.
-    case sshUnavailable(String)
+    /// The in-guest vsock agent never became reachable within the boot deadline (the control plane is
+    /// vsock-only now — there is no network fallback).
+    case agentUnavailable(String)
     /// Too many macOS guests are already running (host-resource / configured ceiling).
     case concurrencyLimit(Int)
     /// The golden base is exclusively in use (a build/provisioning pass or a Recovery session has it
@@ -120,7 +121,7 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
         case let .provisionFailed(msg): return "Failed to provision the base macOS VM: \(msg)"
         case let .cloneFailed(msg): return "Failed to clone the base macOS VM: \(msg)"
         case let .startFailed(msg): return "Failed to start the macOS VM: \(msg)"
-        case let .sshUnavailable(msg): return "The macOS guest never became reachable: \(msg)"
+        case let .agentUnavailable(msg): return "The macOS guest agent never became reachable: \(msg)"
         case let .concurrencyLimit(n): return "The macOS VM limit (\(n)) is already in use."
         case let .baseBusy(why): return "The base macOS image is busy: \(why)"
         }

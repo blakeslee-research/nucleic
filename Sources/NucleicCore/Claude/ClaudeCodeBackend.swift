@@ -986,12 +986,13 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// Gate + run a `mac_vm_exec` call: like `host_exec`, it always surfaces an explicit approval
-    /// (unless the user chose "Allow for this session"), then boots or reuses **this session's own**
-    /// isolated macOS VM and runs the command inside it over SSH. `hostWorktree` is shared into the VM
-    /// so the build sees the repo (guest path `/Volumes/My Shared Files/workspace`). Because each
-    /// session gets a distinct VM, there is no shared-host concurrency gate — parallel agents don't
-    /// collide the way they do on `host_exec`.
+    /// Gate + run a `mac_vm_exec` call: it boots or reuses **this session's own** isolated macOS VM and
+    /// runs the command inside it over SSH. `hostWorktree` is shared into the VM so the build sees the
+    /// repo (guest path `/Volumes/My Shared Files/workspace`). Because each session gets a distinct VM,
+    /// there is no shared-host concurrency gate — parallel agents don't collide the way they do on
+    /// `host_exec`. For the same reason the VM is disposable and can't escape onto the shared host,
+    /// **Auto mode approves every call without prompting**; interactive sessions surface an explicit
+    /// approval unless the user already chose "Allow for this session".
     private func handleMacVMExecCall(
         _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
     ) async -> MCPApprovalServer.MacVMExecReply {
@@ -1004,7 +1005,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: HostExecPolicy.missingReasonMessage())
         }
 
-        if !macVMExecSessionGranted {
+        // Auto mode waves every macOS-VM command through: the VM is isolated and disposable and can't
+        // reach the shared host, so there's nothing a per-command prompt would protect.
+        if !autoApprove, !macVMExecSessionGranted {
             let request = ApprovalRequest(
                 id: .generate(),
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"),

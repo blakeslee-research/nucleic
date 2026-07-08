@@ -26,15 +26,17 @@ extension MacVMEngine {
         var axAgentReady: Bool       // AX agent installed AND its TCC grants are in place
     }
 
-    /// Parsed readback of the `SIP=… APP=… LA=… TCC=…` line the guest echoes after provisioning.
+    /// Parsed readback of the `CODE=… SIP=… APP=… LA=… TCC=…` line the guest bootstrap writes to the
+    /// STATUS file on the shared directory after provisioning (docs/MACOS_VM.md §4.4).
     struct ProvisionStatusFlags: Sendable, Equatable {
+        var exitCode: Int32 = -1
         var sipDisabled = false
         var agentApp = false
         var launchAgent = false
         var tccCount = 0
     }
 
-    /// Parse the `SIP=1 APP=1 LA=1 TCC=3` readback line (order-independent, tolerant of noise).
+    /// Parse the `CODE=0 SIP=1 APP=1 LA=1 TCC=3` readback line (order-independent, tolerant of noise).
     static func parseProvisionStatus(_ output: String) -> ProvisionStatusFlags {
         var flags = ProvisionStatusFlags()
         for token in output.split(whereSeparator: { $0 == " " || $0.isNewline }) {
@@ -42,6 +44,7 @@ extension MacVMEngine {
             guard parts.count == 2 else { continue }
             let value = String(parts[1]).trimmingCharacters(in: .whitespaces)
             switch parts[0] {
+            case "CODE": flags.exitCode = Int32(value) ?? -1
             case "SIP": flags.sipDisabled = (value == "1")
             case "APP": flags.agentApp = (value == "1")
             case "LA": flags.launchAgent = (value == "1")
@@ -115,18 +118,27 @@ extension MacVMEngine {
 
 #if arch(arm64)
 extension MacVMEngine {
-    /// Run the toolchain/agent provisioning pass on an installed, account-provisioned base and fold
-    /// the result into its `bundle.json`. Best-effort on *content* — a SIP-on guest yields an
-    /// exec-ready-but-not-computer-use base — and throws only when the guest was unreachable, leaving
-    /// the published base intact for a retry (the reentrant "Build again" path).
-    func provisionAndFinalize(bundle: MacVMBundle, base: MacVMBaseStatus) async throws {
-        baseProgress = MacVMBaseProgress(phase: .provisioning, fraction: nil)
+    /// Run the account + toolchain + agent provisioning pass on a freshly installed (or already
+    /// account-provisioned) base and fold the result into its `bundle.json`. Best-effort on *content*
+    /// — a SIP-on guest yields an exec-ready-but-not-AX base — and throws only when the guest never
+    /// became drivable, leaving the published base intact for a retry (the reentrant "Build again").
+    ///
+    /// `declarativeFirstBoot` (macOS 27 fresh install) makes this the first boot after restore, so it
+    /// carries `VZMacGuestProvisioningOptions` to create the `agent` account + auto-login.
+    func provisionAndFinalize(
+        bundle: MacVMBundle, base: MacVMBaseStatus, declarativeFirstBoot: Bool
+    ) async throws {
+        baseProgress = MacVMBaseProgress(
+            phase: declarativeFirstBoot ? .firstBootSetup : .provisioning, fraction: nil)
         do {
-            // The optional in-guest AX agent is installed only when the user opted into it (the one
-            // path that still needs SIP); default computer use is host-side and needs nothing here.
+            // The native agent is the sole host↔guest control channel now, so it is ALWAYS installed
+            // (exec + computer-use ride it). Its AX *TCC grants* remain SIP-gated and are the only part
+            // `MacVMSettings.axAgentEnabled` affects downstream (see `axAgentReady`).
             let result = try await provisionBase(
-                bundle: bundle, installAgent: MacVMSettings.axAgentEnabled)
+                bundle: bundle, installAgent: true, declarativeFirstBoot: declarativeFirstBoot)
             var status = base
+            // Reaching a shell + running the bootstrap means the account exists and auto-login works.
+            status.accountProvisioned = status.accountProvisioned || declarativeFirstBoot
             status.provisioned = result.provisioned
             status.agentInstalled = result.agentInstalled
             status.sipDisabled = result.sipDisabled
@@ -139,21 +151,35 @@ extension MacVMEngine {
         }
     }
 
-    /// Boot the (installed, account-provisioned) base and run the toolchain + agent provisioning over
-    /// SSH. Throws only when the guest can't be reached (boot/DHCP/sshd failure); a provisioner that
-    /// runs but can't complete every step (e.g. SIP on ⇒ no TCC grants) returns partial flags rather
-    /// than throwing, so the base is still published exec-ready.
-    func provisionBase(bundle: MacVMBundle, installAgent: Bool) async throws -> ProvisionResult {
+    /// Provision the base **entirely host-side + VirtioFS, no network** (docs/MACOS_VM.md §4.4):
+    ///   1. stage the provisioner, the signed agent app, the account password, and a host-composed
+    ///      bootstrap into ONE read-write virtiofs share;
+    ///   2. boot the base (declaratively creating the account on a fresh macOS-27 install) with a
+    ///      host-side `VZVirtualMachineView` surface bound;
+    ///   3. drive the surface's synthesized keyboard to open Terminal and launch the staged bootstrap
+    ///      — which primes sudo, runs `provision-macos-guest.sh` (dev toolchain + the native agent +,
+    ///      when SIP is off, its TCC grants), writes a `STATUS` readback to the share, and powers off;
+    ///   4. poll the share for `STATUS` (which also proves the desktop came up), then await shutdown.
+    ///
+    /// Throws only when the guest never became drivable (no `STATUS` before the deadline); a run that
+    /// completes with partial results (SIP on ⇒ no TCC grants) returns partial flags, so the base is
+    /// still published exec-ready.
+    func provisionBase(
+        bundle: MacVMBundle, installAgent: Bool, declarativeFirstBoot: Bool
+    ) async throws -> ProvisionResult {
         let user = MacVMSettings.sshUser
         let password = try resolveAgentPassword()
-        let publicKey = try ensureSSHKey()
         guard let scriptURL = resolveProvisionScript() else {
             throw MacVMError.provisionFailed(
                 "the bundled provision-macos-guest.sh could not be located")
         }
+        guard let surface = surfaceHost else {
+            throw MacVMError.provisionFailed(
+                "base provisioning drives the guest through the host-side display surface, which "
+                    + "isn't available in this context (headless/spike). Build the base from the app.")
+        }
 
-        // ── Stage everything the provisioner reads from one virtiofs-shared directory. The script's
-        // "next to the script" discovery then resolves the pubkey (Phase 2) and the app (Phase 7d).
+        // ── 1. Stage everything into one READ-WRITE virtiofs share (the guest writes STATUS back).
         let fm = FileManager.default
         let stageDir = fm.temporaryDirectory
             .appendingPathComponent("nucleic-provision-\(UUID().uuidString)", isDirectory: true)
@@ -162,8 +188,8 @@ extension MacVMEngine {
 
         try? fm.copyItem(
             at: scriptURL, to: stageDir.appendingPathComponent("provision-macos-guest.sh"))
-        try (publicKey + "\n").write(
-            to: stageDir.appendingPathComponent("id_ed25519.pub"), atomically: true, encoding: .utf8)
+        try password.write(
+            to: stageDir.appendingPathComponent("password"), atomically: true, encoding: .utf8)
 
         var agentStaged = false
         if installAgent, let app = resolveVMAgentApp() {
@@ -176,75 +202,52 @@ extension MacVMEngine {
                 atPath: stageDir.appendingPathComponent("NucleicVMAgent.app").path)
         }
 
-        // ── Boot the base with the staging share mounted read-only, and wait for SSH.
+        let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
+        try Self.provisionBootstrapScript(user: user).write(
+            to: bootstrapURL, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
+
+        // ── 2. Boot with the RW share mounted, on the MAIN queue so a host surface can bind.
         let mac = Self.randomMAC()
-        let mount = MacVMSpec.Mount(host: stageDir.path, name: "nucleic-provision", readOnly: true)
+        let mount = MacVMSpec.Mount(host: stageDir.path, name: "nucleic-provision", readOnly: false)
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
             mac: mac, mounts: [mount])
-        let instance = MacVMInstance(configuration: config, label: "base-provision")
-        try await instance.start()
-
-        let ip: String
+        let instance = MacVMInstance(configuration: config, label: "base-provision", mainQueue: true)
         do {
-            ip = try await awaitGuestReady(mac: mac, user: user)
+            if declarativeFirstBoot, #available(macOS 27.0, *) {
+                try await instance.startWithProvisioning(
+                    fullName: "Nucleic Agent", username: user, password: password)
+            } else {
+                try await instance.start()
+            }
         } catch {
-            await instance.stop()
-            throw error
+            return ProvisionResult(
+                provisioned: false, agentInstalled: false, sipDisabled: false, axAgentReady: false)
         }
 
-        let share = "/Volumes/My Shared Files/nucleic-provision"
-        let pq = Self.shQuote(password)
+        let surfaceName = "base-provision"
+        await surface.attach(
+            name: surfaceName,
+            virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
 
-        // 1. Prime passwordless sudo so the multi-minute brew/toolchain install can't stall on a
-        //    sudo-timestamp expiry (and the script's non-interactive `sudo` never needs a tty). Ensure
-        //    /etc/sudoers actually includes sudoers.d first (guarded, idempotent) so the drop-in is
-        //    honored, then write it.
-        let primeInner =
-            "grep -q 'includedir /private/etc/sudoers.d' /etc/sudoers || "
-            + "printf '%s\\n' '@includedir /private/etc/sudoers.d' >> /etc/sudoers; "
-            + "printf '%s\\n' '\(user) ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/nucleic-provision; "
-            + "chmod 0440 /etc/sudoers.d/nucleic-provision"
-        _ = await runKeySSH(
-            ip: ip, user: user,
-            command: "printf '%s\\n' \(pq) | sudo -S sh -c \(Self.shQuote(primeInner))")
-
-        // 2. Run the provisioner unattended. Phase 7 skips the computer-use TCC writes when SIP is on.
+        // ── 3–4. Drive HID → launch the bootstrap → poll STATUS on the share.
         baseProgress = MacVMBaseProgress(
-            phase: installAgent ? .installingAgent : .provisioning, fraction: nil)
-        let runCmd =
-            "NUCLEIC_AGENT_PW=\(pq) NUCLEIC_PROVISION_NO_SHUTDOWN=1 /bin/bash "
-            + "\(Self.shQuote("\(share)/provision-macos-guest.sh")) "
-            + "\(Self.shQuote("\(share)/id_ed25519.pub")) \(pq)"
-        let (provCode, _) = await runKeySSH(ip: ip, user: user, command: runCmd)
-        let provisioned = provCode == 0
+            phase: declarativeFirstBoot ? .firstBootSetup : .installingAgent, fraction: nil)
+        let statusURL = stageDir.appendingPathComponent("STATUS")
+        let startedURL = stageDir.appendingPathComponent("STARTED")
+        let flags = await driveHIDBootstrap(
+            surface: surface, name: surfaceName, startedURL: startedURL, statusURL: statusURL)
 
-        // 3. Read back the computer-use readiness the script could only partially guarantee.
         baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
-        let tccDB = "/Library/Application Support/com.apple.TCC/TCC.db"
-        let tccQuery =
-            "SELECT count(*) FROM access WHERE service IN "
-            + "('kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServicePostEvent') "
-            + "AND auth_value=2;"
-        let statusCmd =
-            "SIP=$(csrutil status 2>/dev/null | grep -qi disabled && echo 1 || echo 0); "
-            + "APP=$(test -d /Applications/NucleicVMAgent.app && echo 1 || echo 0); "
-            + "LA=$(test -f /Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist && echo 1 || echo 0); "
-            + "TCC=$(printf '%s\\n' \(pq) | sudo -S sqlite3 \(Self.shQuote(tccDB)) "
-            + "\(Self.shQuote(tccQuery)) 2>/dev/null || echo 0); "
-            + "echo \"SIP=$SIP APP=$APP LA=$LA TCC=$TCC\""
-        let (_, statusOut) = await runKeySSH(ip: ip, user: user, command: statusCmd)
-        let flags = Self.parseProvisionStatus(statusOut)
+        await surface.detach(name: surfaceName)
+        await instance.awaitStopped(timeout: 120)  // the bootstrap powers off when done
 
-        // 4. Remove the passwordless-sudo drop-in (never ship it in the golden base) and power off
-        //    cleanly. Both `sudo -S` calls pipe the password so they work whether or not the drop-in
-        //    still applies — after the `rm`, the shutdown needs the password again.
-        _ = await runKeySSH(
-            ip: ip, user: user,
-            command: "printf '%s\\n' \(pq) | sudo -S rm -f /etc/sudoers.d/nucleic-provision; "
-                + "printf '%s\\n' \(pq) | sudo -S shutdown -h now")
-        await instance.awaitStopped(timeout: 90)
-
+        guard let flags else {
+            throw MacVMError.agentUnavailable(
+                "the base never reached a usable desktop during provisioning (no STATUS readback)")
+        }
+        let provisioned = flags.exitCode == 0
         let agentInstalled = agentStaged && flags.agentApp && flags.launchAgent
         let axAgentReady = agentInstalled && flags.sipDisabled && flags.tccCount >= 3
         return ProvisionResult(
@@ -252,38 +255,86 @@ extension MacVMEngine {
             sipDisabled: flags.sipDisabled, axAgentReady: axAgentReady)
     }
 
-    /// Run one command in the guest over SSH with the host identity key (the account is already
-    /// key-authorized here), returning its exit code + captured stdout. Async/`ChildProcess`-based so
-    /// a multi-minute provisioner run never blocks the engine actor; both streams are drained so a
-    /// chatty install can't deadlock on a full pipe. SSH's `ServerAliveInterval` tears down a hung
-    /// guest on its own, so no separate timeout is needed on this one-time path.
-    func runKeySSH(ip: String, user: String, command: String) async -> (code: Int32, output: String) {
-        let args = Self.sshArgs(
-            ip: ip, user: user, keyPath: sshKeyURL.path, remoteCommand: command)
-        guard let handle = try? ChildProcess(spec: ProcessSpec(
-            executable: "/usr/bin/ssh", args: args, cwd: NSTemporaryDirectory(), stdinMode: .closed))
-        else { return (-1, "") }
-        async let outLines = Self.drainLines(handle.stdoutLines)
-        async let errLines = Self.drainLines(handle.stderrLines)  // drain to avoid a stalled pipe
-        let output = await outLines
-        _ = await errLines
-        let code = await handle.wait()
-        return (code, output)
+    /// The staged bootstrap's filename on the share.
+    static let bootstrapScriptName = "nucleic-bootstrap.sh"
+
+    /// Drive the host-side surface to launch the staged bootstrap, then poll the share for its
+    /// `STATUS` readback. Re-attempts the launch (open Spotlight → Terminal → run) until a `STARTED`
+    /// sentinel proves the bootstrap is running (so we stop typing into a live install), then just
+    /// waits for `STATUS`. Returns `nil` if neither appears before the deadline.
+    private func driveHIDBootstrap(
+        surface: any MacVMSurfaceHost, name: String, startedURL: URL, statusURL: URL
+    ) async -> ProvisionStatusFlags? {
+        let fm = FileManager.default
+        let deadline = Date().addingTimeInterval(1800)  // ≤30 min: first login + toolchain install
+        var running = false
+        var nextLaunch = Date()
+        while Date() < deadline {
+            if let text = try? String(contentsOf: statusURL, encoding: .utf8), text.contains("CODE=") {
+                return Self.parseProvisionStatus(text)
+            }
+            if !running, fm.fileExists(atPath: startedURL.path) {
+                running = true  // the bootstrap is executing — stop typing, just wait for STATUS
+            }
+            if !running, Date() >= nextLaunch {
+                await Self.typeBootstrapLaunch(surface: surface, name: name)
+                nextLaunch = Date().addingTimeInterval(40)  // retry login-timing until STARTED appears
+            }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+        }
+        return nil
     }
 
-    /// Join a line stream into one string (capped so a runaway install log can't balloon memory).
-    private static func drainLines(
-        _ stream: AsyncThrowingStream<Data, Error>, cap: Int = 256 * 1024
-    ) async -> String {
-        var lines: [String] = []
-        var bytes = 0
-        do {
-            for try await line in stream where bytes < cap {
-                lines.append(String(decoding: line, as: UTF8.self))
-                bytes += line.count + 1
-            }
-        } catch { /* stream ended on error — return what we have */ }
-        return lines.joined(separator: "\n")
+    /// Synthesize the keystrokes that open Terminal via Spotlight and run the staged bootstrap. Timed
+    /// generously — this is a one-time base build, not a latency-sensitive path.
+    private static func typeBootstrapLaunch(surface: any MacVMSurfaceHost, name: String) async {
+        func pause(_ seconds: Double) async {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        }
+        // Dismiss anything focus-stealing, open Spotlight, search + launch Terminal.
+        await surface.send(name: name, .key(chord: "esc"))
+        await pause(0.5)
+        await surface.send(name: name, .key(chord: "cmd+space"))
+        await pause(1.0)
+        await surface.send(name: name, .text("Terminal"))
+        await pause(1.0)
+        await surface.send(name: name, .key(chord: "return"))
+        await pause(3.0)  // Terminal cold-launch
+        // Run the staged bootstrap from the share.
+        let command = "/bin/bash '/Volumes/My Shared Files/nucleic-provision/\(bootstrapScriptName)'"
+        await surface.send(name: name, .text(command))
+        await surface.send(name: name, .key(chord: "return"))
+    }
+
+    /// The host-composed bootstrap the guest runs (via HID) — network-free: it primes passwordless
+    /// sudo, runs the provisioner, writes a `CODE=… SIP=… APP=… LA=… TCC=…` readback to `STATUS` on
+    /// the share, removes the sudo drop-in, and powers off. Reads the account password from the staged
+    /// `password` file (no password typing). The `STARTED` sentinel tells the host to stop re-typing.
+    static func provisionBootstrapScript(user: String) -> String {
+        let plist = "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
+        let tccDB = "/Library/Application Support/com.apple.TCC/TCC.db"
+        let tccQuery =
+            "SELECT count(*) FROM access WHERE service IN "
+            + "('kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServicePostEvent') "
+            + "AND auth_value=2;"
+        return """
+        #!/bin/bash
+        SHARE="/Volumes/My Shared Files/nucleic-provision"
+        touch "$SHARE/STARTED" 2>/dev/null || true
+        PW="$(cat "$SHARE/password")"
+        # Prime passwordless sudo so the multi-minute toolchain install can't stall on a tty/timestamp.
+        printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/nucleic-provision; chmod 0440 /etc/sudoers.d/nucleic-provision' 2>/dev/null
+        NUCLEIC_AGENT_PW="$PW" NUCLEIC_PROVISION_NO_SHUTDOWN=1 /bin/bash "$SHARE/provision-macos-guest.sh" "" "$PW" > "$SHARE/provision.log" 2>&1
+        CODE=$?
+        SIP=$(csrutil status 2>/dev/null | grep -qi disabled && echo 1 || echo 0)
+        APP=$(test -d /Applications/NucleicVMAgent.app && echo 1 || echo 0)
+        LA=$(test -f "\(plist)" && echo 1 || echo 0)
+        TCC=$(sudo sqlite3 "\(tccDB)" "\(tccQuery)" 2>/dev/null || echo 0)
+        printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s\\n' "$CODE" "$SIP" "$APP" "$LA" "$TCC" > "$SHARE/STATUS"
+        sync
+        sudo rm -f /etc/sudoers.d/nucleic-provision
+        sudo shutdown -h now
+        """
     }
 }
 #endif

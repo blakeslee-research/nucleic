@@ -402,6 +402,7 @@ private struct SandboxSettingsTab: View {
                 // toggle is forced on and locked while one exists (reconcileContainerService).
                 Toggle("Enable container service", isOn: $containerServiceEnabled)
                     .disabled(store.containerServiceLockedOn)
+                LearnMoreLink("How agent sandboxing works", url: SupportURL.sandboxes)
 
                 if store.containerServiceLockedOn {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -482,14 +483,15 @@ private struct MacVMSettingsTab: View {
                         Text("Running macOS guests requires Apple silicon.").font(.caption)
                     }
                 } else {
-                    Text("Gives each sandboxed agent its own isolated macOS VM (the `mac_vm_exec` "
-                        + "tool) for Xcode, the simulators, and codesign — so parallel agents run "
-                        + "Mac builds without colliding on the shared host. Heavy: several GB of RAM "
-                        + "per VM, plus a one-time base-image install.")
+                    Text("Gives each sandboxed agent its own isolated macOS VM for Xcode, the "
+                        + "simulators, and codesign — so parallel Mac builds never collide on the "
+                        + "shared host.")
                         .settingsCaption()
+                    LearnMoreLink(url: SupportURL.macVMs)
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "internaldrive.fill").foregroundStyle(.orange)
-                        Text("Keep at least **64 GB** of free disk space before enabling. The golden base image, its downloaded restore image, and each per-session VM disk add up fast — running low can stall builds or corrupt a VM mid-run.")
+                        Text("Keep at least **64 GB** of free disk space before enabling — the base "
+                            + "image, restore image, and per-session VM disks add up fast.")
                             .font(.caption)
                     }
                 }
@@ -498,20 +500,18 @@ private struct MacVMSettingsTab: View {
                 Toggle("Enable computer use (screen + mouse/keyboard)", isOn: $computerUseByDefault)
                     .disabled(!serviceEnabled || !supported)
                 if computerUseByDefault {
-                    Text("Lets agents SEE and drive the VM's GUI (the `mac_vm_computer` tool) as a Mac "
-                        + "dev simulator. Capture + input run **host-side** through the VM's virtual "
-                        + "display and virtual keyboard/mouse — no in-guest setup, no permissions, no "
-                        + "SIP. Works on any installed base. See docs/MACOS_VM.md.")
+                    Text("Lets agents see and drive the VM's screen — clicks, keys, scrolling. Runs "
+                        + "**host-side**: no in-guest setup, no permissions, works on any base.")
                         .settingsCaption()
+                    LearnMoreLink(url: SupportURL.macVMComputerUse)
                     Toggle("Semantic AX agent (advanced — needs SIP disabled once)", isOn: $axAgentEnabled)
                         .disabled(!serviceEnabled || !supported)
                     if axAgentEnabled {
-                        Text("Also installs the in-guest NucleicVMAgent for **semantic** control (act on "
-                            + "a UI element by identity via `ax_*`) and to drive app windows on a macOS 26 "
-                            + "guest, where the VZ framebuffer bug blanks them in pixel screenshots. This "
-                            + "is the one path that needs the guest's TCC grants — hence a one-time SIP "
+                        Text("Adds the in-guest agent for **semantic** control — act on a UI element by "
+                            + "identity, and drive app windows on a macOS 26 guest. Needs a one-time SIP "
                             + "step after building the base (below).")
                             .settingsCaption()
+                        LearnMoreLink("Set up AX-based computer use", url: SupportURL.macVMAXAgent)
                     }
                 }
             }
@@ -539,11 +539,11 @@ private struct MacVMSettingsTab: View {
                             systemImage: "square.and.arrow.down.on.square")
                     }
                     .disabled(!supported || building)
-                    Text("One click: downloads + installs macOS (~14 GB), creates the agent account "
-                        + "(macOS 27), and installs the dev toolchain (Xcode, node, python) — plus the "
-                        + "in-guest agent when computer use is on. See docs/MACOS_VM.md. Or point at a "
-                        + "prebuilt bundle below.")
+                    Text("One click: downloads + installs macOS (~14 GB), creates the agent account, "
+                        + "and installs the dev toolchain (Xcode, node, python) — plus the in-guest "
+                        + "agent when computer use is on. Or point at a prebuilt bundle below.")
                         .settingsCaption()
+                    LearnMoreLink("How base-image builds work", url: SupportURL.macVMBaseImage)
                     if let baseStatus, baseStatus.installed {
                         baseStatusView(baseStatus)
                     }
@@ -560,10 +560,9 @@ private struct MacVMSettingsTab: View {
                 .onChange(of: restoreImageChoice) { _, newValue in
                     applyIPSWChoice(newValue)
                 }
-                Text("Pick a guest macOS to install, or leave on **Latest supported** for the newest the "
-                    + "host can run (a macOS N guest needs a macOS N+ host). Entries whose image isn't "
-                    + "published yet fall back to the latest until their `.ipsw` ships. Override with an "
-                    + "explicit path or URL under **Advanced**. See docs/MACOS_VM.md.")
+                Text("Pick a guest macOS to install, or leave on **Latest supported** for the newest "
+                    + "the host can run (a macOS N guest needs a macOS N+ host). Override with an "
+                    + "explicit path or URL under **Advanced**.")
                     .settingsCaption()
 
                 DisclosureGroup("Advanced") {
@@ -586,7 +585,7 @@ private struct MacVMSettingsTab: View {
                             .textFieldStyle(.roundedBorder)
                     }
                     Text("A local path or URL takes precedence over the picker above. Leave all empty to "
-                        + "install the newest macOS the host can run. See docs/MACOS_VM.md.")
+                        + "install the newest macOS the host can run.")
                         .settingsCaption()
                 }
             }
@@ -695,6 +694,7 @@ private struct MacVMSettingsTab: View {
                     + "3. Reboot, then shut the VM down.\n"
                     + "4. Click **Build base image** again to apply the permissions.")
                     .font(.caption).foregroundStyle(.secondary)
+                LearnMoreLink("Full setup guide", url: SupportURL.macVMAXAgent)
                 Button {
                     Task { await bootRecovery() }
                 } label: {
@@ -1128,6 +1128,7 @@ private struct ControlSettingsTab: View {
 
                 Toggle("Enable Nucleic Control on all projects", isOn: $controlByDefault)
                     .disabled(!containerServiceEnabled)
+                LearnMoreLink("What is Nucleic Control?", url: SupportURL.nucleicControl)
             }
 
             Section {
@@ -1502,5 +1503,42 @@ private extension View {
         self.font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Canonical links into the public support site (`nucleic.blakeslee.xyz/support`). The full
+/// how-to lives on the web, so a toggle keeps a one-line hint here and defers the detail —
+/// setup steps, requirements, gotchas — to the matching article via `LearnMoreLink`.
+private enum SupportURL {
+    private static let base = "https://nucleic.blakeslee.xyz"
+    static let home = URL(string: "\(base)/support.html")!
+    static let nucleicControl = URL(string: "\(base)/support/nucleic-control.html")!
+    static let sandboxes = URL(string: "\(base)/support/sandboxes.html")!
+    static let macVMs = URL(string: "\(base)/support/virtual-machines.html")!
+    static let macVMBaseImage = URL(string: "\(base)/support/macos-vm-base-image.html")!
+    static let macVMComputerUse = URL(string: "\(base)/support/macos-vm-computer-use.html")!
+    static let macVMAXAgent = URL(string: "\(base)/support/macos-vm-ax-agent.html")!
+}
+
+/// A compact, caption-weight "Learn more" link to a support article. Sits directly under a
+/// toggle's short hint, replacing the long inline instructions that used to clutter the UI.
+private struct LearnMoreLink: View {
+    private let label: String
+    private let url: URL
+
+    init(_ label: String = "Learn more", url: URL) {
+        self.label = label
+        self.url = url
+    }
+
+    var body: some View {
+        Link(destination: url) {
+            HStack(spacing: 3) {
+                Text(label)
+                Image(systemName: "arrow.up.right").imageScale(.small)
+            }
+            .font(.caption)
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
