@@ -529,8 +529,8 @@ private struct MacVMSettingsTab: View {
                         .disabled(!serviceEnabled || !supported)
                     if axAgentEnabled {
                         Text("Improves the agent's understanding of human interfaces. Uses the guest's "
-                            + "software systems to read and act on the UI at the element level. Requires "
-                            + "some additional setup.")
+                            + "software systems to read and act on the UI at the element level. May "
+                            + "significantly increase token usage.")
                             .settingsCaption()
                         LearnMoreLink("Set up AX-based computer use", url: SupportURL.macVMAXAgent)
                     }
