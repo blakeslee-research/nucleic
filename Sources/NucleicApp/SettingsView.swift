@@ -56,6 +56,13 @@ struct SettingsView: View {
         } detail: {
             detailPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Match the main window's detail surface. Each pane is a grouped `Form`, whose
+                // default scroll background is the system window gray (a warmer, lighter tone than
+                // our theme). Hide that and paint the app's own `AppTheme.background` so the Settings
+                // pane reads identically to the normal window's detail column (RootView paints the
+                // same fill there).
+                .scrollContentBackground(.hidden)
+                .background(AppTheme.background)
         }
         .navigationSplitViewStyle(.balanced)
         // Fixed overall width so the settings window can't be resized narrow (which is what
