@@ -68,9 +68,6 @@ struct PaneledChatView: View {
         // selection when the chat changes so the Editor never shows another
         // worktree's file.
         .onChange(of: session?.id) { _, _ in fileSelection.clear() }
-        // With "Always open VM guest display" on, surface the guest-screen monitor as soon as the
-        // open chat has a booted macOS VM — regardless of how the VM was launched.
-        .task(id: session?.id) { await watchGuestDisplay() }
         .alert("Save Layout", isPresented: $savingLayout) {
             TextField("Layout name", text: $layoutNameDraft)
             Button("Cancel", role: .cancel) {}
