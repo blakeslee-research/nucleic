@@ -284,35 +284,44 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 
 ---
 
-## 5. Guest interaction — SSH over NAT
+## 5. Guest interaction — vsock (native in-guest agent)
 
-**The `Virtualization` framework exposes no host→guest exec API for Mac guests** (unlike a Linux
-guest's vsock exec via the containerization framework). Nucleic reaches the guest over **SSH on the
-NAT network**:
+Apple's `Virtualization` framework exposes no host→guest exec API for Mac guests, so historically
+Nucleic reached the guest over **SSH on the NAT network**. That is **retired**: the entire host↔guest
+control plane is now **vsock**, through the native in-guest agent (`NucleicVMAgent`, port 2035 —
+docs/MACOS_VM_NATIVE_AGENT.md). vsock is a private hypervisor channel — no IP, no sshd, no host-key
+churn, and crucially **no incoming-connection / local-network permission prompt** in the guest — which
+is exactly why it's a more fluid experience than SSH-over-NAT.
 
-- **Networking** — `VZNATNetworkDeviceAttachment` (vmnet NAT). No bridged networking, so **no
+- **The channel** — `VZVirtioSocketDeviceConfiguration` on every VM; the host reaches the agent via
+  `VZVirtioSocketDevice.connect(toPort: 2035)`. The `AF_VSOCK` driver ships in the guest kernel, so it
+  works from first boot with nothing to install driver-side.
+- **The exec** — the agent's streaming **`exec`** op (docs/MACOS_VM_NATIVE_AGENT.md §6). Each exec
+  opens its **own** vsock connection (the agent listener is one thread per connection), so a
+  multi-minute build never blocks the control channel and concurrent execs don't interfere.
+  `MacVMExecChannel` (host) sends `{"op":"exec","command":…}` — the command composed by `remoteScript`
+  exactly as before (export env, `cd` workdir, run body under `/bin/zsh -c` so `/etc/zshenv`'s
+  toolchain PATH resolves) — then re-splits the base64 stdout/stderr frames back into newline-delimited
+  lines, so it satisfies the same `ProcessHandle` contract a host/container exec does (§2.1). `run(…)`
+  is the one-shot variant `mac_vm_exec` uses: drain both streams concurrently, return
+  `(exitCode, stdout, stderr)`.
+- **Readiness** — `awaitAgentReady` polls the agent's vsock `ping` until it answers (bounded ~300 s:
+  first boot = login window + launchd + the agent's LaunchAgent). "Agent answers" ≡ "guest usable";
+  no DHCP lease or sshd on the critical path. A VM that boots but whose agent never answers is torn
+  back down so a retry starts clean.
+- **Networking** — a `VZNATNetworkDeviceAttachment` (vmnet NAT) is still attached, but **only for the
+  guest's own outbound internet** (brew / npm / xcodebuild dependencies). It carries no host↔guest
+  control traffic. Its DHCP lease (`leaseIP(forMAC:)` parsing `/var/db/dhcpd_leases`) is read
+  best-effort just to show the guest IP in the settings panel. No bridged networking, so **no
   restricted entitlement** (§7).
-- **IP discovery** — each clone carries a pinned locally-administered MAC. `leaseIP(forMAC:)` parses
-  `/var/db/dhcpd_leases` (written by Apple's vmnet NAT DHCP server) to map that MAC → the guest's
-  IPv4. MACs are compared octet-by-octet as integers, because the lease file drops leading zeros
-  (`2:34:…`) while `VZMACAddress.string` keeps them (`02:34:…`); the newest matching lease wins.
-- **Readiness** — `awaitGuestReady` polls for the lease, then probes sshd (`ssh … true`) until it
-  answers, bounded to **~240 s** (first boot: login window + launchd + sshd). A VM that boots but
-  never answers is torn back down so a retry starts clean.
-- **The exec** — `sshHandle` spawns `/usr/bin/ssh` via `ChildProcess` (§2.1) with identity-only auth
-  against the per-run key, `BatchMode=yes` (never prompt), no host-key persistence
-  (`StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null` — a fresh clone rotates its host key, so
-  pinning would spuriously fail), and a short connect timeout. The remote command is composed by
-  `remoteScript`: export the extra env, `cd` into the workdir, then run the body. `run(…)` is the
-  one-shot variant used by `mac_vm_exec` — it drains stdout/stderr concurrently (so a big build can't
-  deadlock on a full pipe) and returns `(exitCode, stdout, stderr)`.
 
-### 5.1 The base's SSH surface
+### 5.1 The base's agent surface
 
-Provisioning bakes an **`agent`** account authorized with Nucleic's host public key (whose private
-half never leaves `macvms/ssh/id_ed25519`). Toolchain PATH is exported via `/etc/zshenv` so
-non-login SSH shells resolve the toolchain without a login shell. The session repo is shared in over
-virtiofs (§6).
+Provisioning bakes an auto-login **`agent`** account whose Aqua session runs the `NucleicVMAgent`
+LaunchAgent (vsock listener). Toolchain PATH is exported via `/etc/zshenv` so the agent's `/bin/zsh -c`
+exec resolves the toolchain without a login shell. The session repo is shared in over virtiofs (§6).
+No SSH key, no Remote Login (set `NUCLEIC_PROVISION_ENABLE_SSH=1` when provisioning to opt into the
+legacy sshd surface for manual debugging).
 
 ---
 
