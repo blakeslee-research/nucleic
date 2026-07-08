@@ -52,7 +52,7 @@ tailscalekit: $(TAILSCALE_XCFRAMEWORK)
 
 ## dev: build the dev channel (process: nucleic-local)
 dev: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=dev swift build $(BUILDSYS) --product nucleic-local
+	NUCLEIC_CHANNEL=dev swift build $(SCRATCH) $(BUILDSYS) --product nucleic-local
 
 ## run: build + launch the dev channel
 run: $(TAILSCALE_XCFRAMEWORK)
