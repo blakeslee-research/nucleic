@@ -554,7 +554,7 @@ public enum MacVMSettings {
 
     /// Optional path to a local macOS restore `.ipsw`. Empty → the engine fetches
     /// `VZMacOSRestoreImage.latestSupported` over the network (~14 GB) the first time it builds a base.
-    /// The `.ipsw` you supply pins the guest macOS version (e.g. a macOS 26 or 27 restore image).
+    /// The `.ipsw` you supply pins the guest macOS version (e.g. a macOS 27 restore image).
     public static let restoreImagePathKey = "nucleic.macvm.restoreImagePath"
 
     /// Optional **remote** `.ipsw` URL to pin a specific guest macOS version without pre-downloading it
