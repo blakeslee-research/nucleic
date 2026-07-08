@@ -266,7 +266,7 @@ extension MacVMEngine {
 
     /// Surface (and VM) name for the base-build provisioning VM — the key the diagnostic monitor and
     /// the HID bootstrap both address.
-    static let baseProvisionSurfaceName = "base-provision"
+    public static let baseProvisionSurfaceName = "base-provision"
 
     /// Show or hide the diagnostic monitor window for the in-flight base build. Remembers the request
     /// so it's (re)applied when the provisioning surface next attaches; a no-op when no build is live.
