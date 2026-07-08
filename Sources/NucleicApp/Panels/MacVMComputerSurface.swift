@@ -40,9 +40,12 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         view.capturesSystemKeys = true
 
         // Off-screen host window: ordered-in (so the view's Metal layer renders) but positioned far
-        // off any display, and never made key (so it never steals focus). If a future macOS ever
-        // refuses to render an off-screen window, host this view in the VM monitor instead.
-        let window = NSWindow(
+        // off any display, and not made key by default (so it never steals focus). It CAN become key
+        // on demand (`KeyableWindow` overrides `canBecomeKey`) — the base-build bootstrap needs that,
+        // because VZVirtualMachineView only forwards keyboard to the guest from a key window, and a
+        // plain `.borderless` window can never become key. If a future macOS ever refuses to render an
+        // off-screen window, host this view in the VM monitor instead.
+        let window = KeyableWindow(
             contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = view
         window.isReleasedWhenClosed = false
@@ -57,8 +60,25 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
     func detach(name: String) async {
         guard let e = entries.removeValue(forKey: name) else { return }
+        if e.window.isKeyWindow { e.window.resignKey() }
         e.view.virtualMachine = nil
         e.window.orderOut(nil)
+    }
+
+    func setKeyboardFocus(name: String, focused: Bool) async {
+        guard let e = entries[name] else { return }
+        if focused {
+            // VZVirtualMachineView forwards keys to the guest only from a key window; take key (the
+            // window is off-screen, so nothing shows) and make the VM view first responder so keyDowns
+            // route into it.
+            e.window.makeKeyAndOrderFront(nil)
+            e.window.makeFirstResponder(e.view)
+        } else if e.window.isKeyWindow {
+            // Hand key back to the app's active window so the user regains the keyboard once we're done
+            // typing (the long toolchain install that follows needs no more input).
+            e.window.resignKey()
+            NSApp.mainWindow?.makeKey()
+        }
     }
 
     func cursorPosition(name: String) async -> Point? {
@@ -185,5 +205,14 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
 extension NSEvent.EventType {
     fileprivate var isMouseDown: Bool { self == .leftMouseDown || self == .rightMouseDown }
+}
+
+/// A borderless window that can still become key/main on demand. Plain `.borderless` windows return
+/// `false` for both, which stops `VZVirtualMachineView` from ever receiving keyboard focus — and thus
+/// from forwarding synthesized keystrokes to the guest. The base-build HID bootstrap makes this window
+/// key only while typing its launch command, then hands key back (`setKeyboardFocus`).
+private final class KeyableWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }
 #endif

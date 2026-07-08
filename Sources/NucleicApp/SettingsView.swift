@@ -631,14 +631,18 @@ private struct MacVMSettingsTab: View {
                 "Delete the installed base image?", isPresented: $confirmingBaseDelete,
                 titleVisibility: .visible
             ) {
-                Button("Delete & rebuild from scratch", role: .destructive) {
-                    Task { await deleteBaseImage() }
+                Button("Delete & reinstall (keep download)", role: .destructive) {
+                    Task { await deleteBaseImage(includingRestoreImages: false) }
+                }
+                Button("Delete & re-download everything", role: .destructive) {
+                    Task { await deleteBaseImage(includingRestoreImages: true) }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This removes the installed macOS base and the cached restore image. The next "
-                    + "build downloads macOS again and reinstalls it from scratch — a lengthy, one-time "
-                    + "operation. Running sessions and any prebuilt base you configured are unaffected.")
+                Text("Removes the installed macOS base so the next build reinstalls from scratch — "
+                    + "unlike Rebuild, which only re-provisions the existing install. Keep the cached "
+                    + "~14 GB restore image for a faster reinstall, or re-download it too for a fully "
+                    + "clean slate. Running sessions and any configured prebuilt base are unaffected.")
             }
 
             Section("Per-session VM resources") {
@@ -805,12 +809,12 @@ private struct MacVMSettingsTab: View {
 
     /// Delete the installed base (and cached restore image) so the next build reinstalls macOS from
     /// scratch. Refreshes status immediately so the panel flips back to "Build base image".
-    private func deleteBaseImage() async {
+    private func deleteBaseImage(includingRestoreImages: Bool) async {
         deleting = true
         buildError = nil
         defer { deleting = false }
         do {
-            try await store.deleteMacVMBaseImage(includingRestoreImages: true)
+            try await store.deleteMacVMBaseImage(includingRestoreImages: includingRestoreImages)
             baseStatus = await store.macVMBaseStatus()
             baseOSVersion = await store.macVMBaseOSVersion()
         } catch {
