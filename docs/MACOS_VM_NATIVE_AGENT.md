@@ -377,8 +377,9 @@ present.
 ## 12. Fit with the existing code (as built)
 
 - **`guest/NucleicVMAgent`** — the agent, as its own SwiftPM **package** (not a target of the main
-  one): the main package's platform floor is macOS 26, but the agent must run on a macOS 14/15
-  (Sequoia) guest, and SwiftPM has no per-target floors. Targets: `CVsock` (C shim — Swift's Darwin
+  one): the main package's platform floor is macOS 26 while the agent package keeps a lower macOS 14
+  floor, and SwiftPM has no per-target floors, so they're separate packages. Targets: `CVsock` (C shim
+  — Swift's Darwin
   overlay doesn't surface `sockaddr_vm`), `VMAgentCore` (pure wire/keymap logic, unit-tested), and
   the `NucleicVMAgent` executable (`ApplicationServices`, `ScreenCaptureKit`, `CoreGraphics`,
   `AppKit`). `scripts/build-vm-agent.sh` wraps it into the signed `.app` (+ the LaunchAgent plist).
