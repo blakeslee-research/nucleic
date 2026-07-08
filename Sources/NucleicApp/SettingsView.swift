@@ -1509,7 +1509,7 @@ private extension View {
 /// Canonical links into the public support site (`nucleic.blakeslee.xyz/support`). The full
 /// how-to lives on the web, so a toggle keeps a one-line hint here and defers the detail —
 /// setup steps, requirements, gotchas — to the matching article via `LearnMoreLink`.
-enum SupportURL {
+private enum SupportURL {
     private static let base = "https://nucleic.blakeslee.xyz"
     static let home = URL(string: "\(base)/support.html")!
     static let nucleicControl = URL(string: "\(base)/support/nucleic-control.html")!
