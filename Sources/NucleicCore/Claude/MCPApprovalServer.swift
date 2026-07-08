@@ -1222,6 +1222,20 @@ public actor MCPApprovalServer {
                     return toolResult(id: id, text: text)
                 }
 
+            case Self.macVMOperatorToolName:
+                let call = MacVMOperatorCall(
+                    reason: arguments?["reason"]?.stringValue ?? "",
+                    instructions: arguments?["instructions"]?.stringValue ?? "")
+                guard let macVMOperatorHandler = macVMOperatorHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMOperatorReply.denied(message: "The macOS VM is not enabled.")
+                            .wireJSON())
+                }
+                // Suspends until the user finishes operating the VM (or declines).
+                let reply = await macVMOperatorHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
             default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")
             }
