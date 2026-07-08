@@ -250,7 +250,8 @@ public actor MacVMManager {
     /// On launch, reconcile on-disk clone bundles — keep only the active sessions' clones (daemonless,
     /// so this is on-disk GC).
     public func reconcile(activeSessions: [SessionID]) async {
-        let keep = Set(activeSessions.map { Self.vmName(for: $0) })
+        var keep = Set(activeSessions.map { Self.vmName(for: $0) })
+        keep.formUnion(activeSessions.map { Self.linuxVMName(for: $0) })
         await engine.reconcileDisk(keepNames: keep)
     }
 
