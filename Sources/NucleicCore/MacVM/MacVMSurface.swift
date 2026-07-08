@@ -31,12 +31,20 @@ public protocol MacVMSurfaceHost: AnyObject, Sendable {
     /// by the one-time base-build HID bootstrap (which types a command into the guest's Terminal);
     /// per-session computer-use VMs never call it. Default: no-op.
     func setKeyboardFocus(name: String, focused: Bool) async
+    /// Show (`visible: true`) or hide the surface's window on-screen as a **diagnostic monitor** for
+    /// `name`. The surface normally renders off-screen (framebuffer capture + HID only); this brings
+    /// the live `VZVirtualMachineView` into a titled window so an operator can watch — and, if needed,
+    /// click into — a base build that's misbehaving. On-screen rendering is live even when programmatic
+    /// framebuffer *captures* come back blank (a known recent-guest quirk). Default: no-op.
+    func setObserverVisible(name: String, visible: Bool) async
 }
 
 extension MacVMSurfaceHost {
     /// Surfaces that don't need explicit key management (e.g. the `macvm-spike` harness, whose lone
     /// window becomes key on its own) inherit a no-op.
     public func setKeyboardFocus(name: String, focused: Bool) async {}
+    /// Surfaces without a diagnostic-monitor concept inherit a no-op.
+    public func setObserverVisible(name: String, visible: Bool) async {}
 }
 
 /// A guest-space point (1920×1200 framebuffer coordinates).
