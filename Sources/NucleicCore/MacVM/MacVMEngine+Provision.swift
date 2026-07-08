@@ -280,12 +280,16 @@ extension MacVMEngine {
         var nextLaunch = Date()
         while Date() < deadline {
             if let text = try? String(contentsOf: statusURL, encoding: .utf8), text.contains("CODE=") {
+                await surface.setKeyboardFocus(name: name, focused: false)
                 return Self.parseProvisionStatus(text)
             }
             if !running, fm.fileExists(atPath: startedURL.path) {
-                running = true  // the bootstrap is executing — stop typing, just wait for STATUS
+                running = true  // the bootstrap is executing — stop typing, hand the keyboard back
+                await surface.setKeyboardFocus(name: name, focused: false)
             }
             if !running, Date() >= nextLaunch {
+                // VZ only forwards keys from a key window, so take key for the duration of the typing.
+                await surface.setKeyboardFocus(name: name, focused: true)
                 await Self.typeBootstrapLaunch(surface: surface, name: name)
                 nextLaunch = Date().addingTimeInterval(40)  // retry login-timing until STARTED appears
             }
@@ -295,6 +299,7 @@ extension MacVMEngine {
             baseProgress = MacVMBaseProgress(phase: phase, fraction: nil, detail: detail)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
+        await surface.setKeyboardFocus(name: name, focused: false)  // released on timeout too
         return nil
     }
 
