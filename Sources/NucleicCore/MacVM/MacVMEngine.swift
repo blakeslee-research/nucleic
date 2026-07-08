@@ -92,9 +92,9 @@ public actor MacVMEngine {
     var baseIsBusy: Bool { baseBuilding || baseRecoveryActive }
 
     /// Host-side computer-use surface (VZVirtualMachineView framebuffer capture + HID injection),
-    /// injected by the app layer at startup. `nil` in headless/spike contexts — computer use then
-    /// falls back to the SSH path. Only computer-use VMs (main-queue) get a surface bound.
-    private var surfaceHost: (any MacVMSurfaceHost)?
+    /// injected by the app layer at startup. `nil` in headless/spike contexts. Bound to computer-use
+    /// VMs (main-queue) for the agent, and to the base-build VM to drive the HID provisioning bootstrap.
+    var surfaceHost: (any MacVMSurfaceHost)?
 
     /// Wire the app-layer host-IO surface (called once at startup, like the manager injection).
     public func setSurfaceHost(_ host: any MacVMSurfaceHost) { surfaceHost = host }
