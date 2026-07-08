@@ -565,6 +565,20 @@ private struct MacVMSettingsTab: View {
                                 detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                         }
                     }
+                    Button {
+                        Task {
+                            observingBaseVM.toggle()
+                            await store.setMacVMBaseObserver(visible: observingBaseVM)
+                        }
+                    } label: {
+                        Label(
+                            observingBaseVM ? "Hide VM screen" : "Show VM screen",
+                            systemImage: observingBaseVM ? "eye.slash" : "eye")
+                    }
+                    Text("Opens a live window of the base VM during the build — watch (or click into) a "
+                        + "build that's stuck, e.g. a first-boot Setup Assistant blocking the automated "
+                        + "provisioning.")
+                        .settingsCaption()
                 } else {
                     Button {
                         Task { await runBaseBuild() }
