@@ -33,9 +33,6 @@ public protocol MacVMSurfaceHost: AnyObject, Sendable {
 }
 
 extension MacVMSurfaceHost {
-    /// Surfaces that don't need explicit key management (e.g. the `macvm-spike` harness, whose lone
-    /// window becomes key on its own) inherit a no-op.
-    public func setKeyboardFocus(name: String, focused: Bool) async {}
     /// Surfaces without a diagnostic-monitor concept inherit a no-op.
     public func setObserverVisible(name: String, visible: Bool) async {}
 }
