@@ -152,9 +152,10 @@ extension MacVMEngine {
         }
     }
 
-    /// Today's SSH + `launchctl asuser` + screencapture/cliclick implementation — the fallback path
-    /// (and the only one on a pre-agent base image).
-    func performSSHComputerAction(
+    /// The `launchctl asuser` + screencapture/cliclick implementation, driven over the **vsock exec
+    /// channel** (``run``) — the last-resort fallback for a VM with the agent but no host surface and
+    /// where the agent's native pixel ops didn't apply. Prefer the surface/agent paths (no TCC).
+    func performShellComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
