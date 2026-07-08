@@ -535,7 +535,7 @@ public enum MacVMSettings {
     /// When on, sandboxed sessions also expose `mac_vm_computer` — GUI computer-use (screenshots +
     /// mouse/keyboard) driving the VM as a Mac dev simulator. A SEPARATE opt-in from `exposeByDefault`.
     /// Capture + input run **host-side** through the guest's virtual display + virtual HID
-    /// (docs/MACOS_VM.md §12), so no in-guest permissions and no SIP are required. Off by default;
+    /// (docs/MACOS_VM.md §12), so no in-guest permissions and no SIP are required. On by default;
     /// only meaningful while the service is on.
     public static let computerUseByDefaultKey = "nucleic.macvm.computerUseByDefault"
 
