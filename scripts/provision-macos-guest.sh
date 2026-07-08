@@ -59,9 +59,15 @@ if ! /usr/bin/dscl . -read "/Users/$AGENT_USER" >/dev/null 2>&1; then
   echo "✗ account '$AGENT_USER' does not exist. Create it in Setup Assistant first (short name: $AGENT_USER)." >&2
   exit 1
 fi
-# We sudo repeatedly; prompt once up front so the rest flows.
-echo "▸ This uses sudo for system settings — you may be prompted for the $AGENT_USER password."
-sudo -v
+# We sudo repeatedly. Under a host-driven base build the bootstrap has already primed passwordless
+# sudo (a NOPASSWD sudoers drop-in), so `sudo -v` returns without a prompt; a hands-on run may be
+# asked for the password once here.
+if sudo -n true 2>/dev/null; then
+  echo "▸ sudo is already primed (passwordless) — continuing without a prompt."
+else
+  echo "▸ This uses sudo for system settings — you may be asked for the $AGENT_USER password once."
+  sudo -v
+fi
 
 # ── Phases 1–2: legacy SSH access (OFF by default — the control plane is vsock) ───────────────────
 # Nucleic reaches the guest entirely over vsock now (exec + computer-use via the native in-guest
