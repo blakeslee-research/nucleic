@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import NucleicCore
 import NucleicProtocol
 
@@ -454,6 +455,7 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.basePrebuiltPathKey) private var basePrebuiltPath = ""
     @AppStorage(MacVMSettings.restoreImagePathKey) private var restoreImagePath = ""
     @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
+    @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = ""
     @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
     @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
     @AppStorage(MacVMSettings.maxConcurrentVMsKey)
@@ -549,22 +551,54 @@ private struct MacVMSettingsTab: View {
                 if let buildError {
                     Text(buildError).font(.caption).foregroundStyle(.red)
                 }
-                LabeledContent("Prebuilt base bundle") {
-                    TextField("optional path", text: $basePrebuiltPath)
-                        .textFieldStyle(.roundedBorder)
+                Picker("Guest macOS image", selection: $restoreImageChoice) {
+                    Text("Latest supported (default)").tag("")
+                    ForEach(Self.ipswCatalog) { section in
+                        if section.title.isEmpty {
+                            ForEach(section.choices) { choice in
+                                Text(choice.label).tag(choice.id)
+                            }
+                        } else {
+                            Section(section.title) {
+                                ForEach(section.choices) { choice in
+                                    Text(choice.label).tag(choice.id)
+                                }
+                            }
+                        }
+                    }
                 }
-                LabeledContent("Restore image (.ipsw)") {
-                    TextField("optional local path", text: $restoreImagePath)
-                        .textFieldStyle(.roundedBorder)
+                .onChange(of: restoreImageChoice) { _, newValue in
+                    applyIPSWChoice(newValue)
                 }
-                LabeledContent("Restore image URL") {
-                    TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
-                        .textFieldStyle(.roundedBorder)
-                }
-                Text("Leave the path and URL empty to install the newest macOS the host can run (a "
-                    + "macOS N guest needs a macOS N+ host). Supply a version-specific .ipsw or URL to "
-                    + "pin a version — e.g. a macOS 15 image for reliable computer-use. See docs/MACOS_VM.md.")
+                Text("Pick a guest macOS to install, or leave on **Latest supported** for the newest the "
+                    + "host can run (a macOS N guest needs a macOS N+ host). Entries whose image isn't "
+                    + "published yet fall back to the latest until their `.ipsw` ships. Override with an "
+                    + "explicit path or URL under **Advanced**. See docs/MACOS_VM.md.")
                     .settingsCaption()
+
+                DisclosureGroup("Advanced") {
+                    LabeledContent("Prebuilt base bundle") {
+                        HStack {
+                            TextField("optional path", text: $basePrebuiltPath)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Browse…") { chooseBasePrebuiltBundle() }
+                        }
+                    }
+                    LabeledContent("Restore image (.ipsw)") {
+                        HStack {
+                            TextField("optional local path", text: $restoreImagePath)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Browse…") { chooseRestoreImage() }
+                        }
+                    }
+                    LabeledContent("Restore image URL") {
+                        TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    Text("A local path or URL takes precedence over the picker above. Leave all empty to "
+                        + "install the newest macOS the host can run. See docs/MACOS_VM.md.")
+                        .settingsCaption()
+                }
             }
             .disabled(!supported)
 
@@ -588,6 +622,73 @@ private struct MacVMSettingsTab: View {
         }
         .formStyle(.grouped)
         .task { await poll() }
+    }
+
+    // MARK: - Guest-image (.ipsw) catalog
+
+    /// One selectable restore image in the hardcoded catalog. `url` is the remote `.ipsw`; an empty
+    /// `url` is a placeholder (image not published yet) that falls back to "latest supported".
+    private struct IPSWChoice: Identifiable, Hashable {
+        let id: String
+        let label: String
+        let url: String
+    }
+
+    /// A group of choices in the picker. An empty `title` renders as ungrouped top-level entries;
+    /// a non-empty `title` becomes a `Section` header (e.g. "macOS 27").
+    private struct IPSWSection: Identifiable {
+        var id: String { title.isEmpty ? "__top" : title }
+        let title: String
+        let choices: [IPSWChoice]
+    }
+
+    /// Hardcoded list of guest macOS restore images offered in the picker. Selecting one writes its
+    /// `url` into the `restoreImageURL` setting (empty → clears it, i.e. latest supported).
+    private static let ipswCatalog: [IPSWSection] = [
+        IPSWSection(title: "", choices: [
+            IPSWChoice(id: "macos15", label: "macOS 15 (Compatibility)", url: ""),
+            IPSWChoice(id: "macos26", label: "macOS 26", url: ""),
+        ]),
+        IPSWSection(title: "macOS 27", choices: [
+            IPSWChoice(
+                id: "macos27-devbeta3",
+                label: "Developer Beta 3",
+                url: "https://updates.cdn-apple.com/2026SummerSeed/fullrestores/140-36017/"
+                    + "0F8D2136-7924-4F3E-A9AA-99722A9EFB39/UniversalMac_27.0_26A5378j_Restore.ipsw"),
+            IPSWChoice(id: "macos27-publicbeta", label: "Public Beta", url: ""),
+        ]),
+    ]
+
+    /// Look up a catalog choice by its picker id.
+    private static func ipswChoice(for id: String) -> IPSWChoice? {
+        ipswCatalog.lazy.flatMap(\.choices).first { $0.id == id }
+    }
+
+    /// Apply a picker selection: write the chosen image's URL into the restore-image URL setting
+    /// (empty for the default entry or a not-yet-published placeholder).
+    private func applyIPSWChoice(_ id: String) {
+        restoreImageURL = Self.ipswChoice(for: id)?.url ?? ""
+    }
+
+    /// Browse for a local `.ipsw` restore image and store its path.
+    private func chooseRestoreImage() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "ipsw")].compactMap { $0 }
+        panel.message = "Choose a macOS restore image (.ipsw)"
+        if panel.runModal() == .OK, let url = panel.url { restoreImagePath = url.path }
+    }
+
+    /// Browse for a prebuilt golden base VM bundle (a directory/package) and store its path.
+    private func chooseBasePrebuiltBundle() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a prebuilt base VM bundle"
+        if panel.runModal() == .OK, let url = panel.url { basePrebuiltPath = url.path }
     }
 
     /// Post-build status: exec-ready vs. fully computer-use-ready, with the one-time SIP guidance +

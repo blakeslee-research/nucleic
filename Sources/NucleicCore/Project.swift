@@ -565,6 +565,12 @@ public enum MacVMSettings {
     /// → use `latestSupported` (the newest the host can run; see docs/MACOS_VM.md §guest versions).
     public static let restoreImageURLKey = "nucleic.macvm.restoreImageURL"
 
+    /// UI-only: which entry is selected in the guest-image picker (a stable id from the hardcoded
+    /// IPSW catalog, or "" for “latest supported”). The engine reads `restoreImageURL` /
+    /// `restoreImagePath`; this just remembers the picker position so a chosen entry stays selected
+    /// across launches (including placeholder entries whose `.ipsw` isn't published yet).
+    public static let restoreImageChoiceKey = "nucleic.macvm.restoreImageChoice"
+
     /// Per-session guest resource ceilings. Applied to the cloned VM at boot; `0`/unset → the defaults.
     public static let vmCPUsKey = "nucleic.macvm.cpus"
     public static let vmMemoryGiBKey = "nucleic.macvm.memoryGiB"
