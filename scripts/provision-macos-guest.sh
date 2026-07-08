@@ -531,6 +531,31 @@ echo "    • native agent alive (7d):    cat /tmp/nucleic-vmagent.log — shoul
 echo "                                  vsock port 2035' and readiness true×3 (if the app was staged)"
 echo "  ──────────────────────────────────────────────────────────────────────────────────────────────"
 
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# ── Phase 7½: user-provided apps → /Applications ────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# Nucleic stages any .app bundles the operator picked in Settings ("Base image" → "Included apps")
+# into a `user-apps/` subdir of the provisioning share; bake each into the base's /Applications so
+# every session clone has them. Best effort + idempotent: no share/subdir (a hands-on run) or a bad
+# bundle just logs and moves on. Quarantine is stripped so the copied apps launch without Gatekeeper
+# prompting inside the (disposable, NAT-isolated) guest.
+USER_APPS_DIR="$PROVISION_SHARE/user-apps"
+if [ -d "$USER_APPS_DIR" ]; then
+  echo "▸ Installing user-provided apps into /Applications …"
+  shopt -s nullglob
+  for app in "$USER_APPS_DIR"/*.app; do
+    name="$(basename "$app")"
+    dest="/Applications/$name"
+    if sudo rm -rf "$dest" && sudo cp -R "$app" "$dest"; then
+      sudo xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+      echo "  ✓ installed $dest"
+    else
+      echo "  ⚠ failed to install $name — skipping." >&2
+    fi
+  done
+  shopt -u nullglob
+fi
+
 echo ""
 echo "────────────────────────────────────────────────────────────────────────────────────────────────"
 echo "✓ Provisioning complete. This guest is now Nucleic's golden base."
