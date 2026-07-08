@@ -627,6 +627,19 @@ private struct MacVMSettingsTab: View {
                 }
             }
             .disabled(!supported)
+            .confirmationDialog(
+                "Delete the installed base image?", isPresented: $confirmingBaseDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Delete & rebuild from scratch", role: .destructive) {
+                    Task { await deleteBaseImage() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This removes the installed macOS base and the cached restore image. The next "
+                    + "build downloads macOS again and reinstalls it from scratch — a lengthy, one-time "
+                    + "operation. Running sessions and any prebuilt base you configured are unaffected.")
+            }
 
             Section("Per-session VM resources") {
                 Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
