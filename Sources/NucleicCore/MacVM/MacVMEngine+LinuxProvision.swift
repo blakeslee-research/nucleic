@@ -4,6 +4,38 @@ import Virtualization
 #endif
 
 #if arch(arm64)
+/// A one-shot resume gate: whichever of the VZ stop delegate or the timeout fires first delivers its
+/// value to the awaiting continuation exactly once; the loser is a no-op. Thread-safe (both fire from
+/// arbitrary queues). Used to await a self-powering-off base-build boot without blocking a thread.
+final class OnceResumer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cont: CheckedContinuation<Bool, Never>?
+    private var pending: Bool?
+
+    /// Attach the awaiting continuation. If a value already arrived, resume immediately.
+    func attach(_ c: CheckedContinuation<Bool, Never>) {
+        lock.lock()
+        if let v = pending {
+            lock.unlock()
+            c.resume(returning: v)
+        } else {
+            cont = c
+            lock.unlock()
+        }
+    }
+
+    /// Deliver `value` once. Resumes an already-attached continuation, else latches for `attach`.
+    func fire(_ value: Bool) {
+        lock.lock()
+        if pending != nil { lock.unlock(); return }
+        pending = value
+        let c = cont
+        cont = nil
+        lock.unlock()
+        c?.resume(returning: value)
+    }
+}
+
 extension MacVMEngine {
     // MARK: - Linux base build: the two in-guest boots
 
