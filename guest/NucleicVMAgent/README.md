@@ -6,8 +6,8 @@ LaunchAgent in the auto-login Aqua session, listens on **vsock port 2035**, and 
 with Apple's frameworks directly:
 
 - **AXUIElement** — semantic observe + control (`ax_dump`, `ax_action`, `ax_set_value`, `ax_focus`,
-  `ax_element_at`). Framebuffer-independent: keeps working on a macOS 26 guest whose screenshots are
-  blank (the Tahoe VZ compositing bug).
+  `ax_element_at`). Framebuffer-independent by-identity control: drive the UI without pixels, and keep
+  working even when screenshots are blank or unavailable.
 - **ScreenCaptureKit** — in-process `screenshot`.
 - **CGEvent** — raw `click`/`move`/`drag`/`type`/`key`/`scroll` (a real wheel event).
 
