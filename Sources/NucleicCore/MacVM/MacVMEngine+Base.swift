@@ -359,30 +359,24 @@ extension MacVMEngine {
             }
             await instance.stop()
 
-            // macOS 27 host + 27 guest: declarative first-boot provisioning creates the agent
-            // account, auto-login, and Remote Login unattended, and authorizes Nucleic's key —
-            // retiring the manual Setup-Assistant step for the latest guests (docs/MACOS_VM.md
-            // §4.4). Best-effort: a failure leaves the installed base for the manual path.
-            var accountProvisioned = false
-            if #available(macOS 27.0, *), osv.majorVersion >= 27 {
-                accountProvisioned = await firstBootProvisionAccount(config: config, mac: installMAC)
-            }
-
-            // Record the installed guest macOS version + account state, then publish the base FIRST
-            // (so a later provisioning failure can't discard the multi-GB install) and provision it
-            // in place afterwards.
+            // Publish the clean install FIRST (so a later provisioning failure can't discard the
+            // multi-GB install), then provision it in place. `accountProvisioned` starts false and is
+            // set true by the provisioning pass once the declarative first boot has created the account.
             let installedStatus = MacVMBaseStatus(
-                installed: true, accountProvisioned: accountProvisioned,
+                installed: true, accountProvisioned: false,
                 osVersion: guestVersion, buildVersion: restoreImage.buildVersion)
             writeBaseStatus(tmpBundle, installedStatus)
             try? fm.removeItem(at: builtBaseDir)
             try fm.moveItem(at: tmpBundle.root, to: builtBaseDir)
 
-            if accountProvisioned {
-                provisionTarget = (MacVMBundle(root: builtBaseDir), installedStatus)
+            if #available(macOS 27.0, *), osv.majorVersion >= 27 {
+                // macOS 27 guest: the provisioning boot is the first boot after restore and carries
+                // `VZMacGuestProvisioningOptions` to create the `agent` account + auto-login (no Remote
+                // Login — the control plane is vsock). See `provisionBase` (docs/MACOS_VM.md §4.4).
+                provisionTarget = (MacVMBundle(root: builtBaseDir), installedStatus, true)
             } else {
-                // ≤26 / first-boot-failed: no SSH-reachable account yet, so provisioning can't run.
-                // Leave the installed base for the manual Setup-Assistant path (docs/MACOS_VM.md §4.2).
+                // ≤26: no unattended account-creation path (no declarative provisioning, and we don't
+                // drive Setup Assistant). Leave the installed base for the manual path (§4.2).
                 baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
             }
         } catch {
