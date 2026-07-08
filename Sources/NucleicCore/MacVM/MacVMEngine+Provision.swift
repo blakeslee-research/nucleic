@@ -241,9 +241,10 @@ extension MacVMEngine {
         let statusURL = stageDir.appendingPathComponent("STATUS")
         let startedURL = stageDir.appendingPathComponent("STARTED")
         let logURL = stageDir.appendingPathComponent("provision.log")
+        let cltPromptURL = stageDir.appendingPathComponent("CLT_PROMPT")
         let flags = await driveHIDBootstrap(
             surface: surface, name: surfaceName, phase: activePhase,
-            startedURL: startedURL, statusURL: statusURL, logURL: logURL)
+            startedURL: startedURL, statusURL: statusURL, logURL: logURL, cltPromptURL: cltPromptURL)
 
         baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
         await surface.detach(name: surfaceName)
