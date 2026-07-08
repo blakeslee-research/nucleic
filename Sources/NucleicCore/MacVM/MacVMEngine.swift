@@ -251,7 +251,7 @@ public actor MacVMEngine {
 
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
         live[spec.name] = LiveVM(
-            instance: instance, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
+            instance: instance, os: spec.os, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
             ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
             computerUse: spec.computerUse)
         syncBackgroundActivity()
