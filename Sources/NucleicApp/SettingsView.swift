@@ -540,12 +540,9 @@ private struct MacVMSettingsTab: View {
                             baseStatus?.installed == true
                                 ? "Rebuild / re-provision base image" : "Build base image",
                             systemImage: "square.and.arrow.down.on.square")
+                            .padding(.vertical, 4)
                     }
                     .disabled(!supported || building)
-                    Text("One click: downloads + installs macOS (~14 GB), creates the agent account, "
-                        + "and installs the dev toolchain (Xcode, node, python) — plus the in-guest "
-                        + "agent when computer use is on. Or point at a prebuilt bundle below.")
-                        .settingsCaption()
                     LearnMoreLink("How base-image builds work", url: SupportURL.macVMBaseImage)
                     if let baseStatus, baseStatus.installed {
                         baseStatusView(baseStatus)
