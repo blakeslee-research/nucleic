@@ -60,7 +60,7 @@ run: $(TAILSCALE_XCFRAMEWORK)
 
 ## canary: build the canary channel, release-optimized (process: nucleic-canary)
 canary: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=canary swift build -c release $(BUILDSYS) --product nucleic-canary
+	NUCLEIC_CHANNEL=canary swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic-canary
 
 ## beta: build the beta channel, release-optimized (process: nucleic-beta)
 beta: $(TAILSCALE_XCFRAMEWORK)
