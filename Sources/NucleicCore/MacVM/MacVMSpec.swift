@@ -133,6 +133,9 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
     case baseBusy(String)
     /// Copying user-provided apps into a running guest's `/Applications` over vsock failed.
     case appInstallFailed(String)
+    /// A Linux base build could not resolve its boot kernel / initrd / rootfs artifacts (bad URL,
+    /// download failure, or a configured prebuilt bundle missing its files).
+    case kernelMissing(String)
 
     public var description: String {
         switch self {
