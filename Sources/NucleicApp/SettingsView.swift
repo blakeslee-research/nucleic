@@ -623,6 +623,73 @@ private struct MacVMSettingsTab: View {
         .task { await poll() }
     }
 
+    // MARK: - Guest-image (.ipsw) catalog
+
+    /// One selectable restore image in the hardcoded catalog. `url` is the remote `.ipsw`; an empty
+    /// `url` is a placeholder (image not published yet) that falls back to "latest supported".
+    private struct IPSWChoice: Identifiable, Hashable {
+        let id: String
+        let label: String
+        let url: String
+    }
+
+    /// A group of choices in the picker. An empty `title` renders as ungrouped top-level entries;
+    /// a non-empty `title` becomes a `Section` header (e.g. "macOS 27").
+    private struct IPSWSection: Identifiable {
+        var id: String { title.isEmpty ? "__top" : title }
+        let title: String
+        let choices: [IPSWChoice]
+    }
+
+    /// Hardcoded list of guest macOS restore images offered in the picker. Selecting one writes its
+    /// `url` into the `restoreImageURL` setting (empty → clears it, i.e. latest supported).
+    private static let ipswCatalog: [IPSWSection] = [
+        IPSWSection(title: "", choices: [
+            IPSWChoice(id: "macos15", label: "macOS 15 (Compatibility)", url: ""),
+            IPSWChoice(id: "macos26", label: "macOS 26", url: ""),
+        ]),
+        IPSWSection(title: "macOS 27", choices: [
+            IPSWChoice(
+                id: "macos27-devbeta3",
+                label: "Developer Beta 3",
+                url: "https://updates.cdn-apple.com/2026SummerSeed/fullrestores/140-36017/"
+                    + "0F8D2136-7924-4F3E-A9AA-99722A9EFB39/UniversalMac_27.0_26A5378j_Restore.ipsw"),
+            IPSWChoice(id: "macos27-publicbeta", label: "Public Beta", url: ""),
+        ]),
+    ]
+
+    /// Look up a catalog choice by its picker id.
+    private static func ipswChoice(for id: String) -> IPSWChoice? {
+        ipswCatalog.lazy.flatMap(\.choices).first { $0.id == id }
+    }
+
+    /// Apply a picker selection: write the chosen image's URL into the restore-image URL setting
+    /// (empty for the default entry or a not-yet-published placeholder).
+    private func applyIPSWChoice(_ id: String) {
+        restoreImageURL = Self.ipswChoice(for: id)?.url ?? ""
+    }
+
+    /// Browse for a local `.ipsw` restore image and store its path.
+    private func chooseRestoreImage() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "ipsw")].compactMap { $0 }
+        panel.message = "Choose a macOS restore image (.ipsw)"
+        if panel.runModal() == .OK, let url = panel.url { restoreImagePath = url.path }
+    }
+
+    /// Browse for a prebuilt golden base VM bundle (a directory/package) and store its path.
+    private func chooseBasePrebuiltBundle() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a prebuilt base VM bundle"
+        if panel.runModal() == .OK, let url = panel.url { basePrebuiltPath = url.path }
+    }
+
     /// Post-build status: exec-ready vs. fully computer-use-ready, with the one-time SIP guidance +
     /// Recovery button when computer use is enabled but SIP is still on in the guest.
     @ViewBuilder
