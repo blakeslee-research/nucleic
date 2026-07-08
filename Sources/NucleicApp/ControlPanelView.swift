@@ -554,6 +554,54 @@ private struct ResourceMeter: View {
     }
 }
 
+/// One running per-session macOS guest VM in the Control panel's Virtual Machines section: an
+/// identity row (status dot + session title, with the opaque VM name in the tooltip and the live
+/// status as the subtitle) trailed by an "Observe" button, over the CPU/RAM meters once a probe has
+/// landed. The dot + subtitle carry status (amber "Booting…" vs. green "Running"); "Observe" opens
+/// the session and hangs its live screen monitor off the chat. Hidden button when the VM couldn't be
+/// mapped back to a live session (nothing to open).
+private struct MacVMRow: View {
+    @Environment(\.appPalette) private var palette
+    let vm: ControlVMEntry
+    let onObserve: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle().fill(vm.booting ? palette.attention : palette.success)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(vm.title).font(.callout).lineLimit(1).truncationMode(.middle)
+                    Text(vm.booting ? "Booting…" : "Running")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if vm.sessionID != nil {
+                    Button("Observe", systemImage: "display") { onObserve() }
+                        .buttonStyle(.borderless).font(.caption).controlSize(.small)
+                        .help("Open this VM's chat and watch its screen in a live monitor")
+                }
+            }
+            // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
+            if let usage = vm.usage {
+                VStack(spacing: 4) {
+                    ResourceMeter(label: "CPU", percent: usage.cpuPercent)
+                    ResourceMeter(
+                        label: "RAM", percent: usage.memoryPercent,
+                        detail: Self.memoryDetail(usage))
+                }
+            }
+        }
+        .help(vm.name)
+    }
+
+    /// "4.2 / 8.0 GB" — used vs. total for the RAM meter's tooltip (VM analogue of the container's).
+    private static func memoryDetail(_ u: MacVMResourceSample) -> String {
+        func gb(_ bytes: UInt64) -> String { String(format: "%.1f", Double(bytes) / 1_073_741_824) }
+        return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
+    }
+}
+
 /// One locked file, rendered as session-style rows — one per participant. Each row shows a
 /// small lock symbol (green = holding, amber hourglass = waiting) centered against the row,
 /// the file name as the title, and the chat that holds (or waits for) it beneath.
