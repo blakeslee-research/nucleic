@@ -42,6 +42,12 @@ public actor MacVMManager {
         "nucleic-mac-\(session.short.lowercased())\(ContainerManager.channelSuffix)"
     }
 
+    /// Stable **Linux**-VM name for a session — the `nucleic-lin-<short>` sibling of ``vmName(for:)``.
+    /// A distinct prefix so a session's Linux and macOS clones never collide on the shared clone store.
+    public nonisolated static func linuxVMName(for session: SessionID) -> String {
+        "nucleic-lin-\(session.short.lowercased())\(ContainerManager.channelSuffix)"
+    }
+
     /// Ensure the session's macOS VM is up and return its name plus SSH-reachable IP. Marks a turn as
     /// in-flight; pair with ``finished(name:)``. The concurrent-guest ceiling is enforced *inside* the
     /// engine (atomically, on the actor that owns the live registry), which throws
@@ -119,13 +125,17 @@ public actor MacVMManager {
     /// removed, else `nil` (including when no such VM existed).
     @discardableResult
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? {
-        let name = Self.vmName(for: session)
-        if waitForActive { await waitUntilIdle(name) }
-        cancelIdleTimer(name)
-        active[name] = nil
-        idleTimeouts[name] = nil
-        let removed = await engine.remove(name: name)
-        return removed ? nil : name
+        // A session may have booted a macOS VM, a Linux VM, or neither — tear down both clone names.
+        var failed: String?
+        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+            if waitForActive { await waitUntilIdle(name) }
+            cancelIdleTimer(name)
+            active[name] = nil
+            idleTimeouts[name] = nil
+            let removed = await engine.remove(name: name)
+            if !removed, await engine.vmExists(name) { failed = name }
+        }
+        return failed
     }
 
     /// Restart the session's VM in place (reclaims host RAM). Skips if a turn is in flight.
@@ -134,6 +144,13 @@ public actor MacVMManager {
         guard (active[name] ?? 0) == 0 else { return }
         cancelIdleTimer(name)
         await engine.restart(name: name)
+    }
+
+    /// Whether the named VM is already booted and ready (forwards to the engine; no lifecycle effect).
+    /// Lets a caller tell a cold boot — which can take a couple of minutes for a fresh clone — from a
+    /// quick reuse before calling ``ensureRunning(_:)``, e.g. to narrate the wait into the transcript.
+    public func isRunning(name: String) async -> Bool {
+        await engine.isRunning(name)
     }
 
     /// The macOS VMs currently running this process, for the settings panel.
@@ -206,6 +223,25 @@ public actor MacVMManager {
         try await engine.deleteBaseImage(includingRestoreImages: includingRestoreImages)
     }
 
+    // MARK: - Linux base image
+
+    /// Kick off (or no-op if already built) the golden **Linux** base image build (download kernel +
+    /// rootfs, assemble in-guest, provision the desktop + toolchain). Long-running; progress is polled
+    /// via ``baseProgress()`` (shared with the macOS build — only one base builds at a time).
+    public func buildLinuxBaseImage() async throws {
+        try await engine.buildLinuxBaseImage()
+    }
+
+    /// The Linux base image's provisioning status (installed / desktop+toolchain provisioned).
+    public func linuxBaseStatus() async -> MacVMBaseStatus {
+        await engine.currentLinuxBaseStatus()
+    }
+
+    /// Delete the built Linux base so the next ``buildLinuxBaseImage`` rebuilds from scratch.
+    public func deleteLinuxBaseImage() async throws {
+        try await engine.deleteLinuxBaseImage()
+    }
+
     /// Show or hide the diagnostic monitor window for the in-flight base build (watch a stuck build).
     public func setBaseProvisionObserver(visible: Bool) async {
         await engine.setBaseProvisionObserver(visible: visible)
@@ -221,7 +257,8 @@ public actor MacVMManager {
     /// On launch, reconcile on-disk clone bundles — keep only the active sessions' clones (daemonless,
     /// so this is on-disk GC).
     public func reconcile(activeSessions: [SessionID]) async {
-        let keep = Set(activeSessions.map { Self.vmName(for: $0) })
+        var keep = Set(activeSessions.map { Self.vmName(for: $0) })
+        keep.formUnion(activeSessions.map { Self.linuxVMName(for: $0) })
         await engine.reconcileDisk(keepNames: keep)
     }
 

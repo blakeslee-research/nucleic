@@ -29,6 +29,9 @@ public actor MacVMEngine {
         /// lazily by ``MacVMEngine/agentClient(name:)`` and cached here for the VM's lifetime.
         var agent: MacVMAgentState = .unprobed
         #endif
+        /// Which guest OS this VM is running — selects the exec shell and gates macOS-only computer-use
+        /// paths (the semantic AX ops have no Linux equivalent).
+        let os: GuestOS
         /// The clone bundle this VM booted from (its writable disk + aux storage live here).
         let bundle: MacVMBundle
         /// Locally-administered MAC assigned to this clone, used only to find its NAT DHCP lease for
@@ -146,6 +149,11 @@ public actor MacVMEngine {
     var instancesDir: URL { storageRoot.appendingPathComponent("instances", isDirectory: true) }
     /// The golden base bundle the engine builds when the user hasn't supplied a prebuilt one.
     var builtBaseDir: URL { storageRoot.appendingPathComponent("base", isDirectory: true) }
+    /// The golden **Linux** base bundle (kernel + initrd + provisioned ext4 rootfs).
+    var builtLinuxBaseDir: URL { storageRoot.appendingPathComponent("linux-base", isDirectory: true) }
+    /// Cached Linux boot artifacts (downloaded kernel `Image`, initrd, Ubuntu Base rootfs tarball),
+    /// version-keyed by source filename like the restore-image cache.
+    var linuxArtifactsDir: URL { storageRoot.appendingPathComponent("linux-artifacts", isDirectory: true) }
     /// Cached restore images (`.ipsw`).
     var restoreDir: URL { storageRoot.appendingPathComponent("restore", isDirectory: true) }
     /// Small persisted credentials the base build needs (currently just the generated `agent`-account
@@ -205,11 +213,11 @@ public actor MacVMEngine {
     /// dedup/ceiling gate, so it never double-boots a name or overshoots the ceiling.
     private func performBoot(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         #if arch(arm64)
-        // Resolve (building if necessary) the golden base, then clone it for this session.
-        let base = try await ensureBaseBundle()
+        // Resolve (building if necessary) the golden base for this guest OS, then clone it.
+        let base = try await ensureBaseBundle(for: spec.os)
         let bundle = instanceBundle(for: spec.name)
         let mac: String
-        if bundle.isComplete {
+        if bundle.isComplete(for: spec.os) {
             // Reuse an existing clone (idle-restart / relaunch): its identity + MAC persist on disk.
             // This touches only the clone's own disk, so it's safe even while the base is busy.
             mac = (try? String(contentsOf: bundle.macAddressURL, encoding: .utf8))?
@@ -221,13 +229,13 @@ public actor MacVMEngine {
                 throw MacVMError.baseBusy(
                     "the base image is being provisioned or edited — retry once it's done")
             }
-            mac = try cloneBase(base, to: bundle)
+            mac = try cloneBase(base, to: bundle, os: spec.os)
         }
 
         let config: VZVirtualMachineConfiguration
         do {
             config = try Self.makeConfiguration(
-                bundle: bundle, cpus: spec.cpus, memoryGiB: spec.memoryGiB, mac: mac,
+                bundle: bundle, os: spec.os, cpus: spec.cpus, memoryGiB: spec.memoryGiB, mac: mac,
                 mounts: spec.mounts)
         } catch {
             throw MacVMError.startFailed("configuration: \(error)")
@@ -243,7 +251,7 @@ public actor MacVMEngine {
 
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
         live[spec.name] = LiveVM(
-            instance: instance, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
+            instance: instance, os: spec.os, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
             ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
             computerUse: spec.computerUse)
         syncBackgroundActivity()
@@ -396,8 +404,11 @@ public actor MacVMEngine {
     public func isRunning(_ name: String) async -> Bool { live[name] != nil }
 
     /// True if the VM is running, or has a persisted clone bundle on disk (stopped but re-bootable).
+    /// OS-agnostic: a clone directory holds either a macOS or a Linux guest, so accept either shape.
     public func vmExists(_ name: String) async -> Bool {
-        live[name] != nil || instanceBundle(for: name).isComplete
+        if live[name] != nil { return true }
+        let bundle = instanceBundle(for: name)
+        return bundle.isComplete(for: .macOS) || bundle.isComplete(for: .linux)
     }
 
     /// Names of all macOS VMs currently running in this process.

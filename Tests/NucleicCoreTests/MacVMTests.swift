@@ -523,4 +523,83 @@ import Testing
             #expect(MacVMSettings.computerUseByDefault == true)
         }
     }
+
+    // MARK: - Linux guests
+
+    @Test func specDefaultsToMacOSAndRenamePreservesOS() {
+        #expect(MacVMSpec(name: "a").os == .macOS)
+        let linux = MacVMSpec(name: "a", os: .linux)
+        #expect(linux.os == .linux)
+        #expect(linux.renamed("b").os == .linux)  // renamed() must not lose the guest OS
+        #expect(linux.renamed("b").name == "b")
+    }
+
+    @Test func linuxVMNameIsDistinctLowercasedSibling() {
+        let sid = SessionID(rawValue: "AB12CD34EF")
+        let mac = MacVMManager.vmName(for: sid)
+        let lin = MacVMManager.linuxVMName(for: sid)
+        #expect(lin.hasPrefix("nucleic-lin-"))
+        #expect(lin == lin.lowercased())
+        #expect(lin.hasSuffix(ContainerManager.channelSuffix))
+        #expect(lin != mac)  // a session's Linux + macOS clones never collide
+    }
+
+    @Test func bundleCompletenessIsOSAware() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("linbundle-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let bundle = MacVMBundle(root: root)
+        // Lay down only the Linux artifacts (kernel + initrd + rootfs disk).
+        for url in [bundle.kernelURL, bundle.initrdURL, bundle.diskImageURL] {
+            fm.createFile(atPath: url.path, contents: Data("x".utf8))
+        }
+        #expect(bundle.isComplete(for: .linux) == true)
+        #expect(bundle.isComplete(for: .macOS) == false)  // no Mac platform identity/NVRAM
+        #expect(bundle.isComplete == false)  // the macOS-flavored convenience accessor
+    }
+
+    @Test func baseStatusRoundTripsGuestOS() {
+        // A Linux status serializes `os` and reads back as Linux.
+        let linux = MacVMBaseStatus(installed: true, provisioned: true, osVersion: "24.04", os: .linux)
+        let back = MacVMBaseStatus(json: linux.dictionary)
+        #expect(back.os == .linux)
+        #expect(back.provisioned == true)
+        #expect(back.summary.contains("Linux"))
+        // A legacy bundle.json without the `os` key defaults to macOS.
+        #expect(MacVMBaseStatus(json: ["installed": true]).os == .macOS)
+    }
+
+    @Test func linuxSettingsDefaultsAndOverrides() async throws {
+        let suite = UserDefaults(suiteName: "linuxvm-test-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.linuxServiceEnabled == false)
+            #expect(MacVMSettings.linuxExposeByDefault == false)  // false while service off
+            #expect(MacVMSettings.linuxBasePrebuiltPath == nil)
+            // Pinned Ubuntu defaults when unset.
+            #expect(MacVMSettings.linuxKernelURL == MacVMSettings.defaultLinuxKernelURL)
+            #expect(MacVMSettings.linuxRootfsURL.contains("ubuntu"))
+
+            suite.set(true, forKey: MacVMSettings.linuxServiceEnabledKey)
+            suite.set("https://example.test/vmlinux", forKey: MacVMSettings.linuxKernelURLKey)
+            #expect(MacVMSettings.linuxServiceEnabled == true)
+            #expect(MacVMSettings.linuxExposeByDefault == true)  // defaults true once service on
+            #expect(MacVMSettings.linuxKernelURL == "https://example.test/vmlinux")
+        }
+    }
+
+    #if arch(arm64)
+    @Test func defaultLinuxCommandLineBootsConsoleAndRoot() {
+        let cmd = MacVMEngine.defaultLinuxCommandLine
+        #expect(cmd.contains("console=hvc0"))
+        #expect(cmd.contains("root=/dev/vda"))
+    }
+
+    @Test func linuxCacheNameTracksFilenameWithoutForcingIpsw() {
+        let url = URL(string: "https://cloud-images.ubuntu.com/x/ubuntu-24.04-arm64-root.tar.xz")!
+        #expect(MacVMEngine.linuxCacheName(for: url) == "ubuntu-24.04-arm64-root.tar.xz")
+        // Unlike restoreCacheName, it must NOT append .ipsw.
+        #expect(!MacVMEngine.linuxCacheName(for: url).hasSuffix(".ipsw"))
+    }
+    #endif
 }

@@ -1,0 +1,118 @@
+# Linux VMs
+
+The VM service (`Sources/NucleicCore/MacVM/`, see [MACOS_VM.md](MACOS_VM.md)) boots **Linux** guests as
+well as macOS ones, directly on Apple's Virtualization framework. A Linux guest is a full GUI VM the
+agent can both `exec` into (`mac_vm_exec`) and **see + drive** (`mac_vm_computer`) — a real Linux
+desktop, isolated per session, the counterpart to the macOS guest.
+
+It is a *sibling* of the macOS path, not a fork: `MacVMEngine` / `MacVMManager` / `MacVMSpec` are one
+service that branches on a guest-OS kind (`GuestOS.macOS` / `.linux`). The whole control plane — vsock
+exec (`MacVMExecChannel`), the host-side computer-use surface (`MacVMSurfaceHost` /
+`VZVirtualMachineView`), NAT networking, clone-on-boot, the idle/concurrency policy, and the
+`awaitAgentReady` vsock gate — is shared unchanged. (The types keep their `MacVM*` names for now; a
+neutral `VMEngine` rename is a planned follow-up.)
+
+## Why Linux is smoother than a Mac guest
+
+Linux under the Virtualization framework exposes flexible virtio/USB devices the macOS guest can't use,
+and we lean into exactly the rough spots the Mac path fights (`MacVMEngine+LinuxConfig.swift`):
+
+| Concern | macOS guest | Linux guest |
+|---|---|---|
+| Output | `VZMacGraphicsDeviceConfiguration` (fixed; capture can come back blank) | **`VZVirtioGraphicsDeviceConfiguration`** (virtio-gpu scanout — reliable framebuffer capture) |
+| Pointer | `VZMacTrackpadConfiguration` (relative) | **`VZUSBScreenCoordinatePointingDeviceConfiguration`** (absolute — injected clicks land 1:1 with screenshot pixels) |
+| Keyboard | `VZMacKeyboardConfiguration` | **`VZUSBKeyboardConfiguration`** |
+| Permissions | Screen Recording + Accessibility TCC (fallback path); SIP for the AX agent | **none** — computer-use is ordinary virtual hardware |
+| Console | — | **`VZVirtioConsoleDeviceSerialPortConfiguration`** → a per-clone `console.log` for boot diagnostics |
+| Platform / boot | `VZMacPlatformConfiguration` + `VZMacOSBootLoader` + restore-image install | `VZGenericPlatformConfiguration` + `VZLinuxBootLoader` (external kernel + initrd) |
+
+Because capture + input are 100% host-side over virtio-gpu + USB HID, a Linux guest needs **no in-guest
+agent for computer-use at all** — only for `exec`.
+
+## Control plane — the Linux vsock agent
+
+`guest/nucleic-linux-agent/` is a small, dependency-free **static C binary** that mirrors the macOS
+agent's wire protocol (`VMAgentCore.AgentWire` / `MacVMAgentWire`) byte-for-byte: NDJSON over
+`AF_VSOCK` port **2035**. It implements just the two ops the host reaches in for:
+
+- `ping` → `{ok, version:2, os:"linux", displays, readiness}` (readiness is always-true — Linux
+  computer-use needs no in-guest permission).
+- `exec` → the streaming shell-exec sub-protocol `MacVMExecChannel` speaks: run `/bin/sh -c <command>`,
+  stream base64 `o`/`e`/`x` frames, honor host `i`/`eof`/`sig` frames.
+
+The AX-semantic ops (`ax_dump`, `ax_press`, …) are macOS-only and have no Linux equivalent; the engine
+short-circuits them with a "use screenshot + pixel actions" message for Linux guests.
+
+Build + test (in the Linux build container / CI):
+
+```sh
+guest/nucleic-linux-agent/build.sh                                   # → static arm64 binary
+cc -O2 -pthread -o /tmp/t guest/nucleic-linux-agent/test/loopback_test.c && /tmp/t   # protocol round-trip
+```
+
+## Base image — the fully-automated two-phase build
+
+macOS has no Linux filesystem tooling, so the ext4 root disk is assembled **inside the guest** across
+two in-framework boots (`MacVMEngine+LinuxBase.swift`, `MacVMEngine+LinuxProvision.swift`). The host
+only downloads (and version-caches) three artifacts: an uncompressed arm64 kernel `Image` (gunzipped
+host-side if it's a gzip `vmlinuz`), a matching initrd, and the Ubuntu root filesystem tarball. Pinned
+Ubuntu 24.04 (noble) arm64 defaults ship in `MacVMSettings`, so it builds with zero configuration.
+
+1. **Bootstrap boot** — the kernel + a tiny **busybox initramfs** (`guest/linux-base/bootstrap/init`,
+   built by `scripts/build-linux-bootstrap.sh`) boot with the empty root disk attached and the
+   provisioning payload (rootfs tarball, the agent binary, provisioning script + systemd units) shared
+   in over virtiofs. `/init` formats `/dev/vda`, unpacks the rootfs, installs the agent + a first-boot
+   unit + fstab + DHCP, and powers off.
+2. **Provision boot** — the installed rootfs boots; `nucleic-firstboot.service` runs
+   `provision-linux-guest.sh` once: `apt` installs a **minimal Wayland session** (the `labwc`
+   compositor + `greetd` auto-login + a terminal) so the surface has a live screen, plus the dev
+   toolchain (build tools, git, node, python). It writes `/var/lib/nucleic/provisioned`; the host waits
+   on that over the agent, then powers off to seal the base.
+
+Session VMs are instant copy-on-write clones of the sealed base (`clonefile(2)` on the rootfs disk),
+exactly like the macOS path.
+
+```
+storageRoot/
+  linux-base/            golden Linux base bundle (vmlinux, initrd.img, cmdline, Disk.img, bundle.json)
+  linux-artifacts/       version-keyed cache: kernel, initrd, rootfs tarball, bootstrap.cpio.gz
+  instances/<name>/      per-session clones (nucleic-lin-<short>)
+```
+
+### Prebuilt artifacts
+
+- The **bootstrap initramfs** is built on-demand on the Mac (`scripts/build-linux-bootstrap.sh` needs
+  only a busybox download + `ar`/`tar`/`gzip`/`python3`, all present with the Xcode command line tools).
+- The **agent binary** can't be compiled on macOS (it's a Linux binary), so it's a build/CI artifact:
+  run `guest/nucleic-linux-agent/build.sh` in the Linux container and bundle the output. The engine
+  resolves it via `NUCLEIC_LINUX_ASSETS`, a bundled `LinuxAssets` resource, or the repo build dir, and
+  errors clearly if it's absent.
+
+## Settings
+
+`MacVMSettings` (in `Project.swift`), all off/pinned by default:
+
+- `linuxServiceEnabled` — master switch (sibling of `serviceEnabled`).
+- `linuxExposeByDefault`, `linuxComputerUseByDefault` — per-session exposure.
+- `linuxKernelURL` / `linuxInitrdURL` / `linuxRootfsURL` — artifact sources (default: Ubuntu 24.04 arm64).
+- `linuxBasePrebuiltPath` — clone a prebuilt base bundle instead of building.
+
+## Try it (macvm-spike)
+
+The spike drives the real engine end-to-end (Apple silicon, signed with the virtualization entitlement):
+
+```sh
+swift build --product macvm-spike
+codesign --force --sign - --entitlements signing/spike.entitlements .build/.../macvm-spike
+NUCLEIC_LINUXVM=1 NUCLEIC_LINUXVM_BUILD_BASE=1 .build/.../macvm-spike   # one-time base build
+NUCLEIC_LINUXVM=1 .build/.../macvm-spike                               # clone → boot → exec → screenshot → teardown
+```
+
+## Status / remaining
+
+Landed: the guest-OS kind + Linux VZ config, the vsock agent (protocol-tested), the two-phase base
+build + bootstrap, computer-use reuse, and `MacVMManager` plumbing. The end-to-end base build (booting
+real VMs + the `apt` desktop install) requires validation on a real Mac and is expected to need
+iteration on the desktop/session specifics. The app-surface wiring — the SettingsView "Build Linux
+base image" panel and per-session OS selection that exposes `mac_vm_exec`/`mac_vm_computer` against a
+Linux VM — mirrors the existing macOS wiring and is the remaining integration step.
