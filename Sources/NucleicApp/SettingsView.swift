@@ -531,10 +531,12 @@ private struct MacVMSettingsTab: View {
                 DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
                     Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
                         .disabled(!serviceEnabled || !supported)
-                    Text("Automatically opens the live guest-screen monitor for every macOS VM the "
-                        + "instant it boots — whatever launched it. Normally the monitor is opened on "
-                        + "demand (the Control panel's \"Observe\"); this forces it always-on. Useful "
-                        + "for Nucleic developers, or anyone diagnosing a VM that won't behave.")
+                    Text("Pops a live guest-screen window for every macOS VM the instant it boots — "
+                        + "whatever launched it (a session tool, computer use, or base-image setup) and "
+                        + "whichever chat is open, or none. The window closes when the VM stops. Normally "
+                        + "the screen is watched on demand (the Control panel's \"Observe\"); this forces "
+                        + "it always-on — useful for Nucleic developers, or anyone diagnosing a VM that "
+                        + "won't behave.")
                         .settingsCaption()
                 }
             }
