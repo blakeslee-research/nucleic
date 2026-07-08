@@ -686,7 +686,8 @@ private struct MacVMSettingsTab: View {
         if axAgentEnabled && !status.axAgentReady && status.accountProvisioned {
             VStack(alignment: .leading, spacing: 6) {
                 Label(
-                    "The optional semantic AX agent needs SIP disabled in the guest — a one-time step:",
+                    "The semantic AX agent isn't ready. Its grants normally apply automatically during "
+                        + "the base build; if it's still not ready, apply them manually — a one-time step:",
                     systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
                 Text("1. Click **Boot base in Recovery**.\n"
