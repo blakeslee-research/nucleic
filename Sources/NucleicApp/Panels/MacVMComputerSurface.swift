@@ -168,11 +168,11 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             postScroll(dx: dx, dy: dy, view: view)
 
         case let .key(chord):
-            if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s, window: window) }
+            if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s) }
 
         case let .text(text):
             for ch in text {
-                if let s = MacVMKeyMap.stroke(forCharacter: ch) { postStroke(s, window: window) }
+                if let s = MacVMKeyMap.stroke(forCharacter: ch) { postStroke(s) }
             }
         }
         entries[name] = e
