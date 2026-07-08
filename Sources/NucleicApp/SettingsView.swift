@@ -402,6 +402,7 @@ private struct SandboxSettingsTab: View {
                 // toggle is forced on and locked while one exists (reconcileContainerService).
                 Toggle("Enable container service", isOn: $containerServiceEnabled)
                     .disabled(store.containerServiceLockedOn)
+                LearnMoreLink("How agent sandboxing works", url: SupportURL.sandboxes)
 
                 if store.containerServiceLockedOn {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
