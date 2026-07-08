@@ -1105,6 +1105,14 @@ public final class AppStore: ConflictArbiter {
     /// the check-and-set in `markShippedIfLanded` is atomic against concurrent git reports.
     private var agentMergeShippedSessions: Set<SessionID> = []
 
+    /// Per session, the id of the edit tool call that most recently arbitrated each (normalized,
+    /// repo-relative) path. `recordLockEvent` reads it to tag a lock-acquire/wait note with the
+    /// edit it brackets, so a subagent's lock notes route into its transcript card (via the
+    /// projection's tool-call→parent map) instead of the main transcript. Keyed by exactly the
+    /// `ConflictDetector.normalize`d path the `LockManager` reports back, so lookup is exact.
+    /// Bounded by the files a live session has touched; cleared wholesale in `forgetShipState`.
+    private var editToolUseByPath: [SessionID: [String: String]] = [:]
+
     public init(
         database: any SessionMetadataStore,
         worktrees: any WorktreeManaging,
