@@ -27,7 +27,7 @@
 # scratch tree: nothing extra on the host (default .build/), a `--scratch-path` redirect
 # onto the VM's local disk when building from the /Volumes share. See BUILD.md
 # "Cross-environment builds". Appended to every swift build/run/test below.
-SCRATCH := $(shell ./scripts/lib/build-scratch.sh)
+SCRATCH := $(shell bash ./scripts/lib/build-scratch.sh)
 
 BUILDSYS :=
 
