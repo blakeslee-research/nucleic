@@ -281,17 +281,22 @@ import Testing
     }
 
     @Test func parseProvisionStatusReadsGuestReadbackLine() {
-        let flags = MacVMEngine.parseProvisionStatus("SIP=1 APP=1 LA=1 TCC=3")
+        // The guest bootstrap writes `CODE=… SIP=… APP=… LA=… TCC=…` to STATUS on the share.
+        let flags = MacVMEngine.parseProvisionStatus("CODE=0 SIP=1 APP=1 LA=1 TCC=3")
+        #expect(flags.exitCode == 0)
         #expect(flags.sipDisabled)
         #expect(flags.agentApp)
         #expect(flags.launchAgent)
         #expect(flags.tccCount == 3)
-        // Order-independent and tolerant of surrounding noise / SIP-on / partial grants.
-        let partial = MacVMEngine.parseProvisionStatus("noise\nTCC=0 APP=1 SIP=0 LA=0\nmore")
+        // Order-independent and tolerant of surrounding noise / SIP-on / partial grants / bad code.
+        let partial = MacVMEngine.parseProvisionStatus("noise\nCODE=1 TCC=0 APP=1 SIP=0 LA=0\nmore")
+        #expect(partial.exitCode == 1)
         #expect(!partial.sipDisabled)
         #expect(partial.agentApp)
         #expect(!partial.launchAgent)
         #expect(partial.tccCount == 0)
+        // A missing CODE defaults to -1 (never mistaken for success).
+        #expect(MacVMEngine.parseProvisionStatus("SIP=0").exitCode == -1)
     }
 
     // MARK: - Settings (isolated task-local defaults suite)
