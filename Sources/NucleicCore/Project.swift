@@ -540,11 +540,10 @@ public enum MacVMSettings {
     public static let computerUseByDefaultKey = "nucleic.macvm.computerUseByDefault"
 
     /// When on, the base image ALSO installs the optional in-guest **semantic AX agent**
-    /// (`NucleicVMAgent`): Accessibility-based control (act on a UI element by identity) and the only
-    /// channel that works on a macOS 26 guest where the framebuffer bug blanks app-window pixels. It
-    /// needs the guest's TCC grants — hence the one-time **SIP** step (docs/MACOS_VM.md §12.5). OFF by
-    /// default: the DEFAULT computer-use path is host-side virtual IO, which needs neither the agent
-    /// nor SIP. Only meaningful while the service is on.
+    /// (`NucleicVMAgent`): Accessibility-based control (act on a UI element by identity rather than
+    /// screen coordinates). It needs the guest's TCC grants, which are written automatically during the
+    /// base build (docs/MACOS_VM.md §12.5). OFF by default: the DEFAULT computer-use path is host-side
+    /// virtual IO, which needs neither the agent nor those grants. Only meaningful while the service is on.
     public static let axAgentEnabledKey = "nucleic.macvm.axAgentEnabled"
 
     /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
