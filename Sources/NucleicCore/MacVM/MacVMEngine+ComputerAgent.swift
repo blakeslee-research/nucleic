@@ -97,8 +97,8 @@ extension MacVMEngine {
         return (
             nil,
             screenSummary(for: action) + " No screenshot came back — the guest may lack Screen "
-                + "Recording permission, or (on a macOS 26 guest) the VZ framebuffer bug blanks all "
-                + "capture. Use `ax_dump` to inspect the UI semantically instead."
+                + "Recording permission, or the capture may be unavailable. Use `ax_dump` to inspect "
+                + "the UI semantically instead."
         )
     }
 
