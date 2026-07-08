@@ -427,11 +427,10 @@ present.
 
 - **Guest-side vsock `listen()` on a macOS guest** + host `connect(toPort:)` — strongly inferred, not
   single-doc-confirmed (§3.2). Smoke-test; reverse topology is the fallback.
-- **AX + CGEvent under the Tahoe framebuffer bug** — architecture confirmed and field-corroborated (§9),
-  but validate on the target build.
+- **AX + CGEvent behaviour** on a real macOS 27 guest — architecture confirmed (§9), but validate on
+  the target build.
 - **AX ref lifetime / staleness** policy — dump-then-act TTL vs. re-resolving handles.
-- **`SCScreenshotManager` availability** across guest versions (macOS 14+) and behaviour on the blank-frame
-  guest.
+- **`SCScreenshotManager` availability** (macOS 14+) and behaviour on the target guest.
 - **Non-AppKit app coverage** (Electron/Chromium/Java) — may need per-app AX-enable toggles; document the
   gaps.
 
