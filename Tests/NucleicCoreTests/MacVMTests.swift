@@ -475,29 +475,17 @@ import Testing
 
     // MARK: - macOS 27 declarative first-boot provisioning (docs/MACOS_VM.md §4.4)
 
-    @Test func passwordSSHArgsAllowPasswordAuthAndCarryCommandLast() {
-        let args = MacVMEngine.passwordSSHArgs(
-            ip: "192.168.64.5", user: "agent", remoteCommand: "true")
-        // BatchMode would forbid password prompts — it must NOT appear on this path.
-        #expect(!args.contains("BatchMode=yes"))
-        #expect(args.contains("PreferredAuthentications=password,keyboard-interactive"))
-        #expect(args.contains("agent@192.168.64.5"))
-        #expect(args.last == "true")
-    }
-
-    @Test func askpassScriptPrintsTheQuotedPassword() {
-        let script = MacVMEngine.askpassScript(password: "p'w")
-        #expect(script.hasPrefix("#!/bin/sh\n"))
-        #expect(script.contains("printf '%s' 'p'\\''w'"))
-    }
-
-    @Test func authorizeKeyCommandAppendsWithStrictPerms() {
-        let cmd = MacVMEngine.authorizeKeyCommand(publicKey: "ssh-ed25519 AAAA nucleic-macvm")
-        #expect(cmd.contains("mkdir -p ~/.ssh"))
-        #expect(cmd.contains("chmod 700 ~/.ssh"))
-        #expect(cmd.contains("'ssh-ed25519 AAAA nucleic-macvm'"))
-        #expect(cmd.contains(">> ~/.ssh/authorized_keys"))
-        #expect(cmd.contains("chmod 600 ~/.ssh/authorized_keys"))
+    @Test func provisionBootstrapScriptIsNetworkFreeAndReportsStatus() {
+        // The host-composed bootstrap the guest runs via HID: reads the password from the share,
+        // runs the provisioner, and writes a CODE/SIP/APP/LA/TCC readback + powers off. No network.
+        let script = MacVMEngine.provisionBootstrapScript(user: "agent")
+        #expect(script.contains("touch \"$SHARE/STARTED\""))              // "running" sentinel
+        #expect(script.contains("cat \"$SHARE/password\""))               // no typed password
+        #expect(script.contains("provision-macos-guest.sh"))              // runs the provisioner
+        #expect(script.contains("agent ALL=(ALL) NOPASSWD: ALL"))         // primes sudo for the user
+        #expect(script.contains("> \"$SHARE/STATUS\""))                   // writes the readback
+        #expect(script.contains("shutdown -h now"))                       // powers off when done
+        #expect(!script.contains("ssh"))                                  // never touches SSH
     }
 
     @Test func randomPasswordIsHexAndLongEnough() {
