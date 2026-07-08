@@ -532,9 +532,7 @@ static void handle_connection(int fd) {
             if (!line[0]) { free(line); continue; }
             char *op = NULL;
             if (json_get_string(line, "op", &op) != 0) {
-                write_all(fd, "{\"ok\":false,\"error\":\"malformed request (want a JSON object with an \\\"op\\\")\"}\n", 0);
-                // (length 0 above is a mistake guard; recompute properly)
-                const char *e = "{\"ok\":false,\"error\":\"malformed request\"}\n";
+                const char *e = "{\"ok\":false,\"error\":\"malformed request (want a JSON object with an \\\"op\\\")\"}\n";
                 write_all(fd, e, strlen(e));
                 free(line);
                 continue;
