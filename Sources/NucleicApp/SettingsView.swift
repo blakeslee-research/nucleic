@@ -503,11 +503,11 @@ private struct MacVMSettingsTab: View {
                 }
                 Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
                     .disabled(!serviceEnabled || !supported)
-                Toggle("Virtualized computer use", isOn: $computerUseByDefault)
+                Toggle("Virtual computer use", isOn: $computerUseByDefault)
                     .disabled(!serviceEnabled || !supported)
                 if computerUseByDefault {
-                    Text("Lets agents see and drive the VM's screen — clicks, keys, scrolling. Runs "
-                        + "host-side: no in-guest setup, no permissions, works on any base.")
+                    Text("Uses virtual drivers to work in the background, without opening a window, "
+                        + "capturing your mouse, or locking your keyboard. Requires no additional setup.")
                         .settingsCaption()
                     LearnMoreLink(url: SupportURL.macVMComputerUse)
                     Toggle("Semantic computer use", isOn: $axAgentEnabled)
