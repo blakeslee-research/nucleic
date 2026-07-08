@@ -20,6 +20,15 @@
 # if ever necessary, e.g. `make dev BUILDSYS='--build-system native'`.
 # dev is a debug build; canary/beta/rc/stable are release-optimized.
 
+# SwiftPM/SwiftBuild bake the repo's ABSOLUTE path into .build/, but the same trunk is
+# reachable at different paths depending on where the build runs (host: /Users/…; the
+# per-session macOS VM: /Volumes/My Shared Files/…). A single shared .build/ gets poisoned
+# by whichever mount built last. scripts/lib/build-scratch.sh gives each mount its own
+# scratch tree: nothing extra on the host (default .build/), a `--scratch-path` redirect
+# onto the VM's local disk when building from the /Volumes share. See BUILD.md
+# "Cross-environment builds". Appended to every swift build/run/test below.
+SCRATCH := $(shell ./scripts/lib/build-scratch.sh)
+
 BUILDSYS :=
 
 # TailscaleKit (the embedded tsnet node behind the Tailnet sync transport) has no SwiftPM
