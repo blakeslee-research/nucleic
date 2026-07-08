@@ -290,9 +290,9 @@ ax_dump  → { role:"AXButton", title:"Build", ref:"e17", … }
 ax_press  ref=e17</code></pre>
     <p>Guidance the agent follows:</p>
     <ul>
-      <li><strong>On a macOS&nbsp;26 guest, prefer <code>ax_dump</code> + act-by-ref</strong> — pixel screenshots may be blank, and the tree keeps working.</li>
+      <li><strong>Prefer <code>ax_dump</code> + act-by-ref for robust control</strong> — acting on an element by identity is far less fragile than targeting pixels.</li>
       <li><strong>Fall back to screenshot + pixel click</strong> when a control has no accessibility action or isn't in the tree.</li>
-      <li><strong>On a macOS&nbsp;27 guest, either path works</strong> — semantic is more robust, screenshot-first is simpler.</li>
+      <li><strong>Either path works</strong> — semantic is more robust, screenshot-first is simpler.</li>
     </ul>
     <p>You don't drive any of this by hand — this is what the agent does through the tool. Enabling the semantic path just makes the reliable, by-identity actions available to it.</p>
   </section>
