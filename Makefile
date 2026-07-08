@@ -68,7 +68,7 @@ beta: $(TAILSCALE_XCFRAMEWORK)
 
 ## rc: build the release-candidate channel, release-optimized (process: nucleic-rc)
 rc: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=rc swift build -c release $(BUILDSYS) --product nucleic-rc
+	NUCLEIC_CHANNEL=rc swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic-rc
 
 ## stable: build the stable/prod channel, release-optimized (process: nucleic)
 stable: $(TAILSCALE_XCFRAMEWORK)
