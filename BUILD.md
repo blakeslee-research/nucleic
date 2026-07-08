@@ -98,7 +98,7 @@ apply it — so **on the VM, just `make dev` / `make run` / `make canary` / etc.
 If you invoke `swift` directly on the VM, pass the flag yourself:
 
 ```sh
-swift build $(scripts/lib/build-scratch.sh) --product nucleic-local
+swift build $(bash scripts/lib/build-scratch.sh) --product nucleic-local
 ```
 
 Override the location for a one-off with `NUCLEIC_SCRATCH_PATH=/some/dir`. The general
