@@ -257,14 +257,17 @@ public actor MacVMEngine {
             Task { await self?.handleGuestStopped(name) }
         }
 
-        // Discover the NAT IP from the DHCP lease file, then wait for sshd to answer. First boot of a
-        // fresh clone can take a couple of minutes (login window + launchd); reuse is quicker.
+        // Wait until the in-guest agent answers over vsock — the readiness gate. First boot of a fresh
+        // clone can take a couple of minutes (login window + launchd + the agent's LaunchAgent); reuse
+        // is quicker.
         do {
-            let ip = try await awaitGuestReady(mac: mac, user: spec.sshUser)
-            live[spec.name]?.ipAddress = ip
+            try await awaitAgentReady(name: spec.name)
+            // Best-effort NAT IP for the settings-panel display only; never gates readiness.
+            let ip = Self.leaseIP(forMAC: mac) ?? ""
+            live[spec.name]?.ipAddress = ip.isEmpty ? nil : ip
             return (spec.name, ip)
         } catch {
-            // The VM came up but never answered — tear it back down so a retry starts clean.
+            // The VM came up but the agent never answered — tear it back down so a retry starts clean.
             await instance.stop()
             live[spec.name] = nil
             syncBackgroundActivity()
