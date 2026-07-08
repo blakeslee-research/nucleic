@@ -494,6 +494,10 @@ private struct MacVMSettingsTab: View {
     @State private var pushingApps = false
     /// The outcome of the last "Copy to running VMs" push, shown beneath the button.
     @State private var appPushStatus: String?
+    /// True while an "Add to base image" injection (boot base → copy → power off) is in flight.
+    @State private var addingToBase = false
+    /// The outcome of the last "Add to base image" injection, shown beneath the button.
+    @State private var baseAddStatus: String?
 
     private var supported: Bool { store.macVMSupported }
 
