@@ -798,7 +798,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             // conflicts.) Re-arbitrating is cheap: a file this session already holds re-grants
             // instantly via the LockManager fast-path, and a contended file correctly blocks.
             let outcome = await conflictCoordinator.arbitrate(
-                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths)
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
+                toolUseID: call.toolUseID)
             switch outcome.resolution {
             case .deferred:
                 return .deny(message:
