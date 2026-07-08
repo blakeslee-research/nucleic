@@ -226,13 +226,21 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         //    from those, NOT from a `.command` flag on a keyDown. So ⌘Space must be: press ⌘
         //    (flagsChanged) → Space down/up → release ⌘, or it arrives as a bare Space.
 
-        // (virtualKey, flag) for each held modifier, in a stable press order.
+        // (virtualKey, flag) for each held modifier, in a stable press order. Each flag combines the
+        // device-INDEPENDENT mask (.maskCommand …) with the device-DEPENDENT left-key bit (NX_DEVICE*
+        // masks: LCMD 0x8, LSHIFT 0x2, LALT 0x20, LCTL 0x1). A real keypress carries both; when we hand
+        // events straight to the view (rather than posting them through the system, which would fill
+        // these in), VZVirtualMachineView needs the device bit to recognize the modifier — with only
+        // the independent mask, ⌘Space arrives as a bare Space.
+        func flag(_ mask: CGEventFlags, _ deviceBit: UInt64) -> CGEventFlags {
+            CGEventFlags(rawValue: mask.rawValue | deviceBit)
+        }
         var mods: [(UInt16, CGEventFlags)] = []
-        if s.command { mods.append((0x37, .maskCommand)) }   // kVK_Command
-        if s.shift { mods.append((0x38, .maskShift)) }       // kVK_Shift
-        if s.option { mods.append((0x3A, .maskAlternate)) }  // kVK_Option
-        if s.control { mods.append((0x3B, .maskControl)) }   // kVK_Control
-        if s.function { mods.append((0x3F, .maskSecondaryFn)) }  // kVK_Function
+        if s.command { mods.append((0x37, flag(.maskCommand, 0x8))) }    // kVK_Command  + NX_DEVICELCMD
+        if s.shift { mods.append((0x38, flag(.maskShift, 0x2))) }        // kVK_Shift    + NX_DEVICELSHIFT
+        if s.option { mods.append((0x3A, flag(.maskAlternate, 0x20))) }  // kVK_Option   + NX_DEVICELALT
+        if s.control { mods.append((0x3B, flag(.maskControl, 0x1))) }    // kVK_Control  + NX_DEVICELCTL
+        if s.function { mods.append((0x3F, .maskSecondaryFn)) }          // kVK_Function
 
         var trace: [String] = []
         var flags: CGEventFlags = []
