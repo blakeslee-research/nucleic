@@ -350,10 +350,11 @@ present.
   bounced after provisioning writes the rows. If a grant is missing at runtime the agent reports it in the
   `ping` reply (via `AXIsProcessTrusted` + the `CGPreflight*` checks) so the host can surface an actionable
   "agent present but not authorized" state rather than silently failing.
-- **Packaging:** a real signed **`.app` bundle** is mandatory-in-practice, not just tidy — on macOS 26
-  (Tahoe) ScreenCaptureKit returns error **`-3801` ("declined")** for a bare (non-bundled) executable
-  *even when its TCC row shows `auth_value=2`*, and the binary doesn't even appear in the Screen Recording
-  settings list. So: ship `NucleicVMAgent.app` with a `CFBundleIdentifier`, an `NSScreenCaptureUsageDescription`,
+- **Packaging:** a real signed **`.app` bundle** is mandatory-in-practice, not just tidy — TCC
+  mis-handles bare (non-bundled) executables for Screen Recording (they may not appear in the Screen
+  Recording settings list and can be declined even with a `auth_value=2` row), so a real bundle
+  attributed to the responsible process is the correct shape. So: ship `NucleicVMAgent.app` with a
+  `CFBundleIdentifier`, an `NSScreenCaptureUsageDescription`,
   and **hardened runtime** (`codesign --options runtime`). **Sign with a stable identity** (Developer ID, or a
   self-signed cert baked into the image) — **not ad-hoc**: TCC keys the grant to the app's *designated
   requirement* (the `csreq` blob), and an ad-hoc signature changes identity every build, so a pre-inserted
