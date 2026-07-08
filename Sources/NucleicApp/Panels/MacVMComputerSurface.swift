@@ -68,12 +68,6 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         e.window.orderOut(nil)
     }
 
-    func setKeyboardFocus(name: String, focused: Bool) async {
-        // Intentionally a no-op. Keystrokes are delivered straight to the VM view's responder
-        // (`postStroke`), so the guest receives them in the background — the surface window never needs
-        // key focus, and we never activate the app or steal the user's keyboard.
-    }
-
     func setObserverVisible(name: String, visible: Bool) async {
         guard let e = entries[name] else { return }
         let w = e.window
