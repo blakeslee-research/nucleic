@@ -311,7 +311,6 @@ extension MacVMEngine {
             baseProgress = MacVMBaseProgress(phase: phase, fraction: nil, detail: detail)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
-        await surface.setKeyboardFocus(name: name, focused: false)  // released on timeout too
         return nil
     }
 
