@@ -404,8 +404,11 @@ public actor MacVMEngine {
     public func isRunning(_ name: String) async -> Bool { live[name] != nil }
 
     /// True if the VM is running, or has a persisted clone bundle on disk (stopped but re-bootable).
+    /// OS-agnostic: a clone directory holds either a macOS or a Linux guest, so accept either shape.
     public func vmExists(_ name: String) async -> Bool {
-        live[name] != nil || instanceBundle(for: name).isComplete
+        if live[name] != nil { return true }
+        let bundle = instanceBundle(for: name)
+        return bundle.isComplete(for: .macOS) || bundle.isComplete(for: .linux)
     }
 
     /// Names of all macOS VMs currently running in this process.
