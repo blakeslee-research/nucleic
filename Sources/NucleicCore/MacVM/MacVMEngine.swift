@@ -138,9 +138,9 @@ public actor MacVMEngine {
     var builtBaseDir: URL { storageRoot.appendingPathComponent("base", isDirectory: true) }
     /// Cached restore images (`.ipsw`).
     var restoreDir: URL { storageRoot.appendingPathComponent("restore", isDirectory: true) }
-    /// Host SSH keypair whose public half is baked into the base by provisioning.
-    var sshKeyURL: URL { storageRoot.appendingPathComponent("ssh/id_ed25519") }
-    var sshPublicKeyURL: URL { sshKeyURL.appendingPathExtension("pub") }
+    /// Small persisted credentials the base build needs (currently just the generated `agent`-account
+    /// password used to prime sudo during provisioning). No SSH keys — the control plane is vsock.
+    var credentialsDir: URL { storageRoot.appendingPathComponent("credentials", isDirectory: true) }
 
     /// Per-session clone bundle for `name`.
     func instanceBundle(for name: String) -> MacVMBundle {
