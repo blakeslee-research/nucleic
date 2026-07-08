@@ -146,6 +146,13 @@ public actor MacVMManager {
         await engine.restart(name: name)
     }
 
+    /// Whether the named VM is already booted and ready (forwards to the engine; no lifecycle effect).
+    /// Lets a caller tell a cold boot — which can take a couple of minutes for a fresh clone — from a
+    /// quick reuse before calling ``ensureRunning(_:)``, e.g. to narrate the wait into the transcript.
+    public func isRunning(name: String) async -> Bool {
+        await engine.isRunning(name)
+    }
+
     /// The macOS VMs currently running this process, for the settings panel.
     public func runningVMs() async -> [MacVMEntry] {
         await engine.runningVMs()
