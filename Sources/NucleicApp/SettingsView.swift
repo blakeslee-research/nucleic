@@ -651,9 +651,6 @@ private struct MacVMSettingsTab: View {
         .formStyle(.grouped)
         .task { await poll() }
         .onAppear { reconcileBaseImageChoice() }
-        .onChange(of: basePrebuiltPath) { _, _ in reconcileCustomSelection() }
-        .onChange(of: restoreImagePath) { _, _ in reconcileCustomSelection() }
-        .onChange(of: restoreImageURL) { _, _ in reconcileCustomSelection() }
     }
 
     // MARK: - Guest-image (.ipsw) catalog
