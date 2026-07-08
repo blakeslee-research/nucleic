@@ -480,7 +480,6 @@ private struct MacVMSettingsTab: View {
     @State private var baseStatus: MacVMBaseStatus?
     @State private var buildError: String?
     @State private var building = false
-    @State private var recoveryBooting = false
     @State private var deleting = false
     /// Drives the "Delete base image" destructive confirmation dialog.
     @State private var confirmingBaseDelete = false
