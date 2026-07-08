@@ -751,16 +751,6 @@ private struct MacVMSettingsTab: View {
             }
             .disabled(!serviceEnabled || !supported)
 
-            Section("Per-session VM resources") {
-                Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
-                Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
-                Stepper("Max concurrent VMs: \(maxConcurrent)", value: $maxConcurrent, in: 1...8)
-                Text("macOS caps how many macOS guests run at once (2 on recent releases); extra "
-                    + "agents queue for a VM rather than failing.")
-                    .settingsCaption()
-            }
-            .disabled(!serviceEnabled || !supported)
-
             Section("Linux virtual machines") {
                 Toggle("Enable Linux VM service", isOn: $linuxServiceEnabled)
                     .disabled(!supported)
