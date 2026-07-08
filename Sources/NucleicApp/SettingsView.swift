@@ -531,8 +531,10 @@ private struct MacVMSettingsTab: View {
                         Text(baseProgress.label).font(.caption)
                         if let fraction = baseProgress.fraction {
                             ProgressView(value: fraction)
+                                .progressViewStyle(.linear)
                         } else {
                             ProgressView()
+                                .progressViewStyle(.linear)
                         }
                     }
                 } else {
