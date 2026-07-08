@@ -91,7 +91,7 @@ clean_icloud_dupes
 # (and vice versa). Empty on the host; a --scratch-path redirect on the /Volumes share.
 # Must be passed to BOTH the build and the --show-bin-path query so they agree. See
 # scripts/lib/build-scratch.sh and BUILD.md "Cross-environment builds".
-SCRATCH_ARGS="$("$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
+SCRATCH_ARGS="$(bash "$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
 
 echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
 NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS -c "$CONFIG" --product "$PRODUCT"
