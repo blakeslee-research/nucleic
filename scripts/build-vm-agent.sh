@@ -22,9 +22,13 @@ OUT_DIR="${1:-$PKG_DIR/dist}"
 APP="$OUT_DIR/NucleicVMAgent.app"
 IDENTITY="${NUCLEIC_VMAGENT_SIGN_IDENTITY:-}"
 
+# Per-mount scratch dir (keyed on the guest package's own path) so a build off the /Volumes
+# VM share doesn't poison the host's guest/NucleicVMAgent/.build. See scripts/lib/build-scratch.sh.
+SCRATCH_ARGS="$("$REPO_ROOT/scripts/lib/build-scratch.sh" "$PKG_DIR")"
+
 echo "▸ Building NucleicVMAgent (release) …"
-swift build --package-path "$PKG_DIR" -c release
-BIN="$(swift build --package-path "$PKG_DIR" -c release --show-bin-path)/NucleicVMAgent"
+swift build $SCRATCH_ARGS --package-path "$PKG_DIR" -c release
+BIN="$(swift build $SCRATCH_ARGS --package-path "$PKG_DIR" -c release --show-bin-path)/NucleicVMAgent"
 [ -x "$BIN" ] || { echo "✗ build produced no binary at $BIN" >&2; exit 1; }
 
 echo "▸ Assembling $APP …"
