@@ -121,8 +121,7 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
             } else if count == 0 {
                 break  // guest closed the connection without an exit frame
             } else if errno == EAGAIN || errno == EINTR {
-                lock.lock(); let done = finished; lock.unlock()
-                if done { return }
+                if lock.withLock({ finished }) { return }
                 try? await Task.sleep(nanoseconds: 15_000_000)
             } else {
                 break  // fd error
