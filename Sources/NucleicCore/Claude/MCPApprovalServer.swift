@@ -385,6 +385,10 @@ public actor MCPApprovalServer {
     /// Fully-qualified name — pre-allowed so the computer-use action reaches our handler directly
     /// (no per-action prompt). Only advertised when a handler is registered.
     public static let qualifiedMacVMComputerToolName = "mcp__nucleic__mac_vm_computer"
+    public static let macVMOperatorToolName = "mac_vm_request_operator"
+    /// Fully-qualified name — pre-allowed like `host_exec` so the operator-help request reaches our
+    /// handler directly (the handler is the sole gate). Only advertised when a handler is registered.
+    public static let qualifiedMacVMOperatorToolName = "mcp__nucleic__mac_vm_request_operator"
 
     private var listener: NWListener?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
