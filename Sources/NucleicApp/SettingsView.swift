@@ -408,7 +408,7 @@ private struct SandboxSettingsTab: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "lock.fill")
                             .foregroundStyle(.secondary)
-                        Text("Required by your Nucleic Control projects, so it stays on. Remove or "
+                        Text("Required by your Nucleic Control projects. Remove or "
                              + "convert every Control project to turn it off.")
                             .font(.caption)
                     }
@@ -450,13 +450,13 @@ private struct SandboxSettingsTab: View {
 private struct MacVMSettingsTab: View {
     @Environment(AppStore.self) private var store
     @AppStorage(MacVMSettings.serviceEnabledKey) private var serviceEnabled = false
-    @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = false
-    @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = false
+    @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = true
+    @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = true
     @AppStorage(MacVMSettings.axAgentEnabledKey) private var axAgentEnabled = false
     @AppStorage(MacVMSettings.basePrebuiltPathKey) private var basePrebuiltPath = ""
     @AppStorage(MacVMSettings.restoreImagePathKey) private var restoreImagePath = ""
     @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
-    @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = ""
+    @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = "macos27-devbeta"
     @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
     @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
     @AppStorage(MacVMSettings.maxConcurrentVMsKey)
@@ -469,6 +469,9 @@ private struct MacVMSettingsTab: View {
     @State private var buildError: String?
     @State private var building = false
     @State private var recoveryBooting = false
+    /// Whether the "Advanced" restore-source overrides are expanded. Driven open by picking the
+    /// "Custom" base-version option (or by finding a manual override already stored on appearance).
+    @State private var advancedExpanded = false
 
     private var supported: Bool { store.macVMSupported }
 
@@ -487,27 +490,27 @@ private struct MacVMSettingsTab: View {
                         + "simulators, and codesign — so parallel Mac builds never collide on the "
                         + "shared host.")
                         .settingsCaption()
-                    LearnMoreLink(url: SupportURL.macVMs)
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "internaldrive.fill").foregroundStyle(.orange)
-                        Text("Keep at least **64 GB** of free disk space before enabling — the base "
+                        Text("Keep at least 64 GB of free disk space before enabling — the base "
                             + "image, restore image, and per-session VM disks add up fast.")
                             .font(.caption)
                     }
+                    LearnMoreLink(url: SupportURL.macVMs)
                 }
                 Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
                     .disabled(!serviceEnabled || !supported)
-                Toggle("Enable computer use (screen + mouse/keyboard)", isOn: $computerUseByDefault)
+                Toggle("Virtualized computer use", isOn: $computerUseByDefault)
                     .disabled(!serviceEnabled || !supported)
                 if computerUseByDefault {
                     Text("Lets agents see and drive the VM's screen — clicks, keys, scrolling. Runs "
-                        + "**host-side**: no in-guest setup, no permissions, works on any base.")
+                        + "host-side: no in-guest setup, no permissions, works on any base.")
                         .settingsCaption()
                     LearnMoreLink(url: SupportURL.macVMComputerUse)
-                    Toggle("Semantic AX agent (advanced — by-identity control)", isOn: $axAgentEnabled)
+                    Toggle("Semantic computer use", isOn: $axAgentEnabled)
                         .disabled(!serviceEnabled || !supported)
                     if axAgentEnabled {
-                        Text("Adds the in-guest agent for **semantic** control — act on a UI element by "
+                        Text("Adds the in-guest agent for semantic control — act on a UI element by "
                             + "identity rather than screen coordinates. The required grants are written "
                             + "automatically while the base image builds; no extra setup.")
                             .settingsCaption()
@@ -537,12 +540,9 @@ private struct MacVMSettingsTab: View {
                             baseStatus?.installed == true
                                 ? "Rebuild / re-provision base image" : "Build base image",
                             systemImage: "square.and.arrow.down.on.square")
+                            .padding(.vertical, 4)
                     }
                     .disabled(!supported || building)
-                    Text("One click: downloads + installs macOS (~14 GB), creates the agent account, "
-                        + "and installs the dev toolchain (Xcode, node, python) — plus the in-guest "
-                        + "agent when computer use is on. Or point at a prebuilt bundle below.")
-                        .settingsCaption()
                     LearnMoreLink("How base-image builds work", url: SupportURL.macVMBaseImage)
                     if let baseStatus, baseStatus.installed {
                         baseStatusView(baseStatus)
@@ -551,21 +551,17 @@ private struct MacVMSettingsTab: View {
                 if let buildError {
                     Text(buildError).font(.caption).foregroundStyle(.red)
                 }
-                Picker("Guest macOS image", selection: $restoreImageChoice) {
-                    Text("Latest supported (default)").tag("")
+                Picker("Base macOS version", selection: $restoreImageChoice) {
                     ForEach(Self.ipswCatalog) { choice in
                         Text(choice.label).tag(choice.id)
                     }
+                    Text("Custom").tag("custom")
                 }
                 .onChange(of: restoreImageChoice) { _, newValue in
                     applyIPSWChoice(newValue)
                 }
-                Text("Pick a guest macOS to install, or leave on **Latest supported** for the newest "
-                    + "the host can run (a macOS N guest needs a macOS N+ host). Override with an "
-                    + "explicit path or URL under **Advanced**.")
-                    .settingsCaption()
 
-                DisclosureGroup("Advanced") {
+                DisclosureGroup("Advanced", isExpanded: $advancedExpanded) {
                     LabeledContent("Prebuilt base bundle") {
                         HStack {
                             TextField("optional path", text: $basePrebuiltPath)
@@ -611,6 +607,10 @@ private struct MacVMSettingsTab: View {
         }
         .formStyle(.grouped)
         .task { await poll() }
+        .onAppear { reconcileBaseImageChoice() }
+        .onChange(of: basePrebuiltPath) { _, _ in reconcileCustomSelection() }
+        .onChange(of: restoreImagePath) { _, _ in reconcileCustomSelection() }
+        .onChange(of: restoreImageURL) { _, _ in reconcileCustomSelection() }
     }
 
     // MARK: - Guest-image (.ipsw) catalog
@@ -639,10 +639,47 @@ private struct MacVMSettingsTab: View {
         ipswCatalog.first { $0.id == id }
     }
 
-    /// Apply a picker selection: write the chosen image's URL into the restore-image URL setting
-    /// (empty for the default entry or a not-yet-published placeholder).
+    /// Apply a picker selection. "Custom" just pops open the Advanced overrides so the user can type
+    /// a source. A concrete catalog pick owns the restore source: it clears any manual overrides and
+    /// points the URL at the chosen image (empty for a not-yet-published placeholder).
     private func applyIPSWChoice(_ id: String) {
+        if id == "custom" {
+            advancedExpanded = true
+            return
+        }
+        basePrebuiltPath = ""
+        restoreImagePath = ""
         restoreImageURL = Self.ipswChoice(for: id)?.url ?? ""
+    }
+
+    /// True when the Advanced overrides describe a source no catalog entry covers — a manual prebuilt
+    /// bundle, a local `.ipsw`, or a restore URL that isn't one of the catalog images.
+    private func hasCustomAdvancedSource() -> Bool {
+        if !basePrebuiltPath.trimmingCharacters(in: .whitespaces).isEmpty { return true }
+        if !restoreImagePath.trimmingCharacters(in: .whitespaces).isEmpty { return true }
+        let url = restoreImageURL.trimmingCharacters(in: .whitespaces)
+        guard !url.isEmpty else { return false }
+        return !Self.ipswCatalog.contains { $0.url == url }
+    }
+
+    /// Flip the picker to "Custom" whenever the Advanced fields hold an override that isn't one of the
+    /// catalog images, so the selector always reflects what will actually be installed.
+    private func reconcileCustomSelection() {
+        if hasCustomAdvancedSource() && restoreImageChoice != "custom" {
+            restoreImageChoice = "custom"
+        }
+    }
+
+    /// Resolve the picker selection on appearance: a custom override wins (and opens Advanced), an
+    /// unknown/legacy value falls back to the default image, and the chosen image's URL is kept in sync.
+    private func reconcileBaseImageChoice() {
+        if hasCustomAdvancedSource() {
+            restoreImageChoice = "custom"
+            advancedExpanded = true
+        } else {
+            if Self.ipswChoice(for: restoreImageChoice) == nil { restoreImageChoice = "macos27-devbeta" }
+            applyIPSWChoice(restoreImageChoice)
+        }
     }
 
     /// Browse for a local `.ipsw` restore image and store its path.
@@ -687,15 +724,11 @@ private struct MacVMSettingsTab: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label(
                     "The semantic AX agent isn't ready. Its grants normally apply automatically during "
-                        + "the base build; if it's still not ready, apply them manually — a one-time step:",
+                        + "the base build; if it's still not ready, apply them manually with the steps in "
+                        + "the setup guide.",
                     systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
-                Text("1. Click **Boot base in Recovery**.\n"
-                    + "2. In the VM: **Utilities ▸ Terminal**, run `csrutil disable`.\n"
-                    + "3. Reboot, then shut the VM down.\n"
-                    + "4. Click **Build base image** again to apply the permissions.")
-                    .font(.caption).foregroundStyle(.secondary)
-                LearnMoreLink("Full setup guide", url: SupportURL.macVMAXAgent)
+                LearnMoreLink("Setup guide", url: SupportURL.macVMAXAgent)
                 Button {
                     Task { await bootRecovery() }
                 } label: {

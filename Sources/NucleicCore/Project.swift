@@ -529,13 +529,13 @@ public enum MacVMSettings {
     public static let serviceEnabledKey = "nucleic.macvm.serviceEnabled"
 
     /// When on, sandboxed sessions expose `mac_vm_exec` (their own isolated macOS VM) by default.
-    /// Only meaningful while the macOS-VM service (above) is on. Off by default.
+    /// Only meaningful while the macOS-VM service (above) is on. On by default.
     public static let exposeByDefaultKey = "nucleic.macvm.exposeByDefault"
 
     /// When on, sandboxed sessions also expose `mac_vm_computer` — GUI computer-use (screenshots +
     /// mouse/keyboard) driving the VM as a Mac dev simulator. A SEPARATE opt-in from `exposeByDefault`.
     /// Capture + input run **host-side** through the guest's virtual display + virtual HID
-    /// (docs/MACOS_VM.md §12), so no in-guest permissions and no SIP are required. Off by default;
+    /// (docs/MACOS_VM.md §12), so no in-guest permissions and no SIP are required. On by default;
     /// only meaningful while the service is on.
     public static let computerUseByDefaultKey = "nucleic.macvm.computerUseByDefault"
 
@@ -594,14 +594,17 @@ public enum MacVMSettings {
     public static var serviceEnabled: Bool { defaults.bool(forKey: serviceEnabledKey) }
 
     /// Whether sandboxed sessions expose `mac_vm_exec` by default (only while the service is on).
+    /// Defaults to `true` when unset; an explicit stored `false` still wins (`object(forKey:)`
+    /// distinguishes "unset" from a stored `false`, which `bool(forKey:)` cannot).
     public static var exposeByDefault: Bool {
-        serviceEnabled && defaults.bool(forKey: exposeByDefaultKey)
+        serviceEnabled && (defaults.object(forKey: exposeByDefaultKey) as? Bool ?? true)
     }
 
     /// Whether sandboxed sessions expose `mac_vm_computer` (GUI computer-use) by default (only while
     /// the service is on). Host-side virtual IO, so any installed base can serve it — no provisioning.
+    /// Defaults to `true` when unset; an explicit stored `false` still wins.
     public static var computerUseByDefault: Bool {
-        serviceEnabled && defaults.bool(forKey: computerUseByDefaultKey)
+        serviceEnabled && (defaults.object(forKey: computerUseByDefaultKey) as? Bool ?? true)
     }
 
     /// Whether the base image installs the optional in-guest semantic AX agent (the by-identity

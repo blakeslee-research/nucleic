@@ -795,8 +795,7 @@
     -webkit-background-clip:text;background-clip:text;color:transparent;
   }
   .virt .head p{margin:0;color:var(--ink-soft);font-size:15.5px;max-width:54ch}
-  /* Two-up cards — bigger than the plain feature tiles, to read as an architectural pillar. */
-  .virt-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+  .virt-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
   @media (max-width:760px){.virt-grid{grid-template-columns:1fr}}
   .vcard{
     position:relative;border:1px solid var(--line);border-radius:16px;background:var(--panel);
@@ -810,8 +809,6 @@
   .vcard .ic{width:26px;height:26px;display:block;margin-bottom:15px}
   .vcard h3{font-size:17px;font-weight:600;letter-spacing:-.01em;margin:0 0 7px}
   .vcard p{margin:0;color:var(--ink-soft);font-size:14px;line-height:1.6}
-  .vcard code{font-family:var(--mono);font-size:.88em;color:var(--ink);background:var(--panel-2);border-radius:5px;padding:1px 5px}
-  .virt .foot-note{margin:24px 0 0;font-family:var(--mono);font-size:12px;color:var(--ink-faint);text-align:center}
 
   /* ---------- trust line (inside the access card) ---------- */
   .panel-trust{max-width:80ch;margin:22px auto 0;font-size:12.5px;color:var(--ink-soft);letter-spacing:.01em;line-height:1.6}
@@ -1514,37 +1511,30 @@
   <div class="wrap">
     <div class="head">
       <div class="kicker">Built on virtualization</div>
-      <h2>Every agent, its own <span class="em">virtual machine</span>.</h2>
-      <p>Isolation in Nucleic isn't a sandbox profile or a wrapper script — it's virtualization, all the way down. Agents run inside genuine Linux and macOS guests, booted in‑process on Apple's own Virtualization framework. Nothing shares your host's state, and nothing is left running once you quit.</p>
+      <h2>Real machines, <span class="em">summoned on demand</span>.</h2>
+      <p>When an agent needs a safe place to work, Nucleic conjures a real machine for it — a genuine computer running right on your Mac, walled off from everything else. The agent can install, run, and break whatever it likes inside, and your Mac never feels a thing. When the work is done, the machine simply disappears.</p>
     </div>
     <div class="virt-grid">
 
       <div class="vcard">
-        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
-        <h3>Native Linux sandboxes</h3>
-        <p>Each Control session runs in a lightweight Linux VM, built on Apple's Virtualization and Containerization frameworks — the same foundation as Apple's own <code>container</code> CLI. It's daemonless and in‑process: no background service to babysit, and when Nucleic quits, every sandbox is gone.</p>
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg>
+        <h3>A real place to work</h3>
+        <p>Not a flimsy wrapper — a genuine machine, with real walls around it. An agent gets room to work exactly as it would on its own computer, while your Mac stays completely untouched.</p>
       </div>
 
       <div class="vcard">
-        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--rust)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/><path d="M7.5 9.5l2 2-2 2M12 13.5h4"/></svg>
-        <h3>A whole Mac, virtualized</h3>
-        <p>Hand an agent an entire macOS guest of its own. It builds in Xcode, runs the Simulator, codesigns, even clicks through a live UI — all inside a disposable VM that never touches your host machine.</p>
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--rust)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8 20h8M12 16.5V20"/></svg>
+        <h3>A whole Mac in a window</h3>
+        <p>For work that needs a real Mac — building an app, clicking through a live interface — Nucleic hands an agent an entire macOS to itself, right there on screen for you to watch it work.</p>
       </div>
 
       <div class="vcard">
-        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--magenta)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
-        <h3>Instant, disposable clones</h3>
-        <p>Guests spin up as copy‑on‑write clones of a golden image — booting in seconds and costing almost no disk. Parallel agents each get a fresh environment; none can see or corrupt another's, and any one can be thrown away without a trace.</p>
-      </div>
-
-      <div class="vcard">
-        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="9" width="7" height="6" rx="1.5"/><rect x="14.5" y="9" width="7" height="6" rx="1.5"/><path d="M9.5 12h5"/></svg>
-        <h3>A silent control plane</h3>
-        <p>Nucleic reaches each sandbox over <code>virtio‑vsock</code>, a direct VM channel that skips the network stack entirely. No open ports, no firewall or local‑network prompts — approvals and git events ride a private host‑to‑guest link.</p>
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--magenta)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 9"/><path d="M3 21v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 15"/></svg>
+        <h3>Fresh every time, gone when done</h3>
+        <p>Machines appear the moment they're needed and vanish the moment they're not — clean on every run, with no leftover state, nothing to reset, and nothing left behind.</p>
       </div>
 
     </div>
-    <p class="foot-note">Apple&nbsp;Virtualization.framework <span class="dotsep">·</span> Containerization <span class="dotsep">·</span> virtio‑vsock <span class="dotsep">·</span> APFS copy‑on‑write clones <span class="dotsep">·</span> daemonless &amp; in‑process</p>
   </div>
 </section>
 
@@ -1563,14 +1553,14 @@
         <p>Apple&nbsp;Intelligence runs local tasks — classifying turns, summarizing tool calls, auto-triaging your idea inbox — privately, right on your Mac.</p>
       </div>
       <div class="ncard">
-        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15" r="1.3"/></svg>
-        <h3>Secured by hardware</h3>
-        <p>Device keys live in the Secure&nbsp;Enclave and Keychain — never exported. Pairing and approvals are signed by hardware only you hold.</p>
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+        <h3>Native sandboxing</h3>
+        <p>Sandboxed agents run in real, lightweight VMs — natively, with no extra daemons.</p>
       </div>
       <div class="ncard">
-        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--rust)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></svg>
-        <h3>Local‑first, always</h3>
-        <p>Your code, transcripts, and history stay on your Mac in SQLite and plain text — no cloud sync, nothing to leak, and it works fully offline.</p>
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--rust)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/><path d="M7.5 9.5l2 2-2 2M12 13.5h4"/></svg>
+        <h3>macOS orchestration</h3>
+        <p>Give an agent a whole Mac of its own. Nucleic spins up an isolated macOS VM where it clicks, types, and runs apps — never touching your host machine.</p>
       </div>
     </div>
     <p class="foot-note">macOS&nbsp;27 (public beta) on Apple&nbsp;Silicon <span class="dotsep">·</span> native iPhone remote <span class="dotsep">·</span> signed &amp; notarized</p>
