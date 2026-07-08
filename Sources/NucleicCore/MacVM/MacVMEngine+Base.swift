@@ -147,32 +147,6 @@ extension MacVMEngine {
         return mac
     }
 
-    // MARK: - Host SSH key
-
-    /// Ensure the host SSH keypair exists (generating an ed25519 pair with `ssh-keygen` on first use);
-    /// return the public key text, which provisioning bakes into the base's `agent` account so Nucleic
-    /// can log in without a password.
-    @discardableResult
-    func ensureSSHKey() throws -> String {
-        let fm = FileManager.default
-        try fm.createDirectory(
-            at: sshKeyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !fm.fileExists(atPath: sshKeyURL.path) {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-            p.arguments = ["-t", "ed25519", "-N", "", "-C", "nucleic-macvm", "-f", sshKeyURL.path]
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = pipe
-            try p.run()
-            p.waitUntilExit()
-            guard p.terminationStatus == 0 else {
-                throw MacVMError.provisionFailed("ssh-keygen exited \(p.terminationStatus)")
-            }
-        }
-        return try String(contentsOf: sshPublicKeyURL, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 }
 
 #if arch(arm64)
