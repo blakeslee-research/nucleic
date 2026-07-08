@@ -329,19 +329,28 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     /// edit's tool card instead of leaving it as a standalone row. `nil` for non-lock notes and
     /// for the re-ground / update-conflict notes (which set `lockEvent` but carry no paths).
     public let lock: NoteLock?
+    /// The edit tool call this note is *about*, when known — the id of the Edit/Write whose lock
+    /// this note records, or of the file change that drove an nvrsion land. Lets the transcript
+    /// route a subagent-caused lock/nvrsion note into that subagent's card, reusing the same
+    /// tool-call→parent map the projection already uses to nest a subagent's own edits, instead of
+    /// leaking the note into the main transcript. `nil` for a note not tied to one edit — a
+    /// turn-end lock *release* (session-level, fired after the subagent returned) or a
+    /// user-triggered git note.
+    public let toolCallID: String?
 
     public init(
         text: String, icon: String? = nil, autoshipShipped: Bool = false,
-        lockEvent: Bool = false, lock: NoteLock? = nil
+        lockEvent: Bool = false, lock: NoteLock? = nil, toolCallID: String? = nil
     ) {
         self.text = text
         self.icon = icon
         self.autoshipShipped = autoshipShipped
         self.lockEvent = lockEvent
         self.lock = lock
+        self.toolCallID = toolCallID
     }
 
-    private enum CodingKeys: String, CodingKey { case text, icon, autoshipShipped, lockEvent, lock }
+    private enum CodingKeys: String, CodingKey { case text, icon, autoshipShipped, lockEvent, lock, toolCallID }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -354,6 +363,8 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.lockEvent = try c.decodeIfPresent(Bool.self, forKey: .lockEvent) ?? false
         // Older lock notes have no structured detail; they render as plain standalone rows.
         self.lock = try c.decodeIfPresent(NoteLock.self, forKey: .lock)
+        // Notes predating owner-tagging default to untagged (route to the main transcript).
+        self.toolCallID = try c.decodeIfPresent(String.self, forKey: .toolCallID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -364,6 +375,7 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         if autoshipShipped { try c.encode(autoshipShipped, forKey: .autoshipShipped) }
         if lockEvent { try c.encode(lockEvent, forKey: .lockEvent) }
         try c.encodeIfPresent(lock, forKey: .lock)
+        try c.encodeIfPresent(toolCallID, forKey: .toolCallID)
     }
 
     /// Prefix shared by every autoship transcript note (merging/merged/conflict/failed).

@@ -119,7 +119,7 @@ struct ConflictCoordinatorTests {
 private final class StubArbiter: ConflictArbiter {
     let resolution: ConflictResolution
     init(resolution: ConflictResolution) { self.resolution = resolution }
-    func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ArbitrationOutcome {
+    func arbitrate(sessionID: SessionID, task: String, files: [String], toolUseID: String?) async -> ArbitrationOutcome {
         ArbitrationOutcome(resolution)
     }
     func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {}

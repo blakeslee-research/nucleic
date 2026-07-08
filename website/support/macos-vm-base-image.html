@@ -219,7 +219,7 @@
         <p>It installs the developer tooling — <strong>Xcode</strong>, <strong>node</strong>, and <strong>python</strong> — plus the in-guest agent if the semantic AX agent is enabled.</p>
       </li>
     </ol>
-    <p>On a macOS&nbsp;27 host with a macOS&nbsp;27 guest, this is fully unattended — you click once and come back to a finished base. On older guests, macOS <strong>Setup Assistant</strong> runs once and you complete it by hand, after which provisioning continues automatically.</p>
+    <p>On macOS&nbsp;27, this is fully unattended — you click once and come back to a finished base, with provisioning handled end to end.</p>
   </section>
 
   <section id="version">
@@ -256,8 +256,7 @@
     <h2><span class="n">05</span>Rebuilding / re-provisioning</h2>
     <p>Once a base exists, the button changes to <span class="ui">Rebuild / re-provision base image</span>. Rebuild when you've changed what the base needs to contain — most commonly:</p>
     <ul>
-      <li><strong>After you enable the semantic AX agent</strong> — a rebuild installs <code>NucleicVMAgent</code> into the base. See <a href="/support/macos-vm-ax-agent.html">setting up AX-based computer use</a>.</li>
-      <li><strong>After completing the one-time SIP step</strong> — a rebuild lets provisioning write the agent's permission grants now that SIP is off in the guest.</li>
+      <li><strong>After you enable the semantic AX agent</strong> — a rebuild installs <code>NucleicVMAgent</code> into the base and, on macOS&nbsp;27, writes its permission grants automatically. See <a href="/support/macos-vm-ax-agent.html">setting up AX-based computer use</a>.</li>
     </ul>
     <div class="callout warn"><span class="lbl">Heads up</span>Keep plenty of free disk space — <strong>at least 64&nbsp;GB</strong>. The base image, the 14&nbsp;GB restore image, and each per-session clone all add up, and a build needs room to work.</div>
   </section>

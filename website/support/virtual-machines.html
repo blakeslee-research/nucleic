@@ -208,7 +208,7 @@
       <li><strong>Apple silicon Mac.</strong> Running macOS guests requires Apple silicon — Intel Macs can't host a macOS VM.</li>
       <li><strong>Plenty of RAM.</strong> It's heavy: expect several GB of RAM per running VM, on top of a one-time base-image install.</li>
       <li><strong>Free disk space.</strong> The golden base image, its downloaded restore image, and each per-session VM disk add up fast.</li>
-      <li><strong>Host &ge; guest.</strong> The host macOS version must be greater than or equal to the guest — a macOS&nbsp;26 host can't install a macOS&nbsp;27 guest.</li>
+      <li><strong>macOS&nbsp;27 or later on host and guest.</strong> macOS&nbsp;27 is the supported host and guest version for macOS VMs.</li>
     </ul>
     <div class="callout warn"><span class="lbl">Disk space</span>Keep at least <strong>64&nbsp;GB free</strong> before enabling macOS VMs. Between the golden base image, its restore image, and every per-session VM disk, space disappears quickly — and running low can stall builds or corrupt a VM mid-run.</div>
   </section>

@@ -604,8 +604,8 @@ public enum MacVMSettings {
         serviceEnabled && defaults.bool(forKey: computerUseByDefaultKey)
     }
 
-    /// Whether the base image installs the optional in-guest semantic AX agent (the SIP-gated add-on;
-    /// see ``axAgentEnabledKey``). Only meaningful while the service is on.
+    /// Whether the base image installs the optional in-guest semantic AX agent (the by-identity
+    /// control add-on; see ``axAgentEnabledKey``). Only meaningful while the service is on.
     public static var axAgentEnabled: Bool {
         serviceEnabled && defaults.bool(forKey: axAgentEnabledKey)
     }

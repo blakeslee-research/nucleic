@@ -4,9 +4,8 @@ import Foundation
 import ScreenCaptureKit
 
 /// Pixel capture — ScreenCaptureKit in-process (§7): no `screencapture` CLI, no `launchctl asuser`,
-/// no base64-over-SSH. Needs the Screen Recording grant + an Aqua session. On a Tahoe
-/// framebuffer-bug guest this (correctly) returns blank app windows — which is exactly why AX (§6)
-/// is the primary "look" there.
+/// no base64-over-SSH. Needs the Screen Recording grant + an Aqua session. If capture comes back
+/// blank or unavailable, AX (§6) is the primary framebuffer-independent "look".
 extension ConnectionHandler {
     /// `screenshot` — capture one display (default: the first/main) and return base64 JPEG plus its
     /// pixel geometry. JPEG keeps a screenshot→act loop's payload ~10× smaller than PNG.

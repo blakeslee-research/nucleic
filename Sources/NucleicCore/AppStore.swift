@@ -1105,6 +1105,14 @@ public final class AppStore: ConflictArbiter {
     /// the check-and-set in `markShippedIfLanded` is atomic against concurrent git reports.
     private var agentMergeShippedSessions: Set<SessionID> = []
 
+    /// Per session, the id of the edit tool call that most recently arbitrated each (normalized,
+    /// repo-relative) path. `recordLockEvent` reads it to tag a lock-acquire/wait note with the
+    /// edit it brackets, so a subagent's lock notes route into its transcript card (via the
+    /// projection's tool-call→parent map) instead of the main transcript. Keyed by exactly the
+    /// `ConflictDetector.normalize`d path the `LockManager` reports back, so lookup is exact.
+    /// Bounded by the files a live session has touched; cleared wholesale in `forgetShipState`.
+    private var editToolUseByPath: [SessionID: [String: String]] = [:]
+
     public init(
         database: any SessionMetadataStore,
         worktrees: any WorktreeManaging,
@@ -2783,6 +2791,7 @@ public final class AppStore: ConflictArbiter {
         shipStatuses[id] = nil
         shippedAt[id] = nil
         agentMergeShippedSessions.remove(id)
+        editToolUseByPath[id] = nil
     }
 
     /// React to a merge-queue status change: mirror it for the UI, log a transcript note
@@ -2918,13 +2927,24 @@ public final class AppStore: ConflictArbiter {
         // fold it onto the edit's tool card it brackets (LOCKING §4) instead of leaving it as a
         // standalone row — which, anchored after the tool-use start, otherwise always renders
         // after the call. The plain text/icon remain the fallback for an unfoldable note.
+        //
+        // `waiting`/`acquired` are also tagged with the edit that acquired the lock (looked up by
+        // path), so a subagent's contention notes nest in its transcript card rather than leaking
+        // to the main transcript. `released` is left untagged: it fires at land/turn-end — after
+        // the editing subagent has returned — so it is a session-level moment, and tagging a note
+        // emitted outside its subagent's live scope would also risk the incremental projector
+        // diverging across a seal seam.
+        let owner = editToolUseByPath[sessionID]
+        func editOf(_ paths: [String]) -> String? { paths.lazy.compactMap { owner?[$0] }.first }
         switch event {
         case .waiting(let paths):
             await controller.note("Waiting for a lock on \(Self.lockPathList(paths))…", icon: "hourglass",
-                                  lockEvent: true, lock: NoteLock(state: .waiting, paths: paths))
+                                  lockEvent: true, lock: NoteLock(state: .waiting, paths: paths),
+                                  toolCallID: editOf(paths))
         case .acquired(let paths):
             await controller.note("Lock acquired on \(Self.lockPathList(paths)).", icon: "lock.fill",
-                                  lockEvent: true, lock: NoteLock(state: .acquired, paths: paths))
+                                  lockEvent: true, lock: NoteLock(state: .acquired, paths: paths),
+                                  toolCallID: editOf(paths))
         case .released(let paths):
             await controller.note("Lock released on \(Self.lockPathList(paths)).", icon: "lock.open",
                                   lockEvent: true, lock: NoteLock(state: .released, paths: paths))
@@ -2982,7 +3002,9 @@ public final class AppStore: ConflictArbiter {
     /// Acquire their locks in the session's root-tree domain — granted instantly if free, else the
     /// call parks in the queue (all-or-nothing + demotion) until every file is free, then resumes.
     /// No prompt (automatic). Fail-open on any gap so a coordination miss never blocks an agent.
-    public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ArbitrationOutcome {
+    public func arbitrate(
+        sessionID: SessionID, task: String, files: [String], toolUseID: String? = nil
+    ) async -> ArbitrationOutcome {
         guard let controller = controllers[sessionID] else { return ArbitrationOutcome(.noConflict) }
         let session = await controller.snapshot.session
         guard let domain = lockDomain(for: session) else { return ArbitrationOutcome(.noConflict) }
@@ -2999,6 +3021,14 @@ public final class AppStore: ConflictArbiter {
             .map { stripWorktreePrefix($0, session.worktreePath) }
             .map(ConflictDetector.normalize).filter { !$0.isEmpty }
         guard !candidateFiles.isEmpty else { return ArbitrationOutcome(.noConflict) }  // nothing predicted to lock yet
+
+        // Remember which edit is acquiring these paths so the lock-lifecycle notes the LockManager
+        // emits (keyed only by session + path) can be attributed back to that edit — and thus nest
+        // in the subagent's card when the edit belongs to one. Only the real edit gate carries a
+        // tool-use id; the pre-edit `check_conflict` probe passes nil and leaves the map untouched.
+        if let toolUseID, !toolUseID.isEmpty {
+            for path in candidateFiles { editToolUseByPath[sessionID, default: [:]][path] = toolUseID }
+        }
 
         let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
         if willWait {
@@ -3241,7 +3271,7 @@ public final class AppStore: ConflictArbiter {
                     // what landed (a `.noop` changed nothing, so it stays silent).
                     await controller.note(
                         "\(NoteEvent.nvrsionPrefix) landed \(rel) · \(sha.prefix(7))",
-                        icon: "checkmark.circle")
+                        icon: "checkmark.circle", toolCallID: change.toolCallID)
                 }
                 // Keep-warm (NVRSION §4): the file is landed but stays held; mark it warm so the
                 // sweep releases it once it goes idle past the project's keepWarmIdle (or at turn-end).
@@ -3250,10 +3280,10 @@ public final class AppStore: ConflictArbiter {
                 startNvrsionKeepWarmIfNeeded()
             case .rejected(let why):
                 await controller.note("\(NoteEvent.nvrsionPrefix) pre-land check rejected \(rel): \(why)",
-                                      icon: "exclamationmark.triangle")
+                                      icon: "exclamationmark.triangle", toolCallID: change.toolCallID)
             case .failed(let why):
                 await controller.note("\(NoteEvent.nvrsionPrefix) could not land \(rel): \(why)",
-                                      icon: "exclamationmark.triangle")
+                                      icon: "exclamationmark.triangle", toolCallID: change.toolCallID)
             }
         case .runFinished:
             // Turn-end: if this turn landed work, fold its contribution into the trunk's running

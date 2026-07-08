@@ -28,7 +28,7 @@ extension MacVMEngine {
     ///
     /// Routing (docs/MACOS_VM.md §12) — every path is network-free:
     ///   1. `ax_*` semantic actions → the **native in-guest agent** over vsock (needs the AX TCC
-    ///      grants, i.e. SIP). No host equivalent.
+    ///      grants, written automatically during the base build). No host equivalent.
     ///   2. all **pixel** actions → the **host-side surface** (VZVirtualMachineView framebuffer capture
     ///      + synthesized HID) when the VM has one — the default, SIP-free path. `launch_app` has no
     ///      HID analogue, so it uses the agent's vsock exec `open -a` (which needs no TCC either).
@@ -44,8 +44,8 @@ extension MacVMEngine {
                 return (
                     nil,
                     "The '\(action)' action needs the optional semantic AX agent, which this VM "
-                        + "doesn't have (enable it in Settings ▸ Virtual Machines — it needs the "
-                        + "one-time SIP step). Use screenshot + pixel actions instead."
+                        + "doesn't have (enable it in Settings ▸ Virtual Machines and rebuild the base). "
+                        + "Use screenshot + pixel actions instead."
                 )
             }
             return await performAXComputerAction(

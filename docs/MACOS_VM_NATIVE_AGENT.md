@@ -2,11 +2,12 @@
 
 > **Superseded as the default; now an optional add-on.** Since the host-side virtual-IO path landed
 > (MACOS_VM.md §12.2 — capture the guest framebuffer via `VZVirtualMachineView` + inject `NSEvent`
-> HID, all host-side with no guest TCC and **no SIP**), that is the **default** computer-use path. This
-> native agent is retained as an **opt-in** (`MacVMSettings.axAgentEnabled`, OFF by default) for its
-> two unique wins: **semantic** Accessibility control (`ax_*` — act on an element by identity) and a
-> **framebuffer-independent** channel for a macOS 26 guest where the bug (§12.6) blanks app-window
-> pixels. Only this agent still needs the guest's TCC grants (hence the one-time SIP step). The pixel
+> HID, all host-side with no guest TCC), that is the **default** computer-use path. This native agent
+> is retained as an **opt-in** (`MacVMSettings.axAgentEnabled`, OFF by default) for its enduring win:
+> **semantic**, framebuffer-independent Accessibility control (`ax_*` — read the accessibility tree,
+> act on an element by identity), which is more robust than pixel targeting and lets you inspect an
+> app's AX tree when debugging. Only this agent needs the guest's TCC grants — which the supported
+> macOS 27 one-click base build writes automatically (no manual step; MACOS_VM.md §12.5). The pixel
 > ops it also implements are now redundant with the host-side surface.
 
 A **native in-guest agent** that observes and controls a macOS guest VM through Apple's frameworks
@@ -21,11 +22,10 @@ SwiftPM package, macOS 14 floor — vsock listener, all §4 ops), the host side 
 the `VZVirtioSocketDevice` config + the ping-probe/fallback routing in `MacVMEngine+ComputerAgent`),
 the extended `mac_vm_computer` tool surface (`ax_*` actions + `ref`/`value`), the app-bundle build
 (`scripts/build-vm-agent.sh`), and provisioning Phase 7d (`scripts/provision-macos-guest.sh`). The
-empirical claims to validate on a real guest (guest-side vsock `listen`, and AX/CGEvent behaviour
-under the Tahoe framebuffer bug) are called out in §9 and §10 — until then the SSH path remains the
-proven default and the agent is strictly additive. Companion to [MACOS_VM](MACOS_VM.md) (which this
-augments) and [VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) (Nucleic's existing vsock work for the
-Linux container).
+empirical claims to validate on a real guest (guest-side vsock `listen`, and AX/CGEvent behaviour) are
+called out in §9 and §10 — until then the SSH path remains the proven default and the agent is
+strictly additive. Companion to [MACOS_VM](MACOS_VM.md) (which this augments) and
+[VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) (Nucleic's existing vsock work for the Linux container).
 
 ---
 
@@ -48,15 +48,13 @@ Three concrete wins, not just tidiness:
    `AXValue`). This is how professional macOS UI automation works, and it's dramatically more reliable
    than pixel targeting.
 
-2. **The Accessibility tree is framebuffer-independent** — the headline finding (§9). The confirmed
-   macOS 26 (Tahoe) VZ bug ([trycua/cua #912](https://github.com/trycua/cua/issues/912)) blanks the
-   *rendered framebuffer* (windows have no backing store), which kills `screencapture`,
-   ScreenCaptureKit, and VNC alike. But the AX tree is vended by AppKit from the app's *semantic* view
-   model, in-process, independent of compositing — so an AX-driven agent can still observe and drive
-   app UIs on a Tahoe guest **when screenshots come back blank**. The bug's own reporters confirm this:
-   [#870](https://github.com/trycua/cua/issues/870) notes the accessibility tree works for verifying UI
-   state and that click/type work while screenshots are blank. AX control is the workaround for the very
-   bug that pushed us toward a Sequoia guest.
+2. **The Accessibility tree is framebuffer-independent** — a robustness property of AX (§9). The AX
+   tree is vended by AppKit from the app's *semantic* view model, in-process, independent of
+   compositing and of any pixel readback — so an AX-driven agent observes and drives app UIs from the
+   app's own state rather than from a captured image. This makes control robust even when a *capture*
+   API returns nothing useful (a compositor hiccup, an off-screen or occluded window), and it's what
+   lets you inspect an app's live AX tree when debugging. It's fundamentally more reliable than
+   guessing coordinates off a screenshot.
 
 3. **vsock, not SSH.** No NAT/DHCP/lease-parsing, no SSH keys, no `launchctl asuser` gymnastics, no
    macOS incoming-connection prompts — a VM device channel handled by `Virtualization.framework`
@@ -65,9 +63,7 @@ Three concrete wins, not just tidiness:
 
 **What it does *not* solve (honesty):** TCC is still required — the agent needs **Accessibility** and
 **Screen Recording** grants (§8); an active **Aqua/GUI session** is still required (AX, SCK and CGEvent
-all need WindowServer), so auto-login and a per-user **LaunchAgent** stay; and **screenshots are still
-blank on a Tahoe framebuffer bug** (SCK can't fix a compositor defect — but AX *control* still works, so
-you drive by AX and accept blank pixels on Tahoe).
+all need WindowServer), so auto-login and a per-user **LaunchAgent** stay.
 
 ---
 
@@ -268,12 +264,12 @@ again**. A stale ref returns `kAXErrorInvalidUIElement`, which the host surfaces
 
 ## 7. Screen capture — ScreenCaptureKit
 
-For pixels (when the guest renders): `SCShareableContent.current` → `SCContentFilter` (full display or a
-specific `SCWindow`) → `SCScreenshotManager.captureImage(contentFilter:configuration:)` (macOS 14+) →
-`CGImage` → JPEG. In-process, no `screencapture` CLI, no `launchctl asuser`, no base64-over-SSH. Needs
-Screen Recording TCC + an Aqua session. On a Tahoe framebuffer-bug guest this returns blank app windows
-(SCK can't fix a compositor defect) — which is exactly why **AX (§6), not SCK, is the Tahoe workaround**,
-and why `ax_dump` should be the model's primary "look" primitive there.
+For pixels: `SCShareableContent.current` → `SCContentFilter` (full display or a specific `SCWindow`) →
+`SCScreenshotManager.captureImage(contentFilter:configuration:)` (macOS 14+) → `CGImage` → JPEG.
+In-process, no `screencapture` CLI, no `launchctl asuser`, no base64-over-SSH. Needs Screen Recording
+TCC + an Aqua session. Capture depends on the compositor rendering the window, so **AX (§6), not SCK,
+is the robust "look" primitive** whenever a control exposes a semantic identity — pixels are the
+fallback for custom-drawn UI.
 
 ---
 
@@ -284,37 +280,30 @@ When AX has no action for a target (custom-drawn UI): `CGEvent(mouseEventSource:
 virtualKey:keyDown:)` with `.flags` for keystrokes and chords; `CGEvent(scrollWheelEvent2Source:…)` for
 **real** scroll (a proper wheel event — the current cliclick path fakes scroll with arrow keys). CGEvent
 needs Accessibility TCC and the Aqua session. Note CGEvent clicks target pixel coordinates, so they lean
-on window geometry being correct (it is, even under the framebuffer bug — the window server keeps
-geometry) but are less framebuffer-independent than AX actions; prefer AX.
+on window geometry being correct but are less framebuffer-independent than AX actions; prefer AX.
 
 ---
 
-## 9. Framebuffer independence (the key finding — HIGH confidence)
+## 9. Framebuffer independence (the enduring robustness property — HIGH confidence)
 
-The Tahoe #912 bug is a **compositor / backing-store** failure: app windows *exist in the window server*
-(`CGWindowListCopyWindowInfo` returns correct bounds; `kCGWindowSharingState = 0`, ~2 KB backing) but
-aren't composited, so every *capture* API (screencapture, `CGWindowListCreateImage`, ScreenCaptureKit,
-VNC) shows them blank. It says nothing about the app's in-process state.
+The **Accessibility tree is architecturally independent of the rendered framebuffer**: AppKit vends it
+from the view's *semantic* model (roles/titles/values inferred from `NSAccessibility` conformance),
+`accessibilityFrame` is a layout-geometry computation (not a pixel readback), and
+`AXUIElementPerformAction` invokes the control's action callback **in the app process** — no rendering,
+no synthetic on-screen click required. `NSAccessibilityElement` can even back UI with *no `NSView` at
+all*, proving AX is decoupled from any drawn surface.
 
-The **Accessibility tree is architecturally independent of that**: AppKit vends it from the view's
-*semantic* model (roles/titles/values inferred from `NSAccessibility` conformance), `accessibilityFrame`
-is a layout-geometry computation (not a pixel readback), and `AXUIElementPerformAction` invokes the
-control's action callback **in the app process** — no rendering, no synthetic on-screen click required.
-`NSAccessibilityElement` can even back UI with *no `NSView` at all*, proving AX is decoupled from any
-drawn surface.
-
-**Decisive corroboration:** the bug reporters observed exactly this in the broken environment —
-[#870](https://github.com/trycua/cua/issues/870): "the accessibility tree can be used to verify UI
-state," and "click and type operations work correctly," while screenshots are blank. So AX-based
-observe+control is expected to work on a Tahoe guest where pixel capture fails.
+Consequently AX observe+control is driven by the app's own state, not by a captured image. It stays
+correct where a *capture* API is unreliable — an occluded or off-screen window, a compositor hiccup —
+because `CGWindowListCopyWindowInfo` bounds and the window server's geometry remain valid even when the
+pixels don't. That decoupling is exactly what makes semantic control more robust than pixel targeting.
 
 **Caveats (none framebuffer-related, but real):** lazy/virtualized views (table cells) may be absent
 from the tree until laid out; **non-AppKit apps** (Electron/Chromium, Java, GL/game UIs) expose poor or
 empty AX trees regardless of platform — Chromium needs `AXManualAccessibility`/`--force-renderer-
-accessibility`, Electron `app.setAccessibilitySupportEnabled(true)`; and Tahoe has known AX flakiness
-(TCC-cache staleness, `kAXErrorCannotComplete`/`kAXErrorAPIDisabled` for some toolkits) — budget retries
-and agent-restart handling. **Still verify empirically on a real Tahoe guest** — the architecture is
-confirmed, the specific behaviour under #912 is strongly inferred and field-corroborated but should be
+accessibility`, Electron `app.setAccessibilitySupportEnabled(true)`; and some toolkits return
+`kAXErrorCannotComplete`/`kAXErrorAPIDisabled` intermittently — budget retries and agent-restart
+handling. **Still verify empirically on a real guest** — the architecture is confirmed but should be
 smoke-tested.
 
 ---
@@ -333,8 +322,7 @@ smoke-tested.
   ScreenCaptureKit/CGEvent when present (cleaner, and `scroll` becomes real).
 
 Guidance to the model: *prefer `ax_dump` + act-by-ref; fall back to screenshot + pixel click when a
-control has no AX action or isn't in the tree; on a Tahoe guest, rely on `ax_dump` because screenshots
-are blank.*
+control has no AX action or isn't in the tree.*
 
 **Fallback / capability negotiation.** `MacVMEngine` tries a vsock `ping` when it needs the agent; on
 success it routes ops natively, on failure (no agent baked in, not launched, not TCC-granted, or vsock
@@ -352,19 +340,21 @@ present.
   (CGEvent input synthesis — surfaced under the "Accessibility" list but a distinct row;
   `CGPreflightPostEventAccess`/`CGRequestPostEventAccess`), and `kTCCServiceScreenCapture` (ScreenCaptureKit
   — `CGPreflight/CGRequestScreenCaptureAccess`). A proper signed **`.app` bundle** with a **native Mach-O**
-  main executable is the *correct* shape (TCC mis-handles script-based executables, and macOS 26.1+ wants a
+  main executable is the *correct* shape (TCC mis-handles script-based executables, and recent macOS wants a
   real bundle for Screen Recording, attributed to the responsible process) — an improvement over granting a
-  bare CLI. Pre-grant all three to the agent's bundle-id / code requirement via the same SIP-off direct
-  system-`TCC.db` write the provisioner already does ([MACOS_VM](MACOS_VM.md) §12.5); no other unattended
-  path exists (PPPC can't silently grant Screen Recording; `tccutil` can't grant). Note a grant is often
+  bare CLI. Pre-grant all three to the agent's bundle-id / code requirement via the same direct
+  system-`TCC.db` write the provisioner does automatically on the supported macOS 27 base build
+  ([MACOS_VM](MACOS_VM.md) §12.5); no other unattended path exists (PPPC can't silently grant Screen
+  Recording; `tccutil` can't grant). Note a grant is often
   not picked up until the process **restarts** (esp. Screen Recording), so the LaunchAgent should be
   bounced after provisioning writes the rows. If a grant is missing at runtime the agent reports it in the
   `ping` reply (via `AXIsProcessTrusted` + the `CGPreflight*` checks) so the host can surface an actionable
   "agent present but not authorized" state rather than silently failing.
-- **Packaging:** a real signed **`.app` bundle** is mandatory-in-practice, not just tidy — on macOS 26
-  (Tahoe) ScreenCaptureKit returns error **`-3801` ("declined")** for a bare (non-bundled) executable
-  *even when its TCC row shows `auth_value=2`*, and the binary doesn't even appear in the Screen Recording
-  settings list. So: ship `NucleicVMAgent.app` with a `CFBundleIdentifier`, an `NSScreenCaptureUsageDescription`,
+- **Packaging:** a real signed **`.app` bundle** is mandatory-in-practice, not just tidy — TCC
+  mis-handles bare (non-bundled) executables for Screen Recording (they may not appear in the Screen
+  Recording settings list and can be declined even with a `auth_value=2` row), so a real bundle
+  attributed to the responsible process is the correct shape. So: ship `NucleicVMAgent.app` with a
+  `CFBundleIdentifier`, an `NSScreenCaptureUsageDescription`,
   and **hardened runtime** (`codesign --options runtime`). **Sign with a stable identity** (Developer ID, or a
   self-signed cert baked into the image) — **not ad-hoc**: TCC keys the grant to the app's *designated
   requirement* (the `csreq` blob), and an ad-hoc signature changes identity every build, so a pre-inserted
@@ -377,17 +367,19 @@ present.
   `scripts/provision-macos-guest.sh` Phase 7. The TCC pre-grant rows use `client_type=0` (bundle id),
   `auth_value=2`, and the app's `csreq` blob (`codesign -d -r- … | csreq -r- -b …`) in the **system**
   `TCC.db`; reboot so `tccd` reloads.
-- **macOS 27 note:** `VZMacGuestProvisioningOptions` (27 host+guest) could later inject the account +
-  enable auto-login declaratively, trimming the manual Setup-Assistant step — orthogonal to this agent,
-  but it pairs well (both reduce base-image hand-work). See [MACOS_VM](MACOS_VM.md) §4.4.
+- **macOS 27 note:** on the supported macOS 27 host+guest, `VZMacGuestProvisioningOptions` (gated
+  `#available(macOS 27, *)`) injects the account + enables auto-login declaratively during the one-click
+  base build, and the same pass writes this agent's TCC grants — so there is no manual Setup-Assistant
+  or SIP step. See [MACOS_VM](MACOS_VM.md) §4.4.
 
 ---
 
 ## 12. Fit with the existing code (as built)
 
 - **`guest/NucleicVMAgent`** — the agent, as its own SwiftPM **package** (not a target of the main
-  one): the main package's platform floor is macOS 26, but the agent must run on a macOS 14/15
-  (Sequoia) guest, and SwiftPM has no per-target floors. Targets: `CVsock` (C shim — Swift's Darwin
+  one): the main package's platform floor is macOS 26 while the agent package keeps a lower macOS 14
+  floor, and SwiftPM has no per-target floors, so they're separate packages. Targets: `CVsock` (C shim
+  — Swift's Darwin
   overlay doesn't surface `sockaddr_vm`), `VMAgentCore` (pure wire/keymap logic, unit-tested), and
   the `NucleicVMAgent` executable (`ApplicationServices`, `ScreenCaptureKit`, `CoreGraphics`,
   `AppKit`). `scripts/build-vm-agent.sh` wraps it into the signed `.app` (+ the LaunchAgent plist).
@@ -402,7 +394,8 @@ present.
 - **`MCPApprovalServer`** — the `mac_vm_computer` schema carries the AX actions + `ref`/`value`
   fields; the AX tree returns as text content (and screenshots as image content, as before).
 - **`scripts/provision-macos-guest.sh`** — Phase 7d installs the agent app + LaunchAgent + its three
-  TCC grants (bundle-id-keyed rows), skipping gracefully when the app isn't staged or SIP is on.
+  TCC grants (bundle-id-keyed rows), written automatically during the macOS 27 base build; it skips
+  gracefully when the app isn't staged.
 - **Shipped embedded + auto-installed.** `scripts/package-app.sh` bakes the signed `NucleicVMAgent.app`
   (+ its LaunchAgent plist + the provisioner) into the host app under `Contents/Resources/macvm/`
   (signed inside-out, so its designated requirement is stable across builds — the TCC rows key on it).
@@ -426,9 +419,8 @@ present.
    model guidance. This is where the semantic + framebuffer-independent wins land.
 4. ✅ **Provisioning + base image** — the agent, LaunchAgent, and TCC grants in
    `provision-macos-guest.sh` Phase 7d (agent app staged from `scripts/build-vm-agent.sh` output).
-5. ⬜ **Validate on a real guest** — smoke-test the vsock round-trip (§3.2), then confirm on Tahoe that
-   AX observe+control works with blank screenshots (§9); if so, Tahoe becomes viable for computer-use
-   *via AX*, relaxing the Sequoia-only recommendation for the control path.
+5. ⬜ **Validate on a real guest** — smoke-test the vsock round-trip (§3.2), then confirm AX
+   observe+control works on a macOS 27 guest (§9).
 
 ---
 
@@ -436,11 +428,10 @@ present.
 
 - **Guest-side vsock `listen()` on a macOS guest** + host `connect(toPort:)` — strongly inferred, not
   single-doc-confirmed (§3.2). Smoke-test; reverse topology is the fallback.
-- **AX + CGEvent under the Tahoe framebuffer bug** — architecture confirmed and field-corroborated (§9),
-  but validate on the target build.
+- **AX + CGEvent behaviour** on a real macOS 27 guest — architecture confirmed (§9), but validate on
+  the target build.
 - **AX ref lifetime / staleness** policy — dump-then-act TTL vs. re-resolving handles.
-- **`SCScreenshotManager` availability** across guest versions (macOS 14+) and behaviour on the blank-frame
-  guest.
+- **`SCScreenshotManager` availability** (macOS 14+) and behaviour on the target guest.
 - **Non-AppKit app coverage** (Electron/Chromium/Java) — may need per-app AX-enable toggles; document the
   gaps.
 
@@ -449,10 +440,8 @@ present.
 ## 15. Cross-references
 
 - [MACOS_VM](MACOS_VM.md) — the macOS-VM subsystem this augments (§12 computer-use, §4.4 guest versions,
-  §12.5 TCC/SIP reality, §12.6 the Tahoe framebuffer bug).
+  §12.5 TCC reality).
 - [VSOCK_CONTROL_PLANE](VSOCK_CONTROL_PLANE.md) — Nucleic's existing vsock control plane for the Linux
   container (the pattern this reuses for the macOS VM).
 - Apple: `VZVirtioSocketDevice` / `VZVirtioSocketConnection` / `VZVirtioSocketDeviceConfiguration`;
   `AXUIElement` (ApplicationServices/HIServices); `ScreenCaptureKit` (`SCScreenshotManager`); `CGEvent`.
-- [trycua/cua #912](https://github.com/trycua/cua/issues/912) & [#870](https://github.com/trycua/cua/issues/870)
-  — the Tahoe framebuffer bug and the field observation that AX still works when capture is blank.

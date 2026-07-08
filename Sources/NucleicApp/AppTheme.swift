@@ -13,7 +13,7 @@ enum AppTheme {
     /// A distinctly different panel for the sidebar so it reads as a separate column.
     static let sidebar = dynamic(
         light: NSColor(srgbRed: 0.92, green: 0.925, blue: 0.94, alpha: 1),
-        dark: NSColor(srgbRed: 0.085, green: 0.09, blue: 0.105, alpha: 1))
+        dark: NSColor(srgbRed: 0.06, green: 0.065, blue: 0.075, alpha: 1))
     /// A lifted surface for cards/rows so they separate cleanly from the background.
     static let surface = dynamic(
         light: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),

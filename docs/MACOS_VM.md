@@ -235,13 +235,12 @@ order (`resolveRestoreImage`):
 
 **The hard constraint: host ≥ guest.** A macOS *N* guest requires a macOS *N*-or-newer **host** — the
 set of runnable guests is gated by the host's installed `Virtualization` framework
-(`VZMacHardwareModel.isSupported`). So:
+(`VZMacHardwareModel.isSupported`). Because the only supported guest is **macOS 27**, that makes
+**macOS 27 the minimum and only supported host**:
 
 | Host | Guests it can install/run | macOS 27 guest? |
 | --- | --- | --- |
-| macOS ≤ 25 | up to the host's own version | no |
-| macOS 26 | 12 … 26 | **no** — a 26 host can't install 27 (a guest can't be newer than the host; Apple has also confirmed a specific 26.6↔27-IPSW `VZMacOSInstaller` incompatibility) |
-| **macOS 27** | 12 … **27** | **yes** — the minimum host for a 27 guest |
+| **macOS 27** | **27** (the supported guest) | **yes** — the minimum host for a 27 guest |
 
 `latestSupported` is host-capped and always network-fetched, so on a macOS 27 host it returns a 27
 image and the filename-keyed cache picks it up automatically. When the host is too old for a requested
@@ -273,16 +272,17 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 >    can't help until the agent exists.
 > 3. **Provision over VirtioFS** — the bootstrap primes passwordless sudo and runs
 >    `scripts/provision-macos-guest.sh` (dev toolchain + the embedded `NucleicVMAgent.app` + its
->    LaunchAgent +, when SIP is off, the AX TCC grants), writes a `STATUS` readback to the share, and
+>    LaunchAgent + the AX TCC grants for the optional semantic agent, written automatically), writes a
+>    `STATUS` readback to the share, and
 >    powers off. The host **polls the `STATUS` file** (also its proof the desktop came up), then awaits
 >    shutdown — no host↔guest network, ever.
 >
 > The native agent is now installed on **every** base (it is the sole exec + computer-use channel), so
 > `mac_vm_exec` and computer use both ride vsock. Best-effort: any failure publishes the installed base
 > anyway. **Reentrant**: on an already-installed base it re-runs only provisioning (a normal boot, no
-> declarative options) — which is how the one-time SIP step (§12.5) completes: disable SIP once in
-> Recovery, click Build again, and the agent's AX grants land. `bundle.json` carries `MacVMBaseStatus`
-> (`accountProvisioned`, `provisioned`, `agentInstalled`, `sipDisabled`, `axAgentReady`).
+> declarative options), so clicking Build again is safe and idempotent. `bundle.json` carries
+> `MacVMBaseStatus` (`accountProvisioned`, `provisioned`, `agentInstalled`, `sipDisabled`,
+> `axAgentReady`).
 
 ---
 
@@ -568,93 +568,39 @@ the **optional in-guest AX agent** (§12.5), both of which run inside the guest.
    Accessibility (`kTCCServiceAccessibility`) for `/usr/local/bin/cliclick`, written into the system
    TCC.db.
 
-### 12.5 The TCC / SIP reality (honest) — only for the optional AX agent
+### 12.5 The TCC reality (honest) — only for the optional AX agent
 
 **This section no longer applies to default computer use.** Host-side virtual IO (§12.2) needs no
-guest TCC, so **SIP stays on** for the normal computer-use experience. TCC/SIP matters only when you
-opt into the **semantic AX agent** (`MacVMSettings.axAgentEnabled`) — the in-guest `NucleicVMAgent`
-that adds Accessibility control and drives app windows on a macOS 26 guest where the framebuffer bug
-blanks them in pixel screenshots (§12.6). That agent reads/drives the guest with Apple's frameworks
-*inside* the VM, so it needs the guest's TCC grants, and pre-granting them unattended is the sharp
-edge with no clean path:
+guest TCC at all. TCC matters only when you opt into the **semantic AX agent**
+(`MacVMSettings.axAgentEnabled`) — the in-guest `NucleicVMAgent` that adds Accessibility control by
+reading/driving the guest with Apple's frameworks *inside* the VM, so it needs the guest's TCC grants.
 
-- The grants live in the **system** db `/Library/Application Support/com.apple.TCC/TCC.db`, which SIP
-  protects from writes.
-- `tccutil` can only **reset**, never **add**, a grant. A **PPPC/MDM** profile can pre-approve
-  Accessibility but can **never silently grant Screen Recording** — Apple forces a manual user click
-  for `kTCCServiceScreenCapture`.
-- So the **only** unattended path is **SIP disabled in the guest**, then a direct `sqlite3` INSERT
-  into the system TCC.db (named-column, `client_type=1` path-scoped, `auth_value=2` allowed), followed
-  by `killall tccd`. Provisioning does exactly this — but detects SIP state and **skips gracefully**
-  when SIP is on rather than failing.
-- **`csrutil disable` is a one-time MANUAL step**: it must run from **recoveryOS**, which has no SSH
-  and no scripting hook, so a human boots the base VM into recoveryOS once, runs `csrutil disable`,
-  and re-runs the provisioner. There is no way around this on stock macOS. Nucleic makes it as easy as
-  it can: **Settings ▸ Virtual Machines** shows a **Boot base in Recovery** button
-  (`MacVMRecoveryWindowController`, `VZMacOSVirtualMachineStartOptions.startUpFromMacOSRecovery`) that
-  opens the base in an interactive window — the operator runs `csrutil disable`, reboots, shuts down,
-  and clicks **Build base image** again; the reentrant provisioning pass (§4.4) then writes the TCC
-  grants over SSH. Everything **except** this SIP toggle is automated by the button.
+On the supported **macOS 27** flow this is fully automated: the one-click declarative base build
+(`MacVMEngine+Provision27.swift`) writes the AX permission grants **automatically** during
+provisioning — **no manual SIP toggle, no `csrutil`, no recoveryOS pass**. The grants live in the
+**system** db `/Library/Application Support/com.apple.TCC/TCC.db`; provisioning writes them
+(named-column, `auth_value=2` allowed) and bounces `tccd`, then records `axAgentReady` in
+`bundle.json`'s `MacVMBaseStatus` (`accountProvisioned`, `provisioned`, `agentInstalled`,
+`sipDisabled`, `axAgentReady`).
 
-If screenshots come back black or clicks no-op on a live base, check (in the guest) that SIP is
-disabled (`csrutil status`), the TCC rows exist and are allowed
-(`sudo sqlite3 "…/TCC.db" "SELECT service,client,auth_value FROM access;"`), and `agent` is
+If AX ops fail on a live base, check (in the guest) that the TCC rows exist and are allowed
+(`sudo sqlite3 "…/TCC.db" "SELECT service,client,auth_value FROM access;"`) and that `agent` is
 auto-logged-in (an Aqua session, not the login window).
-
-### 12.6 ⚠ macOS 26 (Tahoe) framebuffer bug — use a Sequoia base for app debugging
-
-There is a **confirmed open Virtualization bug on macOS 26 (Tahoe)** guests
-([trycua/cua #912](https://github.com/trycua/cua/issues/912)): guest **app windows do not render into
-the framebuffer**. Screenshots show the **desktop and Dock**, but application windows come back
-**blank** — which specifically defeats the app-debugging use case (you can launch an app but can't see
-or drive its UI). This is a guest-side rendering defect, not a Nucleic issue, and there is no known
-workaround on Tahoe.
-
-**Status by guest version:** **macOS 26 (Tahoe) — broken** (app windows uncapturable). **macOS 15
-(Sequoia) — safe** (the bug is Tahoe-specific). **macOS 27 — unverified**: no source yet confirms
-whether 27 fixes it, and 27 introduces a *separate* reported display-resize regression
-(`automaticallyReconfiguresDisplay` ignored), so **test #912 on a real 27 guest before relying on it**.
-
-**Recommendation:** the path to computer-use on the **latest guests (26/27)** is the **native
-in-guest agent** ([MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md), now implemented): its
-Accessibility-tree observe+control is framebuffer-independent, so `ax_dump` + `ax_press`/… keep
-working on a Tahoe guest even while screenshots are blank — bake `NucleicVMAgent.app` into the base
-(provisioning Phase 7d) and drive by AX. Pinning a **macOS 15 (Sequoia)** restore image
-(`MacVMSettings.restoreImagePath` / `restoreImageURL` — §4.4) remains the fallback when you need
-*pixel* capture of app windows or a base without the agent. Re-evaluate 27's framebuffer behaviour
-once tested (§12.6 status above). Headless `mac_vm_exec` work is unaffected by the bug — it needs no
-framebuffer — so any guest version (incl. 26 and, on a 27 host, 27) is fine there.
-
-Also note a macOS 26.1+ TCC change: Screen Recording is evaluated against the *responsible* process and
-increasingly expects a real **app bundle**, so a bare CLI wrapped/exec'd through another binary may not
-inherit the grant. Nucleic runs `screencapture` directly under `launchctl asuser` (so *it* is the
-responsible process), which is the supported shape — but keep this in mind if you customize the path.
-
-> **The native in-guest agent (now built).** The SSH + `screencapture`/`cliclick` path here is the
-> fallback; the preferred path is the native, signed in-guest agent reached over **vsock**
-> (`guest/NucleicVMAgent`, host client in `MacVMAgentClient`) that drives the guest through the
-> **Accessibility API** (semantic control — act on a control by identity) + **ScreenCaptureKit** +
-> **CGEvent**, engaged automatically when its vsock `ping` answers. Crucially, the Accessibility tree
-> is **framebuffer-independent**, so AX observe+control keeps working on a Tahoe guest *even when
-> screenshots are blank* — the real fix for this §12.6 bug, and what makes the **latest guests
-> (26/27) first-class for computer-use**. Real-guest validation is still owed. See
-> [MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md).
 
 ---
 
 ## 13. Limitations & future work
 
-1. **Base build/provisioning is one-click on macOS 27; SIP is never needed for the default path.** On a
-   **macOS 27 host + 27 guest**, **Build base image** does the whole thing hands-off: install,
-   declarative account (`VZMacGuestProvisioningOptions`, §4.4), and toolchain provisioning over SSH
-   (`MacVMEngine+Provision.swift`). **Computer use needs no SIP** — it runs host-side (§12.2). The only
-   thing that still wants `csrutil disable` is the **optional** semantic AX agent (§12.5), guided by the
-   **Boot base in Recovery** button. On a **≤26 guest**, Setup Assistant still needs a human once
-   (§4.2); after the account exists the same SSH provisioning pass applies. 🟡
+1. **Base build/provisioning is one-click on macOS 27.** On a **macOS 27 host + 27 guest**, **Build
+   base image** does the whole thing hands-off: install, declarative account
+   (`VZMacGuestProvisioningOptions`, §4.4), toolchain provisioning, and — for the optional semantic AX
+   agent — its TCC grants (`MacVMEngine+Provision.swift` / `MacVMEngine+Provision27.swift`), all with
+   no manual SIP/recovery step. Default computer use runs host-side and needs no guest grants at all
+   (§12.2). 🟢
 2. **~14 GB restore-image download** on first build unless a local `.ipsw` is supplied. One-time, but
    heavy. 🟡
 3. **The 2-concurrent-macOS-guest OS cap** (§10.1) is enforced from a configured default; the exact
-   ceiling on **macOS 26** needs verification, and the flag should track it if a future OS lifts it. 🟡
+   ceiling on **macOS 27** needs verification, and the flag should track it if a future OS lifts it. 🟡
 4. **CPU% resource sampling is unavailable.** The framework exposes no CPU metric for Mac guests, so
    `MacVMResourceSample.cpuPercent` is reported as `0`; memory total is the configured ceiling and
    `used` is left at `0` (a future revision could SSH `vm_stat` for a real reading). 🟡
@@ -677,20 +623,9 @@ responsible process), which is the supported shape — but keep this in mind if 
    dominant Xcode case is VM-local. Mitigation if it bites: redirect SwiftPM's `--scratch-path` to a
    VM-local dir, or route `mac_vm_exec` through the existing host-command concurrency gate
    ([HOST_EXEC_CONCURRENCY](HOST_EXEC_CONCURRENCY.md)) for shared-trunk sessions. 🟡
-8. **Computer use needs a one-time manual `csrutil disable`.** The unattended TCC pre-grant for Screen
-   Recording + Accessibility (§12.4–12.5) requires SIP off, and `csrutil disable` can only run from
-   recoveryOS, which has no SSH — so it's a human step, once, per base. Provisioning detects SIP and
-   skips the grant gracefully when it's on, but computer use won't work until it's done. 🟡
-9. **macOS 26 (Tahoe) guest app windows don't render into the framebuffer** — a confirmed open
-   Virtualization bug ([trycua/cua #912](https://github.com/trycua/cua/issues/912)): screenshots show
-   the desktop/Dock but **blank app windows**, defeating *pixel-based* app debugging specifically.
-   Mitigation: the native agent's **AX-semantic path** observes and drives app UIs without the
-   framebuffer ([MACOS_VM_NATIVE_AGENT](MACOS_VM_NATIVE_AGENT.md) §9 — pending real-guest
-   validation); a **macOS 15 (Sequoia)** `.ipsw` (`restoreImagePath`, §9, §12.6) is the fallback when
-   pixel capture of app windows is required. Headless `mac_vm_exec` is unaffected. 🟡
-10. **`scroll` is approximated with arrow keys on the SSH fallback path** (§12.1). With the native
-    agent present, `scroll` is a real CGEvent wheel event; without it, scrolling is coarse and
-    content-dependent (works for lists and text views, less so for canvases). 🟡
+8. **`scroll` is approximated with arrow keys on the SSH fallback path** (§12.1). With the native
+   agent present, `scroll` is a real CGEvent wheel event; without it, scrolling is coarse and
+   content-dependent (works for lists and text views, less so for canvases). 🟡
 
 ---
 
