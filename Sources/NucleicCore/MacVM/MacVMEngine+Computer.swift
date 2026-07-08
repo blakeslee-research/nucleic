@@ -226,11 +226,10 @@ extension MacVMEngine {
         return (
             nil,
             "The action ran, but no screenshot came back (empty or too large). The guest may be "
-                + "missing Screen Recording permission (TCC), the display may not be ready yet, or — on "
-                + "a macOS 26/27 guest — the known VZ framebuffer bug may be blanking app windows. On "
-                + "such guests use the semantic `ax_dump` + `ax_*` actions instead (they read and drive "
-                + "the UI without pixels, via the VM's native agent); a macOS 15 base image is the "
-                + "fallback only when that agent isn't installed (see docs/MACOS_VM_NATIVE_AGENT.md).")
+                + "missing Screen Recording permission (TCC), or the display may not be ready yet. If "
+                + "screenshots stay blank or unavailable, use the semantic `ax_dump` + `ax_*` actions "
+                + "instead (they read and drive the UI without pixels, via the VM's native agent; see "
+                + "docs/MACOS_VM_NATIVE_AGENT.md).")
     }
 
     func screenSummary(for action: String) -> String {
