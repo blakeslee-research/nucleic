@@ -237,6 +237,10 @@ struct RootView: View {
         // Keep the on-device-model activity light live the whole time the window is up,
         // so the toolbar reflects soft-AI work running in any session, not just the open one.
         .task { await afmActivity.run() }
+        // Keep the "Always open VM guest display" watcher live for the whole window: it surfaces a
+        // floating guest-screen window for every running macOS VM (and closes them as VMs stop),
+        // independent of which chat is open — so it works from Home, a project, or with no chat at all.
+        .task { await watchGuestDisplays() }
         .toolbarBackground(.visible, for: .windowToolbar)
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
