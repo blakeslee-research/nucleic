@@ -584,7 +584,7 @@ private struct MacVMSettingsTab: View {
                             .textFieldStyle(.roundedBorder)
                     }
                     Text("A local path or URL takes precedence over the picker above. Leave all empty to "
-                        + "install the newest macOS the host can run. See docs/MACOS_VM.md.")
+                        + "install the newest macOS the host can run.")
                         .settingsCaption()
                 }
             }
