@@ -649,8 +649,9 @@ private struct MacVMSettingsTab: View {
             Section("Included apps") {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Drag in — or browse for — “.app” bundles to bake into the base image's "
-                        + "Applications folder, so every session VM has them. They're copied in when "
-                        + "you build or re-provision the base image above.")
+                        + "Applications folder, so every session VM has them. They're included when you "
+                        + "build the base — or add them to an existing base (or running VMs) with the "
+                        + "buttons below, no full rebuild needed.")
                         .settingsCaption()
 
                     if bundledApps.isEmpty {
