@@ -1083,6 +1083,14 @@ public final class AppStore: ConflictArbiter {
     private var controlUsageSample: ContainerResourceSample?
     private var controlUsageProbe: Task<Void, Never>?
 
+    /// Last-known resource samples for the Control panel's per-session macOS-VM meters, keyed by VM
+    /// name and refreshed *off* the snapshot's critical path — same rationale as `controlUsageSample`:
+    /// the probe SSHes into the guest (a two-sample `top` sleeps ~1 s), so `controlSnapshot` serves the
+    /// cached reading and a background task keeps it fresh. `macVMUsageProbes` is the per-name
+    /// single-flight guard, and both are pruned to the currently-running set each snapshot.
+    private var macVMUsageSamples: [String: MacVMResourceSample] = [:]
+    private var macVMUsageProbes: Set<String> = []
+
     /// The shared sandbox container's in-flight first-run download (kernel / runtime / image pull +
     /// unpack), or `nil` when nothing is downloading — the steady state once everything is cached.
     /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
