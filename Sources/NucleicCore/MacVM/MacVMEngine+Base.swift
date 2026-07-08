@@ -105,6 +105,25 @@ extension MacVMEngine {
     /// Release the base after a Recovery window closes (its VM powered off), re-allowing builds/clones.
     public func endBaseRecovery() { baseRecoveryActive = false }
 
+    /// Delete the engine-built golden base so the next ``buildBaseImage`` reinstalls macOS **from
+    /// scratch** (the full install path, not the reentrant re-provision). Removes the base bundle and,
+    /// when `includingRestoreImages` is set, the cached `.ipsw` too — so the restore image is also
+    /// re-downloaded. Refuses while the base is busy (a build in flight or a Recovery window open), so
+    /// it can't yank the disk out from under a running install. A configured *prebuilt* base is left
+    /// untouched (Nucleic didn't create it); this only clears `builtBaseDir`.
+    public func deleteBaseImage(includingRestoreImages: Bool) throws {
+        guard !baseIsBusy else {
+            throw MacVMError.baseBusy(
+                baseBuilding
+                    ? "a base image build is in progress — wait for it to finish, then delete."
+                    : "the base is open in a Recovery window — close it first.")
+        }
+        let fm = FileManager.default
+        try? fm.removeItem(at: builtBaseDir)
+        if includingRestoreImages { try? fm.removeItem(at: restoreDir) }
+        baseProgress = nil
+    }
+
     /// Read the base's provisioning status from `bundle.json` (all-false when absent/unreadable).
     func readBaseStatus(_ bundle: MacVMBundle) -> MacVMBaseStatus {
         guard let data = try? Data(contentsOf: bundle.metadataURL),
