@@ -201,15 +201,17 @@ extension MacVMEngine {
         let magic = try handle.read(upToCount: 2) ?? Data()
         try? handle.close()
         if magic == Data([0x1F, 0x8B]) {
+            guard fm.createFile(atPath: dest.path, contents: nil) else {
+                throw MacVMError.kernelMissing("could not create \(dest.lastPathComponent)")
+            }
+            let out = try FileHandle(forWritingTo: dest)
+            defer { try? out.close() }
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/gunzip")
             proc.arguments = ["-c", src.path]
-            let out = try FileHandle(forWritingTo: fm.createFile(atPath: dest.path, contents: nil)
-                ? dest : dest)
             proc.standardOutput = out
             try proc.run()
             proc.waitUntilExit()
-            try? out.close()
             guard proc.terminationStatus == 0 else {
                 throw MacVMError.kernelMissing("could not gunzip the kernel image")
             }
