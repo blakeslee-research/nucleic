@@ -68,6 +68,9 @@ struct PaneledChatView: View {
         // selection when the chat changes so the Editor never shows another
         // worktree's file.
         .onChange(of: session?.id) { _, _ in fileSelection.clear() }
+        // With "Always open VM guest display" on, surface the guest-screen monitor as soon as the
+        // open chat has a booted macOS VM — regardless of how the VM was launched.
+        .task(id: session?.id) { await watchGuestDisplay() }
         .alert("Save Layout", isPresented: $savingLayout) {
             TextField("Layout name", text: $layoutNameDraft)
             Button("Cancel", role: .cancel) {}
@@ -174,6 +177,25 @@ struct PaneledChatView: View {
         EdgeRail(slot: slot, thickness: railThickness,
                  onAdd: { panels.add($0, to: slot) },
                  onDrop: { panels.drop($0, into: slot) })
+    }
+
+    // MARK: - Guest display
+
+    /// While a chat is open, watch its macOS VM and — when the user has enabled "Always open VM guest
+    /// display" — reveal the VM monitor as soon as the guest boots, whatever launched it (`mac_vm_exec`,
+    /// `mac_vm_computer`, or provisioning). `revealVMMonitor()` is idempotent (a no-op once a monitor is
+    /// placed, and the panel re-roots onto the open chat), so polling and re-revealing is safe; the loop
+    /// re-reads the setting each tick so flipping it on takes effect without reopening the chat.
+    private func watchGuestDisplay() async {
+        guard store.macVMSupported, let session else { return }
+        let vmName = MacVMManager.vmName(for: session.id)
+        while !Task.isCancelled {
+            if MacVMSettings.alwaysOpenGuestDisplay,
+                await store.runningMacVMs().contains(where: { $0.name == vmName }) {
+                panels.revealVMMonitor()
+            }
+            try? await Task.sleep(for: .seconds(2))
+        }
     }
 
     // MARK: - Sizing
