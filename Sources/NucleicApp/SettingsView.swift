@@ -559,10 +559,9 @@ private struct MacVMSettingsTab: View {
                 .onChange(of: restoreImageChoice) { _, newValue in
                     applyIPSWChoice(newValue)
                 }
-                Text("Pick a guest macOS to install, or leave on **Latest supported** for the newest the "
-                    + "host can run (a macOS N guest needs a macOS N+ host). Entries whose image isn't "
-                    + "published yet fall back to the latest until their `.ipsw` ships. Override with an "
-                    + "explicit path or URL under **Advanced**. See docs/MACOS_VM.md.")
+                Text("Pick a guest macOS to install, or leave on **Latest supported** for the newest "
+                    + "the host can run (a macOS N guest needs a macOS N+ host). Override with an "
+                    + "explicit path or URL under **Advanced**.")
                     .settingsCaption()
 
                 DisclosureGroup("Advanced") {
