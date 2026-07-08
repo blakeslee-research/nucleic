@@ -554,6 +554,20 @@ public actor MacVMEngine {
         name: String, workdir: String?, env: [String: String], remoteBody: String
     ) async throws -> any ProcessHandle {
         #if arch(arm64)
+        return try await openExecChannel(name: name, workdir: workdir, env: env, remoteBody: remoteBody)
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
+
+    #if arch(arm64)
+    /// Open a dedicated vsock exec channel to the named guest and dispatch `remoteBody` (wrapped with
+    /// env/workdir by ``remoteScript``). Returns the concrete ``MacVMExecChannel`` so bulk callers can
+    /// stream binary stdin (``MacVMExecChannel/writeStdinRaw(_:deadline:)``); ``execHandle`` erases it
+    /// to `any ProcessHandle` for the ordinary exec path.
+    func openExecChannel(
+        name: String, workdir: String?, env: [String: String], remoteBody: String
+    ) async throws -> MacVMExecChannel {
         guard let entry = live[name] else { throw MacVMError.notRunning(name) }
         let script = Self.remoteScript(workdir: workdir, env: env, body: remoteBody)
         let instance = entry.instance
@@ -567,10 +581,8 @@ public actor MacVMEngine {
                 "could not open an exec channel to \"\(name)\": \(error)")
         }
         return MacVMExecChannel(connection: box, command: script)
-        #else
-        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
-        #endif
     }
+    #endif
 
     /// Compose the remote shell script: export the extra env, `cd` into the working directory, then
     /// run the body. The guest's toolchain PATH is made available to non-login shells by provisioning
