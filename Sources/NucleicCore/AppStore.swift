@@ -2791,6 +2791,7 @@ public final class AppStore: ConflictArbiter {
         shipStatuses[id] = nil
         shippedAt[id] = nil
         agentMergeShippedSessions.remove(id)
+        editToolUseByPath[id] = nil
     }
 
     /// React to a merge-queue status change: mirror it for the UI, log a transcript note
