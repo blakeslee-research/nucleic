@@ -227,7 +227,7 @@ public actor MacVMEngine {
         let config: VZVirtualMachineConfiguration
         do {
             config = try Self.makeConfiguration(
-                bundle: bundle, cpus: spec.cpus, memoryGiB: spec.memoryGiB, mac: mac,
+                bundle: bundle, os: spec.os, cpus: spec.cpus, memoryGiB: spec.memoryGiB, mac: mac,
                 mounts: spec.mounts)
         } catch {
             throw MacVMError.startFailed("configuration: \(error)")
