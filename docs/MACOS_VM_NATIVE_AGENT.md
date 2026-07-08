@@ -322,8 +322,7 @@ smoke-tested.
   ScreenCaptureKit/CGEvent when present (cleaner, and `scroll` becomes real).
 
 Guidance to the model: *prefer `ax_dump` + act-by-ref; fall back to screenshot + pixel click when a
-control has no AX action or isn't in the tree; on a Tahoe guest, rely on `ax_dump` because screenshots
-are blank.*
+control has no AX action or isn't in the tree.*
 
 **Fallback / capability negotiation.** `MacVMEngine` tries a vsock `ping` when it needs the agent; on
 success it routes ops natively, on failure (no agent baked in, not launched, not TCC-granted, or vsock
