@@ -6,9 +6,10 @@ import Virtualization
 /// In-process **macOS-guest VM runtime** built directly on Apple's `Virtualization` framework — the
 /// Mac-native counterpart to ``ContainerEngine``. Where the container engine boots Linux guests via
 /// the `containerization` framework, this actor boots real macOS guests: it owns a golden **base
-/// bundle** (a provisioned macOS install with the dev toolchain + an SSH-reachable `agent` account),
+/// bundle** (a provisioned macOS install with the dev toolchain + the native in-guest `agent`),
 /// clones it copy-on-write per session, boots each clone on its own serial `VZVirtualMachine` queue,
-/// and `exec`s commands inside over SSH so an agent can build/test Mac targets in isolation.
+/// and `exec`s commands inside **over vsock** (the native agent's streaming exec) so an agent can
+/// build/test Mac targets in isolation — no SSH, no NAT, no network in the host↔guest control plane.
 ///
 /// **Daemonless ⇒ ephemeral**, exactly like the container engine: no VM survives the app process, so
 /// the `live` registry starts empty each launch and `reconcile` is on-disk GC. The per-session clone
