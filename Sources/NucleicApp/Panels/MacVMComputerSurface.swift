@@ -69,22 +69,9 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     }
 
     func setKeyboardFocus(name: String, focused: Bool) async {
-        guard let e = entries[name] else { return }
-        if focused {
-            // VZVirtualMachineView forwards keys to the guest only from a KEY window. A window can't
-            // become key unless its app is active, so activate first — otherwise makeKey silently
-            // no-ops and our synthesized keys get routed to whatever window really is key (e.g. the
-            // Settings window), which quietly swallows them. Then take key + make the VM view first
-            // responder so keyDowns route into it.
-            NSApp.activate(ignoringOtherApps: true)
-            e.window.makeKeyAndOrderFront(nil)
-            e.window.makeFirstResponder(e.view)
-        } else if e.window.isKeyWindow {
-            // Hand key back to the app's active window so the user regains the keyboard once we're done
-            // typing (the long toolchain install that follows needs no more input).
-            e.window.resignKey()
-            NSApp.mainWindow?.makeKey()
-        }
+        // Intentionally a no-op. Keystrokes are delivered straight to the VM view's responder
+        // (`postStroke`), so the guest receives them in the background — the surface window never needs
+        // key focus, and we never activate the app or steal the user's keyboard.
     }
 
     func setObserverVisible(name: String, visible: Bool) async {
