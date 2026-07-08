@@ -869,6 +869,11 @@ private struct MacVMSettingsTab: View {
             let progress = await store.macVMBaseProgress()
             recordBuildPhase(progress)
             baseProgress = progress
+            // The build ended (surface detached, monitor auto-hidden) — reset the toggle to match.
+            if progress == nil, observingBaseVM {
+                observingBaseVM = false
+                await store.setMacVMBaseObserver(visible: false)
+            }
             runningVMs = await store.runningMacVMs()
             baseOSVersion = await store.macVMBaseOSVersion()
             baseStatus = await store.macVMBaseStatus()
