@@ -186,7 +186,11 @@ public struct LockQueueSnapshot: Sendable, Equatable {
 /// The seam the backend's `check_conflict` handler calls. `AppStore` (which alone
 /// knows every session) conforms; the shared `ConflictCoordinator` forwards to it.
 public protocol ConflictArbiter: AnyObject, Sendable {
-    @MainActor func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ArbitrationOutcome
+    /// `toolUseID` is the id of the edit tool call requesting these files, when the backend knows
+    /// it (the real edit gate; `nil` for the pre-edit `check_conflict` probe). It lets the arbiter
+    /// attribute the lock-lifecycle notes it emits to that edit, so a subagent's lock notes nest in
+    /// its transcript card rather than leaking into the main transcript.
+    @MainActor func arbitrate(sessionID: SessionID, task: String, files: [String], toolUseID: String?) async -> ArbitrationOutcome
     /// A ground-truth git op the in-container interceptor shim observed for `sessionID` (the
     /// tokens after `git`, plus its exit code). The arbiter uses it to release file locks the
     /// moment work lands — the certain `git merge` signal the content poll only approximated —
