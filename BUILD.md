@@ -66,6 +66,50 @@ These builds use SwiftPM's default (SwiftBuild) backend. This repo used to force
 `com.apple.provenance` xattrs iCloud stamped on files; the repo no longer lives in
 iCloud, so that workaround (and the now-deprecated `native` flag) is no longer needed.
 
+### Cross-environment builds (host vs. macOS VM) — poisoned `.build/`
+
+The same trunk is reachable from more than one place, at different absolute paths:
+
+| Where the build runs        | Path to the trunk                              |
+| --------------------------- | ---------------------------------------------- |
+| Host / sandbox container    | `/Users/<user>/.nucleic/control/…/trunk`       |
+| Per-session macOS VM        | `/Volumes/My Shared Files/workspace` (virtio-fs share of the same trunk) |
+
+SwiftPM and the SwiftBuild backend **bake the repo's absolute path into `.build/`**
+(`build.db`, the `*.yaml` manifests, `manifest.pif`, everything under
+`.build/out/Intermediates.noindex/XCBuildData`, and every per-file `.d`). Because `.build/`
+lives *inside* the shared trunk, both mount points see one physical copy — so the instant a
+build runs from the second location its embedded paths no longer match, incremental builds
+thrash or fail, and `.build/` ends up with a mix of `/Users/…` and `/Volumes/My Shared
+Files/…` strings (grep for both — that mixture is the smoking gun of a poisoned cache). On
+the VM there's a second cost: driving every object file over the virtio-fs share is far
+slower than the guest's own disk.
+
+**Fix — one scratch tree per mount point.** [`scripts/lib/build-scratch.sh`](scripts/lib/build-scratch.sh)
+is the single source of truth: given the working root it prints the `swift` flags to use.
+
+- **Host / container** → nothing printed → the default in-repo `.build/` (unchanged; zero risk).
+- **macOS VM (`/Volumes/…`)** → `--scratch-path $HOME/.nucleic-scratch/<hash>` on the guest's
+  own fast local disk, keyed by a hash of the mount path so distinct shares never collide.
+
+The `Makefile` (`SCRATCH := $(shell ./scripts/lib/build-scratch.sh)`) and the build scripts
+that invoke `swift` (`package-app.sh`, `build-macos-base.sh`, `build-vm-agent.sh`) already
+apply it — so **on the VM, just `make dev` / `make run` / `make canary` / etc. as usual**.
+If you invoke `swift` directly on the VM, pass the flag yourself:
+
+```sh
+swift build $(scripts/lib/build-scratch.sh) --product nucleic-local
+```
+
+Override the location for a one-off with `NUCLEIC_SCRATCH_PATH=/some/dir`. The general
+principle (for any tool whose artifacts embed a host path): don't rewrite the baked-in
+paths after the fact — put the artifact where its embedded path stays stable, one location
+per mount namespace.
+
+> If you already have a mixed/poisoned `.build/` from before this was wired up, clear it
+> once with `make clean` (or `rm -rf .build`) on the host and rebuild; the VM will populate
+> its own separate scratch tree on the next build.
+
 ### Tailscale (Tailnet transport) — optional
 
 The Remote settings' Tailnet transport embeds a Tailscale (tsnet) node via
