@@ -470,6 +470,10 @@ private struct MacVMSettingsTab: View {
     private var maxConcurrent = MacVMSettings.defaultMaxConcurrentVMs
 
     @State private var baseProgress: MacVMBaseProgress?
+    /// Ordered list of build phases observed so far in the current build, so completed steps stay
+    /// on screen as a checklist and the whole thing visibly advances (rather than one lone spinner
+    /// that reads as "frozen" during a long indeterminate phase). Reset whenever no build is running.
+    @State private var seenBuildPhases: [MacVMBaseProgress.Phase] = []
     @State private var runningVMs: [MacVMEntry] = []
     @State private var baseOSVersion: String?
     @State private var baseStatus: MacVMBaseStatus?
