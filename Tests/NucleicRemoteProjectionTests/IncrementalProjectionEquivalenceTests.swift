@@ -60,8 +60,9 @@ import NucleicProtocol
         func fileChange(_ id: String?, _ path: String, _ kind: FileChange.ChangeKind = .update) {
             add(.fileChange(FileChange(path: path, kind: kind, toolCallID: id)))
         }
-        func note(_ text: String, icon: String? = nil, lockEvent: Bool = false, lock: NoteLock? = nil) {
-            add(.note(NoteEvent(text: text, icon: icon, lockEvent: lockEvent, lock: lock)))
+        func note(_ text: String, icon: String? = nil, lockEvent: Bool = false, lock: NoteLock? = nil,
+                  toolCallID: String? = nil) {
+            add(.note(NoteEvent(text: text, icon: icon, lockEvent: lockEvent, lock: lock, toolCallID: toolCallID)))
         }
         func usage() { add(.usage(Usage(inputTokens: 100, outputTokens: 20, contextInputTokens: 1000))) }
         func turn() { add(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil))) }
