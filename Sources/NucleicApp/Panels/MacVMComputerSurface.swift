@@ -195,15 +195,14 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     /// stuck provisioning run can be diagnosed without eyes on the guest: is the VM window key, is the
     /// VZ view first responder, is the app active? Provisioning-only (keyed off the base surface name)
     /// and best-effort — never throws into the input path.
-    private func logHID(_ name: String, _ e: Entry, _ detail: String) {
+    /// Append one line to the base-VM HID diagnostic log (host-readable at
+    /// `$TMPDIR/nucleic-hid-diag.log`). Provisioning-only (keyed off the base surface name) and
+    /// best-effort — never throws into the input path.
+    private func diagWrite(_ name: String, _ line: String) {
         guard name == MacVMEngine.baseProvisionSurfaceName else { return }
-        let keyWin = e.window.isKeyWindow
-        let vzFirstResponder = (e.window.firstResponder === e.view)
-        let line = "\(Date()) \(detail) | keyWindow=\(keyWin) vzFirstResponder=\(vzFirstResponder) "
-            + "appActive=\(NSApp.isActive) onScreen=\(e.window.isOnActiveSpace && e.window.isVisible)\n"
         let url = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("nucleic-hid-diag.log")
-        guard let data = line.data(using: .utf8) else { return }
+        guard let data = "\(Date()) \(line)\n".data(using: .utf8) else { return }
         if let fh = try? FileHandle(forWritingTo: url) {
             defer { try? fh.close() }
             fh.seekToEndOfFile()
@@ -213,7 +212,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         }
     }
 
-    private func postStroke(_ s: MacVMKeyStroke, view: NSView) {
+    private func postStroke(_ s: MacVMKeyStroke, view: NSView, name: String) {
         // Deliver keystrokes to the guest in the BACKGROUND, exactly like the mouse path — hand the
         // events straight to the VZVirtualMachineView's responder instead of routing them through
         // `NSApp`/key-window dispatch. That routing is what forced the app to activate and steal focus
@@ -235,36 +234,43 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         if s.control { mods.append((0x3B, .maskControl)) }   // kVK_Control
         if s.function { mods.append((0x3F, .maskSecondaryFn)) }  // kVK_Function
 
+        var trace: [String] = []
         var flags: CGEventFlags = []
         // Press modifiers: accumulate the flag and emit a flagsChanged for each.
         for (code, flag) in mods {
             flags.insert(flag)
-            postCGKey(virtualKey: code, keyDown: true, flags: flags, type: .flagsChanged, to: view)
+            trace.append("fcDown(\(code))=\(postCGKey(virtualKey: code, keyDown: true, flags: flags, type: .flagsChanged, to: view))")
         }
         // The key itself, down then up, with the modifiers held.
-        postCGKey(virtualKey: s.keyCode, keyDown: true, flags: flags, type: .keyDown, to: view)
-        postCGKey(virtualKey: s.keyCode, keyDown: false, flags: flags, type: .keyUp, to: view)
+        trace.append("down=\(postCGKey(virtualKey: s.keyCode, keyDown: true, flags: flags, type: .keyDown, to: view))")
+        trace.append("up=\(postCGKey(virtualKey: s.keyCode, keyDown: false, flags: flags, type: .keyUp, to: view))")
         // Release modifiers in reverse: clear the flag and emit a flagsChanged for each.
         for (code, flag) in mods.reversed() {
             flags.remove(flag)
-            postCGKey(virtualKey: code, keyDown: false, flags: flags, type: .flagsChanged, to: view)
+            trace.append("fcUp(\(code))=\(postCGKey(virtualKey: code, keyDown: false, flags: [], type: .flagsChanged, to: view))")
+        }
+        if !mods.isEmpty {
+            diagWrite(name, "stroke key=0x\(String(s.keyCode, radix: 16)) mods=\(mods.count) \(trace.joined(separator: " "))")
         }
     }
 
     /// Build one CGEvent-backed key/modifier event and hand it straight to the VM view's responder.
+    /// Returns whether an `NSEvent` was actually produced and delivered (for diagnostics).
+    @discardableResult
     private func postCGKey(
         virtualKey: UInt16, keyDown: Bool, flags: CGEventFlags, type: CGEventType, to view: NSView
-    ) {
+    ) -> Bool {
         guard let cg = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: keyDown)
-        else { return }
+        else { return false }
         cg.flags = flags
         cg.type = type  // a modifier press is a flagsChanged, not a keyDown
-        guard let e = NSEvent(cgEvent: cg) else { return }
+        guard let e = NSEvent(cgEvent: cg) else { return false }
         switch type {
         case .flagsChanged: view.flagsChanged(with: e)
         case .keyUp: view.keyUp(with: e)
         default: view.keyDown(with: e)
         }
+        return true
     }
 }
 
