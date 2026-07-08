@@ -1908,6 +1908,13 @@ struct ApprovalBar: View {
                     reasonAudit = await store.intelligence.auditHostExecReason(
                         command: hostExecCommand, reason: reason)
                 }
+            } else if isOperatorAssist {
+                // A `mac_vm_request_operator` call: the agent needs the user to operate the VM by hand.
+                // Show what to do + why, instead of the raw `{"instructions": …}` JSON; the buttons
+                // below open the interactive viewer.
+                MacVMOperatorRequestCard(
+                    instructions: operatorInstructions ?? "",
+                    reason: operatorReason, tint: palette.attention)
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
