@@ -818,31 +818,6 @@ private struct MacVMSettingsTab: View {
         }
     }
 
-    /// Boot the golden base into recoveryOS in an interactive window so the operator can
-    /// `csrutil disable` — the lone computer-use step that can't be scripted over SSH.
-    private func bootRecovery() async {
-        recoveryBooting = true
-        buildError = nil
-        defer { recoveryBooting = false }
-        // Claim the base exclusively so a build or a fresh session clone can't read its disk while the
-        // Recovery VM has it booted writable; released when the window closes.
-        let path: String
-        do {
-            path = try await store.beginMacVMBaseRecovery()
-        } catch {
-            buildError = "\(error)"
-            return
-        }
-        #if arch(arm64)
-        MacVMRecoveryWindowController.present(baseRootPath: path) {
-            Task { await store.endMacVMBaseRecovery() }
-        }
-        #else
-        await store.endMacVMBaseRecovery()
-        buildError = "Recovery boot requires Apple silicon."
-        #endif
-    }
-
     /// Poll base-build progress + the live VM list while the tab is open.
     private func poll() async {
         while !Task.isCancelled {
