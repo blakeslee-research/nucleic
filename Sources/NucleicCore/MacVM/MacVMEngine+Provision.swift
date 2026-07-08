@@ -213,7 +213,8 @@ extension MacVMEngine {
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
             mac: mac, mounts: [mount])
-        let instance = MacVMInstance(configuration: config, label: "base-provision", mainQueue: true)
+        let instance = MacVMInstance(
+            configuration: config, label: Self.baseProvisionSurfaceName, mainQueue: true)
         do {
             if declarativeFirstBoot, #available(macOS 27.0, *) {
                 try await instance.startWithProvisioning(
@@ -226,10 +227,12 @@ extension MacVMEngine {
                 provisioned: false, agentInstalled: false, sipDisabled: false, axAgentReady: false)
         }
 
-        let surfaceName = "base-provision"
+        let surfaceName = Self.baseProvisionSurfaceName
         await surface.attach(
             name: surfaceName,
             virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
+        // If the operator opted to watch this build, bring the monitor up now that the view is bound.
+        if baseObserverRequested { await surface.setObserverVisible(name: surfaceName, visible: true) }
 
         // ── 3–4. Drive HID → launch the bootstrap → poll STATUS on the share.
         let activePhase: MacVMBaseProgress.Phase =
@@ -260,6 +263,17 @@ extension MacVMEngine {
 
     /// The staged bootstrap's filename on the share.
     static let bootstrapScriptName = "nucleic-bootstrap.sh"
+
+    /// Surface (and VM) name for the base-build provisioning VM — the key the diagnostic monitor and
+    /// the HID bootstrap both address.
+    static let baseProvisionSurfaceName = "base-provision"
+
+    /// Show or hide the diagnostic monitor window for the in-flight base build. Remembers the request
+    /// so it's (re)applied when the provisioning surface next attaches; a no-op when no build is live.
+    public func setBaseProvisionObserver(visible: Bool) async {
+        baseObserverRequested = visible
+        await surfaceHost?.setObserverVisible(name: Self.baseProvisionSurfaceName, visible: visible)
+    }
 
     /// Drive the host-side surface to launch the staged bootstrap, then poll the share for its
     /// `STATUS` readback. Re-attempts the launch (open Spotlight → Terminal → run) until a `STARTED`

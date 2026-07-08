@@ -484,6 +484,8 @@ private struct MacVMSettingsTab: View {
     @State private var deleting = false
     /// Drives the "Delete base image" destructive confirmation dialog.
     @State private var confirmingBaseDelete = false
+    /// Whether the base-build diagnostic monitor window is currently shown.
+    @State private var observingBaseVM = false
     /// Whether the "Advanced" restore-source overrides are expanded. Driven open by picking the
     /// "Custom" base-version option (or by finding a manual override already stored on appearance).
     @State private var advancedExpanded = false
@@ -563,6 +565,20 @@ private struct MacVMSettingsTab: View {
                                 detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                         }
                     }
+                    Button {
+                        Task {
+                            observingBaseVM.toggle()
+                            await store.setMacVMBaseObserver(visible: observingBaseVM)
+                        }
+                    } label: {
+                        Label(
+                            observingBaseVM ? "Hide VM screen" : "Show VM screen",
+                            systemImage: observingBaseVM ? "eye.slash" : "eye")
+                    }
+                    Text("Opens a live window of the base VM during the build — watch (or click into) a "
+                        + "build that's stuck, e.g. a first-boot Setup Assistant blocking the automated "
+                        + "provisioning.")
+                        .settingsCaption()
                 } else {
                     Button {
                         Task { await runBaseBuild() }
@@ -853,6 +869,11 @@ private struct MacVMSettingsTab: View {
             let progress = await store.macVMBaseProgress()
             recordBuildPhase(progress)
             baseProgress = progress
+            // The build ended (surface detached, monitor auto-hidden) — reset the toggle to match.
+            if progress == nil, observingBaseVM {
+                observingBaseVM = false
+                await store.setMacVMBaseObserver(visible: false)
+            }
             runningVMs = await store.runningMacVMs()
             baseOSVersion = await store.macVMBaseOSVersion()
             baseStatus = await store.macVMBaseStatus()
