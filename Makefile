@@ -56,7 +56,7 @@ dev: $(TAILSCALE_XCFRAMEWORK)
 
 ## run: build + launch the dev channel
 run: $(TAILSCALE_XCFRAMEWORK)
-	NUCLEIC_CHANNEL=dev swift run $(BUILDSYS) nucleic-local
+	NUCLEIC_CHANNEL=dev swift run $(SCRATCH) $(BUILDSYS) nucleic-local
 
 ## canary: build the canary channel, release-optimized (process: nucleic-canary)
 canary: $(TAILSCALE_XCFRAMEWORK)
