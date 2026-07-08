@@ -488,6 +488,13 @@ private struct MacVMSettingsTab: View {
     @State private var buildError: String?
     @State private var building = false
     @State private var deleting = false
+    // Linux base build/state (the build-progress bar `baseProgress` is shared — only one base builds
+    // at a time — and routed to whichever section started it via `linuxBuilding`).
+    @State private var linuxBaseStatus: MacVMBaseStatus?
+    @State private var linuxBuildError: String?
+    @State private var linuxBuilding = false
+    @State private var linuxDeleting = false
+    @State private var confirmingLinuxDelete = false
     /// Drives the "Delete base image" destructive confirmation dialog.
     @State private var confirmingBaseDelete = false
     /// Whether the base-build diagnostic monitor window is currently shown.
