@@ -613,26 +613,46 @@ public actor MacVMEngine {
         return out
     }
 
-    // MARK: - Guest readiness / IP discovery
+    // MARK: - Guest readiness
 
-    /// Poll the vmnet NAT DHCP lease file for `mac`'s address, then wait until sshd answers. Bounded so
-    /// a guest that never comes up fails cleanly rather than hanging a turn.
-    func awaitGuestReady(mac: String, user: String) async throws -> String {
-        let deadline = Date().addingTimeInterval(240)  // first boot: login window + launchd + sshd
-        var ip: String?
+    /// Wait until the in-guest agent answers a vsock `ping`, bounded. This IS the boot-readiness gate:
+    /// the host↔guest control plane is vsock-only, so "the agent answers" is exactly "the guest is
+    /// usable for exec + computer-use". No DHCP lease, no sshd, no IP on the critical path.
+    ///
+    /// On success the live `ping` channel is cached as the VM's control client, so the first
+    /// computer-use op doesn't pay a second probe. Non-sticky: a failed probe just retries (unlike the
+    /// lazy ``agentClient(name:)``, whose `.unavailable` is sticky for the VM's lifetime).
+    @available(macOS 14, *)
+    func awaitAgentReady(name: String) async throws {
+        #if arch(arm64)
+        guard let instance = live[name]?.instance else { throw MacVMError.notRunning(name) }
+        let deadline = Date().addingTimeInterval(300)  // first boot: login window + launchd + agent
         while Date() < deadline {
-            if ip == nil { ip = Self.leaseIP(forMAC: mac) }
-            if let ip, await probeSSH(ip: ip, user: user) { return ip }
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if let box = try? await withAgentTimeout(seconds: 5, {
+                try await instance.connectAgent(port: MacVMAgentWire.port)
+            }) {
+                let client = MacVMAgentClient(connection: box)
+                if let pong = try? await client.request(op: "ping", timeout: 5),
+                    pong["version"]?.intValue == MacVMAgentWire.version
+                {
+                    if live[name] != nil { live[name]?.agent = .available(client) }
+                    return
+                }
+                await client.close()
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
-        throw MacVMError.sshUnavailable(
-            ip == nil
-                ? "no DHCP lease appeared for \(mac) within the boot deadline"
-                : "sshd at \(ip!) never answered within the boot deadline")
+        throw MacVMError.agentUnavailable(
+            "the in-guest agent never answered a vsock ping for \"\(name)\" within the boot deadline")
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
     }
 
     /// Look up the IPv4 address currently leased to `mac` in `/var/db/dhcpd_leases` (written by
-    /// Apple's vmnet NAT DHCP server). Reads the file, then delegates to the pure ``parseLeases``.
+    /// Apple's vmnet NAT DHCP server) — **display only** now (the NAT device exists purely for the
+    /// guest's own outbound internet; the control plane is vsock). Reads the file, then delegates to
+    /// the pure ``parseLeases``.
     static func leaseIP(forMAC mac: String) -> String? {
         guard let text = try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8)
         else { return nil }
