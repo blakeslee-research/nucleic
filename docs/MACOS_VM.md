@@ -599,7 +599,7 @@ auto-logged-in (an Aqua session, not the login window).
 2. **~14 GB restore-image download** on first build unless a local `.ipsw` is supplied. One-time, but
    heavy. 🟡
 3. **The 2-concurrent-macOS-guest OS cap** (§10.1) is enforced from a configured default; the exact
-   ceiling on **macOS 26** needs verification, and the flag should track it if a future OS lifts it. 🟡
+   ceiling on **macOS 27** needs verification, and the flag should track it if a future OS lifts it. 🟡
 4. **CPU% resource sampling is unavailable.** The framework exposes no CPU metric for Mac guests, so
    `MacVMResourceSample.cpuPercent` is reported as `0`; memory total is the configured ceiling and
    `used` is left at `0` (a future revision could SSH `vm_stat` for a real reading). 🟡
