@@ -378,8 +378,9 @@ extension MacVMEngine {
                 // Login — the control plane is vsock). See `provisionBase` (docs/MACOS_VM.md §4.4).
                 provisionTarget = (MacVMBundle(root: builtBaseDir), installedStatus, true)
             } else {
-                // ≤26: no unattended account-creation path (no declarative provisioning, and we don't
-                // drive Setup Assistant). Leave the installed base for the manual path (§4.2).
+                // Unsupported (pre-27) guest: no unattended account-creation path — declarative
+                // provisioning is macOS 27+, and we don't drive Setup Assistant. Leave the installed
+                // base for the manual path (§4.2).
                 baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
             }
         } catch {
