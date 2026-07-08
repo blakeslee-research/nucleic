@@ -90,6 +90,14 @@ public actor MacVMManager {
             scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
     }
 
+    /// Copy `.app` bundles into a running guest's `/Applications` over vsock (forwards to the engine;
+    /// no lifecycle effect) — pushing Settings' "Included apps" into a live clone without a base
+    /// rebuild. Returns the bundle names that landed.
+    @discardableResult
+    public func installApps(name: String, appPaths: [String]) async throws -> [String] {
+        try await engine.installApps(name: name, appPaths: appPaths)
+    }
+
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
     public func finished(name: String) { finishBookkeeping(name) }
 
