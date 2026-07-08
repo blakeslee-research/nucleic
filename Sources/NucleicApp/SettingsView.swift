@@ -485,6 +485,11 @@ private struct MacVMSettingsTab: View {
     @State private var observingBaseVM = false
     /// Whether the "Advanced" power-user toggles under the service section are expanded.
     @State private var serviceAdvancedExpanded = false
+    /// Host paths of the user-picked `.app` bundles to bake into the base image's `/Applications`
+    /// (Settings → "Included apps"). Loaded from / written back to `MacVMSettings.bundledAppPaths`.
+    @State private var bundledApps: [String] = []
+    /// Whether an app bundle is currently being dragged over the "Included apps" drop zone.
+    @State private var appDropTargeted = false
 
     private var supported: Bool { store.macVMSupported }
 
