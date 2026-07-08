@@ -798,6 +798,14 @@ private struct MacVMSettingsTab: View {
         MacVMSettings.setBundledAppPaths(bundledApps)
     }
 
+    /// Copy the configured apps into every running VM over vsock (no rebuild), surfacing the outcome.
+    private func pushAppsToRunningVMs() async {
+        pushingApps = true
+        appPushStatus = nil
+        defer { pushingApps = false }
+        appPushStatus = await store.pushIncludedAppsToRunningMacVMs()
+    }
+
     /// Browse for one or more `.app` bundles to include, defaulting to `/Applications`.
     private func chooseApps() {
         let panel = NSOpenPanel()
