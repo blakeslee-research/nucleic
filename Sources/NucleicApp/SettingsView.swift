@@ -777,37 +777,18 @@ private struct MacVMSettingsTab: View {
         if panel.runModal() == .OK, let url = panel.url { basePrebuiltPath = url.path }
     }
 
-    /// Post-build status: exec-ready vs. fully computer-use-ready. On macOS 27 the semantic AX agent's
-    /// grants are written automatically during the base build; the Recovery escape hatch below is a
-    /// fallback shown only if the agent still isn't ready after a build.
+    /// Post-build status: exec-ready vs. fully computer-use-ready. Semantic AX ships in the base
+    /// image and its grants are written automatically during the build, so once the base is
+    /// provisioned everything — builds, computer use, and semantic AX — is ready.
     @ViewBuilder
     private func baseStatusView(_ status: MacVMBaseStatus) -> some View {
-        // Computer use works host-side on any installed base. Show the readiness line, and the
-        // Recovery fallback ONLY for the optional semantic AX agent when it's enabled but not yet ready.
-        if status.axAgentReady {
+        // Computer use works host-side on any installed base; a fully provisioned base adds the toolchain.
+        if status.provisioned {
             Label("Ready — builds + computer use + semantic AX.", systemImage: "checkmark.seal.fill")
-                .font(.caption).foregroundStyle(.green)
-        } else if status.provisioned {
-            Label("Ready — builds + computer use.", systemImage: "checkmark.seal.fill")
                 .font(.caption).foregroundStyle(.green)
         } else {
             Label("Computer use ready. Toolchain provisioning incomplete — rebuild.",
                 systemImage: "checkmark.circle").font(.caption)
-        }
-        if axAgentEnabled && !status.axAgentReady && status.accountProvisioned {
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    Task { await bootRecovery() }
-                } label: {
-                    Label("Boot base in Recovery", systemImage: "lifepreserver")
-                }
-                .disabled(recoveryBooting)
-                Text("The semantic AX agent isn't ready. Its grants normally apply automatically during "
-                        + "the base build; if it's still not ready, apply them manually with the steps in "
-                        + "the setup guide.")
-                    .font(.caption).foregroundStyle(.orange)
-                LearnMoreLink("Setup guide", url: SupportURL.macVMAXAgent)
-            }
         }
     }
 
