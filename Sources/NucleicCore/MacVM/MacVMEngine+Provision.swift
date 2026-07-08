@@ -26,15 +26,17 @@ extension MacVMEngine {
         var axAgentReady: Bool       // AX agent installed AND its TCC grants are in place
     }
 
-    /// Parsed readback of the `SIP=… APP=… LA=… TCC=…` line the guest echoes after provisioning.
+    /// Parsed readback of the `CODE=… SIP=… APP=… LA=… TCC=…` line the guest bootstrap writes to the
+    /// STATUS file on the shared directory after provisioning (docs/MACOS_VM.md §4.4).
     struct ProvisionStatusFlags: Sendable, Equatable {
+        var exitCode: Int32 = -1
         var sipDisabled = false
         var agentApp = false
         var launchAgent = false
         var tccCount = 0
     }
 
-    /// Parse the `SIP=1 APP=1 LA=1 TCC=3` readback line (order-independent, tolerant of noise).
+    /// Parse the `CODE=0 SIP=1 APP=1 LA=1 TCC=3` readback line (order-independent, tolerant of noise).
     static func parseProvisionStatus(_ output: String) -> ProvisionStatusFlags {
         var flags = ProvisionStatusFlags()
         for token in output.split(whereSeparator: { $0 == " " || $0.isNewline }) {
@@ -42,6 +44,7 @@ extension MacVMEngine {
             guard parts.count == 2 else { continue }
             let value = String(parts[1]).trimmingCharacters(in: .whitespaces)
             switch parts[0] {
+            case "CODE": flags.exitCode = Int32(value) ?? -1
             case "SIP": flags.sipDisabled = (value == "1")
             case "APP": flags.agentApp = (value == "1")
             case "LA": flags.launchAgent = (value == "1")
