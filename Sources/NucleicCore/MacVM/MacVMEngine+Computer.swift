@@ -58,7 +58,8 @@ extension MacVMEngine {
                 name: name, action: action, x: x, y: y, text: text,
                 scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
         }
-        // Legacy fallback: a VM booted without a surface (agent pixel ops, then SSH).
+        // Legacy fallback: a VM booted without a surface (agent pixel ops, then the vsock-exec
+        // screencapture/cliclick path).
         if let client = await agentClient(name: name),
             let native = await performAgentComputerAction(
                 name: name, client: client, action: action, x: x, y: y, text: text,
@@ -67,7 +68,7 @@ extension MacVMEngine {
         {
             return native
         }
-        return try await performSSHComputerAction(
+        return try await performShellComputerAction(
             name: name, action: action, x: x, y: y, text: text,
             scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
     }
