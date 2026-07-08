@@ -558,7 +558,7 @@ public enum MacVMSettings {
     public static let restoreImagePathKey = "nucleic.macvm.restoreImagePath"
 
     /// Optional **remote** `.ipsw` URL to pin a specific guest macOS version without pre-downloading it
-    /// by hand — e.g. a macOS 27 (or 26, or 15) UniversalMac restore image. The engine downloads it,
+    /// by hand — e.g. a macOS 27 UniversalMac restore image. The engine downloads it,
     /// caches it keyed by filename (so switching versions doesn't collide), and installs from it.
     /// Takes precedence over `latestSupported` but not over an explicit local `restoreImagePath`. Empty
     /// → use `latestSupported` (the newest the host can run; see docs/MACOS_VM.md §guest versions).
