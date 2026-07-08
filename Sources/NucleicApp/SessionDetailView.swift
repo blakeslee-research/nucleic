@@ -1941,6 +1941,17 @@ struct ApprovalBar: View {
                     Button("Run anyway") { respond(.allow()) }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent)
+                } else if isOperatorAssist {
+                    // Operator hand-off: "Decline" tells the agent the user won't help; "Open viewer &
+                    // help" hands the user the interactive VM + a walkthrough popup. The popup — NOT
+                    // this button — resolves the approval (with {completed, note}) once the user is done,
+                    // so opening the viewer leaves the request pending on purpose.
+                    Button("Decline") { respond(.deny(reason: "The user declined to help operate the VM.")) }
+                    Button("Open viewer & help") {
+                        MacVMOperatorAssistController.shared.begin(request: request, store: store)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
                 } else {
                     Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
                     if request.risk == .hostExec {
