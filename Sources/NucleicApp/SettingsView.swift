@@ -577,7 +577,7 @@ private struct MacVMSettingsTab: View {
                 if let baseOSVersion {
                     LabeledContent("Installed guest macOS", value: baseOSVersion)
                 }
-                if let baseProgress {
+                if let baseProgress, !linuxBuilding {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(seenBuildPhases, id: \.self) { phase in
                             buildStageRow(
