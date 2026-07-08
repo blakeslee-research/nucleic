@@ -50,7 +50,13 @@ enum MacVMAgentWire {
     static func requestLine(op: String, fields: [String: JSONValue] = [:]) -> Data {
         var object = fields
         object["op"] = .string(op)
-        var line = (try? JSONValue.object(object).encodedData()) ?? Data("{}".utf8)
+        return requestLineRaw(object)
+    }
+
+    /// Encode one NDJSON line from a raw object (no forced `op`) — used for the streaming exec frames
+    /// (`{"t":…}`), which carry a tag rather than an op. Pure.
+    static func requestLineRaw(_ fields: [String: JSONValue]) -> Data {
+        var line = (try? JSONValue.object(fields).encodedData()) ?? Data("{}".utf8)
         line.append(0x0A)
         return line
     }
