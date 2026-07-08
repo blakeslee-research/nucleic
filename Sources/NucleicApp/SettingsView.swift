@@ -1522,7 +1522,7 @@ private enum SupportURL {
 
 /// A compact, caption-weight "Learn more" link to a support article. Sits directly under a
 /// toggle's short hint, replacing the long inline instructions that used to clutter the UI.
-struct LearnMoreLink: View {
+private struct LearnMoreLink: View {
     private let label: String
     private let url: URL
 
