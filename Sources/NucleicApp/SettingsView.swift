@@ -606,34 +606,9 @@ private struct MacVMSettingsTab: View {
                     ForEach(Self.ipswCatalog) { choice in
                         Text(choice.label).tag(choice.id)
                     }
-                    Text("Custom").tag("custom")
                 }
                 .onChange(of: restoreImageChoice) { _, newValue in
                     applyIPSWChoice(newValue)
-                }
-
-                DisclosureGroup("Advanced", isExpanded: $advancedExpanded) {
-                    LabeledContent("Prebuilt base bundle") {
-                        HStack {
-                            TextField("optional path", text: $basePrebuiltPath)
-                                .textFieldStyle(.roundedBorder)
-                            Button("Browse…") { chooseBasePrebuiltBundle() }
-                        }
-                    }
-                    LabeledContent("Restore image (.ipsw)") {
-                        HStack {
-                            TextField("optional local path", text: $restoreImagePath)
-                                .textFieldStyle(.roundedBorder)
-                            Button("Browse…") { chooseRestoreImage() }
-                        }
-                    }
-                    LabeledContent("Restore image URL") {
-                        TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    Text("A local path or URL takes precedence over the picker above. Leave all empty to "
-                        + "install the newest macOS the host can run.")
-                        .settingsCaption()
                 }
             }
             .disabled(!supported)
