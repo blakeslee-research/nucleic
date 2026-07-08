@@ -47,8 +47,8 @@ public actor MacVMEngine {
         var computerUse: Bool = false
     }
 
-    /// On-disk root for engine artifacts: the cached restore image, the host SSH keypair, the golden
-    /// base bundle, and per-session clone bundles.
+    /// On-disk root for engine artifacts: the cached restore image, the agent-account credential, the
+    /// golden base bundle, and per-session clone bundles.
     let storageRoot: URL
     /// Live VMs keyed by logical name. Empty at launch (nothing survives the app process).
     var live: [String: LiveVM] = [:]
@@ -540,7 +540,7 @@ public actor MacVMEngine {
     // MARK: - vsock exec plumbing
 
     /// Build a `ProcessHandle` for a command run inside the guest **over vsock** — a dedicated
-    /// connection to the in-guest agent's streaming `exec` op (docs/MACOS_VM_NATIVE_AGENT.md §6). This
+    /// connection to the in-guest agent's streaming `exec` op (docs/MACOS_VM_NATIVE_AGENT.md §4.4). This
     /// replaced the `ssh`-over-NAT handle: no IP discovery, no host-key churn, no Remote Login, no
     /// network permission surface. The composed script is identical to what sshd used to run, so the
     /// guest's toolchain PATH (via `/etc/zshenv`) resolves the same way.
