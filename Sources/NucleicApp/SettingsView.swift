@@ -450,13 +450,13 @@ private struct SandboxSettingsTab: View {
 private struct MacVMSettingsTab: View {
     @Environment(AppStore.self) private var store
     @AppStorage(MacVMSettings.serviceEnabledKey) private var serviceEnabled = false
-    @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = false
-    @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = false
+    @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = true
+    @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = true
     @AppStorage(MacVMSettings.axAgentEnabledKey) private var axAgentEnabled = false
     @AppStorage(MacVMSettings.basePrebuiltPathKey) private var basePrebuiltPath = ""
     @AppStorage(MacVMSettings.restoreImagePathKey) private var restoreImagePath = ""
     @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
-    @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = ""
+    @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = "macos27-devbeta"
     @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
     @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
     @AppStorage(MacVMSettings.maxConcurrentVMsKey)
