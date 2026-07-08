@@ -515,21 +515,20 @@ private struct MacVMSettingsTab: View {
                         // turns the dependent off too, so it can't linger enabled on its own.
                         if !isOn { axAgentEnabled = false }
                     }
+                // Descriptions stay visible whenever their toggle is — so the user knows what each does
+                // before turning it on, not only after.
+                Text("Uses virtual drivers to work in the background, without opening a window, "
+                    + "capturing your mouse, or locking your keyboard. Requires no additional setup.")
+                    .settingsCaption()
                 if computerUseByDefault {
-                    Text("Uses virtual drivers to work in the background, without opening a window, "
-                        + "capturing your mouse, or locking your keyboard. Requires no additional setup.")
-                        .settingsCaption()
-                    LearnMoreLink(url: SupportURL.macVMComputerUse)
                     Toggle("Semantic computer use", isOn: $axAgentEnabled)
                         .disabled(!serviceEnabled || !supported)
-                    if axAgentEnabled {
-                        Text("Improves the agent's understanding of human interfaces. Uses the guest's "
-                            + "software systems to read and act on the UI at the element level. May "
-                            + "significantly increase token usage.")
-                            .settingsCaption()
-                        LearnMoreLink("Set up AX-based computer use", url: SupportURL.macVMAXAgent)
-                    }
+                    Text("Improves the agent's understanding of human interfaces. Uses the guest's "
+                        + "software systems to read and act on the UI at the element level. May "
+                        + "significantly increase token usage.")
+                        .settingsCaption()
                 }
+                LearnMoreLink(url: SupportURL.macVMComputerUse)
 
                 DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
                     Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
