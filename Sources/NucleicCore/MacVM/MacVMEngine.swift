@@ -146,6 +146,11 @@ public actor MacVMEngine {
     var instancesDir: URL { storageRoot.appendingPathComponent("instances", isDirectory: true) }
     /// The golden base bundle the engine builds when the user hasn't supplied a prebuilt one.
     var builtBaseDir: URL { storageRoot.appendingPathComponent("base", isDirectory: true) }
+    /// The golden **Linux** base bundle (kernel + initrd + provisioned ext4 rootfs).
+    var builtLinuxBaseDir: URL { storageRoot.appendingPathComponent("linux-base", isDirectory: true) }
+    /// Cached Linux boot artifacts (downloaded kernel `Image`, initrd, Ubuntu Base rootfs tarball),
+    /// version-keyed by source filename like the restore-image cache.
+    var linuxArtifactsDir: URL { storageRoot.appendingPathComponent("linux-artifacts", isDirectory: true) }
     /// Cached restore images (`.ipsw`).
     var restoreDir: URL { storageRoot.appendingPathComponent("restore", isDirectory: true) }
     /// Small persisted credentials the base build needs (currently just the generated `agent`-account
