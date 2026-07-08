@@ -1715,14 +1715,15 @@
 </script>
 
 <script>
-  // Reveal the top-bar "Download for Apple Silicon" button and the "iPhone app"
-  // link only once the hero's own download button has scrolled out of view above
-  // the viewport — until then the hero carries both, and the bar stays aligned.
+  // Reveal the top-bar "Download for Apple Silicon" button and the "Support" +
+  // "iPhone app" links only once the hero's own download button has scrolled out of
+  // view above the viewport — until then the hero carries them, and the bar stays aligned.
   (function () {
     var navBtn = document.getElementById("nav-dl");
     var navIp = document.getElementById("nav-ip");
+    var navSp = document.getElementById("nav-sp");
     var heroBtn = document.getElementById("hero-dl");
-    var items = [navBtn, navIp].filter(Boolean);
+    var items = [navBtn, navIp, navSp].filter(Boolean);
     if (!items.length || !heroBtn) return;
     function set(show) { items.forEach(function (el) { el.classList.toggle("show", show); }); }
     if (!("IntersectionObserver" in window)) { set(true); return; }
