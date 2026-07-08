@@ -65,7 +65,8 @@ extension MacVMEngine {
     /// pointer to the explicit build path — the ~14 GB install + toolchain provisioning is a deliberate
     /// one-time action (Settings ▸ Virtual Machines ▸ Build base image, `macvm-spike`, or
     /// `scripts/build-macos-base.sh`), never a surprise on an agent's first turn.
-    func ensureBaseBundle() async throws -> MacVMBundle {
+    func ensureBaseBundle(for os: GuestOS = .macOS) async throws -> MacVMBundle {
+        if os == .linux { return try ensureLinuxBaseBundle() }
         if let prebuilt = MacVMSettings.basePrebuiltPath {
             let bundle = MacVMBundle(root: URL(fileURLWithPath: prebuilt))
             if bundle.isComplete { return bundle }
