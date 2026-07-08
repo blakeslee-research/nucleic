@@ -284,32 +284,26 @@ on window geometry being correct but are less framebuffer-independent than AX ac
 
 ---
 
-## 9. Framebuffer independence (the key finding — HIGH confidence)
+## 9. Framebuffer independence (the enduring robustness property — HIGH confidence)
 
-The Tahoe #912 bug is a **compositor / backing-store** failure: app windows *exist in the window server*
-(`CGWindowListCopyWindowInfo` returns correct bounds; `kCGWindowSharingState = 0`, ~2 KB backing) but
-aren't composited, so every *capture* API (screencapture, `CGWindowListCreateImage`, ScreenCaptureKit,
-VNC) shows them blank. It says nothing about the app's in-process state.
+The **Accessibility tree is architecturally independent of the rendered framebuffer**: AppKit vends it
+from the view's *semantic* model (roles/titles/values inferred from `NSAccessibility` conformance),
+`accessibilityFrame` is a layout-geometry computation (not a pixel readback), and
+`AXUIElementPerformAction` invokes the control's action callback **in the app process** — no rendering,
+no synthetic on-screen click required. `NSAccessibilityElement` can even back UI with *no `NSView` at
+all*, proving AX is decoupled from any drawn surface.
 
-The **Accessibility tree is architecturally independent of that**: AppKit vends it from the view's
-*semantic* model (roles/titles/values inferred from `NSAccessibility` conformance), `accessibilityFrame`
-is a layout-geometry computation (not a pixel readback), and `AXUIElementPerformAction` invokes the
-control's action callback **in the app process** — no rendering, no synthetic on-screen click required.
-`NSAccessibilityElement` can even back UI with *no `NSView` at all*, proving AX is decoupled from any
-drawn surface.
-
-**Decisive corroboration:** the bug reporters observed exactly this in the broken environment —
-[#870](https://github.com/trycua/cua/issues/870): "the accessibility tree can be used to verify UI
-state," and "click and type operations work correctly," while screenshots are blank. So AX-based
-observe+control is expected to work on a Tahoe guest where pixel capture fails.
+Consequently AX observe+control is driven by the app's own state, not by a captured image. It stays
+correct where a *capture* API is unreliable — an occluded or off-screen window, a compositor hiccup —
+because `CGWindowListCopyWindowInfo` bounds and the window server's geometry remain valid even when the
+pixels don't. That decoupling is exactly what makes semantic control more robust than pixel targeting.
 
 **Caveats (none framebuffer-related, but real):** lazy/virtualized views (table cells) may be absent
 from the tree until laid out; **non-AppKit apps** (Electron/Chromium, Java, GL/game UIs) expose poor or
 empty AX trees regardless of platform — Chromium needs `AXManualAccessibility`/`--force-renderer-
-accessibility`, Electron `app.setAccessibilitySupportEnabled(true)`; and Tahoe has known AX flakiness
-(TCC-cache staleness, `kAXErrorCannotComplete`/`kAXErrorAPIDisabled` for some toolkits) — budget retries
-and agent-restart handling. **Still verify empirically on a real Tahoe guest** — the architecture is
-confirmed, the specific behaviour under #912 is strongly inferred and field-corroborated but should be
+accessibility`, Electron `app.setAccessibilitySupportEnabled(true)`; and some toolkits return
+`kAXErrorCannotComplete`/`kAXErrorAPIDisabled` intermittently — budget retries and agent-restart
+handling. **Still verify empirically on a real guest** — the architecture is confirmed but should be
 smoke-tested.
 
 ---
