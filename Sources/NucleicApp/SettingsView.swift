@@ -553,18 +553,8 @@ private struct MacVMSettingsTab: View {
                 }
                 Picker("Guest macOS image", selection: $restoreImageChoice) {
                     Text("Latest supported (default)").tag("")
-                    ForEach(Self.ipswCatalog) { section in
-                        if section.title.isEmpty {
-                            ForEach(section.choices) { choice in
-                                Text(choice.label).tag(choice.id)
-                            }
-                        } else {
-                            Section(section.title) {
-                                ForEach(section.choices) { choice in
-                                    Text(choice.label).tag(choice.id)
-                                }
-                            }
-                        }
+                    ForEach(Self.ipswCatalog) { choice in
+                        Text(choice.label).tag(choice.id)
                     }
                 }
                 .onChange(of: restoreImageChoice) { _, newValue in
