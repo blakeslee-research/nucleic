@@ -168,11 +168,11 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             postScroll(dx: dx, dy: dy, view: view)
 
         case let .key(chord):
-            if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s, window: window) }
+            if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s) }
 
         case let .text(text):
             for ch in text {
-                if let s = MacVMKeyMap.stroke(forCharacter: ch) { postStroke(s, window: window) }
+                if let s = MacVMKeyMap.stroke(forCharacter: ch) { postStroke(s) }
             }
         }
         entries[name] = e
@@ -207,11 +207,15 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         view.scrollWheel(with: e)
     }
 
-    private func postStroke(_ s: MacVMKeyStroke, window: NSWindow) {
-        // Build CGEvent-backed key events (like the scroll path). `VZVirtualMachineView` forwards a key
-        // to the guest by reading the event's underlying CGEvent to derive the HID scancode; a
-        // hand-built `NSEvent.keyEvent` has no CGEvent (`cgEvent == nil`), so it types nothing in the
-        // guest. Modifiers ride on `CGEvent.flags`.
+    private func postStroke(_ s: MacVMKeyStroke) {
+        // Two things are load-bearing here:
+        //  • CGEvent backing — `VZVirtualMachineView` derives the guest HID scancode from the event's
+        //    underlying CGEvent; a hand-built `NSEvent.keyEvent` has none (`cgEvent == nil`) and types
+        //    nothing. Modifiers ride on `CGEvent.flags`.
+        //  • Delivery via `NSApp.sendEvent` — the view captures keyboard through a LOCAL event monitor,
+        //    which fires only for events dispatched through `-[NSApplication sendEvent:]`.
+        //    `window.sendEvent` bypasses monitors (that's why mouse, a responder override, worked but
+        //    keyboard didn't).
         var cgFlags: CGEventFlags = []
         if s.command { cgFlags.insert(.maskCommand) }
         if s.shift { cgFlags.insert(.maskShift) }
@@ -219,11 +223,10 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         if s.control { cgFlags.insert(.maskControl) }
         if s.function { cgFlags.insert(.maskSecondaryFn) }
         for down in [true, false] {
-            guard let cg = CGEvent(
-                keyboardEventSource: nil, virtualKey: s.keyCode, keyDown: down)
+            guard let cg = CGEvent(keyboardEventSource: nil, virtualKey: s.keyCode, keyDown: down)
             else { continue }
             if !cgFlags.isEmpty { cg.flags = cgFlags }
-            if let e = NSEvent(cgEvent: cg) { window.sendEvent(e) }
+            if let e = NSEvent(cgEvent: cg) { NSApp.sendEvent(e) }
         }
     }
 }
