@@ -628,3 +628,4 @@ int main(void) {
         }
     }
 }
+#endif  // AGENT_NO_MAIN
