@@ -241,9 +241,10 @@ extension MacVMEngine {
         let statusURL = stageDir.appendingPathComponent("STATUS")
         let startedURL = stageDir.appendingPathComponent("STARTED")
         let logURL = stageDir.appendingPathComponent("provision.log")
+        let cltPromptURL = stageDir.appendingPathComponent("CLT_PROMPT")
         let flags = await driveHIDBootstrap(
             surface: surface, name: surfaceName, phase: activePhase,
-            startedURL: startedURL, statusURL: statusURL, logURL: logURL)
+            startedURL: startedURL, statusURL: statusURL, logURL: logURL, cltPromptURL: cltPromptURL)
 
         baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
         await surface.detach(name: surfaceName)
@@ -286,7 +287,7 @@ extension MacVMEngine {
     /// toolchain install shows the step it's actually on instead of a frozen spinner.
     private func driveHIDBootstrap(
         surface: any MacVMSurfaceHost, name: String, phase: MacVMBaseProgress.Phase,
-        startedURL: URL, statusURL: URL, logURL: URL
+        startedURL: URL, statusURL: URL, logURL: URL, cltPromptURL: URL
     ) async -> ProvisionStatusFlags? {
         let fm = FileManager.default
         let deadline = Date().addingTimeInterval(1800)  // ≤30 min: first login + toolchain install
@@ -304,6 +305,14 @@ extension MacVMEngine {
                 // stealing), so we can just type whenever we retry the launch.
                 await Self.typeBootstrapLaunch(surface: surface, name: name)
                 nextLaunch = Date().addingTimeInterval(40)  // retry login-timing until STARTED appears
+            }
+            // On betas the CLT aren't in the SU catalog, so the provisioner falls back to the
+            // `xcode-select --install` on-demand DIALOG and drops this sentinel. Confirm it via HID —
+            // Return activates the default "Install" (and any follow-on "Agree"). The guest removes the
+            // sentinel once the tools are present, so we stop. (A stray Return into Terminal is a
+            // harmless newline.)
+            if fm.fileExists(atPath: cltPromptURL.path) {
+                await surface.send(name: name, .key(chord: "return"))
             }
             let detail = running
                 ? (Self.lastProvisionLogLine(at: logURL) ?? "Running the provisioner in the guest…")

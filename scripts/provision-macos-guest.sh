@@ -43,6 +43,10 @@ AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 # script or into the agent home; else the shared workspace (virtiofs) if the host staged it there.
 PUBKEY_ARG="${1:-}"
 SHARED_WORKSPACE="/Volumes/My Shared Files/workspace"
+# The host-provisioning share (STATUS/STARTED/provision.log live here). Used to signal the host — e.g.
+# to auto-confirm the Command Line Tools install-on-demand dialog via HID (see Phase 3). Only present
+# during a host-driven base build; harmless when absent.
+PROVISION_SHARE="/Volumes/My Shared Files/nucleic-provision"
 
 echo "▸ Provisioning this macOS guest as Nucleic's golden base (user: $AGENT_USER, home: $AGENT_HOME)"
 
@@ -135,8 +139,13 @@ else
     echo "  installing via softwareupdate: $CLT_LABEL"
     run_timeout 1800 sudo softwareupdate -i "$CLT_LABEL" --verbose || true
   else
-    echo "  ⚠ softwareupdate couldn't enumerate the CLT (common on betas / slow SU servers). Kicking"
-    echo "    off xcode-select --install; the on-demand trigger lets it download without the GUI click." >&2
+    # softwareupdate can't enumerate the CLT (the norm on betas — it's not in the SU catalog), so the
+    # on-demand dialog is the only installer. Signal the host to auto-confirm that dialog via HID
+    # (it presses Return → the default "Install"), then trigger it. The host stops when we clear the
+    # sentinel below (once the CLT are present).
+    echo "  ⚠ softwareupdate couldn't enumerate the CLT; using the on-demand installer (host confirms"
+    echo "    its dialog automatically) …" >&2
+    : > "$PROVISION_SHARE/CLT_PROMPT" 2>/dev/null || true
     sudo xcode-select --install >/dev/null 2>&1 || xcode-select --install >/dev/null 2>&1 || true
   fi
   sudo rm -f "$TRIGGER" 2>/dev/null || rm -f "$TRIGGER" 2>/dev/null || true
@@ -147,6 +156,8 @@ else
     clt_present && { echo "  ✓ CLT installed at $(xcode-select -p)."; break; }
     sleep 15
   done
+  # Tell the host to stop confirming the (now-handled) CLT dialog.
+  rm -f "$PROVISION_SHARE/CLT_PROMPT" 2>/dev/null || true
 fi
 clt_present || echo "  ⚠ CLT still absent after Phase 3 — downstream steps that need them are guarded/skipped." >&2
 
