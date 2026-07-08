@@ -761,6 +761,115 @@ private struct MacVMSettingsTab: View {
             }
             .disabled(!serviceEnabled || !supported)
 
+            Section("Linux virtual machines") {
+                Toggle("Enable Linux VM service", isOn: $linuxServiceEnabled)
+                    .disabled(!supported)
+                if !supported {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text("Running Linux guests requires Apple silicon.").font(.caption)
+                    }
+                } else {
+                    Text("A full GUI Linux guest per session (Ubuntu + a minimal Wayland desktop) — the "
+                        + "sibling of the macOS VM on the same Virtualization stack. Exec and computer use "
+                        + "work over the guest's virtio-gpu display + USB input, no in-guest permissions. "
+                        + "A separate opt-in with its own base-image build.")
+                        .settingsCaption()
+                    LearnMoreLink(url: SupportURL.macVMs)
+                }
+                Toggle("Expose to sandboxed sessions by default", isOn: $linuxExposeByDefault)
+                    .disabled(!linuxServiceEnabled || !supported)
+                Toggle("Virtual computer use", isOn: $linuxComputerUseByDefault)
+                    .disabled(!linuxServiceEnabled || !supported)
+                Text("Boots the guest with a virtio-gpu display + USB keyboard/pointer so the agent can "
+                    + "see and drive the Linux desktop host-side — no in-guest agent, TCC, or SIP.")
+                    .settingsCaption()
+
+                DisclosureGroup("Advanced", isExpanded: $linuxAdvancedExpanded) {
+                    Text("Override the boot artifacts (leave blank for the pinned Ubuntu 24.04 arm64 "
+                        + "defaults). The kernel may be a gzip vmlinuz; it's decompressed automatically.")
+                        .settingsCaption()
+                    TextField("Kernel URL", text: $linuxKernelURL, prompt: Text(MacVMSettings.defaultLinuxKernelURL))
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Initrd URL", text: $linuxInitrdURL, prompt: Text(MacVMSettings.defaultLinuxInitrdURL))
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Root filesystem URL", text: $linuxRootfsURL, prompt: Text(MacVMSettings.defaultLinuxRootfsURL))
+                        .textFieldStyle(.roundedBorder)
+                }
+                .disabled(!linuxServiceEnabled || !supported)
+            }
+
+            Section("Linux base image") {
+                if let baseProgress, linuxBuilding {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(seenBuildPhases, id: \.self) { phase in
+                            buildStageRow(
+                                phase,
+                                active: phase == baseProgress.phase && phase != .ready,
+                                fraction: baseProgress.fraction,
+                                detail: phase == baseProgress.phase ? baseProgress.detail : nil)
+                        }
+                    }
+                    Text("This can take a while — downloading the kernel + Ubuntu root filesystem, "
+                        + "assembling the disk in-guest, then installing the desktop + toolchain. It runs "
+                        + "in the background; you can keep working.")
+                        .settingsCaption()
+                } else {
+                    Button {
+                        Task { await runLinuxBaseBuild() }
+                    } label: {
+                        Label(
+                            linuxBaseStatus?.installed == true
+                                ? "Rebuild Linux base image" : "Build Linux base image",
+                            systemImage: "square.and.arrow.down.on.square")
+                            .padding(.vertical, 4)
+                    }
+                    .disabled(!linuxServiceEnabled || !supported || linuxBuilding || linuxDeleting || building)
+                    if let linuxBaseStatus, linuxBaseStatus.installed {
+                        if linuxBaseStatus.provisioned {
+                            Label("Ready — Linux desktop + builds + computer use.",
+                                systemImage: "checkmark.seal.fill")
+                                .font(.caption).foregroundStyle(.green)
+                        } else {
+                            Label("Installed — desktop/toolchain provisioning incomplete; rebuild.",
+                                systemImage: "checkmark.circle").font(.caption)
+                        }
+                        Button(role: .destructive) {
+                            confirmingLinuxDelete = true
+                        } label: {
+                            Label("Delete Linux base image…", systemImage: "trash")
+                        }
+                        .disabled(!supported || linuxBuilding || linuxDeleting)
+                    }
+                }
+                if let linuxBuildError {
+                    Text(linuxBuildError).font(.caption).foregroundStyle(.red)
+                }
+            }
+            .disabled(!supported)
+            .confirmationDialog(
+                "Delete the installed Linux base image?", isPresented: $confirmingLinuxDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Delete & rebuild", role: .destructive) {
+                    Task { await deleteLinuxBaseImage() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Removes the installed Linux base so the next build rebuilds it from scratch "
+                    + "(re-downloads the kernel + root filesystem). Running sessions are unaffected.")
+            }
+
+            Section("Per-session VM resources") {
+                Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
+                Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
+                Stepper("Max concurrent VMs: \(maxConcurrent)", value: $maxConcurrent, in: 1...8)
+                Text("Applies to macOS and Linux guests alike. macOS caps how many macOS guests run at "
+                    + "once (2 on recent releases); extra agents queue for a VM rather than failing.")
+                    .settingsCaption()
+            }
+            .disabled((!serviceEnabled && !linuxServiceEnabled) || !supported)
+
             if !runningVMs.isEmpty {
                 Section("Running now") {
                     ForEach(runningVMs, id: \.name) { vm in
