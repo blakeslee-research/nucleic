@@ -1754,6 +1754,25 @@ public final class AppStore: ConflictArbiter {
         return "Copied into \(succeeded) of \(running.count) \(vmWord); \(failures.count) failed: \(failLine)"
     }
 
+    /// Inject the currently-configured "Included apps" into the golden base image without a full
+    /// rebuild (the engine boots the base briefly, copies them in, and powers it off), so every future
+    /// session clone includes them. Returns a short, human-readable summary for the settings panel;
+    /// never throws — a failure is folded into the message.
+    public func addIncludedAppsToMacVMBase() async -> String {
+        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        let apps = MacVMSettings.bundledAppPaths
+        guard !apps.isEmpty else { return "No included apps are configured to add." }
+        do {
+            let installed = try await macVMManager.installAppsIntoBase(appPaths: apps)
+            let n = installed.count
+            guard n > 0 else { return "No apps were added (the selected bundles no longer exist)." }
+            return "Added \(n) app\(n == 1 ? "" : "s") to the base image. New VMs will include "
+                + "\(n == 1 ? "it" : "them")."
+        } catch {
+            return "Couldn't add apps to the base image: \(error)"
+        }
+    }
+
     /// The current GUI screenshot (base64 JPEG) of a running per-session macOS VM, for the live monitor
     /// panel. `nil` when the service isn't wired, the VM isn't running, or capture is unavailable.
     public func captureMacVMScreen(name: String) async -> String? {
