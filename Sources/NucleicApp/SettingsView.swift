@@ -553,18 +553,8 @@ private struct MacVMSettingsTab: View {
                 }
                 Picker("Guest macOS image", selection: $restoreImageChoice) {
                     Text("Latest supported (default)").tag("")
-                    ForEach(Self.ipswCatalog) { section in
-                        if section.title.isEmpty {
-                            ForEach(section.choices) { choice in
-                                Text(choice.label).tag(choice.id)
-                            }
-                        } else {
-                            Section(section.title) {
-                                ForEach(section.choices) { choice in
-                                    Text(choice.label).tag(choice.id)
-                                }
-                            }
-                        }
+                    ForEach(Self.ipswCatalog) { choice in
+                        Text(choice.label).tag(choice.id)
                     }
                 }
                 .onChange(of: restoreImageChoice) { _, newValue in
@@ -634,34 +624,20 @@ private struct MacVMSettingsTab: View {
         let url: String
     }
 
-    /// A group of choices in the picker. An empty `title` renders as ungrouped top-level entries;
-    /// a non-empty `title` becomes a `Section` header (e.g. "macOS 27").
-    private struct IPSWSection: Identifiable {
-        var id: String { title.isEmpty ? "__top" : title }
-        let title: String
-        let choices: [IPSWChoice]
-    }
-
     /// Hardcoded list of guest macOS restore images offered in the picker. Selecting one writes its
     /// `url` into the `restoreImageURL` setting (empty → clears it, i.e. latest supported).
-    private static let ipswCatalog: [IPSWSection] = [
-        IPSWSection(title: "", choices: [
-            IPSWChoice(id: "macos15", label: "macOS 15 (Compatibility)", url: ""),
-            IPSWChoice(id: "macos26", label: "macOS 26", url: ""),
-        ]),
-        IPSWSection(title: "macOS 27", choices: [
-            IPSWChoice(
-                id: "macos27-devbeta3",
-                label: "Developer Beta 3",
-                url: "https://updates.cdn-apple.com/2026SummerSeed/fullrestores/140-36017/"
-                    + "0F8D2136-7924-4F3E-A9AA-99722A9EFB39/UniversalMac_27.0_26A5378j_Restore.ipsw"),
-            IPSWChoice(id: "macos27-publicbeta", label: "Public Beta", url: ""),
-        ]),
+    private static let ipswCatalog: [IPSWChoice] = [
+        IPSWChoice(
+            id: "macos27-devbeta",
+            label: "macOS 27 Developer Beta",
+            url: "https://updates.cdn-apple.com/2026SummerSeed/fullrestores/140-36017/"
+                + "0F8D2136-7924-4F3E-A9AA-99722A9EFB39/UniversalMac_27.0_26A5378j_Restore.ipsw"),
+        IPSWChoice(id: "macos27-publicbeta", label: "macOS 27 Public Beta", url: ""),
     ]
 
     /// Look up a catalog choice by its picker id.
     private static func ipswChoice(for id: String) -> IPSWChoice? {
-        ipswCatalog.lazy.flatMap(\.choices).first { $0.id == id }
+        ipswCatalog.first { $0.id == id }
     }
 
     /// Apply a picker selection: write the chosen image's URL into the restore-image URL setting
