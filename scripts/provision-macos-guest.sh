@@ -43,6 +43,10 @@ AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 # script or into the agent home; else the shared workspace (virtiofs) if the host staged it there.
 PUBKEY_ARG="${1:-}"
 SHARED_WORKSPACE="/Volumes/My Shared Files/workspace"
+# The host-provisioning share (STATUS/STARTED/provision.log live here). Used to signal the host — e.g.
+# to auto-confirm the Command Line Tools install-on-demand dialog via HID (see Phase 3). Only present
+# during a host-driven base build; harmless when absent.
+PROVISION_SHARE="/Volumes/My Shared Files/nucleic-provision"
 
 echo "▸ Provisioning this macOS guest as Nucleic's golden base (user: $AGENT_USER, home: $AGENT_HOME)"
 
