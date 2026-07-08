@@ -237,6 +237,39 @@ import Testing
         #expect(MacVMEngine.scrollDeltas(direction: "right", amount: 2) == (-2, 0))
     }
 
+    // MARK: - Resource probe parsing (Control panel VM meters)
+
+    @Test func parseResourceProbeComputesUsedMemoryAndCPUFromIdle() {
+        // vm_stat (16 KiB pages) + a `top` "CPU usage" line, as the guest emits them.
+        let probe = """
+        Mach Virtual Memory Statistics: (page size of 16384 bytes)
+        Pages free:                                1000.
+        Pages active:                              2000.
+        Pages inactive:                             500.
+        Pages wired down:                          1000.
+        Pages occupied by compressor:               500.
+        __CPU__
+        CPU usage: 4.76% user, 9.52% sys, 85.71% idle
+        """
+        let total: UInt64 = 8 * 1_073_741_824  // 8 GiB ceiling
+        let sample = MacVMEngine.parseResourceProbe(probe, memoryTotal: total)
+        // used = (active + wired + compressed) × page size = 3500 × 16384.
+        #expect(sample.memoryUsedBytes == 3500 * 16384)
+        #expect(sample.memoryTotalBytes == total)
+        // CPU = 100 − idle, within float tolerance.
+        #expect(abs(sample.cpuPercent - (100 - 85.71)) < 0.01)
+    }
+
+    @Test func parseResourceProbeDegradesToCeilingOnBlankOutput() {
+        // A missing/garbled probe must not throw — it yields a ceiling-only sample (zeros).
+        let total: UInt64 = 4 * 1_073_741_824
+        let sample = MacVMEngine.parseResourceProbe("", memoryTotal: total)
+        #expect(sample.memoryUsedBytes == 0)
+        #expect(sample.cpuPercent == 0)
+        #expect(sample.memoryTotalBytes == total)
+        #expect(sample.memoryPercent == 0)
+    }
+
     @Test func parseProvisionStatusReadsGuestReadbackLine() {
         let flags = MacVMEngine.parseProvisionStatus("SIP=1 APP=1 LA=1 TCC=3")
         #expect(flags.sipDisabled)
