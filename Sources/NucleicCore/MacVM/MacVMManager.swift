@@ -131,6 +131,13 @@ public actor MacVMManager {
         await engine.captureScreen(name: name)
     }
 
+    /// Best-effort CPU/RAM sample of the named running VM for the Control panel's resource meters, or
+    /// `nil` when it isn't running. No lifecycle effect. Probes the guest over SSH, so callers should
+    /// refresh it off their critical path (see `AppStore.refreshMacVMUsageInBackground`).
+    public func sampleResourceUsage(name: String) async -> MacVMResourceSample? {
+        await engine.sampleResourceUsage(name: name)
+    }
+
     /// The one-time base-image build progress (download/install/provision), for the settings panel.
     public func baseProgress() async -> MacVMBaseProgress? {
         await engine.currentBaseProgress()
