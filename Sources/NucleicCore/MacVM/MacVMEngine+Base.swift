@@ -387,15 +387,14 @@ extension MacVMEngine {
             baseProgress = nil
             if let e = error as? MacVMError { throw e }
             // A newer-than-host guest can pass the hardware-model check yet still fail to install:
-            // `VZMacOSInstaller` can't install a guest newer than the host (and Apple has confirmed a
-            // 26-host↔27-IPSW installer incompatibility specifically). Add an actionable hint.
+            // `VZMacOSInstaller` can't install a guest newer than the host. Add an actionable hint.
             let hostMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
             var hint = ""
             if osv.majorVersion > hostMajor {
                 hint = " — note: installing a macOS \(osv.majorVersion) guest from a macOS \(hostMajor) "
-                    + "host is not supported (a guest can't be newer than the host; macOS 26→27 install "
-                    + "is a known Apple limitation). Build the base on a macOS \(osv.majorVersion) host, "
-                    + "or pin an older restore image (Settings ▸ Virtual Machines)."
+                    + "host is not supported: the guest can't be newer than the host, and macOS 27 is "
+                    + "required. Build the base on a host running at least macOS \(osv.majorVersion) "
+                    + "(Settings ▸ Virtual Machines)."
             }
             throw MacVMError.installFailed(String(describing: error) + hint)
         }
