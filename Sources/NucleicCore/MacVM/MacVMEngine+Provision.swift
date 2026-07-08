@@ -215,7 +215,7 @@ extension MacVMEngine {
             mac: mac, mounts: [mount])
         let instance = MacVMInstance(configuration: config, label: "base-provision", mainQueue: true)
         do {
-            if declarativeFirstBoot {
+            if declarativeFirstBoot, #available(macOS 27.0, *) {
                 try await instance.startWithProvisioning(
                     fullName: "Nucleic Agent", username: user, password: password)
             } else {
