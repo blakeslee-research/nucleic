@@ -227,6 +227,33 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
         writeFrame(MacVMAgentWire.requestLineRaw(fields))
     }
 
+    /// Fully write one frame, blocking on backpressure until done or `deadline` passes — the reliable
+    /// counterpart to ``writeFrame`` for bulk stdin (``writeStdinRaw``), which must never drop a chunk.
+    /// Returns whether the whole frame was written.
+    private func writeFrameBlocking(_ data: Data, deadline: Date) -> Bool {
+        lock.lock()
+        let done = finished
+        lock.unlock()
+        if done { return false }
+        var remaining = data
+        while !remaining.isEmpty {
+            let written = remaining.withUnsafeBytes { raw in write(fd, raw.baseAddress, raw.count) }
+            if written > 0 {
+                remaining = remaining.dropFirst(written)
+            } else if written < 0, errno == EAGAIN || errno == EINTR {
+                if Date() >= deadline { return false }
+                lock.lock()
+                let torn = finished
+                lock.unlock()
+                if torn { return false }
+                usleep(2000)
+            } else {
+                return false  // fd error — the read loop surfaces the teardown
+            }
+        }
+        return true
+    }
+
     /// Blocking-ish write of a whole control frame (tiny), serialized against other writers. Spins on
     /// EAGAIN since the fd is nonblocking; drops the frame if the connection has been torn down.
     private func writeFrame(_ data: Data) {
