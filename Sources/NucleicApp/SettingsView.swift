@@ -852,6 +852,13 @@ private struct MacVMSettingsTab: View {
                     } else {
                         ProgressView().progressViewStyle(.linear)
                     }
+                    if let detail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .textSelection(.enabled)
+                    }
                 }
             }
         }
