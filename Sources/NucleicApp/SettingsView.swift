@@ -531,10 +531,12 @@ private struct MacVMSettingsTab: View {
                 DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
                     Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
                         .disabled(!serviceEnabled || !supported)
-                    Text("Automatically opens the live guest-screen monitor for every macOS VM the "
-                        + "instant it boots — whatever launched it. Normally the monitor is opened on "
-                        + "demand (the Control panel's \"Observe\"); this forces it always-on. Useful "
-                        + "for Nucleic developers, or anyone diagnosing a VM that won't behave.")
+                    Text("Pops a live guest-screen window for every session macOS VM the instant it "
+                        + "boots — whatever launched it (a session tool or computer use) and whichever "
+                        + "chat is open, or none. The window closes when the VM stops. Normally the screen "
+                        + "is watched on demand (the Control panel's \"Observe\"); this forces it "
+                        + "always-on — useful for Nucleic developers, or anyone diagnosing a VM that "
+                        + "won't behave. (The base-image build has its own progress view above.)")
                         .settingsCaption()
                 }
             }
@@ -748,11 +750,9 @@ private struct MacVMSettingsTab: View {
                     Label("Boot base in Recovery", systemImage: "lifepreserver")
                 }
                 .disabled(recoveryBooting)
-                Label(
-                    "The semantic AX agent isn't ready. Its grants normally apply automatically during "
+                Text("The semantic AX agent isn't ready. Its grants normally apply automatically during "
                         + "the base build; if it's still not ready, apply them manually with the steps in "
-                        + "the setup guide.",
-                    systemImage: "exclamationmark.triangle.fill")
+                        + "the setup guide.")
                     .font(.caption).foregroundStyle(.orange)
                 LearnMoreLink("Setup guide", url: SupportURL.macVMAXAgent)
             }

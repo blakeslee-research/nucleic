@@ -237,6 +237,10 @@ struct RootView: View {
         // Keep the on-device-model activity light live the whole time the window is up,
         // so the toolbar reflects soft-AI work running in any session, not just the open one.
         .task { await afmActivity.run() }
+        // Keep the "Always open VM guest display" watcher live for the whole window: it surfaces a
+        // floating guest-screen window for every running macOS VM (and closes them as VMs stop),
+        // independent of which chat is open — so it works from Home, a project, or with no chat at all.
+        .task { await watchGuestDisplays() }
         .toolbarBackground(.visible, for: .windowToolbar)
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
@@ -538,6 +542,20 @@ struct RootView: View {
             ?? store.summaries.first(where: { $0.id == sessionID })?.projectID
         if let projectID, let project = store.projectSummary(projectID) { return project.name }
         return "Nucleic"
+    }
+
+    /// Drive the floating VM guest-display windows for the life of the window. When "Always open VM
+    /// guest display" is on, this reconciles a window per running macOS VM a couple of times a second;
+    /// when it's off (or no VM is running) `sync` tears any windows down. Runs regardless of what the
+    /// detail pane is showing, so a guest is visible even with no chat open. No-op on unsupported hosts.
+    private func watchGuestDisplays() async {
+        guard store.macVMSupported else { return }
+        while !Task.isCancelled {
+            let enabled = MacVMSettings.alwaysOpenGuestDisplay
+            let running = enabled ? await store.runningMacVMs() : []
+            MacVMGuestDisplayController.shared.sync(running: running, enabled: enabled, store: store)
+            try? await Task.sleep(for: .seconds(2))
+        }
     }
 
     /// Below this sidebar width, the trailing swipe shows Archive only (no Delete),
