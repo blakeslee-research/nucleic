@@ -207,9 +207,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         view.scrollWheel(with: e)
     }
 
-    private func postStroke(
-        _ s: MacVMKeyStroke, window: NSWindow, view: NSView, characters: String = ""
-    ) {
+    private func postStroke(_ s: MacVMKeyStroke, window: NSWindow) {
         // Build CGEvent-backed key events (like the scroll path). `VZVirtualMachineView` forwards a key
         // to the guest by reading the event's underlying CGEvent to derive the HID scancode; a
         // hand-built `NSEvent.keyEvent` has no CGEvent (`cgEvent == nil`), so it types nothing in the
