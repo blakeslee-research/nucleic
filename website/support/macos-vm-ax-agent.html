@@ -220,10 +220,9 @@
     <p>The default host-side path is enough for most GUI work. Reach for the semantic agent when one of these applies:</p>
     <ul>
       <li><strong>You want robust, semantic control.</strong> Instead of guessing pixel coordinates and clicking blind, the agent reads the accessibility tree and acts on a control by its identity — the way professional macOS UI automation works. It's far less fragile than pixel targeting.</li>
-      <li><strong>Your guest is macOS&nbsp;26 and app windows show up blank in screenshots.</strong> On a macOS&nbsp;26 (Tahoe) guest, a Virtualization-framework framebuffer bug can blank rendered app windows in pixel screenshots. The accessibility tree is produced from the app's semantic model, independent of what's on screen — so semantic control keeps working when the pixels don't.</li>
       <li><strong>You're debugging a Mac or iOS app's UI</strong> and want the full accessibility tree — roles, values, focus state — the way a developer expects to inspect it.</li>
     </ul>
-    <div class="callout tip"><span class="lbl">Rule of thumb</span>If your guest is macOS&nbsp;27 and screenshots look fine, the default path is simpler and needs no setup. Enable the semantic agent when you specifically want by-identity control or you're on a macOS&nbsp;26 guest.</div>
+    <div class="callout tip"><span class="lbl">Rule of thumb</span>The default path is simpler and needs no setup, so it's the right default for most GUI work. Enable the semantic agent when you specifically want robust, by-identity control or you're inspecting an app's accessibility tree.</div>
   </section>
 
   <section id="what">
