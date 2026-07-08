@@ -42,6 +42,12 @@ public actor MacVMManager {
         "nucleic-mac-\(session.short.lowercased())\(ContainerManager.channelSuffix)"
     }
 
+    /// Stable **Linux**-VM name for a session — the `nucleic-lin-<short>` sibling of ``vmName(for:)``.
+    /// A distinct prefix so a session's Linux and macOS clones never collide on the shared clone store.
+    public nonisolated static func linuxVMName(for session: SessionID) -> String {
+        "nucleic-lin-\(session.short.lowercased())\(ContainerManager.channelSuffix)"
+    }
+
     /// Ensure the session's macOS VM is up and return its name plus SSH-reachable IP. Marks a turn as
     /// in-flight; pair with ``finished(name:)``. The concurrent-guest ceiling is enforced *inside* the
     /// engine (atomically, on the actor that owns the live registry), which throws
