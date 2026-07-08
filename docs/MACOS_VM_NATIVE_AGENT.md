@@ -264,12 +264,12 @@ again**. A stale ref returns `kAXErrorInvalidUIElement`, which the host surfaces
 
 ## 7. Screen capture — ScreenCaptureKit
 
-For pixels (when the guest renders): `SCShareableContent.current` → `SCContentFilter` (full display or a
-specific `SCWindow`) → `SCScreenshotManager.captureImage(contentFilter:configuration:)` (macOS 14+) →
-`CGImage` → JPEG. In-process, no `screencapture` CLI, no `launchctl asuser`, no base64-over-SSH. Needs
-Screen Recording TCC + an Aqua session. On a Tahoe framebuffer-bug guest this returns blank app windows
-(SCK can't fix a compositor defect) — which is exactly why **AX (§6), not SCK, is the Tahoe workaround**,
-and why `ax_dump` should be the model's primary "look" primitive there.
+For pixels: `SCShareableContent.current` → `SCContentFilter` (full display or a specific `SCWindow`) →
+`SCScreenshotManager.captureImage(contentFilter:configuration:)` (macOS 14+) → `CGImage` → JPEG.
+In-process, no `screencapture` CLI, no `launchctl asuser`, no base64-over-SSH. Needs Screen Recording
+TCC + an Aqua session. Capture depends on the compositor rendering the window, so **AX (§6), not SCK,
+is the robust "look" primitive** whenever a control exposes a semantic identity — pixels are the
+fallback for custom-drawn UI.
 
 ---
 
