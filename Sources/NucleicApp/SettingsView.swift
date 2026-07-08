@@ -531,14 +531,12 @@ private struct MacVMSettingsTab: View {
                     LabeledContent("Installed guest macOS", value: baseOSVersion)
                 }
                 if let baseProgress {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(baseProgress.label).font(.caption)
-                        if let fraction = baseProgress.fraction {
-                            ProgressView(value: fraction)
-                                .progressViewStyle(.linear)
-                        } else {
-                            ProgressView()
-                                .progressViewStyle(.linear)
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(seenBuildPhases, id: \.self) { phase in
+                            buildStageRow(
+                                phase,
+                                active: phase == baseProgress.phase && phase != .ready,
+                                fraction: baseProgress.fraction)
                         }
                     }
                 } else {
