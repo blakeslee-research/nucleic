@@ -446,19 +446,19 @@ static void run_exec(int fd, const char *command, const char *leftover, size_t l
     fcntl(out_r, F_SETFL, O_NONBLOCK);
     fcntl(err_r, F_SETFL, O_NONBLOCK);
 
+    int stdin_closed = 0, out_open = 1, err_open = 1, exited = 0, status = 0;
+
     struct linebuf lb = {0};
     if (leftover && leftover_len) {
         lb_append(&lb, leftover, leftover_len);
         char *line;
-        int stdin_closed = 0;
         while ((line = lb_next_line(&lb))) {
             if (line[0]) handle_host_frame(line, child_stdin, &stdin_closed, pid);
             free(line);
         }
-        // Note: stdin_closed is local here; recompute below in the loop's own state.
     }
 
-    int stdin_closed = 0, out_open = 1, err_open = 1, exited = 0, status = 0;
+
     unsigned char buf[65536];
     while (!(exited && !out_open && !err_open)) {
         struct pollfd pfds[3];
