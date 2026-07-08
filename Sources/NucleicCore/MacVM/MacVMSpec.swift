@@ -240,9 +240,13 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     public var sipDisabled: Bool
     /// The AX agent is installed AND its TCC grants are in place — semantic `ax_*` control will work.
     public var axAgentReady: Bool
-    /// Installed guest macOS version / build, for display + host-compatibility checks.
+    /// Installed guest OS version / build, for display + host-compatibility checks (a macOS version
+    /// like `26.0`, or an Ubuntu release like `24.04`).
     public var osVersion: String?
     public var buildVersion: String?
+    /// Which guest OS this base holds. Defaults to macOS so older `bundle.json` files (which predate
+    /// the key) read back correctly.
+    public var os: GuestOS
 
     /// Computer use (screenshot + click/type/scroll) works host-side on ANY installed base — no
     /// provisioning, no SIP. So "computer-use-ready" is simply "installed".
@@ -251,7 +255,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     public init(
         installed: Bool = false, accountProvisioned: Bool = false, provisioned: Bool = false,
         agentInstalled: Bool = false, sipDisabled: Bool = false, axAgentReady: Bool = false,
-        osVersion: String? = nil, buildVersion: String? = nil
+        osVersion: String? = nil, buildVersion: String? = nil, os: GuestOS = .macOS
     ) {
         self.installed = installed
         self.accountProvisioned = accountProvisioned
@@ -261,6 +265,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         self.axAgentReady = axAgentReady
         self.osVersion = osVersion
         self.buildVersion = buildVersion
+        self.os = os
     }
 
     /// Parse from a decoded `bundle.json` dictionary, defaulting any keys an older base predates.
@@ -274,7 +279,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             // Accept the legacy `computerUseReady` key (its old meaning was the agent path).
             axAgentReady: (json["axAgentReady"] as? Bool) ?? (json["computerUseReady"] as? Bool) ?? false,
             osVersion: json["osVersion"] as? String,
-            buildVersion: json["buildVersion"] as? String)
+            buildVersion: json["buildVersion"] as? String,
+            os: (json["os"] as? String).flatMap(GuestOS.init(rawValue:)) ?? .macOS)
     }
 
     /// Serialize back to the `bundle.json` dictionary shape (JSON-safe values only).
@@ -283,6 +289,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             "installed": installed, "accountProvisioned": accountProvisioned,
             "provisioned": provisioned, "agentInstalled": agentInstalled,
             "sipDisabled": sipDisabled, "axAgentReady": axAgentReady,
+            "os": os.rawValue,
         ]
         if let osVersion { d["osVersion"] = osVersion }
         if let buildVersion { d["buildVersion"] = buildVersion }
@@ -291,7 +298,15 @@ public struct MacVMBaseStatus: Sendable, Equatable {
 
     /// A one-line human summary for the settings panel.
     public var summary: String {
-        if !installed { return "No base image built yet." }
+        if !installed {
+            return os == .linux ? "No Linux base image built yet." : "No base image built yet."
+        }
+        if os == .linux {
+            // Linux computer-use + exec are host-side + vsock — no account/SIP/AX concepts apply.
+            return provisioned
+                ? "Ready — Linux desktop + builds + computer use."
+                : "Installed — provisioning the Linux desktop + toolchain is incomplete."
+        }
         if !accountProvisioned { return "Installed — account setup incomplete." }
         if axAgentReady { return "Ready — builds + computer use + semantic AX." }
         if provisioned { return "Ready — builds + computer use." }
