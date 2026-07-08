@@ -168,13 +168,11 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             postScroll(dx: dx, dy: dy, view: view)
 
         case let .key(chord):
-            if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s, window: window, view: view) }
+            if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s, window: window) }
 
         case let .text(text):
             for ch in text {
-                if let s = MacVMKeyMap.stroke(forCharacter: ch) {
-                    postStroke(s, window: window, view: view, characters: String(ch))
-                }
+                if let s = MacVMKeyMap.stroke(forCharacter: ch) { postStroke(s, window: window) }
             }
         }
         entries[name] = e
@@ -209,24 +207,23 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         view.scrollWheel(with: e)
     }
 
-    private func postStroke(
-        _ s: MacVMKeyStroke, window: NSWindow, view: NSView, characters: String = ""
-    ) {
-        var flags: NSEvent.ModifierFlags = []
-        if s.command { flags.insert(.command) }
-        if s.shift { flags.insert(.shift) }
-        if s.option { flags.insert(.option) }
-        if s.control { flags.insert(.control) }
-        if s.function { flags.insert(.function) }
-        for type in [NSEvent.EventType.keyDown, .keyUp] {
-            if let e = NSEvent.keyEvent(
-                with: type, location: .zero, modifierFlags: flags,
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, characters: characters, charactersIgnoringModifiers: characters,
-                isARepeat: false, keyCode: s.keyCode)
-            {
-                window.sendEvent(e)
-            }
+    private func postStroke(_ s: MacVMKeyStroke, window: NSWindow) {
+        // Build CGEvent-backed key events (like the scroll path). `VZVirtualMachineView` forwards a key
+        // to the guest by reading the event's underlying CGEvent to derive the HID scancode; a
+        // hand-built `NSEvent.keyEvent` has no CGEvent (`cgEvent == nil`), so it types nothing in the
+        // guest. Modifiers ride on `CGEvent.flags`.
+        var cgFlags: CGEventFlags = []
+        if s.command { cgFlags.insert(.maskCommand) }
+        if s.shift { cgFlags.insert(.maskShift) }
+        if s.option { cgFlags.insert(.maskAlternate) }
+        if s.control { cgFlags.insert(.maskControl) }
+        if s.function { cgFlags.insert(.maskSecondaryFn) }
+        for down in [true, false] {
+            guard let cg = CGEvent(
+                keyboardEventSource: nil, virtualKey: s.keyCode, keyDown: down)
+            else { continue }
+            if !cgFlags.isEmpty { cg.flags = cgFlags }
+            if let e = NSEvent(cgEvent: cg) { window.sendEvent(e) }
         }
     }
 }
