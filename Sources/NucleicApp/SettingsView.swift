@@ -715,8 +715,7 @@ private struct MacVMSettingsTab: View {
         buildError = nil
         defer { building = false }
         do {
-            let path = restoreImagePath.trimmingCharacters(in: .whitespaces)
-            try await store.buildMacVMBaseImage(localRestoreImagePath: path.isEmpty ? nil : path)
+            try await store.buildMacVMBaseImage(localRestoreImagePath: nil)
         } catch {
             buildError = "\(error)"
         }
