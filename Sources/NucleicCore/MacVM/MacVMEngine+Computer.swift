@@ -1,14 +1,17 @@
 import Foundation
 
 /// Computer-use over the macOS guest: the agent SEES the VM's screen (screenshots) and DRIVES its
-/// mouse / keyboard / apps, using the VM as its own Mac development simulator. Everything runs in the
-/// guest over the existing SSH channel; the framework has no host-side screen/input API for Mac guests.
+/// mouse / keyboard / apps, using the VM as its own Mac development simulator. The framework has no
+/// host-side screen/input API for Mac guests, so this is done two ways — both **network-free**:
+///   • the **host-side surface** (`VZVirtualMachineView` framebuffer + synthesized HID) — the default,
+///     needs no guest software, no TCC, no SIP; and
+///   • the **native in-guest agent** over vsock (AX-semantic ops, and pixel ops via CGEvent).
 ///
-/// **The one governing fact** (see docs/MACOS_VM.md §computer-use): an SSH command lands in launchd's
-/// *Background* domain, but `screencapture`/`cliclick` must run inside the console user's *Aqua* GUI
-/// session. So every command here is re-dispatched with `launchctl asuser $(id -u) <abs-path>`, and the
-/// base image is provisioned with **auto-login** (so an Aqua session exists) plus pre-granted **Screen
-/// Recording** + **Accessibility** TCC (the tools no-op / capture black without them).
+/// A last-resort fallback drives `screencapture`/`cliclick` inside the guest **over the vsock exec
+/// channel** (``run``). Because those tools must run in the console user's *Aqua* GUI session (an exec
+/// lands in launchd's *Background* domain), each is re-dispatched with `launchctl asuser $(id -u)
+/// <abs-path>`, and it needs Screen Recording + Accessibility TCC — which is why the surface/agent
+/// paths above are preferred (they avoid those permission prompts entirely).
 ///
 /// Coordinates: the VZ display is 1920×1200 @ 80 PPI (1×, non-Retina), so screenshot pixels map 1:1 to
 /// click coordinates — the agent targets exactly what it sees, no scaling.
