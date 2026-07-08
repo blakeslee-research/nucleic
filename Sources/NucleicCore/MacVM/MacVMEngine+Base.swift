@@ -22,18 +22,37 @@ public struct MacVMBundle: Sendable, Equatable {
     public let root: URL
     public init(root: URL) { self.root = root }
 
+    // macOS-guest artifacts (Mac platform identity + NVRAM).
     public var hardwareModelURL: URL { root.appendingPathComponent("HardwareModel") }
     public var machineIdentifierURL: URL { root.appendingPathComponent("MachineIdentifier") }
     public var auxiliaryStorageURL: URL { root.appendingPathComponent("AuxiliaryStorage") }
+    /// The system disk — the macOS install, or (for a Linux guest) the ext4 root filesystem.
     public var diskImageURL: URL { root.appendingPathComponent("Disk.img") }
     public var macAddressURL: URL { root.appendingPathComponent("MACAddress") }
     public var metadataURL: URL { root.appendingPathComponent("bundle.json") }
 
-    /// True when every artifact needed to boot the guest is present.
-    public var isComplete: Bool {
+    // Linux-guest artifacts (`VZLinuxBootLoader` boots an external kernel + initrd; there is no
+    // in-disk bootloader). The kernel is an *uncompressed* arm64 `Image`; the cmdline is persisted so
+    // a clone boots with the exact command line the base was provisioned under.
+    public var kernelURL: URL { root.appendingPathComponent("vmlinux") }
+    public var initrdURL: URL { root.appendingPathComponent("initrd.img") }
+    public var cmdlineURL: URL { root.appendingPathComponent("cmdline") }
+
+    /// True when every artifact needed to boot a **macOS** guest is present.
+    public var isComplete: Bool { isComplete(for: .macOS) }
+
+    /// True when every artifact needed to boot `os` is present. A macOS guest needs the Mac platform
+    /// identity + NVRAM + disk; a Linux guest needs the kernel + initrd + rootfs disk.
+    public func isComplete(for os: GuestOS) -> Bool {
         let fm = FileManager.default
-        return [hardwareModelURL, machineIdentifierURL, auxiliaryStorageURL, diskImageURL]
-            .allSatisfy { fm.fileExists(atPath: $0.path) }
+        let required: [URL]
+        switch os {
+        case .macOS:
+            required = [hardwareModelURL, machineIdentifierURL, auxiliaryStorageURL, diskImageURL]
+        case .linux:
+            required = [kernelURL, initrdURL, diskImageURL]
+        }
+        return required.allSatisfy { fm.fileExists(atPath: $0.path) }
     }
 }
 
