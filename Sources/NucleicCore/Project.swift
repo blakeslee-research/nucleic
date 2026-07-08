@@ -594,14 +594,17 @@ public enum MacVMSettings {
     public static var serviceEnabled: Bool { defaults.bool(forKey: serviceEnabledKey) }
 
     /// Whether sandboxed sessions expose `mac_vm_exec` by default (only while the service is on).
+    /// Defaults to `true` when unset; an explicit stored `false` still wins (`object(forKey:)`
+    /// distinguishes "unset" from a stored `false`, which `bool(forKey:)` cannot).
     public static var exposeByDefault: Bool {
-        serviceEnabled && defaults.bool(forKey: exposeByDefaultKey)
+        serviceEnabled && (defaults.object(forKey: exposeByDefaultKey) as? Bool ?? true)
     }
 
     /// Whether sandboxed sessions expose `mac_vm_computer` (GUI computer-use) by default (only while
     /// the service is on). Host-side virtual IO, so any installed base can serve it — no provisioning.
+    /// Defaults to `true` when unset; an explicit stored `false` still wins.
     public static var computerUseByDefault: Bool {
-        serviceEnabled && defaults.bool(forKey: computerUseByDefaultKey)
+        serviceEnabled && (defaults.object(forKey: computerUseByDefaultKey) as? Bool ?? true)
     }
 
     /// Whether the base image installs the optional in-guest semantic AX agent (the by-identity
