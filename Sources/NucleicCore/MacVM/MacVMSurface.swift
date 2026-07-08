@@ -30,11 +30,19 @@ public protocol MacVMSurfaceHost: AnyObject, Sendable {
     /// click into — a base build that's misbehaving. On-screen rendering is live even when programmatic
     /// framebuffer *captures* come back blank (a known recent-guest quirk). Default: no-op.
     func setObserverVisible(name: String, visible: Bool) async
+    /// Show (`visible: true`) or hide the surface's live `VZVirtualMachineView` on-screen as an
+    /// **operator-assist viewer** for `name` — the user-facing sibling of ``setObserverVisible``. Same
+    /// mechanism (bring the normally off-screen HID window into a titled, resizable, key window), but
+    /// titled for the "the agent asked you to take the wheel" hand-off (`mac_vm_request_operator`), so
+    /// the user can click and type straight into the guest. Default: no-op.
+    func presentOperatorAssist(name: String, visible: Bool) async
 }
 
 extension MacVMSurfaceHost {
     /// Surfaces without a diagnostic-monitor concept inherit a no-op.
     public func setObserverVisible(name: String, visible: Bool) async {}
+    /// Surfaces without an on-screen viewer inherit a no-op.
+    public func presentOperatorAssist(name: String, visible: Bool) async {}
 }
 
 /// A guest-space point (1920×1200 framebuffer coordinates).
