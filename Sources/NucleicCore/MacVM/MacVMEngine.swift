@@ -290,14 +290,14 @@ public actor MacVMEngine {
         #endif
     }
 
-    /// Run `argv` inside the named guest over SSH, returning a ``ProcessHandle`` whose stdio is the
-    /// remote command's stdio (streamed through the local `ssh` client). The agent's mac-VM tool
-    /// treats it identically to a host or containerized process.
+    /// Run `argv` inside the named guest **over vsock** (the in-guest agent's streaming `exec` op),
+    /// returning a ``ProcessHandle`` whose stdio is the remote command's stdio. The agent's mac-VM
+    /// tool treats it identically to a host or containerized process — see ``MacVMExecChannel``.
     public func exec(
         name: String, workdir: String?, env: [String: String], argv: [String]
     ) async throws -> any ProcessHandle {
         let body = argv.map(Self.shQuote).joined(separator: " ")
-        return try sshHandle(name: name, workdir: workdir, env: env, remoteBody: body)
+        return try await execHandle(name: name, workdir: workdir, env: env, remoteBody: body)
     }
 
     /// Convenience one-shot used by the `mac_vm_exec` tool: run a shell `command` inside the guest and
@@ -305,7 +305,7 @@ public actor MacVMEngine {
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:]
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
-        let handle = try sshHandle(name: name, workdir: workdir, env: env, remoteBody: command)
+        let handle = try await execHandle(name: name, workdir: workdir, env: env, remoteBody: command)
         // Drain both streams concurrently, then await exit — a big build must not deadlock on a full
         // stderr pipe while we read stdout (or vice versa).
         async let out = Self.collect(handle.stdoutLines)
