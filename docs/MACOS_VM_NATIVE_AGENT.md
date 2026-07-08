@@ -418,9 +418,8 @@ present.
    model guidance. This is where the semantic + framebuffer-independent wins land.
 4. ✅ **Provisioning + base image** — the agent, LaunchAgent, and TCC grants in
    `provision-macos-guest.sh` Phase 7d (agent app staged from `scripts/build-vm-agent.sh` output).
-5. ⬜ **Validate on a real guest** — smoke-test the vsock round-trip (§3.2), then confirm on Tahoe that
-   AX observe+control works with blank screenshots (§9); if so, Tahoe becomes viable for computer-use
-   *via AX*, relaxing the Sequoia-only recommendation for the control path.
+5. ⬜ **Validate on a real guest** — smoke-test the vsock round-trip (§3.2), then confirm AX
+   observe+control works on a macOS 27 guest (§9).
 
 ---
 
