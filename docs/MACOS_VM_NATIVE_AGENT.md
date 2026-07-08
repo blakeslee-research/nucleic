@@ -342,9 +342,10 @@ present.
   — `CGPreflight/CGRequestScreenCaptureAccess`). A proper signed **`.app` bundle** with a **native Mach-O**
   main executable is the *correct* shape (TCC mis-handles script-based executables, and macOS 26.1+ wants a
   real bundle for Screen Recording, attributed to the responsible process) — an improvement over granting a
-  bare CLI. Pre-grant all three to the agent's bundle-id / code requirement via the same SIP-off direct
-  system-`TCC.db` write the provisioner already does ([MACOS_VM](MACOS_VM.md) §12.5); no other unattended
-  path exists (PPPC can't silently grant Screen Recording; `tccutil` can't grant). Note a grant is often
+  bare CLI. Pre-grant all three to the agent's bundle-id / code requirement via the same direct
+  system-`TCC.db` write the provisioner does automatically on the supported macOS 27 base build
+  ([MACOS_VM](MACOS_VM.md) §12.5); no other unattended path exists (PPPC can't silently grant Screen
+  Recording; `tccutil` can't grant). Note a grant is often
   not picked up until the process **restarts** (esp. Screen Recording), so the LaunchAgent should be
   bounced after provisioning writes the rows. If a grant is missing at runtime the agent reports it in the
   `ping` reply (via `AXIsProcessTrusted` + the `CGPreflight*` checks) so the host can surface an actionable
