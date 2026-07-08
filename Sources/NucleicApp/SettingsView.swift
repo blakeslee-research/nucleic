@@ -490,6 +490,10 @@ private struct MacVMSettingsTab: View {
     @State private var bundledApps: [String] = []
     /// Whether an app bundle is currently being dragged over the "Included apps" drop zone.
     @State private var appDropTargeted = false
+    /// True while a "Copy to running VMs" push is in flight (disables the button).
+    @State private var pushingApps = false
+    /// The outcome of the last "Copy to running VMs" push, shown beneath the button.
+    @State private var appPushStatus: String?
 
     private var supported: Bool { store.macVMSupported }
 
