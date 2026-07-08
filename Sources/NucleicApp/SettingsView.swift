@@ -724,15 +724,11 @@ private struct MacVMSettingsTab: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label(
                     "The semantic AX agent isn't ready. Its grants normally apply automatically during "
-                        + "the base build; if it's still not ready, apply them manually — a one-time step:",
+                        + "the base build; if it's still not ready, apply them manually with the steps in "
+                        + "the setup guide.",
                     systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
-                Text("1. Click **Boot base in Recovery**.\n"
-                    + "2. In the VM: **Utilities ▸ Terminal**, run `csrutil disable`.\n"
-                    + "3. Reboot, then shut the VM down.\n"
-                    + "4. Click **Build base image** again to apply the permissions.")
-                    .font(.caption).foregroundStyle(.secondary)
-                LearnMoreLink("Full setup guide", url: SupportURL.macVMAXAgent)
+                LearnMoreLink("Setup guide", url: SupportURL.macVMAXAgent)
                 Button {
                     Task { await bootRecovery() }
                 } label: {
