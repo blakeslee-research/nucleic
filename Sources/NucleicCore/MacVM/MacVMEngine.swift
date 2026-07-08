@@ -323,7 +323,7 @@ public actor MacVMEngine {
     func rawStdout(
         name: String, command: String, maxBytes: Int = 8 * 1024 * 1024
     ) async throws -> (text: String, truncated: Bool) {
-        let handle = try sshHandle(name: name, workdir: nil, env: [:], remoteBody: command)
+        let handle = try await execHandle(name: name, workdir: nil, env: [:], remoteBody: command)
         let result = await Self.collectBounded(handle.stdoutLines, cap: maxBytes)
         _ = await handle.wait()
         return result
