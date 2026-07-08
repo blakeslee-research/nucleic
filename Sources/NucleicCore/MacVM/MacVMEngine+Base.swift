@@ -176,18 +176,21 @@ extension MacVMEngine {
         let attachment = try VZDiskImageStorageDeviceAttachment(url: bundle.diskImageURL, readOnly: false)
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
 
-        // NAT networking with this clone's pinned MAC (so its DHCP lease is discoverable). NAT needs
-        // no restricted entitlement — deliberately NOT bridged (`com.apple.vm.networking` would get an
-        // ad-hoc-signed binary killed at launch; see signing/spike.entitlements).
+        // NAT networking — kept **only for the guest's own outbound internet** (brew / npm / xcodebuild
+        // dependencies). It is NOT part of the host↔guest control plane anymore: that is 100% vsock (no
+        // SSH, no DHCP-lease discovery, no incoming-connection/local-network permission surface). NAT
+        // needs no restricted entitlement — deliberately NOT bridged (`com.apple.vm.networking` would
+        // get an ad-hoc-signed binary killed at launch; see signing/spike.entitlements). The pinned MAC
+        // is still used for the best-effort IP shown in the settings panel.
         let net = VZVirtioNetworkDeviceConfiguration()
         net.macAddress = VZMACAddress(string: mac) ?? VZMACAddress.randomLocallyAdministered()
         net.attachment = VZNATNetworkDeviceAttachment()
         config.networkDevices = [net]
 
-        // vsock channel for the native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md §3): the host
-        // reaches the agent via VZVirtioSocketDevice.connect(toPort:), no NAT/DHCP/SSH involved.
-        // Exactly one socket device per VM (the framework's limit); harmless on a base image that
-        // doesn't run the agent — the engine's probe just falls back to SSH.
+        // vsock channel for the native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md §3) — the **sole**
+        // host↔guest channel: the host reaches the agent via VZVirtioSocketDevice.connect(toPort:) for
+        // exec, computer-use, and readiness. Exactly one socket device per VM (the framework's limit);
+        // harmless on the clean install during a base build, before the agent is installed.
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
 
         config.graphicsDevices = [Self.makeGraphics()]
