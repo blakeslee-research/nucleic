@@ -367,9 +367,10 @@ present.
   `scripts/provision-macos-guest.sh` Phase 7. The TCC pre-grant rows use `client_type=0` (bundle id),
   `auth_value=2`, and the app's `csreq` blob (`codesign -d -r- … | csreq -r- -b …`) in the **system**
   `TCC.db`; reboot so `tccd` reloads.
-- **macOS 27 note:** `VZMacGuestProvisioningOptions` (27 host+guest) could later inject the account +
-  enable auto-login declaratively, trimming the manual Setup-Assistant step — orthogonal to this agent,
-  but it pairs well (both reduce base-image hand-work). See [MACOS_VM](MACOS_VM.md) §4.4.
+- **macOS 27 note:** on the supported macOS 27 host+guest, `VZMacGuestProvisioningOptions` (gated
+  `#available(macOS 27, *)`) injects the account + enables auto-login declaratively during the one-click
+  base build, and the same pass writes this agent's TCC grants — so there is no manual Setup-Assistant
+  or SIP step. See [MACOS_VM](MACOS_VM.md) §4.4.
 
 ---
 
