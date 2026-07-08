@@ -666,13 +666,13 @@ private struct MacVMSettingsTab: View {
         if panel.runModal() == .OK, let url = panel.url { basePrebuiltPath = url.path }
     }
 
-    /// Post-build status: exec-ready vs. fully computer-use-ready, with the one-time SIP guidance +
-    /// Recovery button when computer use is enabled but SIP is still on in the guest.
+    /// Post-build status: exec-ready vs. fully computer-use-ready. On macOS 27 the semantic AX agent's
+    /// grants are written automatically during the base build; the Recovery escape hatch below is a
+    /// fallback shown only if the agent still isn't ready after a build.
     @ViewBuilder
     private func baseStatusView(_ status: MacVMBaseStatus) -> some View {
-        // Computer use works host-side on any installed base (no SIP). Show the readiness line, and the
-        // one-time SIP/Recovery step ONLY for the optional semantic AX agent when it's enabled but not
-        // yet ready.
+        // Computer use works host-side on any installed base. Show the readiness line, and the
+        // Recovery fallback ONLY for the optional semantic AX agent when it's enabled but not yet ready.
         if status.axAgentReady {
             Label("Ready — builds + computer use + semantic AX.", systemImage: "checkmark.seal.fill")
                 .font(.caption).foregroundStyle(.green)
