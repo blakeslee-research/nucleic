@@ -206,4 +206,13 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 extension NSEvent.EventType {
     fileprivate var isMouseDown: Bool { self == .leftMouseDown || self == .rightMouseDown }
 }
+
+/// A borderless window that can still become key/main on demand. Plain `.borderless` windows return
+/// `false` for both, which stops `VZVirtualMachineView` from ever receiving keyboard focus — and thus
+/// from forwarding synthesized keystrokes to the guest. The base-build HID bootstrap makes this window
+/// key only while typing its launch command, then hands key back (`setKeyboardFocus`).
+private final class KeyableWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
 #endif
