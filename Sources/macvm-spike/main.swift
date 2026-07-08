@@ -337,6 +337,14 @@ func run() async throws {
     // Uses the app's default storage root, so a base built/provisioned by an earlier run (or the
     // Settings action) is found and reused.
     let engine = MacVMEngine()
+    if ProcessInfo.processInfo.environment["NUCLEIC_LINUXVM"] == "1" {
+        if ProcessInfo.processInfo.environment["NUCLEIC_LINUXVM_BUILD_BASE"] == "1" {
+            try await buildLinuxBase(engine)
+            exit(0)
+        }
+        try await runLinuxRoundTrip(engine)
+        return
+    }
     if ProcessInfo.processInfo.environment["NUCLEIC_MACVM_BUILD_BASE"] == "1" {
         try await buildBase(engine)
         exit(0)
