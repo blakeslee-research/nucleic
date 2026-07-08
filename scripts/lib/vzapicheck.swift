@@ -32,7 +32,7 @@ func vzApiCheck(kernel: URL, initrd: URL, rootDisk: URL, consoleLog: URL, dir: U
     config.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
 
     let console = VZVirtioConsoleDeviceSerialPortConfiguration()
-    console.attachment = VZFileSerialPortAttachment(url: consoleLog, append: false)
+    console.attachment = try VZFileSerialPortAttachment(url: consoleLog, append: false)
     config.serialPorts = [console]
 
     config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
