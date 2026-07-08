@@ -512,6 +512,11 @@ private struct MacVMSettingsTab: View {
                     .disabled(!serviceEnabled || !supported)
                 Toggle("Virtual computer use", isOn: $computerUseByDefault)
                     .disabled(!serviceEnabled || !supported)
+                    .onChange(of: computerUseByDefault) { _, isOn in
+                        // Semantic computer use builds on virtual computer use — turning the base off
+                        // turns the dependent off too, so it can't linger enabled on its own.
+                        if !isOn { axAgentEnabled = false }
+                    }
                 if computerUseByDefault {
                     Text("Uses virtual drivers to work in the background, without opening a window, "
                         + "capturing your mouse, or locking your keyboard. Requires no additional setup.")
