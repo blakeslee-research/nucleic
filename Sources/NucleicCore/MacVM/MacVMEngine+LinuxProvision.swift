@@ -277,7 +277,7 @@ extension MacVMEngine {
         }
 
         let console = VZVirtioConsoleDeviceSerialPortConfiguration()
-        console.attachment = VZFileSerialPortAttachment(url: consoleLog, append: false)
+        console.attachment = try VZFileSerialPortAttachment(url: consoleLog, append: false)
         config.serialPorts = [console]
 
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
