@@ -31,11 +31,12 @@ public actor MacVMEngine {
         #endif
         /// The clone bundle this VM booted from (its writable disk + aux storage live here).
         let bundle: MacVMBundle
-        /// Locally-administered MAC assigned to this clone, used to find its DHCP lease.
+        /// Locally-administered MAC assigned to this clone, used only to find its NAT DHCP lease for
+        /// the settings-panel IP display (the control plane is vsock).
         let macAddress: String
-        /// The account Nucleic SSHes in as.
+        /// The guest account the native agent runs as (created by declarative provisioning).
         let sshUser: String
-        /// The guest's NAT IP once discovered (`nil` until DHCP + SSH come up).
+        /// The guest's NAT IP for display, once discovered — best-effort and not on any control path.
         var ipAddress: String?
         /// Configured memory ceiling in bytes, for the resource sample.
         let memoryCeilingBytes: UInt64
