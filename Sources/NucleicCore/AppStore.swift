@@ -3280,10 +3280,10 @@ public final class AppStore: ConflictArbiter {
                 startNvrsionKeepWarmIfNeeded()
             case .rejected(let why):
                 await controller.note("\(NoteEvent.nvrsionPrefix) pre-land check rejected \(rel): \(why)",
-                                      icon: "exclamationmark.triangle")
+                                      icon: "exclamationmark.triangle", toolCallID: change.toolCallID)
             case .failed(let why):
                 await controller.note("\(NoteEvent.nvrsionPrefix) could not land \(rel): \(why)",
-                                      icon: "exclamationmark.triangle")
+                                      icon: "exclamationmark.triangle", toolCallID: change.toolCallID)
             }
         case .runFinished:
             // Turn-end: if this turn landed work, fold its contribution into the trunk's running
