@@ -620,6 +620,12 @@ public enum MacVMSettings {
         serviceEnabled && defaults.bool(forKey: axAgentEnabledKey)
     }
 
+    /// Whether the guest-screen monitor should auto-open for every session VM as it boots (see
+    /// ``alwaysOpenGuestDisplayKey``). Only meaningful while the service is on.
+    public static var alwaysOpenGuestDisplay: Bool {
+        serviceEnabled && defaults.bool(forKey: alwaysOpenGuestDisplayKey)
+    }
+
     /// Configured prebuilt-base path, or `nil`/empty when unset.
     public static var basePrebuiltPath: String? {
         let v = (defaults.string(forKey: basePrebuiltPathKey) ?? "")
