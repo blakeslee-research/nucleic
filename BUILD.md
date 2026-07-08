@@ -92,7 +92,7 @@ is the single source of truth: given the working root it prints the `swift` flag
 - **macOS VM (`/Volumes/…`)** → `--scratch-path $HOME/.nucleic-scratch/<hash>` on the guest's
   own fast local disk, keyed by a hash of the mount path so distinct shares never collide.
 
-The `Makefile` (`SCRATCH := $(shell ./scripts/lib/build-scratch.sh)`) and the build scripts
+The `Makefile` (`SCRATCH := $(shell bash ./scripts/lib/build-scratch.sh)`) and the build scripts
 that invoke `swift` (`package-app.sh`, `build-macos-base.sh`, `build-vm-agent.sh`) already
 apply it — so **on the VM, just `make dev` / `make run` / `make canary` / etc. as usual**.
 If you invoke `swift` directly on the VM, pass the flag yourself:
