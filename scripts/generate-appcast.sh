@@ -17,6 +17,9 @@
 #   NUCLEIC_FEED_BASE   download base for enclosure URLs
 #                       (default: https://updates.nucleic.blakeslee.xyz)
 #   GENERATE_APPCAST    path to the generate_appcast tool (default: auto-detect)
+#   NUCLEIC_APPCAST_MAX_VERSIONS  items to keep per branch in the feed, passed to
+#                       generate_appcast --maximum-versions (default 0 = keep all history;
+#                       set e.g. 10 to bound the feed + disk, pruning older DMGs to old_updates/)
 
 set -euo pipefail
 
