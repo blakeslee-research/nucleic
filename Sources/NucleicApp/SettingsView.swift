@@ -484,6 +484,8 @@ private struct MacVMSettingsTab: View {
     /// Whether the "Advanced" restore-source overrides are expanded. Driven open by picking the
     /// "Custom" base-version option (or by finding a manual override already stored on appearance).
     @State private var advancedExpanded = false
+    /// Whether the "Advanced" power-user toggles under the service section are expanded.
+    @State private var serviceAdvancedExpanded = false
 
     private var supported: Bool { store.macVMSupported }
 
