@@ -46,6 +46,10 @@ public struct MacVMSpec: Sendable, Equatable {
     /// Stable logical VM name for this session (e.g. `nucleic-mac-<sessionID.short>`). Doubles as
     /// the per-VM on-disk clone directory name and the network-lookup key.
     public let name: String
+    /// Which guest OS this VM boots. Defaults to ``GuestOS/macOS`` so every existing call site keeps
+    /// its behavior; a Linux session sets `.linux`, which selects the Linux platform/bootloader/device
+    /// set, the Linux base bundle, and the `/bin/sh` exec shell.
+    public let os: GuestOS
     /// Virtual CPU count for the guest. Clamped to the framework's allowed range at boot.
     public let cpus: Int
     /// Guest memory ceiling in GiB. Clamped to the framework's allowed range at boot.
