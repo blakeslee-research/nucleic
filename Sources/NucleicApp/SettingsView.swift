@@ -725,6 +725,12 @@ private struct MacVMSettingsTab: View {
         }
         if axAgentEnabled && !status.axAgentReady && status.accountProvisioned {
             VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    Task { await bootRecovery() }
+                } label: {
+                    Label("Boot base in Recovery", systemImage: "lifepreserver")
+                }
+                .disabled(recoveryBooting)
                 Label(
                     "The semantic AX agent isn't ready. Its grants normally apply automatically during "
                         + "the base build; if it's still not ready, apply them manually with the steps in "
@@ -732,12 +738,6 @@ private struct MacVMSettingsTab: View {
                     systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
                 LearnMoreLink("Setup guide", url: SupportURL.macVMAXAgent)
-                Button {
-                    Task { await bootRecovery() }
-                } label: {
-                    Label("Boot base in Recovery", systemImage: "lifepreserver")
-                }
-                .disabled(recoveryBooting)
             }
         }
     }
