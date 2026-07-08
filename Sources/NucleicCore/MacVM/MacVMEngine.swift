@@ -88,6 +88,9 @@ public actor MacVMEngine {
     /// ``beginBaseRecovery()``/``endBaseRecovery()``. Both flags block cutting a fresh session clone
     /// from the base, since cloning reads the base disk that would then be mid-write.
     var baseRecoveryActive = false
+    /// Whether the operator asked to watch the base-build VM in a diagnostic monitor window. Applied
+    /// when the provisioning surface attaches, and toggled live via ``setBaseProvisionObserver(visible:)``.
+    var baseObserverRequested = false
 
     /// The base disk is being written (a build/provisioning pass, or a Recovery session), so it must
     /// not be read for a copy-on-write clone right now (a torn read would corrupt the clone).
