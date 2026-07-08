@@ -529,7 +529,7 @@ public enum MacVMSettings {
     public static let serviceEnabledKey = "nucleic.macvm.serviceEnabled"
 
     /// When on, sandboxed sessions expose `mac_vm_exec` (their own isolated macOS VM) by default.
-    /// Only meaningful while the macOS-VM service (above) is on. Off by default.
+    /// Only meaningful while the macOS-VM service (above) is on. On by default.
     public static let exposeByDefaultKey = "nucleic.macvm.exposeByDefault"
 
     /// When on, sandboxed sessions also expose `mac_vm_computer` — GUI computer-use (screenshots +
