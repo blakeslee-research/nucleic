@@ -12,8 +12,8 @@ with Apple's frameworks directly:
 - **CGEvent** — raw `click`/`move`/`drag`/`type`/`key`/`scroll` (a real wheel event).
 
 A **separate SwiftPM package** from the main Nucleic one: the host app's floor is macOS 26, but this
-binary must run on macOS 14/15 guests (the recommended computer-use base is Sequoia), and SwiftPM has
-no per-target platform floors.
+binary runs INSIDE the guest (supported guest is macOS 27). The package keeps a low platform floor so
+the same binary builds against older SDKs; SwiftPM has no per-target platform floors.
 
 ## Build & install
 
