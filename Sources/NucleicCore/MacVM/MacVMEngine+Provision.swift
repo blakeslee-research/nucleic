@@ -213,7 +213,8 @@ extension MacVMEngine {
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
             mac: mac, mounts: [mount])
-        let instance = MacVMInstance(configuration: config, label: "base-provision", mainQueue: true)
+        let instance = MacVMInstance(
+            configuration: config, label: Self.baseProvisionSurfaceName, mainQueue: true)
         do {
             if declarativeFirstBoot, #available(macOS 27.0, *) {
                 try await instance.startWithProvisioning(
