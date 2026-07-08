@@ -581,6 +581,7 @@ static void *connection_thread(void *arg) {
 
 // ---- main ------------------------------------------------------------------------------------------
 
+#ifndef AGENT_NO_MAIN
 int main(void) {
     // A peer that vanishes mid-write must not kill us — writes surface EPIPE instead.
     signal(SIGPIPE, SIG_IGN);
