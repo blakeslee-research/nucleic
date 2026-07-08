@@ -106,42 +106,49 @@ echo "▸ [3/8] Installing the Xcode Command Line Tools …"
 # CLT are "present" only when the developer dir is set AND clang is actually resolvable. `xcode-select
 # -p` alone can succeed against a half-registered dir, so check `xcrun --find clang` too.
 clt_present() { /usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/xcrun --find clang >/dev/null 2>&1; }
+# macOS ships no `timeout(1)`, and `softwareupdate -l` routinely WEDGES at "Finding available software"
+# on beta / VM guests. Bound any command with perl's alarm (perl is always present) so one hung network
+# call can't stall the whole build. `alarm` survives the exec, so the wrapped process is killed on time.
+run_timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 
 if clt_present; then
   echo "  ✓ CLT already installed at $(xcode-select -p)."
 else
-  # Install HEADLESSLY via softwareupdate — never `xcode-select --install`, which pops a GUI dialog
-  # that would block this unattended build. The magic on-demand trigger file makes the CLT package
-  # appear in `softwareupdate -l`; it MUST exist *before* we query, and the label can take a few
-  # seconds to show up, so poll for it.
+  # Install HEADLESSLY via softwareupdate — never a bare `xcode-select --install`, which pops a GUI
+  # dialog that would block this unattended build. The on-demand trigger file makes the CLT package
+  # appear in `softwareupdate -l`; it MUST exist *before* we query.
   TRIGGER=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
   sudo touch "$TRIGGER" 2>/dev/null || touch "$TRIGGER" 2>/dev/null || true
+
+  # Find the CLT label — each query bounded so a wedged softwareupdate can't hang us. Match the
+  # "* Label: Command Line Tools …" line specifically (NOT the "Title:" line), newest version last.
   CLT_LABEL=""
-  for attempt in 1 2 3 4 5 6; do
-    CLT_LABEL="$(softwareupdate -l 2>/dev/null \
-      | grep -E 'Command Line Tools' \
-      | sed -E 's/^[[:space:]]*[*-] Label: //' | tail -1)"
+  for attempt in 1 2 3; do
+    CLT_LABEL="$(run_timeout 180 softwareupdate -l 2>/dev/null \
+      | grep -E 'Label:.*Command Line Tools' \
+      | sed -E 's/^.*Label: *//' | sort -V | tail -1)"
     [ -n "$CLT_LABEL" ] && break
-    echo "  (waiting for softwareupdate to list the CLT package — attempt $attempt) …"
-    sleep 10
+    echo "  (softwareupdate hasn't listed the CLT package yet — attempt $attempt) …"
   done
+
   if [ -n "$CLT_LABEL" ]; then
     echo "  installing via softwareupdate: $CLT_LABEL"
-    sudo softwareupdate -i "$CLT_LABEL" --verbose || true
+    run_timeout 1800 sudo softwareupdate -i "$CLT_LABEL" --verbose || true
   else
-    echo "  ⚠ softwareupdate never listed a CLT package. Kicking off xcode-select --install in the"
-    echo "    background (the on-demand trigger lets it download without the GUI 'Install' click)." >&2
+    echo "  ⚠ softwareupdate couldn't enumerate the CLT (common on betas / slow SU servers). Kicking"
+    echo "    off xcode-select --install; the on-demand trigger lets it download without the GUI click." >&2
     sudo xcode-select --install >/dev/null 2>&1 || xcode-select --install >/dev/null 2>&1 || true
   fi
   sudo rm -f "$TRIGGER" 2>/dev/null || rm -f "$TRIGGER" 2>/dev/null || true
 
-  # Block until the tools actually land (≤15 min) BEFORE anything invokes xcodebuild/xcrun — calling
-  # those while the CLT are absent is exactly what pops the "command line developer tools" GUI prompt.
-  for i in $(seq 1 60); do
+  # Block (bounded, ≤20 min) until the tools actually land, BEFORE anything invokes xcodebuild/xcrun —
+  # calling those while the CLT are absent is what pops the "command line developer tools" GUI prompt.
+  for i in $(seq 1 80); do
     clt_present && { echo "  ✓ CLT installed at $(xcode-select -p)."; break; }
     sleep 15
   done
 fi
+clt_present || echo "  ⚠ CLT still absent after Phase 3 — downstream steps that need them are guarded/skipped." >&2
 
 # Accept license + run first-launch ONLY once the CLT are present — invoking `xcodebuild` without them
 # triggers the interactive "install the command line developer tools" dialog that stalls the build.
