@@ -194,7 +194,7 @@ extension MacVMEngine {
     }
 
     /// The mutating AX actions return a screenshot when capture works (helpful on healthy guests)
-    /// and a re-dump hint always (the ONLY observation channel on a blank-framebuffer guest).
+    /// and a re-dump hint always (the ONLY observation channel when capture is blank or unavailable).
     private func withPostActionScreenshot(
         name: String, client: MacVMAgentClient, summary: String
     ) async -> (imageBase64: String?, summary: String) {
