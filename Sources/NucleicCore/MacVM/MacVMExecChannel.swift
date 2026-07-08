@@ -87,14 +87,12 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
 
     func wait() async -> Int32 {
         await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
-            lock.lock()
-            if let code = exitCode {
-                lock.unlock()
-                cont.resume(returning: code)
-            } else {
+            let alreadyExited: Int32? = lock.withLock {
+                if let code = exitCode { return code }
                 exitWaiters.append(cont)
-                lock.unlock()
+                return nil
             }
+            if let alreadyExited { cont.resume(returning: alreadyExited) }
         }
     }
 
