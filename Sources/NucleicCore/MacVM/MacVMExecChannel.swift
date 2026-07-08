@@ -73,6 +73,19 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
         sendControl(tag: MacVMAgentWire.Exec.stdin, dataKey: payload.base64EncodedString())
     }
 
+    /// Stream one **raw binary** stdin payload as a single `stdin` frame — for bulk transfers (an app
+    /// tarball) where ``writeLine``'s appended `0x0A` would corrupt the byte stream. Unlike the
+    /// control-frame writers, it does NOT silently give up after a fixed spin budget: it blocks against
+    /// `deadline`, so sustained guest backpressure (a slow `tar` draining stdin) throttles the sender
+    /// instead of dropping a chunk. Returns `false` if the channel is torn down or the deadline passes.
+    func writeStdinRaw(_ data: Data, deadline: Date) -> Bool {
+        let frame = MacVMAgentWire.requestLineRaw([
+            MacVMAgentWire.Exec.tagKey: .string(MacVMAgentWire.Exec.stdin),
+            MacVMAgentWire.Exec.dataKey: .string(data.base64EncodedString()),
+        ])
+        return writeFrameBlocking(frame, deadline: deadline)
+    }
+
     func closeStdin() {
         sendControl(tag: MacVMAgentWire.Exec.stdinEOF, dataKey: nil)
     }
