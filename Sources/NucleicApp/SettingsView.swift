@@ -470,6 +470,10 @@ private struct MacVMSettingsTab: View {
     private var maxConcurrent = MacVMSettings.defaultMaxConcurrentVMs
 
     @State private var baseProgress: MacVMBaseProgress?
+    /// Ordered list of build phases observed so far in the current build, so completed steps stay
+    /// on screen as a checklist and the whole thing visibly advances (rather than one lone spinner
+    /// that reads as "frozen" during a long indeterminate phase). Reset whenever no build is running.
+    @State private var seenBuildPhases: [MacVMBaseProgress.Phase] = []
     @State private var runningVMs: [MacVMEntry] = []
     @State private var baseOSVersion: String?
     @State private var baseStatus: MacVMBaseStatus?
@@ -527,14 +531,12 @@ private struct MacVMSettingsTab: View {
                     LabeledContent("Installed guest macOS", value: baseOSVersion)
                 }
                 if let baseProgress {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(baseProgress.label).font(.caption)
-                        if let fraction = baseProgress.fraction {
-                            ProgressView(value: fraction)
-                                .progressViewStyle(.linear)
-                        } else {
-                            ProgressView()
-                                .progressViewStyle(.linear)
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(seenBuildPhases, id: \.self) { phase in
+                            buildStageRow(
+                                phase,
+                                active: phase == baseProgress.phase && phase != .ready,
+                                fraction: baseProgress.fraction)
                         }
                     }
                 } else {
@@ -784,11 +786,55 @@ private struct MacVMSettingsTab: View {
     /// Poll base-build progress + the live VM list while the tab is open.
     private func poll() async {
         while !Task.isCancelled {
-            baseProgress = await store.macVMBaseProgress()
+            let progress = await store.macVMBaseProgress()
+            recordBuildPhase(progress)
+            baseProgress = progress
             runningVMs = await store.runningMacVMs()
             baseOSVersion = await store.macVMBaseOSVersion()
             baseStatus = await store.macVMBaseStatus()
             try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    /// Grow (or reset) the observed-phase checklist. Phases are reported one at a time and advance
+    /// monotonically, so appending each newly-seen phase preserves build order; a `nil` progress
+    /// (no build running) clears the list for the next run.
+    private func recordBuildPhase(_ progress: MacVMBaseProgress?) {
+        guard let progress else {
+            if !seenBuildPhases.isEmpty { seenBuildPhases = [] }
+            return
+        }
+        if !seenBuildPhases.contains(progress.phase) {
+            seenBuildPhases.append(progress.phase)
+        }
+    }
+
+    /// One row in the build checklist: a green check for a completed stage, or the stage label plus
+    /// an animated linear bar (indeterminate, or determinate when the phase reports a fraction) for
+    /// the stage in progress.
+    @ViewBuilder
+    private func buildStageRow(
+        _ phase: MacVMBaseProgress.Phase, active: Bool, fraction: Double?
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: active ? "circle.fill" : "checkmark.circle.fill")
+                .font(.caption2)
+                .foregroundStyle(active ? AnyShapeStyle(.tint) : AnyShapeStyle(.green))
+                .frame(width: 14)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(MacVMBaseProgress(phase: phase).label)
+                    .font(.caption)
+                    .fontWeight(active ? .semibold : .regular)
+                    .foregroundStyle(active ? .primary : .secondary)
+                if active {
+                    if let fraction {
+                        ProgressView(value: fraction).progressViewStyle(.linear)
+                    } else {
+                        ProgressView().progressViewStyle(.linear)
+                    }
+                }
+            }
         }
     }
 }
