@@ -301,7 +301,10 @@ extension MacVMEngine {
                     "the installed base has no key-authorized `agent` account yet — finish account "
                         + "setup first (docs/MACOS_VM.md §4).")
             }
-            try await provisionAndFinalize(bundle: existingBase, base: status)
+            // Reentrant re-provision: the account already exists, so this is a normal boot (no
+            // declarative first-boot options).
+            try await provisionAndFinalize(
+                bundle: existingBase, base: status, declarativeFirstBoot: false)
             return
         }
 
