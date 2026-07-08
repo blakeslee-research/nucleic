@@ -2,8 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <!-- Bundle metadata for NucleicVMAgent.app (docs/MACOS_VM_NATIVE_AGENT.md §11). A real signed
-     .app bundle is mandatory-in-practice: TCC mis-handles bare executables, and on macOS 26
-     ScreenCaptureKit returns -3801 ("declined") for a non-bundled binary even with a TCC row. -->
+     .app bundle is mandatory-in-practice: TCC mis-handles bare executables — ScreenCaptureKit returns
+     -3801 ("declined") for a non-bundled binary even with a TCC row. -->
 <dict>
     <key>CFBundleIdentifier</key>
     <string>xyz.blakeslee.nucleic.vmagent</string>
