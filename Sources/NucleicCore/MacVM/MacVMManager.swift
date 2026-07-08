@@ -190,6 +190,11 @@ public actor MacVMManager {
         try await engine.deleteBaseImage(includingRestoreImages: includingRestoreImages)
     }
 
+    /// Show or hide the diagnostic monitor window for the in-flight base build (watch a stuck build).
+    public func setBaseProvisionObserver(visible: Bool) async {
+        await engine.setBaseProvisionObserver(visible: visible)
+    }
+
     /// On launch, reconcile on-disk clone bundles — keep only the active sessions' clones (daemonless,
     /// so this is on-disk GC).
     public func reconcile(activeSessions: [SessionID]) async {
