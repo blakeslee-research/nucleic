@@ -557,6 +557,10 @@ private struct MacVMSettingsTab: View {
                                 detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                         }
                     }
+                    Text("This can take a while — installing and provisioning macOS downloads several "
+                        + "gigabytes and reboots the guest a few times. You can leave this and keep working; "
+                        + "it runs in the background.")
+                        .settingsCaption()
                     Button {
                         Task {
                             observingBaseVM.toggle()
