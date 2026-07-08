@@ -205,11 +205,11 @@ public actor MacVMEngine {
     /// dedup/ceiling gate, so it never double-boots a name or overshoots the ceiling.
     private func performBoot(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         #if arch(arm64)
-        // Resolve (building if necessary) the golden base, then clone it for this session.
-        let base = try await ensureBaseBundle()
+        // Resolve (building if necessary) the golden base for this guest OS, then clone it.
+        let base = try await ensureBaseBundle(for: spec.os)
         let bundle = instanceBundle(for: spec.name)
         let mac: String
-        if bundle.isComplete {
+        if bundle.isComplete(for: spec.os) {
             // Reuse an existing clone (idle-restart / relaunch): its identity + MAC persist on disk.
             // This touches only the clone's own disk, so it's safe even while the base is busy.
             mac = (try? String(contentsOf: bundle.macAddressURL, encoding: .utf8))?
@@ -221,7 +221,7 @@ public actor MacVMEngine {
                 throw MacVMError.baseBusy(
                     "the base image is being provisioned or edited — retry once it's done")
             }
-            mac = try cloneBase(base, to: bundle)
+            mac = try cloneBase(base, to: bundle, os: spec.os)
         }
 
         let config: VZVirtualMachineConfiguration
