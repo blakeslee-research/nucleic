@@ -260,39 +260,14 @@
       </li>
       <li>
         <h3>Check readiness</h3>
-        <p>When the build finishes, the base-image status tells you where you stand. If it reads <span class="ui">Ready — builds + computer use + semantic AX.</span>, you're done — skip to <a href="#verify">Verify</a>. If it still shows a one-time SIP step, continue below.</p>
+        <p>When the build finishes, the base-image status reads <span class="ui">Ready — builds + computer use + semantic AX.</span> and you're done — the permission grants landed automatically during the build. Head to <a href="#verify">Verify</a>.</p>
       </li>
     </ol>
-    <div class="callout note"><span class="lbl">macOS 27 host + guest</span>On a macOS&nbsp;27 host with a macOS&nbsp;27 guest, provisioning is fully automated — the permission grants land during the one-click build and there's <strong>no SIP step</strong>. The manual step below is only needed on older guests.</div>
-  </section>
-
-  <section id="sip">
-    <h2><span class="n">06</span>The one-time SIP step</h2>
-    <p>On a macOS&nbsp;26 guest, writing the agent's permission grants requires System Integrity Protection to be disabled in the guest once. Nucleic can't script this — turning SIP off can only be done from recoveryOS — so it's a short manual pass. Nucleic shows these exact steps in-app when they're needed:</p>
-    <ol class="steps">
-      <li>
-        <h3>Boot the base into Recovery</h3>
-        <p>In the base-image status, click <span class="ui">Boot base in Recovery</span>. Nucleic boots the golden base into recoveryOS in a window.</p>
-      </li>
-      <li>
-        <h3>Disable SIP from the guest's Terminal</h3>
-        <p>In the VM, open <span class="ui">Utilities ▸ Terminal</span> and run:</p>
-        <pre><code>csrutil disable</code></pre>
-      </li>
-      <li>
-        <h3>Reboot, then shut the VM down</h3>
-        <p>Reboot the guest so the change takes effect, then shut the VM down and close the window.</p>
-      </li>
-      <li>
-        <h3>Build the base again</h3>
-        <p>Back in <span class="ui">Settings ▸ Virtual Machines</span>, click <span class="ui">Build base image</span> once more. Provisioning now detects that SIP is off and writes the agent's permission grants. That's the last step — the base is agent-ready.</p>
-      </li>
-    </ol>
-    <div class="callout tip"><span class="lbl">This affects the VM only</span>SIP is disabled <em>inside the disposable guest</em>, not on your Mac. Your host's security is untouched — the default host-side computer-use path never needs SIP at all.</div>
+    <div class="callout note"><span class="lbl">Fully automated on macOS 27</span>On macOS&nbsp;27, provisioning is fully automated — the agent's permission grants land during the one-click base build. There's nothing to configure by hand.</div>
   </section>
 
   <section id="verify">
-    <h2><span class="n">07</span>Verify it's working</h2>
+    <h2><span class="n">06</span>Verify it's working</h2>
     <p>The base-image status line is the quickest signal:</p>
     <ul>
       <li><span class="ui">Ready — builds + computer use + semantic AX.</span> — the agent is installed and fully granted. You're set.</li>
