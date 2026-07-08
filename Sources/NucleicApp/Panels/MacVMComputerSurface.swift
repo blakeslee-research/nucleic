@@ -278,10 +278,10 @@ extension NSEvent.EventType {
     fileprivate var isMouseDown: Bool { self == .leftMouseDown || self == .rightMouseDown }
 }
 
-/// A borderless window that can still become key/main on demand. Plain `.borderless` windows return
-/// `false` for both, which stops `VZVirtualMachineView` from ever receiving keyboard focus — and thus
-/// from forwarding synthesized keystrokes to the guest. The base-build HID bootstrap makes this window
-/// key only while typing its launch command, then hands key back (`setKeyboardFocus`).
+/// A borderless window that can still become key/main on demand. Background input delivery doesn't
+/// need it (keystrokes go straight to the view's responder), but the opt-in diagnostic monitor does:
+/// when shown, the user can click into the window and drive the guest by hand, which requires it to be
+/// able to take key. Plain `.borderless` windows return `false` for both.
 private final class KeyableWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
