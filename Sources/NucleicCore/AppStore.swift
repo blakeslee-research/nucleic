@@ -1739,6 +1739,17 @@ public final class AppStore: ConflictArbiter {
         try await macVMManager.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
     }
 
+    /// Delete the built base image so the next ``buildMacVMBaseImage(localRestoreImagePath:)`` reinstalls
+    /// macOS **from scratch** (the full install, not the reentrant re-provision). When
+    /// `includingRestoreImages` is set, the cached `.ipsw` is cleared too, so the restore image is
+    /// re-downloaded. Throws if the base is busy (a build in flight or a Recovery window open).
+    public func deleteMacVMBaseImage(includingRestoreImages: Bool) async throws {
+        guard let macVMManager else {
+            throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
+        }
+        try await macVMManager.deleteBaseImage(includingRestoreImages: includingRestoreImages)
+    }
+
     public func renameProject(_ id: ProjectID, to name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var project = projectsByID[id] else { return }
