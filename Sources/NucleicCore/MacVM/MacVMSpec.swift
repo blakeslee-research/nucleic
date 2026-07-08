@@ -75,6 +75,7 @@ public struct MacVMSpec: Sendable, Equatable {
 
     public init(
         name: String,
+        os: GuestOS = .macOS,
         cpus: Int = MacVMSettings.defaultVMCPUs,
         memoryGiB: Int = MacVMSettings.defaultVMMemoryGiB,
         mounts: [Mount] = [],
@@ -85,6 +86,7 @@ public struct MacVMSpec: Sendable, Equatable {
         computerUse: Bool = false
     ) {
         self.name = name
+        self.os = os
         self.cpus = max(1, cpus)
         self.memoryGiB = max(1, memoryGiB)
         self.mounts = mounts
@@ -99,7 +101,7 @@ public struct MacVMSpec: Sendable, Equatable {
     /// policy layer can run a VM under a distinct physical clone name while keeping a stable key.
     public func renamed(_ newName: String) -> MacVMSpec {
         MacVMSpec(
-            name: newName, cpus: cpus, memoryGiB: memoryGiB, mounts: mounts, workdir: workdir,
+            name: newName, os: os, cpus: cpus, memoryGiB: memoryGiB, mounts: mounts, workdir: workdir,
             env: env, idleTimeout: idleTimeout, sshUser: sshUser, computerUse: computerUse)
     }
 }
