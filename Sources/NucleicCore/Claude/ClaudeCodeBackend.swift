@@ -226,6 +226,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             allowHostExec: resume.allowHostExec,
             allowMacVMExec: resume.allowMacVMExec,
             allowMacVMComputer: resume.allowMacVMComputer,
+            allowLinuxVMExec: resume.allowLinuxVMExec,
+            allowLinuxVMComputer: resume.allowLinuxVMComputer,
+            allowAgentContainers: resume.allowAgentContainers,
             orchestraActive: resume.orchestraActive,
             appendSystemPrompt: resume.appendSystemPrompt)
         return makeStream(run: run, resumeArgs: args)
