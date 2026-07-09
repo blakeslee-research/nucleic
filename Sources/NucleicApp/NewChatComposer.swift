@@ -533,6 +533,26 @@ struct NewChatComposer: View {
     /// navigating; the default (⌘Return) follows into the new session.
     private func start(background: Bool) {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Ephemeral, out-of-project (Scratch) chat: no project/branch/worktree/ship — it runs the
+        // full agent in a disposable scratch dir and opens in its own popup window (never the main
+        // detail pane, whose sidebar has no reserved project to reveal). `background` is irrelevant
+        // here; the popup window is the destination either way.
+        if ephemeralMode {
+            guard !trimmed.isEmpty else { return }
+            draft = ""
+            let text = SingularityPreparation.prepare(trimmed)
+            let model = effectiveModel
+            let effort = effectiveEffort
+            let auto = effectiveAuto
+            Task {
+                if let id = await store.startEphemeralChat(
+                    message: text, model: model, effort: effort, auto: auto) {
+                    EphemeralChatWindowController.shared.open(sessionID: id, store: store)
+                }
+            }
+            if floating { dismiss() }
+            return
+        }
         // A project on a peer Mac (mesh session sync): start the chat on its owner over the
         // mesh — the same wire verb a phone's composer uses. The local-only affordances
         // (branch, worktree, attachments, ship) are hidden for a remote selection; the new
