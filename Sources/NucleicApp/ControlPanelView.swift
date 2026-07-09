@@ -601,6 +601,9 @@ private struct MacVMRow: View {
                         .buttonStyle(.borderless).font(.caption).controlSize(.small)
                         .help("Open this VM's chat and watch its screen in a live monitor")
                 }
+                Button("Stop", systemImage: "stop.circle") { onStop() }
+                    .buttonStyle(.borderless).font(.caption).controlSize(.small)
+                    .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
             }
             // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
             if let usage = vm.usage {
