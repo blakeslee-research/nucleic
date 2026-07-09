@@ -202,8 +202,9 @@ export interface ApnsResult {
 }
 
 /** Per-request APNs header overrides. `collapseId` sets `apns-collapse-id` (coalesce/recall);
- * `priority` overrides the default `10` — a `background` clear must ride `5`, which Apple requires
- * for `content-available`-only pushes (a `10` is rejected). */
+ * `priority` overrides the default `10` — a `background` clear must ride `5` (Apple requires it for
+ * `content-available`-only pushes; a `10` is rejected), and a routine `liveactivity` update rides
+ * `5` so it stays off the ActivityKit budget (see `sendLiveActivityApns`). */
 interface PostOptions {
   collapseId?: string;
   priority?: string;
