@@ -528,18 +528,17 @@ private struct MacVMSettingsTab: View {
     /// session-default and resource controls, which are meaningless with no VM to run.
     private var anyServiceEnabled: Bool { serviceEnabled || linuxServiceEnabled }
 
-    /// Single pane covering both guest OSes (macOS, Linux) and the knobs shared by both. Each guest's
-    /// service + base-image controls sit in their own sections; cross-guest session defaults and
-    /// resources follow at the end so they read as "applies to both".
+    /// Single pane covering both guest OSes (macOS, Linux) and the knobs shared by both. The top of
+    /// the pane holds the cross-guest switches — which engines are on, how the agent may drive them,
+    /// and session defaults — so the per-platform sections below can focus purely on base images and
+    /// the apps/packages baked into them.
     var body: some View {
         Form {
-            sessionDefaultsSection
-            macOSServiceSection
-            macOSBaseImageSection
-            includedAppsSection
-            linuxServiceSection
-            linuxBaseImageSection
+            virtualizationEngineSection
             computerUseSection
+            sessionDefaultsSection
+            macOSSection
+            linuxSection
             resourcesSection
             runningNowSection
         }
@@ -548,6 +547,26 @@ private struct MacVMSettingsTab: View {
         .onAppear {
             reconcileBaseImageChoice()
             bundledApps = MacVMSettings.bundledAppPaths
+        }
+        .sheet(isPresented: $showingPackages) { LinuxPackagesSheet() }
+    }
+
+    // MARK: - Virtualization engine (which guests are available)
+
+    @ViewBuilder private var virtualizationEngineSection: some View {
+        Section("Virtualization engine") {
+            Toggle("Enable macOS virtual machines", isOn: $serviceEnabled)
+                .disabled(!supported)
+            Toggle("Enable Linux virtual machines", isOn: $linuxServiceEnabled)
+                .disabled(!supported)
+            if !supported {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("Virtual machines require an Apple silicon Mac.").font(.caption)
+                }
+            } else {
+                LearnMoreLink(url: SupportURL.virtualMachines)
+            }
         }
     }
 
@@ -562,13 +581,33 @@ private struct MacVMSettingsTab: View {
             set: { exposeByDefault = $0; linuxExposeByDefault = $0 })
     }
 
+    /// True when both guests are set to allow kernel-level use — the "on" state of the merged
+    /// "Kernel-level use" toggle, and the gate for whether "Semantic understanding" is shown.
+    private var kernelUseBoth: Bool { computerUseByDefault && linuxComputerUseByDefault }
+
+    /// Binding for the merged "Kernel-level use" toggle. Writes both guests together; turning it off
+    /// also clears both guests' semantic flag, which builds on kernel-level use.
+    private var kernelUseBothBinding: Binding<Bool> {
+        Binding(
+            get: { kernelUseBoth },
+            set: {
+                computerUseByDefault = $0
+                linuxComputerUseByDefault = $0
+                if !$0 { axAgentEnabled = false; linuxAxAgentEnabled = false }
+            })
+    }
+
+    /// Binding for the merged "Semantic understanding" toggle (both guests written together).
+    private var semanticBothBinding: Binding<Bool> {
+        Binding(
+            get: { axAgentEnabled && linuxAxAgentEnabled },
+            set: { axAgentEnabled = $0; linuxAxAgentEnabled = $0 })
+    }
+
     @ViewBuilder private var sessionDefaultsSection: some View {
         Section("Sandboxed sessions") {
             Toggle("Expose virtual machines to sandboxed sessions by default", isOn: exposeBothBinding)
                 .disabled(!anyServiceEnabled || !supported)
-            Text("New sandboxed sessions get their own isolated macOS and Linux VMs (exec tools) "
-                + "without asking. Applies to whichever guest services are enabled below.")
-                .settingsCaption()
         }
         .disabled(!supported)
     }
