@@ -1438,7 +1438,11 @@ public actor MCPApprovalServer {
                                 + "`x`,`y`; `mouse_move` to `x`,`y`; `left_click_drag` to `x`,`y`; `type` "
                                 + "the literal `text`; `key` a chord in `text` (e.g. \"ctrl+s\", \"return\", "
                                 + "\"tab\"); `scroll` with `scroll_direction`+`scroll_amount`; `launch_app` "
-                                + "the app named in `text`; `cursor_position`; `wait` `duration_ms`. The "
+                                + "the binary named in `text`; `open_browser` a browser named in `text` "
+                                + "(\"firefox\" or \"chrome\"; default firefox — Firefox ships in the "
+                                + "base) — a predictable shortcut that finds and opens it in the desktop "
+                                + "session, then waits for its window; `cursor_position`; `wait` "
+                                + "`duration_ms`. The "
                                 + "semantic `ax_*` actions are macOS-only and unavailable here — use pixel "
                                 + "actions. This runs in the VM sandbox, so actions are NOT individually "
                                 + "approval-gated."),
