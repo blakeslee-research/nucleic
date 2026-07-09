@@ -994,15 +994,6 @@ struct RootView: View {
     }
 }
 
-private extension SessionSummary {
-    /// List-row identity for the cross-project "Recents" section. The same session
-    /// also has a row under its own project in the *same* `List`; keying both by the
-    /// raw `SessionID` is a duplicate-ID bug (SwiftUI merges/reuses the rows). The
-    /// "recents-" prefix keeps the Recents row distinct so its project-name subtext
-    /// stays put and never leaks onto the in-project row.
-    var recentsRowID: String { "recents-\(id.rawValue)" }
-}
-
 struct SessionRow: View {
     @Environment(\.appPalette) private var palette
     let summary: SessionSummary
