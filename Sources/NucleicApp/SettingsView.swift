@@ -819,7 +819,11 @@ private struct MacVMSettingsTab: View {
                 }
             }
             .disabled(!serviceEnabled || !supported)
+    }
 
+    // MARK: - Linux guest sections
+
+    @ViewBuilder private var linuxServiceSection: some View {
             Section("Linux virtual machines") {
                 Toggle("Enable Linux VM service", isOn: $linuxServiceEnabled)
                     .disabled(!supported)
