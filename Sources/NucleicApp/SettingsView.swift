@@ -821,26 +821,24 @@ private struct MacVMSettingsTab: View {
                         .settingsCaption()
                     LearnMoreLink(url: SupportURL.macVMs)
                 }
-                Toggle("Expose to sandboxed sessions by default", isOn: $linuxExposeByDefault)
+                Toggle("Kernel-level use", isOn: $linuxComputerUseByDefault)
                     .disabled(!linuxServiceEnabled || !supported)
-                Toggle("Virtual computer use", isOn: $linuxComputerUseByDefault)
-                    .disabled(!linuxServiceEnabled || !supported)
+                    .onChange(of: linuxComputerUseByDefault) { _, isOn in
+                        // Semantic understanding builds on kernel-level use — keep the dependent from
+                        // lingering enabled once its base is turned off.
+                        if !isOn { linuxAxAgentEnabled = false }
+                    }
                 Text("Boots the guest with a virtio-gpu display + USB keyboard/pointer so the agent can "
                     + "see and drive the Linux desktop host-side — no in-guest agent, TCC, or SIP.")
                     .settingsCaption()
-
-                DisclosureGroup("Advanced", isExpanded: $linuxAdvancedExpanded) {
-                    Text("Override the boot artifacts (leave blank for the pinned Ubuntu 26.04 LTS arm64 "
-                        + "defaults). The kernel may be a gzip vmlinuz; it's decompressed automatically.")
+                if linuxComputerUseByDefault {
+                    Toggle("Semantic understanding", isOn: $linuxAxAgentEnabled)
+                        .disabled(!linuxServiceEnabled || !supported)
+                    Text("Improves the agent's understanding of human interfaces. Uses the guest's "
+                        + "accessibility (AT-SPI) systems to read and act on the UI at the element "
+                        + "level. Increases token usage.")
                         .settingsCaption()
-                    TextField("Kernel URL", text: $linuxKernelURL, prompt: Text(MacVMSettings.defaultLinuxKernelURL))
-                        .textFieldStyle(.roundedBorder)
-                    TextField("Initrd URL", text: $linuxInitrdURL, prompt: Text(MacVMSettings.defaultLinuxInitrdURL))
-                        .textFieldStyle(.roundedBorder)
-                    TextField("Root filesystem URL", text: $linuxRootfsURL, prompt: Text(MacVMSettings.defaultLinuxRootfsURL))
-                        .textFieldStyle(.roundedBorder)
                 }
-                .disabled(!linuxServiceEnabled || !supported)
             }
     }
 
