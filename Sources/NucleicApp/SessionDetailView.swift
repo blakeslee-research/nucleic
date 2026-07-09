@@ -2041,6 +2041,8 @@ struct AskUserQuestionBar: View {
     @Environment(\.appPalette) private var palette
     let request: ApprovalRequest
     let questions: [AskUserQuestion.Question]
+    /// See `ApprovalBar.sessionID` — routes answers to the ephemeral popup's session. nil = open.
+    var sessionID: SessionID? = nil
 
     /// Selected option labels per question text.
     @State private var selected: [String: Set<String>] = [:]
