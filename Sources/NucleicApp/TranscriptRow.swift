@@ -437,6 +437,10 @@ struct TranscriptRow: View, Equatable {
             } else {
                 label("exclamationmark.triangle", error.message, palette.danger)
             }
+        case .note(let note) where note.vmMonitor:
+            // A "VM opened" note reads as a one-click prompt to surface the monitor panel for this
+            // chat, rather than a plain log line — the VM-side sibling of the auth-error "Log in" row.
+            VMMonitorNoteRow(text: note.text, icon: note.icon ?? "display", onOpen: onOpenVMMonitor)
         case .note(let note):
             label(note.icon ?? "arrow.triangle.branch", note.text, .secondary)
         case .raw(let raw):
