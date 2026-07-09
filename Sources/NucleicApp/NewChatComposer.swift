@@ -98,55 +98,69 @@ struct NewChatComposer: View {
     private var composerCore: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Menu {
-                    // One picker across the mesh (mesh session sync): local and peer-Mac
-                    // projects interleave name-sorted, a globe marking the remote ones —
-                    // matching the sidebar exactly.
-                    ForEach(store.sidebarProjects, id: \.rowID) { project in
-                        Button {
-                            lastProjectID = project.id.rawValue
-                        } label: {
-                            if project.isRemote {
-                                Label(project.name, systemImage: "globe")
-                            } else {
-                                Text(project.name)
+                // Chat-mode toggle: flip the composer between a project chat and an ephemeral,
+                // out-of-project (Scratch) chat. In chat mode the project/branch/worktree/ship/attach
+                // affordances below are hidden and the chat opens in its own popup window.
+                Toggle(isOn: $ephemeralMode) {
+                    Label("Ephemeral", systemImage: "bolt")
+                }
+                .toggleStyle(.button)
+                .tint(ephemeralMode ? composerPalette.accent : nil)
+                .fixedSize()
+                .help(ephemeralMode
+                    ? "Chat mode: starts a throwaway, out-of-project chat in a scratch workspace (its own window). Click to return to a project chat."
+                    : "Start a throwaway, out-of-project chat in a scratch workspace instead of a project.")
+                if !ephemeralMode {
+                    Menu {
+                        // One picker across the mesh (mesh session sync): local and peer-Mac
+                        // projects interleave name-sorted, a globe marking the remote ones —
+                        // matching the sidebar exactly.
+                        ForEach(store.sidebarProjects, id: \.rowID) { project in
+                            Button {
+                                lastProjectID = project.id.rawValue
+                            } label: {
+                                if project.isRemote {
+                                    Label(project.name, systemImage: "globe")
+                                } else {
+                                    Text(project.name)
+                                }
                             }
                         }
-                    }
-                    if !store.sidebarProjects.isEmpty { Divider() }
-                    Button("New Project…", systemImage: "folder.badge.plus") {
-                        showingAddProject = true
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder")
-                        Text(selectedSummary?.name ?? "Select a project")
-                        if isRemoteProject {
-                            Image(systemName: "globe").font(.caption2).foregroundStyle(.secondary)
+                        if !store.sidebarProjects.isEmpty { Divider() }
+                        Button("New Project…", systemImage: "folder.badge.plus") {
+                            showingAddProject = true
                         }
-                        Image(systemName: "chevron.down").font(.caption2)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                            Text(selectedSummary?.name ?? "Select a project")
+                            if isRemoteProject {
+                                Image(systemName: "globe").font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Image(systemName: "chevron.down").font(.caption2)
+                        }
                     }
-                }
-                .menuStyle(.button)
-                // The button menu style draws its own disclosure chevron; we supply a
-                // custom-styled one in the label above, so hide the built-in to avoid
-                // a double chevron.
-                .menuIndicator(.hidden)
-                .fixedSize()
-                // nvrsion projects have no per-session base branch and no per-session worktree —
-                // every session runs on the one shared workspace — so neither the branch picker
-                // nor the worktree toggle has anything to control; hide both. A remote project
-                // hides them too: the base branch and worktree are the owner's affairs (the
-                // wire start uses the owner's defaults).
-                if selectedProject?.nvrsionActive != true && !isRemoteProject {
-                    branchMenu
-                    Toggle(isOn: $useWorktree) {
-                        Label("Worktree", systemImage: "arrow.triangle.branch")
+                    .menuStyle(.button)
+                    // The button menu style draws its own disclosure chevron; we supply a
+                    // custom-styled one in the label above, so hide the built-in to avoid
+                    // a double chevron.
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    // nvrsion projects have no per-session base branch and no per-session worktree —
+                    // every session runs on the one shared workspace — so neither the branch picker
+                    // nor the worktree toggle has anything to control; hide both. A remote project
+                    // hides them too: the base branch and worktree are the owner's affairs (the
+                    // wire start uses the owner's defaults).
+                    if selectedProject?.nvrsionActive != true && !isRemoteProject {
+                        branchMenu
+                        Toggle(isOn: $useWorktree) {
+                            Label("Worktree", systemImage: "arrow.triangle.branch")
+                        }
+                        .toggleStyle(.checkbox)
+                        .help(useWorktree
+                            ? "Run on an isolated worktree branched from \(effectiveBranch)."
+                            : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                     }
-                    .toggleStyle(.checkbox)
-                    .help(useWorktree
-                        ? "Run on an isolated worktree branched from \(effectiveBranch)."
-                        : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                 }
                 Spacer()
                 // Provider service status (Claude / OpenAI / xAI) — a glanceable health pill,
