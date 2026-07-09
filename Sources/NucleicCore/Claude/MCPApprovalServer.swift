@@ -1094,7 +1094,7 @@ public actor MCPApprovalServer {
 
         let authorization = request.headers["authorization"] ?? ""
         let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
-        guard let handler = handlers[token] else {
+        guard hasRegisteredMCPTool(token) else {
             return HTTPResponse(
                 status: 401, statusText: "Unauthorized", contentType: "application/json",
                 body: Data(#"{"error":"invalid bearer token"}"#.utf8))
