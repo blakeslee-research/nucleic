@@ -328,6 +328,41 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `mac_vm_control` / `linux_vm_control` tool call: the agent manages the lifecycle of the
+    /// isolated VM it booted for this session — `status` (a read-only query), `stop` (power off, keep
+    /// the disk so the next command reboots), `suspend`/`resume` (freeze in RAM / thaw), `restart`
+    /// (stop → reboot, reclaiming RAM), or `kill` (stop and delete the disk clone). One tool, one `op`.
+    /// Not approval-gated: the blast radius is the agent's own disposable VM (exposure is the opt-in
+    /// boundary, like the computer-use tools), and these ops only change that VM's power state.
+    public struct VMControlCall: Sendable {
+        /// One of: `status`, `stop`, `suspend`, `resume`, `restart`, `kill`.
+        public let op: String
+        public init(op: String) { self.op = op }
+    }
+
+    public enum VMControlReply: Sendable {
+        case denied(message: String)
+        /// The op completed. `state` is the VM's resulting lifecycle state — one of `running`,
+        /// `suspended`, `stopped`, `removed`, or `absent`; `message` is a short human note.
+        case ok(state: String, message: String)
+
+        /// Text-block JSON the agent reads back from the tool result.
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .ok(let state, let message):
+                return JSONValue.object([
+                    "ok": .bool(true),
+                    "state": .string(state),
+                    "message": .string(message),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
     /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
@@ -416,6 +451,7 @@ public actor MCPApprovalServer {
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
     public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
     public typealias ContainerToolHandler = @Sendable (ContainerToolCall) async -> ContainerToolReply
+    public typealias VMControlHandler = @Sendable (VMControlCall) async -> VMControlReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
     public typealias GitReportHandler = @Sendable (GitReportCall) -> Void
@@ -467,6 +503,14 @@ public actor MCPApprovalServer {
     /// Fully-qualified name — pre-allowed so the container lifecycle op reaches our handler directly
     /// (the handler is the sole gate). Only advertised when a handler is registered.
     public static let qualifiedLinuxContainerToolName = "mcp__nucleic__linux_container"
+    public static let macVMControlToolName = "mac_vm_control"
+    /// Fully-qualified name — pre-allowed so the macOS-VM lifecycle op reaches our handler directly (no
+    /// per-op prompt; the VM is the agent's own disposable one). Only advertised when a handler is
+    /// registered.
+    public static let qualifiedMacVMControlToolName = "mcp__nucleic__mac_vm_control"
+    public static let linuxVMControlToolName = "linux_vm_control"
+    /// Fully-qualified name — the Linux-VM sibling of ``qualifiedMacVMControlToolName``.
+    public static let qualifiedLinuxVMControlToolName = "mcp__nucleic__linux_vm_control"
 
     private var listener: NWListener?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
@@ -485,6 +529,8 @@ public actor MCPApprovalServer {
     private var linuxVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var linuxVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var linuxContainerHandlers: [String: ContainerToolHandler] = [:]
+    private var macVMControlHandlers: [String: VMControlHandler] = [:]
+    private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
@@ -782,6 +828,52 @@ public actor MCPApprovalServer {
         linuxContainerHandlers[token] = handler
     }
 
+    /// Register the per-session `mac_vm_control` handler — advertises the tool and routes the agent's
+    /// macOS-VM lifecycle ops (status/stop/suspend/resume/restart/kill) to the VM manager.
+    public func registerMacVMControl(token: String, handler: @escaping VMControlHandler) {
+        macVMControlHandlers[token] = handler
+    }
+
+    /// Register the per-session `linux_vm_control` handler — the Linux-VM sibling of
+    /// ``registerMacVMControl(token:handler:)``.
+    public func registerLinuxVMControl(token: String, handler: @escaping VMControlHandler) {
+        linuxVMControlHandlers[token] = handler
+    }
+
+    /// The `tools/list` entry for a VM lifecycle tool (`mac_vm_control` / `linux_vm_control`) — the two
+    /// differ only by name and the guest-OS word in the prose, so they share one schema builder.
+    /// `sibling` is the exec tool that boots the VM, named so the agent knows what it's controlling.
+    private static func vmControlToolSchema(
+        name: String, osLabel: String, sibling: String
+    ) -> JSONValue {
+        .object([
+            "name": .string(name),
+            "description": .string(
+                "Manage the lifecycle of THIS session's isolated \(osLabel) VM — the one `\(sibling)` "
+                    + "boots. Use it to free host resources or reset the VM without ending the session. "
+                    + "One `op`: `status` reports whether the VM is running / suspended / stopped / "
+                    + "absent (a free, read-only query); `stop` powers it off but keeps its disk, so the "
+                    + "next command reboots it (frees its RAM); `suspend` freezes it in place (keeps the "
+                    + "RAM but pauses the CPU) and `resume` thaws it instantly — the next command also "
+                    + "auto-resumes; `restart` stops and reboots it in place (reclaims RAM a long-running "
+                    + "VM holds); `kill` powers it off AND deletes its disk clone (the next command "
+                    + "boots a fresh one — you lose any state you built up inside it). These ops act only "
+                    + "on your own disposable VM, so they need NO approval. Returns {ok, state, message}. "
+                    + "You don't need to stop the VM at session end — it's torn down for you."),
+            "inputSchema": .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "op": .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "One of: status, stop, suspend, resume, restart, kill."),
+                    ])
+                ]),
+                "required": .array([.string("op")]),
+            ]),
+        ])
+    }
+
     /// Register the per-session `git` interceptor report handler under the same bearer token.
     /// Called for the `POST /git-event` route the in-container shim uses.
     public func registerGitReport(token: String, handler: @escaping GitReportHandler) {
@@ -809,6 +901,8 @@ public actor MCPApprovalServer {
         linuxVMExecHandlers.removeValue(forKey: token)
         linuxVMComputerHandlers.removeValue(forKey: token)
         linuxContainerHandlers.removeValue(forKey: token)
+        macVMControlHandlers.removeValue(forKey: token)
+        linuxVMControlHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
@@ -1380,6 +1474,18 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Only advertise mac_vm_control when this session can use the macOS VM (exec or computer).
+            if macVMControlHandlers[token] != nil {
+                tools.append(Self.vmControlToolSchema(
+                    name: Self.macVMControlToolName, osLabel: "macOS",
+                    sibling: Self.macVMExecToolName))
+            }
+            // Only advertise linux_vm_control when this session can use the Linux VM.
+            if linuxVMControlHandlers[token] != nil {
+                tools.append(Self.vmControlToolSchema(
+                    name: Self.linuxVMControlToolName, osLabel: "Linux",
+                    sibling: Self.linuxVMExecToolName))
+            }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
@@ -1536,6 +1642,28 @@ public actor MCPApprovalServer {
                             message: "Agent-managed containers are not enabled.").wireJSON())
                 }
                 let reply = await linuxContainerHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.macVMControlToolName:
+                let call = VMControlCall(op: arguments?["op"]?.stringValue ?? "")
+                guard let macVMControlHandler = macVMControlHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: VMControlReply.denied(message: "The macOS VM is not enabled.")
+                            .wireJSON())
+                }
+                let reply = await macVMControlHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.linuxVMControlToolName:
+                let call = VMControlCall(op: arguments?["op"]?.stringValue ?? "")
+                guard let linuxVMControlHandler = linuxVMControlHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: VMControlReply.denied(message: "The Linux VM is not enabled.")
+                            .wireJSON())
+                }
+                let reply = await linuxVMControlHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             default:

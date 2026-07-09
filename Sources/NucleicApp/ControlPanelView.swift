@@ -71,8 +71,6 @@ struct SidebarControlPanel: View {
         }
         let inFlight = snapshot.autoship.filter { $0.isInFlight }.count
         if inFlight > 0 { bits.append("\(inFlight) shipping") }
-        let vmCount = snapshot.vms.count
-        if vmCount > 0 { bits.append("\(vmCount) VM\(vmCount == 1 ? "" : "s")") }
         return bits.joined(separator: " · ")
     }
 
@@ -103,7 +101,6 @@ struct SidebarControlPanel: View {
         if let snapshot {
             VStack(alignment: .leading, spacing: 16) {
                 containerSection(snapshot.container)
-                if !snapshot.vms.isEmpty { vmSection(snapshot.vms) }
                 if !snapshot.autoship.isEmpty { autoshipSection(snapshot.autoship) }
                 locksSection(snapshot.locks)
                 if !snapshot.activity.isEmpty { activitySection(snapshot.activity) }
@@ -226,31 +223,6 @@ struct SidebarControlPanel: View {
             String(format: "%.1f", Double(bytes) / 1_073_741_824)
         }
         return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
-    }
-
-    // MARK: - Virtual Machines
-
-    /// The per-session macOS guest VMs running right now — one card each, showing status, a live
-    /// CPU/RAM meter, and an "Observe" button that opens the session and hangs the live screen monitor
-    /// off it. Shown only while at least one VM is up.
-    @ViewBuilder
-    private func vmSection(_ vms: [ControlVMEntry]) -> some View {
-        section("Virtual Machines") {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(vms) { vm in
-                    MacVMRow(vm: vm, onObserve: { observe(vm) })
-                }
-            }
-            .padding(.vertical, 4)
-        }
-    }
-
-    /// Open the VM's session and surface its live screen monitor. No-op for a VM we couldn't map back
-    /// to a live session (the button is hidden in that case, so this is belt-and-suspenders).
-    private func observe(_ vm: ControlVMEntry) {
-        guard let sessionID = vm.sessionID else { return }
-        store.openSessionID = sessionID
-        panels.revealVMMonitor()
     }
 
     // MARK: - Autoship
@@ -516,7 +488,10 @@ private struct DownloadBar: View {
 /// color-coded by load — green below 70%, amber 70–89%, red 90%+ — so a container creeping toward
 /// its memory ceiling (the status-137 OOM threshold) reads at a glance. `detail` (e.g. used/total
 /// GB) rides the tooltip so both lines stay the same shape.
-private struct ResourceMeter: View {
+///
+/// Shared with the sidebar Usage panel (`SidebarUsagePanel`), which renders the same CPU/RAM meters
+/// per container/VM and for the combined total — hence module-internal rather than file-private.
+struct ResourceMeter: View {
     @Environment(\.appPalette) private var palette
     let label: String
     let percent: Double
@@ -551,54 +526,6 @@ private struct ResourceMeter: View {
                 .frame(width: 34, alignment: .trailing)
         }
         .help(detail.map { "\(label): \($0)" } ?? "\(label): \(Int(percent.rounded()))%")
-    }
-}
-
-/// One running per-session macOS guest VM in the Control panel's Virtual Machines section: an
-/// identity row (status dot + session title, with the opaque VM name in the tooltip and the live
-/// status as the subtitle) trailed by an "Observe" button, over the CPU/RAM meters once a probe has
-/// landed. The dot + subtitle carry status (amber "Booting…" vs. green "Running"); "Observe" opens
-/// the session and hangs its live screen monitor off the chat. Hidden button when the VM couldn't be
-/// mapped back to a live session (nothing to open).
-private struct MacVMRow: View {
-    @Environment(\.appPalette) private var palette
-    let vm: ControlVMEntry
-    let onObserve: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Circle().fill(vm.booting ? palette.attention : palette.success)
-                    .frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(vm.title).font(.callout).lineLimit(1).truncationMode(.middle)
-                    Text(vm.booting ? "Booting…" : "Running")
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                if vm.sessionID != nil {
-                    Button("Observe", systemImage: "display") { onObserve() }
-                        .buttonStyle(.borderless).font(.caption).controlSize(.small)
-                        .help("Open this VM's chat and watch its screen in a live monitor")
-                }
-            }
-            // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
-            if let usage = vm.usage {
-                VStack(spacing: 4) {
-                    ResourceMeter(label: "CPU", percent: usage.cpuPercent)
-                    ResourceMeter(
-                        label: "RAM", percent: usage.memoryPercent,
-                        detail: Self.memoryDetail(usage))
-                }
-            }
-        }
-        .help(vm.name)
-    }
-
-    /// "4.2 / 8.0 GB" — used vs. total for the RAM meter's tooltip (VM analogue of the container's).
-    private static func memoryDetail(_ u: MacVMResourceSample) -> String {
-        func gb(_ bytes: UInt64) -> String { String(format: "%.1f", Double(bytes) / 1_073_741_824) }
-        return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
     }
 }
 

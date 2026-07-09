@@ -2,23 +2,26 @@ import SwiftUI
 import AppKit
 import NucleicCore
 
-/// The three things the top region of the sidebar can show. "Recents" is the default
-/// (recent chats across every project, with the project list beneath it); the other two
-/// pull the cross-session Apple Intelligence queue and the Nucleic Control panel — previously
-/// a floating panel and a sheet — inline so they're a flick of the switcher away. "Control"
-/// gathers the whole Nucleic Control subsystem (shared container, autoship, file locks, and the
-/// git-interceptor activity feed); its `atom` glyph matches the one Control projects carry in
-/// the project tree.
+/// The three things the top region of the sidebar can show. "Resources" is the default — a live
+/// rollup of every container/VM Nucleic is running and the share of the machine they consume; the
+/// other two pull the cross-session Apple Intelligence queue and the Nucleic Control panel —
+/// previously a floating panel and a sheet — inline so they're a flick of the switcher away.
+/// "Control" gathers the whole Nucleic Control subsystem (shared container, autoship, file locks, and
+/// the git-interceptor activity feed); its `atom` glyph matches the one Control projects carry in the
+/// project tree.
+///
+/// "Resources" replaced the old "Recents" tab: recent chats are already listed per-project in the
+/// tree below, whereas nothing else surfaced how much of the Mac the sandbox fleet is using.
 enum SidebarMode: String, CaseIterable, Identifiable {
-    case recents
-    case intelligence
     case control
+    case intelligence
+    case usage
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .recents: "Recents"
+        case .usage: "Resources"
         case .intelligence: "Queue"
         case .control: "Control"
         }
@@ -26,7 +29,7 @@ enum SidebarMode: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
-        case .recents: "clock"
+        case .usage: "gauge.medium"
         case .intelligence: "sparkles"
         case .control: "atom"
         }
@@ -149,8 +152,8 @@ struct SidebarModeSwitcher: View {
 
     private func helpText(_ m: SidebarMode) -> String {
         switch m {
-        case .recents:
-            return "Recent chats across every project"
+        case .usage:
+            return "Resource usage across all Nucleic containers and VMs"
         case .intelligence:
             if afmFrozen {
                 let held = afmWaiting > 0 ? " — \(afmWaiting) held" : ""

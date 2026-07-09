@@ -1828,7 +1828,8 @@ final class RemoteStore: ObservableObject {
     private func demoMutateTodos(_ transform: ([WireTodo]) -> [WireTodo]) {
         dashboard = DashboardSnapshot(
             counts: dashboard.counts, activity: dashboard.activity, projects: dashboard.projects,
-            todos: transform(dashboard.todos), usage: dashboard.usage, statusFeeds: dashboard.statusFeeds)
+            todos: transform(dashboard.todos), usage: dashboard.usage,
+            codexUsage: dashboard.codexUsage, statusFeeds: dashboard.statusFeeds)
     }
 
 
@@ -1910,6 +1911,7 @@ extension DashboardSnapshot {
             tokens: snaps.reduce(0) { $0 + $1.counts.tokens })
 
         let usage = snaps.compactMap(\.usage).first
+        let codexUsage = snaps.compactMap(\.codexUsage).first
 
         var seenProviders = Set<String>()
         var statusFeeds: [WireStatusFeed] = []
@@ -1921,7 +1923,7 @@ extension DashboardSnapshot {
 
         return DashboardSnapshot(
             counts: counts, activity: activity, projects: projects,
-            todos: todos, usage: usage, statusFeeds: statusFeeds)
+            todos: todos, usage: usage, codexUsage: codexUsage, statusFeeds: statusFeeds)
     }
 }
 

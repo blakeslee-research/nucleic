@@ -52,6 +52,10 @@ public actor MacVMEngine {
         /// True when this VM was booted computer-use-capable (main queue + a host-side surface bound),
         /// so the computer-use dispatch prefers the SIP-free host-IO path over SSH/agent.
         var computerUse: Bool = false
+        /// True while the guest is paused (frozen in RAM) via ``MacVMEngine/suspend(name:)`` — a
+        /// `mac_vm_control`/`linux_vm_control` `suspend`. Reuse (``ensureRunning``) transparently thaws
+        /// it, so a suspended VM is invisible to the exec/computer-use paths.
+        var paused: Bool = false
     }
 
     /// On-disk root for engine artifacts: the cached restore image, the agent-account credential, the
@@ -189,6 +193,9 @@ public actor MacVMEngine {
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         lastSpec[spec.name] = spec
         if let existing = live[spec.name], let ip = existing.ipAddress {
+            // Transparently thaw a VM the agent suspended (`*_vm_control suspend`) before handing it
+            // back, so exec/computer-use never has to know it was frozen.
+            if existing.paused { _ = await resume(name: spec.name) }
             return (spec.name, ip)
         }
         // Join an in-flight boot for the same name rather than starting a second one.
@@ -385,6 +392,39 @@ public actor MacVMEngine {
         syncBackgroundActivity()
     }
 
+    /// Suspend (pause/freeze) the named running guest in place: it keeps its host RAM but stops
+    /// consuming CPU, and ``resume(name:)`` thaws it instantly. Cheaper to resume than a ``stop``→boot,
+    /// but (unlike stop) does NOT free the guest's RAM. Returns `true` once paused; `false` when the VM
+    /// isn't running or the guest couldn't be paused.
+    @discardableResult
+    public func suspend(name: String) async -> Bool {
+        #if arch(arm64)
+        guard let entry = live[name] else { return false }
+        let ok = await entry.instance.pause()
+        if ok { live[name]?.paused = true }
+        return ok
+        #else
+        return false
+        #endif
+    }
+
+    /// Resume (thaw) a suspended guest. Returns `true` once resumed; `false` when the VM isn't running
+    /// or wasn't paused.
+    @discardableResult
+    public func resume(name: String) async -> Bool {
+        #if arch(arm64)
+        guard let entry = live[name] else { return false }
+        let ok = await entry.instance.resume()
+        if ok { live[name]?.paused = false }
+        return ok
+        #else
+        return false
+        #endif
+    }
+
+    /// Whether the named VM is currently paused (suspended). `false` when it isn't running.
+    public func isPaused(_ name: String) async -> Bool { live[name]?.paused ?? false }
+
     /// Stop then re-boot the guest in place (reuses the clone; reclaims the host RAM a long-running VM
     /// holds). No-op if the engine never saw this VM.
     public func restart(name: String) async {
@@ -418,9 +458,15 @@ public actor MacVMEngine {
     /// Names of all macOS VMs currently running in this process.
     public func list() async -> [String] { Array(live.keys) }
 
-    /// Running macOS VMs with their discovered IPs, for the settings panel.
+    /// Running VMs with their discovered IPs, for the settings panel and the Usage panel. Carries
+    /// each guest's OS and configured core count (from the last spec it booted with) so the Usage
+    /// panel can label macOS vs. Linux and re-scale its CPU reading against the host.
     public func runningVMs() async -> [MacVMEntry] {
-        live.map { MacVMEntry(name: $0.key, ipAddress: $0.value.ipAddress) }
+        live.map { name, vm in
+            MacVMEntry(
+                name: name, ipAddress: vm.ipAddress,
+                cpus: lastSpec[name]?.cpus ?? MacVMSettings.defaultVMCPUs, os: vm.os)
+        }
     }
 
     /// Number of macOS guests currently running — the manager consults this against the configured
@@ -800,6 +846,38 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
             queue.async { [self] in
                 guard vm.canStop else { cont.resume(); return }
                 vm.stop { _ in cont.resume() }
+            }
+        }
+    }
+
+    /// Pause (freeze) the running guest in place: it stays resident in host RAM but consumes no CPU,
+    /// and ``resume()`` thaws it instantly (much cheaper than a stop→reboot, but — unlike stop — it does
+    /// NOT give the RAM back). Best-effort/idempotent: a no-op returning `false` when the guest can't
+    /// pause (already paused, or not in a pausable state). Runs on `queue`, like every other VZ call.
+    @discardableResult
+    func pause() async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            queue.async { [self] in
+                guard vm.canPause else { cont.resume(returning: false); return }
+                vm.pause { result in
+                    if case .success = result { cont.resume(returning: true) }
+                    else { cont.resume(returning: false) }
+                }
+            }
+        }
+    }
+
+    /// Resume (thaw) a paused guest. Best-effort/idempotent: a no-op returning `false` when the guest
+    /// isn't in a resumable (paused) state.
+    @discardableResult
+    func resume() async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            queue.async { [self] in
+                guard vm.canResume else { cont.resume(returning: false); return }
+                vm.resume { result in
+                    if case .success = result { cont.resume(returning: true) }
+                    else { cont.resume(returning: false) }
+                }
             }
         }
     }

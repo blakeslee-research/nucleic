@@ -392,6 +392,31 @@ with another session the way the shared-host `host_exec` can. There is **no** sh
 gate on `mac_vm_exec` (contrast [HOST_EXEC_CONCURRENCY](HOST_EXEC_CONCURRENCY.md)): each session's VM
 is independent, so the collision the gate exists to prevent cannot occur.
 
+### 8.3 Lifecycle control — `mac_vm_control`
+
+An agent's VM boots implicitly on the first `mac_vm_exec`/`mac_vm_computer` call and is stopped
+automatically (the idle timer) and torn down at session end — so an agent never *has* to manage it.
+But a long-running agent may want to reclaim host resources or reset a wedged guest mid-session, so a
+companion tool `mac_vm_control` (qualified `mcp__nucleic__mac_vm_control`) exposes the lifecycle the
+manager already owns. One `op`:
+
+| `op` | Effect (`MacVMManager` → `MacVMEngine`) |
+| --- | --- |
+| `status` | Read-only: reports `running` / `suspended` / `stopped` (disk clone present) / `absent`. |
+| `stop` | Power off, keep the disk clone (frees host RAM; the next VM command reboots it). |
+| `suspend` | Pause/freeze in place (`VZVirtualMachine.pause` — keeps RAM, halts CPU). |
+| `resume` | Thaw a suspended guest (`VZVirtualMachine.resume`). Reuse (`ensureRunning`) also auto-resumes, so `suspend` is transparent to a later exec. |
+| `restart` | Stop → reboot in place (reclaims the RAM a long-running VM holds). |
+| `kill` | Stop **and** delete the disk clone (the next VM command boots a fresh one). |
+
+Returns `{ok, state, message}`. Unlike `mac_vm_exec`, it is **not** approval-gated: the ops only
+change the power state of the agent's own disposable VM (nothing on the host, nothing shared), so —
+like the computer-use tools — exposure is the opt-in boundary and there's no per-op prompt. It is
+advertised (and pre-allowed) whenever the session can use the macOS VM at all, i.e. `allowMacVMExec`
+**or** `allowMacVMComputer`. The Linux VM has an identical sibling, `linux_vm_control` (see
+[LINUX_VM.md](LINUX_VM.md)); both share `MCPApprovalServer.VMControlCall`/`VMControlReply` and
+`ClaudeCodeBackend.performVMControl`.
+
 ---
 
 ## 9. Settings

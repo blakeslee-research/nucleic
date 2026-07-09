@@ -240,8 +240,8 @@
     <p>Make sure the basics are in place first:</p>
     <ul>
       <li><strong>Apple silicon Mac running macOS&nbsp;27 or later.</strong> Running macOS guests requires Apple silicon.</li>
-      <li><strong>The macOS VM service is on.</strong> In <span class="ui">Settings ▸ Virtual Machines</span>, turn on <span class="ui">Enable macOS VM service</span>. See <a href="/support/virtual-machines.html">the overview</a> for requirements and disk space.</li>
-      <li><strong>Computer use is on.</strong> In the same section, turn on <span class="ui">Enable computer use (screen&nbsp;+&nbsp;mouse/keyboard)</span>. The semantic-agent toggle only appears once computer use is enabled.</li>
+      <li><strong>The macOS engine is on.</strong> In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Virtualization engine</span>, turn on <span class="ui">macOS</span>. See <a href="/support/virtual-machines.html">the overview</a> for requirements and disk space.</li>
+      <li><strong>Kernel-level use is on.</strong> Under <span class="ui">Computer use</span>, turn on <span class="ui">Kernel-level use</span>. The <span class="ui">Semantic understanding</span> toggle only appears once kernel-level use is enabled.</li>
     </ul>
     <div class="callout warn"><span class="lbl">Heads up</span>The semantic agent is baked into the base image at build time. If you already built a base <em>without</em> it, you'll rebuild the base once after enabling the toggle — that's covered below.</div>
   </section>
@@ -251,7 +251,7 @@
     <ol class="steps">
       <li>
         <h3>Enable the semantic agent</h3>
-        <p>In <span class="ui">Settings ▸ Virtual Machines</span>, with computer use already on, turn on <span class="ui">Semantic AX agent (advanced)</span>.</p>
+        <p>In <span class="ui">Settings ▸ Virtual Machines</span>, with kernel-level use already on, turn on <span class="ui">Semantic understanding</span>.</p>
       </li>
       <li>
         <h3>Build (or rebuild) the base image</h3>

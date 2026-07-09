@@ -124,6 +124,9 @@ struct TranscriptRow: View, Equatable {
     /// Invoked when the "Log in" button on an authentication error is tapped. `nil` hides
     /// the button (falling back to a plain error line). Only the auth-error row uses it.
     var onLogin: (() -> Void)? = nil
+    /// Invoked when the "Open VM Monitor" button on a "VM opened" note is tapped. `nil` hides
+    /// the button (falling back to a plain note line). Only the VM-opened note uses it.
+    var onOpenVMMonitor: (() -> Void)? = nil
 
     /// Row identity for SwiftUI's diff (via `.equatable()` at the transcript's ForEach).
     /// The closure properties make the default structural comparison always-false, so every
@@ -135,6 +138,7 @@ struct TranscriptRow: View, Equatable {
         lhs.item == rhs.item
             && (lhs.onRevert == nil) == (rhs.onRevert == nil)
             && (lhs.onLogin == nil) == (rhs.onLogin == nil)
+            && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
     }
 
     var body: some View {
@@ -407,6 +411,9 @@ struct TranscriptRow: View, Equatable {
             label("chart.bar", usageText(usage), .secondary)
         case .rateLimit(let rl):
             label("hourglass", "Rate limit: \(rl.rateLimitType ?? "?") \(rl.status ?? "")", .secondary)
+        case .codexUsage(let usage):
+            let peak = usage.peakUtilization.map { "\(Int($0.rounded()))%" } ?? "—"
+            label("gauge.with.dots.needle.67percent", "Codex usage: \(peak)", .secondary)
         case .turnCompleted:
             label("circle.dotted", "Turn completed", .secondary)
         case .runFinished(let finished):
@@ -430,6 +437,10 @@ struct TranscriptRow: View, Equatable {
             } else {
                 label("exclamationmark.triangle", error.message, palette.danger)
             }
+        case .note(let note) where note.vmMonitor:
+            // A "VM opened" note reads as a one-click prompt to surface the monitor panel for this
+            // chat, rather than a plain log line — the VM-side sibling of the auth-error "Log in" row.
+            VMMonitorNoteRow(text: note.text, icon: note.icon ?? "display", onOpen: onOpenVMMonitor)
         case .note(let note):
             label(note.icon ?? "arrow.triangle.branch", note.text, .secondary)
         case .raw(let raw):
@@ -544,6 +555,38 @@ private struct AuthErrorRow: View {
                     .textSelection(.enabled)
                     .padding(.leading, 22)
             }
+        }
+    }
+}
+
+/// The in-chat rendering for a "VM opened" note — the one-time line the backend drops when an agent
+/// first boots a macOS or Linux guest for this session. Instead of a plain log row it shows the note
+/// text with a one-click "Open VM Monitor" button that surfaces the monitor panel for the chat (so the
+/// user can watch the guest's screen). The VM-side sibling of `AuthErrorRow`'s "Log in" button; the
+/// button is absent (`onOpen == nil`) when no panel host is wired, degrading to a plain line.
+private struct VMMonitorNoteRow: View {
+    @Environment(\.appPalette) private var palette
+    let text: String
+    let icon: String
+    let onOpen: (() -> Void)?
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: icon)
+                .font(.caption).foregroundStyle(.secondary).frame(width: 16)
+            Text(text)
+                .font(.callout).foregroundStyle(.secondary)
+                .lineLimit(2).textSelection(.enabled)
+            if let onOpen {
+                Button(action: onOpen) {
+                    Label("Open VM Monitor", systemImage: "display")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(palette.accent)
+            }
+            Spacer(minLength: 0)
         }
     }
 }

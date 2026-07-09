@@ -305,6 +305,18 @@ public actor SessionController {
             call blocks until they finish and returns {completed, note} — read both, then \
             re-screenshot to confirm the state before continuing.
             """ : ""
+        // macOS-VM lifecycle: exposed whenever the macOS VM is usable (exec or computer-use), so the
+        // agent can free resources or reset the VM it booted without ending the session.
+        let macVMControl = (allowMacVMExec || allowMacVMComputer) ? "\n\n" + """
+            You can manage that macOS VM's lifecycle with the `mac_vm_control` tool (one `op`): \
+            `status` reports whether it's running / suspended / stopped; `stop` powers it off and \
+            frees its RAM (the next VM command reboots it); `suspend`/`resume` freeze it in RAM and \
+            thaw it (the next VM command auto-resumes too); `restart` reboots it in place to reclaim \
+            RAM; `kill` deletes its disk clone so the next VM command boots a fresh one. These act \
+            only on your own disposable VM, so they need NO approval. You don't have to stop it at \
+            session end — it's torn down for you; reach for this only to free host resources or reset \
+            a wedged VM mid-session.
+            """ : ""
         // Agent-created containers: the lightest isolation, cheaper than any VM. Introduced before the
         // Linux-VM block so the ladder reads container → Linux VM → macOS VM.
         let container = allowAgentContainers ? "\n\n" + """
@@ -336,6 +348,14 @@ public actor SessionController {
             or GUI you can't test headlessly. Pixel actions only — click/type/key/scroll/launch_app at \
             the screen's real coordinates; the semantic `ax_*` actions are macOS-only. Actions run in \
             the VM sandbox and are NOT individually approved.
+            """ : ""
+        // Linux-VM lifecycle: the Linux sibling of `mac_vm_control`, exposed whenever the Linux VM is
+        // usable (exec or computer-use).
+        let linuxVMControl = (allowLinuxVMExec || allowLinuxVMComputer) ? "\n\n" + """
+            You can manage that Linux VM's lifecycle with `linux_vm_control` — the sibling of \
+            `mac_vm_control`, same ops (`status`, `stop`, `suspend`, `resume`, `restart`, `kill`) \
+            acting on your own disposable Linux VM, no approval needed. It's torn down for you at \
+            session end; use this only to free resources or reset it mid-session.
             """ : ""
         // The escalation ladder — a short policy that ties the rungs together, naming only the tools
         // actually exposed this run so it never points the agent at an unavailable tool.
@@ -369,7 +389,8 @@ public actor SessionController {
             }
             return text
         }()
-        let tail = macVM + computer + container + linuxVM + linuxComputer + ladder
+        let tail = macVM + computer + macVMControl + container + linuxVM + linuxComputer
+            + linuxVMControl + ladder
         if allowHostExec {
             return base + " " + """
                 A `host_exec` tool runs a command on the macOS host (in this session's worktree) \

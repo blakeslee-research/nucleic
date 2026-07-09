@@ -59,6 +59,21 @@ import Testing
         #expect(back == event)
     }
 
+    @Test func codexUsageEventRoundTrips() throws {
+        // Locks the new `.codexUsage` kind through the real CBOR wire path (tag discriminator
+        // + nested optional windows).
+        let event = AgentEvent(
+            sessionID: SessionID(rawValue: "s1"), seq: 7,
+            at: Date(timeIntervalSince1970: 1_700_000_000), backend: .codex,
+            nativeType: "account/rateLimits/updated",
+            kind: .codexUsage(CodexUsage(
+                primary: CodexUsageWindow(
+                    utilization: 42.5, windowMinutes: 300,
+                    resetsAt: Date(timeIntervalSince1970: 1_700_003_600)),
+                secondary: CodexUsageWindow(utilization: 12, windowMinutes: 10080, resetsAt: nil))))
+        #expect(try roundTrip(event) == event)
+    }
+
     @Test func mapKeyOrderIsDeterministic() throws {
         // Same logical object, different dict literal order → identical bytes.
         let a: JSONValue = ["z": 1, "a": 2, "m": 3]

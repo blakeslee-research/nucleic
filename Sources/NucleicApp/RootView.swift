@@ -6,13 +6,13 @@ import NucleicCore
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var showingAddProject = false
-    /// Which of the three things the sidebar's top region shows — recent chats (default),
+    /// Which of the three things the sidebar's top region shows — resource usage (default),
     /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
-    @State private var sidebarMode: SidebarMode = .recents
-    /// Measured height of one recent-session row, sampled from a hidden row (see
-    /// `cardHeightSampler`). The swappable top region (recents / queue panels) is capped at
+    @State private var sidebarMode: SidebarMode = .usage
+    /// Measured height of one session row, sampled from a hidden row (see
+    /// `cardHeightSampler`). The swappable top region (usage / queue panels) is capped at
     /// eight of these so it never crowds out the project tree below. Seeded with a sensible
-    /// default for the brief moment before the sample lands (or when there are no recents).
+    /// default for the brief moment before the sample lands (or when there are no sessions).
     @State private var sessionCardHeight: CGFloat = 44
     /// Polls the on-device Apple Foundation Model queue so the mode switcher can show, at a
     /// glance, whether the model is busy and how much soft-AI work is waiting behind it.
@@ -334,34 +334,16 @@ struct RootView: View {
     @ViewBuilder
     private var topModeSection: some View {
         switch sidebarMode {
-        case .recents:
-            // Lead with a status header, the way the AI and Control panels open with
-            // their own one-line summary (running/idle, lock counts) and a divider. Here
-            // it's a glanceable rollup of the recent chats — how many there are, how many
-            // are working, how many are waiting on you — so the space above the list
-            // carries information instead of sitting blank.
-            let recents = store.recentSummaries()
-            recentsHeader(recents)
-                // The queue panes carry the divider's lower gap inside their single row; the
-                // Recents header is its own list row, so its divider reads tighter against the
-                // first session below. Add the matching gap explicitly.
-                .padding(.bottom, 8)
+        case .usage:
+            // The live resource-usage rollup that replaced Recents: every container/VM Nucleic is
+            // running, each with its own CPU/RAM meter, over a combined "share of this Mac" total.
+            // Renders `embedded` as a single list row like the other queue panes so it scrolls with
+            // the list (recent chats it displaced are still listed per-project in the tree below).
+            SidebarUsagePanel(bodyHeight: sectionMaxHeight)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
-            // "Recents" pins the most-recently-active chats across every project, each
-            // tagged with its project name (see `recentsRow`), so the user lands back on
-            // what they were doing without hunting per-project.
-            // Key these rows by a Recents-specific identity, NOT the raw `SessionID`.
-            // A recent session also appears under its own project further down this
-            // same `List`, so sharing `id` across both rows is a duplicate-ID bug:
-            // SwiftUI reuses one row's content for the other, which is why the
-            // project-name subtext would drop out of Recents or bleed onto the
-            // in-project row. The distinct id keeps the two rows independent.
-            ForEach(recents, id: \.recentsRowID) { summary in
-                recentsRow(summary)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
+                .transition(.move(edge: .top).combined(with: .opacity))
         case .intelligence:
             SidebarIntelligencePanel(bodyHeight: sectionMaxHeight)
                 .listRowInsets(EdgeInsets())
@@ -894,48 +876,6 @@ struct RootView: View {
         }
     }
 
-    /// The Recents mode's status header — the analogue of the AI / Control panels'
-    /// summary line: a clock glyph, a terse rollup of the recent chats, and a divider
-    /// so the header reads apart from the rows beneath it.
-    @ViewBuilder
-    private func recentsHeader(_ recents: [SessionSummary]) -> some View {
-        // Same header chrome as the AI / Control panes (see `SidebarPane`); Recents has no
-        // trailing control, and its rows flow into the list below rather than into a scroll.
-        SidebarPaneHeader(icon: "clock", summary: recentsSummary(recents))
-    }
-
-    /// Terse, glanceable summary of the recent chats — the count of chats active in the
-    /// last 24h, plus the two states worth surfacing up front from the listed rows: how
-    /// many are actively working and how many are waiting on the user. Mirrors the AI
-    /// ("2 running · 1 waiting") and lock summaries.
-    private func recentsSummary(_ recents: [SessionSummary]) -> String {
-        guard !recents.isEmpty else { return "No recent chats" }
-        let working = recents.filter { $0.status == .running || $0.status == .provisioning }.count
-        let needsYou = recents.filter {
-            $0.status == .awaitingApproval
-                || ($0.status == .awaitingInput && $0.disposition == .awaitingInput)
-        }.count
-        // The count is every unarchived chat touched in the last 24h — not the (eight-row)
-        // listed set — so it reflects the day's real activity, not just what's on screen.
-        var parts = ["\(store.recentCount()) recent"]
-        if working > 0 { parts.append("\(working) working") }
-        if needsYou > 0 { parts.append("\(needsYou) need\(needsYou == 1 ? "s" : "") you") }
-        return parts.joined(separator: " · ")
-    }
-
-    /// A Recents-section row: the same `SessionRow` used per-project, but tagged with
-    /// its project name as subtext and carrying its own tap/context/swipe handlers.
-    /// Resolves through `projectSummary` so a recent chat on a peer Mac carries its project
-    /// name (and control accent) exactly like a local one.
-    @ViewBuilder
-    private func recentsRow(_ summary: SessionSummary) -> some View {
-        let project = store.projectSummary(summary.projectID)
-        sessionRow(summary, projectName: project?.name)
-            // Tag the row with its own project's accent so a recent chat from a non-control
-            // project stays teal even when the open project is a Control one.
-            .environment(\.appPalette, project.map(palette(for:)) ?? palette)
-    }
-
     @ViewBuilder
     private func sessionRow(_ summary: SessionSummary, projectName: String? = nil) -> some View {
         // A moved-away tombstone (mesh P5) resolves its destination name live from the paired
@@ -1052,15 +992,6 @@ struct RootView: View {
                 }
             }
     }
-}
-
-private extension SessionSummary {
-    /// List-row identity for the cross-project "Recents" section. The same session
-    /// also has a row under its own project in the *same* `List`; keying both by the
-    /// raw `SessionID` is a duplicate-ID bug (SwiftUI merges/reuses the rows). The
-    /// "recents-" prefix keeps the Recents row distinct so its project-name subtext
-    /// stays put and never leaks onto the in-project row.
-    var recentsRowID: String { "recents-\(id.rawValue)" }
 }
 
 struct SessionRow: View {

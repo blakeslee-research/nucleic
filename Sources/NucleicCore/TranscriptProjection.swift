@@ -51,7 +51,7 @@ public enum TranscriptItem: Identifiable {
         case .thinkingTokens: return true
         case .event(let event):
             switch event.kind {
-            case .usage, .rateLimit, .turnCompleted, .raw: return true
+            case .usage, .rateLimit, .codexUsage, .turnCompleted, .raw: return true
             default: return false
             }
         default: return false

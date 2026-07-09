@@ -1,12 +1,20 @@
 import Foundation
 
-/// One running macOS guest, for the VM settings panel.
+/// One running guest VM, for the VM settings panel and the Usage panel. `cpus`/`os` let the Usage
+/// panel re-scale a guest's in-VM CPU reading into a share of the whole machine and tell macOS from
+/// Linux guests; both default so the settings panel's existing call sites are unaffected.
 public struct MacVMEntry: Sendable, Equatable {
     public let name: String
     public let ipAddress: String?
-    public init(name: String, ipAddress: String?) {
+    /// Configured virtual CPU count of the guest (the denominator its in-VM `cpuPercent` is over).
+    public let cpus: Int
+    /// Which guest OS this VM boots — selects the Usage panel's macOS vs. Linux glyph/label.
+    public let os: GuestOS
+    public init(name: String, ipAddress: String?, cpus: Int = 1, os: GuestOS = .macOS) {
         self.name = name
         self.ipAddress = ipAddress
+        self.cpus = max(1, cpus)
+        self.os = os
     }
 }
 
@@ -144,6 +152,64 @@ public actor MacVMManager {
         guard (active[name] ?? 0) == 0 else { return }
         cancelIdleTimer(name)
         await engine.restart(name: name)
+    }
+
+    // MARK: - Agent-driven lifecycle (the `mac_vm_control` / `linux_vm_control` tools)
+    //
+    // These let an agent explicitly manage the VM it booted (stop it to free RAM, suspend/resume it,
+    // restart it, or kill it), by VM name rather than by session. They're the manual counterpart to the
+    // automatic idle-timer policy: each disarms the idle timer (the agent is now driving the lifecycle)
+    // and, for stop/remove, clears the busy bookkeeping so the explicit action isn't second-guessed.
+
+    /// Stop the named VM now (frees its host RAM), keeping the on-disk clone so the next exec reboots
+    /// it. Disarms the idle timer and clears the busy count — the agent explicitly took it down.
+    public func stop(name: String) async {
+        cancelIdleTimer(name)
+        active[name] = nil
+        await engine.stop(name: name)
+    }
+
+    /// Suspend (freeze) the named VM in place: keeps its RAM but pauses CPU; ``resume(name:)`` thaws it
+    /// instantly, as does the next exec/computer-use call (reuse transparently resumes). Disarms the
+    /// idle timer so a suspended VM isn't stopped out from under the agent. Returns whether it paused
+    /// (`false` when it wasn't running).
+    @discardableResult
+    public func suspend(name: String) async -> Bool {
+        cancelIdleTimer(name)
+        return await engine.suspend(name: name)
+    }
+
+    /// Resume (thaw) a suspended VM. Returns whether it resumed (`false` when it wasn't suspended).
+    @discardableResult
+    public func resume(name: String) async -> Bool {
+        await engine.resume(name: name)
+    }
+
+    /// Restart the named VM in place (stop → reboot; reclaims held RAM). Disarms the idle timer. No-op
+    /// if the engine has no spec to re-boot it from (e.g. it was never booted this process).
+    public func restart(name: String) async {
+        cancelIdleTimer(name)
+        await engine.restart(name: name)
+    }
+
+    /// Stop and delete the named VM's on-disk clone. Disarms the idle timer and clears its bookkeeping.
+    /// Returns `true` once the clone is gone (including when none existed).
+    @discardableResult
+    public func remove(name: String) async -> Bool {
+        cancelIdleTimer(name)
+        active[name] = nil
+        idleTimeouts[name] = nil
+        return await engine.remove(name: name)
+    }
+
+    /// Whether the named VM has a live or on-disk presence (running, suspended, or stopped-but-cloned).
+    public func exists(name: String) async -> Bool {
+        await engine.vmExists(name)
+    }
+
+    /// Whether the named VM is currently suspended (paused). `false` when it isn't running.
+    public func isPaused(name: String) async -> Bool {
+        await engine.isPaused(name)
     }
 
     /// Whether the named VM is already booted and ready (forwards to the engine; no lifecycle effect).
