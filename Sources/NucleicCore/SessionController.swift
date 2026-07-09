@@ -696,6 +696,28 @@ public actor SessionController {
         ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: path)
     }
 
+    /// Whether Nucleic Control's Codex sessions authenticate with a stored OpenAI API key instead of
+    /// the host ChatGPT login — true only when the mode is selected AND a key is actually saved, so a
+    /// half-configured mode falls back to OAuth rather than breaking auth outright.
+    static var codexControlUsesAPIKey: Bool {
+        ContainerServiceSettings.codexControlAuthMode == .apiKey && CodexControlAPIKeyStore.hasKey
+    }
+
+    /// After a containerized Codex turn, propagate the sandbox's login back to the host's
+    /// `~/.codex/auth.json` when it's newer — the containerized `codex` refreshes and *rotates* the
+    /// shared ChatGPT refresh token as its access token expires; without this the rotated token stays
+    /// trapped in the container copy while the host keeps a now-revoked one, so the next refresh on
+    /// either side fails ("your refresh token was revoked"). The Codex counterpart to
+    /// ``syncClaudeLoginBack()``; gated to sandboxed Codex OAuth sessions (host runs use `~/.codex`
+    /// directly, and API-key mode has no refresh lineage to reconcile). See ``CodexAuthFile``.
+    private func syncCodexLoginBack() {
+        guard session.backend == .codex || session.backend == .codexExec,
+            isSandboxed, !Self.codexControlUsesAPIKey else { return }
+        let container = (claudeHomePath() as NSString).appendingPathComponent(".codex/auth.json")
+        let host = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
+        CodexAuthFile.copyIfNewer(from: container, to: host)
+    }
+
     /// Seed a per-session agent home for Codex/Grok: copy the host's `~/<dirName>` (`.codex` /
     /// `.grok` — plain-file auth dirs holding the login + config, unlike Claude's Keychain) into
     /// `<writableHome>/<dirName>`, so the containerized agent — whose `$HOME` is `writableHome` —
