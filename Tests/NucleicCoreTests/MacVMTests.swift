@@ -22,6 +22,21 @@ import Testing
         #expect(name.contains(sid.short.lowercased()))
     }
 
+    // MARK: - VM lifecycle tool (mac_vm_control / linux_vm_control) reply framing
+
+    @Test func vmControlReplyWireJSONCarriesStateOrDenial() throws {
+        let ok = try JSONValue(parsing: Data(
+            MCPApprovalServer.VMControlReply.ok(state: "suspended", message: "frozen").wireJSON().utf8))
+        #expect(ok["ok"]?.boolValue == true)
+        #expect(ok["state"]?.stringValue == "suspended")
+        #expect(ok["message"]?.stringValue == "frozen")
+        let denied = try JSONValue(parsing: Data(
+            MCPApprovalServer.VMControlReply.denied(message: "not running").wireJSON().utf8))
+        #expect(denied["denied"]?.boolValue == true)
+        #expect(denied["message"]?.stringValue == "not running")
+        #expect(denied["state"] == nil)  // a denial carries no lifecycle state
+    }
+
     // MARK: - MAC normalization + lease parsing
 
     @Test func normalizeMACIsLeadingZeroInsensitive() {
