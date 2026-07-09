@@ -689,6 +689,8 @@ private struct MacVMSettingsTab: View {
 
             includedAppsControls
 
+            commonPackagesControls
+
             DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
                 Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
                     .disabled(!serviceEnabled || !supported)
