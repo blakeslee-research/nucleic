@@ -477,6 +477,14 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.linuxRootfsURLKey) private var linuxRootfsURL = ""
     @State private var linuxAdvancedExpanded = false
 
+    // Cross-guest computer-use default + the agent-container tool gate (a container-service setting,
+    // surfaced here alongside the VM controls so all virtualization knobs live together).
+    @AppStorage(MacVMSettings.defaultComputerUseVMTypeKey)
+    private var defaultComputerUseVMType = ComputerUseVMType.linux.rawValue
+    @AppStorage(ContainerServiceSettings.agentContainersEnabledKey)
+    private var agentContainersEnabled = true
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+
     @State private var baseProgress: MacVMBaseProgress?
     /// Ordered list of build phases observed so far in the current build, so completed steps stay
     /// on screen as a checklist and the whole thing visibly advances (rather than one lone spinner
@@ -776,7 +784,7 @@ private struct MacVMSettingsTab: View {
                     .settingsCaption()
 
                 DisclosureGroup("Advanced", isExpanded: $linuxAdvancedExpanded) {
-                    Text("Override the boot artifacts (leave blank for the pinned Ubuntu 25.10 arm64 "
+                    Text("Override the boot artifacts (leave blank for the pinned Ubuntu 26.04 LTS arm64 "
                         + "defaults). The kernel may be a gzip vmlinuz; it's decompressed automatically.")
                         .settingsCaption()
                     TextField("Kernel URL", text: $linuxKernelURL, prompt: Text(MacVMSettings.defaultLinuxKernelURL))
@@ -848,6 +856,27 @@ private struct MacVMSettingsTab: View {
             } message: {
                 Text("Removes the installed Linux base so the next build rebuilds it from scratch "
                     + "(re-downloads the kernel + root filesystem). Running sessions are unaffected.")
+            }
+
+            Section("Computer use") {
+                Picker("Default computer use VM type", selection: $defaultComputerUseVMType) {
+                    ForEach(ComputerUseVMType.allCases, id: \.rawValue) { type in
+                        Text(type.label).tag(type.rawValue)
+                    }
+                }
+                .disabled(!supported)
+                Text("Which guest a general computer-use task uses when either desktop would do. "
+                    + "Mac-only work (Xcode, a macOS/iOS app) always uses the macOS VM; Linux is lighter "
+                    + "and boots faster, so it's the default. Agents still escalate from a container to a "
+                    + "VM only when the work genuinely needs one.")
+                    .settingsCaption()
+
+                Toggle("Let agents create their own Linux containers", isOn: $agentContainersEnabled)
+                    .disabled(!containerServiceEnabled)
+                Text("Exposes the lightweight `linux_container` tool so a sandboxed agent can spin up its "
+                    + "own throwaway Linux containers for isolated work — the cheapest rung below a VM. "
+                    + "Requires the container sandbox service.")
+                    .settingsCaption()
             }
 
             Section("Per-session VM resources") {

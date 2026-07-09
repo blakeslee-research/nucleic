@@ -55,18 +55,23 @@ cc -O2 -pthread -o /tmp/t guest/nucleic-linux-agent/test/loopback_test.c && /tmp
 macOS has no Linux filesystem tooling, so the ext4 root disk is assembled **inside the guest** across
 two in-framework boots (`MacVMEngine+LinuxBase.swift`, `MacVMEngine+LinuxProvision.swift`). The host
 only downloads (and version-caches) three artifacts: an uncompressed arm64 kernel `Image` (gunzipped
-host-side if it's a gzip `vmlinuz`), a matching initrd, and the Ubuntu root filesystem tarball. Pinned
-Ubuntu 25.10 (questing) arm64 defaults ship in `MacVMSettings`, so it builds with zero configuration.
-25.10 is pinned (not the 24.04 LTS) because it ships **GNOME 49 / Mutter**, the Wayland compositor the
-in-guest semantic agent targets (docs/LINUX_VM_SEMANTIC_AGENT.md); a GNOME bump is a deliberate port.
+host-side — modern Ubuntu arm64 `vmlinuz` is an EFI-**zboot** self-decompressing PE, unwrapped to a raw
+`Image` the way a gzip `vmlinuz` is gunzipped, since `VZLinuxBootLoader` needs a raw Image), a matching
+initrd, and the Ubuntu root filesystem tarball. Pinned **Ubuntu 26.04 LTS (resolute)** arm64 defaults
+ship in `MacVMSettings`, so it builds with zero configuration — the latest LTS, and it ships **GNOME 50
+/ Mutter**, the Wayland compositor the in-guest semantic agent targets
+(docs/LINUX_VM_SEMANTIC_AGENT.md); a GNOME bump is a deliberate port.
 
 1. **Bootstrap boot** — the kernel + a tiny **busybox initramfs** (`guest/linux-base/bootstrap/init`,
    built by `scripts/build-linux-bootstrap.sh`) boot with the empty root disk attached and the
-   provisioning payload (rootfs tarball, the agent binary, provisioning script + systemd units) shared
-   in over virtiofs. `/init` formats `/dev/vda`, unpacks the rootfs, installs the agent + a first-boot
-   unit + fstab + DHCP, and powers off.
+   provisioning payload (rootfs tarball, the agent binary, provisioning script + systemd units) handed
+   in as a **raw tar on a second virtio-blk disk** (`/dev/vdb`). `/init` auto-detects the two disks (the
+   payload disk carries a `ustar` magic; the other is root), `tar -x`'s the payload, formats the root
+   disk, unpacks the rootfs, installs the agent + a first-boot unit + fstab + DHCP, and powers off. (The
+   payload rides a block device, not virtiofs, because modern Ubuntu kernels ship `virtiofs` as a module
+   that isn't present in the busybox initramfs; `virtio_blk` is built-in.)
 2. **Provision boot** — the installed rootfs boots; `nucleic-firstboot.service` runs
-   `provision-linux-guest.sh` once: `apt` installs a **GNOME 49 Wayland session** (`gnome-shell` /
+   `provision-linux-guest.sh` once: `apt` installs a **GNOME Wayland session** (`gnome-shell` /
    Mutter + `gdm3` auto-login + GTK4 apps) so the surface has a live screen, turns the **AT-SPI
    accessibility bus on** system-wide (`toolkit-accessibility`, the semantic agent's precondition), and
    installs the dev toolchain (build tools, git, node, python + the AT-SPI GI bindings). It writes
@@ -97,7 +102,7 @@ storageRoot/
 
 - `linuxServiceEnabled` — master switch (sibling of `serviceEnabled`).
 - `linuxExposeByDefault`, `linuxComputerUseByDefault` — per-session exposure.
-- `linuxKernelURL` / `linuxInitrdURL` / `linuxRootfsURL` — artifact sources (default: Ubuntu 25.10 arm64).
+- `linuxKernelURL` / `linuxInitrdURL` / `linuxRootfsURL` — artifact sources (default: Ubuntu 26.04 LTS arm64).
 - `linuxBasePrebuiltPath` — clone a prebuilt base bundle instead of building.
 
 ## Try it (macvm-spike)

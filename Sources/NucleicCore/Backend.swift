@@ -213,6 +213,18 @@ public struct RunSpec: Sendable {
     /// mouse/keyboard) as a Mac dev simulator. Actions run in the VM sandbox and are NOT individually
     /// approval-gated. Needs a computer-use-provisioned base image. See docs/MACOS_VM.md.
     public let allowMacVMComputer: Bool
+    /// Expose the `linux_vm_exec` tool so the agent can run desktop/GUI-adjacent dev work inside this
+    /// session's isolated Linux VM — the lighter, faster-booting sibling of the macOS VM. Each call is
+    /// approval-gated and never auto-approved. See docs/LINUX_VM.md.
+    public let allowLinuxVMExec: Bool
+    /// Expose the `linux_vm_computer` tool so the agent can drive the Linux VM's GUI (screenshots +
+    /// mouse/keyboard). Actions run in the VM sandbox and are NOT individually approval-gated. See
+    /// docs/LINUX_VM.md.
+    public let allowLinuxVMComputer: Bool
+    /// Expose the `linux_container` tool so the agent can spin up its own throwaway Linux containers
+    /// for lightweight work (create/exec/stop/remove) — the lightest rung below a VM. See
+    /// ``ContainerServiceSettings/agentContainersEnabled``.
+    public let allowAgentContainers: Bool
     /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
     /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
     /// uses it to pre-allow the subagent-spawn tools (`Task`/`Agent`) so a fan-out isn't
@@ -237,6 +249,9 @@ public struct RunSpec: Sendable {
         allowHostExec: Bool = false,
         allowMacVMExec: Bool = false,
         allowMacVMComputer: Bool = false,
+        allowLinuxVMExec: Bool = false,
+        allowLinuxVMComputer: Bool = false,
+        allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
@@ -255,6 +270,9 @@ public struct RunSpec: Sendable {
         self.allowHostExec = allowHostExec
         self.allowMacVMExec = allowMacVMExec
         self.allowMacVMComputer = allowMacVMComputer
+        self.allowLinuxVMExec = allowLinuxVMExec
+        self.allowLinuxVMComputer = allowLinuxVMComputer
+        self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
@@ -282,6 +300,12 @@ public struct ResumeSpec: Sendable {
     public let allowMacVMExec: Bool
     /// Expose the `mac_vm_computer` tool on this resumed turn (re-applied each turn). See `RunSpec`.
     public let allowMacVMComputer: Bool
+    /// Expose the `linux_vm_exec` tool on this resumed turn (re-applied each turn). See `RunSpec`.
+    public let allowLinuxVMExec: Bool
+    /// Expose the `linux_vm_computer` tool on this resumed turn (re-applied each turn). See `RunSpec`.
+    public let allowLinuxVMComputer: Bool
+    /// Expose the `linux_container` tool on this resumed turn (re-applied each turn). See `RunSpec`.
+    public let allowAgentContainers: Bool
     /// Orchestra is in effect for this resumed turn — pre-allow the subagent-spawn tools so a
     /// fan-out isn't interrupted by an approval prompt on every spawn. Re-applied each turn (the
     /// CLI doesn't persist `--allowedTools` across `--resume`), since every follow-up Claude turn
@@ -296,7 +320,9 @@ public struct ResumeSpec: Sendable {
         prompt: AgentInput? = nil, model: String? = nil, effort: String? = nil,
         autoApprove: Bool = false, fork: Bool = false, container: ContainerSpec? = nil,
         allowHostExec: Bool = false, allowMacVMExec: Bool = false,
-        allowMacVMComputer: Bool = false, orchestraActive: Bool = false,
+        allowMacVMComputer: Bool = false, allowLinuxVMExec: Bool = false,
+        allowLinuxVMComputer: Bool = false, allowAgentContainers: Bool = false,
+        orchestraActive: Bool = false,
         appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
@@ -311,6 +337,9 @@ public struct ResumeSpec: Sendable {
         self.allowHostExec = allowHostExec
         self.allowMacVMExec = allowMacVMExec
         self.allowMacVMComputer = allowMacVMComputer
+        self.allowLinuxVMExec = allowLinuxVMExec
+        self.allowLinuxVMComputer = allowLinuxVMComputer
+        self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
         self.appendSystemPrompt = appendSystemPrompt
     }

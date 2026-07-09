@@ -509,6 +509,38 @@ public enum ContainerServiceSettings {
         MemoryManagementLevel(rawValue: defaults.string(forKey: memoryManagementKey) ?? "")
             ?? .conservative
     }
+
+    /// Whether a sandboxed agent may spin up its OWN throwaway Linux containers (the `linux_container`
+    /// tool) for lightweight work it wants isolated from its main sandbox — a fresh copy of the same
+    /// image, managed by the agent (create/exec/stop/remove). Containers are the lightest rung of the
+    /// virtualization ladder (far cheaper than a Linux or macOS VM), so this is ON by default whenever
+    /// the container service is on. Turning it off hides the tool without disabling the agent's own
+    /// primary sandbox container.
+    public static let agentContainersEnabledKey = "nucleic.container.agentContainersEnabled"
+
+    /// Whether sandboxed agents are offered the `linux_container` tool (defaults to `true` when unset;
+    /// an explicit stored `false` still wins). Only meaningful while the container service is on.
+    public static var agentContainersEnabled: Bool {
+        serviceEnabled && (defaults.object(forKey: agentContainersEnabledKey) as? Bool ?? true)
+    }
+}
+
+/// Which guest a *general* (OS-agnostic) computer-use task should default to when both the Linux and
+/// macOS VM services are available. Mac-only work (driving Xcode, a macOS/iOS app) always uses the
+/// macOS VM regardless; this only settles the tie for tasks that could run on either desktop. Linux
+/// is the default because a Linux guest is lighter and boots faster (docs/LINUX_VM.md). Surfaced in
+/// Settings ▸ Virtual Machines and fed into the agent's build guidance so it reaches for the right VM.
+public enum ComputerUseVMType: String, CaseIterable, Sendable, Codable {
+    case linux
+    case macOS
+
+    /// Human label for the settings picker and prompt guidance.
+    public var label: String {
+        switch self {
+        case .linux: return "Linux"
+        case .macOS: return "macOS"
+        }
+    }
 }
 
 /// App-wide settings for the **macOS-guest VM** service (Apple `Virtualization` framework) — the
@@ -726,20 +758,26 @@ public enum MacVMSettings {
     /// set and complete, the engine clones it directly and skips the download+build path.
     public static let linuxBasePrebuiltPathKey = "nucleic.linuxvm.basePrebuiltPath"
 
-    /// Pinned Ubuntu arm64 defaults (25.10 "questing"). Cloud-image kernel + initrd (self-consistent
-    /// with the rootfs's kernel modules) and the cloud root filesystem tarball. Pinned to 25.10 because
-    /// it ships **GNOME 49 / Mutter**, the Wayland compositor the semantic (accessibility) agent targets
-    /// — its geometry work is version-coupled to Mutter internals, so this pin is deliberate and a
-    /// GNOME bump is a scoped port (docs/LINUX_VM_SEMANTIC_AGENT.md §3, §Phase 3).
+    /// Pinned Ubuntu arm64 defaults (**26.04 LTS "resolute"**). Cloud-image kernel + initrd
+    /// (self-consistent with the rootfs's kernel modules) and the cloud root filesystem tarball. The
+    /// latest LTS: long support window, and it ships **GNOME 50 / Mutter** on Wayland — the compositor
+    /// the semantic (accessibility) agent targets (docs/LINUX_VM_SEMANTIC_AGENT.md §3, §Phase 3). A
+    /// GNOME bump is a deliberate, scoped port.
+    ///
+    /// Kernel note: modern Ubuntu arm64 `vmlinuz` is an **EFI-zboot** self-decompressing PE (zstd
+    /// payload), which `VZLinuxBootLoader` cannot boot — it needs a raw arm64 `Image`. The artifact
+    /// pipeline unwraps zboot host-side (``MacVMEngine.prepareBootableKernel``). To skip that (e.g. to
+    /// avoid the host `zstd` dependency), override ``linuxKernelURLKey`` with a **pre-unwrapped** raw
+    /// Image — see `scripts/publish-linux-vm-kernel.sh` for producing/publishing one.
     public static let defaultLinuxKernelURL =
-        "https://cloud-images.ubuntu.com/releases/questing/release/unpacked/"
-        + "ubuntu-25.10-server-cloudimg-arm64-vmlinuz-generic"
+        "https://cloud-images.ubuntu.com/releases/resolute/release/unpacked/"
+        + "ubuntu-26.04-server-cloudimg-arm64-vmlinuz-generic"
     public static let defaultLinuxInitrdURL =
-        "https://cloud-images.ubuntu.com/releases/questing/release/unpacked/"
-        + "ubuntu-25.10-server-cloudimg-arm64-initrd-generic"
+        "https://cloud-images.ubuntu.com/releases/resolute/release/unpacked/"
+        + "ubuntu-26.04-server-cloudimg-arm64-initrd-generic"
     public static let defaultLinuxRootfsURL =
-        "https://cloud-images.ubuntu.com/releases/questing/release/"
-        + "ubuntu-25.10-server-cloudimg-arm64-root.tar.xz"
+        "https://cloud-images.ubuntu.com/releases/resolute/release/"
+        + "ubuntu-26.04-server-cloudimg-arm64-root.tar.xz"
 
     /// Whether the Linux-VM service is enabled app-wide.
     public static var linuxServiceEnabled: Bool { defaults.bool(forKey: linuxServiceEnabledKey) }
@@ -768,6 +806,19 @@ public enum MacVMSettings {
         let v = (defaults.string(forKey: linuxBasePrebuiltPathKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
+    }
+
+    // MARK: - Default computer-use guest
+
+    /// Which guest a *general* computer-use task defaults to (``ComputerUseVMType``). Only settles the
+    /// tie for OS-agnostic desktop work — Mac-only computer use always uses the macOS VM. Empty/invalid
+    /// → Linux (the lighter, faster-booting default).
+    public static let defaultComputerUseVMTypeKey = "nucleic.vm.defaultComputerUseType"
+
+    /// The configured default computer-use guest, or ``ComputerUseVMType/linux`` when unset/invalid.
+    public static var defaultComputerUseVMType: ComputerUseVMType {
+        ComputerUseVMType(rawValue: defaults.string(forKey: defaultComputerUseVMTypeKey) ?? "")
+            ?? .linux
     }
 }
 

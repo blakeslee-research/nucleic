@@ -20,7 +20,7 @@ trap 'rm -rf "$work"' EXIT
 
 # A static arm64 busybox. Overridable (BUSYBOX_DEB_URL) so a pin can move; the default is a Debian
 # busybox-static .deb, which carries a single static `/bin/busybox` with the applets /init needs
-# (sh, mount, mkfs.ext2, tar, unxz, install, ln, poweroff …).
+# (sh, mount, mke2fs, tar, unxz, install, ln, dd, poweroff …).
 busybox_deb_url="${BUSYBOX_DEB_URL:-http://ftp.debian.org/debian/pool/main/b/busybox/busybox-static_1.35.0-4+deb12u1+b1_arm64.deb}"
 
 echo "==> fetching static busybox"

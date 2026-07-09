@@ -95,8 +95,19 @@ WINDOW-relative extents (the two Wayland-broken-geometry symptoms)._
 
 ## Open items surfaced during Phase 0 setup
 
-- **Compositor migration — done in code, pending rebuild.** The base was provisioning **labwc**; it now
-  provisions **GNOME 49 / Mutter** on Wayland (Ubuntu pin bumped to 25.10 "questing" in `Project.swift`,
-  `gdm3` auto-login, AT-SPI on system-wide). The next validation gate is a real base rebuild + boot on
-  the host (downloads the 25.10 cloud image, runs the two-boot base build), then the probe run above.
-  Until then the GNOME-specific geometry numbers are unmeasured.
+- **Compositor migration — done and rebuild-validated.** The base was provisioning **labwc**; it now
+  provisions **GNOME / Mutter** on Wayland (Ubuntu pin **26.04 LTS "resolute"**, `gdm3` auto-login,
+  AT-SPI on system-wide). A full host base rebuild now **passes end-to-end**: the two-boot build
+  completes (`provisioned: true`), a clone boots to **Ubuntu 26.04 LTS (kernel 7.0.0-27-generic)**, and
+  the in-guest agent answers over **vsock** (control-plane PASS).
+
+  Getting there required fixing a cascade of 26.04-vs-24.04 kernel regressions (all landed): EFI-zboot
+  kernel → pipeline unwraps to a raw Image; virtiofs-now-a-module → payload delivered as a raw tar on a
+  2nd virtio-blk disk; busybox `mke2fs`/no-`install`; and — the key one — the external kernel's modules
+  aren't in the cloud rootfs, so we **bake `linux-modules-<ver>` into the rootfs** (scripts/fetch-kernel-modules.sh)
+  and run **depmod + load vsock/virtio_gpu early** (`nucleic-modsetup.service`) before the agent.
+
+  **Still to verify (first step of the probe run):** GNOME desktop package install + AT-SPI bus liveness
+  in the running session (the base build treats apt failures as non-fatal), and the host-side surface
+  screenshot (the headless CLI spike captured none — verify in the app or via mac_vm). The `ax_*`
+  semantic path does not depend on the screenshot.

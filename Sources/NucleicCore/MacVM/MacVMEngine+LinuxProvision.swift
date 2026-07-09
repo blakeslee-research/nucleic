@@ -45,14 +45,18 @@ extension MacVMEngine {
     /// console (the console log lands next to the bundle for diagnosis).
     func runLinuxBootstrapBoot(bundle: MacVMBundle, artifacts: LinuxArtifacts) async throws {
         let initramfs = try ensureBootstrapInitramfs()
-        let payload = try stageProvisioningPayload(rootfsTarball: artifacts.rootfsTarball)
-        defer { try? FileManager.default.removeItem(at: payload) }
+        let payloadDir = try stageProvisioningPayload(rootfsTarball: artifacts.rootfsTarball)
+        defer { try? FileManager.default.removeItem(at: payloadDir) }
+        // The payload rides in as a raw tar on a second virtio-blk disk (not virtiofs): modern Ubuntu
+        // arm64 kernels ship virtiofs as a module absent from the busybox initramfs, but virtio_blk is
+        // built-in. `/init` finds the disk by its `ustar` magic and untars it.
+        let payloadDisk = try makePayloadDiskImage(from: payloadDir)
+        defer { try? FileManager.default.removeItem(at: payloadDisk) }
 
         let config = try makeLinuxPhaseConfig(
             kernel: bundle.kernelURL, initrd: initramfs, cmdline: "console=hvc0",
             rootDisk: bundle.diskImageURL, consoleLog: bundle.root.appendingPathComponent("bootstrap.log"),
-            withNetwork: false, withVsock: false,
-            shares: [(Self.nucleicProvisionTag, payload, true)])
+            withNetwork: false, withVsock: false, payloadDisk: payloadDisk)
 
         try await bootAndAwaitPowerOff(
             config: config, label: "linux-bootstrap", timeout: 600,
@@ -66,7 +70,7 @@ extension MacVMEngine {
         let config = try makeLinuxPhaseConfig(
             kernel: bundle.kernelURL, initrd: bundle.initrdURL, cmdline: Self.defaultLinuxCommandLine,
             rootDisk: bundle.diskImageURL, consoleLog: bundle.root.appendingPathComponent("provision.log"),
-            withNetwork: true, withVsock: true, shares: [])
+            withNetwork: true, withVsock: true, payloadDisk: nil)
 
         let instance = MacVMInstance(configuration: config, label: "linux-provision")
         try await instance.start()
@@ -162,8 +166,10 @@ extension MacVMEngine {
 
     // MARK: - Provisioning payload + bootstrap initramfs
 
-    /// Stage the phase-1 provisioning payload into a temp directory the bootstrap mounts over virtiofs:
-    /// the Ubuntu rootfs tarball, the vsock agent binary, and the provisioning script + systemd units.
+    /// Stage the phase-1 provisioning payload into a temp directory (packed into the payload disk by
+    /// ``makePayloadDiskImage``): the Ubuntu rootfs tarball, the vsock agent binary, the provisioning
+    /// script + systemd units, and the **kernel modules** matching the external kernel (baked into the
+    /// rootfs by the bootstrap — the cloud rootfs ships none, and modern kernels modularize vsock/gpu).
     func stageProvisioningPayload(rootfsTarball: URL) throws -> URL {
         let fm = FileManager.default
         let dir = storageRoot.appendingPathComponent("linux-prov-payload", isDirectory: true)
@@ -184,7 +190,43 @@ extension MacVMEngine {
         try fm.copyItem(
             at: linuxAsset("guest/linux-base/provision/nucleic-firstboot.service"),
             to: dir.appendingPathComponent("nucleic-firstboot.service"))
+        try fm.copyItem(
+            at: linuxAsset("guest/linux-base/provision/nucleic-modsetup.service"),
+            to: dir.appendingPathComponent("nucleic-modsetup.service"))
+        try stageKernelModules(into: dir)
         return dir
+    }
+
+    /// Fetch the `linux-modules{,-extra}-<ver>-generic` matching the external kernel (version pinned by
+    /// the cloud image manifest) into `dir/modules.tar.gz` via `scripts/fetch-kernel-modules.sh`. The
+    /// base boots an external kernel against a modules-less cloud rootfs; without these the in-guest
+    /// agent can't bind AF_VSOCK (module) and the desktop has no virtio_gpu.
+    private func stageKernelModules(into dir: URL) throws {
+        // Derive the image manifest URL from the rootfs URL (…-root.tar.xz → ….manifest).
+        var manifest = MacVMSettings.linuxRootfsURL
+        for suffix in ["-root.tar.xz", "-root.tar.gz"] where manifest.hasSuffix(suffix) {
+            manifest = String(manifest.dropLast(suffix.count)) + ".manifest"
+            break
+        }
+        let script = linuxAsset("scripts/fetch-kernel-modules.sh")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [script.path, manifest, dir.path]
+        // macOS has no system zstd (Debian debs are data.tar.zst); make Homebrew/CI zstd discoverable.
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+        proc.environment = env
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0,
+            FileManager.default.fileExists(atPath: dir.appendingPathComponent("modules.tar.gz").path)
+        else {
+            throw MacVMError.provisionFailed(
+                "could not fetch the kernel modules matching the external kernel "
+                    + "(scripts/fetch-kernel-modules.sh exited \(proc.terminationStatus)). The base boots an "
+                    + "external kernel against a modules-less cloud rootfs; without vsock/gpu modules the "
+                    + "in-guest agent can't come up. Needs curl + a zstd decoder on PATH (brew install zstd).")
+        }
     }
 
     /// Build (once, cached) the bootstrap initramfs via `scripts/build-linux-bootstrap.sh` — portable
@@ -246,12 +288,13 @@ extension MacVMEngine {
 
     // MARK: - Phase config builder
 
-    /// Assemble a VZ config for one base-build boot: an external kernel + initrd, a single writable root
-    /// disk, a serial console → `consoleLog`, and (optionally) NAT networking, the vsock agent device,
-    /// and virtiofs shares. Deliberately minimal — no graphics/HID (the base build is headless).
+    /// Assemble a VZ config for one base-build boot: an external kernel + initrd, a writable root disk,
+    /// a serial console → `consoleLog`, and (optionally) NAT networking, the vsock agent device, and a
+    /// read-only **payload disk** (a raw tar the bootstrap untars). Deliberately minimal — no graphics/HID
+    /// (the base build is headless).
     func makeLinuxPhaseConfig(
         kernel: URL, initrd: URL, cmdline: String, rootDisk: URL, consoleLog: URL,
-        withNetwork: Bool, withVsock: Bool, shares: [(tag: String, dir: URL, readOnly: Bool)]
+        withNetwork: Bool, withVsock: Bool, payloadDisk: URL?
     ) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
         config.platform = VZGenericPlatformConfiguration()
@@ -263,8 +306,16 @@ extension MacVMEngine {
         config.cpuCount = Self.clampCPU(MacVMSettings.defaultVMCPUs)
         config.memorySize = Self.clampMemory(UInt64(MacVMSettings.defaultVMMemoryGiB) * 1024 * 1024 * 1024)
 
-        let attachment = try VZDiskImageStorageDeviceAttachment(url: rootDisk, readOnly: false)
-        config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
+        // Root disk first (→ /dev/vda), then the read-only payload tar (→ /dev/vdb) when provided. The
+        // bootstrap `/init` doesn't rely on that ordering — it detects each by content — but keeping root
+        // first matches the phase-2 boot (which attaches only the root disk).
+        let rootAttachment = try VZDiskImageStorageDeviceAttachment(url: rootDisk, readOnly: false)
+        var storage: [VZStorageDeviceConfiguration] = [VZVirtioBlockDeviceConfiguration(attachment: rootAttachment)]
+        if let payloadDisk {
+            let payloadAttachment = try VZDiskImageStorageDeviceAttachment(url: payloadDisk, readOnly: true)
+            storage.append(VZVirtioBlockDeviceConfiguration(attachment: payloadAttachment))
+        }
+        config.storageDevices = storage
 
         if withNetwork {
             let net = VZVirtioNetworkDeviceConfiguration()
@@ -283,17 +334,29 @@ extension MacVMEngine {
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
 
-        if !shares.isEmpty {
-            config.directorySharingDevices = shares.map { share in
-                let fs = VZVirtioFileSystemDeviceConfiguration(tag: share.tag)
-                fs.share = VZSingleDirectoryShare(
-                    directory: VZSharedDirectory(url: share.dir, readOnly: share.readOnly))
-                return fs
-            }
-        }
-
         try config.validate()
         return config
+    }
+
+    /// Pack the staged provisioning payload directory into a single **ustar** tar written as a raw disk
+    /// image (its bytes ARE the disk). The bootstrap attaches it read-only as a second virtio-blk device
+    /// and untars it — no filesystem driver, so it needs only the built-in `virtio_blk`. ustar puts a
+    /// `ustar` magic at byte 257 of the first header, which `/init` uses to tell the payload disk from
+    /// the (empty) root disk regardless of enumeration order. tar pads to 512-multiple records, which
+    /// satisfies VZ's disk-size requirement.
+    func makePayloadDiskImage(from dir: URL) throws -> URL {
+        let image = storageRoot.appendingPathComponent("linux-prov-payload.img")
+        try? FileManager.default.removeItem(at: image)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        // `-C dir .` archives the payload files at the archive root (./rootfs.tar.xz, ./nucleic-…).
+        proc.arguments = ["--format", "ustar", "-cf", image.path, "-C", dir.path, "."]
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0, FileManager.default.fileExists(atPath: image.path) else {
+            throw MacVMError.installFailed("could not pack the Linux provisioning payload into a tar disk image")
+        }
+        return image
     }
 }
 #endif

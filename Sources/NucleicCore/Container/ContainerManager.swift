@@ -245,6 +245,27 @@ public actor ContainerManager {
         finishBookkeeping(name)
     }
 
+    /// Stop a throwaway container the agent created via `linux_container` (keeps its clone on disk so
+    /// a later `exec` can restart it). Clears its activity bookkeeping so no idle timer lingers.
+    public func stopAgentContainer(name: String) async {
+        cancelIdleTimer(name)
+        active[name] = nil
+        idleTimeouts[name] = nil
+        await engine.stop(name: physical(name))
+    }
+
+    /// Stop and delete a throwaway container the agent created via `linux_container`. Returns true if
+    /// it's gone (or never existed). Clears its bookkeeping and physical-name mapping.
+    @discardableResult
+    public func removeAgentContainer(name: String) async -> Bool {
+        cancelIdleTimer(name)
+        active[name] = nil
+        idleTimeouts[name] = nil
+        let removed = await engine.remove(name: physical(name))
+        physicalNames[name] = nil
+        return removed
+    }
+
     private func finishBookkeeping(_ name: String) {
         let remaining = max(0, (active[name] ?? 0) - 1)
         active[name] = remaining
