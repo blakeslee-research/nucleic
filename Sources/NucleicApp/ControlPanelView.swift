@@ -101,6 +101,7 @@ struct SidebarControlPanel: View {
         if let snapshot {
             VStack(alignment: .leading, spacing: 16) {
                 containerSection(snapshot.container)
+                if !snapshot.vms.isEmpty { vmSection(snapshot.vms) }
                 if !snapshot.autoship.isEmpty { autoshipSection(snapshot.autoship) }
                 locksSection(snapshot.locks)
                 if !snapshot.activity.isEmpty { activitySection(snapshot.activity) }
