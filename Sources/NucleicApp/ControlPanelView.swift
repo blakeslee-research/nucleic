@@ -488,10 +488,7 @@ private struct DownloadBar: View {
 /// color-coded by load — green below 70%, amber 70–89%, red 90%+ — so a container creeping toward
 /// its memory ceiling (the status-137 OOM threshold) reads at a glance. `detail` (e.g. used/total
 /// GB) rides the tooltip so both lines stay the same shape.
-///
-/// Shared with the sidebar Usage panel (`SidebarUsagePanel`), which renders the same CPU/RAM meters
-/// per container/VM and for the combined total — hence module-internal rather than file-private.
-struct ResourceMeter: View {
+private struct ResourceMeter: View {
     @Environment(\.appPalette) private var palette
     let label: String
     let percent: Double
