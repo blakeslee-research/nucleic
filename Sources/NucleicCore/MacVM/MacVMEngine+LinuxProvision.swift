@@ -193,6 +193,15 @@ extension MacVMEngine {
         try fm.copyItem(
             at: linuxAsset("guest/linux-base/provision/nucleic-modsetup.service"),
             to: dir.appendingPathComponent("nucleic-modsetup.service"))
+        // The AT-SPI semantic agent (docs/LINUX_VM_SEMANTIC_AGENT.md Phase 1): a prebuilt Rust binary +
+        // its systemd *user* unit. Optional — if the binary isn't built yet, the base still ships (the
+        // host falls back to screenshot + pixel actions), so a missing artifact is a warning, not fatal.
+        if let a11y = try? linuxA11yAgentBinaryURL() {
+            try fm.copyItem(at: a11y, to: dir.appendingPathComponent("nucleic-a11y-agent"))
+            try fm.copyItem(
+                at: linuxAsset("guest/nucleic-a11y-agent/systemd/nucleic-a11y-agent.service"),
+                to: dir.appendingPathComponent("nucleic-a11y-agent.service"))
+        }
         try stageKernelModules(into: dir)
         return dir
     }
