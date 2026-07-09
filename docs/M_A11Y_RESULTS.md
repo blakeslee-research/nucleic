@@ -102,12 +102,13 @@ against the auto-login session's live apps:
 
 ## Exit criteria (Phase 0)
 
-- [ ] Semantic-action coverage % known for each app in the set.
-- [ ] Known whether `get_extents(SCREEN)` is usable or broken on the target compositor.
-- [ ] Known whether **background-window** geometry is even needed for our workloads (or focused-window
-      only suffices → Phase 3 may be unnecessary).
-- [ ] Full-tree walk latency recorded per app (sizes Phase 4 perf work).
-- [ ] Compositor decision recorded (GNOME/Mutter vs labwc vs KWin spot-check — §9 Q4).
+- [x] Semantic-action coverage % known — **100%** on GTK4 (text-editor, console) + gnome-shell. Qt /
+      Electron / browser still to measure (not in the base image).
+- [x] Known whether `get_extents(SCREEN)` is usable or broken — **usable for GTK4 client apps** on
+      GNOME 50/Mutter (scr=win 16–18%). Pending a tolerance check vs. true on-screen pixels.
+- [ ] Known whether **background-window** geometry is needed / works (only focused measured so far).
+- [x] Full-tree walk latency recorded — client apps ~0.1 s, gnome-shell ~0.8 s. Browser still to measure.
+- [x] Compositor decision recorded — **GNOME/Mutter, Ubuntu 26.04 LTS** (§9 Q4).
 
 ---
 
