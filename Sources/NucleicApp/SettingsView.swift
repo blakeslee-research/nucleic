@@ -572,15 +572,6 @@ private struct MacVMSettingsTab: View {
 
     // MARK: - Shared session defaults
 
-    /// Binding for the merged "Expose to sandboxed sessions by default" toggle. Both guests keep their
-    /// own stored flag (each service reads its own), but the two are always written together here so
-    /// the user sees a single control that governs both. Reads as on only when both are on.
-    private var exposeBothBinding: Binding<Bool> {
-        Binding(
-            get: { exposeByDefault && linuxExposeByDefault },
-            set: { exposeByDefault = $0; linuxExposeByDefault = $0 })
-    }
-
     /// True when both guests are set to allow kernel-level use — the "on" state of the merged
     /// "Kernel-level use" toggle, and the gate for whether "Semantic understanding" is shown.
     private var kernelUseBoth: Bool { computerUseByDefault && linuxComputerUseByDefault }
