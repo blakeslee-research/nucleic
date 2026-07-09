@@ -541,6 +541,15 @@ public actor CodexAppServerBackend: AgentBackend {
             return
         }
 
+        // Auto-allow Nucleic's own MCP tools: our `nucleic` server already gates each tool through
+        // Nucleic's UI/handlers, so Codex must never double-prompt for them (Nucleic still owns the
+        // gate — no permission is bypassed). A no-op for Codex builds that don't route MCP tool
+        // approvals through this channel; belt-and-suspenders per RUNTIME §5.
+        if Self.concernsNucleicMCP(request) {
+            try? await rpc.reply(to: request.id, result: reply(for: .allow()))
+            return
+        }
+
         // Conflict pre-check (Nucleic Control): a file-change edit acquires locks on its paths before
         // the patch applies — joining Codex to the lock/arbitration system. Runs ahead of the
         // always-rule cache so an "always allow" can't slip a conflicting edit past. The approval
