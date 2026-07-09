@@ -591,26 +591,24 @@ private struct MacVMSettingsTab: View {
                     }
                     LearnMoreLink(url: SupportURL.macVMs)
                 }
-                Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
-                    .disabled(!serviceEnabled || !supported)
-                Toggle("Virtual computer use", isOn: $computerUseByDefault)
+                Toggle("Kernel-level use", isOn: $computerUseByDefault)
                     .disabled(!serviceEnabled || !supported)
                     .onChange(of: computerUseByDefault) { _, isOn in
-                        // Semantic computer use builds on virtual computer use — turning the base off
+                        // Semantic understanding builds on kernel-level use — turning the base off
                         // turns the dependent off too, so it can't linger enabled on its own.
                         if !isOn { axAgentEnabled = false }
                     }
                 // Descriptions stay visible whenever their toggle is — so the user knows what each does
                 // before turning it on, not only after.
                 Text("Uses virtual drivers to work in the background, without opening a window, "
-                    + "capturing your mouse, or locking your keyboard. Requires no additional setup.")
+                    + "capturing your mouse, or locking your keyboard.")
                     .settingsCaption()
                 if computerUseByDefault {
-                    Toggle("Semantic computer use", isOn: $axAgentEnabled)
+                    Toggle("Semantic understanding", isOn: $axAgentEnabled)
                         .disabled(!serviceEnabled || !supported)
                     Text("Improves the agent's understanding of human interfaces. Uses the guest's "
-                        + "software systems to read and act on the UI at the element level. May "
-                        + "significantly increase token usage.")
+                        + "software systems to read and act on the UI at the element level. "
+                        + "Increases token usage.")
                         .settingsCaption()
                 }
                 LearnMoreLink(url: SupportURL.macVMComputerUse)
@@ -618,13 +616,6 @@ private struct MacVMSettingsTab: View {
                 DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
                     Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
                         .disabled(!serviceEnabled || !supported)
-                    Text("Pops a live guest-screen window for every session macOS VM the instant it "
-                        + "boots — whatever launched it (a session tool or computer use) and whichever "
-                        + "chat is open, or none. The window closes when the VM stops. Normally the screen "
-                        + "is watched on demand (the Control panel's \"Observe\"); this forces it "
-                        + "always-on — useful for Nucleic developers, or anyone diagnosing a VM that "
-                        + "won't behave. (The base-image build has its own progress view above.)")
-                        .settingsCaption()
                 }
             }
     }
