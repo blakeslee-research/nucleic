@@ -476,6 +476,8 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.linuxInitrdURLKey) private var linuxInitrdURL = ""
     @AppStorage(MacVMSettings.linuxRootfsURLKey) private var linuxRootfsURL = ""
     @State private var linuxAdvancedExpanded = false
+    /// Which guest's controls the pane currently shows (segmented sub-tab). See `VMScope`.
+    @State private var vmScope: VMScope = .macOS
 
     // Cross-guest computer-use default + the agent-container tool gate (a container-service setting,
     // surfaced here alongside the VM controls so all virtualization knobs live together).
