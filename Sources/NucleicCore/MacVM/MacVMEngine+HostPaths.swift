@@ -100,13 +100,12 @@ extension MacVMEngine {
         do {
             let result = try await run(name: spec.name, command: script, workdir: nil)
             if result.exitCode != 0 {
-                logHostPathRecreation(
-                    "host-path re-creation for \"\(spec.name)\" exited \(result.exitCode): "
-                        + result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+                hostPathLog.error(
+                    "host-path re-creation for \(spec.name, privacy: .public) exited \(result.exitCode, privacy: .public): \(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines), privacy: .public)")
             }
         } catch {
-            logHostPathRecreation(
-                "host-path re-creation for \"\(spec.name)\" failed: \(error)")
+            hostPathLog.error(
+                "host-path re-creation for \(spec.name, privacy: .public) failed: \(String(describing: error), privacy: .public)")
         }
     }
 }
