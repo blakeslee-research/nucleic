@@ -70,7 +70,7 @@ extension MacVMEngine {
         let config = try makeLinuxPhaseConfig(
             kernel: bundle.kernelURL, initrd: bundle.initrdURL, cmdline: Self.defaultLinuxCommandLine,
             rootDisk: bundle.diskImageURL, consoleLog: bundle.root.appendingPathComponent("provision.log"),
-            withNetwork: true, withVsock: true, shares: [])
+            withNetwork: true, withVsock: true, payloadDisk: nil)
 
         let instance = MacVMInstance(configuration: config, label: "linux-provision")
         try await instance.start()
