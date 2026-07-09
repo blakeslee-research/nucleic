@@ -343,10 +343,16 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     /// turn-end lock *release* (session-level, fired after the subagent returned) or a
     /// user-triggered git note.
     public let toolCallID: String?
+    /// Whether this note records a *VM just opened* for the session — the one-time line the backend
+    /// drops when a `mac_vm_exec` / `linux_vm_exec` (or a computer-use / operator call) boots a fresh
+    /// guest. Lets the transcript render it with an "Open VM Monitor" button (which surfaces the
+    /// monitor panel for the chat) instead of a plain log line. `false` for every other note.
+    public let vmMonitor: Bool
 
     public init(
         text: String, icon: String? = nil, autoshipShipped: Bool = false,
-        lockEvent: Bool = false, lock: NoteLock? = nil, toolCallID: String? = nil
+        lockEvent: Bool = false, lock: NoteLock? = nil, toolCallID: String? = nil,
+        vmMonitor: Bool = false
     ) {
         self.text = text
         self.icon = icon
@@ -354,9 +360,12 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.lockEvent = lockEvent
         self.lock = lock
         self.toolCallID = toolCallID
+        self.vmMonitor = vmMonitor
     }
 
-    private enum CodingKeys: String, CodingKey { case text, icon, autoshipShipped, lockEvent, lock, toolCallID }
+    private enum CodingKeys: String, CodingKey {
+        case text, icon, autoshipShipped, lockEvent, lock, toolCallID, vmMonitor
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
