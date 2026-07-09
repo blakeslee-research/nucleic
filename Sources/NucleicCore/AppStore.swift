@@ -783,6 +783,13 @@ public final class AppStore: ConflictArbiter {
     /// nil until the first successful fetch (and stays at the last good value if a
     /// later fetch fails, so a transient error doesn't blank the indicator).
     public private(set) var subscriptionUsage: SubscriptionUsage?
+
+    /// Codex (ChatGPT-subscription) usage — the two rolling rate-limit windows the `codex`
+    /// app-server pushes during a turn (`account/rateLimits/updated`). The Codex counterpart to
+    /// `subscriptionUsage`; unlike Claude's polled endpoint there's no fetch to poll, so this is
+    /// the newest snapshot any running Codex agent has reported (nil until the first one lands,
+    /// then held at the last good value). Drives the Codex quota card on the dashboard/settings.
+    public private(set) var codexUsage: CodexUsage?
     private var quotaPollTask: Task<Void, Never>?
     /// When the last usage fetch was attempted, to coalesce bursts (every session's
     /// turn end triggers a refresh — without this, parallel sessions stampede the
