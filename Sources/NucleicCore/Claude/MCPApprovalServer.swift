@@ -840,6 +840,40 @@ public actor MCPApprovalServer {
         linuxVMControlHandlers[token] = handler
     }
 
+    /// The `tools/list` entry for a VM lifecycle tool (`mac_vm_control` / `linux_vm_control`) — the two
+    /// differ only by name and the guest-OS word in the prose, so they share one schema builder.
+    /// `sibling` is the exec tool that boots the VM, named so the agent knows what it's controlling.
+    private static func vmControlToolSchema(
+        name: String, osLabel: String, sibling: String
+    ) -> JSONValue {
+        .object([
+            "name": .string(name),
+            "description": .string(
+                "Manage the lifecycle of THIS session's isolated \(osLabel) VM — the one `\(sibling)` "
+                    + "boots. Use it to free host resources or reset the VM without ending the session. "
+                    + "One `op`: `status` reports whether the VM is running / suspended / stopped / "
+                    + "absent (a free, read-only query); `stop` powers it off but keeps its disk, so the "
+                    + "next command reboots it (frees its RAM); `suspend` freezes it in place (keeps the "
+                    + "RAM but pauses the CPU) and `resume` thaws it instantly — the next command also "
+                    + "auto-resumes; `restart` stops and reboots it in place (reclaims RAM a long-running "
+                    + "VM holds); `kill` powers it off AND deletes its disk clone (the next command "
+                    + "boots a fresh one — you lose any state you built up inside it). These ops act only "
+                    + "on your own disposable VM, so they need NO approval. Returns {ok, state, message}. "
+                    + "You don't need to stop the VM at session end — it's torn down for you."),
+            "inputSchema": .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "op": .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "One of: status, stop, suspend, resume, restart, kill."),
+                    ])
+                ]),
+                "required": .array([.string("op")]),
+            ]),
+        ])
+    }
+
     /// Register the per-session `git` interceptor report handler under the same bearer token.
     /// Called for the `POST /git-event` route the in-container shim uses.
     public func registerGitReport(token: String, handler: @escaping GitReportHandler) {
