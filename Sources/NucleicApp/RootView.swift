@@ -894,6 +894,48 @@ struct RootView: View {
         }
     }
 
+    /// The Recents mode's status header — the analogue of the AI / Control panels'
+    /// summary line: a clock glyph, a terse rollup of the recent chats, and a divider
+    /// so the header reads apart from the rows beneath it.
+    @ViewBuilder
+    private func recentsHeader(_ recents: [SessionSummary]) -> some View {
+        // Same header chrome as the AI / Control panes (see `SidebarPane`); Recents has no
+        // trailing control, and its rows flow into the list below rather than into a scroll.
+        SidebarPaneHeader(icon: "clock", summary: recentsSummary(recents))
+    }
+
+    /// Terse, glanceable summary of the recent chats — the count of chats active in the
+    /// last 24h, plus the two states worth surfacing up front from the listed rows: how
+    /// many are actively working and how many are waiting on the user. Mirrors the AI
+    /// ("2 running · 1 waiting") and lock summaries.
+    private func recentsSummary(_ recents: [SessionSummary]) -> String {
+        guard !recents.isEmpty else { return "No recent chats" }
+        let working = recents.filter { $0.status == .running || $0.status == .provisioning }.count
+        let needsYou = recents.filter {
+            $0.status == .awaitingApproval
+                || ($0.status == .awaitingInput && $0.disposition == .awaitingInput)
+        }.count
+        // The count is every unarchived chat touched in the last 24h — not the (eight-row)
+        // listed set — so it reflects the day's real activity, not just what's on screen.
+        var parts = ["\(store.recentCount()) recent"]
+        if working > 0 { parts.append("\(working) working") }
+        if needsYou > 0 { parts.append("\(needsYou) need\(needsYou == 1 ? "s" : "") you") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// A Recents-section row: the same `SessionRow` used per-project, but tagged with
+    /// its project name as subtext and carrying its own tap/context/swipe handlers.
+    /// Resolves through `projectSummary` so a recent chat on a peer Mac carries its project
+    /// name (and control accent) exactly like a local one.
+    @ViewBuilder
+    private func recentsRow(_ summary: SessionSummary) -> some View {
+        let project = store.projectSummary(summary.projectID)
+        sessionRow(summary, projectName: project?.name)
+            // Tag the row with its own project's accent so a recent chat from a non-control
+            // project stays teal even when the open project is a Control one.
+            .environment(\.appPalette, project.map(palette(for:)) ?? palette)
+    }
+
     @ViewBuilder
     private func sessionRow(_ summary: SessionSummary, projectName: String? = nil) -> some View {
         // A moved-away tombstone (mesh P5) resolves its destination name live from the paired
