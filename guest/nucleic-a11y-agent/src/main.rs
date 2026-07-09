@@ -512,10 +512,10 @@ impl Session {
 
 // ---- connection + vsock server -------------------------------------------------------------------
 
-async fn handle_connection(stream: VsockStream, a11y: zbus::Connection) {
+async fn handle_connection(stream: VsockStream, a11y: zbus::Connection, sbus: zbus::Connection) {
     let (rd, mut wr) = tokio::io::split(stream);
     let mut lines = BufReader::new(rd).lines();
-    let mut session = Session { conn: a11y, refs: Vec::new() };
+    let mut session = Session { conn: a11y, session: sbus, refs: Vec::new() };
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
