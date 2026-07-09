@@ -4647,8 +4647,9 @@ public final class AppStore: ConflictArbiter {
         // Lock-domain wiring (LOCKING §3.2): the base we fork from is the release target
         // (`parentRef`). If that base is another live session's branch this is a nested child —
         // inherit that session's `rootRef` (the tree's top-level branch) and link to it; else
-        // this base *is* the root of a new tree.
-        let parentSession = await liveSession(whoseBranchIs: resolvedBase.value)
+        // this base *is* the root of a new tree. Ephemeral chats never nest: they all sit on their
+        // own scratch `main`, so skip the scan (it would otherwise match a sibling scratch chat).
+        let parentSession = ephemeral ? nil : await liveSession(whoseBranchIs: resolvedBase.value)
         // nvrsion sessions all live on the shared trunk branch (their lock domain, NVRSION §10);
         // they have no fork point (`baseSHA`) and no nesting — the trunk is the one shared base.
         let nvrsionBranch = nvrsionTrunkPath != nil ? project.nvrsion?.trunkBranch : nil
