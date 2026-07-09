@@ -315,5 +315,6 @@ Path A (Phases 0–2) is the shippable spine; Phase 3 is the differentiator, ent
    patches) vs. carry Newton's **GTK4 provider** push. Decide from Phase 0 geometry data.
 4. **Compositor:** GNOME/Mutter (assumed) vs. evaluate **KWin** (its scripting D-Bus exposes window
    geometry more readily, which could make Phase 2 cheaper). Recommendation: **confirm GNOME**, spot-
-   check KWin during Phase 0.
+   check KWin during Phase 0. **✅ Decided: GNOME 49 / Mutter** — base migrated (Ubuntu 25.10, GDM,
+   AT-SPI on). KWin spot-check deferred (not blocking).
 5. **Coverage bar:** which apps must reach semantic parity (defines "done" and the Phase 0 app set)?
