@@ -783,6 +783,85 @@ private struct MacVMSettingsTab: View {
         }
     }
 
+    /// The "Common packages" controls — a checklist of curated tools the guest fetches and installs
+    /// itself (e.g. the latest Chrome), plus the same import/copy actions as "Included apps". Entries
+    /// the platform can't automate yet (``MacVMPackage/available`` == false) show grayed out with a
+    /// note, so the UI advertises what's coming without letting it be selected.
+    @ViewBuilder private var commonPackagesControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Common packages")
+                .font(.callout.weight(.medium))
+            Text("Tools the VM downloads and installs itself — no bundle to supply.")
+                .font(.caption).foregroundStyle(.secondary)
+
+            ForEach(MacVMPackage.catalog) { pkg in
+                commonPackageRow(pkg)
+            }
+
+            HStack {
+                if let baseStatus, baseStatus.installed {
+                    Button {
+                        Task { await addPackagesToBase() }
+                    } label: {
+                        Label(
+                            addingPackagesToBase ? "Importing…" : "Import",
+                            systemImage: "square.and.arrow.down.on.square")
+                    }
+                    .disabled(addingPackagesToBase || building || deleting || selectedPackageIDs.isEmpty)
+                }
+                if !selectedPackageIDs.isEmpty {
+                    Spacer()
+                    Text("^[\(selectedPackageIDs.count) package](inflect: true) selected")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        if let packageAddStatus {
+            Text(packageAddStatus).font(.caption).foregroundStyle(.secondary)
+        }
+
+        if !runningVMs.isEmpty {
+            Button {
+                Task { await pushPackagesToRunningVMs() }
+            } label: {
+                HStack(spacing: 6) {
+                    if pushingPackages { ProgressView().controlSize(.small) }
+                    Label(
+                        "Install in \(runningVMs.count) running VM\(runningVMs.count == 1 ? "" : "s")",
+                        systemImage: "arrow.down.app")
+                }
+            }
+            .disabled(pushingPackages || selectedPackageIDs.isEmpty)
+            if let packagePushStatus {
+                Text(packagePushStatus).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// One row in the "Common packages" checklist: a toggle bound to the selection for installable
+    /// packages, or a disabled row with the "coming soon" note for placeholders.
+    @ViewBuilder private func commonPackageRow(_ pkg: MacVMPackage) -> some View {
+        Toggle(isOn: Binding(
+            get: { selectedPackageIDs.contains(pkg.id) },
+            set: { on in
+                if on { selectedPackageIDs.insert(pkg.id) } else { selectedPackageIDs.remove(pkg.id) }
+                MacVMSettings.setSelectedPackageIDs(MacVMPackage.catalog.map(\.id)
+                    .filter { selectedPackageIDs.contains($0) })
+            })
+        ) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(pkg.name).font(.callout)
+                Text(pkg.available ? pkg.summary : (pkg.unavailableNote ?? pkg.summary))
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .toggleStyle(.checkbox)
+        .disabled(!pkg.isInstallable)
+    }
+
     // MARK: - Linux guest sections
 
     @ViewBuilder private var linuxSection: some View {
