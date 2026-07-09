@@ -26,6 +26,9 @@ struct NewChatComposer: View {
     /// When floating, whether starting the chat leaves the user on their current view (⌘N)
     /// rather than jumping to the new session (⌘⇧N). Ignored for the inline home bar.
     var background = false
+    /// Seed the composer straight into ephemeral (Scratch) chat mode — set by the "New Scratch
+    /// Chat" command. Applied once on appear so the user can still toggle it off.
+    var initialEphemeral = false
 
     @State private var composerHeight = ChatInputField.restingHeight
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
