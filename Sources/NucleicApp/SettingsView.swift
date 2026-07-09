@@ -555,9 +555,9 @@ private struct MacVMSettingsTab: View {
 
     @ViewBuilder private var virtualizationEngineSection: some View {
         Section("Virtualization engine") {
-            Toggle("Enable macOS virtual machines", isOn: $serviceEnabled)
+            Toggle("macOS", isOn: $serviceEnabled)
                 .disabled(!supported)
-            Toggle("Enable Linux virtual machines", isOn: $linuxServiceEnabled)
+            Toggle("Linux", isOn: $linuxServiceEnabled)
                 .disabled(!supported)
             if !supported {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
