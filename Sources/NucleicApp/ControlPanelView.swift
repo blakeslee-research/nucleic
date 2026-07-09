@@ -2,20 +2,23 @@ import SwiftUI
 import NucleicCore
 
 /// The sidebar "Control" mode (see `SidebarMode`): a cross-session view of the whole Nucleic
-/// Control subsystem, gathered from `AppStore.controlSnapshot()`. Four stacked sections —
+/// Control subsystem, gathered from `AppStore.controlSnapshot()`. Stacked sections —
 ///
 ///  1. **Container** — health of the shared `nucleic-control` sandbox (running/stopped, resources,
 ///     how many Control sessions and projects it serves).
-///  2. **Autoship** — each Control session's merge-queue state (armed → queued → merging →
+///  2. **Virtual Machines** — the per-session guest VMs running now, each labeled by the session
+///     that started it and whether it's a macOS or Linux guest, with a live CPU/RAM meter.
+///  3. **Autoship** — each Control session's merge-queue state (armed → queued → merging →
 ///     shipped / failed).
-///  3. **File locks** — which sessions hold a lock on each file and which are queued behind them
+///  4. **File locks** — which sessions hold a lock on each file and which are queued behind them
 ///     (with the deadlock banner + release controls), exactly as the old Interlock pane.
-///  4. **Activity** — the git-interceptor feed: the merges/commits/rebases the in-container shim
+///  5. **Activity** — the git-interceptor feed: the merges/commits/rebases the in-container shim
 ///     observed with certainty, newest-first.
 ///
-/// All four are Control-only by design (locking, autoship, the container, and the interceptor are
-/// one bundle), so this panel is the single place that surfaces them. It polls while shown — the
-/// container probe and lock footprints aren't observable — and the loop cancels on a mode switch.
+/// These are Control-adjacent by design (locking, autoship, the container, the per-session VMs, and
+/// the interceptor are one bundle), so this panel is the single place that surfaces them. It polls
+/// while shown — the container/VM probes and lock footprints aren't observable — and the loop cancels
+/// on a mode switch.
 struct SidebarControlPanel: View {
     /// Cap for the card list — eight session cards, matching the Recents section. The pane
     /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
