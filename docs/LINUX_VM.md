@@ -102,6 +102,15 @@ storageRoot/
   `nucleic-linux-vm-kernel`) — the same distribution channel as `nucleic-kernel`/`nucleic-sandbox`.
   Commit the built binaries into `guest/<agent>/build/` (the path the base build reads).
 
+## Lifecycle control — `linux_vm_control`
+
+The Linux sibling of `mac_vm_control`: a non-gated MCP tool that lets the agent manage the VM it
+booted — `op` one of `status` / `stop` / `suspend` / `resume` / `restart` / `kill`, acting on the
+session's own disposable Linux VM. Advertised (and pre-allowed) whenever the Linux VM is usable
+(`allowLinuxVMExec` **or** `allowLinuxVMComputer`). Shares
+`MCPApprovalServer.VMControlCall`/`VMControlReply` and `ClaudeCodeBackend.performVMControl` with the
+macOS tool — see [MACOS_VM.md §8.3](MACOS_VM.md) for the full op table and rationale.
+
 ## Settings
 
 `MacVMSettings` (in `Project.swift`), all off/pinned by default:
