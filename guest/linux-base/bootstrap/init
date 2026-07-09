@@ -121,7 +121,8 @@ ln -sf /lib/systemd/system/systemd-networkd.service \
 log "syncing"
 cd /
 sync
-umount /mnt/prov || true
+# /mnt/prov is a tar we untarred, not a mount (the payload rides a block device now) — nothing to
+# unmount there; only the root fs needs unmounting before poweroff.
 umount /mnt/root || true
 log "done — powering off"
 poweroff -f
