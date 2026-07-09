@@ -18,10 +18,15 @@ final class EphemeralChatModel {
 
     init(sessionID: SessionID) { self.sessionID = sessionID }
 
-    /// Whether a turn is in flight (drives the Working indicator + Stop button).
-    var isBusy: Bool {
+    /// Whether a turn is in flight (drives the Stop button): running, provisioning, or blocked
+    /// mid-turn on an approval.
+    var isBusy: Bool { session?.status.hasTurnInFlight ?? false }
+
+    /// Whether to show the "Working…" indicator — only while actually working, not while parked on
+    /// an approval (the approval bar covers that).
+    var isWorking: Bool {
         switch session?.status {
-        case .running, .provisioning, .awaitingApproval: return true
+        case .running, .provisioning: return true
         default: return false
         }
     }
