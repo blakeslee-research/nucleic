@@ -2385,7 +2385,22 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    public func project(_ id: ProjectID) -> Project? { projectsByID[id] }
+    public func project(_ id: ProjectID) -> Project? { resolvedProject(id) }
+
+    /// Resolve a project id to its record, including the hidden ephemeral pseudo-project (which
+    /// lives only in memory, never in `projectsByID`). Every path that must reconstruct or theme a
+    /// session's project — controller rebuild on load, title/palette lookups, transcript export —
+    /// goes through here so an ephemeral session resolves without leaking the reserved project into
+    /// the sidebar/pickers (which map `projects`, not this).
+    func resolvedProject(_ id: ProjectID) -> Project? {
+        id == Self.ephemeralProjectID ? ephemeralProject : projectsByID[id]
+    }
+
+    /// Whether a session is an ephemeral, out-of-project (Scratch) chat.
+    func isEphemeral(_ session: Session) -> Bool { session.projectID == Self.ephemeralProjectID }
+    func isEphemeral(_ summary: SessionSummary) -> Bool {
+        summary.projectID == Self.ephemeralProjectID
+    }
 
     /// Whether Orchestra is *actually in effect* for `summary`: selected AND its project is under
     /// Nucleic Control — the same gate the host applies in `SessionController.orchestraActive`. The
