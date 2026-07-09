@@ -5,10 +5,9 @@ before building the agent, decide empirically (a) how far semantic-only actions 
 broken AT-SPI screen geometry actually is on our target apps, so Phases 1–3 are scoped by data rather
 than by blog posts. Mirrors [M0_RESULTS.md](M0_RESULTS.md).
 
-**Status: 🟡 pending real-guest run.** The probe (`scripts/a11y-probe.py`) is written and compiles, but
-has **not yet been run in a live GNOME/Wayland guest** — the build container and macOS host have no
-AT-SPI bus. This doc is the template the probe fills; the tables below are placeholders until a run
-lands. (Same "pending real-guest validation" discipline as the macOS agent.)
+**Status: ✅ first run landed** (Ubuntu 26.04 LTS / GNOME 50 / Mutter). Headlines: **100% semantic-action
+coverage** on GTK4, and **SCREEN geometry is usable for client apps** — which walks back the premise for
+Phase 2/3. Still to measure: Qt / Electron / browser apps, and a frame-vs-pixel tolerance check.
 
 ---
 
