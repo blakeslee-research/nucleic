@@ -551,6 +551,13 @@ public actor SessionController {
                 env[key] = value
             }
         }
+        // Codex API-key auth mode: the stored key overrides whatever env forwarding found, and is why
+        // the seeding above kept the OAuth login out. `OPENAI_API_KEY` covers the app-server backend;
+        // `CODEX_API_KEY` covers `codex exec`.
+        if let codexAPIKey {
+            env["OPENAI_API_KEY"] = codexAPIKey
+            env["CODEX_API_KEY"] = codexAPIKey
+        }
 
         let name: String
         let image: String
