@@ -213,6 +213,18 @@ public struct RunSpec: Sendable {
     /// mouse/keyboard) as a Mac dev simulator. Actions run in the VM sandbox and are NOT individually
     /// approval-gated. Needs a computer-use-provisioned base image. See docs/MACOS_VM.md.
     public let allowMacVMComputer: Bool
+    /// Expose the `linux_vm_exec` tool so the agent can run desktop/GUI-adjacent dev work inside this
+    /// session's isolated Linux VM — the lighter, faster-booting sibling of the macOS VM. Each call is
+    /// approval-gated and never auto-approved. See docs/LINUX_VM.md.
+    public let allowLinuxVMExec: Bool
+    /// Expose the `linux_vm_computer` tool so the agent can drive the Linux VM's GUI (screenshots +
+    /// mouse/keyboard). Actions run in the VM sandbox and are NOT individually approval-gated. See
+    /// docs/LINUX_VM.md.
+    public let allowLinuxVMComputer: Bool
+    /// Expose the `linux_container` tool so the agent can spin up its own throwaway Linux containers
+    /// for lightweight work (create/exec/stop/remove) — the lightest rung below a VM. See
+    /// ``ContainerServiceSettings/agentContainersEnabled``.
+    public let allowAgentContainers: Bool
     /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
     /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
     /// uses it to pre-allow the subagent-spawn tools (`Task`/`Agent`) so a fan-out isn't
