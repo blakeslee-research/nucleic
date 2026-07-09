@@ -9,10 +9,10 @@ struct RootView: View {
     /// Which of the three things the sidebar's top region shows — recent chats (default),
     /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
     @State private var sidebarMode: SidebarMode = .recents
-    /// Measured height of one session row, sampled from a hidden row (see
-    /// `cardHeightSampler`). The swappable top region (usage / queue panels) is capped at
+    /// Measured height of one recent-session row, sampled from a hidden row (see
+    /// `cardHeightSampler`). The swappable top region (recents / queue panels) is capped at
     /// eight of these so it never crowds out the project tree below. Seeded with a sensible
-    /// default for the brief moment before the sample lands (or when there are no sessions).
+    /// default for the brief moment before the sample lands (or when there are no recents).
     @State private var sessionCardHeight: CGFloat = 44
     /// Polls the on-device Apple Foundation Model queue so the mode switcher can show, at a
     /// glance, whether the model is busy and how much soft-AI work is waiting behind it.
