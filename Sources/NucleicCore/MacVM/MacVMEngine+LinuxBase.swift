@@ -162,7 +162,7 @@ extension MacVMEngine {
         else { throw MacVMError.kernelMissing("the configured Linux artifact URLs are invalid") }
 
         let kernelDL = try await downloadLinuxArtifact(from: kernelSrc, label: "kernel")
-        let kernel = try gunzipIfNeeded(kernelDL, to: linuxArtifactsDir.appendingPathComponent("vmlinux"))
+        let kernel = try prepareBootableKernel(kernelDL, to: linuxArtifactsDir.appendingPathComponent("vmlinux"))
         let initrd = try await downloadLinuxArtifact(from: initrdSrc, label: "initrd")
         let rootfs = try await downloadLinuxArtifact(from: rootfsSrc, label: "rootfs")
         return LinuxArtifacts(kernel: kernel, initrd: initrd, rootfsTarball: rootfs)
