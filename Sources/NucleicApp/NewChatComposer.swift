@@ -226,14 +226,15 @@ struct NewChatComposer: View {
                 // Hidden for a remote project too: autoship is configured on the owner (the
                 // wire start carries no ship flag), so a toggle here would promise a merge
                 // the owner may not run.
-                if effectiveAuto && !nvrsionActive && !isRemoteProject {
+                if effectiveAuto && !nvrsionActive && !isRemoteProject && !ephemeralMode {
                     shipToggle
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
                 // Attach files/images. Sits with the left-hand controls (not beside the field) so
                 // it never indents the composer. Disabled for a remote project — attachments
-                // materialize into a local worktree, and they don't ride the mesh start verb.
-                ComposerAttachButton(isEnabled: selectedProject != nil) { picked in
+                // materialize into a local worktree, and they don't ride the mesh start verb — and
+                // for an ephemeral chat, which has no project worktree to stage them into.
+                ComposerAttachButton(isEnabled: selectedProject != nil && !ephemeralMode) { picked in
                     attachments.append(contentsOf: picked)
                 }
                 Spacer()
