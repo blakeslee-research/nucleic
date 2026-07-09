@@ -22,14 +22,24 @@ Companion to [LINUX_VM.md](LINUX_VM.md) (which this extends), [MACOS_VM_NATIVE_A
 are only entered if measurement forces them.
 
 **Done so far:**
-- **Base migrated to the plan's target compositor.** The Linux base now provisions **GNOME 49 / Mutter
-  on Wayland** (was labwc): pinned artifacts bumped to **Ubuntu 25.10 "questing"** (`Project.swift`),
-  `provision-linux-guest.sh` installs `gnome-shell`/`gdm3` with auto-login and turns the **AT-SPI bus
-  on** system-wide (`toolkit-accessibility`). Pending a real base rebuild + boot validation on the host.
+- **Base migrated + rebuild-validated on the plan's target compositor.** The Linux base now provisions
+  **GNOME / Mutter on Wayland** (was labwc), pinned to **Ubuntu 26.04 LTS "resolute"** (latest LTS,
+  GNOME 50). A full host base rebuild **passes** and a clone boots with the AT-SPI bus live
+  (`toolkit-accessibility=true`, `gnome-shell` running, vsock agent answering). Getting 26.04 to boot
+  under Virtualization.framework required a kernel-packaging fix chain (EFI-zboot unwrap, block-device
+  payload, module baking + depmod) — see `docs/M_A11Y_RESULTS.md`.
 - **Phase 0 probe written** (`scripts/a11y-probe.py`) with the results template
-  (`docs/M_A11Y_RESULTS.md`). Pending a real-guest run (no AT-SPI bus in the build container/host).
+  (`docs/M_A11Y_RESULTS.md`). The measurement *run* against GUI apps is still pending.
+- **Phase 1 agent implemented + wired (pending real-guest validation).** `guest/nucleic-a11y-agent/` is
+  a Rust crate speaking `AgentWire` NDJSON over a **second vsock port (2036)**; it implements `ping` /
+  `ax_dump` / `ax_action` / `ax_set_value` / `ax_focus` against AT-SPI via hand-rolled `zbus` proxies,
+  emitting the macOS agent's node schema. It compiles + links to an arm64 binary and starts cleanly.
+  It's a systemd **user** service (runs in the GNOME session for the a11y bus); provisioning bakes it in
+  and enables it. Host: `MacVMEngine` routes Linux `ax_*` to it (`linuxA11yClient`, cached on
+  `LiveVM.a11yAgent`) with pixel fallback. Not yet exercised end-to-end against a live app.
 
-**Resolved decisions (see §9):** a11y-agent language = **Rust**; compositor = **GNOME 49 / Mutter**.
+**Resolved decisions (see §9):** a11y-agent language = **Rust**; compositor = **GNOME/Mutter (26.04
+LTS)**; transport = **second vsock port (2036)**, C `ping`/`exec` agent untouched on 2035.
 
 ---
 
@@ -310,7 +320,8 @@ Path A (Phases 0–2) is the shippable spine; Phase 3 is the differentiator, ent
    **Rust**. **✅ Decided: Rust.**
 2. **Transport:** reuse vsock **2035** with op-based dispatch to the a11y component, or a **second
    vsock port** dedicated to a11y (cleaner separation from the static C `ping`/`exec` agent)?
-   Recommendation: **second port**, keep the C agent untouched.
+   Recommendation: **second port**, keep the C agent untouched. **✅ Decided: second port (2036);** the
+   C agent stays on 2035.
 3. **Phase 3 provider:** feed the compositor geometry service from **AT-SPI trees** (no toolkit
    patches) vs. carry Newton's **GTK4 provider** push. Decide from Phase 0 geometry data.
 4. **Compositor:** GNOME/Mutter (assumed) vs. evaluate **KWin** (its scripting D-Bus exposes window

@@ -14,6 +14,9 @@ import Virtualization
 enum MacVMAgentWire {
     /// The Nucleic-reserved vsock port the guest agent listens on.
     static let port: UInt32 = 2035
+    /// The Linux **a11y (AT-SPI) semantic agent** vsock port (docs/LINUX_VM_SEMANTIC_AGENT.md §9 Q2):
+    /// a second port so the static-C `ping`/`exec` agent on ``port`` stays untouched. Same NDJSON wire.
+    static let a11yPort: UInt32 = 2036
     /// Protocol version this client speaks; the agent reports its own in the `ping` reply.
     /// v2 adds the streaming ``Exec`` op — the vsock replacement for the retired SSH exec path.
     /// Mirror of `VMAgentCore.AgentWire.version`; keep the two in lockstep.
@@ -269,12 +272,50 @@ extension MacVMEngine {
         #endif
     }
 
+    /// The Linux **a11y (AT-SPI) semantic agent** channel for a live Linux VM, or `nil` when the VM
+    /// has none (base built without the agent, or it isn't up in the session yet) — the caller then
+    /// falls back to screenshot + pixel actions. Mirrors ``agentClient(name:)`` but on the a11y vsock
+    /// port and cached separately on ``LiveVM/a11yAgent`` (the C `ping`/`exec` agent on the main port
+    /// is a different connection).
+    func linuxA11yClient(name: String) async -> MacVMAgentClient? {
+        #if arch(arm64)
+        guard let entry = live[name] else { return nil }
+        switch entry.a11yAgent {
+        case .available(let client): return client
+        case .unavailable: return nil
+        case .unprobed: break
+        }
+        do {
+            let instance = entry.instance
+            let box = try await withAgentTimeout(seconds: 5) {
+                try await instance.connectAgent(port: MacVMAgentWire.a11yPort)
+            }
+            let client = MacVMAgentClient(connection: box)
+            let pong = try await client.request(op: "ping", timeout: 5)
+            guard let version = pong["version"]?.intValue, version == MacVMAgentWire.version else {
+                await client.close()
+                throw MacVMAgentError.protocolError("a11y agent protocol mismatch")
+            }
+            live[name]?.a11yAgent = .available(client)
+            return client
+        } catch {
+            live[name]?.a11yAgent = .unavailable
+            return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
     /// Discard a VM's agent channel after a transport failure so the next action re-probes once
     /// (the guest LaunchAgent's `KeepAlive` may have already restarted the agent).
     func discardAgentClient(name: String, _ client: MacVMAgentClient) async {
         #if arch(arm64)
         await client.close()
-        if live[name] != nil { live[name]?.agent = .unprobed }
+        if live[name] != nil {
+            if case .available(let a) = live[name]?.agent, a === client { live[name]?.agent = .unprobed }
+            if case .available(let a) = live[name]?.a11yAgent, a === client { live[name]?.a11yAgent = .unprobed }
+        }
         #endif
     }
 }

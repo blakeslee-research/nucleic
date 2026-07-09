@@ -193,6 +193,15 @@ extension MacVMEngine {
         try fm.copyItem(
             at: linuxAsset("guest/linux-base/provision/nucleic-modsetup.service"),
             to: dir.appendingPathComponent("nucleic-modsetup.service"))
+        // The AT-SPI semantic agent (docs/LINUX_VM_SEMANTIC_AGENT.md Phase 1): a prebuilt Rust binary +
+        // its systemd *user* unit. Optional — if the binary isn't built yet, the base still ships (the
+        // host falls back to screenshot + pixel actions), so a missing artifact is a warning, not fatal.
+        if let a11y = try? linuxA11yAgentBinaryURL() {
+            try fm.copyItem(at: a11y, to: dir.appendingPathComponent("nucleic-a11y-agent"))
+            try fm.copyItem(
+                at: linuxAsset("guest/nucleic-a11y-agent/systemd/nucleic-a11y-agent.service"),
+                to: dir.appendingPathComponent("nucleic-a11y-agent.service"))
+        }
         try stageKernelModules(into: dir)
         return dir
     }
@@ -264,6 +273,18 @@ extension MacVMEngine {
         throw MacVMError.provisionFailed(
             "the Linux guest agent binary is missing. Build it once (in the Linux build container / CI): "
                 + "`guest/nucleic-linux-agent/build.sh`, then rebuild the base.")
+    }
+
+    /// Resolve the prebuilt Linux **a11y (AT-SPI) agent binary** (Rust). Also a build/CI artifact; its
+    /// absence is non-fatal (the caller ships the base without semantic ax_* and the host falls back to
+    /// pixels), so this returns `nil` rather than throwing when it isn't built.
+    func linuxA11yAgentBinaryURL() throws -> URL {
+        let fm = FileManager.default
+        let candidate = linuxAsset("guest/nucleic-a11y-agent/build/nucleic-a11y-agent")
+        guard fm.fileExists(atPath: candidate.path) else {
+            throw MacVMError.provisionFailed("the Linux a11y agent binary is not built")
+        }
+        return candidate
     }
 
     /// Resolve a repo-relative Linux asset. Order: `NUCLEIC_LINUX_ASSETS` override, a bundled

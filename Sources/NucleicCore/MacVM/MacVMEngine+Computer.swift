@@ -40,14 +40,21 @@ extension MacVMEngine {
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
         if Self.axActions.contains(action) {
-            // Semantic AX ops are macOS-only (Accessibility via the native agent). A Linux guest has no
-            // equivalent — its computer-use is host-side pixels — so steer the caller to those instead.
+            // Linux: route to the in-guest **AT-SPI semantic agent** (docs/LINUX_VM_SEMANTIC_AGENT.md)
+            // over its own vsock port. Same `ax_*` NDJSON wire as macOS, so the AX handler is reused; if
+            // the agent isn't present (base built without it, or not up yet), fall back to pixels.
             if live[name]?.os == .linux {
-                return (
-                    nil,
-                    "The '\(action)' semantic AX action isn't available on Linux guests. Use screenshot "
-                        + "+ pixel actions (left_click / type / scroll) instead."
-                )
+                guard let client = await linuxA11yClient(name: name) else {
+                    return (
+                        nil,
+                        "The '\(action)' semantic AX action needs the in-guest AT-SPI agent, which this "
+                            + "Linux VM doesn't have (rebuild the base with the a11y agent). Use screenshot "
+                            + "+ pixel actions (left_click / type / scroll) instead."
+                    )
+                }
+                return await performAXComputerAction(
+                    name: name, client: client, action: action, x: x, y: y, text: text,
+                    ref: ref, value: value)
             }
             guard let client = await agentClient(name: name) else {
                 return (

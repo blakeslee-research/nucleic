@@ -114,6 +114,13 @@ if ! grep -q QT_ACCESSIBILITY /etc/environment 2>/dev/null; then
     echo 'QT_ACCESSIBILITY=1' >> /etc/environment
 fi
 
+# Enable the AT-SPI semantic agent (systemd USER service) for every graphical session, if it was baked
+# into the base (docs/LINUX_VM_SEMANTIC_AGENT.md Phase 1). It binds vsock 2036 inside the session.
+if [ -f /etc/systemd/user/nucleic-a11y-agent.service ]; then
+    log "enabling the AT-SPI semantic agent (user service)"
+    systemctl --global enable nucleic-a11y-agent.service 2>/dev/null || log "WARN: could not enable a11y agent"
+fi
+
 # Skip GNOME's first-run initial-setup + tour for the auto-login user.
 mkdir -p /home/nucleic/.config
 echo yes > /home/nucleic/.config/gnome-initial-setup-done

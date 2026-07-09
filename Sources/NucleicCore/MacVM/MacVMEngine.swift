@@ -28,6 +28,10 @@ public actor MacVMEngine {
         /// The native in-guest agent channel for this VM (docs/MACOS_VM_NATIVE_AGENT.md), probed
         /// lazily by ``MacVMEngine/agentClient(name:)`` and cached here for the VM's lifetime.
         var agent: MacVMAgentState = .unprobed
+        /// The Linux **a11y (AT-SPI) semantic agent** channel (docs/LINUX_VM_SEMANTIC_AGENT.md) — a
+        /// separate vsock port from the C `ping`/`exec` agent above, probed lazily by
+        /// ``MacVMEngine/linuxA11yClient(name:)``. Only meaningful for Linux guests.
+        var a11yAgent: MacVMAgentState = .unprobed
         #endif
         /// Which guest OS this VM is running — selects the exec shell and gates macOS-only computer-use
         /// paths (the semantic AX ops have no Linux equivalent).

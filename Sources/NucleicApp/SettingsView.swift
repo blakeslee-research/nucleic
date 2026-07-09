@@ -476,6 +476,8 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.linuxInitrdURLKey) private var linuxInitrdURL = ""
     @AppStorage(MacVMSettings.linuxRootfsURLKey) private var linuxRootfsURL = ""
     @State private var linuxAdvancedExpanded = false
+    /// Which guest's controls the pane currently shows (segmented sub-tab). See `VMScope`.
+    @State private var vmScope: VMScope = .macOS
 
     // Cross-guest computer-use default + the agent-container tool gate (a container-service setting,
     // surfaced here alongside the VM controls so all virtualization knobs live together).
@@ -525,8 +527,63 @@ private struct MacVMSettingsTab: View {
 
     private var supported: Bool { store.macVMSupported }
 
+    /// Which guest's controls the Virtual Machines pane currently shows. The pane grew to cover two
+    /// independently-gated guest OSes (macOS, Linux) plus knobs shared by both; a segmented sub-tab
+    /// keeps each view short and focused instead of one long stack that interleaves the two guests.
+    private enum VMScope: Int, CaseIterable, Identifiable {
+        case macOS, linux, shared
+        var id: Int { rawValue }
+        var label: String {
+            switch self {
+            case .macOS: "macOS"
+            case .linux: "Linux"
+            case .shared: "Shared"
+            }
+        }
+    }
+
     var body: some View {
-        Form {
+        VStack(spacing: 0) {
+            // Sub-tab bar: pins above the scrolling Form so switching guests doesn't lose scroll
+            // position, and so neither guest's controls pad out the other's.
+            Picker("VM type", selection: $vmScope) {
+                ForEach(VMScope.allCases) { scope in
+                    Text(scope.label).tag(scope)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 2)
+
+            Form {
+                switch vmScope {
+                case .macOS:
+                    macOSServiceSection
+                    macOSBaseImageSection
+                    includedAppsSection
+                case .linux:
+                    linuxServiceSection
+                    linuxBaseImageSection
+                case .shared:
+                    computerUseSection
+                    resourcesSection
+                    runningNowSection
+                }
+            }
+            .formStyle(.grouped)
+        }
+        .task { await poll() }
+        .onAppear {
+            reconcileBaseImageChoice()
+            bundledApps = MacVMSettings.bundledAppPaths
+        }
+    }
+
+    // MARK: - macOS guest sections
+
+    @ViewBuilder private var macOSServiceSection: some View {
             Section("macOS virtual machines") {
                 Toggle("Enable macOS VM service", isOn: $serviceEnabled)
                     .disabled(!supported)
@@ -580,7 +637,9 @@ private struct MacVMSettingsTab: View {
                         .settingsCaption()
                 }
             }
+    }
 
+    @ViewBuilder private var macOSBaseImageSection: some View {
             Section("Base image") {
                 if let baseOSVersion {
                     LabeledContent("Installed guest macOS", value: baseOSVersion)
@@ -669,7 +728,9 @@ private struct MacVMSettingsTab: View {
                     + "~14 GB restore image for a faster reinstall, or re-download it too for a fully "
                     + "clean slate. Running sessions and any configured prebuilt base are unaffected.")
             }
+    }
 
+    @ViewBuilder private var includedAppsSection: some View {
             Section("Included apps") {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Drag in — or browse for — “.app” bundles to bake into the base image's "
@@ -758,7 +819,11 @@ private struct MacVMSettingsTab: View {
                 }
             }
             .disabled(!serviceEnabled || !supported)
+    }
 
+    // MARK: - Linux guest sections
+
+    @ViewBuilder private var linuxServiceSection: some View {
             Section("Linux virtual machines") {
                 Toggle("Enable Linux VM service", isOn: $linuxServiceEnabled)
                     .disabled(!supported)
@@ -796,7 +861,9 @@ private struct MacVMSettingsTab: View {
                 }
                 .disabled(!linuxServiceEnabled || !supported)
             }
+    }
 
+    @ViewBuilder private var linuxBaseImageSection: some View {
             Section("Linux base image") {
                 if let baseProgress, linuxBuilding {
                     VStack(alignment: .leading, spacing: 8) {
@@ -857,7 +924,11 @@ private struct MacVMSettingsTab: View {
                 Text("Removes the installed Linux base so the next build rebuilds it from scratch "
                     + "(re-downloads the kernel + root filesystem). Running sessions are unaffected.")
             }
+    }
 
+    // MARK: - Shared sections (apply across both guests)
+
+    @ViewBuilder private var computerUseSection: some View {
             Section("Computer use") {
                 Picker("Default computer use VM type", selection: $defaultComputerUseVMType) {
                     ForEach(ComputerUseVMType.allCases, id: \.rawValue) { type in
@@ -878,7 +949,9 @@ private struct MacVMSettingsTab: View {
                     + "Requires the container sandbox service.")
                     .settingsCaption()
             }
+    }
 
+    @ViewBuilder private var resourcesSection: some View {
             Section("Per-session VM resources") {
                 Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
                 Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
@@ -888,20 +961,20 @@ private struct MacVMSettingsTab: View {
                     .settingsCaption()
             }
             .disabled((!serviceEnabled && !linuxServiceEnabled) || !supported)
+    }
 
-            if !runningVMs.isEmpty {
-                Section("Running now") {
-                    ForEach(runningVMs, id: \.name) { vm in
-                        LabeledContent(vm.name, value: vm.ipAddress ?? "booting…")
-                    }
+    @ViewBuilder private var runningNowSection: some View {
+        if !runningVMs.isEmpty {
+            Section("Running now") {
+                ForEach(runningVMs, id: \.name) { vm in
+                    LabeledContent(vm.name, value: vm.ipAddress ?? "booting…")
                 }
             }
-        }
-        .formStyle(.grouped)
-        .task { await poll() }
-        .onAppear {
-            reconcileBaseImageChoice()
-            bundledApps = MacVMSettings.bundledAppPaths
+        } else {
+            Section("Running now") {
+                Text("No virtual machines are running right now.")
+                    .settingsCaption()
+            }
         }
     }
 

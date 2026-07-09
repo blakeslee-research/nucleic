@@ -94,6 +94,16 @@ if [ -f /mnt/prov/nucleic-provision.env ]; then
     cp /mnt/prov/nucleic-provision.env /mnt/root/etc/nucleic-provision.env
     chmod 0644 /mnt/root/etc/nucleic-provision.env
 fi
+# Optional AT-SPI semantic agent (Rust) + its systemd USER unit — present only when the artifact was
+# baked into the payload. It runs inside the graphical session (a11y bus) on vsock port 2036; the
+# provisioner enables the user service globally. Absent → the host falls back to screenshot + pixels.
+if [ -f /mnt/prov/nucleic-a11y-agent ]; then
+    cp /mnt/prov/nucleic-a11y-agent /mnt/root/usr/local/bin/nucleic-a11y-agent
+    chmod 0755 /mnt/root/usr/local/bin/nucleic-a11y-agent
+    mkdir -p /mnt/root/etc/systemd/user
+    cp /mnt/prov/nucleic-a11y-agent.service /mnt/root/etc/systemd/user/nucleic-a11y-agent.service
+    chmod 0644 /mnt/root/etc/systemd/user/nucleic-a11y-agent.service
+fi
 
 # Enable: module setup EARLY (sysinit, before the agent), then the agent (always) + first-boot
 # provisioning (removes itself when done).
