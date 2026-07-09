@@ -730,4 +730,54 @@ import Testing
         #expect(!MacVMEngine.linuxCacheName(for: url).hasSuffix(".ipsw"))
     }
     #endif
+
+    // MARK: - Common packages (MacVMPackage)
+
+    @Test func chromeCatalogEntryIsInstallableXcodeIsPlaceholder() {
+        // Chrome is a real, automatable install; Xcode is present but grayed-out scaffolding for now.
+        #expect(MacVMPackage.chrome.isInstallable)
+        #expect(MacVMPackage.chrome.installScript != nil)
+        #expect(MacVMPackage.xcode.available == false)
+        #expect(MacVMPackage.xcode.isInstallable == false)
+        #expect(MacVMPackage.xcode.unavailableNote != nil)  // the UI shows a "why" next to the row
+        #expect(MacVMPackage.named("chrome") == MacVMPackage.chrome)
+        #expect(MacVMPackage.named("nope") == nil)
+    }
+
+    @Test func installShellCoversOnlyInstallableIDsAndEmitsMarkers() {
+        // Unknown and unavailable ids are dropped; an all-unusable set yields nil so callers skip the
+        // guest round-trip entirely.
+        #expect(MacVMPackage.installShell(forIDs: []) == nil)
+        #expect(MacVMPackage.installShell(forIDs: ["xcode", "bogus"]) == nil)
+
+        let shell = try #require(MacVMPackage.installShell(forIDs: ["chrome", "xcode"]))
+        #expect(shell.contains("Google Chrome"))
+        #expect(shell.contains("googlechrome.dmg"))
+        // Each package runs in its own set -e subshell and prints the success marker with its id.
+        #expect(shell.contains("set -e"))
+        #expect(shell.contains("\(MacVMPackage.okMarker) chrome"))
+        // Xcode has no install script, so it must not appear as an install step.
+        #expect(!shell.contains("\(MacVMPackage.okMarker) xcode"))
+    }
+
+    @Test func installedIDsParsesOnlyMarkedPackages() {
+        let output = """
+        ▸ Installing Google Chrome …
+          ↓ downloading Google Chrome …
+          ✓ Google Chrome installed.
+        \(MacVMPackage.okMarker) chrome
+        """
+        #expect(MacVMPackage.installedIDs(fromOutput: output) == ["chrome"])
+        #expect(MacVMPackage.installedIDs(fromOutput: "nothing here").isEmpty)
+    }
+
+    @Test func selectedPackageIDsPersistAndFilterOutUnavailable() async throws {
+        let suite = UserDefaults(suiteName: "macvm-pkgs-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.selectedPackageIDs.isEmpty)
+            // A grayed-out (xcode) or unknown id can never be selected — only installable ids survive.
+            MacVMSettings.setSelectedPackageIDs(["chrome", "xcode", "bogus"])
+            #expect(MacVMSettings.selectedPackageIDs == ["chrome"])
+        }
+    }
 }
