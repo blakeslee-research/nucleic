@@ -263,6 +263,71 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `linux_container` tool call: the agent manages its OWN throwaway Linux container — the
+    /// lightest rung of isolation below a VM. One tool, multiple `op`s: `create` brings up a fresh
+    /// container from an image (defaulting to the agent's own sandbox image) and returns its `name`;
+    /// `exec` runs a shell `command` inside a named container; `stop`/`remove` tear it down; `list`
+    /// enumerates the containers this session created. The `create`/`exec`/`stop`/`remove` ops are
+    /// approval-gated (like `host_exec`/`mac_vm_exec`); `list` is a read-only query.
+    public struct ContainerToolCall: Sendable {
+        /// One of: `create`, `exec`, `stop`, `remove`, `list`.
+        public let op: String
+        /// The container to act on (required for `exec`/`stop`/`remove`; ignored for `list`). For
+        /// `create` it is an optional caller-chosen label (namespaced per session); nil → auto-named.
+        public let name: String?
+        /// For `create`: the OCI image reference to run; nil → the agent's own sandbox image.
+        public let image: String?
+        /// For `exec`: the shell command to run inside the container.
+        public let command: String?
+        /// For `exec`: the working directory inside the container; nil → the image default.
+        public let workdir: String?
+        /// The agent's stated justification, surfaced on the approval card as an *unverified claim*.
+        public let reason: String
+        public init(
+            op: String, name: String? = nil, image: String? = nil, command: String? = nil,
+            workdir: String? = nil, reason: String = ""
+        ) {
+            self.op = op
+            self.name = name
+            self.image = image
+            self.command = command
+            self.workdir = workdir
+            self.reason = reason
+        }
+    }
+
+    public enum ContainerToolReply: Sendable {
+        case denied(message: String)
+        /// A `create`/`stop`/`remove`/`list` op succeeded. `name` echoes the affected container (empty
+        /// for `list`); `names` lists the session's containers (for `list`); `message` is a short note.
+        case ok(name: String, names: [String], message: String)
+        /// An `exec` op ran to completion inside the container.
+        case ran(exitCode: Int32, stdout: String, stderr: String)
+
+        /// Text-block JSON the agent reads back from the tool result.
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .ok(let name, let names, let message):
+                return JSONValue.object([
+                    "ok": .bool(true),
+                    "name": .string(name),
+                    "names": .array(names.map { .string($0) }),
+                    "message": .string(message),
+                ]).canonicalString()
+            case .ran(let exitCode, let stdout, let stderr):
+                return JSONValue.object([
+                    "exit_code": .number(Double(exitCode)),
+                    "stdout": .string(stdout),
+                    "stderr": .string(stderr),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
     /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
