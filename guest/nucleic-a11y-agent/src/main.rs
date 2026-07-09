@@ -143,6 +143,9 @@ struct DumpState {
     conn: zbus::Connection,
     refs: Vec<ObjRef>, // index i → ref "e{i+1}"
     budget: i32,
+    /// The focused window's global origin from the compositor (Phase 2). When present, node frames are
+    /// `origin + getExtents(WINDOW)` (true global); when absent, we fall back to `getExtents(SCREEN)`.
+    origin: Option<(i32, i32)>,
 }
 
 impl DumpState {
