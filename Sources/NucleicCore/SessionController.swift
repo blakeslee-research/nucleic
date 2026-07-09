@@ -503,13 +503,31 @@ public actor SessionController {
         // Keychain login into the dir itself (claude uses CLAUDE_CONFIG_DIR). Codex/Grok store auth
         // as plain files under `$HOME/.codex` / `$HOME/.grok`, so seed those subdirs from the host's
         // — simpler than Claude (no Keychain). API-key users are covered by the env forwarding below.
+        // Codex ChatGPT auth is a rotating OAuth refresh token shared with the host; the API-key
+        // escape hatch forwards a static `OPENAI_API_KEY` (below) and deliberately keeps that shared
+        // token OUT of the container so host and container can't revoke each other's rotation.
+        let codexAPIKey: String? = Self.codexControlUsesAPIKey ? CodexControlAPIKeyStore.load() : nil
         switch session.backend {
         case .claudeCode:
             if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost) }
             Self.exportLoginCredentials(into: writableHost)
             Self.ensureClaudeConfigFile(into: writableHost)
         case .codex, .codexExec:
-            Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs"], into: writableHost)
+            let containerAuth = (writableHost as NSString).appendingPathComponent(".codex/auth.json")
+            if codexAPIKey != nil {
+                // API-key auth: seed the rest of `~/.codex` (config, skills…) but never the OAuth
+                // login, and drop any `auth.json` a prior OAuth turn left behind — else `codex` would
+                // prefer the (rotating, revocable) ChatGPT token over the static key.
+                Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs", "auth.json"], into: writableHost)
+                try? FileManager.default.removeItem(atPath: containerAuth)
+            } else {
+                Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs"], into: writableHost)
+                // Push the freshest host login into the container before it runs — the host may have
+                // rotated the refresh token since this session was first seeded; the post-turn
+                // `syncCodexLoginBack()` writes any in-container rotation back. (LOGIN SYNC.)
+                let hostAuth = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
+                CodexAuthFile.copyIfNewer(from: hostAuth, to: containerAuth)
+            }
         case .grok:
             Self.seedAgentHome(hostDir: ".grok", skipping: [], into: writableHost)
         }
