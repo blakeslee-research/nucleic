@@ -201,6 +201,14 @@ extension MacVMEngine {
             try fm.copyItem(
                 at: linuxAsset("guest/nucleic-a11y-agent/systemd/nucleic-a11y-agent.service"),
                 to: dir.appendingPathComponent("nucleic-a11y-agent.service"))
+            // Phase 2: the Mutter geometry helper (GNOME Shell extension) that gives the agent the
+            // focused window's true global origin. Shipped alongside the a11y agent.
+            try fm.copyItem(
+                at: linuxAsset("guest/mutter-geometry-helper/metadata.json"),
+                to: dir.appendingPathComponent("geometry-metadata.json"))
+            try fm.copyItem(
+                at: linuxAsset("guest/mutter-geometry-helper/extension.js"),
+                to: dir.appendingPathComponent("geometry-extension.js"))
         }
         try stageKernelModules(into: dir)
         return dir
