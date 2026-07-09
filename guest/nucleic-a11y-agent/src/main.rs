@@ -277,13 +277,25 @@ async fn read_frame(conn: &zbus::Connection, dest: &str, path: &str) -> Option<V
 }
 
 /// Find the active application (the one whose top-level window has the ACTIVE state), so `ax_dump`
-/// scopes to the frontmost app like the macOS agent. Falls back to the first application.
-async fn find_active_app(conn: &zbus::Connection) -> Option<ObjRef> {
-    let root = accessible(conn, A11Y_ROOT_DEST, A11Y_ROOT_PATH).await.ok()?;
-    let n = root.child_count().await.ok()?;
+/// scopes to the frontmost app like the macOS agent. Falls back to the first application. Returns a
+/// descriptive error (surfaced by `ax_dump`) rather than a bare `None` so failures are diagnosable.
+async fn find_active_app(conn: &zbus::Connection) -> Result<ObjRef, String> {
+    let root = accessible(conn, A11Y_ROOT_DEST, A11Y_ROOT_PATH)
+        .await
+        .map_err(|e| format!("could not reach the AT-SPI desktop root: {e}"))?;
+    let n = root
+        .child_count()
+        .await
+        .map_err(|e| format!("reading the desktop's ChildCount failed: {e}"))?;
+    if n <= 0 {
+        return Err(format!("the AT-SPI desktop reports {n} applications"));
+    }
     let mut first: Option<ObjRef> = None;
     for i in 0..n {
-        let (adest, apath) = root.get_child_at_index(i).await.ok()?;
+        let (adest, apath) = match root.get_child_at_index(i).await {
+            Ok(v) => v,
+            Err(_) => continue, // skip a flaky child, don't abort the whole scan
+        };
         let apath = apath.as_str().to_owned();
         if adest.is_empty() {
             continue;
@@ -299,14 +311,14 @@ async fn find_active_app(conn: &zbus::Connection) -> Option<ObjRef> {
                     if let Ok(win) = accessible(conn, &wdest, wpath.as_str()).await {
                         let st = win.get_state().await.unwrap_or_default();
                         if has_state(&st, STATE_ACTIVE) {
-                            return Some((adest, apath));
+                            return Ok((adest, apath));
                         }
                     }
                 }
             }
         }
     }
-    first
+    first.ok_or_else(|| format!("no usable application among {n} desktop children"))
 }
 
 // ---- op dispatch ----------------------------------------------------------------------------------
