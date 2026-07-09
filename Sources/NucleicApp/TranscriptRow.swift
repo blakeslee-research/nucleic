@@ -138,6 +138,7 @@ struct TranscriptRow: View, Equatable {
         lhs.item == rhs.item
             && (lhs.onRevert == nil) == (rhs.onRevert == nil)
             && (lhs.onLogin == nil) == (rhs.onLogin == nil)
+            && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
     }
 
     var body: some View {
