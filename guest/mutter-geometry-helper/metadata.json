@@ -1,0 +1,8 @@
+{
+  "uuid": "nucleic-geometry@nucleic.xyz",
+  "name": "Nucleic Geometry",
+  "description": "Exposes the focused window's true global on-screen geometry over a private D-Bus name (org.nucleic.Geometry) for the Nucleic AT-SPI agent. AT-SPI's getExtents(SCREEN) loses the window origin on Wayland; the compositor is the only source of truth. See docs/LINUX_VM_SEMANTIC_AGENT.md Phase 2.",
+  "shell-version": ["46", "47", "48", "49", "50"],
+  "url": "https://github.com/",
+  "session-modes": ["user", "unlock-dialog"]
+}

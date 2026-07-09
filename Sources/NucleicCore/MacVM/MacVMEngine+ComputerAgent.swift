@@ -153,6 +153,20 @@ extension MacVMEngine {
                 // `text` optionally names a non-default AX action (AXShowMenu, AXConfirm, …).
                 if let axAction = text, !axAction.isEmpty { fields["action"] = .string(axAction) }
                 let reply = try await client.request(op: "ax_action", fields: fields)
+                // Coordinate fallback (Linux Phase 2): an element with no semantic action comes back
+                // with `fallback:"click"` + a true global `frame` (window origin from the compositor
+                // helper + AT-SPI window-relative extents). Click its center via the host surface —
+                // the pixel path that's 1:1 with the screen — instead of dead-ending.
+                if reply["fallback"]?.stringValue == "click", let frame = reply["frame"]?.objectValue,
+                    let fx = frame["x"]?.intValue, let fy = frame["y"]?.intValue,
+                    let fw = frame["w"]?.intValue, let fh = frame["h"]?.intValue, fw > 0, fh > 0,
+                    hasComputerSurface(name)
+                {
+                    let cx = fx + fw / 2, cy = fy + fh / 2
+                    return await performSurfaceComputerAction(
+                        name: name, action: "left_click", x: cx, y: cy, text: nil,
+                        scrollDirection: nil, scrollAmount: nil, durationMs: nil)
+                }
                 var summary = "Performed \(text?.isEmpty == false ? text! : "AXPress") on \(ref)."
                 if let note = reply["note"]?.stringValue { summary += " Note: \(note)." }
                 return await withPostActionScreenshot(

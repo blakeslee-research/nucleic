@@ -91,6 +91,16 @@ EOF
 cat > /etc/dconf/db/local.d/00-nucleic <<EOF
 [org/gnome/desktop/interface]
 toolkit-accessibility=true
+# Pin integer display scale = 1 (no fractional scaling). This is the invariant that makes the
+# compositor's window coordinates (via the geometry helper) equal the virtio-gpu scanout pixels the
+# host captures and the USB pointer targets 1:1 — so ax_dump frames are directly clickable. The
+# 1920x1200 mode already defaults to scale 1; assert it so a config change can't silently break
+# coordinate alignment (docs/LINUX_VM_SEMANTIC_AGENT.md Phase 2).
+scaling-factor=uint32 1
+
+[org/gnome/mutter]
+# Do NOT enable 'scale-monitor-framebuffer' (fractional scaling) — keep logical == physical pixels.
+experimental-features=@as []
 
 [org/gnome/desktop/session]
 idle-delay=uint32 0
@@ -105,6 +115,9 @@ sleep-inactive-battery-type='nothing'
 
 [org/gnome/shell]
 welcome-dialog-last-shown-version='99.0'
+# Enable the Nucleic geometry helper extension (Phase 2) if it was baked in; harmless if absent.
+disable-user-extensions=false
+enabled-extensions=['nucleic-geometry@nucleic.xyz']
 EOF
 dconf update || log "WARN: dconf update failed"
 

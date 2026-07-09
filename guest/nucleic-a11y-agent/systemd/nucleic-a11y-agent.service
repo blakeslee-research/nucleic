@@ -1,6 +1,6 @@
 [Unit]
 Description=Nucleic Linux accessibility (AT-SPI) semantic agent — the ax_* control plane over vsock
-Documentation=https://github.com/ (docs/LINUX_VM_SEMANTIC_AGENT.md)
+# docs/LINUX_VM_SEMANTIC_AGENT.md
 # A systemd **user** service: it must live inside the graphical session so it can reach that session's
 # AT-SPI a11y bus (org.a11y.Bus → the a11y bus). Ordered after the GNOME session so the a11y bus and
 # apps are up. (The static-C `nucleic-linux-agent` stays a separate *system* service on port 2035 for
