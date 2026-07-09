@@ -181,7 +181,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .interface: [.general, .appearance, .notifications, .chats]
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines, .control]
-        case .connectivity: [.git, .orbital]
+        case .connectivity: [.git, .antimatter]
         }
     }
 }
