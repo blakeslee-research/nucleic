@@ -686,6 +686,38 @@ public final class AppStore: ConflictArbiter {
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
 
+    // MARK: - Ephemeral (out-of-project) chats
+
+    /// Reserved id for the single hidden pseudo-project that owns every ephemeral, out-of-project
+    /// chat. It has no DB row and never enters `projects`/`projectsByID`, so it can't leak into the
+    /// sidebar, project pickers, the dashboard, or peer/iOS sync — its sessions live only in the
+    /// popup Scratch window. Chats under it run the full agent (tools and all) in a disposable
+    /// per-session scratch dir instead of a project worktree; there's no branch, worktree, or ship.
+    public static let ephemeralProjectID = ProjectID(rawValue: "nucleic.ephemeral")
+
+    /// Base directory for per-session ephemeral scratch workspaces: `<support>/scratch` (a sibling
+    /// of the owned `sessions/` transcript tree). Each ephemeral chat gets its own git-init'd
+    /// subdirectory `<base>/<sessionID>` so concurrent scratch chats never collide.
+    var ephemeralScratchBase: URL {
+        transcriptsDir.deletingLastPathComponent().appendingPathComponent("scratch", isDirectory: true)
+    }
+
+    /// The in-memory record backing ephemeral chats. Never persisted and never added to
+    /// `projects`/`projectsByID`; `resolvedProject(_:)` is the only way to reach it. Non-control, so
+    /// its sessions run on the host with full tools and never gain autoship/orchestra.
+    var ephemeralProject: Project {
+        Project(
+            id: Self.ephemeralProjectID, name: "Scratch", rootPath: ephemeralScratchBase.path,
+            defaultBranch: GitRef("main"), defaultBackend: .claudeCode)
+    }
+
+    /// Ephemeral sessions the user has marked "Saved" (kept, project-less) rather than truly
+    /// ephemeral (discarded with their scratch dir when their window closes). Seeded at creation
+    /// from the `savedByDefault` setting; flipped by the in-window Ephemeral/Saved switch. Saved
+    /// chats already persist in the DB under the reserved id, so this set only governs the
+    /// discard-on-close decision — a truly-ephemeral chat is absent from it.
+    private var ephemeralPersistedSessions: Set<SessionID> = []
+
     /// On-disk cache of transcripts synced from other devices (full-transcript mesh sync), a
     /// sibling of the owned `sessions/` tree. Lets this Mac serve and instantly open a peer's
     /// *full* history rather than a 200-event tail. Lazily created from `transcriptsDir`;
