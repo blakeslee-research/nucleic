@@ -183,6 +183,9 @@ struct NucleicApp: App {
                     // leftover controlled repos under ~/.nucleic/control/.
                     await store.loadProjects()
                     await store.loadSessions()
+                    // Reclaim ephemeral scratch dirs left orphaned by a crash / unclean close — after
+                    // loadSessions has reconstructed every persisted scratch chat into a controller.
+                    store.sweepOrphanedScratchDirs()
                     // Reconcile any transfer a prior crash/quit left mid-flight (mesh P5): clear
                     // abandoned locks now; a tombstoned source's commit finishes when its peer
                     // reconnects (via `meshPeersChanged`).
