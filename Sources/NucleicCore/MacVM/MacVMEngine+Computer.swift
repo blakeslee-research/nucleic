@@ -39,6 +39,13 @@ extension MacVMEngine {
         ref: String? = nil, value: String? = nil,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
+        // Shortcut: open a well-known browser by short name (chrome/firefox/safari/edge). Launch is a
+        // shell op with no HID analogue, so it resolves the right per-OS app/binary and runs over the
+        // vsock exec channel regardless of which capture path this VM uses — a predictable way to get a
+        // browser on screen without the agent knowing install paths.
+        if action == "open_browser" {
+            return await performOpenBrowser(name: name, requested: text, durationMs: durationMs)
+        }
         if Self.axActions.contains(action) {
             // Linux: route to the in-guest **AT-SPI semantic agent** (docs/LINUX_VM_SEMANTIC_AGENT.md)
             // over its own vsock port. Same `ax_*` NDJSON wire as macOS, so the AX handler is reused; if
