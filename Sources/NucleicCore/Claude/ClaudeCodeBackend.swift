@@ -551,6 +551,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.allowLinuxVMComputer, macVMManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedLinuxVMComputerToolName)
             }
+            // Pre-allow the VM lifecycle tools so their ops reach our handler directly (no per-op
+            // prompt — they only manage the agent's own disposable VM). Exposed alongside the VM.
+            if (run.allowMacVMExec || run.allowMacVMComputer), macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedMacVMControlToolName)
+            }
+            if (run.allowLinuxVMExec || run.allowLinuxVMComputer), macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMControlToolName)
+            }
             // Pre-allow `linux_container` so lifecycle ops reach our handler directly (the sole gate).
             if run.allowAgentContainers, containerManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedLinuxContainerToolName)
