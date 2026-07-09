@@ -506,6 +506,8 @@ private struct MacVMSettingsTab: View {
     @State private var observingBaseVM = false
     /// Whether the "Advanced" power-user toggles under the service section are expanded.
     @State private var serviceAdvancedExpanded = false
+    /// Whether the (design-only) Linux "Packages…" panel is presented.
+    @State private var showingPackages = false
     /// Host paths of the user-picked `.app` bundles to bake into the base image's `/Applications`
     /// (Settings → "Included apps"). Loaded from / written back to `MacVMSettings.bundledAppPaths`.
     @State private var bundledApps: [String] = []
