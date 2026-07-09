@@ -1629,6 +1629,20 @@ public final class AppStore: ConflictArbiter {
             + "Remove manually with: container delete -f \(list)"
     }
 
+    /// Surface a warning when a session's guest VM survived teardown (archive/delete), so the user
+    /// knows a clone is still on disk. Best-effort — launch-time `reconcile` reclaims it as a backstop.
+    private func reportVMCleanupFailure(_ name: String) {
+        lastError = "Couldn't remove the virtual machine for this chat (\(name)). "
+            + "It'll be reclaimed the next time Nucleic launches."
+    }
+
+    /// Stop a running guest VM by name from the Control sidebar's Virtual Machines list. Frees its
+    /// host RAM now; the on-disk clone stays, so the chat transparently reboots it on its next turn.
+    /// No-op when the VM service isn't wired into this build.
+    public func stopControlVM(name: String) async {
+        await macVMManager?.stop(name: name)
+    }
+
     /// Remove Nucleic's shared primary control container once no live, non-archived session
     /// still needs it. Per-session `teardown` can't reach it (it derives a `nucleic-<short>`
     /// name), so this runs at the permanent session/project exits (archive, delete, project
@@ -4872,6 +4886,11 @@ public final class AppStore: ConflictArbiter {
             if let name = await containerManager?.teardown(id, waitForActive: false) {
                 reportSandboxCleanupFailures([name])
             }
+            // …and its guest VM(s): a macOS/Linux VM holds far more host RAM (and a big on-disk
+            // clone) than the container, so tear it down now rather than leaking it until launch.
+            if let vmName = await macVMManager?.teardown(id, waitForActive: false) {
+                reportVMCleanupFailure(vmName)
+            }
             await reapSharedControlContainerIfUnused()
         } else {
             // Unarchiving: if the cleanup sweep reclaimed this chat's worktree while it was
@@ -4941,6 +4960,10 @@ public final class AppStore: ConflictArbiter {
         }
         if let name = await containerManager?.teardown(id, waitForActive: false) {
             reportSandboxCleanupFailures([name])
+        }
+        // Delete is permanent — remove the chat's guest VM(s) and their on-disk clones too.
+        if let vmName = await macVMManager?.teardown(id, waitForActive: false) {
+            reportVMCleanupFailure(vmName)
         }
         observers[id]?.cancel()
         observers[id] = nil

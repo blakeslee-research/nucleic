@@ -21,7 +21,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     static let fbHeight = 1200
 
     private struct Entry {
-        let window: NSWindow
+        let window: KeyableWindow
         let view: VZVirtualMachineView
         /// Host-tracked pointer position in guest space (top-left origin), since we synthesize moves.
         var cursor: CGPoint
@@ -37,17 +37,24 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         let frame = NSRect(x: 0, y: 0, width: Self.fbWidth, height: Self.fbHeight)
         let view = VZVirtualMachineView(frame: frame)
         view.virtualMachine = vm
-        view.capturesSystemKeys = true
+        // Off-screen (agent-driven) the view must NEVER capture the user's physical keyboard: the agent
+        // injects HID by handing synthesized events straight to the view's responder (`postStroke` /
+        // `postMouse`), which needs neither a key window nor system-key capture. `capturesSystemKeys` is
+        // turned on ONLY while the window is deliberately on-screen for the diagnostic monitor /
+        // operator-assist hand-off, where the user IS driving the guest (see `setWindowOnScreen`).
+        view.capturesSystemKeys = false
         // Scale with the window so the diagnostic monitor can present at a smaller size (the view
         // letterboxes the guest to fit); off-screen it stays at native 1920×1200 for capture/HID.
         view.autoresizingMask = [.width, .height]
 
         // Off-screen host window: ordered-in (so the view's Metal layer renders) but positioned far
-        // off any display, and not made key by default (so it never steals focus). It CAN become key
-        // on demand (`KeyableWindow` overrides `canBecomeKey`) — the base-build bootstrap needs that,
-        // because VZVirtualMachineView only forwards keyboard to the guest from a key window, and a
-        // plain `.borderless` window can never become key. If a future macOS ever refuses to render an
-        // off-screen window, host this view in the VM monitor instead.
+        // off any display. It must never become key while off-screen — a `VZVirtualMachineView` in a key
+        // window routes the user's real keyboard (system keys included) into the guest, so an off-screen
+        // window winning key focus on app activation is exactly what would "capture" the user's typing.
+        // `KeyableWindow.isKeyable` stays `false` here (so `canBecomeKey` is `false`); it's flipped on
+        // only when the window is brought on-screen for the diagnostic monitor / operator-assist
+        // hand-off, the sole cases where the user should type into the guest. If a future macOS ever
+        // refuses to render an off-screen window, host this view in the VM monitor instead.
         let window = KeyableWindow(
             contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = view
@@ -69,35 +76,60 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     }
 
     func setObserverVisible(name: String, visible: Bool) async {
-        setWindowOnScreen(name, visible: visible, title: "Nucleic base VM — diagnostic monitor")
+        // The base-build diagnostic monitor is an explicit, operator-driven hand-off (watch — and, if
+        // needed, click into — a misbehaving base build), so it opts into user control.
+        setWindowOnScreen(
+            name, visible: visible, title: "Nucleic base VM — diagnostic monitor", interactive: true)
     }
 
     func presentOperatorAssist(name: String, visible: Bool) async {
         // Same on-screen mechanism as the diagnostic monitor, but titled for the user-facing hand-off
         // (`mac_vm_request_operator`): the user drives the guest by hand to clear a captcha / login.
-        setWindowOnScreen(name, visible: visible, title: "macOS VM — you're driving (agent needs help)")
+        setWindowOnScreen(
+            name, visible: visible, title: "macOS VM — you're driving (agent needs help)",
+            interactive: true)
     }
 
     /// Bring the surface's live `VZVirtualMachineView` on-screen in a titled window (or send it back
-    /// off-screen). Shared by the diagnostic monitor and the operator-assist viewer — both just need
-    /// the normally-invisible HID window to become a real, clickable, key window.
-    private func setWindowOnScreen(_ name: String, visible: Bool, title: String) {
+    /// off-screen). Shared by the base-build diagnostic monitor and the operator-assist viewer.
+    ///
+    /// `interactive` is the ONLY thing that ever hands the guest's keyboard/mouse to the user, and it's
+    /// deliberately decoupled from mere visibility: showing the window never grants control on its own.
+    /// The agent-driven default (off-screen) AND any non-interactive on-screen use keep the window
+    /// unkeyable with system-key capture off, so the user can't type or click into the VM — only the
+    /// two explicit, user-consented hand-offs (`setObserverVisible`, `presentOperatorAssist`) pass
+    /// `interactive: true`. The agent's synthesized HID goes straight to the view's responder and is
+    /// unaffected by any of this.
+    private func setWindowOnScreen(
+        _ name: String, visible: Bool, title: String, interactive: Bool = false
+    ) {
         guard let e = entries[name] else { return }
         let w = e.window
         if visible {
-            // Give the (normally off-screen, borderless) HID window real chrome and bring it on-screen
-            // so the user can watch — and click into — the guest. The VM view scales to fit
-            // (autoresizing), so a 1280×800 window shows the whole 1920×1200 guest.
+            // Give the (normally off-screen, borderless) HID window real chrome and bring it on-screen.
+            // The VM view scales to fit (autoresizing), so a 1280×800 window shows the whole 1920×1200
+            // guest. Hand the user the keyboard/mouse ONLY for an explicit `interactive` hand-off —
+            // where they're deliberately driving the guest; a non-interactive show stays observe-only
+            // (unkeyable, no system-key capture), so the guest still can't take the user's input.
+            e.view.capturesSystemKeys = interactive
+            w.isKeyable = interactive
             w.styleMask = [.titled, .closable, .resizable, .miniaturizable]
             w.title = title
             w.setContentSize(NSSize(width: 1280, height: 800))
             w.center()
-            w.makeFirstResponder(e.view)
-            w.orderFrontRegardless()
+            if interactive {
+                w.makeKeyAndOrderFront(nil)
+                w.makeFirstResponder(e.view)
+            } else {
+                w.orderFrontRegardless()
+            }
             NSApp.activate(ignoringOtherApps: true)
         } else {
-            // Back to the invisible, native-size, borderless HID/capture window.
+            // Back to the invisible, native-size, borderless HID/capture window — and lock it back down
+            // so it can never again become key or capture the user's keyboard while the agent drives.
             if w.isKeyWindow { w.resignKey() }
+            w.isKeyable = false
+            e.view.capturesSystemKeys = false
             w.orderOut(nil)
             w.styleMask = [.borderless]
             w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
@@ -299,12 +331,19 @@ extension NSEvent.EventType {
     fileprivate var isMouseDown: Bool { self == .leftMouseDown || self == .rightMouseDown }
 }
 
-/// A borderless window that can still become key/main on demand. Background input delivery doesn't
-/// need it (keystrokes go straight to the view's responder), but the opt-in diagnostic monitor does:
-/// when shown, the user can click into the window and drive the guest by hand, which requires it to be
-/// able to take key. Plain `.borderless` windows return `false` for both.
+/// A borderless window whose ability to become key/main is opt-in via ``isKeyable``, defaulting to
+/// `false`. This matters for input isolation: a `VZVirtualMachineView` in a key window routes the
+/// host's real keyboard into the guest, so the normally off-screen, agent-driven HID window must NOT be
+/// able to take key — otherwise it can win key focus on app activation and silently "capture" the
+/// user's typing. Background agent input needs no key window (keystrokes go straight to the view's
+/// responder). Only when the window is deliberately brought on-screen for the diagnostic monitor /
+/// operator-assist hand-off — where the user drives the guest by hand — is ``isKeyable`` flipped `true`
+/// so it can take key. Plain `.borderless` windows return `false` for both unconditionally.
 private final class KeyableWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    /// When `true`, the window may become key/main (on-screen, user-driven). `false` off-screen so the
+    /// guest can never capture the user's keyboard while the agent has exclusive control.
+    var isKeyable = false
+    override var canBecomeKey: Bool { isKeyable }
+    override var canBecomeMain: Bool { isKeyable }
 }
 #endif

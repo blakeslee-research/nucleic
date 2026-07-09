@@ -1590,6 +1590,8 @@ private struct ControlSettingsTab: View {
     private var controlMemoryGiB = ContainerServiceSettings.recommendedControlContainerMemoryGiB()
     @AppStorage(ContainerServiceSettings.controlAuthModeKey)
     private var authMode = ControlAuthMode.oauth.rawValue
+    @AppStorage(ContainerServiceSettings.codexControlAuthModeKey)
+    private var codexAuthMode = ControlAuthMode.oauth.rawValue
     @AppStorage(ContainerServiceSettings.splitControlContainersByBackendKey)
     private var splitContainersByBackend = false
     @AppStorage(ContainerServiceSettings.vsockControlPlaneEnabledKey)
@@ -1602,6 +1604,9 @@ private struct ControlSettingsTab: View {
     @State private var apiKeyDraft = ""
     /// Whether a key is currently in the Keychain, for the "Key saved" / Clear affordances.
     @State private var keySaved = ControlAPIKeyStore.hasKey
+    /// Codex API-key draft + saved-state, siblings of the Claude ones above.
+    @State private var codexAPIKeyDraft = ""
+    @State private var codexKeySaved = CodexControlAPIKeyStore.hasKey
 
     /// True while a force-recreation is in flight, to disable the button and show progress.
     @State private var recreating = false
@@ -1682,6 +1687,36 @@ private struct ControlSettingsTab: View {
                                 .foregroundStyle(.green).font(.caption)
                         }
                     }
+                }
+
+                Picker("Authenticate Codex with", selection: $codexAuthMode) {
+                    Text("ChatGPT subscription (OAuth)").tag(ControlAuthMode.oauth.rawValue)
+                    Text("OpenAI API key").tag(ControlAuthMode.apiKey.rawValue)
+                }
+                .disabled(!containerServiceEnabled)
+
+                if codexAuthMode == ControlAuthMode.apiKey.rawValue {
+                    SecureField("sk-…", text: $codexAPIKeyDraft)
+                        .disabled(!containerServiceEnabled)
+                    HStack(spacing: 10) {
+                        Button("Save Key") {
+                            if CodexControlAPIKeyStore.save(codexAPIKeyDraft) { codexKeySaved = CodexControlAPIKeyStore.hasKey }
+                            codexAPIKeyDraft = ""
+                        }
+                        .disabled(!containerServiceEnabled
+                                  || codexAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if codexKeySaved {
+                            Button("Clear", role: .destructive) {
+                                CodexControlAPIKeyStore.clear()
+                                codexKeySaved = false
+                            }
+                            Label("Key saved", systemImage: "checkmark.seal.fill")
+                                .foregroundStyle(.green).font(.caption)
+                        }
+                    }
+                } else {
+                    Text("Reused from your host `~/.codex` login and kept in sync after each turn, so host and container no longer revoke each other's refresh token.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
 
