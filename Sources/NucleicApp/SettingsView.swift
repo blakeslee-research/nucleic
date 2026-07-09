@@ -1597,8 +1597,6 @@ private struct ControlSettingsTab: View {
     private var codexAuthMode = ControlAuthMode.oauth.rawValue
     @AppStorage(ContainerServiceSettings.splitControlContainersByBackendKey)
     private var splitContainersByBackend = false
-    @AppStorage(ContainerServiceSettings.vsockControlPlaneEnabledKey)
-    private var vsockControlPlane = true  // default-on as of sandbox image v4 (ships control-bridge.js)
     @AppStorage(ContainerServiceSettings.memoryManagementKey)
     private var memoryManagement = MemoryManagementLevel.conservative.rawValue
     @AppStorage(ContainerServiceSettings.commandTracingEnabledKey)
