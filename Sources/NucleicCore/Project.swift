@@ -758,20 +758,26 @@ public enum MacVMSettings {
     /// set and complete, the engine clones it directly and skips the download+build path.
     public static let linuxBasePrebuiltPathKey = "nucleic.linuxvm.basePrebuiltPath"
 
-    /// Pinned Ubuntu arm64 defaults (25.10 "questing"). Cloud-image kernel + initrd (self-consistent
-    /// with the rootfs's kernel modules) and the cloud root filesystem tarball. Pinned to 25.10 because
-    /// it ships **GNOME 49 / Mutter**, the Wayland compositor the semantic (accessibility) agent targets
-    /// — its geometry work is version-coupled to Mutter internals, so this pin is deliberate and a
-    /// GNOME bump is a scoped port (docs/LINUX_VM_SEMANTIC_AGENT.md §3, §Phase 3).
+    /// Pinned Ubuntu arm64 defaults (**26.04 LTS "resolute"**). Cloud-image kernel + initrd
+    /// (self-consistent with the rootfs's kernel modules) and the cloud root filesystem tarball. The
+    /// latest LTS: long support window, and it ships **GNOME 50 / Mutter** on Wayland — the compositor
+    /// the semantic (accessibility) agent targets (docs/LINUX_VM_SEMANTIC_AGENT.md §3, §Phase 3). A
+    /// GNOME bump is a deliberate, scoped port.
+    ///
+    /// Kernel note: modern Ubuntu arm64 `vmlinuz` is an **EFI-zboot** self-decompressing PE (zstd
+    /// payload), which `VZLinuxBootLoader` cannot boot — it needs a raw arm64 `Image`. The artifact
+    /// pipeline unwraps zboot host-side (``MacVMEngine.prepareBootableKernel``). To skip that (e.g. to
+    /// avoid the host `zstd` dependency), override ``linuxKernelURLKey`` with a **pre-unwrapped** raw
+    /// Image — see `scripts/publish-linux-vm-kernel.sh` for producing/publishing one.
     public static let defaultLinuxKernelURL =
-        "https://cloud-images.ubuntu.com/releases/questing/release/unpacked/"
-        + "ubuntu-25.10-server-cloudimg-arm64-vmlinuz-generic"
+        "https://cloud-images.ubuntu.com/releases/resolute/release/unpacked/"
+        + "ubuntu-26.04-server-cloudimg-arm64-vmlinuz-generic"
     public static let defaultLinuxInitrdURL =
-        "https://cloud-images.ubuntu.com/releases/questing/release/unpacked/"
-        + "ubuntu-25.10-server-cloudimg-arm64-initrd-generic"
+        "https://cloud-images.ubuntu.com/releases/resolute/release/unpacked/"
+        + "ubuntu-26.04-server-cloudimg-arm64-initrd-generic"
     public static let defaultLinuxRootfsURL =
-        "https://cloud-images.ubuntu.com/releases/questing/release/"
-        + "ubuntu-25.10-server-cloudimg-arm64-root.tar.xz"
+        "https://cloud-images.ubuntu.com/releases/resolute/release/"
+        + "ubuntu-26.04-server-cloudimg-arm64-root.tar.xz"
 
     /// Whether the Linux-VM service is enabled app-wide.
     public static var linuxServiceEnabled: Bool { defaults.bool(forKey: linuxServiceEnabledKey) }
