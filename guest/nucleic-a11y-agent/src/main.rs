@@ -212,7 +212,7 @@ impl DumpState {
             }
 
             if has_component {
-                if let Some(frame) = read_frame(&self.conn, dest, path).await {
+                if let Some(frame) = read_frame(&self.conn, dest, path, self.origin).await {
                     node.insert("frame".into(), frame);
                 }
             }
