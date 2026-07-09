@@ -144,7 +144,12 @@ extension MacVMEngine {
             guard let app = text, !app.isEmpty else {
                 return (nil, "launch_app requires an app name in `text`.")
             }
-            _ = try? await run(name: name, command: Self.launchAppCommand(app), workdir: nil)
+            // macOS launches an `.app` by name via `open -a`; the Linux desktop has no `open`, so run
+            // the named binary in the guest's GUI session instead (see `linuxLaunchBinaryCommand`).
+            let launch = (live[name]?.os == .linux)
+                ? Self.linuxLaunchBinaryCommand(candidates: [app])
+                : Self.launchAppCommand(app)
+            _ = try? await run(name: name, command: launch, workdir: nil)
 
         case "cursor_position":
             let pos = await surfaceCursor(name: name)
