@@ -87,6 +87,9 @@ public enum ConversationExport {
             return "\(seq) _usage in=\(usage.inputTokens ?? 0) out=\(usage.outputTokens ?? 0)_\n\n"
         case .rateLimit(let rl):
             return "\(seq) _rate limit \(rl.rateLimitType ?? "?") \(rl.status ?? "")_\n\n"
+        case .codexUsage(let usage):
+            let peak = usage.peakUtilization.map { "\(Int($0.rounded()))%" } ?? "?"
+            return "\(seq) _codex usage peak \(peak)_\n\n"
         case .turnCompleted:
             return "\(seq) _— turn completed —_\n\n"
         case .runFinished(let finished):

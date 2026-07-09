@@ -62,8 +62,15 @@ public final class CodexAppServerDecoder {
             // Advisory streaming/structural notifications; authoritative content lands on
             // `item/completed`, so these are intentional no-ops.
             return []
+        case "account/rateLimits/updated":
+            // The account's rolling subscription limits (5-hour + weekly). Carried as `.codexUsage`
+            // telemetry — hidden from the transcript, but folded into the dashboard/settings quota
+            // cards via `AppStore.codexUsage`. Drop if the snapshot is empty/unparseable so it's
+            // never a `.raw` transcript line.
+            guard let usage = CodexUsage.fromRateLimitsNotification(params, now: Date()) else { return [] }
+            return [Decoded(nativeType: method, kind: .codexUsage(usage))]
         case "thread/status/changed", "mcpServer/startupStatus/updated",
-            "account/rateLimits/updated", "remoteControl/status/changed":
+            "remoteControl/status/changed":
             // Benign server lifecycle chatter observed in live captures (codex 0.141.0) — drop
             // rather than surface as `.raw` so the transcript isn't littered with infra status.
             return []

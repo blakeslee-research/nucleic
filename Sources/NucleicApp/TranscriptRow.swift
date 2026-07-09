@@ -407,6 +407,9 @@ struct TranscriptRow: View, Equatable {
             label("chart.bar", usageText(usage), .secondary)
         case .rateLimit(let rl):
             label("hourglass", "Rate limit: \(rl.rateLimitType ?? "?") \(rl.status ?? "")", .secondary)
+        case .codexUsage(let usage):
+            let peak = usage.peakUtilization.map { "\(Int($0.rounded()))%" } ?? "—"
+            label("gauge.with.dots.needle.67percent", "Codex usage: \(peak)", .secondary)
         case .turnCompleted:
             label("circle.dotted", "Turn completed", .secondary)
         case .runFinished(let finished):

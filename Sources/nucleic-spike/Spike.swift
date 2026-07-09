@@ -193,6 +193,9 @@ struct Spike {
         case .rateLimit(let rl):
             let resets = rl.resetsAt.map { " resets=\($0)" } ?? ""
             print("\(prefix) ⏳ rate-limit \(rl.rateLimitType ?? "?") status=\(rl.status ?? "?")\(resets)")
+        case .codexUsage(let usage):
+            let peak = usage.peakUtilization.map { String(format: "%.0f%%", $0) } ?? "?"
+            print("\(prefix) 📈 codex-usage peak=\(peak)")
         case .turnCompleted:
             print("\(prefix) ── turn completed")
         case .runFinished(let finished):

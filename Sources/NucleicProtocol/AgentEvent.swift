@@ -54,6 +54,11 @@ extension AgentEvent {
         case approvalResolved(ApprovalResolved)
         case usage(Usage)
         case rateLimit(RateLimit)
+        /// A Codex (ChatGPT-subscription) rate-limit snapshot pushed out of band during a turn
+        /// (`account/rateLimits/updated`) — the two rolling windows the quota cards render. The
+        /// Codex analog of `rateLimit`; carried as telemetry (hidden from the transcript, folded
+        /// into `AppStore.codexUsage`).
+        case codexUsage(CodexUsage)
         case turnCompleted(TurnCompleted)
         case runFinished(RunFinished)
         case error(AgentError)
@@ -81,6 +86,7 @@ extension AgentEvent {
             case .approvalResolved: "approvalResolved"
             case .usage: "usage"
             case .rateLimit: "rateLimit"
+            case .codexUsage: "codexUsage"
             case .turnCompleted: "turnCompleted"
             case .runFinished: "runFinished"
             case .error: "error"
@@ -442,6 +448,7 @@ extension AgentEvent.Kind: Codable {
         case "approvalResolved": self = .approvalResolved(try ApprovalResolved(from: decoder))
         case "usage": self = .usage(try Usage(from: decoder))
         case "rateLimit": self = .rateLimit(try RateLimit(from: decoder))
+        case "codexUsage": self = .codexUsage(try CodexUsage(from: decoder))
         case "turnCompleted": self = .turnCompleted(try TurnCompleted(from: decoder))
         case "runFinished": self = .runFinished(try RunFinished(from: decoder))
         case "error": self = .error(try AgentError(from: decoder))
@@ -470,6 +477,7 @@ extension AgentEvent.Kind: Codable {
         case .approvalResolved(let p): try p.encode(to: encoder)
         case .usage(let p): try p.encode(to: encoder)
         case .rateLimit(let p): try p.encode(to: encoder)
+        case .codexUsage(let p): try p.encode(to: encoder)
         case .turnCompleted(let p): try p.encode(to: encoder)
         case .runFinished(let p): try p.encode(to: encoder)
         case .error(let p): try p.encode(to: encoder)

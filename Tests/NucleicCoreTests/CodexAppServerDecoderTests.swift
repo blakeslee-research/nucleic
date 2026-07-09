@@ -210,6 +210,31 @@ import Testing
         #expect(tc.stopReason == "completed")
     }
 
+    @Test func rateLimitsNotificationBecomesCodexUsage() {
+        let decoder = CodexAppServerDecoder()
+        let out = decoder.decode(
+            method: "account/rateLimits/updated",
+            params: ["rateLimits": [
+                "primary": ["usedPercent": 42.5, "windowMinutes": 300, "resetsInSeconds": 3600],
+                "secondary": ["usedPercent": 12, "windowMinutes": 10080]]])
+        #expect(tags(out) == ["codexUsage"])
+        guard case .codexUsage(let usage) = out.first?.kind else { Issue.record("not codexUsage"); return }
+        #expect(usage.primary?.utilization == 42.5)
+        #expect(usage.primary?.windowMinutes == 300)
+        #expect(usage.primary?.resetsAt != nil)  // computed from resetsInSeconds
+        #expect(usage.secondary?.utilization == 12)
+        #expect(usage.secondary?.resetsAt == nil)  // no resetsInSeconds reported
+        #expect(usage.peakUtilization == 42.5)
+    }
+
+    @Test func emptyRateLimitsNotificationIsDropped() {
+        // A snapshot with no readable window is dropped rather than surfaced as a `.raw` line —
+        // so a malformed push never displaces a good snapshot already on the card.
+        let decoder = CodexAppServerDecoder()
+        #expect(decoder.decode(method: "account/rateLimits/updated", params: ["rateLimits": [:]]).isEmpty)
+        #expect(decoder.decode(method: "account/rateLimits/updated", params: [:]).isEmpty)
+    }
+
     @Test func unknownNotificationPassesThroughAsRaw() {
         let decoder = CodexAppServerDecoder()
         let out = decoder.decode(method: "thread/somethingNew", params: ["a": 1])

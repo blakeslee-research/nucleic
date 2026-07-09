@@ -1910,10 +1910,10 @@ private struct AgentsSettingsTab: View {
 }
 
 /// Usage: the subscription-limit gauges from the home dashboard, gathered into Settings so
-/// they're checkable without leaving the panel. Claude is live — the same `QuotaCard` the home
-/// view shows, reading `AppStore.subscriptionUsage`. Codex is a placeholder (`CodexUsageCard`)
-/// until its usage backend is wired up. Not a `Form`: the pane shows the dashboard cards
-/// verbatim so the two views stay identical.
+/// they're checkable without leaving the panel. Both are the same cards the home view shows:
+/// `QuotaCard` reads `AppStore.subscriptionUsage` (Claude) and `CodexUsageCard` reads
+/// `AppStore.codexUsage` (Codex), each falling back to its own placeholder before data lands.
+/// Not a `Form`: the pane shows the dashboard cards verbatim so the two views stay identical.
 private struct UsageSettingsTab: View {
     var body: some View {
         ScrollView {

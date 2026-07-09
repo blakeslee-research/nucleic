@@ -143,25 +143,32 @@ public struct DashboardSnapshot: Sendable, Codable, Equatable {
     /// Account-wide subscription usage for the phone's quota gauges (nil when the host
     /// can't fetch it — logged out, API-key auth, or a host that predates the field).
     public let usage: WireSubscriptionUsage?
+    /// Codex (ChatGPT-subscription) usage for the phone's Codex quota gauge — the two rolling
+    /// windows the host's `AppStore.codexUsage` holds. `CodexUsage` is already wire-safe, so it
+    /// rides directly (no separate projection). Nil until a Codex turn reports one, or from a
+    /// host that predates the field.
+    public let codexUsage: CodexUsage?
     /// Provider status feeds for the phone's status pill (empty before the host's first
     /// poll, or from a host that predates the field).
     public let statusFeeds: [WireStatusFeed]
 
     public init(
         counts: DashboardCounts, activity: [ActivityDay], projects: [WireProject],
-        todos: [WireTodo], usage: WireSubscriptionUsage? = nil, statusFeeds: [WireStatusFeed] = []
+        todos: [WireTodo], usage: WireSubscriptionUsage? = nil, codexUsage: CodexUsage? = nil,
+        statusFeeds: [WireStatusFeed] = []
     ) {
         self.counts = counts
         self.activity = activity
         self.projects = projects
         self.todos = todos
         self.usage = usage
+        self.codexUsage = codexUsage
         self.statusFeeds = statusFeeds
     }
     public static let empty = DashboardSnapshot(counts: .empty, activity: [], projects: [], todos: [])
 
     private enum CodingKeys: String, CodingKey {
-        case counts, activity, projects, todos, usage, statusFeeds
+        case counts, activity, projects, todos, usage, codexUsage, statusFeeds
     }
 
     public init(from decoder: Decoder) throws {
@@ -172,6 +179,7 @@ public struct DashboardSnapshot: Sendable, Codable, Equatable {
         self.todos = try c.decode([WireTodo].self, forKey: .todos)
         // Tolerate dashboards from a host that predates usage/status projection.
         self.usage = try c.decodeIfPresent(WireSubscriptionUsage.self, forKey: .usage)
+        self.codexUsage = try c.decodeIfPresent(CodexUsage.self, forKey: .codexUsage)
         self.statusFeeds = try c.decodeIfPresent([WireStatusFeed].self, forKey: .statusFeeds) ?? []
     }
 }

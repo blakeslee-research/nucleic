@@ -1,6 +1,7 @@
 import SwiftUI
 import Foundation
 import NucleicCore
+import NucleicProtocol
 
 /// The home dashboard shown when no chat is selected: a greeting, rollup stats,
 /// and a GitHub-style activity grid of usage over the last several weeks.
@@ -100,9 +101,7 @@ struct HomeView: View {
             : AnyLayout(HStackLayout(alignment: .top, spacing: 28))
         return layout {
             activityColumn(frozenDays: frozenDays)
-            // Only mirror the activity height side-by-side; stacked, the card sizes
-            // to its own content at full width.
-            QuotaCard(matchHeight: stacked ? 0 : activityHeight)
+            usageColumn(stacked: stacked)
                 .frame(maxWidth: .infinity, alignment: .top)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -111,6 +110,21 @@ struct HomeView: View {
                 .onAppear { dashboardWidth = proxy.size.width }
                 .onChange(of: proxy.size.width) { _, width in dashboardWidth = width }
         })
+    }
+
+    /// The usage column beside the activity chart: the Claude quota card, plus the Codex card
+    /// stacked beneath once a Codex chat has reported usage (hidden for Claude-only users so the
+    /// dashboard stays uncluttered). The height-match to the activity chart applies only to a
+    /// lone Claude card shown side-by-side; when the Codex card joins, both size to their content.
+    @ViewBuilder
+    private func usageColumn(stacked: Bool) -> some View {
+        let hasCodex = store.codexUsage != nil
+        VStack(spacing: 16) {
+            QuotaCard(matchHeight: (stacked || hasCodex) ? 0 : activityHeight)
+            if hasCodex {
+                CodexUsageCard()
+            }
+        }
     }
 
     private func activityColumn(frozenDays: Set<Date>) -> some View {

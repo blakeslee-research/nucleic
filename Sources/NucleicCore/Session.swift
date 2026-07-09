@@ -26,7 +26,7 @@ extension SessionStatus {
             }
         case .error(let err):
             return err.recoverable ? current : .error
-        case .usage, .rateLimit, .note:
+        case .usage, .rateLimit, .codexUsage, .note:
             // Pure telemetry / injected log lines — never change the lifecycle state.
             return current
         case .userText:

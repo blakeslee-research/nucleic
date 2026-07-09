@@ -263,7 +263,7 @@ final class IncrementalTranscriptProjection {
                 if seenToolItem.insert(c.toolCallID).inserted { creations[r] = .tool }
             case .toolResult(let result):
                 spans[result.toolCallID]?.resultSeen = true
-            case .toolCallInputDelta, .fileChange, .approvalResolved:
+            case .toolCallInputDelta, .fileChange, .approvalResolved, .codexUsage:
                 break  // refs (if any) tracked above; creates nothing
             case .turnCompleted, .runFinished:
                 creations[r] = .separator
