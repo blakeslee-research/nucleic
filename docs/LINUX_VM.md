@@ -64,11 +64,14 @@ ship in `MacVMSettings`, so it builds with zero configuration — the latest LTS
 
 1. **Bootstrap boot** — the kernel + a tiny **busybox initramfs** (`guest/linux-base/bootstrap/init`,
    built by `scripts/build-linux-bootstrap.sh`) boot with the empty root disk attached and the
-   provisioning payload (rootfs tarball, the agent binary, provisioning script + systemd units) shared
-   in over virtiofs. `/init` formats `/dev/vda`, unpacks the rootfs, installs the agent + a first-boot
-   unit + fstab + DHCP, and powers off.
+   provisioning payload (rootfs tarball, the agent binary, provisioning script + systemd units) handed
+   in as a **raw tar on a second virtio-blk disk** (`/dev/vdb`). `/init` auto-detects the two disks (the
+   payload disk carries a `ustar` magic; the other is root), `tar -x`'s the payload, formats the root
+   disk, unpacks the rootfs, installs the agent + a first-boot unit + fstab + DHCP, and powers off. (The
+   payload rides a block device, not virtiofs, because modern Ubuntu kernels ship `virtiofs` as a module
+   that isn't present in the busybox initramfs; `virtio_blk` is built-in.)
 2. **Provision boot** — the installed rootfs boots; `nucleic-firstboot.service` runs
-   `provision-linux-guest.sh` once: `apt` installs a **GNOME 49 Wayland session** (`gnome-shell` /
+   `provision-linux-guest.sh` once: `apt` installs a **GNOME Wayland session** (`gnome-shell` /
    Mutter + `gdm3` auto-login + GTK4 apps) so the surface has a live screen, turns the **AT-SPI
    accessibility bus on** system-wide (`toolkit-accessibility`, the semantic agent's precondition), and
    installs the dev toolchain (build tools, git, node, python + the AT-SPI GI bindings). It writes
