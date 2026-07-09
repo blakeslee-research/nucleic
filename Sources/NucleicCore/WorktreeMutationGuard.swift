@@ -60,16 +60,20 @@ public enum WorktreeMutationGuard {
         case "patch":
             return "patch"
         case "tee":
-            if let target = firstNonEphemeral(ShellLexer.positionals(tokens, valueFlags: [])) {
+            // `positionals` on the arguments only (drop the command word) — its non-flag operands
+            // are the files tee writes; `-a` (append) takes no value.
+            let args = Array(tokens.dropFirst())
+            if let target = firstNonEphemeral(ShellLexer.positionals(args, valueFlags: [])) {
                 return "tee \(target)"
             }
         case "dd":
-            if let of = ShellLexer.tokenize(segment).first(where: { $0.hasPrefix("of=") }) {
+            if let of = tokens.first(where: { $0.hasPrefix("of=") }) {
                 let target = String(of.dropFirst(3))
                 if !isEphemeral(target) { return "dd \(of)" }
             }
         case "truncate":
-            if let target = firstNonEphemeral(ShellLexer.positionals(tokens, valueFlags: ["-s", "--size"])) {
+            let args = Array(tokens.dropFirst())
+            if let target = firstNonEphemeral(ShellLexer.positionals(args, valueFlags: ["-s", "--size"])) {
                 return "truncate \(target)"
             }
         default:
