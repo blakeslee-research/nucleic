@@ -242,7 +242,7 @@ struct SidebarControlPanel: View {
         section("Virtual Machines") {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(vms) { vm in
-                    MacVMRow(vm: vm, onObserve: { observe(vm) })
+                    MacVMRow(vm: vm, onObserve: { observe(vm) }, onStop: { stop(vm) })
                 }
             }
             .padding(.vertical, 4)
@@ -255,6 +255,15 @@ struct SidebarControlPanel: View {
         guard let sessionID = vm.sessionID else { return }
         store.openSessionID = sessionID
         panels.revealVMMonitor()
+    }
+
+    /// Stop this VM now to free its host RAM. The on-disk clone stays, so its chat reboots it on the
+    /// next turn. Refresh the snapshot right after so the row drops out once the guest is down.
+    private func stop(_ vm: ControlVMEntry) {
+        Task {
+            await store.stopControlVM(name: vm.name)
+            snapshot = await store.controlSnapshot()
+        }
     }
 
     // MARK: - Autoship
@@ -568,6 +577,7 @@ private struct MacVMRow: View {
     @Environment(\.appPalette) private var palette
     let vm: ControlVMEntry
     let onObserve: () -> Void
+    let onStop: () -> Void
 
     /// The row's subtext: the guest OS ("macOS"/"Linux"), with the boot status folded in while the
     /// guest is still coming up so that state isn't lost when the dot alone carries it.
@@ -591,6 +601,9 @@ private struct MacVMRow: View {
                         .buttonStyle(.borderless).font(.caption).controlSize(.small)
                         .help("Open this VM's chat and watch its screen in a live monitor")
                 }
+                Button("Stop", systemImage: "stop.circle") { onStop() }
+                    .buttonStyle(.borderless).font(.caption).controlSize(.small)
+                    .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
             }
             // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
             if let usage = vm.usage {

@@ -503,13 +503,31 @@ public actor SessionController {
         // Keychain login into the dir itself (claude uses CLAUDE_CONFIG_DIR). Codex/Grok store auth
         // as plain files under `$HOME/.codex` / `$HOME/.grok`, so seed those subdirs from the host's
         // — simpler than Claude (no Keychain). API-key users are covered by the env forwarding below.
+        // Codex ChatGPT auth is a rotating OAuth refresh token shared with the host; the API-key
+        // escape hatch forwards a static `OPENAI_API_KEY` (below) and deliberately keeps that shared
+        // token OUT of the container so host and container can't revoke each other's rotation.
+        let codexAPIKey: String? = Self.codexControlUsesAPIKey ? CodexControlAPIKeyStore.load() : nil
         switch session.backend {
         case .claudeCode:
             if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost) }
             Self.exportLoginCredentials(into: writableHost)
             Self.ensureClaudeConfigFile(into: writableHost)
         case .codex, .codexExec:
-            Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs"], into: writableHost)
+            let containerAuth = (writableHost as NSString).appendingPathComponent(".codex/auth.json")
+            if codexAPIKey != nil {
+                // API-key auth: seed the rest of `~/.codex` (config, skills…) but never the OAuth
+                // login, and drop any `auth.json` a prior OAuth turn left behind — else `codex` would
+                // prefer the (rotating, revocable) ChatGPT token over the static key.
+                Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs", "auth.json"], into: writableHost)
+                try? FileManager.default.removeItem(atPath: containerAuth)
+            } else {
+                Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs"], into: writableHost)
+                // Push the freshest host login into the container before it runs — the host may have
+                // rotated the refresh token since this session was first seeded; the post-turn
+                // `syncCodexLoginBack()` writes any in-container rotation back. (LOGIN SYNC.)
+                let hostAuth = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
+                CodexAuthFile.copyIfNewer(from: hostAuth, to: containerAuth)
+            }
         case .grok:
             Self.seedAgentHome(hostDir: ".grok", skipping: [], into: writableHost)
         }
@@ -532,6 +550,13 @@ public actor SessionController {
             if let value = ProcessInfo.processInfo.environment[key], !Self.isBlankAPIKey(value) {
                 env[key] = value
             }
+        }
+        // Codex API-key auth mode: the stored key overrides whatever env forwarding found, and is why
+        // the seeding above kept the OAuth login out. `OPENAI_API_KEY` covers the app-server backend;
+        // `CODEX_API_KEY` covers `codex exec`.
+        if let codexAPIKey {
+            env["OPENAI_API_KEY"] = codexAPIKey
+            env["CODEX_API_KEY"] = codexAPIKey
         }
 
         let name: String
@@ -669,6 +694,28 @@ public actor SessionController {
         guard session.backend == .claudeCode, isSandboxed else { return }
         let path = (claudeHomePath() as NSString).appendingPathComponent(".credentials.json")
         ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: path)
+    }
+
+    /// Whether Nucleic Control's Codex sessions authenticate with a stored OpenAI API key instead of
+    /// the host ChatGPT login — true only when the mode is selected AND a key is actually saved, so a
+    /// half-configured mode falls back to OAuth rather than breaking auth outright.
+    static var codexControlUsesAPIKey: Bool {
+        ContainerServiceSettings.codexControlAuthMode == .apiKey && CodexControlAPIKeyStore.hasKey
+    }
+
+    /// After a containerized Codex turn, propagate the sandbox's login back to the host's
+    /// `~/.codex/auth.json` when it's newer — the containerized `codex` refreshes and *rotates* the
+    /// shared ChatGPT refresh token as its access token expires; without this the rotated token stays
+    /// trapped in the container copy while the host keeps a now-revoked one, so the next refresh on
+    /// either side fails ("your refresh token was revoked"). The Codex counterpart to
+    /// ``syncClaudeLoginBack()``; gated to sandboxed Codex OAuth sessions (host runs use `~/.codex`
+    /// directly, and API-key mode has no refresh lineage to reconcile). See ``CodexAuthFile``.
+    private func syncCodexLoginBack() {
+        guard session.backend == .codex || session.backend == .codexExec,
+            isSandboxed, !Self.codexControlUsesAPIKey else { return }
+        let container = (claudeHomePath() as NSString).appendingPathComponent(".codex/auth.json")
+        let host = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
+        CodexAuthFile.copyIfNewer(from: container, to: host)
     }
 
     /// Seed a per-session agent home for Codex/Grok: copy the host's `~/<dirName>` (`.codex` /
@@ -1604,10 +1651,11 @@ public actor SessionController {
         // dead Allow/Deny card on screen. Runs before any conversational follow-up turn
         // starts, so a stale approval can't bleed into the next turn.
         await resolveOrphanedApprovals(reason: "The run ended before this request was answered.")
-        // The turn just ended; the containerized `claude` may have refreshed (and rotated) its OAuth
-        // login while it ran. Write the newer credential back to the Keychain now — the single choke
-        // point every run passes through, and it runs on every return path below (LOGIN SYNC).
+        // The turn just ended; the containerized agent may have refreshed (and rotated) its OAuth
+        // login while it ran. Write the newer credential back to the host source of truth now — the
+        // single choke point every run passes through, on every return path below (LOGIN SYNC).
         syncClaudeLoginBack()
+        syncCodexLoginBack()
         if conversational {
             // Follow-ups that arrived mid-close run now — never dropped. (Guarded on
             // non-terminal so messages queued just as the session is shutting down or
