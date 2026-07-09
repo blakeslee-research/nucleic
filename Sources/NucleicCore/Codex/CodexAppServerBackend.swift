@@ -203,12 +203,15 @@ public actor CodexAppServerBackend: AgentBackend {
                 let (name, _) = try await containerManager.ensureRunning(cspec)
                 activeContainerName = name
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
+                // Extra `codex` args (before the `app-server` subcommand) that wire it to our MCP
+                // endpoint when the per-container control server is up.
+                var mcpArgs: [String] = []
                 // Git/gh/command interceptor: Codex's in-container shims POST observed ops to the
                 // shared per-container approval server (over the relayed socket, via the in-guest
                 // bridge), which forwards them to the conflict coordinator (release + activity feed),
-                // exactly as Claude/Grok. Codex's approvals stay native, so only the report routes
-                // register — the acquire side is the file-change arbitration in handleReviewApproval.
-                if cspec.installGitInterceptor, conflictCoordinator != nil,
+                // exactly as Claude/Grok. Codex's file/command approvals stay native; the same server
+                // also exposes Nucleic's MCP tools (starting with `check_conflict`) at `/mcp`.
+                if cspec.installGitInterceptor, let conflictCoordinator,
                     let registry = approvalServerRegistry
                 {
                     let server = await registry.server(for: cspec.name)
@@ -225,16 +228,33 @@ public actor CodexAppServerBackend: AgentBackend {
                     await server.registerCommandReport(token: token) { [weak self] call in
                         Task { await self?.handleCommandReport(call) }
                     }
+                    // `check_conflict` MCP tool: the proactive conflict probe Claude has, so Codex can
+                    // avoid colliding with another active session before it starts editing.
+                    let sid = run.sessionID
+                    await server.registerConflict(token: token) { call in
+                        let outcome = await conflictCoordinator.arbitrate(
+                            sessionID: sid, task: call.task, files: call.files)
+                        return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
+                    }
                     env.merge(
                         CommandInterceptor.hookEnv(
                             host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
                             token: token, sessionID: run.sessionID,
                             commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
+                    // Point Codex at our MCP server: streamable HTTP over the in-guest control bridge
+                    // (same endpoint Claude uses), authenticated by the per-session bearer token read
+                    // from the env var — so the token stays out of any config file on disk.
+                    env["NUCLEIC_MCP_TOKEN"] = token
+                    mcpArgs = [
+                        "-c",
+                        "mcp_servers.nucleic.url=\"http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp\"",
+                        "-c", "mcp_servers.nucleic.bearer_token_env_var=\"NUCLEIC_MCP_TOKEN\"",
+                    ]
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
-                    argv: [configuration.executable, "app-server"],
+                    argv: [configuration.executable] + mcpArgs + ["app-server"],
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
                 let spec = ProcessSpec(
