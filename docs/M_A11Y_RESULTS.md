@@ -111,8 +111,8 @@ against the auto-login session's live apps:
 
 - [x] Semantic-action coverage % known — **100%** on GTK4 (text-editor, console) + gnome-shell. Qt /
       Electron / browser still to measure (not in the base image).
-- [x] Known whether `get_extents(SCREEN)` is usable or broken — **usable for GTK4 client apps** on
-      GNOME 50/Mutter (scr=win 16–18%). Pending a tolerance check vs. true on-screen pixels.
+- [x] Known whether `get_extents(SCREEN)` is usable or broken — **BROKEN** (window on-screen origin
+      lost; reported at 0,0). WINDOW-relative extents are correct. → focused-window Mutter helper needed.
 - [ ] Known whether **background-window** geometry is needed / works (only focused measured so far).
 - [x] Full-tree walk latency recorded — client apps ~0.1 s, gnome-shell ~0.8 s. Browser still to measure.
 - [x] Compositor decision recorded — **GNOME/Mutter, Ubuntu 26.04 LTS** (§9 Q4).
