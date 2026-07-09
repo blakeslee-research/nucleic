@@ -357,7 +357,7 @@ struct NewChatComposer: View {
     /// cue for the composer's lavender accent. Resolved from the summary so a Control project
     /// on a peer Mac themes and gates identically to a local one (its owner applies the same
     /// control gate when the chat actually starts).
-    private var isControlProject: Bool { selectedSummary?.isNucleicControlled == true }
+    private var isControlProject: Bool { !ephemeralMode && selectedSummary?.isNucleicControlled == true }
 
     /// Whether the selected project is governed by nvrsion (shared trunk). When it is, the new
     /// chat lands on the shared trunk and merges by project-level promotion, so a per-chat Merge
