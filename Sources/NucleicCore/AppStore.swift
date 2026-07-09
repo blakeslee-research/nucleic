@@ -4135,6 +4135,96 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Aggregate live resource usage for the sidebar "Usage" panel — every container and guest VM
+    /// Nucleic is running right now, each with a CPU/RAM reading and its share of the whole machine's
+    /// CPU, plus the host core count those shares are computed against. The combined total (derived on
+    /// the snapshot) is "% of this Mac's CPU used by all Nucleic virts." Polled by the panel; like
+    /// `controlSnapshot` it never awaits the (slow) probes inline — they refresh in the background and
+    /// it serves the last cached readings, so a stalled guest degrades a meter, not the panel.
+    public func usageSnapshot() async -> ResourceUsageSnapshot {
+        let hostCores = max(1, ProcessInfo.processInfo.processorCount)
+        var entries: [ResourceUsageEntry] = []
+
+        // Containers — the shared control container(s) plus any per-session sandbox containers.
+        if ContainerServiceSettings.serviceEnabled, let containerManager {
+            // Friendly type labels for the known control containers (from the same source the Control
+            // panel's rows use); anything else live is a per-session sandbox container.
+            let controlLabels = Dictionary(
+                (await containerManager.controlContainers()).map { ($0.name, $0.typeLabel) },
+                uniquingKeysWith: { first, _ in first })
+            refreshContainerUsagesInBackground()
+            for probe in containerUsageSamples {
+                let sample = probe.sample
+                entries.append(ResourceUsageEntry(
+                    kind: .container,
+                    title: controlLabels[probe.name] ?? "Sandbox container",
+                    name: probe.name, booting: false,
+                    cpuPercent: sample?.cpuPercent ?? 0,
+                    memoryUsedBytes: sample?.memoryUsedBytes ?? 0,
+                    memoryTotalBytes: sample?.memoryTotalBytes ?? 0,
+                    machineCPUPercent: Self.machineCPUShare(
+                        cpuPercent: sample?.cpuPercent ?? 0, cores: probe.cpus, hostCores: hostCores)))
+            }
+        } else {
+            containerUsageSamples = []
+        }
+
+        // Guest VMs — one row per running macOS/Linux guest, titled by its session's chat when we can
+        // map it back (mapping covers all sessions, since a VM is per-session).
+        if macVMSupported, let macVMManager {
+            var titleByVMName: [String: String] = [:]
+            for (_, controller) in controllers {
+                let session = await controller.snapshot.session
+                titleByVMName[MacVMManager.vmName(for: session.id)] = session.title
+            }
+            let running = await macVMManager.runningVMs()
+            let liveNames = Set(running.map(\.name))
+            macVMUsageSamples = macVMUsageSamples.filter { liveNames.contains($0.key) }
+            macVMUsageProbes = macVMUsageProbes.filter { liveNames.contains($0) }
+            for vm in running.sorted(by: { $0.name < $1.name }) {
+                refreshMacVMUsageInBackground(name: vm.name)
+                let sample = macVMUsageSamples[vm.name]
+                let kind: ResourceUsageEntry.Kind = vm.os == .linux ? .linuxVM : .macVM
+                let fallback = vm.os == .linux ? "Linux VM" : "macOS VM"
+                entries.append(ResourceUsageEntry(
+                    kind: kind, title: titleByVMName[vm.name] ?? fallback, name: vm.name,
+                    booting: vm.ipAddress == nil,
+                    cpuPercent: sample?.cpuPercent ?? 0,
+                    memoryUsedBytes: sample?.memoryUsedBytes ?? 0,
+                    memoryTotalBytes: sample?.memoryTotalBytes ?? 0,
+                    machineCPUPercent: Self.machineCPUShare(
+                        cpuPercent: sample?.cpuPercent ?? 0, cores: vm.cpus, hostCores: hostCores)))
+            }
+        } else {
+            macVMUsageSamples = [:]
+            macVMUsageProbes = []
+        }
+
+        return ResourceUsageSnapshot(hostCores: hostCores, entries: entries)
+    }
+
+    /// Re-scale an entity's local CPU utilization (0…100, over its OWN `cores`) into a share of the
+    /// whole machine (0…100, over `hostCores`): a container pinning all 4 of its cores on an 8-core
+    /// Mac is at 100% locally but 50% of the machine. Clamped so a noisy probe can't overshoot.
+    private static func machineCPUShare(cpuPercent: Double, cores: Int, hostCores: Int) -> Double {
+        guard hostCores > 0 else { return 0 }
+        let coresUsed = max(0, cpuPercent) / 100 * Double(max(1, cores))
+        return min(100, coresUsed / Double(hostCores) * 100)
+    }
+
+    /// Refresh the per-container usage cache off the snapshot's critical path. Single-flight: a probe
+    /// already running is left to finish, so a slow container `statistics()` can't pile up a new probe
+    /// on every 2 s poll. Mirrors `refreshControlUsageInBackground`, but samples every live container.
+    private func refreshContainerUsagesInBackground() {
+        guard containerUsageProbe == nil, let containerManager else { return }
+        containerUsageProbe = Task { [weak self] in
+            let samples = await containerManager.containerUsages()
+            guard let self else { return }
+            self.containerUsageSamples = samples
+            self.containerUsageProbe = nil
+        }
+    }
+
     /// Refresh `containerDownload` from the engine. Cheap — a single actor hop reading an in-memory
     /// value, with no I/O — so it's safe to poll on a short cadence (the Control panel while it's
     /// open, and a busy chat while its turn waits on the container). Clears the value when the
