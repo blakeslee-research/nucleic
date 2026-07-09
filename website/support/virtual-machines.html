@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>macOS virtual machines: overview — Nucleic Support</title>
-<meta name="description" content="Nucleic's macOS VMs give each agent session its own isolated Mac for Xcode, the simulators, and codesign — so parallel Mac builds never collide on your host." />
+<title>Virtual machines: overview — Nucleic Support</title>
+<meta name="description" content="Nucleic virtual machines give each agent session its own isolated macOS or Linux machine — for building, testing, and computer use — so parallel work never collides on your host." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -171,8 +171,8 @@
 <section class="doc-hero">
   <div class="wrap">
     <div class="kicker">Virtual Machines</div>
-    <h1>macOS <span class="em">virtual machines</span></h1>
-    <p class="lede">Give an agent a whole Mac of its own — a per-session macOS VM for Xcode, the simulators, and codesign, so parallel Mac builds never collide on your host.</p>
+    <h1>Virtual <span class="em">machines</span></h1>
+    <p class="lede">Give an agent a whole machine of its own — a per-session macOS or Linux VM for building, testing, and computer use, so parallel work never collides on your host.</p>
   </div>
 </section>
 
@@ -198,6 +198,12 @@
     <p class="lede">Each macOS VM is a per-session, isolated Mac running on Apple's Virtualization framework — a real, disposable macOS instance where <code>xcodebuild</code>, the simulators (<code>xcrun simctl</code>), and <code>codesign</code> run end-to-end without ever touching your host.</p>
     <p>They exist to remove shared-host toolchain thrash. Two agents building on the same host collide and corrupt each other's derived-data build output — one clobbers the other's intermediate files mid-compile, and both builds fail in confusing ways. When each agent gets its own isolated Mac, concurrent builds never collide: every session compiles, simulates, and signs in its own clean environment.</p>
     <p>This is exposed to agents as the <code>mac_vm_exec</code> tool — the per-agent alternative to the shared-host <code>host_exec</code>. Where <code>host_exec</code> runs commands directly on your Mac (shared by every session), <code>mac_vm_exec</code> runs them inside that session's own VM.</p>
+    <p>Nucleic offers the same idea in two flavors, each enabled independently in <span class="ui">Settings ▸ Virtual Machines</span>:</p>
+    <ul>
+      <li><strong>macOS virtual machines</strong> — a per-session Mac for Xcode, the simulators, and codesign.</li>
+      <li><strong>Linux virtual machines</strong> — a per-session Linux desktop, lighter and faster to start, for general build, test, and GUI work that doesn't need a Mac.</li>
+    </ul>
+    <p>Both build once into a reusable base image that every session is cloned from, and both support <a href="/support/computer-use.html">computer use</a> so an agent can see and drive the screen. The rest of this page uses macOS as the running example; the Linux flow mirrors it.</p>
   </section>
 
   <section id="requirements">
