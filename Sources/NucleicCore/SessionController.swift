@@ -349,6 +349,14 @@ public actor SessionController {
             the screen's real coordinates; the semantic `ax_*` actions are macOS-only. Actions run in \
             the VM sandbox and are NOT individually approved.
             """ : ""
+        // Linux-VM lifecycle: the Linux sibling of `mac_vm_control`, exposed whenever the Linux VM is
+        // usable (exec or computer-use).
+        let linuxVMControl = (allowLinuxVMExec || allowLinuxVMComputer) ? "\n\n" + """
+            You can manage that Linux VM's lifecycle with `linux_vm_control` — the sibling of \
+            `mac_vm_control`, same ops (`status`, `stop`, `suspend`, `resume`, `restart`, `kill`) \
+            acting on your own disposable Linux VM, no approval needed. It's torn down for you at \
+            session end; use this only to free resources or reset it mid-session.
+            """ : ""
         // The escalation ladder — a short policy that ties the rungs together, naming only the tools
         // actually exposed this run so it never points the agent at an unavailable tool.
         var rungs: [String] = [
