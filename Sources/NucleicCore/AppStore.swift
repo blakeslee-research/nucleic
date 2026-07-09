@@ -4164,6 +4164,15 @@ public final class AppStore: ConflictArbiter {
                 refreshMacVMUsageInBackground(name: entry.name)
             }
             vms.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            // The transient base-image VM booted to inject user apps (Settings → Import) is
+            // system-managed — not in the per-session `live` registry — so surface it as its own row
+            // (no Observe/Stop, with a live activity note) after the session guests, so the user sees
+            // the base is running while apps install.
+            if let m = await macVMManager.baseMaintenanceVM() {
+                vms.append(ControlVMEntry(
+                    sessionID: nil, name: m.name, title: "Base image", os: m.os,
+                    booting: m.booting, usage: nil, detail: m.activity, stoppable: false))
+            }
         }
 
         return ControlSnapshot(
