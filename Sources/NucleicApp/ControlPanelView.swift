@@ -242,7 +242,7 @@ struct SidebarControlPanel: View {
         section("Virtual Machines") {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(vms) { vm in
-                    MacVMRow(vm: vm, onObserve: { observe(vm) })
+                    MacVMRow(vm: vm, onObserve: { observe(vm) }, onStop: { stop(vm) })
                 }
             }
             .padding(.vertical, 4)
