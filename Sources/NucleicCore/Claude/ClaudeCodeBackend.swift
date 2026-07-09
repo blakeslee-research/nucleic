@@ -424,6 +424,35 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return await self.handleMacVMOperatorCall(call, hostWorktree: hostWorktree)
                 }
             }
+            // Linux-VM bridge: exposes `linux_vm_exec` — this session's own isolated Linux VM (the
+            // lighter, faster-booting sibling of the macOS VM), for Linux dev work a container can't do.
+            if run.allowLinuxVMExec, macVMManager != nil {
+                let hostWorktree = run.worktree
+                await server.registerLinuxVMExec(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleLinuxVMExecCall(call, hostWorktree: hostWorktree)
+                }
+            }
+            // Linux-VM computer-use bridge: exposes `linux_vm_computer` (GUI over the Linux VM).
+            linuxVMComputerAllowed = run.allowLinuxVMComputer
+            if run.allowLinuxVMComputer, macVMManager != nil {
+                let hostWorktree = run.worktree
+                await server.registerLinuxVMComputer(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleLinuxVMComputerCall(call, hostWorktree: hostWorktree)
+                }
+            }
+            // Agent-container bridge: exposes `linux_container` so the agent can spin up its own
+            // throwaway Linux containers (the lightest rung). Needs a container manager to run them.
+            if run.allowAgentContainers, containerManager != nil {
+                let sessionImage = run.container?.image ?? ProjectSandbox.defaultImage
+                let hostWorktree = run.worktree
+                await server.registerLinuxContainer(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleLinuxContainerCall(
+                        call, defaultImage: sessionImage, hostWorktree: hostWorktree)
+                }
+            }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
