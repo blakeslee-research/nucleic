@@ -38,6 +38,11 @@ final class RemoteStore: ObservableObject {
             if case .connected = self { return true }
             return false
         }
+        /// The live transport when connected — for the optimistic overlay's "Connected · …" label.
+        var transport: SyncTransportHint? {
+            if case .connected(let t) = self { return t }
+            return nil
+        }
     }
 
     @Published private(set) var connectivity: Connectivity = .unpaired
