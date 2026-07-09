@@ -1922,7 +1922,7 @@ extension DashboardSnapshot {
 
         return DashboardSnapshot(
             counts: counts, activity: activity, projects: projects,
-            todos: todos, usage: usage, statusFeeds: statusFeeds)
+            todos: todos, usage: usage, codexUsage: codexUsage, statusFeeds: statusFeeds)
     }
 }
 
