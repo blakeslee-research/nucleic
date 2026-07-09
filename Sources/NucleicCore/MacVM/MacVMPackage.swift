@@ -62,13 +62,13 @@ extension MacVMPackage {
         unavailableNote: nil,
         installScript: """
         DEST=/Applications
+        CHROME_URL='https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg'
         TMP="$(mktemp -d)"
         MNT="$TMP/mnt"
         cleanup() { /usr/bin/hdiutil detach -quiet "$MNT" >/dev/null 2>&1 || true; /bin/rm -rf "$TMP"; }
         trap cleanup EXIT
         echo "  ↓ downloading Google Chrome …"
-        /usr/bin/curl -fL --retry 3 -o "$TMP/googlechrome.dmg" \
-          'https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg'
+        /usr/bin/curl -fL --retry 3 -o "$TMP/googlechrome.dmg" "$CHROME_URL"
         /bin/mkdir -p "$MNT"
         /usr/bin/hdiutil attach -nobrowse -quiet -noverify -mountpoint "$MNT" "$TMP/googlechrome.dmg"
         /bin/rm -rf "$DEST/Google Chrome.app"
