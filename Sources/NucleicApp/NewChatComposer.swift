@@ -39,6 +39,10 @@ struct NewChatComposer: View {
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
     @State private var useWorktree = true
+    /// Chat mode: when on, this composer starts an ephemeral, out-of-project (Scratch) chat instead
+    /// of a project chat — the project/branch/worktree/ship/attach affordances are hidden and the
+    /// chat opens in its own popup window. Toggled by the "Ephemeral" button.
+    @State private var ephemeralMode = false
     /// nil until the user explicitly toggles, so the button reflects the app default.
     @State private var autoOverride: Bool?
     @State private var shipOverride: Bool?
