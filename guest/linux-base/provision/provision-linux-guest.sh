@@ -2,7 +2,7 @@
 # Phase-2 first-boot provisioning for the Nucleic Linux base (docs/LINUX_VM.md §base build).
 #
 # Runs ONCE, as root, from `nucleic-firstboot.service` the very first time the installed rootfs boots.
-# It turns a bare Ubuntu rootfs into a Nucleic Linux base: a GNOME 49 / Mutter Wayland desktop with
+# It turns a bare Ubuntu rootfs into a Nucleic Linux base: a GNOME / Mutter Wayland desktop with
 # auto-login (GDM) so the host-side computer-use surface has a real screen to see and drive, PLUS the
 # accessibility (AT-SPI) bus turned on system-wide — the precondition for the in-guest semantic agent
 # (docs/LINUX_VM_SEMANTIC_AGENT.md). It also installs a dev toolchain. When it finishes it writes
@@ -10,8 +10,8 @@
 # the guest off to seal the base.
 #
 # Why GNOME/Mutter (not labwc): the semantic agent's geometry path (Phase 2/3) is Mutter-specific
-# (vendored-Newton subset), so the base is pinned to GNOME 49 — which ships in Ubuntu 25.10 "questing"
-# (the pinned artifacts in Project.swift). A GNOME bump is a deliberate, scoped port.
+# (vendored-Newton subset), so the base is pinned to the latest LTS's GNOME/Mutter — Ubuntu 26.04 LTS
+# "resolute" ships GNOME 50 (the pinned artifacts in Project.swift). A GNOME bump is a scoped port.
 #
 # The guest is a disposable, NAT-isolated VM — the `nucleic` account's password is a lab credential.
 set -x
