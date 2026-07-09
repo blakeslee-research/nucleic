@@ -117,9 +117,9 @@ struct SidebarControlPanel: View {
         }
     }
 
-    /// True when nothing is happening beyond the container itself — no locks, ships, or activity.
+    /// True when nothing is happening beyond the container itself — no VMs, locks, ships, or activity.
     private func isQuiet(_ snapshot: ControlSnapshot) -> Bool {
-        snapshot.autoship.isEmpty && snapshot.locks.isEmpty
+        snapshot.vms.isEmpty && snapshot.autoship.isEmpty && snapshot.locks.isEmpty
             && snapshot.activity.isEmpty && snapshot.commands.isEmpty
             && store.deadlockedSessions.isEmpty
     }
