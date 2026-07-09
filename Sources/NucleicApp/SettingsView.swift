@@ -897,25 +897,94 @@ private struct MacVMSettingsTab: View {
 
     @ViewBuilder private var computerUseSection: some View {
             Section("Computer use") {
+                // The two kinds of computer use, applied to whichever guests are enabled. Semantic
+                // understanding builds on kernel-level use, so it only appears once that's on.
+                Toggle("Kernel-level use", isOn: kernelUseBothBinding)
+                    .disabled(!anyServiceEnabled || !supported)
+                if kernelUseBoth {
+                    Toggle("Semantic understanding", isOn: semanticBothBinding)
+                        .disabled(!anyServiceEnabled || !supported)
+                    LearnMoreLink(url: SupportURL.computerUse)
+                }
+
                 Picker("Default computer use VM type", selection: $defaultComputerUseVMType) {
                     ForEach(ComputerUseVMType.allCases, id: \.rawValue) { type in
                         Text(type.label).tag(type.rawValue)
                     }
                 }
                 .disabled(!supported)
-                Text("Which guest a general computer-use task uses when either desktop would do. "
-                    + "Mac-only work (Xcode, a macOS/iOS app) always uses the macOS VM; Linux is lighter "
-                    + "and boots faster, so it's the default. Agents still escalate from a container to a "
-                    + "VM only when the work genuinely needs one.")
-                    .settingsCaption()
 
                 Toggle("Let agents create their own Linux containers", isOn: $agentContainersEnabled)
                     .disabled(!containerServiceEnabled)
-                Text("Exposes the lightweight `linux_container` tool so a sandboxed agent can spin up its "
-                    + "own throwaway Linux containers for isolated work — the cheapest rung below a VM. "
-                    + "Requires the container sandbox service.")
-                    .settingsCaption()
             }
+    }
+
+    /// Design-only preview of the Linux base "Packages…" panel: many ways to customize what's baked
+    /// into the base image, all disabled until the backing is implemented.
+    private struct LinuxPackagesSheet: View {
+        @Environment(\.dismiss) private var dismiss
+        @State private var aptPackages = ""
+        @State private var snapPackages = ""
+        @State private var pipPackages = ""
+        @State private var repositories = ""
+        @State private var provisioningScript = ""
+
+        var body: some View {
+            VStack(spacing: 0) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Linux base packages").font(.headline)
+                        Text("Customize what's baked into the Linux base image.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("Coming soon")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Capsule().fill(.quaternary))
+                }
+                .padding(16)
+
+                Divider()
+
+                Form {
+                    Section("System packages") {
+                        TextField("APT packages", text: $aptPackages, prompt: Text("git, build-essential, jq"))
+                        TextField("Snap packages", text: $snapPackages, prompt: Text("code, chromium"))
+                    }
+                    Section("Language packages") {
+                        TextField("pip packages", text: $pipPackages, prompt: Text("numpy, requests"))
+                    }
+                    Section("Repositories") {
+                        TextField("APT repositories / PPAs", text: $repositories,
+                            prompt: Text("ppa:deadsnakes/ppa"))
+                        Button {
+                        } label: {
+                            Label("Import package list…", systemImage: "square.and.arrow.down")
+                        }
+                    }
+                    Section("Custom provisioning") {
+                        TextEditor(text: $provisioningScript)
+                            .frame(minHeight: 80)
+                            .font(.system(.caption, design: .monospaced))
+                        Text("Runs during the base build, after packages are installed.")
+                            .settingsCaption()
+                    }
+                }
+                .formStyle(.grouped)
+                .disabled(true)   // design-only: nothing here is wired up yet
+
+                Divider()
+
+                HStack {
+                    Spacer()
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.defaultAction)
+                }
+                .padding(16)
+            }
+            .frame(width: 460, height: 560)
+        }
     }
 
     @ViewBuilder private var resourcesSection: some View {
