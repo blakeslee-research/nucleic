@@ -56,8 +56,19 @@ export default class NucleicGeometryExtension {
         }
     }
 
+    // The keyboard-focused window, or — when nothing has keyboard focus (common in an automated
+    // session before the agent sends any input) — the most-recently-used normal window. This is the
+    // window the agent is about to dump/act on.
+    _activeWindow() {
+        const focused = global.display.get_focus_window();
+        if (focused)
+            return focused;
+        const mru = global.display.get_tab_list(Meta.TabList.NORMAL, null);
+        return mru && mru.length ? mru[0] : null;
+    }
+
     GetFocusedWindowFrame() {
-        const win = global.display.get_focus_window();
+        const win = this._activeWindow();
         if (!win)
             return [0, 0, 0, 0, ''];
         const r = win.get_frame_rect();
