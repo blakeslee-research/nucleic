@@ -219,11 +219,32 @@ test("sendLiveActivityApns uses the liveactivity push type and topic suffix", as
     return new Response(null, { status: 200, headers: { "apns-id": "la1" } });
   }) as unknown as typeof fetch;
 
-  const r = await sendLiveActivityApns(cfg, "activitytoken", liveActivityPayload("update", {}, T0), T0, fakeFetch);
+  const r = await sendLiveActivityApns(cfg, "activitytoken", liveActivityPayload("update", {}, T0), "10", T0, fakeFetch);
   assert.equal(r.status, 200);
   assert.match(captured!.url, /^https:\/\/api\.push\.apple\.com\/3\/device\/activitytoken$/);
   assert.equal(captured!.headers["apns-push-type"], "liveactivity");
   assert.equal(captured!.headers["apns-topic"], "xyz.blakeslee.nucleic.remote.push-type.liveactivity");
+});
+
+test("sendLiveActivityApns defaults to priority 10 and honors a low-priority override", async () => {
+  const { pem } = await freshKey();
+  const cfg: ApnsConfig = {
+    keyP8: pem, keyId: "ABCDE12345", teamId: "L7UDTQ6F5W", topic: "xyz.blakeslee.nucleic.remote", env: "production",
+  };
+  let captured: { headers: Record<string, string> } | null = null;
+  const fakeFetch = (async (_url: string, init: { headers: Record<string, string> }) => {
+    captured = { headers: init.headers };
+    return new Response(null, { status: 200, headers: { "apns-id": "la2" } });
+  }) as unknown as typeof fetch;
+
+  // Default (a start / end / alerting update) rides high priority so it lands promptly.
+  await sendLiveActivityApns(cfg, "activitytoken", liveActivityPayload("start", {}, T0), undefined, T0, fakeFetch);
+  assert.equal(captured!.headers["apns-priority"], "10");
+
+  // A routine content-state update rides `5` so it stays off the ActivityKit budget — the mix that
+  // keeps a busy backgrounded session from starving a later push-to-start.
+  await sendLiveActivityApns(cfg, "activitytoken", liveActivityPayload("update", {}, T0), "5", T0, fakeFetch);
+  assert.equal(captured!.headers["apns-priority"], "5");
 });
 
 test("adoptLiveActivityPayload is a content-free silent wake with an adopt marker", () => {

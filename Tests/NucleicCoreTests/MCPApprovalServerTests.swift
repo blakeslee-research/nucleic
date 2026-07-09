@@ -236,7 +236,8 @@ import Testing
         let port = try await server.start()
         defer { Task { await server.stop() } }
 
-        // Both handlers register under the same token (auth keys off the approve handler).
+        // Both handlers register under the same token (a Claude session: it drives approvals
+        // through us, so it registers `approve` too).
         await server.register(token: "tok-1") { _ in .deny(message: "n/a") }
         await server.registerConflict(token: "tok-1") { call in
             #expect(call.task == "rework auth")
@@ -265,6 +266,89 @@ import Testing
         #expect(call.status == 200)
         let text = call.body?["result"]?["content"]?[0]?["text"]?.stringValue
         #expect(text == #"{"action":"deferred","conflict":true,"message":"This task was added to the Nucleic to-do list because it conflicts with another active agent. Stop now and do NOT work on it."}"#)
+    }
+
+
+    @Test func conflictOnlyTokenIsAuthorizedAndHidesApprove() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // Codex/Grok wire ONLY the conflict handler (no `approve`) and use native approvals. The
+        // `/mcp` endpoint must still authorize such a token and advertise check_conflict — but never
+        // Claude's `approve` tool, which they can't service.
+        await server.registerConflict(token: "codex-tok") { call in
+            #expect(call.task == "rework auth")
+            return MCPApprovalServer.ConflictReply(resolution: .deferred)
+        }
+
+        let toolsList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "codex-tok")
+        let names = (toolsList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(names.contains("check_conflict"))
+        #expect(!names.contains("approve"))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "check_conflict",
+                    "arguments": ["task": "rework auth", "files": ["src/auth/Login.swift"]],
+                ],
+            ], port: port, token: "codex-tok")
+        #expect(call.status == 200)
+        #expect(
+            call.body?["result"]?["content"]?[0]?["text"]?.stringValue?.contains("deferred") == true)
+
+        // A token with no registered tools at all is still rejected at the endpoint.
+        let ghost = try await post(
+            ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "ghost")
+        #expect(ghost.status == 401)
+    }
+
+    @Test func advertisesAndServesOrchestraSubagentOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+        let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("nucleic_subagent"))
+
+        let refused = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": ["name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"]],
+            ], port: port, token: "plain")
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"denied":true,"message":"Nucleic-managed Orchestra subagents are not enabled."}"#)
+
+        let childID = SessionID(rawValue: "child-1")
+        await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraSubagent(token: "orchestra") { call in
+            #expect(call.task == "scan")
+            #expect(call.prompt == "check it")
+            return .completed(
+                sessionID: childID, title: "scan", model: "claude-sonnet-5", output: "done")
+        }
+        let orchestraList = try await post(
+            ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "orchestra")
+        let orchestraNames = (orchestraList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(orchestraNames.contains("nucleic_subagent"))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": ["name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"]],
+            ], port: port, token: "orchestra")
+        #expect(call.status == 200)
+        #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"model":"claude-sonnet-5","ok":true,"output":"done","session_id":"child-1","title":"scan"}"#)
     }
 
     @Test func advertisesAndServesHostExecOnlyWhenRegistered() async throws {

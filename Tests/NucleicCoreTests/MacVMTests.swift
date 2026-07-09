@@ -110,6 +110,70 @@ import Testing
         #expect(script == "echo hi")
     }
 
+    // MARK: - Host-path re-creation
+
+    @Test func hostPathScriptMacSymlinksOriginalPathToShare() {
+        let script = MacVMEngine.hostPathRecreationScript(
+            os: .macOS,
+            mounts: [MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)])
+        let s = try! #require(script)
+        // Only creates the link when the path is absent or already a symlink — never clobbers a dir.
+        #expect(s.contains("if [ -L '/Users/me/proj' ] || [ ! -e '/Users/me/proj' ]; then"))
+        // Parent chain created with sudo, then the symlink → the automounted share.
+        #expect(s.contains("sudo mkdir -p '/Users/me'"))
+        #expect(s.contains("sudo ln -sfn '/Volumes/My Shared Files/workspace' '/Users/me/proj'"))
+        // macOS never bind-mounts.
+        #expect(!s.contains("mount --bind"))
+    }
+
+    @Test func hostPathScriptLinuxBindMountsWithSymlinkFallback() {
+        let script = MacVMEngine.hostPathRecreationScript(
+            os: .linux,
+            mounts: [MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)])
+        let s = try! #require(script)
+        // Mounts the session virtiofs at the share root first…
+        #expect(s.contains("mount -t virtiofs 'nucleicshare' '/mnt/nucleic'"))
+        // …then bind-mounts the share at the identical host path, symlinking if the bind can't be made.
+        #expect(s.contains("mkdir -p '/Users/me/proj'"))
+        #expect(s.contains("mount --bind '/mnt/nucleic/workspace' '/Users/me/proj'"))
+        #expect(s.contains("ln -sfn '/mnt/nucleic/workspace' '/Users/me/proj'"))
+        // Linux runs as root — no sudo needed.
+        #expect(!s.contains("sudo "))
+    }
+
+    @Test func hostPathScriptSkipsWhenHostEqualsGuestPath() {
+        // A mount whose host path already IS the guest share path would self-reference — nothing to do.
+        #expect(MacVMEngine.hostPathRecreationScript(
+            os: .macOS,
+            mounts: [MacVMSpec.Mount(
+                host: "/Volumes/My Shared Files/workspace", name: "workspace", readOnly: false)]) == nil)
+        #expect(MacVMEngine.hostPathRecreationScript(
+            os: .linux,
+            mounts: [MacVMSpec.Mount(
+                host: "/mnt/nucleic/workspace", name: "workspace", readOnly: false)]) == nil)
+    }
+
+    @Test func hostPathScriptRespectsOptOutAndEmptyMounts() {
+        #expect(MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: []) == nil)
+        #expect(MacVMEngine.hostPathRecreationScript(
+            os: .macOS,
+            mounts: [MacVMSpec.Mount(
+                host: "/Users/me/proj", name: "workspace", readOnly: false,
+                recreateHostPath: false)]) == nil)
+    }
+
+    @Test func hostPathScriptHandlesMultipleMounts() {
+        let script = MacVMEngine.hostPathRecreationScript(
+            os: .macOS,
+            mounts: [
+                MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false),
+                MacVMSpec.Mount(host: "/opt/data", name: "data", readOnly: true),
+            ])
+        let s = try! #require(script)
+        #expect(s.contains("'/Volumes/My Shared Files/workspace' '/Users/me/proj'"))
+        #expect(s.contains("'/Volumes/My Shared Files/data' '/opt/data'"))
+    }
+
     // MARK: - vsock exec framing (the SSH exec path was retired for the in-guest agent)
 
     @Test func execRequestLineCarriesOpAndCommand() throws {

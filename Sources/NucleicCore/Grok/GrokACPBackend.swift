@@ -224,7 +224,7 @@ public actor GrokACPBackend: AgentBackend {
                 // bridge), which forwards them to the conflict coordinator (locks + autoship) — the
                 // same observation Claude gets. Grok's approvals stay native ACP, so only the report
                 // routes are registered, not the MCP approve tool.
-                if cspec.installGitInterceptor, conflictCoordinator != nil,
+                if cspec.installGitInterceptor, let conflictCoordinator,
                     let registry = approvalServerRegistry
                 {
                     let server = await registry.server(for: cspec.name)
@@ -240,6 +240,15 @@ public actor GrokACPBackend: AgentBackend {
                     }
                     await server.registerCommandReport(token: token) { [weak self] call in
                         Task { await self?.handleCommandReport(call) }
+                    }
+                    // `check_conflict` MCP tool: the proactive conflict probe Claude has, reached over
+                    // the same `/mcp` endpoint (wired into the ACP session's `mcpServers` in
+                    // `openSession`), so Grok can avoid colliding with another active session.
+                    let sid = run.sessionID
+                    await server.registerConflict(token: token) { call in
+                        let outcome = await conflictCoordinator.arbitrate(
+                            sessionID: sid, task: call.task, files: call.files)
+                        return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
                     }
                     env.merge(
                         CommandInterceptor.hookEnv(
@@ -394,12 +403,13 @@ public actor GrokACPBackend: AgentBackend {
 
     /// Open the ACP session: `session/load` by id when resuming an agent that supports it, else a
     /// fresh `session/new` (a resume against an agent without `loadSession` degrades to a new
-    /// session — its new id becomes the resumable handle). `mcpServers` is empty: Nucleic runs
-    /// hermetic sessions, and approvals ride ACP's native permission request, not an MCP server.
+    /// session — its new id becomes the resumable handle). `mcpServers` carries Nucleic's own MCP
+    /// server (`check_conflict` + the capability tools) over the in-guest control bridge; grok's
+    /// file/command approvals still ride ACP's native permission request.
     private func openSession(
         rpc: JSONRPCConnection, run: RunSpec, resumeSessionID: String?, supportsLoad: Bool
     ) async throws -> String {
-        let mcpServers = JSONValue.array([])
+        let mcpServers = nucleicMCPServers()
         if let resumeSessionID, supportsLoad {
             _ = try await rpc.request("session/load", params: .object([
                 "sessionId": .string(resumeSessionID),
@@ -413,6 +423,28 @@ public actor GrokACPBackend: AgentBackend {
             "mcpServers": mcpServers,
         ]))
         return result["sessionId"]?.stringValue ?? resumeSessionID ?? ""
+    }
+
+    /// The ACP `mcpServers` array advertising Nucleic's own MCP server to grok — an HTTP transport
+    /// entry pointing at `/mcp` over the in-guest control bridge, authenticated by this run's bearer
+    /// token. Empty when there's no control server (host runs), so grok stays hermetic there. Shape
+    /// follows the ACP HTTP `McpServer` (`type:"http"`, `headers:[{name,value}]`).
+    private func nucleicMCPServers() -> JSONValue {
+        guard let token = interceptorToken else { return .array([]) }
+        let url = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
+        return .array([
+            .object([
+                "type": .string("http"),
+                "name": .string("nucleic"),
+                "url": .string(url),
+                "headers": .array([
+                    .object([
+                        "name": .string("Authorization"),
+                        "value": .string("Bearer \(token)"),
+                    ])
+                ]),
+            ])
+        ])
     }
 
     /// Decode + emit one drained notification (actor-isolated so the decoder never crosses an
@@ -551,6 +583,26 @@ public actor GrokACPBackend: AgentBackend {
             try? await rpc.reply(to: request.id, result: .object(["outcome": outcome]))
         }
 
+        // Structured-edit enforcement (shared with Claude/Codex): deny raw shell that mutates a
+        // workspace file (`sed -i`, `echo > file`, `tee`, …) so it can't bypass the
+        // fileChange→trunk-commit + conflict path. Steers grok to its structured edit tool; the
+        // residue-capture backstop covers anything that doesn't surface a permission request.
+        if toolName == "Bash", let command = input["command"]?.stringValue,
+            let denial = WorktreeMutationGuard.denialReason(command: command)
+        {
+            await reply(.deny(reason: denial))
+            return
+        }
+
+        // Auto-allow Nucleic's own MCP tools (the `nucleic` server): they're already gated by
+        // Nucleic's own handlers/UI, so grok must not additionally prompt for them. No-op if grok
+        // doesn't surface a permission request for configured MCP-server tools (best-effort match on
+        // the tool identity; refine once validated against a live grok session).
+        if Self.concernsNucleicMCP(toolCall) {
+            await reply(.allow())
+            return
+        }
+
         // Conflict pre-check (internal project management): arbitrate every edit-class call so each
         // touched file acquires its own lock before the edit lands (LOCKING §4.5).
         let editPaths = GrokACPDecoder.editPaths(forKind: kindStr, rawInput: rawInput, locations: locations)
@@ -623,6 +675,26 @@ public actor GrokACPBackend: AgentBackend {
     }
 
     // MARK: - Helpers
+
+    /// Whether an ACP permission request's `toolCall` concerns Nucleic's own MCP server (named
+    /// `nucleic` in the `mcpServers` we pass to `session/new`). Those tools are already gated by
+    /// Nucleic's own handlers, so such a request is auto-allowed rather than double-prompted. Keyed
+    /// narrowly on the `nucleic` server / `mcp__nucleic__*` identity so it never bypasses a real
+    /// tool; unknown shapes → false (a harmless no-op).
+    static func concernsNucleicMCP(_ toolCall: JSONValue) -> Bool {
+        for key in ["serverName", "server", "mcpServer"] where toolCall[key]?.stringValue == "nucleic" {
+            return true
+        }
+        for key in ["title", "name", "toolName", "kind"] {
+            if let v = toolCall[key]?.stringValue,
+                v.hasPrefix("mcp__nucleic__") || v == "nucleic" || v.hasPrefix("nucleic.")
+                    || v.hasPrefix("nucleic:")
+            {
+                return true
+            }
+        }
+        return false
+    }
 
     /// ACP `ContentBlock[]` for a turn. Context parts render as labeled text blocks.
     static func promptContent(for input: AgentInput) -> JSONValue {

@@ -296,6 +296,18 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A Nucleic-managed Orchestra subagent request. Unlike Claude's native `Task` tool, this
+    /// creates an ordinary Nucleic session so the app owns the worker lifecycle, transcript,
+    /// sandbox/control routing, and model selection.
+    public struct OrchestraSubagentCall: Sendable {
+        public let task: String
+        public let prompt: String
+        public init(task: String, prompt: String) {
+            self.task = task
+            self.prompt = prompt
+        }
+    }
+
     public enum ContainerToolReply: Sendable {
         case denied(message: String)
         /// A `create`/`stop`/`remove`/`list` op succeeded. `name` echoes the affected container (empty
@@ -451,6 +463,7 @@ public actor MCPApprovalServer {
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
     public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
     public typealias ContainerToolHandler = @Sendable (ContainerToolCall) async -> ContainerToolReply
+    public typealias OrchestraSubagentHandler = @Sendable (OrchestraSubagentCall) async -> OrchestraSubagentResult
     public typealias VMControlHandler = @Sendable (VMControlCall) async -> VMControlReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
@@ -511,6 +524,9 @@ public actor MCPApprovalServer {
     public static let linuxVMControlToolName = "linux_vm_control"
     /// Fully-qualified name — the Linux-VM sibling of ``qualifiedMacVMControlToolName``.
     public static let qualifiedLinuxVMControlToolName = "mcp__nucleic__linux_vm_control"
+    public static let orchestraSubagentToolName = "nucleic_subagent"
+    /// Fully-qualified name — pre-allowed in Orchestra so spawning goes through Nucleic's handler.
+    public static let qualifiedOrchestraSubagentToolName = "mcp__nucleic__nucleic_subagent"
 
     private var listener: NWListener?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
@@ -529,6 +545,7 @@ public actor MCPApprovalServer {
     private var linuxVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var linuxVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var linuxContainerHandlers: [String: ContainerToolHandler] = [:]
+    private var orchestraSubagentHandlers: [String: OrchestraSubagentHandler] = [:]
     private var macVMControlHandlers: [String: VMControlHandler] = [:]
     private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
@@ -772,6 +789,7 @@ public actor MCPApprovalServer {
         macVMExecHandlers.removeAll()
         macVMComputerHandlers.removeAll()
         macVMOperatorHandlers.removeAll()
+        orchestraSubagentHandlers.removeAll()
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
@@ -826,6 +844,12 @@ public actor MCPApprovalServer {
     /// agent's container lifecycle ops (create/exec/stop/remove/list) to the container runner.
     public func registerLinuxContainer(token: String, handler: @escaping ContainerToolHandler) {
         linuxContainerHandlers[token] = handler
+    }
+
+    /// Register the per-session Nucleic-managed Orchestra subagent handler. Registering it advertises
+    /// `nucleic_subagent` and routes worker spawning back into the app instead of Claude's native Task.
+    public func registerOrchestraSubagent(token: String, handler: @escaping OrchestraSubagentHandler) {
+        orchestraSubagentHandlers[token] = handler
     }
 
     /// Register the per-session `mac_vm_control` handler — advertises the tool and routes the agent's
@@ -901,6 +925,7 @@ public actor MCPApprovalServer {
         linuxVMExecHandlers.removeValue(forKey: token)
         linuxVMComputerHandlers.removeValue(forKey: token)
         linuxContainerHandlers.removeValue(forKey: token)
+        orchestraSubagentHandlers.removeValue(forKey: token)
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
@@ -1033,6 +1058,20 @@ public actor MCPApprovalServer {
 
     // MARK: - MCP / JSON-RPC dispatch
 
+    /// Whether `token` has any agent-callable MCP tool registered (ignoring the passive git/gh/
+    /// command report routes, which aren't tools). Gates the `/mcp` endpoint: Claude registers
+    /// `approve`; Codex/Grok register `check_conflict` (and the capability tools) but not `approve`,
+    /// so authorizing on `approve` alone would lock them out. Each tool is still individually gated
+    /// on its own handler in `tools/list` + `tools/call`, so a token only sees what it registered.
+    private func hasRegisteredMCPTool(_ token: String) -> Bool {
+        handlers[token] != nil || conflictHandlers[token] != nil || hostExecHandlers[token] != nil
+            || macVMExecHandlers[token] != nil || macVMComputerHandlers[token] != nil
+            || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
+            || linuxVMComputerHandlers[token] != nil || linuxContainerHandlers[token] != nil
+            || orchestraSubagentHandlers[token] != nil || macVMControlHandlers[token] != nil
+            || linuxVMControlHandlers[token] != nil
+    }
+
     private func handle(_ request: HTTPRequest) async -> HTTPResponse {
         guard request.method == "POST" else {
             // Streamable-HTTP clients may probe GET (server-push channel) — we
@@ -1055,7 +1094,7 @@ public actor MCPApprovalServer {
 
         let authorization = request.headers["authorization"] ?? ""
         let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
-        guard let handler = handlers[token] else {
+        guard hasRegisteredMCPTool(token) else {
             return HTTPResponse(
                 status: 401, statusText: "Unauthorized", contentType: "application/json",
                 body: Data(#"{"error":"invalid bearer token"}"#.utf8))
@@ -1090,43 +1129,53 @@ public actor MCPApprovalServer {
             return rpcResult(id: id, result: .object([:]))
 
         case "tools/list":
-            var tools: [JSONValue] = [
-                .object([
-                    "name": .string(Self.toolName),
-                    "description": .string(
-                        "Ask the Nucleic user to approve or deny a gated tool call."),
-                    "inputSchema": .object([
-                        "type": .string("object"),
-                        "properties": .object([
-                            "tool_name": .object(["type": .string("string")]),
-                            "input": .object(["type": .string("object")]),
-                            "tool_use_id": .object(["type": .string("string")]),
-                        ]),
-                        "required": .array([.string("tool_name"), .string("input")]),
-                    ]),
-                ]),
-                .object([
-                    "name": .string(Self.conflictToolName),
-                    "description": .string(
-                        "Before starting a distinct task that edits files, check whether it "
-                            + "conflicts with another currently-active Nucleic agent. Pass a "
-                            + "one-line task description and the repo-relative files/areas you "
-                            + "expect to change. If the result says the task was deferred or "
-                            + "cancelled, STOP and do not edit; if it says proceed (or there is "
-                            + "no conflict), continue."),
-                    "inputSchema": .object([
-                        "type": .string("object"),
-                        "properties": .object([
-                            "task": .object(["type": .string("string")]),
-                            "files": .object([
-                                "type": .string("array"),
-                                "items": .object(["type": .string("string")]),
+            var tools: [JSONValue] = []
+            // `approve` — only for tokens whose backend drives approvals through us (Claude). Codex
+            // and Grok use their own native approvals and never register this handler, so it stays
+            // hidden from them rather than advertising a tool they can't use.
+            if handlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.toolName),
+                        "description": .string(
+                            "Ask the Nucleic user to approve or deny a gated tool call."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "tool_name": .object(["type": .string("string")]),
+                                "input": .object(["type": .string("object")]),
+                                "tool_use_id": .object(["type": .string("string")]),
                             ]),
+                            "required": .array([.string("tool_name"), .string("input")]),
                         ]),
-                        "required": .array([.string("task")]),
-                    ]),
-                ]),
-            ]
+                    ]))
+            }
+            // `check_conflict` — any backend that registered the conflict handler (Claude, Codex,
+            // Grok), so every agent can proactively avoid colliding with another active session.
+            if conflictHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.conflictToolName),
+                        "description": .string(
+                            "Before starting a distinct task that edits files, check whether it "
+                                + "conflicts with another currently-active Nucleic agent. Pass a "
+                                + "one-line task description and the repo-relative files/areas you "
+                                + "expect to change. If the result says the task was deferred or "
+                                + "cancelled, STOP and do not edit; if it says proceed (or there is "
+                                + "no conflict), continue."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "task": .object(["type": .string("string")]),
+                                "files": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("string")]),
+                                ]),
+                            ]),
+                            "required": .array([.string("task")]),
+                        ]),
+                    ]))
+            }
             // Only advertise host_exec when this session opted into host build/run.
             if hostExecHandlers[token] != nil {
                 tools.append(
@@ -1474,6 +1523,39 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Only advertise nucleic_subagent when Orchestra is active for this session.
+            if orchestraSubagentHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraSubagentToolName),
+                        "description": .string(
+                            "Spawn a Nucleic-managed worker subagent for Orchestra. Use this instead "
+                                + "of native Task/Agent tools: Nucleic creates an ordinary observed "
+                                + "session for the worker, applies the user's configured worker model, "
+                                + "routes it through Nucleic Control/sandboxing, tracks its transcript "
+                                + "and approvals, waits for it to finish, then returns its final output. "
+                                + "Pass `task`: a short label for the worker session, and `prompt`: the "
+                                + "complete self-contained instructions the worker should execute. "
+                                + "Use multiple calls for independent subtasks when parallel worker "
+                                + "sessions are useful. Returns {ok, session_id, title, model, output} "
+                                + "or {ok:false, message}."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "task": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Short label for the worker session."),
+                                ]),
+                                "prompt": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Complete, self-contained instructions for the worker."),
+                                ]),
+                            ]),
+                            "required": .array([.string("task"), .string("prompt")]),
+                        ]),
+                    ]))
+            }
             // Only advertise mac_vm_control when this session can use the macOS VM (exec or computer).
             if macVMControlHandlers[token] != nil {
                 tools.append(Self.vmControlToolSchema(
@@ -1494,6 +1576,14 @@ public actor MCPApprovalServer {
             let arguments = params?["arguments"]
             switch toolName {
             case Self.toolName:
+                // Only reachable for tokens that registered the approve handler (Claude); a backend
+                // with native approvals never advertises this tool, but fail safe if one calls it.
+                guard let handler = handlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: Reply.deny(message: "Approvals are handled natively for this agent.")
+                            .wireJSON())
+                }
                 let call = ApprovalCall(
                     toolName: arguments?["tool_name"]?.stringValue ?? "unknown",
                     input: arguments?["input"] ?? .object([:]),
@@ -1642,6 +1732,20 @@ public actor MCPApprovalServer {
                             message: "Agent-managed containers are not enabled.").wireJSON())
                 }
                 let reply = await linuxContainerHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.orchestraSubagentToolName:
+                let call = OrchestraSubagentCall(
+                    task: arguments?["task"]?.stringValue ?? "",
+                    prompt: arguments?["prompt"]?.stringValue ?? "")
+                guard let orchestraSubagentHandler = orchestraSubagentHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraSubagentResult.denied(
+                            message: "Nucleic-managed Orchestra subagents are not enabled.")
+                            .wireJSON())
+                }
+                let reply = await orchestraSubagentHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.macVMControlToolName:

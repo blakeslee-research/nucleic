@@ -335,8 +335,16 @@ async function pushLiveActivity(request: Request, env: Env): Promise<Response> {
   // An alerting update sounds/vibrates through the glance (replaces the wake tickle / banner for a
   // phone that already has a Live Activity); the payload builder ignores it for start/end.
   const alert = body.alert === "approval" || body.alert === "input" ? body.alert : null;
-  const payload = liveActivityPayload(body.event ?? "update", body.contentState ?? null, Date.now(), start, alert);
-  const result = await sendLiveActivityApns({ ...cfg, env: apsEnv, topic }, body.token, payload);
+  const event = body.event ?? "update";
+  const payload = liveActivityPayload(event, body.contentState ?? null, Date.now(), start, alert);
+  // Mix APNs priorities so routine traffic can't starve the ActivityKit budget (which shrinks the
+  // longer the app is backgrounded): a plain content-state update rides low priority `5` (off the
+  // budget), while the pushes that must land promptly — the push-to-`start`, the `end`, and an
+  // alerting "needs you" update — ride `10`. Without this, a busy session's frequent priority-10
+  // updates exhausted the budget while the phone was away and the next push-to-start got throttled
+  // — the glance failing to appear after a long background (docs/UX_IOS.md §5.3).
+  const priority = event === "update" && alert === null ? "5" : "10";
+  const result = await sendLiveActivityApns({ ...cfg, env: apsEnv, topic }, body.token, payload, priority);
   logPush("liveActivity", body.deviceId, `${topic}.push-type.liveactivity`, apsEnv, result);
   return json(result, result.status === 200 ? 200 : 502);
 }

@@ -263,6 +263,14 @@ public struct ControlVMEntry: Identifiable, Sendable, Equatable {
     /// Live CPU/RAM of the running guest, best-effort. `nil` until the first probe lands (or when a
     /// probe fails), so the meters appear once there's a real reading rather than showing zeros.
     public let usage: MacVMResourceSample?
+    /// A short activity note replacing the plain boot/OS subtext for a **system-managed** VM (e.g.
+    /// "Installing apps…" on the base image booted to inject user apps). `nil` for an ordinary
+    /// per-session guest, whose subtext is just its OS + boot status.
+    public let detail: String?
+    /// Whether the user may stop this VM from the panel. `false` for a system-managed VM the app is
+    /// driving itself (the base-image maintenance boot), where a manual stop mid-op would tear the
+    /// base disk; such rows show no Stop/Observe controls.
+    public let stoppable: Bool
 
     public var id: String { name }
 
@@ -276,7 +284,7 @@ public struct ControlVMEntry: Identifiable, Sendable, Equatable {
 
     public init(
         sessionID: SessionID?, name: String, title: String, os: GuestOS, booting: Bool,
-        usage: MacVMResourceSample?
+        usage: MacVMResourceSample?, detail: String? = nil, stoppable: Bool = true
     ) {
         self.sessionID = sessionID
         self.name = name
@@ -284,6 +292,8 @@ public struct ControlVMEntry: Identifiable, Sendable, Equatable {
         self.os = os
         self.booting = booting
         self.usage = usage
+        self.detail = detail
+        self.stoppable = stoppable
     }
 }
 

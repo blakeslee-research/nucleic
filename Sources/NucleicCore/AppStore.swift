@@ -626,6 +626,7 @@ public final class AppStore: ConflictArbiter {
     /// Defaults applied to newly-created chats (set by the app from Settings).
     public var defaultModel: String?
     public var defaultEffort: String?
+    public var defaultOrchestraWorkerModel: String?
     public var defaultAuto: Bool = false
     public var defaultAutoShip: Bool = false
 
@@ -3860,11 +3861,23 @@ public final class AppStore: ConflictArbiter {
         } else {
             observed = nil
         }
-        guard let op = observed else { return }
         guard let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
-        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return }
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled else { return }
 
+        // Structured-edit backstop (NVRSION): a raw shell command may have mutated worktree files
+        // without emitting a `fileChange` (e.g. `sed -i`, `echo > file` that slipped past the deny
+        // in exec/full-auto mode). Capture that residue into the trunk so nothing an agent changed
+        // is left untracked. Runs for unclassified commands (unknown effect) and known-mutating
+        // ones; known read-only commands and git/gh (owned by their own interceptors) are skipped.
+        if isNvrsionSession(session, in: project), let trunkPath = session.worktreePath,
+            observed?.isMutating != false, !Self.isVCSCommand(call)
+        {
+            await captureCommandResidue(
+                sessionID: sessionID, controller: controller, session: session, trunkPath: trunkPath)
+        }
+
+        guard let op = observed else { return }
         let preview = Self.outputPreview(stdout: call.stdout, stderr: call.stderr)
         let event = CommandInterceptorEvent(
             sessionID: sessionID, sessionTitle: session.title, command: op.command,
@@ -3877,6 +3890,43 @@ public final class AppStore: ConflictArbiter {
         }
         commandLog.notice(
             "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(op.label, privacy: .public)")
+    }
+
+    /// Land any untracked worktree residue a shell command left behind, attributed to this session
+    /// but never sweeping up a file another session currently holds a lock on (the trunk is one
+    /// shared working tree). Surfaces a transcript note and arms auto-integration when it commits.
+    private func captureCommandResidue(
+        sessionID: SessionID, controller: SessionController, session: Session, trunkPath: String
+    ) async {
+        let ownedByOthers = Set(
+            await lockManager.rawState().holds
+                .filter { $0.session != sessionID }
+                .map(\.path))
+        let landed = await nvrsionTrunk.landResidue(
+            trunkPath: trunkPath, session: sessionID, excluding: ownedByOthers,
+            message: "nvrsion: captured shell edit")
+        guard !landed.isEmpty else { return }
+        nvrsionPendingByID[session.projectID] = true
+        for rel in landed { nvrsionTurnLanded[sessionID, default: []].insert(rel) }
+        reconsiderNvrsionAutoIntegration(session.projectID)
+        let list = landed.count <= 3
+            ? landed.joined(separator: ", ")
+            : "\(landed.prefix(3).joined(separator: ", ")) +\(landed.count - 3) more"
+        await controller.note(
+            "\(NoteEvent.nvrsionPrefix) captured untracked shell edit: \(list)",
+            icon: "checkmark.circle")
+    }
+
+    /// Whether a reported command is a git/gh invocation — those mutate files as a side effect of
+    /// version-control ops that the dedicated git/gh interceptors already track, so residue capture
+    /// skips them to avoid re-committing (e.g.) a `git checkout`'s working-tree changes.
+    private static func isVCSCommand(_ call: MCPApprovalServer.CommandReportCall) -> Bool {
+        let head =
+            call.argv.first
+            ?? call.commandLine?.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init)
+            ?? ""
+        let name = (head as NSString).lastPathComponent
+        return name == "git" || name == "gh"
     }
 
     /// A single-line, length-capped preview of a command's captured output for the feed's
@@ -4114,6 +4164,15 @@ public final class AppStore: ConflictArbiter {
                 refreshMacVMUsageInBackground(name: entry.name)
             }
             vms.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            // The transient base-image VM booted to inject user apps (Settings → Import) is
+            // system-managed — not in the per-session `live` registry — so surface it as its own row
+            // (no Observe/Stop, with a live activity note) after the session guests, so the user sees
+            // the base is running while apps install.
+            if let m = await macVMManager.baseMaintenanceVM() {
+                vms.append(ControlVMEntry(
+                    sessionID: nil, name: m.name, title: "Base image", os: m.os,
+                    booting: m.booting, usage: nil, detail: m.activity, stoppable: false))
+            }
         }
 
         return ControlSnapshot(
@@ -4551,10 +4610,17 @@ public final class AppStore: ConflictArbiter {
             autoShip: resolvedAutoShip,
             createdAt: now(), updatedAt: now())
 
+        let subagentSpawner: OrchestraSubagentSpawner = { [weak self] request in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available to spawn a worker.")
+            }
+            return await self.spawnOrchestraSubagent(request, parent: session, project: project)
+        }
         let controller = SessionController(
             session: session, backend: backendFactory(session), transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
-            metadataStore: database, conversational: true, now: now)
+            metadataStore: database, conversational: true,
+            orchestraSubagentSpawner: subagentSpawner, now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try? await database.saveSession(session)
@@ -4571,6 +4637,57 @@ public final class AppStore: ConflictArbiter {
             maybeNameSession(sessionID, firstMessage: trimmedPrompt)
         }
         return sessionID
+    }
+
+
+    /// Spawn one Orchestra worker as a first-class Nucleic session and wait for its turn to finish.
+    /// The parent receives the worker's final assistant text, while the app retains the full child
+    /// lifecycle: sidebar row, transcript, approvals, sandbox/container command observation, and model.
+    private func spawnOrchestraSubagent(
+        _ request: OrchestraSubagentRequest, parent: Session, project: Project
+    ) async -> OrchestraSubagentResult {
+        let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else {
+            return .denied(message: "Worker prompt is required.")
+        }
+        let workerModel = defaultOrchestraWorkerModel ?? parent.model
+        let title = Self.orchestraWorkerTitle(for: request.task)
+        do {
+            let id = try await createSession(
+                in: project, title: title, prompt: prompt,
+                model: workerModel, effort: OrchestrationMode.resolvedOrchestraEffort,
+                useWorktree: !project.nvrsionActive, auto: true, autoShip: false)
+            guard let controller = controllers[id] else {
+                return .failed(
+                    sessionID: id, title: title, model: workerModel,
+                    message: "Worker session was created but its controller is unavailable.")
+            }
+            await controller.join()
+            let snapshot = await controller.snapshot
+            let events = await controller.transcriptSoFar()
+            let lastError = events.reversed().compactMap { event -> AgentError? in
+                if case .error(let error) = event.kind { return error }
+                return nil
+            }.first
+            if let lastError {
+                return .failed(
+                    sessionID: id, title: snapshot.session.title, model: snapshot.session.model,
+                    message: lastError.message)
+            }
+            let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .completed(
+                sessionID: id, title: snapshot.session.title, model: snapshot.session.model,
+                output: output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+        } catch {
+            return .failed(sessionID: nil, title: title, model: workerModel, message: "\(error)")
+        }
+    }
+
+    private static func orchestraWorkerTitle(for task: String) -> String {
+        let trimmed = task.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.isEmpty ? "Orchestra worker" : trimmed
+        let collapsed = base.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return collapsed.count <= 64 ? collapsed : String(collapsed.prefix(61)) + "..."
     }
 
     public func respondToOpenApproval(_ id: ApprovalID, _ decision: Decision) async {
