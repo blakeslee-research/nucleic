@@ -5475,6 +5475,9 @@ public final class AppStore: ConflictArbiter {
         let stale = summaries.filter { summary in
             summary.isCompleted && !summary.archived && !summary.favorite
                 && summary.id != openSessionID && summary.updatedAt <= cutoff
+                // Ephemeral (Scratch) chats have their own discard-on-close lifecycle — never
+                // auto-archive them (they don't live in the sidebar this sweep tidies).
+                && summary.projectID != Self.ephemeralProjectID
         }
         for summary in stale {
             await setSessionArchived(summary.id, true)
