@@ -448,6 +448,7 @@ extension AgentEvent.Kind: Codable {
         case "approvalResolved": self = .approvalResolved(try ApprovalResolved(from: decoder))
         case "usage": self = .usage(try Usage(from: decoder))
         case "rateLimit": self = .rateLimit(try RateLimit(from: decoder))
+        case "codexUsage": self = .codexUsage(try CodexUsage(from: decoder))
         case "turnCompleted": self = .turnCompleted(try TurnCompleted(from: decoder))
         case "runFinished": self = .runFinished(try RunFinished(from: decoder))
         case "error": self = .error(try AgentError(from: decoder))
