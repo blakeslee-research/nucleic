@@ -110,6 +110,18 @@ trait Text {
     fn get_text(&self, start_offset: i32, end_offset: i32) -> zbus::Result<String>;
 }
 
+/// The Nucleic geometry helper (a GNOME Shell extension, docs/LINUX_VM_SEMANTIC_AGENT.md Phase 2) —
+/// the compositor's source of truth for the focused window's global origin, which AT-SPI can't provide
+/// on Wayland. Lives on the SESSION bus (where gnome-shell publishes it), not the a11y bus.
+#[zbus::proxy(
+    interface = "org.nucleic.Geometry",
+    default_service = "org.nucleic.Geometry",
+    default_path = "/org/nucleic/Geometry"
+)]
+trait Geometry {
+    fn get_focused_window_frame(&self) -> zbus::Result<(i32, i32, i32, i32, String)>;
+}
+
 /// An AT-SPI object address: the app's unique D-Bus name + the object path.
 type ObjRef = (String, String);
 
