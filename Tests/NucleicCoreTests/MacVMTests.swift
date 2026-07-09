@@ -22,6 +22,21 @@ import Testing
         #expect(name.contains(sid.short.lowercased()))
     }
 
+    // MARK: - VM lifecycle tool (mac_vm_control / linux_vm_control) reply framing
+
+    @Test func vmControlReplyWireJSONCarriesStateOrDenial() throws {
+        let ok = try JSONValue(parsing: Data(
+            MCPApprovalServer.VMControlReply.ok(state: "suspended", message: "frozen").wireJSON().utf8))
+        #expect(ok["ok"]?.boolValue == true)
+        #expect(ok["state"]?.stringValue == "suspended")
+        #expect(ok["message"]?.stringValue == "frozen")
+        let denied = try JSONValue(parsing: Data(
+            MCPApprovalServer.VMControlReply.denied(message: "not running").wireJSON().utf8))
+        #expect(denied["denied"]?.boolValue == true)
+        #expect(denied["message"]?.stringValue == "not running")
+        #expect(denied["state"] == nil)  // a denial carries no lifecycle state
+    }
+
     // MARK: - MAC normalization + lease parsing
 
     @Test func normalizeMACIsLeadingZeroInsensitive() {
@@ -345,6 +360,30 @@ import Testing
             allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: true)
         #expect(!off.contains("mac_vm_computer"))
         #expect(on.contains("mac_vm_computer"))
+    }
+
+    @Test func vmLifecycleGuidanceTracksVMExposure() {
+        // Distinctive per-block phrases — the Linux block name-drops `mac_vm_control` as "the
+        // sibling of…", so a bare `contains("mac_vm_control")` would cross-match.
+        let macBlock = "manage that macOS VM's lifecycle"
+        let linuxBlock = "manage that Linux VM's lifecycle"
+        // No VM exposed → neither control block appears.
+        let none = SessionController.sandboxBuildGuidance(allowHostExec: true)
+        #expect(!none.contains(macBlock))
+        #expect(!none.contains(linuxBlock))
+        // The control block rides on the VM being usable at all — even computer-use-only exposure.
+        let macExec = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true)
+        #expect(macExec.contains(macBlock))
+        #expect(!macExec.contains(linuxBlock))
+        let macComputerOnly = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: false, allowMacVMComputer: true)
+        #expect(macComputerOnly.contains(macBlock))
+        // Linux control is gated on the Linux VM independently.
+        let linux = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowLinuxVMExec: true)
+        #expect(linux.contains(linuxBlock))
+        #expect(!linux.contains(macBlock))
     }
 
     // MARK: - Computer-use command builders

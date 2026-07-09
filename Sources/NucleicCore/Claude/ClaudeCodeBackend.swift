@@ -424,6 +424,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return await self.handleMacVMOperatorCall(call, hostWorktree: hostWorktree)
                 }
             }
+            // macOS-VM lifecycle bridge: expose `mac_vm_control` whenever this session can use the
+            // macOS VM at all (exec or computer-use), so the agent can stop/suspend/resume/restart/kill
+            // the VM it booted. Not gated — it only manages the agent's own disposable VM.
+            if (run.allowMacVMExec || run.allowMacVMComputer), macVMManager != nil {
+                await server.registerMacVMControl(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMControlCall(call)
+                }
+            }
             // Linux-VM bridge: exposes `linux_vm_exec` — this session's own isolated Linux VM (the
             // lighter, faster-booting sibling of the macOS VM), for Linux dev work a container can't do.
             if run.allowLinuxVMExec, macVMManager != nil {
@@ -440,6 +449,13 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerLinuxVMComputer(token: token) { [weak self] call in
                     guard let self else { return .denied(message: "Session terminated") }
                     return await self.handleLinuxVMComputerCall(call, hostWorktree: hostWorktree)
+                }
+            }
+            // Linux-VM lifecycle bridge: the Linux sibling of `mac_vm_control` above.
+            if (run.allowLinuxVMExec || run.allowLinuxVMComputer), macVMManager != nil {
+                await server.registerLinuxVMControl(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleLinuxVMControlCall(call)
                 }
             }
             // Agent-container bridge: exposes `linux_container` so the agent can spin up its own
@@ -534,6 +550,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             if run.allowLinuxVMComputer, macVMManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedLinuxVMComputerToolName)
+            }
+            // Pre-allow the VM lifecycle tools so their ops reach our handler directly (no per-op
+            // prompt — they only manage the agent's own disposable VM). Exposed alongside the VM.
+            if (run.allowMacVMExec || run.allowMacVMComputer), macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedMacVMControlToolName)
+            }
+            if (run.allowLinuxVMExec || run.allowLinuxVMComputer), macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMControlToolName)
             }
             // Pre-allow `linux_container` so lifecycle ops reach our handler directly (the sole gate).
             if run.allowAgentContainers, containerManager != nil {
@@ -1053,6 +1077,25 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    /// Drop the one-time "VM opened" transcript note when a guest becomes usable *anew* for this
+    /// session, so the chat gets a clickable "Open VM Monitor" affordance (the flagged note the
+    /// transcript renders with a button). Fires on a cold open — it wasn't live (a fresh clone, or a
+    /// reboot from a stopped / idle-stopped clone) — and on a thaw from suspension — it was live but
+    /// paused, which `ensureRunning` (or an explicit `mac_vm_control resume`) transparently resumes.
+    /// Both flags are the VM's state *before* the boot, since a suspended VM still reads as running
+    /// (it stays in the live registry, just paused) and would otherwise slip past. A plain reuse of an
+    /// already-running, unpaused VM adds nothing. `label` names the guest OS in the copy.
+    private func announceVMOpened(wasRunning: Bool, wasPaused: Bool, label: String) {
+        guard !wasRunning || wasPaused else { return }
+        let verb = wasPaused ? "Resumed" : "Opened"
+        emit(
+            .note(NoteEvent(
+                text: "\(verb) the \(label) VM. Open the VM Monitor to watch its screen.",
+                icon: "display",
+                vmMonitor: true)),
+            nativeType: nil)
+    }
+
     /// Gate + run a `mac_vm_exec` call: it boots or reuses **this session's own** isolated macOS VM and
     /// runs the command inside it over SSH. `hostWorktree` is shared into the VM so the build sees the
     /// repo (guest path `/Volumes/My Shared Files/workspace`). Because each session gets a distinct VM,
@@ -1126,6 +1169,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // MacVMEngine.performBoot. Only announce the boot when the VM isn't already up; a reuse is
             // quick and needs no note.
             let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
             if !alreadyRunning {
                 emit(
                     .note(NoteEvent(
@@ -1137,6 +1183,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }  // re-arm the idle timer after the turn
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
             emit(
                 .note(NoteEvent(
                     text: "Running in the macOS VM: \(Self.oneLine(call.command))",
@@ -1175,9 +1222,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         do {
+            let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
                 ref: call.ref, value: call.value,
@@ -1232,9 +1284,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             computerUse: macVMComputerAllowed)
         let runningName: String
         do {
+            let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
             runningName = name
             activeMacVMName = name
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
         } catch {
             return .denied(message: "macOS VM error: \(String(describing: error))")
         }
@@ -1344,6 +1401,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             computerUse: linuxVMComputerAllowed)
         do {
             let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
             if !alreadyRunning {
                 emit(
                     .note(NoteEvent(
@@ -1354,6 +1414,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeLinuxVMName = name
             defer { Task { await manager.finished(name: name) } }
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux")
             emit(
                 .note(NoteEvent(
                     text: "Running in the Linux VM: \(Self.oneLine(call.command))",
@@ -1396,9 +1457,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
         do {
+            let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
             activeLinuxVMName = name
             defer { Task { await manager.finished(name: name) } }
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux")
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
                 ref: call.ref, value: call.value,
@@ -1407,6 +1473,102 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .ok(text: summary, imageBase64: image)
         } catch {
             return .denied(message: "Linux VM error: \(String(describing: error))")
+        }
+    }
+
+    /// Handle a `mac_vm_control` call: apply one lifecycle op to this session's macOS VM.
+    private func handleMacVMControlCall(
+        _ call: MCPApprovalServer.VMControlCall
+    ) async -> MCPApprovalServer.VMControlReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The macOS VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the macOS VM.")
+        }
+        return await performVMControl(
+            op: call.op, vmName: MacVMManager.vmName(for: sid), label: "macOS", manager: manager)
+    }
+
+    /// Handle a `linux_vm_control` call: the Linux-VM sibling of ``handleMacVMControlCall(_:)``.
+    private func handleLinuxVMControlCall(
+        _ call: MCPApprovalServer.VMControlCall
+    ) async -> MCPApprovalServer.VMControlReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The Linux VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the Linux VM.")
+        }
+        return await performVMControl(
+            op: call.op, vmName: MacVMManager.linuxVMName(for: sid), label: "Linux", manager: manager)
+    }
+
+    /// Shared core for `mac_vm_control` / `linux_vm_control`: apply one lifecycle `op` to the named
+    /// per-session VM. Not approval-gated — the blast radius is the agent's own disposable VM (exposure
+    /// is the opt-in boundary, like the computer-use tools), and these ops only change that VM's power
+    /// state. `label` is the guest-OS word ("macOS" / "Linux") used in the notes and messages.
+    private func performVMControl(
+        op rawOp: String, vmName: String, label: String, manager: MacVMManager
+    ) async -> MCPApprovalServer.VMControlReply {
+        let op = rawOp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch op {
+        case "status":
+            if await manager.isRunning(name: vmName) {
+                let state = await manager.isPaused(name: vmName) ? "suspended" : "running"
+                return .ok(state: state, message: "The \(label) VM is \(state).")
+            }
+            let exists = await manager.exists(name: vmName)
+            return .ok(
+                state: exists ? "stopped" : "absent",
+                message: exists
+                    ? "The \(label) VM is stopped; its disk is kept, so the next command reboots it."
+                    : "No \(label) VM exists yet for this session.")
+
+        case "stop":
+            await manager.stop(name: vmName)
+            return .ok(
+                state: "stopped",
+                message: "Stopped the \(label) VM (freed its RAM; the next command reboots it).")
+
+        case "suspend":
+            let paused = await manager.suspend(name: vmName)
+            return paused
+                ? .ok(
+                    state: "suspended",
+                    message: "Suspended the \(label) VM (frozen in RAM; `resume` — or the next "
+                        + "command — thaws it instantly).")
+                : .denied(message: "The \(label) VM isn't running, so there's nothing to suspend.")
+
+        case "resume":
+            let resumed = await manager.resume(name: vmName)
+            // An explicit thaw re-opens the guest's live screen — surface the monitor link, same as the
+            // transparent resume a reusing exec/computer call triggers.
+            if resumed { announceVMOpened(wasRunning: true, wasPaused: true, label: label) }
+            return resumed
+                ? .ok(state: "running", message: "Resumed the \(label) VM.")
+                : .denied(message: "The \(label) VM isn't suspended.")
+
+        case "restart":
+            guard await manager.exists(name: vmName) else {
+                return .denied(
+                    message: "No \(label) VM exists yet to restart — run a command to boot one first.")
+            }
+            await manager.restart(name: vmName)
+            return .ok(state: "running", message: "Restarted the \(label) VM.")
+
+        case "kill", "remove":
+            let removed = await manager.remove(name: vmName)
+            return .ok(
+                state: "removed",
+                message: removed
+                    ? "Killed the \(label) VM and deleted its disk clone (the next command boots a "
+                        + "fresh one)."
+                    : "No \(label) VM clone remained to kill.")
+
+        default:
+            return .denied(
+                message: "Unknown op '\(rawOp)'. Use status, stop, suspend, resume, restart, or kill.")
         }
     }
 
