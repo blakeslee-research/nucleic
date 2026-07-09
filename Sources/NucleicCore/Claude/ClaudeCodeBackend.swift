@@ -1560,8 +1560,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     }
 
     /// Drain a container `exec` handle to completion: collect stdout/stderr concurrently and await the
-    /// exit code. The line streams strip the trailing newline, so re-add one per line.
-    private func drainContainerExec(
+    /// exit code. The line streams strip the trailing newline, so re-add one per line. `nonisolated`
+    /// so the two `async let` collectors run off-actor (and don't serialize on this actor).
+    private nonisolated func drainContainerExec(
         _ handle: any ProcessHandle
     ) async -> (exitCode: Int32, stdout: String, stderr: String) {
         func collect(_ stream: AsyncThrowingStream<Data, Error>) async -> String {
