@@ -355,10 +355,26 @@ async fn find_active_app(conn: &zbus::Connection) -> Result<ObjRef, String> {
 
 // ---- op dispatch ----------------------------------------------------------------------------------
 
-/// Per-connection state: the a11y-bus connection (shared) + the last dump's ref registry.
+/// Per-connection state: the a11y-bus connection + the session-bus connection (for the compositor
+/// geometry helper) + the last dump's ref registry.
 struct Session {
-    conn: zbus::Connection,
+    conn: zbus::Connection,    // AT-SPI a11y bus
+    session: zbus::Connection, // session bus (org.nucleic.Geometry lives here)
     refs: Vec<ObjRef>,
+}
+
+impl Session {
+    /// The focused window's global origin from the geometry helper, or `None` if the helper isn't
+    /// present (extension not installed/enabled) — then frames fall back to raw AT-SPI extents.
+    async fn focused_origin(&self) -> Option<(i32, i32)> {
+        let g = GeometryProxy::new(&self.session).await.ok()?;
+        let (x, y, w, h, _title) = g.get_focused_window_frame().await.ok()?;
+        if w > 0 && h > 0 {
+            Some((x, y))
+        } else {
+            None
+        }
+    }
 }
 
 fn err(msg: impl Into<String>) -> Value {
