@@ -1183,7 +1183,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }  // re-arm the idle timer after the turn
-            announceVMOpened(wasRunning: alreadyRunning, label: "macOS")
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
             emit(
                 .note(NoteEvent(
                     text: "Running in the macOS VM: \(Self.oneLine(call.command))",
@@ -1229,7 +1229,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }
-            announceVMOpened(wasRunning: alreadyRunning, label: "macOS")
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
                 ref: call.ref, value: call.value,
@@ -1291,7 +1291,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             runningName = name
             activeMacVMName = name
-            announceVMOpened(wasRunning: alreadyRunning, label: "macOS")
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
         } catch {
             return .denied(message: "macOS VM error: \(String(describing: error))")
         }
