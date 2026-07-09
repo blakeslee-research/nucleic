@@ -7650,7 +7650,7 @@ extension AppStore: SyncHostBridge {
         }
         return DashboardSnapshot(
             counts: counts, activity: activity, projects: projects, todos: todos,
-            usage: wireUsage(), statusFeeds: wireStatusFeeds())
+            usage: wireUsage(), codexUsage: codexUsage, statusFeeds: wireStatusFeeds())
     }
 
     /// The account quota windows for the phone's gauges — the same `subscriptionUsage`
