@@ -557,6 +557,7 @@ private struct MacVMSettingsTab: View {
         .onAppear {
             reconcileBaseImageChoice()
             bundledApps = MacVMSettings.bundledAppPaths
+            selectedPackageIDs = Set(MacVMSettings.selectedPackageIDs)
             // Exposing a session's own VMs is now always-on — normalize any stored opt-out.
             exposeByDefault = true
             linuxExposeByDefault = true
