@@ -503,6 +503,14 @@ public actor MCPApprovalServer {
     /// Fully-qualified name — pre-allowed so the container lifecycle op reaches our handler directly
     /// (the handler is the sole gate). Only advertised when a handler is registered.
     public static let qualifiedLinuxContainerToolName = "mcp__nucleic__linux_container"
+    public static let macVMControlToolName = "mac_vm_control"
+    /// Fully-qualified name — pre-allowed so the macOS-VM lifecycle op reaches our handler directly (no
+    /// per-op prompt; the VM is the agent's own disposable one). Only advertised when a handler is
+    /// registered.
+    public static let qualifiedMacVMControlToolName = "mcp__nucleic__mac_vm_control"
+    public static let linuxVMControlToolName = "linux_vm_control"
+    /// Fully-qualified name — the Linux-VM sibling of ``qualifiedMacVMControlToolName``.
+    public static let qualifiedLinuxVMControlToolName = "mcp__nucleic__linux_vm_control"
 
     private var listener: NWListener?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
