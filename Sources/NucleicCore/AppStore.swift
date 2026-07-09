@@ -5543,6 +5543,20 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Reclaim ephemeral scratch directories with no live session — orphans left by a crash or by a
+    /// truly-ephemeral chat whose window never got a clean close. Run at launch, after `loadSessions`
+    /// has reconstructed every persisted (Saved) ephemeral chat into a controller, so any scratch dir
+    /// not backed by a controller is genuinely dead. Best-effort; failures are retried next launch.
+    public func sweepOrphanedScratchDirs() {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: ephemeralScratchBase, includingPropertiesForKeys: nil) else { return }
+        let live = Set(controllers.keys.map(\.rawValue))
+        for dir in dirs where !live.contains(dir.lastPathComponent) {
+            try? fm.removeItem(at: dir)
+        }
+    }
+
     /// One archived-worktree cleanup pass. Reclaims the worktree checkout of every chat that
     /// has stayed archived longer than `archivedWorktreeCleanupInterval`, freeing the disk a
     /// full checkout occupies. The branch (and any uncommitted work, committed as WIP first)
