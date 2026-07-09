@@ -51,6 +51,14 @@ final class EphemeralChatWindowController: NSObject, NSWindowDelegate {
         entries[sessionID] = Entry(window: window, store: store)
     }
 
+    /// Programmatically close a scratch window (used by the in-window Discard action, which has
+    /// already torn the session down). Removing the entry first means `windowWillClose` finds
+    /// nothing to hand off, so the discard isn't attempted twice.
+    func close(_ sessionID: SessionID) {
+        guard let entry = entries.removeValue(forKey: sessionID) else { return }
+        entry.window.close()
+    }
+
     /// A window closing (red button / ⌘W) discards a truly-ephemeral chat; a Saved one is kept and
     /// can be reopened later. `AppStore` makes that decision from its Saved set.
     func windowWillClose(_ notification: Notification) {
