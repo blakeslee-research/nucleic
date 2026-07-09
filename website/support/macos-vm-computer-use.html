@@ -218,7 +218,7 @@
 
   <section id="enable">
     <h2><span class="n">03</span>Turning it on</h2>
-    <p>In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">macOS virtual machines</span>, turn on <span class="ui">Kernel-level use</span>. Sessions then expose the <code>mac_vm_computer</code> tool to the agent.</p>
+    <p>In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Computer use</span>, turn on <span class="ui">Kernel-level use</span>. Sessions then expose the <code>mac_vm_computer</code> tool to the agent.</p>
     <p>The first call to the tool boots that session's VM, which takes a minute or two; later calls reuse the already-running VM, so they're fast. You don't launch anything by hand — the agent invokes the tool and the session's VM spins up on demand.</p>
     <p>Two things need to be in place first:</p>
     <ul>
