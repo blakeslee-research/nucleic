@@ -389,7 +389,8 @@ public actor SessionController {
             }
             return text
         }()
-        let tail = macVM + computer + container + linuxVM + linuxComputer + ladder
+        let tail = macVM + computer + macVMControl + container + linuxVM + linuxComputer
+            + linuxVMControl + ladder
         if allowHostExec {
             return base + " " + """
                 A `host_exec` tool runs a command on the macOS host (in this session's worktree) \
