@@ -1798,6 +1798,7 @@ private struct ChatSettingsTab: View {
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
     @AppStorage(AutoArchivePolicy.storageKey) private var autoArchiveRaw = AutoArchivePolicy.fallback.rawValue
     @AppStorage(ArchivedWorktreeCleanupPolicy.storageKey) private var worktreeCleanupRaw = ArchivedWorktreeCleanupPolicy.fallback.rawValue
+    @AppStorage(EphemeralChatPolicy.savedByDefaultKey) private var scratchSavedByDefault = true
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
     private var autoArchivePolicy: AutoArchivePolicy { AutoArchivePolicy(rawValue: autoArchiveRaw) ?? .fallback }
@@ -1827,6 +1828,15 @@ private struct ChatSettingsTab: View {
                 Picker("Delete archived chat worktrees", selection: $worktreeCleanupRaw) {
                     ForEach(ArchivedWorktreeCleanupPolicy.allCases) { Text($0.label).tag($0.rawValue) }
                 }
+            }
+
+            Section("Scratch chats") {
+                Toggle("Keep scratch chats by default", isOn: $scratchSavedByDefault)
+                Text(scratchSavedByDefault
+                    ? "New out-of-project (Scratch) chats are kept when you close their window; switch a chat to Ephemeral in its window to discard it on close."
+                    : "New out-of-project (Scratch) chats are discarded — along with their scratch workspace — when you close their window; switch a chat to Saved in its window to keep it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

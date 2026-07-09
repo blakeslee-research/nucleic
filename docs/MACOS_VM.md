@@ -341,6 +341,26 @@ container's identical-path bind mounts, a macOS guest auto-mounts virtiofs share
 working directory is **`/Volumes/My Shared Files/workspace`**. No in-guest mount action is required —
 the automount tag does it.
 
+### 6.1 Host-path re-creation
+
+Because the guest sees the repo at a *different* path than the host, any build artifact that captured
+an absolute path — SwiftPM's `.build`, Xcode DerivedData, `compile_commands.json`, `.o` debug maps,
+generated project references, package caches — points at a directory that doesn't exist in the guest,
+and the build fails. To fix this the engine re-creates each share's **original host path** inside the
+guest once the agent is ready (`MacVMEngine+HostPaths.swift`, driven by
+`MacVMSpec.Mount.recreateHostPath`, default on). The mechanism is per-OS:
+
+* **macOS** — the guest **symlinks** the original host path → `/Volumes/My Shared Files/<name>`
+  (macOS only automounts virtiofs at that fixed location; arbitrary mount points aren't supported).
+  The provisioned `agent` account's passwordless sudo creates the parent chain + the link, and only a
+  path that's absent or already a symlink is touched — a real directory is never clobbered.
+* **Linux** — the guest **bind-mounts** the share at the identical path, so it's a real directory
+  backed by the same virtiofs inode (matching the container's identical-path model), falling back to a
+  symlink if the bind can't be made (see [LINUX_VM.md](LINUX_VM.md)).
+
+The step is idempotent (safe on every boot / clone restart) and best-effort — a share that can't be
+reconstructed logs and is skipped; the build just falls back to the guest share path.
+
 ---
 
 ## 7. Entitlements
@@ -514,6 +534,10 @@ One tool, an `action` discriminator:
   primitive in the input path, so a scroll maps to repeated arrow-key presses in the intended
   direction. Treat it as coarse.
 - `launch_app` — bring up an app by name (`open -a`).
+- `open_browser` — a shortcut over `launch_app`: open a well-known browser by short name (`chrome`,
+  `firefox`, `safari`, `edge`; default `safari`), resolving the right `.app`/binary per guest OS so the
+  agent needn't know install paths, then waiting for its window before the screenshot. On the Linux
+  base only `firefox` ships preinstalled. See `MacVMEngine.knownBrowsers`.
 - `cursor_position` — read back where the pointer is.
 - `wait` — sleep briefly to let the UI settle between actions.
 

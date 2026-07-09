@@ -166,8 +166,8 @@ public actor MCPApprovalServer {
     /// exposure is the opt-in boundary.
     public struct MacVMComputerCall: Sendable {
         /// The action verb: `screenshot`, `left_click`, `right_click`, `double_click`, `mouse_move`,
-        /// `left_click_drag`, `type`, `key`, `scroll`, `cursor_position`, `launch_app`, `wait`; plus
-        /// the AX-semantic actions when the guest runs the native agent
+        /// `left_click_drag`, `type`, `key`, `scroll`, `cursor_position`, `launch_app`, `open_browser`,
+        /// `wait`; plus the AX-semantic actions when the guest runs the native agent
         /// (docs/MACOS_VM_NATIVE_AGENT.md): `ax_dump`, `ax_element_at`, `ax_press`, `ax_set_value`,
         /// `ax_focus`.
         public let action: String
@@ -175,8 +175,9 @@ public actor MCPApprovalServer {
         public let x: Int?
         public let y: Int?
         /// Payload for `type` (literal text), `key` (a chord like `cmd+s`, `return`, `tab`),
-        /// `launch_app` (an application name), or `ax_press` (an optional AX action name to perform
-        /// instead of the default `AXPress`, e.g. `AXShowMenu`).
+        /// `launch_app` (an application name), `open_browser` (a short browser name like `chrome` or
+        /// `firefox`), or `ax_press` (an optional AX action name to perform instead of the default
+        /// `AXPress`, e.g. `AXShowMenu`).
         public let text: String?
         /// For the `ax_*` element actions: the element handle from the last `ax_dump`/`ax_element_at`.
         public let ref: String?
@@ -1282,7 +1283,10 @@ public actor MCPApprovalServer {
                                 + "current cursor); `type` the literal `text`; `key` a chord in `text` "
                                 + "(e.g. \"cmd+s\", \"return\", \"tab\", \"cmd+shift+4\"); `scroll` with "
                                 + "`scroll_direction`+`scroll_amount`; `launch_app` the app named in "
-                                + "`text` (e.g. \"Safari\", \"Xcode\"); `cursor_position`; `wait` "
+                                + "`text` (e.g. \"Safari\", \"Xcode\"); `open_browser` a browser named "
+                                + "in `text` (\"chrome\", \"firefox\", \"safari\", \"edge\"; default "
+                                + "safari) — a predictable shortcut that finds and opens it, then waits "
+                                + "for its window; `cursor_position`; `wait` "
                                 + "`duration_ms` (let a window open). SEMANTIC actions (preferred when "
                                 + "available — they act on controls by identity, not coordinates, and "
                                 + "keep working even when screenshots come back blank): `ax_dump` "
@@ -1307,8 +1311,9 @@ public actor MCPApprovalServer {
                                     "description": .string(
                                         "One of: screenshot, left_click, right_click, double_click, "
                                             + "mouse_move, left_click_drag, type, key, scroll, "
-                                            + "cursor_position, launch_app, wait, ax_dump, "
-                                            + "ax_element_at, ax_press, ax_set_value, ax_focus."),
+                                            + "cursor_position, launch_app, open_browser, wait, "
+                                            + "ax_dump, ax_element_at, ax_press, ax_set_value, "
+                                            + "ax_focus."),
                                 ]),
                                 "x": .object(["type": .string("integer")]),
                                 "y": .object(["type": .string("integer")]),
@@ -1316,8 +1321,9 @@ public actor MCPApprovalServer {
                                     "type": .string("string"),
                                     "description": .string(
                                         "Text to type, a key/chord for `key`, an app name for "
-                                            + "`launch_app`, or an AX action name for `ax_press` "
-                                            + "(default AXPress)."),
+                                            + "`launch_app`, a browser name for `open_browser` "
+                                            + "(chrome/firefox/safari/edge), or an AX action name for "
+                                            + "`ax_press` (default AXPress)."),
                                 ]),
                                 "ref": .object([
                                     "type": .string("string"),
@@ -1433,7 +1439,11 @@ public actor MCPApprovalServer {
                                 + "`x`,`y`; `mouse_move` to `x`,`y`; `left_click_drag` to `x`,`y`; `type` "
                                 + "the literal `text`; `key` a chord in `text` (e.g. \"ctrl+s\", \"return\", "
                                 + "\"tab\"); `scroll` with `scroll_direction`+`scroll_amount`; `launch_app` "
-                                + "the app named in `text`; `cursor_position`; `wait` `duration_ms`. The "
+                                + "the binary named in `text`; `open_browser` a browser named in `text` "
+                                + "(\"firefox\" or \"chrome\"; default firefox — Firefox ships in the "
+                                + "base) — a predictable shortcut that finds and opens it in the desktop "
+                                + "session, then waits for its window; `cursor_position`; `wait` "
+                                + "`duration_ms`. The "
                                 + "semantic `ax_*` actions are macOS-only and unavailable here — use pixel "
                                 + "actions. This runs in the VM sandbox, so actions are NOT individually "
                                 + "approval-gated."),
@@ -1445,15 +1455,16 @@ public actor MCPApprovalServer {
                                     "description": .string(
                                         "One of: screenshot, left_click, right_click, double_click, "
                                             + "mouse_move, left_click_drag, type, key, scroll, "
-                                            + "cursor_position, launch_app, wait."),
+                                            + "cursor_position, launch_app, open_browser, wait."),
                                 ]),
                                 "x": .object(["type": .string("integer")]),
                                 "y": .object(["type": .string("integer")]),
                                 "text": .object([
                                     "type": .string("string"),
                                     "description": .string(
-                                        "Text to type, a key/chord for `key`, or an app name for "
-                                            + "`launch_app`."),
+                                        "Text to type, a key/chord for `key`, a binary name for "
+                                            + "`launch_app`, or a browser name for `open_browser` "
+                                            + "(firefox/chrome)."),
                                 ]),
                                 "scroll_direction": .object(["type": .string("string")]),
                                 "scroll_amount": .object(["type": .string("integer")]),

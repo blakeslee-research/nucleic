@@ -509,6 +509,31 @@ import Testing
         #expect(MacVMEngine.launchAppCommand("Xcode").hasSuffix("/usr/bin/open -a 'Xcode'"))
     }
 
+    // MARK: - `open_browser` shortcut
+
+    @Test func knownBrowsersCoverChromeAndFirefox() {
+        let keys = Set(MacVMEngine.knownBrowsers.map(\.key))
+        #expect(keys.isSuperset(of: ["chrome", "firefox", "safari", "edge"]))
+        let chrome = MacVMEngine.knownBrowsers.first { $0.key == "chrome" }
+        #expect(chrome?.macApp == "Google Chrome")
+        #expect(chrome?.linuxBins.contains("google-chrome") == true)
+        // Safari is macOS-only, so it isn't offered on Linux (empty binary list).
+        #expect(MacVMEngine.knownBrowsers.first { $0.key == "safari" }?.linuxBins.isEmpty == true)
+    }
+
+    @Test func linuxLaunchBinaryCommandDropsToDesktopUserAndDetaches() {
+        let cmd = MacVMEngine.linuxLaunchBinaryCommand(candidates: ["firefox", "firefox-esr"])
+        // Tries each candidate on PATH, in order.
+        #expect(cmd.contains("for b in 'firefox' 'firefox-esr'; do"))
+        #expect(cmd.contains("command -v \"$b\""))
+        // Runs as the autologin desktop user (not the root the exec agent runs as), detached.
+        #expect(cmd.contains("runuser -u 'nucleic'"))
+        #expect(cmd.contains("setsid"))
+        // Carries the desktop session's Wayland/X/D-Bus environment.
+        #expect(cmd.contains("WAYLAND_DISPLAY=wayland-0"))
+        #expect(cmd.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"))
+    }
+
     // MARK: - Native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md)
 
     @Test func agentRequestLineIsOneJSONObjectPerLine() throws {

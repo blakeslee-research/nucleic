@@ -26,6 +26,9 @@ struct NewChatComposer: View {
     /// When floating, whether starting the chat leaves the user on their current view (⌘N)
     /// rather than jumping to the new session (⌘⇧N). Ignored for the inline home bar.
     var background = false
+    /// Seed the composer straight into ephemeral (Scratch) chat mode — set by the "New Scratch
+    /// Chat" command. Applied once on appear so the user can still toggle it off.
+    var initialEphemeral = false
 
     @State private var composerHeight = ChatInputField.restingHeight
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
@@ -39,6 +42,10 @@ struct NewChatComposer: View {
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
     @State private var useWorktree = true
+    /// Chat mode: when on, this composer starts an ephemeral, out-of-project (Scratch) chat instead
+    /// of a project chat — the project/branch/worktree/ship/attach affordances are hidden and the
+    /// chat opens in its own popup window. Toggled by the "Ephemeral" button.
+    @State private var ephemeralMode = false
     /// nil until the user explicitly toggles, so the button reflects the app default.
     @State private var autoOverride: Bool?
     @State private var shipOverride: Bool?
@@ -64,6 +71,7 @@ struct NewChatComposer: View {
                 await loadBranches()
                 layoutAnimationsEnabled = true
             }
+            .onAppear { if initialEphemeral { ephemeralMode = true } }
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
     }
 
@@ -94,55 +102,69 @@ struct NewChatComposer: View {
     private var composerCore: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Menu {
-                    // One picker across the mesh (mesh session sync): local and peer-Mac
-                    // projects interleave name-sorted, a globe marking the remote ones —
-                    // matching the sidebar exactly.
-                    ForEach(store.sidebarProjects, id: \.rowID) { project in
-                        Button {
-                            lastProjectID = project.id.rawValue
-                        } label: {
-                            if project.isRemote {
-                                Label(project.name, systemImage: "globe")
-                            } else {
-                                Text(project.name)
+                // Chat-mode toggle: flip the composer between a project chat and an ephemeral,
+                // out-of-project (Scratch) chat. In chat mode the project/branch/worktree/ship/attach
+                // affordances below are hidden and the chat opens in its own popup window.
+                Toggle(isOn: $ephemeralMode) {
+                    Label("Ephemeral", systemImage: "bolt")
+                }
+                .toggleStyle(.button)
+                .tint(ephemeralMode ? composerPalette.accent : nil)
+                .fixedSize()
+                .help(ephemeralMode
+                    ? "Chat mode: starts a throwaway, out-of-project chat in a scratch workspace (its own window). Click to return to a project chat."
+                    : "Start a throwaway, out-of-project chat in a scratch workspace instead of a project.")
+                if !ephemeralMode {
+                    Menu {
+                        // One picker across the mesh (mesh session sync): local and peer-Mac
+                        // projects interleave name-sorted, a globe marking the remote ones —
+                        // matching the sidebar exactly.
+                        ForEach(store.sidebarProjects, id: \.rowID) { project in
+                            Button {
+                                lastProjectID = project.id.rawValue
+                            } label: {
+                                if project.isRemote {
+                                    Label(project.name, systemImage: "globe")
+                                } else {
+                                    Text(project.name)
+                                }
                             }
                         }
-                    }
-                    if !store.sidebarProjects.isEmpty { Divider() }
-                    Button("New Project…", systemImage: "folder.badge.plus") {
-                        showingAddProject = true
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder")
-                        Text(selectedSummary?.name ?? "Select a project")
-                        if isRemoteProject {
-                            Image(systemName: "globe").font(.caption2).foregroundStyle(.secondary)
+                        if !store.sidebarProjects.isEmpty { Divider() }
+                        Button("New Project…", systemImage: "folder.badge.plus") {
+                            showingAddProject = true
                         }
-                        Image(systemName: "chevron.down").font(.caption2)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                            Text(selectedSummary?.name ?? "Select a project")
+                            if isRemoteProject {
+                                Image(systemName: "globe").font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Image(systemName: "chevron.down").font(.caption2)
+                        }
                     }
-                }
-                .menuStyle(.button)
-                // The button menu style draws its own disclosure chevron; we supply a
-                // custom-styled one in the label above, so hide the built-in to avoid
-                // a double chevron.
-                .menuIndicator(.hidden)
-                .fixedSize()
-                // nvrsion projects have no per-session base branch and no per-session worktree —
-                // every session runs on the one shared workspace — so neither the branch picker
-                // nor the worktree toggle has anything to control; hide both. A remote project
-                // hides them too: the base branch and worktree are the owner's affairs (the
-                // wire start uses the owner's defaults).
-                if selectedProject?.nvrsionActive != true && !isRemoteProject {
-                    branchMenu
-                    Toggle(isOn: $useWorktree) {
-                        Label("Worktree", systemImage: "arrow.triangle.branch")
+                    .menuStyle(.button)
+                    // The button menu style draws its own disclosure chevron; we supply a
+                    // custom-styled one in the label above, so hide the built-in to avoid
+                    // a double chevron.
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    // nvrsion projects have no per-session base branch and no per-session worktree —
+                    // every session runs on the one shared workspace — so neither the branch picker
+                    // nor the worktree toggle has anything to control; hide both. A remote project
+                    // hides them too: the base branch and worktree are the owner's affairs (the
+                    // wire start uses the owner's defaults).
+                    if selectedProject?.nvrsionActive != true && !isRemoteProject {
+                        branchMenu
+                        Toggle(isOn: $useWorktree) {
+                            Label("Worktree", systemImage: "arrow.triangle.branch")
+                        }
+                        .toggleStyle(.checkbox)
+                        .help(useWorktree
+                            ? "Run on an isolated worktree branched from \(effectiveBranch)."
+                            : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                     }
-                    .toggleStyle(.checkbox)
-                    .help(useWorktree
-                        ? "Run on an isolated worktree branched from \(effectiveBranch)."
-                        : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                 }
                 Spacer()
                 // Provider service status (Claude / OpenAI / xAI) — a glanceable health pill,
@@ -161,12 +183,13 @@ struct NewChatComposer: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 ChatInputField(
-                    text: $draft, placeholder: "Start a new chat…",
-                    submitMode: submitMode, isEnabled: selectedSummary != nil,
+                    text: $draft,
+                    placeholder: ephemeralMode ? "Start a scratch chat…" : "Start a new chat…",
+                    submitMode: submitMode, isEnabled: ephemeralMode || selectedSummary != nil,
                     height: $composerHeight, onSend: { start(background: $0) },
-                    // Paste/drag can't stage files for a remote project — they don't ride
-                    // the mesh start verb (the attach button is already disabled).
-                    onAttach: { if !isRemoteProject { attachments.append(contentsOf: $0) } },
+                    // Paste/drag can't stage files for a remote or ephemeral chat — they don't ride
+                    // the mesh start verb / have no worktree (the attach button is already disabled).
+                    onAttach: { if !isRemoteProject && !ephemeralMode { attachments.append(contentsOf: $0) } },
                     onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)
                     .padding(8)
@@ -195,7 +218,7 @@ struct NewChatComposer: View {
                 .buttonStyle(.plain)
                 .frame(width: sendButtonWidth)
                 .help(submitMode.detail)
-                .disabled(selectedSummary == nil || !canStart)
+                .disabled(!canStart)
             }
             HStack(spacing: 8) {
                 autoToggle
@@ -207,14 +230,15 @@ struct NewChatComposer: View {
                 // Hidden for a remote project too: autoship is configured on the owner (the
                 // wire start carries no ship flag), so a toggle here would promise a merge
                 // the owner may not run.
-                if effectiveAuto && !nvrsionActive && !isRemoteProject {
+                if effectiveAuto && !nvrsionActive && !isRemoteProject && !ephemeralMode {
                     shipToggle
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
                 // Attach files/images. Sits with the left-hand controls (not beside the field) so
                 // it never indents the composer. Disabled for a remote project — attachments
-                // materialize into a local worktree, and they don't ride the mesh start verb.
-                ComposerAttachButton(isEnabled: selectedProject != nil) { picked in
+                // materialize into a local worktree, and they don't ride the mesh start verb — and
+                // for an ephemeral chat, which has no project worktree to stage them into.
+                ComposerAttachButton(isEnabled: selectedProject != nil && !ephemeralMode) { picked in
                     attachments.append(contentsOf: picked)
                 }
                 Spacer()
@@ -337,7 +361,7 @@ struct NewChatComposer: View {
     /// cue for the composer's lavender accent. Resolved from the summary so a Control project
     /// on a peer Mac themes and gates identically to a local one (its owner applies the same
     /// control gate when the chat actually starts).
-    private var isControlProject: Bool { selectedSummary?.isNucleicControlled == true }
+    private var isControlProject: Bool { !ephemeralMode && selectedSummary?.isNucleicControlled == true }
 
     /// Whether the selected project is governed by nvrsion (shared trunk). When it is, the new
     /// chat lands on the shared trunk and merges by project-level promotion, so a per-chat Merge
@@ -501,6 +525,11 @@ struct NewChatComposer: View {
     /// the thing that lights the send button.
     private var canStart: Bool {
         let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // An ephemeral chat has no project and no attachments — text is the only requirement.
+        if ephemeralMode { return hasText }
+        // A project chat needs a resolved project selection (the send button would otherwise start
+        // nothing); a local one may also start attachment-only, a remote one needs text.
+        guard selectedSummary != nil else { return false }
         return isRemoteProject ? hasText : hasText || !attachments.isEmpty
     }
 
@@ -508,6 +537,26 @@ struct NewChatComposer: View {
     /// navigating; the default (⌘Return) follows into the new session.
     private func start(background: Bool) {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Ephemeral, out-of-project (Scratch) chat: no project/branch/worktree/ship — it runs the
+        // full agent in a disposable scratch dir and opens in its own popup window (never the main
+        // detail pane, whose sidebar has no reserved project to reveal). `background` is irrelevant
+        // here; the popup window is the destination either way.
+        if ephemeralMode {
+            guard !trimmed.isEmpty else { return }
+            draft = ""
+            let text = SingularityPreparation.prepare(trimmed)
+            let model = effectiveModel
+            let effort = effectiveEffort
+            let auto = effectiveAuto
+            Task {
+                if let id = await store.startEphemeralChat(
+                    message: text, model: model, effort: effort, auto: auto) {
+                    EphemeralChatWindowController.shared.open(sessionID: id, store: store)
+                }
+            }
+            if floating { dismiss() }
+            return
+        }
         // A project on a peer Mac (mesh session sync): start the chat on its owner over the
         // mesh — the same wire verb a phone's composer uses. The local-only affordances
         // (branch, worktree, attachments, ship) are hidden for a remote selection; the new
@@ -569,7 +618,10 @@ struct NewChatComposerSheet: View {
     @State private var draft = ""
 
     var body: some View {
-        NewChatComposer(draft: $draft, floating: true, background: store.newChatComposerStartsInBackground)
+        NewChatComposer(
+            draft: $draft, floating: true,
+            background: store.newChatComposerStartsInBackground,
+            initialEphemeral: store.newChatComposerStartsEphemeral)
             // The panel keeps its own rounded card chrome; the sheet's own background is
             // cleared below so the window shows through the empty space around it.
             .background(.regularMaterial, in: .rect(cornerRadius: 16))

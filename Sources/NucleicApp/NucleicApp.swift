@@ -123,6 +123,7 @@ struct NucleicApp: App {
             store.chatDockBounceHook = { DockBounce.shared.setPending($0) }
             store.defaultModel = ModelCatalog.storedDefaultModel
             store.defaultEffort = ModelCatalog.storedDefaultEffort
+            store.defaultOrchestraWorkerModel = ModelCatalog.storedDefaultOrchestraWorkerModel
             store.defaultAuto = ModelCatalog.storedDefaultAuto
             store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
             store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls
@@ -182,6 +183,9 @@ struct NucleicApp: App {
                     // leftover controlled repos under ~/.nucleic/control/.
                     await store.loadProjects()
                     await store.loadSessions()
+                    // Reclaim ephemeral scratch dirs left orphaned by a crash / unclean close — after
+                    // loadSessions has reconstructed every persisted scratch chat into a controller.
+                    store.sweepOrphanedScratchDirs()
                     // Reconcile any transfer a prior crash/quit left mid-flight (mesh P5): clear
                     // abandoned locks now; a tombstoned source's commit finishes when its peer
                     // reconnects (via `meshPeersChanged`).
@@ -216,6 +220,12 @@ struct NucleicApp: App {
                     store.presentNewChatComposer(background: false)
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
+                // Opt-Cmd-N opens the composer straight in ephemeral (Scratch) chat mode — a
+                // throwaway, out-of-project chat that runs in its own popup window.
+                Button("New Scratch Chat") {
+                    store.presentNewChatComposer(background: true, ephemeral: true)
+                }
+                .keyboardShortcut("n", modifiers: [.command, .option])
                 // Cmd-T captures a quick idea into the home to-do inbox from anywhere.
                 Button("New To-Do") {
                     store.presentQuickTodo()
