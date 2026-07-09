@@ -328,6 +328,41 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `mac_vm_control` / `linux_vm_control` tool call: the agent manages the lifecycle of the
+    /// isolated VM it booted for this session — `status` (a read-only query), `stop` (power off, keep
+    /// the disk so the next command reboots), `suspend`/`resume` (freeze in RAM / thaw), `restart`
+    /// (stop → reboot, reclaiming RAM), or `kill` (stop and delete the disk clone). One tool, one `op`.
+    /// Not approval-gated: the blast radius is the agent's own disposable VM (exposure is the opt-in
+    /// boundary, like the computer-use tools), and these ops only change that VM's power state.
+    public struct VMControlCall: Sendable {
+        /// One of: `status`, `stop`, `suspend`, `resume`, `restart`, `kill`.
+        public let op: String
+        public init(op: String) { self.op = op }
+    }
+
+    public enum VMControlReply: Sendable {
+        case denied(message: String)
+        /// The op completed. `state` is the VM's resulting lifecycle state — one of `running`,
+        /// `suspended`, `stopped`, `removed`, or `absent`; `message` is a short human note.
+        case ok(state: String, message: String)
+
+        /// Text-block JSON the agent reads back from the tool result.
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .ok(let state, let message):
+                return JSONValue.object([
+                    "ok": .bool(true),
+                    "state": .string(state),
+                    "message": .string(message),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
     /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
