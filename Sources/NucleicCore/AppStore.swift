@@ -4157,7 +4157,10 @@ public final class AppStore: ConflictArbiter {
             var titleByVMName: [String: String] = [:]
             for (_, controller) in controllers {
                 let session = await controller.snapshot.session
+                // A session may run either guest OS, so index both its macOS and Linux VM names —
+                // otherwise a Linux VM falls back to a generic title instead of its chat's.
                 titleByVMName[MacVMManager.vmName(for: session.id)] = session.title
+                titleByVMName[MacVMManager.linuxVMName(for: session.id)] = session.title
             }
             let running = await macVMManager.runningVMs()
             let liveNames = Set(running.map(\.name))
