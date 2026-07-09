@@ -90,7 +90,7 @@ public enum WorktreeMutationGuard {
     /// contents by hand — as opposed to build/compiler tools whose file output is a legitimate
     /// artifact and must not be blocked.
     private static let contentEmitters: Set<String> = [
-        "echo", "printf", "cat", "tee", "yes", "jq", "sed", "awk", "gawk", "tr", "head", "tail",
+        "echo", "printf", "cat", "tee", "yes", "jq", "sed", "awk", "gawk",
     ]
 
     // MARK: - Redirection parsing
