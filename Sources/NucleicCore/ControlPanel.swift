@@ -242,40 +242,6 @@ public struct ControlContainerInfo: Sendable, Equatable {
     }
 }
 
-/// One running per-session macOS guest VM as shown in the Control panel's Virtual Machines
-/// section: the friendly session **title** as the heading, its live status (booting vs. running),
-/// a best-effort CPU/RAM sample, and — when we can map it back to a live session — the id the
-/// "Observe" button needs to open that chat's live VM monitor. VMs are a Control-adjacent resource
-/// (one per session, host-side), so the cross-session Control panel is the natural place to surface
-/// their status and load alongside the shared container.
-public struct ControlVMEntry: Identifiable, Sendable, Equatable {
-    /// The session this VM belongs to, when it maps to a live controller — drives "Observe". `nil`
-    /// for a running VM whose session isn't loaded (still listed, just not observable from here).
-    public let sessionID: SessionID?
-    /// The opaque (randomized) VM name the runtime uses — shown as the row's tooltip, not its title.
-    public let name: String
-    /// The session's friendly title, or a generic fallback when it can't be mapped.
-    public let title: String
-    /// The guest is up but hasn't got a NAT IP yet (still booting) — vs. running and SSH-reachable.
-    public let booting: Bool
-    /// Live CPU/RAM of the running guest, best-effort. `nil` until the first probe lands (or when a
-    /// probe fails), so the meters appear once there's a real reading rather than showing zeros.
-    public let usage: MacVMResourceSample?
-
-    public var id: String { name }
-
-    public init(
-        sessionID: SessionID?, name: String, title: String, booting: Bool,
-        usage: MacVMResourceSample?
-    ) {
-        self.sessionID = sessionID
-        self.name = name
-        self.title = title
-        self.booting = booting
-        self.usage = usage
-    }
-}
-
 /// Everything the Control sidebar panel renders, gathered in one call so the view polls a single
 /// `@MainActor` entry point (`AppStore.controlSnapshot()`).
 public struct ControlSnapshot: Sendable, Equatable {
@@ -285,20 +251,16 @@ public struct ControlSnapshot: Sendable, Equatable {
     public let activity: [GitInterceptorEvent]
     /// The non-git command feed: `grep`/`cat`/`find`/`npm`/… the interceptor observed, newest-first.
     public let commands: [CommandInterceptorEvent]
-    /// The per-session macOS guest VMs currently running, with status + resource usage. Empty when
-    /// the host can't run macOS guests or none are up.
-    public let vms: [ControlVMEntry]
 
     public init(
         container: ControlContainerInfo, autoship: [AutoshipEntry],
         locks: LockQueueSnapshot, activity: [GitInterceptorEvent],
-        commands: [CommandInterceptorEvent] = [], vms: [ControlVMEntry] = []
+        commands: [CommandInterceptorEvent] = []
     ) {
         self.container = container
         self.autoship = autoship
         self.locks = locks
         self.activity = activity
         self.commands = commands
-        self.vms = vms
     }
 }
