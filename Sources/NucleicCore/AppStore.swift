@@ -2513,6 +2513,57 @@ public final class AppStore: ConflictArbiter {
             at: transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true))
     }
 
+    // MARK: - Session-scoped drivers (for the ephemeral popup window)
+    //
+    // The main window renders exactly one session through the single `openSession*` slot. The
+    // Scratch popup window hosts a session *off* that slot, so it drives its controller directly by
+    // id through these helpers instead of going through `openSessionID`. They're generic by id but
+    // exist for the popup — a project chat is always driven through the open-session path.
+
+    /// The current session record + pending approvals for a live session, or nil if it has no
+    /// controller (e.g. already discarded).
+    public func liveSnapshot(_ id: SessionID) async -> SessionController.Snapshot? {
+        await controllers[id]?.snapshot
+    }
+
+    /// The full transcript so far for a live session — the popup's initial seed before it starts
+    /// streaming new events via `subscribeLive`.
+    public func liveTranscript(_ id: SessionID) async -> [AgentEvent] {
+        await controllers[id]?.transcriptSoFar() ?? []
+    }
+
+    /// A live event stream for a session, for the popup to follow output as it arrives. nil if the
+    /// session has no controller.
+    public func subscribeLive(_ id: SessionID) async -> AsyncStream<AgentEvent>? {
+        await controllers[id]?.subscribe()
+    }
+
+    /// Send a message to a specific (not-necessarily-open) session — the popup composer's send.
+    public func sendToSession(_ id: SessionID, _ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let controller = controllers[id] else { return }
+        do {
+            try await controller.sendInput(AgentInput(text: trimmed), display: QueuedMessage(text: text))
+            maybeNameSession(id, firstMessage: trimmed)
+        } catch {
+            lastError = "Send failed: \(error)"
+        }
+    }
+
+    /// Answer an approval in a specific session — the popup's approval bar.
+    public func respondToApproval(
+        _ approvalID: ApprovalID, _ decision: Decision, inSession id: SessionID
+    ) async {
+        guard let controller = controllers[id] else { return }
+        do { try await controller.respondToApproval(approvalID, decision, by: localResponderID) }
+        catch { lastError = "Approval failed: \(error)" }
+    }
+
+    /// Interrupt the running turn of a specific session — the popup's Stop button.
+    public func interruptSession(_ id: SessionID) async {
+        await controllers[id]?.interrupt()
+    }
+
     /// Local branches in a project's repo, for the new-chat base-branch selector.
     /// Falls back to the project's default branch on any error.
     public func branches(in project: Project) async -> [String] {
