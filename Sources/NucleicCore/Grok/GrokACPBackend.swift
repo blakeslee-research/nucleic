@@ -676,6 +676,26 @@ public actor GrokACPBackend: AgentBackend {
 
     // MARK: - Helpers
 
+    /// Whether an ACP permission request's `toolCall` concerns Nucleic's own MCP server (named
+    /// `nucleic` in the `mcpServers` we pass to `session/new`). Those tools are already gated by
+    /// Nucleic's own handlers, so such a request is auto-allowed rather than double-prompted. Keyed
+    /// narrowly on the `nucleic` server / `mcp__nucleic__*` identity so it never bypasses a real
+    /// tool; unknown shapes → false (a harmless no-op).
+    static func concernsNucleicMCP(_ toolCall: JSONValue) -> Bool {
+        for key in ["serverName", "server", "mcpServer"] where toolCall[key]?.stringValue == "nucleic" {
+            return true
+        }
+        for key in ["title", "name", "toolName", "kind"] {
+            if let v = toolCall[key]?.stringValue,
+                v.hasPrefix("mcp__nucleic__") || v == "nucleic" || v.hasPrefix("nucleic.")
+                    || v.hasPrefix("nucleic:")
+            {
+                return true
+            }
+        }
+        return false
+    }
+
     /// ACP `ContentBlock[]` for a turn. Context parts render as labeled text blocks.
     static func promptContent(for input: AgentInput) -> JSONValue {
         var blocks: [JSONValue] = []
