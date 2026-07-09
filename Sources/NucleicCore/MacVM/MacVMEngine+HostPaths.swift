@@ -1,4 +1,8 @@
 import Foundation
+import os
+
+/// Diagnostics for the guest host-path re-creation step (best-effort; failures never fail a boot).
+private let hostPathLog = Logger(subsystem: "com.nucleic", category: "macvm.hostpaths")
 
 // MARK: - Host-path re-creation inside the guest
 //
