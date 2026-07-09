@@ -315,50 +315,14 @@ struct QuotaCard: View {
         }
     }
 
-    /// One window's bar; renders nothing for an absent window.
+    /// One window's row; renders nothing for an absent window.
     @ViewBuilder
     private func windowRow(_ label: String, icon: String, _ window: UsageWindow?, now: Date) -> some View {
         if let window {
-            let utilization = window.utilization(at: now)
-            let color = barColor(utilization)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
-                    Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
-                    Text(label).font(.subheadline)
-                    Spacer()
-                    Text(QuotaFormat.percent(utilization))
-                        .font(.subheadline.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(color)
-                }
-                bar(fraction: utilization / 100, color: color)
-                if let caption = QuotaFormat.resetCaption(window, now: now) {
-                    Text(caption).font(.caption2).foregroundStyle(.secondary)
-                }
-            }
+            UsageWindowRow(
+                label: label, icon: icon, utilization: window.utilization(at: now),
+                resetCaption: QuotaFormat.resetCaption(window, now: now), palette: palette)
         }
-    }
-
-    /// Bar/label tint for the card. Uses the softer, appearance-aware `usageBar`
-    /// (lighter in dark, lower-contrast in light than the saturated accent) while a
-    /// window sits in normal range, then escalates to the shared amber/red once it
-    /// runs low / over so the warning still reads loudly.
-    private func barColor(_ utilization: Double) -> Color {
-        switch utilization {
-        case ..<75: return AppTheme.usageBar
-        case ..<90: return palette.attention
-        default: return palette.danger
-        }
-    }
-
-    private func bar(fraction: Double, color: Color) -> some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.secondary.opacity(0.18))
-                Capsule().fill(color)
-                    .frame(width: max(3, geo.size.width * min(1, max(0, fraction))))
-            }
-        }
-        .frame(height: 6)
     }
 }
 
