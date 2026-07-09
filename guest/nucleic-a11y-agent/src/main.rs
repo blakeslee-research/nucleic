@@ -23,7 +23,6 @@
 // AT-SPI is spoken directly over D-Bus (zbus proxies) rather than via libatspi, keeping this a single
 // self-contained binary with no C/GObject-Introspection linkage.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
@@ -156,9 +155,14 @@ impl DumpState {
             }
 
             let ifaces = acc.get_interfaces().await.unwrap_or_default();
-            let has = |suffix: &str| ifaces.iter().any(|i| i.ends_with(suffix));
+            let ends = |suffix: &str| ifaces.iter().any(|i| i.ends_with(suffix));
+            let has_action = ends("Action");
+            let has_component = ends("Component");
+            let has_text = ends("Text");
+            let has_value = ends("Value");
+            drop(ifaces);
 
-            if let Some(v) = read_value(&self.conn, dest, path, &has).await {
+            if let Some(v) = read_value(&self.conn, dest, path, has_text, has_value).await {
                 node.insert("value".into(), json!(v));
             }
 
@@ -244,7 +248,7 @@ async fn read_value(
         }
     }
     if has("Value") {
-        if let Ok(p) = ValueProxy::builder(conn)
+        if let Ok(p) = AtspiValueProxy::builder(conn)
             .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await
         {
             if let Ok(v) = p.current_value().await {
