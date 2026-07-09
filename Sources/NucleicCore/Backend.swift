@@ -300,6 +300,12 @@ public struct ResumeSpec: Sendable {
     public let allowMacVMExec: Bool
     /// Expose the `mac_vm_computer` tool on this resumed turn (re-applied each turn). See `RunSpec`.
     public let allowMacVMComputer: Bool
+    /// Expose the `linux_vm_exec` tool on this resumed turn (re-applied each turn). See `RunSpec`.
+    public let allowLinuxVMExec: Bool
+    /// Expose the `linux_vm_computer` tool on this resumed turn (re-applied each turn). See `RunSpec`.
+    public let allowLinuxVMComputer: Bool
+    /// Expose the `linux_container` tool on this resumed turn (re-applied each turn). See `RunSpec`.
+    public let allowAgentContainers: Bool
     /// Orchestra is in effect for this resumed turn — pre-allow the subagent-spawn tools so a
     /// fan-out isn't interrupted by an approval prompt on every spawn. Re-applied each turn (the
     /// CLI doesn't persist `--allowedTools` across `--resume`), since every follow-up Claude turn
