@@ -924,7 +924,11 @@ private struct MacVMSettingsTab: View {
                 Text("Removes the installed Linux base so the next build rebuilds it from scratch "
                     + "(re-downloads the kernel + root filesystem). Running sessions are unaffected.")
             }
+    }
 
+    // MARK: - Shared sections (apply across both guests)
+
+    @ViewBuilder private var computerUseSection: some View {
             Section("Computer use") {
                 Picker("Default computer use VM type", selection: $defaultComputerUseVMType) {
                     ForEach(ComputerUseVMType.allCases, id: \.rawValue) { type in
