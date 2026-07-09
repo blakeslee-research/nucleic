@@ -402,7 +402,13 @@ impl Session {
             Ok(a) => a,
             Err(why) => return err(format!("no accessible application to dump: {why}")),
         };
-        let mut st = DumpState { conn: self.conn.clone(), refs: Vec::new(), budget: NODE_BUDGET };
+        let origin = self.focused_origin().await;
+        let mut st = DumpState {
+            conn: self.conn.clone(),
+            refs: Vec::new(),
+            budget: NODE_BUDGET,
+            origin,
+        };
         let tree = st.build_node(&dest, &path, 0).await;
         let app = accessible(&self.conn, &dest, &path).await.ok();
         let app_name = match app {
