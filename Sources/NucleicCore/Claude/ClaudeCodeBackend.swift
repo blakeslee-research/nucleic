@@ -1151,6 +1151,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }  // re-arm the idle timer after the turn
+            announceVMOpened(wasRunning: alreadyRunning, label: "macOS")
             emit(
                 .note(NoteEvent(
                     text: "Running in the macOS VM: \(Self.oneLine(call.command))",
