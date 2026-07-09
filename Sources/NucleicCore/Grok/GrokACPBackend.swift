@@ -594,6 +594,15 @@ public actor GrokACPBackend: AgentBackend {
             return
         }
 
+        // Auto-allow Nucleic's own MCP tools (the `nucleic` server): they're already gated by
+        // Nucleic's own handlers/UI, so grok must not additionally prompt for them. No-op if grok
+        // doesn't surface a permission request for configured MCP-server tools (best-effort match on
+        // the tool identity; refine once validated against a live grok session).
+        if Self.concernsNucleicMCP(toolCall) {
+            await reply(.allow())
+            return
+        }
+
         // Conflict pre-check (internal project management): arbitrate every edit-class call so each
         // touched file acquires its own lock before the edit lands (LOCKING §4.5).
         let editPaths = GrokACPDecoder.editPaths(forKind: kindStr, rawInput: rawInput, locations: locations)
