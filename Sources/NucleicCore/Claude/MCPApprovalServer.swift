@@ -1238,6 +1238,148 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Only advertise linux_vm_exec when this session opted into the Linux VM.
+            if linuxVMExecHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.linuxVMExecToolName),
+                        "description": .string(
+                            "Run a command inside this session's isolated Linux VM (Apple "
+                                + "Virtualization) — a real, disposable Linux machine with its own kernel, "
+                                + "separate from both this Linux container AND any `linux_container` you "
+                                + "create. Use it ONLY for Linux dev work a container CANNOT do: things that "
+                                + "need a real kernel (custom kernel modules, systemd, nested "
+                                + "virtualization, low-level networking) or a full desktop/GUI. For ordinary "
+                                + "build/test/scripting, stay in this container or a `linux_container` — the "
+                                + "VM is heavier. Prefer this over a macOS VM whenever the choice is open "
+                                + "(it is lighter and boots faster). The command runs over the VM's vsock "
+                                + "agent; the session's repo is shared into the VM (the tool mounts it and "
+                                + "runs there by default). Pass a single shell `command`, plus `reason`: why "
+                                + "a container can't do this and it needs the Linux VM. Returns {exit_code, "
+                                + "stdout, stderr}. Every call needs explicit user approval and is NEVER "
+                                + "auto-approved."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "command": .object(["type": .string("string")]),
+                                "reason": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Why this needs the Linux VM (a real kernel, systemd, or a "
+                                            + "desktop/GUI) rather than the container. Required; empty or "
+                                            + "vague reasons are rejected."),
+                                ]),
+                            ]),
+                            "required": .array([.string("command"), .string("reason")]),
+                        ]),
+                    ]))
+            }
+            // Only advertise linux_vm_computer when this session opted into Linux VM computer-use.
+            if linuxVMComputerHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.linuxVMComputerToolName),
+                        "description": .string(
+                            "Drive the GUI of this session's isolated Linux VM like your own Linux "
+                                + "desktop — a computer-use loop for a real, disposable machine. Use it to "
+                                + "SEE and operate a Linux desktop app or GUI you can't test headlessly. "
+                                + "Each call performs ONE `action` and returns a fresh screenshot, so work "
+                                + "in a loop: screenshot → decide → act → screenshot. The screenshot is the "
+                                + "full screen at native pixels, so target `x`,`y` exactly as you see them. "
+                                + "Actions: `screenshot`; `left_click`/`right_click`/`double_click` at "
+                                + "`x`,`y`; `mouse_move` to `x`,`y`; `left_click_drag` to `x`,`y`; `type` "
+                                + "the literal `text`; `key` a chord in `text` (e.g. \"ctrl+s\", \"return\", "
+                                + "\"tab\"); `scroll` with `scroll_direction`+`scroll_amount`; `launch_app` "
+                                + "the app named in `text`; `cursor_position`; `wait` `duration_ms`. The "
+                                + "semantic `ax_*` actions are macOS-only and unavailable here — use pixel "
+                                + "actions. This runs in the VM sandbox, so actions are NOT individually "
+                                + "approval-gated."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "action": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "One of: screenshot, left_click, right_click, double_click, "
+                                            + "mouse_move, left_click_drag, type, key, scroll, "
+                                            + "cursor_position, launch_app, wait."),
+                                ]),
+                                "x": .object(["type": .string("integer")]),
+                                "y": .object(["type": .string("integer")]),
+                                "text": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Text to type, a key/chord for `key`, or an app name for "
+                                            + "`launch_app`."),
+                                ]),
+                                "scroll_direction": .object(["type": .string("string")]),
+                                "scroll_amount": .object(["type": .string("integer")]),
+                                "duration_ms": .object(["type": .string("integer")]),
+                            ]),
+                            "required": .array([.string("action")]),
+                        ]),
+                    ]))
+            }
+            // Only advertise linux_container when the agent may create its own containers.
+            if linuxContainerHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.linuxContainerToolName),
+                        "description": .string(
+                            "Spin up and manage your OWN throwaway Linux containers — the LIGHTEST "
+                                + "isolation available, far cheaper than any VM. Reach for it for "
+                                + "lightweight work you want kept separate from your main sandbox: trying a "
+                                + "risky install, testing a build in a fresh checkout, or running something "
+                                + "you don't want touching your working tree. PREFER a container over a "
+                                + "Linux VM for anything that doesn't need a real kernel, systemd, or a GUI "
+                                + "— it covers almost all ordinary build/test/scripting. Managed lifecycle "
+                                + "via `op`: `create` starts a container (optional `image`, defaults to your "
+                                + "sandbox image; optional `name` label) and returns its `name`; `exec` runs "
+                                + "a `command` (optional `workdir`) in the named container; `stop` and "
+                                + "`remove` tear it down; `list` returns the containers you created. "
+                                + "`create`/`exec`/`stop`/`remove` need user approval (pass `reason`); `list` "
+                                + "is a free query. Returns {ok, name, names, message} or, for `exec`, "
+                                + "{exit_code, stdout, stderr}."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "op": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "One of: create, exec, stop, remove, list."),
+                                ]),
+                                "name": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "The container to act on (exec/stop/remove), or an optional "
+                                            + "label for create."),
+                                ]),
+                                "image": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "For create: the OCI image; omit for your own sandbox image."),
+                                ]),
+                                "command": .object([
+                                    "type": .string("string"),
+                                    "description": .string("For exec: the shell command to run."),
+                                ]),
+                                "workdir": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "For exec: the working directory inside the container."),
+                                ]),
+                                "reason": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Why you need this container op. Required for "
+                                            + "create/exec/stop/remove; empty or vague reasons are "
+                                            + "rejected."),
+                                ]),
+                            ]),
+                            "required": .array([.string("op")]),
+                        ]),
+                    ]))
+            }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
