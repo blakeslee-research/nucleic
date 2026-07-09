@@ -54,6 +54,11 @@ extension AgentEvent {
         case approvalResolved(ApprovalResolved)
         case usage(Usage)
         case rateLimit(RateLimit)
+        /// A Codex (ChatGPT-subscription) rate-limit snapshot pushed out of band during a turn
+        /// (`account/rateLimits/updated`) — the two rolling windows the quota cards render. The
+        /// Codex analog of `rateLimit`; carried as telemetry (hidden from the transcript, folded
+        /// into `AppStore.codexUsage`).
+        case codexUsage(CodexUsage)
         case turnCompleted(TurnCompleted)
         case runFinished(RunFinished)
         case error(AgentError)
