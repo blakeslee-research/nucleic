@@ -224,7 +224,7 @@ public actor GrokACPBackend: AgentBackend {
                 // bridge), which forwards them to the conflict coordinator (locks + autoship) — the
                 // same observation Claude gets. Grok's approvals stay native ACP, so only the report
                 // routes are registered, not the MCP approve tool.
-                if cspec.installGitInterceptor, conflictCoordinator != nil,
+                if cspec.installGitInterceptor, let conflictCoordinator,
                     let registry = approvalServerRegistry
                 {
                     let server = await registry.server(for: cspec.name)
@@ -240,6 +240,15 @@ public actor GrokACPBackend: AgentBackend {
                     }
                     await server.registerCommandReport(token: token) { [weak self] call in
                         Task { await self?.handleCommandReport(call) }
+                    }
+                    // `check_conflict` MCP tool: the proactive conflict probe Claude has, reached over
+                    // the same `/mcp` endpoint (wired into the ACP session's `mcpServers` in
+                    // `openSession`), so Grok can avoid colliding with another active session.
+                    let sid = run.sessionID
+                    await server.registerConflict(token: token) { call in
+                        let outcome = await conflictCoordinator.arbitrate(
+                            sessionID: sid, task: call.task, files: call.files)
+                        return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
                     }
                     env.merge(
                         CommandInterceptor.hookEnv(
