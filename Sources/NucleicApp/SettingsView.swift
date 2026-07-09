@@ -858,6 +858,27 @@ private struct MacVMSettingsTab: View {
                     + "(re-downloads the kernel + root filesystem). Running sessions are unaffected.")
             }
 
+            Section("Computer use") {
+                Picker("Default computer use VM type", selection: $defaultComputerUseVMType) {
+                    ForEach(ComputerUseVMType.allCases, id: \.rawValue) { type in
+                        Text(type.label).tag(type.rawValue)
+                    }
+                }
+                .disabled(!supported)
+                Text("Which guest a general computer-use task uses when either desktop would do. "
+                    + "Mac-only work (Xcode, a macOS/iOS app) always uses the macOS VM; Linux is lighter "
+                    + "and boots faster, so it's the default. Agents still escalate from a container to a "
+                    + "VM only when the work genuinely needs one.")
+                    .settingsCaption()
+
+                Toggle("Let agents create their own Linux containers", isOn: $agentContainersEnabled)
+                    .disabled(!containerServiceEnabled)
+                Text("Exposes the lightweight `linux_container` tool so a sandboxed agent can spin up its "
+                    + "own throwaway Linux containers for isolated work — the cheapest rung below a VM. "
+                    + "Requires the container sandbox service.")
+                    .settingsCaption()
+            }
+
             Section("Per-session VM resources") {
                 Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
                 Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
