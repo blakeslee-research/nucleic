@@ -82,6 +82,65 @@ private enum QuotaFormat {
         default: return .secondary
         }
     }
+
+    /// Bar/label tint for a dashboard usage card. Uses the softer, appearance-aware `usageBar`
+    /// (lighter in dark, lower-contrast in light than the saturated accent) while a window sits
+    /// in normal range, then escalates to the shared amber/red once it runs low / over so the
+    /// warning still reads loudly. Shared by the Claude and Codex cards so they read identically.
+    static func barColor(_ utilization: Double, palette: AppPalette) -> Color {
+        switch utilization {
+        case ..<75: return AppTheme.usageBar
+        case ..<90: return palette.attention
+        default: return palette.danger
+        }
+    }
+}
+
+// MARK: - Shared card pieces
+
+/// The thin capacity meter under a usage window's label — one shape shared by every quota card.
+private struct UsageBar: View {
+    let fraction: Double
+    let color: Color
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.secondary.opacity(0.18))
+                Capsule().fill(color)
+                    .frame(width: max(3, geo.size.width * min(1, max(0, fraction))))
+            }
+        }
+        .frame(height: 6)
+    }
+}
+
+/// One labeled window row — icon, name, percentage, meter, and an optional reset countdown.
+/// Data-driven (plain values, not a provider-specific window type) so the Claude and Codex
+/// cards render their windows through the exact same row.
+private struct UsageWindowRow: View {
+    let label: String
+    let icon: String
+    let utilization: Double
+    let resetCaption: String?
+    let palette: AppPalette
+
+    var body: some View {
+        let color = QuotaFormat.barColor(utilization, palette: palette)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
+                Text(label).font(.subheadline)
+                Spacer()
+                Text(QuotaFormat.percent(utilization))
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(color)
+            }
+            UsageBar(fraction: utilization / 100, color: color)
+            if let resetCaption {
+                Text(resetCaption).font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
 }
 
 // MARK: - Compact pill
