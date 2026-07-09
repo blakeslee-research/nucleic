@@ -1300,6 +1300,10 @@ public final class AppStore: ConflictArbiter {
             else { failed.append(session.id); continue }  // transcript gone (reconcile cleans up)
             controllers[session.id] = controller
             namedSessions.insert(session.id)  // already named; don't rename on resume
+            // An ephemeral chat still in the DB at launch survived a prior run — a truly-ephemeral
+            // one is discarded (row deleted) on window close, so its presence here means "Saved".
+            // Seed the Saved set so its scratch dir is kept and its window reads "Saved".
+            if isEphemeral(session) { ephemeralPersistedSessions.insert(session.id) }
             observe(controller, session.id)
             // Re-publish only when Phase 1's summary is now stale (normalized/backfilled),
             // and persist the normalized row then too.
