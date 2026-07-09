@@ -527,8 +527,63 @@ private struct MacVMSettingsTab: View {
 
     private var supported: Bool { store.macVMSupported }
 
+    /// Which guest's controls the Virtual Machines pane currently shows. The pane grew to cover two
+    /// independently-gated guest OSes (macOS, Linux) plus knobs shared by both; a segmented sub-tab
+    /// keeps each view short and focused instead of one long stack that interleaves the two guests.
+    private enum VMScope: Int, CaseIterable, Identifiable {
+        case macOS, linux, shared
+        var id: Int { rawValue }
+        var label: String {
+            switch self {
+            case .macOS: "macOS"
+            case .linux: "Linux"
+            case .shared: "Shared"
+            }
+        }
+    }
+
     var body: some View {
-        Form {
+        VStack(spacing: 0) {
+            // Sub-tab bar: pins above the scrolling Form so switching guests doesn't lose scroll
+            // position, and so neither guest's controls pad out the other's.
+            Picker("VM type", selection: $vmScope) {
+                ForEach(VMScope.allCases) { scope in
+                    Text(scope.label).tag(scope)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 2)
+
+            Form {
+                switch vmScope {
+                case .macOS:
+                    macOSServiceSection
+                    macOSBaseImageSection
+                    includedAppsSection
+                case .linux:
+                    linuxServiceSection
+                    linuxBaseImageSection
+                case .shared:
+                    computerUseSection
+                    resourcesSection
+                    runningNowSection
+                }
+            }
+            .formStyle(.grouped)
+        }
+        .task { await poll() }
+        .onAppear {
+            reconcileBaseImageChoice()
+            bundledApps = MacVMSettings.bundledAppPaths
+        }
+    }
+
+    // MARK: - macOS guest sections
+
+    @ViewBuilder private var macOSServiceSection: some View {
             Section("macOS virtual machines") {
                 Toggle("Enable macOS VM service", isOn: $serviceEnabled)
                     .disabled(!supported)
