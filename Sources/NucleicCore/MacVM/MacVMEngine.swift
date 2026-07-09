@@ -810,6 +810,38 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
         }
     }
 
+    /// Pause (freeze) the running guest in place: it stays resident in host RAM but consumes no CPU,
+    /// and ``resume()`` thaws it instantly (much cheaper than a stop→reboot, but — unlike stop — it does
+    /// NOT give the RAM back). Best-effort/idempotent: a no-op returning `false` when the guest can't
+    /// pause (already paused, or not in a pausable state). Runs on `queue`, like every other VZ call.
+    @discardableResult
+    func pause() async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            queue.async { [self] in
+                guard vm.canPause else { cont.resume(returning: false); return }
+                vm.pause { result in
+                    if case .success = result { cont.resume(returning: true) }
+                    else { cont.resume(returning: false) }
+                }
+            }
+        }
+    }
+
+    /// Resume (thaw) a paused guest. Best-effort/idempotent: a no-op returning `false` when the guest
+    /// isn't in a resumable (paused) state.
+    @discardableResult
+    func resume() async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            queue.async { [self] in
+                guard vm.canResume else { cont.resume(returning: false); return }
+                vm.resume { result in
+                    if case .success = result { cont.resume(returning: true) }
+                    else { cont.resume(returning: false) }
+                }
+            }
+        }
+    }
+
     /// Register a one-shot hook fired when the guest stops on its own (power-off / panic / error).
     /// Assigned on `queue` so `onStop` stays confined to the VM queue — the same queue the delegate
     /// callbacks (hence `fireStop`) run on, so there's no cross-thread access to the reference.
