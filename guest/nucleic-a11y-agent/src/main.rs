@@ -351,8 +351,8 @@ impl Session {
 
     async fn op_dump(&mut self) -> Value {
         let (dest, path) = match find_active_app(&self.conn).await {
-            Some(a) => a,
-            None => return err("no accessible application found (is the AT-SPI bus up?)"),
+            Ok(a) => a,
+            Err(why) => return err(format!("no accessible application to dump: {why}")),
         };
         let mut st = DumpState { conn: self.conn.clone(), refs: Vec::new(), budget: NODE_BUDGET };
         let tree = st.build_node(&dest, &path, 0).await;
