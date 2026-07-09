@@ -1,5 +1,6 @@
 import SwiftUI
 import NucleicCore
+import NucleicProtocol
 
 // MARK: - Context-window usage
 
