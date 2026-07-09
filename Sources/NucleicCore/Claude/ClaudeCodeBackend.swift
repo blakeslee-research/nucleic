@@ -1249,9 +1249,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             computerUse: macVMComputerAllowed)
         let runningName: String
         do {
+            let alreadyRunning = await manager.isRunning(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
             runningName = name
             activeMacVMName = name
+            announceVMOpened(wasRunning: alreadyRunning, label: "macOS")
         } catch {
             return .denied(message: "macOS VM error: \(String(describing: error))")
         }
