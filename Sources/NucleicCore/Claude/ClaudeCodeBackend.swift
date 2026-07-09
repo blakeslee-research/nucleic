@@ -194,9 +194,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Set when the user picks "Allow for this session" on a `linux_container` prompt, so further
     /// container ops run without re-prompting.
     private var linuxContainerSessionGranted = false
-    /// Logical names of the throwaway containers this session created via `linux_container`, so
-    /// `list` can enumerate them and teardown can reap them.
-    private var agentContainerNames: Set<String> = []
+    /// The throwaway containers this session created via `linux_container`, keyed by logical name,
+    /// so `list` can enumerate them and `exec` can re-ensure one that idle-stopped between calls.
+    private var agentContainerSpecs: [String: ContainerSpec] = [:]
     public private(set) var backendSessionID: String?
 
     public init(
