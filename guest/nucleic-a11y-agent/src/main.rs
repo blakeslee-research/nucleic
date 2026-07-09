@@ -92,7 +92,7 @@ trait Action {
 }
 
 #[zbus::proxy(interface = "org.a11y.atspi.Value", assume_defaults = false)]
-trait Value_ {
+trait AtspiValue {
     #[zbus(property, name = "CurrentValue")]
     fn current_value(&self) -> zbus::Result<f64>;
 }
