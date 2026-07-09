@@ -1,18 +1,14 @@
 import SwiftUI
 
-// Shared design pattern for the three swappable sidebar panes — Recents, Intelligence (AI),
+// Shared design pattern for the three swappable sidebar panes — Usage, Intelligence (AI),
 // and Control — so they read and render identically. Each pane opens with a
 // one-line summary header (an accent glyph, a terse status line, and an optional trailing
 // control) over a divider, then a body of cards.
 //
-// Recents flows its session rows directly into the sidebar List's own scroll (so they keep
-// their swipe actions and selection) and is hard-capped at eight rows in the data layer
-// (`recentSummaries(limit:)`); it never scrolls on its own, since every session is also listed
-// in the project tree just below. It therefore uses only `SidebarPaneHeader`.
-//
-// The queue panes are each a single List row built from `SidebarPane`: a header over a body
-// that shrinks to fit its content and scrolls within an eight-card cap when there's more (their
-// contents aren't shown anywhere else). The cap is eight session-card heights, matching Recents.
+// All three are each a single List row built from `SidebarPane`: a header over a body that
+// shrinks to fit its content and scrolls within an eight-card cap when there's more (their
+// contents aren't shown anywhere else). The standalone `SidebarPaneHeader` is still exposed for
+// any pane that wants only the header chrome.
 
 /// Carries the body's natural (unclipped) height up so `SidebarPane` can size to it.
 private struct SidebarPaneBodyHeightKey: PreferenceKey {
