@@ -577,6 +577,7 @@ private struct MacVMRow: View {
     @Environment(\.appPalette) private var palette
     let vm: ControlVMEntry
     let onObserve: () -> Void
+    let onStop: () -> Void
 
     /// The row's subtext: the guest OS ("macOS"/"Linux"), with the boot status folded in while the
     /// guest is still coming up so that state isn't lost when the dot alone carries it.
