@@ -71,6 +71,7 @@ struct NewChatComposer: View {
                 await loadBranches()
                 layoutAnimationsEnabled = true
             }
+            .onAppear { if initialEphemeral { ephemeralMode = true } }
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
     }
 
