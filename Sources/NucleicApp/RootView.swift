@@ -6,9 +6,9 @@ import NucleicCore
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var showingAddProject = false
-    /// Which of the three things the sidebar's top region shows — resource usage (default),
+    /// Which of the three things the sidebar's top region shows — recent chats (default),
     /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
-    @State private var sidebarMode: SidebarMode = .usage
+    @State private var sidebarMode: SidebarMode = .recents
     /// Measured height of one session row, sampled from a hidden row (see
     /// `cardHeightSampler`). The swappable top region (usage / queue panels) is capped at
     /// eight of these so it never crowds out the project tree below. Seeded with a sensible
