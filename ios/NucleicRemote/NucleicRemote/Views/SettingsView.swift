@@ -153,7 +153,7 @@ struct SettingsView: View {
                     Button {
                         showScanner = true
                     } label: {
-                        Label("Join an Orbital mesh", systemImage: "qrcode.viewfinder")
+                        Label("Join an Antimatter mesh", systemImage: "qrcode.viewfinder")
                     }
                     Button {
                         showManualPair = true
