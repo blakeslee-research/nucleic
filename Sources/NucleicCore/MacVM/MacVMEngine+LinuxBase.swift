@@ -316,8 +316,8 @@ extension MacVMEngine {
         which.standardError = FileHandle.nullDevice
         guard (try? which.run()) != nil else { return nil }
         which.waitUntilExit()
-        let out = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
-        let path = String(decoding: out ?? Data(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let out = (try? pipe.fileHandleForReading.readToEnd()).flatMap { $0 } ?? Data()
+        let path = String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return (which.terminationStatus == 0 && !path.isEmpty) ? URL(fileURLWithPath: path) : nil
     }
 }
