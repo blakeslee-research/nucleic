@@ -4607,13 +4607,19 @@ public final class AppStore: ConflictArbiter {
                 trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
         }
 
+        // An ephemeral, out-of-project chat runs in its own disposable, git-init'd scratch dir
+        // (`<support>/scratch/<sessionID>`) — never a project worktree. No branch, no ship.
+        let ephemeralScratchPath: String? = ephemeral
+            ? try await EphemeralScratch.create(base: ephemeralScratchBase, session: sessionID)
+            : nil
+
         // With a worktree (the default), the chat runs on its own isolated branch.
         // Without one, it runs directly in the project's main checkout on the chosen
         // branch — no isolation, so merges/discards have nothing to remove.
-        let worktree: Worktree? = (useWorktree && nvrsionTrunkPath == nil)
+        let worktree: Worktree? = (useWorktree && nvrsionTrunkPath == nil && !ephemeral)
             ? try await worktrees.create(for: sessionID, in: project, base: resolvedBase, slug: title)
             : nil
-        let worktreePath = nvrsionTrunkPath ?? worktree?.path ?? project.rootPath
+        let worktreePath = ephemeralScratchPath ?? nvrsionTrunkPath ?? worktree?.path ?? project.rootPath
 
         let transcriptURL = transcriptsDir
             .appendingPathComponent(sessionID.rawValue)
