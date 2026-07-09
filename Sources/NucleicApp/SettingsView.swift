@@ -703,19 +703,10 @@ private struct MacVMSettingsTab: View {
     }
 
     /// The "Included apps" controls — a drop zone plus the import/copy actions — merged inline into
-    /// the macOS section. No sub-header or blurb: the drop zone's placeholder is self-explanatory.
+    /// the macOS section. Dropped `.app` bundles are baked into the base image.
     @ViewBuilder private var includedAppsControls: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if bundledApps.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "square.and.arrow.down")
-                        .foregroundStyle(.secondary)
-                    Text("Drop “.app” bundles here, or use “Add app…”.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 6)
-            } else {
+            if !bundledApps.isEmpty {
                 ForEach(bundledApps, id: \.self) { path in
                     includedAppRow(path)
                 }
@@ -726,6 +717,16 @@ private struct MacVMSettingsTab: View {
                     chooseApps()
                 } label: {
                     Label("Add app…", systemImage: "plus")
+                }
+                if let baseStatus, baseStatus.installed {
+                    Button {
+                        Task { await addAppsToBase() }
+                    } label: {
+                        Label(
+                            addingToBase ? "Importing…" : "Import",
+                            systemImage: "square.and.arrow.down.on.square")
+                    }
+                    .disabled(addingToBase || building || deleting || bundledApps.isEmpty)
                 }
                 if !bundledApps.isEmpty {
                     Spacer()
@@ -746,20 +747,8 @@ private struct MacVMSettingsTab: View {
             addApps(urls)
         } isTargeted: { appDropTargeted = $0 }
 
-        if let baseStatus, baseStatus.installed {
-            Button {
-                Task { await addAppsToBase() }
-            } label: {
-                HStack(spacing: 6) {
-                    if addingToBase { ProgressView().controlSize(.small) }
-                    Label("Import", systemImage: "square.and.arrow.down.on.square")
-                }
-                .padding(.vertical, 4)
-            }
-            .disabled(addingToBase || building || deleting || bundledApps.isEmpty)
-            if let baseAddStatus {
-                Text(baseAddStatus).font(.caption).foregroundStyle(.secondary)
-            }
+        if let baseAddStatus {
+            Text(baseAddStatus).font(.caption).foregroundStyle(.secondary)
         }
 
         if !runningVMs.isEmpty {
