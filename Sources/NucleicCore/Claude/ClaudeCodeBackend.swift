@@ -1456,6 +1456,99 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    /// Handle a `mac_vm_control` call: apply one lifecycle op to this session's macOS VM.
+    private func handleMacVMControlCall(
+        _ call: MCPApprovalServer.VMControlCall
+    ) async -> MCPApprovalServer.VMControlReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The macOS VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the macOS VM.")
+        }
+        return await performVMControl(
+            op: call.op, vmName: MacVMManager.vmName(for: sid), label: "macOS", manager: manager)
+    }
+
+    /// Handle a `linux_vm_control` call: the Linux-VM sibling of ``handleMacVMControlCall(_:)``.
+    private func handleLinuxVMControlCall(
+        _ call: MCPApprovalServer.VMControlCall
+    ) async -> MCPApprovalServer.VMControlReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The Linux VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the Linux VM.")
+        }
+        return await performVMControl(
+            op: call.op, vmName: MacVMManager.linuxVMName(for: sid), label: "Linux", manager: manager)
+    }
+
+    /// Shared core for `mac_vm_control` / `linux_vm_control`: apply one lifecycle `op` to the named
+    /// per-session VM. Not approval-gated — the blast radius is the agent's own disposable VM (exposure
+    /// is the opt-in boundary, like the computer-use tools), and these ops only change that VM's power
+    /// state. `label` is the guest-OS word ("macOS" / "Linux") used in the notes and messages.
+    private func performVMControl(
+        op rawOp: String, vmName: String, label: String, manager: MacVMManager
+    ) async -> MCPApprovalServer.VMControlReply {
+        let op = rawOp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch op {
+        case "status":
+            if await manager.isRunning(name: vmName) {
+                let state = await manager.isPaused(name: vmName) ? "suspended" : "running"
+                return .ok(state: state, message: "The \(label) VM is \(state).")
+            }
+            let exists = await manager.exists(name: vmName)
+            return .ok(
+                state: exists ? "stopped" : "absent",
+                message: exists
+                    ? "The \(label) VM is stopped; its disk is kept, so the next command reboots it."
+                    : "No \(label) VM exists yet for this session.")
+
+        case "stop":
+            await manager.stop(name: vmName)
+            return .ok(
+                state: "stopped",
+                message: "Stopped the \(label) VM (freed its RAM; the next command reboots it).")
+
+        case "suspend":
+            let paused = await manager.suspend(name: vmName)
+            return paused
+                ? .ok(
+                    state: "suspended",
+                    message: "Suspended the \(label) VM (frozen in RAM; `resume` — or the next "
+                        + "command — thaws it instantly).")
+                : .denied(message: "The \(label) VM isn't running, so there's nothing to suspend.")
+
+        case "resume":
+            let resumed = await manager.resume(name: vmName)
+            return resumed
+                ? .ok(state: "running", message: "Resumed the \(label) VM.")
+                : .denied(message: "The \(label) VM isn't suspended.")
+
+        case "restart":
+            guard await manager.exists(name: vmName) else {
+                return .denied(
+                    message: "No \(label) VM exists yet to restart — run a command to boot one first.")
+            }
+            await manager.restart(name: vmName)
+            return .ok(state: "running", message: "Restarted the \(label) VM.")
+
+        case "kill", "remove":
+            let removed = await manager.remove(name: vmName)
+            return .ok(
+                state: "removed",
+                message: removed
+                    ? "Killed the \(label) VM and deleted its disk clone (the next command boots a "
+                        + "fresh one)."
+                    : "No \(label) VM clone remained to kill.")
+
+        default:
+            return .denied(
+                message: "Unknown op '\(rawOp)'. Use status, stop, suspend, resume, restart, or kill.")
+        }
+    }
+
     /// Handle a `linux_container` call: the agent manages its own throwaway Linux containers. `list` is
     /// a free query; `create`/`exec`/`stop`/`remove` are approval-gated (reuse the host_exec reason
     /// gate). Containers run under a session-scoped `nucleic-scr-<short>-…` name; the idle timer stops
