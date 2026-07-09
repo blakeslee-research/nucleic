@@ -166,8 +166,8 @@ public actor MCPApprovalServer {
     /// exposure is the opt-in boundary.
     public struct MacVMComputerCall: Sendable {
         /// The action verb: `screenshot`, `left_click`, `right_click`, `double_click`, `mouse_move`,
-        /// `left_click_drag`, `type`, `key`, `scroll`, `cursor_position`, `launch_app`, `wait`; plus
-        /// the AX-semantic actions when the guest runs the native agent
+        /// `left_click_drag`, `type`, `key`, `scroll`, `cursor_position`, `launch_app`, `open_browser`,
+        /// `wait`; plus the AX-semantic actions when the guest runs the native agent
         /// (docs/MACOS_VM_NATIVE_AGENT.md): `ax_dump`, `ax_element_at`, `ax_press`, `ax_set_value`,
         /// `ax_focus`.
         public let action: String
