@@ -529,6 +529,8 @@ public actor MCPApprovalServer {
     private var linuxVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var linuxVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var linuxContainerHandlers: [String: ContainerToolHandler] = [:]
+    private var macVMControlHandlers: [String: VMControlHandler] = [:]
+    private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
