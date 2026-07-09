@@ -637,7 +637,9 @@ private struct MacVMSettingsTab: View {
                         .settingsCaption()
                 }
             }
+    }
 
+    @ViewBuilder private var macOSBaseImageSection: some View {
             Section("Base image") {
                 if let baseOSVersion {
                     LabeledContent("Installed guest macOS", value: baseOSVersion)
