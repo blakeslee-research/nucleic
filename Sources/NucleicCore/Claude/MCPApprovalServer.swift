@@ -1576,6 +1576,14 @@ public actor MCPApprovalServer {
             let arguments = params?["arguments"]
             switch toolName {
             case Self.toolName:
+                // Only reachable for tokens that registered the approve handler (Claude); a backend
+                // with native approvals never advertises this tool, but fail safe if one calls it.
+                guard let handler = handlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: Reply.deny(message: "Approvals are handled natively for this agent.")
+                            .wireJSON())
+                }
                 let call = ApprovalCall(
                     toolName: arguments?["tool_name"]?.stringValue ?? "unknown",
                     input: arguments?["input"] ?? .object([:]),
