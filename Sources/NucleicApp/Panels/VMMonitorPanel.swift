@@ -2,9 +2,10 @@ import SwiftUI
 import AppKit
 import NucleicCore
 
-/// A live view of the session's macOS VM screen — a "monitor" hung off the chat so the user can watch
+/// A live view of the session's VM screen — a "monitor" hung off the chat so the user can watch
 /// the GUI state of the guest the virtual-machine service booted for it (what the agent is doing in it,
-/// a build running, a simulator, Setup Assistant, …).
+/// a build running, a simulator, Setup Assistant, …). Works for either guest OS: a session runs at most
+/// one macOS *or* Linux VM at a time, and the monitor tracks whichever is up.
 ///
 /// It polls the VM's current framebuffer a couple of times a second over the same screen-capture path
 /// computer-use uses (the native in-guest agent's ScreenCaptureKit when present, else SSH
