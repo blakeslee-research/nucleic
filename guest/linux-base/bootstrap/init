@@ -67,11 +67,19 @@ log "installing the Nucleic agent + provisioning hooks"
 mkdir -p /mnt/root/usr/local/bin /mnt/root/usr/local/sbin \
          /mnt/root/etc/systemd/system/multi-user.target.wants \
          /mnt/root/etc/systemd/network /mnt/root/var/lib/nucleic
-install -m 0755 /mnt/prov/nucleic-linux-agent      /mnt/root/usr/local/bin/nucleic-linux-agent
-install -m 0644 /mnt/prov/nucleic-linux-agent.service /mnt/root/etc/systemd/system/nucleic-linux-agent.service
-install -m 0755 /mnt/prov/provision-linux-guest.sh /mnt/root/usr/local/sbin/provision-linux-guest.sh
-install -m 0644 /mnt/prov/nucleic-firstboot.service /mnt/root/etc/systemd/system/nucleic-firstboot.service
-[ -f /mnt/prov/nucleic-provision.env ] && install -m 0644 /mnt/prov/nucleic-provision.env /mnt/root/etc/nucleic-provision.env || true
+# busybox has no `install` applet — use cp + chmod. (0755 for executables, 0644 for units.)
+cp /mnt/prov/nucleic-linux-agent          /mnt/root/usr/local/bin/nucleic-linux-agent
+chmod 0755                                /mnt/root/usr/local/bin/nucleic-linux-agent
+cp /mnt/prov/nucleic-linux-agent.service  /mnt/root/etc/systemd/system/nucleic-linux-agent.service
+chmod 0644                                /mnt/root/etc/systemd/system/nucleic-linux-agent.service
+cp /mnt/prov/provision-linux-guest.sh     /mnt/root/usr/local/sbin/provision-linux-guest.sh
+chmod 0755                                /mnt/root/usr/local/sbin/provision-linux-guest.sh
+cp /mnt/prov/nucleic-firstboot.service    /mnt/root/etc/systemd/system/nucleic-firstboot.service
+chmod 0644                                /mnt/root/etc/systemd/system/nucleic-firstboot.service
+if [ -f /mnt/prov/nucleic-provision.env ]; then
+    cp /mnt/prov/nucleic-provision.env /mnt/root/etc/nucleic-provision.env
+    chmod 0644 /mnt/root/etc/nucleic-provision.env
+fi
 
 # Enable the agent (always) + first-boot provisioning (removes itself when done).
 ln -sf ../nucleic-linux-agent.service /mnt/root/etc/systemd/system/multi-user.target.wants/nucleic-linux-agent.service
