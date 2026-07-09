@@ -30,13 +30,15 @@ are only entered if measurement forces them.
   payload, module baking + depmod) — see `docs/M_A11Y_RESULTS.md`.
 - **Phase 0 probe written** (`scripts/a11y-probe.py`) with the results template
   (`docs/M_A11Y_RESULTS.md`). The measurement *run* against GUI apps is still pending.
-- **Phase 1 agent implemented + wired (pending real-guest validation).** `guest/nucleic-a11y-agent/` is
-  a Rust crate speaking `AgentWire` NDJSON over a **second vsock port (2036)**; it implements `ping` /
-  `ax_dump` / `ax_action` / `ax_set_value` / `ax_focus` against AT-SPI via hand-rolled `zbus` proxies,
-  emitting the macOS agent's node schema. It compiles + links to an arm64 binary and starts cleanly.
-  It's a systemd **user** service (runs in the GNOME session for the a11y bus); provisioning bakes it in
-  and enables it. Host: `MacVMEngine` routes Linux `ax_*` to it (`linuxA11yClient`, cached on
-  `LiveVM.a11yAgent`) with pixel fallback. Not yet exercised end-to-end against a live app.
+- **Phase 1 agent implemented + validated end-to-end.** `guest/nucleic-a11y-agent/` is a Rust crate
+  speaking `AgentWire` NDJSON over a **second vsock port (2036)**; it implements `ping` / `ax_dump` /
+  `ax_action` / `ax_set_value` / `ax_focus` against AT-SPI via hand-rolled `zbus` proxies, emitting the
+  macOS agent's node schema. It's a systemd **user** service (runs in the GNOME session for the a11y
+  bus); provisioning bakes it in and enables it. Host: `MacVMEngine` routes Linux `ax_*` to it
+  (`linuxA11yClient`, cached on `LiveVM.a11yAgent`) with pixel fallback. **Confirmed on a real 26.04
+  clone:** `mac_vm`-style `ax_dump` over vsock 2036 returns the live `gnome-shell` tree (refs, roles,
+  titles, actions, children — and populated `frame`s). One zbus gotcha fixed: AT-SPI objects don't
+  implement `Properties.GetAll`, so proxies must be built with `CacheProperties::No` (direct `Get`).
 
 **Resolved decisions (see §9):** a11y-agent language = **Rust**; compositor = **GNOME/Mutter (26.04
 LTS)**; transport = **second vsock port (2036)**, C `ping`/`exec` agent untouched on 2035.
