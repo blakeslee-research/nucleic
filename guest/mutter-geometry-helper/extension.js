@@ -13,6 +13,7 @@
 // scoped to our controlled VM — NOT a general protocol. GNOME 45+ ESM extension.
 
 import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
 
 const IFACE = `
 <node>
