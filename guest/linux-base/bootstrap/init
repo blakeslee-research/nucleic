@@ -65,16 +65,11 @@ fi
 
 # Bake the kernel modules matching our external kernel into the rootfs. The cloud rootfs ships none,
 # and modern Ubuntu kernels modularize vsock/virtiofs/gpu — without these the agent can't bind vsock
-# (the whole control plane) and the desktop has no virtio_gpu. Force-load the two the guest needs before
-# apt runs: the agent starts at basic.target, well before phase-2 provisioning.
+# (the whole control plane) and the desktop has no virtio_gpu. The nucleic-modsetup unit (installed
+# below) runs depmod + loads the drivers early on the first boot, before the agent.
 if [ -f /mnt/prov/modules.tar.gz ]; then
     log "baking kernel modules into the rootfs"
     tar -xzf /mnt/prov/modules.tar.gz -C /mnt/root || fail "extracting kernel modules failed"
-    mkdir -p /mnt/root/etc/modules-load.d
-    cat > /mnt/root/etc/modules-load.d/nucleic-virtio.conf <<EOF
-vmw_vsock_virtio_transport
-virtio_gpu
-EOF
 else
     log "WARN: no kernel modules payload — vsock/gpu drivers may be missing"
 fi
