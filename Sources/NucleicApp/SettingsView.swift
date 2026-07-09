@@ -522,58 +522,53 @@ private struct MacVMSettingsTab: View {
 
     private var supported: Bool { store.macVMSupported }
 
-    /// Which guest's controls the Virtual Machines pane currently shows. The pane grew to cover two
-    /// independently-gated guest OSes (macOS, Linux) plus knobs shared by both; a segmented sub-tab
-    /// keeps each view short and focused instead of one long stack that interleaves the two guests.
-    private enum VMScope: Int, CaseIterable, Identifiable {
-        case macOS, linux, shared
-        var id: Int { rawValue }
-        var label: String {
-            switch self {
-            case .macOS: "macOS"
-            case .linux: "Linux"
-            case .shared: "Shared"
-            }
-        }
-    }
+    /// True while at least one of the two guest services is enabled — the gate for the shared
+    /// session-default and resource controls, which are meaningless with no VM to run.
+    private var anyServiceEnabled: Bool { serviceEnabled || linuxServiceEnabled }
 
+    /// Single pane covering both guest OSes (macOS, Linux) and the knobs shared by both. Each guest's
+    /// service + base-image controls sit in their own sections; cross-guest session defaults and
+    /// resources follow at the end so they read as "applies to both".
     var body: some View {
-        VStack(spacing: 0) {
-            // Sub-tab bar: pins above the scrolling Form so switching guests doesn't lose scroll
-            // position, and so neither guest's controls pad out the other's.
-            Picker("VM type", selection: $vmScope) {
-                ForEach(VMScope.allCases) { scope in
-                    Text(scope.label).tag(scope)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 2)
-
-            Form {
-                switch vmScope {
-                case .macOS:
-                    macOSServiceSection
-                    macOSBaseImageSection
-                    includedAppsSection
-                case .linux:
-                    linuxServiceSection
-                    linuxBaseImageSection
-                case .shared:
-                    computerUseSection
-                    resourcesSection
-                    runningNowSection
-                }
-            }
-            .formStyle(.grouped)
+        Form {
+            sessionDefaultsSection
+            macOSServiceSection
+            macOSBaseImageSection
+            includedAppsSection
+            linuxServiceSection
+            linuxBaseImageSection
+            computerUseSection
+            resourcesSection
+            runningNowSection
         }
+        .formStyle(.grouped)
         .task { await poll() }
         .onAppear {
             reconcileBaseImageChoice()
             bundledApps = MacVMSettings.bundledAppPaths
         }
+    }
+
+    // MARK: - Shared session defaults
+
+    /// Binding for the merged "Expose to sandboxed sessions by default" toggle. Both guests keep their
+    /// own stored flag (each service reads its own), but the two are always written together here so
+    /// the user sees a single control that governs both. Reads as on only when both are on.
+    private var exposeBothBinding: Binding<Bool> {
+        Binding(
+            get: { exposeByDefault && linuxExposeByDefault },
+            set: { exposeByDefault = $0; linuxExposeByDefault = $0 })
+    }
+
+    @ViewBuilder private var sessionDefaultsSection: some View {
+        Section("Sandboxed sessions") {
+            Toggle("Expose virtual machines to sandboxed sessions by default", isOn: exposeBothBinding)
+                .disabled(!anyServiceEnabled || !supported)
+            Text("New sandboxed sessions get their own isolated macOS and Linux VMs (exec tools) "
+                + "without asking. Applies to whichever guest services are enabled below.")
+                .settingsCaption()
+        }
+        .disabled(!supported)
     }
 
     // MARK: - macOS guest sections
