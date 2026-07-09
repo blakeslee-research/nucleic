@@ -1041,7 +1041,8 @@ struct SessionDetailView: View {
                         TranscriptRow(
                             item: item,
                             onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
-                            onLogin: startClaudeLogin)
+                            onLogin: startClaudeLogin,
+                            onOpenVMMonitor: { panels.revealVMMonitor() })
                             .equatable()
                             .id(item.id)
                     }
