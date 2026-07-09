@@ -99,9 +99,13 @@ func runLinuxRoundTrip(_ engine: MacVMEngine) async throws {
     log("      up: name=\(name) ip=\(ip)")
 
     log("[2/3] MacVMEngine.run — exec a command in the Linux guest over vsock …")
-    let (code, out, err) = try await engine.run(
-        name: name, command: "uname -a; . /etc/os-release 2>/dev/null; echo linuxvm-stdio-ok $PRETTY_NAME",
-        workdir: nil)
+    // Default proves the stdio round-trip; NUCLEIC_LINUXVM_EXEC overrides it for ad-hoc diagnostics
+    // (e.g. AT-SPI / desktop liveness checks against a fresh clone of the sealed base).
+    let defaultCmd = "uname -a; . /etc/os-release 2>/dev/null; echo linuxvm-stdio-ok $PRETTY_NAME"
+    let command = ProcessInfo.processInfo.environment["NUCLEIC_LINUXVM_EXEC"].flatMap {
+        $0.isEmpty ? nil : $0
+    } ?? defaultCmd
+    let (code, out, err) = try await engine.run(name: name, command: command, workdir: nil)
     log("      exit=\(code)")
     log("      stdout=\(out)")
     if !err.isEmpty { log("      stderr=\(err)") }
