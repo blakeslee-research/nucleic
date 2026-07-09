@@ -3892,6 +3892,43 @@ public final class AppStore: ConflictArbiter {
             "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(op.label, privacy: .public)")
     }
 
+    /// Land any untracked worktree residue a shell command left behind, attributed to this session
+    /// but never sweeping up a file another session currently holds a lock on (the trunk is one
+    /// shared working tree). Surfaces a transcript note and arms auto-integration when it commits.
+    private func captureCommandResidue(
+        sessionID: SessionID, controller: SessionController, session: Session, trunkPath: String
+    ) async {
+        let ownedByOthers = Set(
+            await lockManager.rawState().holds
+                .filter { $0.session != sessionID }
+                .map(\.path))
+        let landed = await nvrsionTrunk.landResidue(
+            trunkPath: trunkPath, session: sessionID, excluding: ownedByOthers,
+            message: "nvrsion: captured shell edit")
+        guard !landed.isEmpty else { return }
+        nvrsionPendingByID[session.projectID] = true
+        for rel in landed { nvrsionTurnLanded[sessionID, default: []].insert(rel) }
+        reconsiderNvrsionAutoIntegration(session.projectID)
+        let list = landed.count <= 3
+            ? landed.joined(separator: ", ")
+            : "\(landed.prefix(3).joined(separator: ", ")) +\(landed.count - 3) more"
+        await controller.note(
+            "\(NoteEvent.nvrsionPrefix) captured untracked shell edit: \(list)",
+            icon: "checkmark.circle")
+    }
+
+    /// Whether a reported command is a git/gh invocation — those mutate files as a side effect of
+    /// version-control ops that the dedicated git/gh interceptors already track, so residue capture
+    /// skips them to avoid re-committing (e.g.) a `git checkout`'s working-tree changes.
+    private static func isVCSCommand(_ call: MCPApprovalServer.CommandReportCall) -> Bool {
+        let head =
+            call.argv.first
+            ?? call.commandLine?.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init)
+            ?? ""
+        let name = (head as NSString).lastPathComponent
+        return name == "git" || name == "gh"
+    }
+
     /// A single-line, length-capped preview of a command's captured output for the feed's
     /// secondary line: the first non-empty line of stdout, or of stderr when stdout was empty.
     private static func outputPreview(stdout: String, stderr: String, max: Int = 120) -> String {
