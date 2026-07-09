@@ -748,6 +748,13 @@ public enum MacVMSettings {
     /// USB HID). On by default; only meaningful while the Linux service is on.
     public static let linuxComputerUseByDefaultKey = "nucleic.linuxvm.computerUseByDefault"
 
+    /// When on, the Linux base ALSO enables the in-guest **semantic (AT-SPI) agent** — element-level
+    /// UI understanding (act on a control by identity rather than screen coordinates; see
+    /// docs/LINUX_VM_SEMANTIC_AGENT.md). The sibling of ``axAgentEnabledKey``. Builds on Linux
+    /// kernel-level computer use, so it requires both the service and computer-use to be on. OFF by
+    /// default: the default computer-use path is host-side virtio IO, which needs neither.
+    public static let linuxAxAgentEnabledKey = "nucleic.linuxvm.axAgentEnabled"
+
     /// URLs for the Linux boot artifacts. The kernel is an arm64 `Image`; if the source is a gzip
     /// `vmlinuz` (Ubuntu ships these), the engine gunzips it host-side before boot. Empty → the pinned
     /// Ubuntu arm64 defaults below, so a Linux base builds with zero configuration.
