@@ -154,7 +154,7 @@ struct EphemeralChatWindowView: View {
                         TranscriptRow(item: item)
                             .id(item.id)
                     }
-                    if model.isBusy {
+                    if model.isWorking {
                         WorkingIndicator(text: "Working…").id(Self.workingID)
                     }
                     Color.clear.frame(height: 1).id(Self.bottomID)
