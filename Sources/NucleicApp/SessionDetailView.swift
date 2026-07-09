@@ -2210,7 +2210,11 @@ struct AskUserQuestionBar: View {
 
     private func respond(_ decision: Decision) {
         let id = request.id
-        Task { await store.respondToOpenApproval(id, decision) }
+        if let sessionID {
+            Task { await store.respondToApproval(id, decision, inSession: sessionID) }
+        } else {
+            Task { await store.respondToOpenApproval(id, decision) }
+        }
     }
 }
 
