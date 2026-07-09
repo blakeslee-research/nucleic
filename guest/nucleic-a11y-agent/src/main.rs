@@ -174,7 +174,7 @@ impl DumpState {
                 node.insert("focused".into(), json!(true));
             }
 
-            if has("Action") {
+            if has_action {
                 if let Ok(p) = ActionProxy::builder(&self.conn)
                     .destination(dest.to_owned()).and_then(|b| b.path(path.to_owned()))
                 {
@@ -190,7 +190,7 @@ impl DumpState {
                 }
             }
 
-            if has("Component") {
+            if has_component {
                 if let Some(frame) = read_frame(&self.conn, dest, path).await {
                     node.insert("frame".into(), frame);
                 }
@@ -226,9 +226,9 @@ impl DumpState {
 
 /// A short human/model-readable value: editable/label text (Text iface), else a Value number.
 async fn read_value(
-    conn: &zbus::Connection, dest: &str, path: &str, has: &dyn Fn(&str) -> bool,
+    conn: &zbus::Connection, dest: &str, path: &str, has_text: bool, has_value: bool,
 ) -> Option<String> {
-    if has("Text") {
+    if has_text {
         if let Ok(p) = TextProxy::builder(conn)
             .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await
         {
