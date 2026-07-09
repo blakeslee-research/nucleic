@@ -143,12 +143,8 @@ against the auto-login session's live apps:
   **Still open (Phase 0 measurement proper):** run `scripts/a11y-probe.py` against GUI apps from within
   the session a11y bus to fill the coverage/geometry tables above.
 
-- **Phase 1 end-to-end confirmed + an early geometry signal.** Driving `ax_dump` over vsock 2036 (host →
-  Rust a11y agent → AT-SPI) on a live 26.04 clone returned the `gnome-shell` tree with the macOS node
-  schema. Notably the `frame`s came back with **real screen-looking coordinates** (top panel
-  `{x:0,y:0,w:1920,h:1200}`; nested nodes at plausible absolute x/y from `Component.GetExtents(SCREEN)`).
-  If the probe run confirms this across GTK4/Qt apps, **AT-SPI SCREEN geometry may be usable on GNOME
-  50/Mutter** — which would shrink or remove the need for Phase 2/3's compositor-sourced geometry. This
-  contradicts the "Wayland geometry is broken" premise and is the single most important thing for the
-  probe run to pin down. (Caveat: `gnome-shell` is itself the compositor, so its own geometry being
-  correct doesn't prove client apps get correct SCREEN extents — measure real app windows.)
+- **Phase 1 end-to-end confirmed.** Driving `ax_dump` over vsock 2036 (host → Rust a11y agent → AT-SPI)
+  on a live 26.04 clone returned the `gnome-shell` tree with the macOS node schema (refs, roles, titles,
+  actions, children, frames). This validates the full semantic path. (The `frame`s on gnome-shell looked
+  plausible, but gnome-shell is the compositor; the follow-up per-app frame inspection — §Findings 2 —
+  showed **client-app SCREEN geometry is actually broken**.)
