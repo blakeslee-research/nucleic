@@ -6,8 +6,10 @@ broken AT-SPI screen geometry actually is on our target apps, so Phases 1–3 ar
 than by blog posts. Mirrors [M0_RESULTS.md](M0_RESULTS.md).
 
 **Status: ✅ first run landed** (Ubuntu 26.04 LTS / GNOME 50 / Mutter). Headlines: **100% semantic-action
-coverage** on GTK4, and **SCREEN geometry is usable for client apps** — which walks back the premise for
-Phase 2/3. Still to measure: Qt / Electron / browser apps, and a frame-vs-pixel tolerance check.
+coverage** on GTK4 (coordinates rarely needed to *drive* the UI), but **SCREEN geometry IS broken** —
+window on-screen origin is lost (confirmed by raw frame inspection, §Findings 2), so the Phase 2
+compositor-geometry work is justified for the coordinate-fallback minority path. Still to measure: Qt /
+Electron / browser apps, and background/unfocused windows.
 
 ---
 
