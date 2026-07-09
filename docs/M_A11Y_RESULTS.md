@@ -95,7 +95,8 @@ WINDOW-relative extents (the two Wayland-broken-geometry symptoms)._
 
 ## Open items surfaced during Phase 0 setup
 
-- **Compositor mismatch.** The base image currently provisions **labwc** (`provision-linux-guest.sh`),
-  but the plan's Phase 2/3 geometry work is **Mutter/Newton-specific**. Phase 0 tree/coverage numbers
-  are valid under labwc, but the geometry numbers — and all of Phase 2/3 — assume GNOME 49. This
-  labwc→GNOME migration is a prerequisite not yet scheduled in the plan.
+- **Compositor migration — done in code, pending rebuild.** The base was provisioning **labwc**; it now
+  provisions **GNOME 49 / Mutter** on Wayland (Ubuntu pin bumped to 25.10 "questing" in `Project.swift`,
+  `gdm3` auto-login, AT-SPI on system-wide). The next validation gate is a real base rebuild + boot on
+  the host (downloads the 25.10 cloud image, runs the two-boot base build), then the probe run above.
+  Until then the GNOME-specific geometry numbers are unmeasured.
