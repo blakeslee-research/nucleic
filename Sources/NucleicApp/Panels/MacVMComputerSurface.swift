@@ -37,17 +37,24 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         let frame = NSRect(x: 0, y: 0, width: Self.fbWidth, height: Self.fbHeight)
         let view = VZVirtualMachineView(frame: frame)
         view.virtualMachine = vm
-        view.capturesSystemKeys = true
+        // Off-screen (agent-driven) the view must NEVER capture the user's physical keyboard: the agent
+        // injects HID by handing synthesized events straight to the view's responder (`postStroke` /
+        // `postMouse`), which needs neither a key window nor system-key capture. `capturesSystemKeys` is
+        // turned on ONLY while the window is deliberately on-screen for the diagnostic monitor /
+        // operator-assist hand-off, where the user IS driving the guest (see `setWindowOnScreen`).
+        view.capturesSystemKeys = false
         // Scale with the window so the diagnostic monitor can present at a smaller size (the view
         // letterboxes the guest to fit); off-screen it stays at native 1920×1200 for capture/HID.
         view.autoresizingMask = [.width, .height]
 
         // Off-screen host window: ordered-in (so the view's Metal layer renders) but positioned far
-        // off any display, and not made key by default (so it never steals focus). It CAN become key
-        // on demand (`KeyableWindow` overrides `canBecomeKey`) — the base-build bootstrap needs that,
-        // because VZVirtualMachineView only forwards keyboard to the guest from a key window, and a
-        // plain `.borderless` window can never become key. If a future macOS ever refuses to render an
-        // off-screen window, host this view in the VM monitor instead.
+        // off any display. It must never become key while off-screen — a `VZVirtualMachineView` in a key
+        // window routes the user's real keyboard (system keys included) into the guest, so an off-screen
+        // window winning key focus on app activation is exactly what would "capture" the user's typing.
+        // `KeyableWindow.isKeyable` stays `false` here (so `canBecomeKey` is `false`); it's flipped on
+        // only when the window is brought on-screen for the diagnostic monitor / operator-assist
+        // hand-off, the sole cases where the user should type into the guest. If a future macOS ever
+        // refuses to render an off-screen window, host this view in the VM monitor instead.
         let window = KeyableWindow(
             contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = view
