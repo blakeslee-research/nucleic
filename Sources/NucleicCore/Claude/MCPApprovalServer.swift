@@ -828,6 +828,18 @@ public actor MCPApprovalServer {
         linuxContainerHandlers[token] = handler
     }
 
+    /// Register the per-session `mac_vm_control` handler — advertises the tool and routes the agent's
+    /// macOS-VM lifecycle ops (status/stop/suspend/resume/restart/kill) to the VM manager.
+    public func registerMacVMControl(token: String, handler: @escaping VMControlHandler) {
+        macVMControlHandlers[token] = handler
+    }
+
+    /// Register the per-session `linux_vm_control` handler — the Linux-VM sibling of
+    /// ``registerMacVMControl(token:handler:)``.
+    public func registerLinuxVMControl(token: String, handler: @escaping VMControlHandler) {
+        linuxVMControlHandlers[token] = handler
+    }
+
     /// Register the per-session `git` interceptor report handler under the same bearer token.
     /// Called for the `POST /git-event` route the in-container shim uses.
     public func registerGitReport(token: String, handler: @escaping GitReportHandler) {
