@@ -528,6 +528,17 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // Pre-allow `mac_vm_request_operator` too (rides on computer-use); our handler gates it.
                 allowedTools.append(MCPApprovalServer.qualifiedMacVMOperatorToolName)
             }
+            // Pre-allow the Linux-VM tools for the same reason (our handler is the sole gate).
+            if run.allowLinuxVMExec, macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMExecToolName)
+            }
+            if run.allowLinuxVMComputer, macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMComputerToolName)
+            }
+            // Pre-allow `linux_container` so lifecycle ops reach our handler directly (the sole gate).
+            if run.allowAgentContainers, containerManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedLinuxContainerToolName)
+            }
             // Orchestra: pre-allow the subagent-spawn tools so a fan-out runs without an approval
             // prompt on every spawn. Only the *spawn* is auto-approved — the subagent's own inner
             // tool calls (Edit/Bash/…) aren't in this list, so they still route through the
