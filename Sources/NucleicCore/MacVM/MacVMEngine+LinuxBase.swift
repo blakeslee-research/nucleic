@@ -192,33 +192,133 @@ extension MacVMEngine {
         return leaf.map { ($0 == "/" || $0 == ":" || $0 == "?") ? "_" : $0 }.reduce(into: "") { $0.append($1) }
     }
 
-    /// If `src` is gzip-compressed (magic `1f 8b`), decompress it to `dest`; otherwise hardlink/copy it
-    /// through unchanged. Uses `/usr/bin/gunzip` (present on macOS). Cached: skips if `dest` exists.
-    func gunzipIfNeeded(_ src: URL, to dest: URL) throws -> URL {
+    /// Turn a downloaded `vmlinuz` into a raw arm64 `Image` that `VZLinuxBootLoader` can boot, writing
+    /// the result to `dest`. Handles the three shapes Ubuntu has shipped:
+    ///   • a **raw arm64 `Image`** (magic `ARM\x64` at offset 0x38) or a pre-unwrapped override → copied through;
+    ///   • a **gzip** `vmlinuz` (magic `1f 8b`, ≤24.04) → `gunzip`;
+    ///   • an **EFI-zboot** self-decompressing PE (`MZ` + a `zimg` header, ≥24.10) → the embedded payload
+    ///     is sliced out and decompressed by its declared compressor (`gzip` via `/usr/bin/gunzip`;
+    ///     `zstd` via a discovered `zstd` binary — macOS has no system zstd, so this needs Homebrew/CI
+    ///     zstd, else a clear error pointing at a pre-unwrapped `linuxKernelURL`).
+    /// Cached: skips if `dest` exists.
+    func prepareBootableKernel(_ src: URL, to dest: URL) throws -> URL {
         let fm = FileManager.default
         if fm.fileExists(atPath: dest.path) { return dest }
-        let handle = try FileHandle(forReadingFrom: src)
-        let magic = try handle.read(upToCount: 2) ?? Data()
-        try? handle.close()
-        if magic == Data([0x1F, 0x8B]) {
-            guard fm.createFile(atPath: dest.path, contents: nil) else {
-                throw MacVMError.kernelMissing("could not create \(dest.lastPathComponent)")
-            }
-            let out = try FileHandle(forWritingTo: dest)
-            defer { try? out.close() }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/gunzip")
-            proc.arguments = ["-c", src.path]
-            proc.standardOutput = out
-            try proc.run()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else {
-                throw MacVMError.kernelMissing("could not gunzip the kernel image")
-            }
-        } else {
+        let data = try Data(contentsOf: src)
+
+        // Already a raw arm64 Image? (arm64 Linux Image header magic "ARM\x64" at byte 0x38.)
+        let armMagic = Data([0x41, 0x52, 0x4D, 0x64])
+        if data.count > 0x3C, data.subdata(in: 0x38..<0x3C) == armMagic {
             try fm.copyItem(at: src, to: dest)
+            return dest
         }
+
+        // Plain gzip vmlinuz (Ubuntu ≤24.04): gunzip straight to the Image.
+        if data.starts(with: [0x1F, 0x8B]) {
+            try decompress(payload: src, with: "gzip", to: dest)
+            return dest
+        }
+
+        // EFI-zboot: MZ PE carrying a compressed Image behind a "zimg" header. Locate the header, read
+        // the declared compression + payload size, find the payload by its compressor magic, decompress.
+        if data.starts(with: [0x4D, 0x5A]), let z = data.range(of: Data("zimg".utf8)) {
+            let hz = z.lowerBound
+            let payloadSize = Int(readLE32(data, at: hz + 8))
+            let comp = readCString(data, at: hz + 20).lowercased()
+            let magics: [String: [UInt8]] = [
+                "gzip": [0x1F, 0x8B, 0x08], "zstd": [0x28, 0xB5, 0x2F, 0xFD],
+                "lz4": [0x04, 0x22, 0x4D, 0x18],
+            ]
+            guard let magic = magics[comp],
+                let payloadRange = data.range(of: Data(magic), in: hz..<data.endIndex)
+            else {
+                throw MacVMError.kernelMissing(
+                    "the kernel is an EFI-zboot image with unsupported compression '\(comp)' — set "
+                        + "linuxKernelURL to a pre-unwrapped raw arm64 Image (scripts/publish-linux-vm-kernel.sh)")
+            }
+            let start = payloadRange.lowerBound
+            let end = payloadSize > 0 ? min(start + payloadSize, data.endIndex) : data.endIndex
+            let payload = linuxArtifactsDir.appendingPathComponent("kernel-payload.\(comp)")
+            try data.subdata(in: start..<end).write(to: payload)
+            defer { try? fm.removeItem(at: payload) }
+            try decompress(payload: payload, with: comp, to: dest)
+            return dest
+        }
+
+        // Unknown shape — copy through and let VZ surface a boot error if it's not a valid Image.
+        try fm.copyItem(at: src, to: dest)
         return dest
+    }
+
+    private func readLE32(_ d: Data, at offset: Int) -> UInt32 {
+        guard offset + 4 <= d.count else { return 0 }
+        let b = d[d.startIndex + offset ..< d.startIndex + offset + 4]
+        return b.enumerated().reduce(UInt32(0)) { $0 | (UInt32($1.element) << (8 * $1.offset)) }
+    }
+
+    private func readCString(_ d: Data, at offset: Int) -> String {
+        var bytes: [UInt8] = []
+        var i = d.startIndex + offset
+        while i < d.endIndex, d[i] != 0, bytes.count < 32 { bytes.append(d[i]); i = d.index(after: i) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// Decompress one raw compressed stream file to `dest` using the named compressor.
+    private func decompress(payload: URL, with comp: String, to dest: URL) throws {
+        let fm = FileManager.default
+        let tool: URL
+        var args: [String]
+        switch comp {
+        case "gzip":
+            tool = URL(fileURLWithPath: "/usr/bin/gunzip")
+            args = ["-c", payload.path]  // stdout → dest
+        case "zstd":
+            guard let zstd = Self.findExecutable("zstd") else {
+                throw MacVMError.kernelMissing(
+                    "the kernel payload is zstd-compressed but no `zstd` binary was found (macOS has no "
+                        + "system zstd — `brew install zstd`, or set linuxKernelURL to a pre-unwrapped raw "
+                        + "arm64 Image via scripts/publish-linux-vm-kernel.sh)")
+            }
+            tool = zstd
+            args = ["-d", "-c", payload.path]  // stdout → dest
+        default:
+            throw MacVMError.kernelMissing("unsupported kernel compression '\(comp)'")
+        }
+        guard fm.createFile(atPath: dest.path, contents: nil) else {
+            throw MacVMError.kernelMissing("could not create \(dest.lastPathComponent)")
+        }
+        let out = try FileHandle(forWritingTo: dest)
+        defer { try? out.close() }
+        let proc = Process()
+        proc.executableURL = tool
+        proc.arguments = args
+        proc.standardOutput = out
+        try proc.run()
+        proc.waitUntilExit()
+        // gunzip/zstd exit non-zero on trailing garbage after a valid stream (harmless for us — the
+        // Image decodes fully first), so accept a non-empty output over a hard status check.
+        let size = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? 0
+        if proc.terminationStatus != 0 && (size ?? 0) == 0 {
+            throw MacVMError.kernelMissing("could not \(comp)-decompress the kernel image")
+        }
+    }
+
+    /// Resolve an executable by name: common Homebrew/system locations, then `PATH` via `/usr/bin/env`.
+    static func findExecutable(_ name: String) -> URL? {
+        let fm = FileManager.default
+        let candidates = ["/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)", "/usr/bin/\(name)"]
+        for c in candidates where fm.isExecutableFile(atPath: c) { return URL(fileURLWithPath: c) }
+        let which = Process()
+        which.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        which.arguments = ["which", name]
+        let pipe = Pipe()
+        which.standardOutput = pipe
+        which.standardError = FileHandle.nullDevice
+        guard (try? which.run()) != nil else { return nil }
+        which.waitUntilExit()
+        let out = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+        let path = String(decoding: out ?? Data(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (which.terminationStatus == 0 && !path.isEmpty) ? URL(fileURLWithPath: path) : nil
     }
 }
 #endif
