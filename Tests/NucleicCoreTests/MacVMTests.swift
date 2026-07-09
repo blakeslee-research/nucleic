@@ -347,6 +347,26 @@ import Testing
         #expect(on.contains("mac_vm_computer"))
     }
 
+    @Test func vmLifecycleGuidanceTracksVMExposure() {
+        // No VM exposed → neither control tool is mentioned.
+        let none = SessionController.sandboxBuildGuidance(allowHostExec: true)
+        #expect(!none.contains("mac_vm_control"))
+        #expect(!none.contains("linux_vm_control"))
+        // The control tool rides on the VM being usable at all — even computer-use-only exposure.
+        let macExec = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true)
+        #expect(macExec.contains("mac_vm_control"))
+        #expect(!macExec.contains("linux_vm_control"))
+        let macComputerOnly = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: false, allowMacVMComputer: true)
+        #expect(macComputerOnly.contains("mac_vm_control"))
+        // Linux control is gated on the Linux VM independently.
+        let linux = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowLinuxVMExec: true)
+        #expect(linux.contains("linux_vm_control"))
+        #expect(!linux.contains("mac_vm_control"))
+    }
+
     // MARK: - Computer-use command builders
 
     @Test func asuserWrapsForAquaSession() {
