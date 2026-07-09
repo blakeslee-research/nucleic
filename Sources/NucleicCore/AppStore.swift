@@ -4588,7 +4588,7 @@ public final class AppStore: ConflictArbiter {
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
-        autoShip: Bool? = nil, attachments: [PendingAttachment] = []
+        autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         let resolvedModel = model ?? defaultModel
