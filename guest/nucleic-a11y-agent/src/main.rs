@@ -550,7 +550,7 @@ async fn main() {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(DEFAULT_PORT);
 
-    let a11y = match connect_a11y().await {
+    let (sbus, a11y) = match connect_buses().await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[nucleic-a11y-agent] FATAL: could not reach the AT-SPI a11y bus: {e}");
@@ -558,9 +558,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    // Shared behind an Arc<Mutex<>> only to clone cheaply per connection; zbus::Connection is itself
-    // cheaply clonable, so we just clone it.
-    let a11y = Arc::new(Mutex::new(a11y));
+    // zbus::Connection is cheaply clonable; the Mutex just guards the shared handles across accepts.
+    let buses = Arc::new(Mutex::new((sbus, a11y)));
 
     let listener = match VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, port)) {
         Ok(l) => l,
