@@ -190,6 +190,9 @@ extension MacVMEngine {
         try fm.copyItem(
             at: linuxAsset("guest/linux-base/provision/nucleic-firstboot.service"),
             to: dir.appendingPathComponent("nucleic-firstboot.service"))
+        try fm.copyItem(
+            at: linuxAsset("guest/linux-base/provision/nucleic-modsetup.service"),
+            to: dir.appendingPathComponent("nucleic-modsetup.service"))
         try stageKernelModules(into: dir)
         return dir
     }
