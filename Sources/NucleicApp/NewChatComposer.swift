@@ -179,12 +179,13 @@ struct NewChatComposer: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 ChatInputField(
-                    text: $draft, placeholder: "Start a new chat…",
-                    submitMode: submitMode, isEnabled: selectedSummary != nil,
+                    text: $draft,
+                    placeholder: ephemeralMode ? "Start a scratch chat…" : "Start a new chat…",
+                    submitMode: submitMode, isEnabled: ephemeralMode || selectedSummary != nil,
                     height: $composerHeight, onSend: { start(background: $0) },
-                    // Paste/drag can't stage files for a remote project — they don't ride
-                    // the mesh start verb (the attach button is already disabled).
-                    onAttach: { if !isRemoteProject { attachments.append(contentsOf: $0) } },
+                    // Paste/drag can't stage files for a remote or ephemeral chat — they don't ride
+                    // the mesh start verb / have no worktree (the attach button is already disabled).
+                    onAttach: { if !isRemoteProject && !ephemeralMode { attachments.append(contentsOf: $0) } },
                     onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)
                     .padding(8)
