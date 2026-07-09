@@ -64,11 +64,15 @@ trait A11yBus {
     fn get_address(&self) -> zbus::Result<String>;
 }
 
+// AT-SPI objects do NOT emit org.freedesktop.DBus.Properties.PropertiesChanged and their root doesn't
+// even implement GetAll (it returns an empty set) — accessibility change notification is a separate
+// event system. So every `#[zbus(property)]` here is marked `emits_changed_signal = "false"`, which
+// makes zbus fetch it with a direct `Get` on each access instead of relying on its (here empty) cache.
 #[zbus::proxy(interface = "org.a11y.atspi.Accessible", assume_defaults = false)]
 trait Accessible {
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "false"))]
     fn name(&self) -> zbus::Result<String>;
-    #[zbus(property, name = "ChildCount")]
+    #[zbus(property(emits_changed_signal = "false"), name = "ChildCount")]
     fn child_count(&self) -> zbus::Result<i32>;
     fn get_child_at_index(&self, index: i32) -> zbus::Result<(String, zvariant::OwnedObjectPath)>;
     fn get_role_name(&self) -> zbus::Result<String>;
@@ -90,7 +94,7 @@ trait Action {
 
 #[zbus::proxy(interface = "org.a11y.atspi.Value", assume_defaults = false)]
 trait AtspiValue {
-    #[zbus(property, name = "CurrentValue")]
+    #[zbus(property(emits_changed_signal = "false"), name = "CurrentValue")]
     fn current_value(&self) -> zbus::Result<f64>;
 }
 
@@ -101,7 +105,7 @@ trait EditableText {
 
 #[zbus::proxy(interface = "org.a11y.atspi.Text", assume_defaults = false)]
 trait Text {
-    #[zbus(property, name = "CharacterCount")]
+    #[zbus(property(emits_changed_signal = "false"), name = "CharacterCount")]
     fn character_count(&self) -> zbus::Result<i32>;
     fn get_text(&self, start_offset: i32, end_offset: i32) -> zbus::Result<String>;
 }
@@ -113,6 +117,10 @@ async fn accessible(conn: &zbus::Connection, dest: &str, path: &str) -> zbus::Re
     AccessibleProxy::builder(conn)
         .destination(dest.to_owned())?
         .path(path.to_owned())?
+        // AT-SPI objects don't implement Properties.GetAll (the root returns an empty body), so zbus's
+        // default cache-population would fail every property read with a signature mismatch. Disable
+        // caching → each getter does a direct Properties.Get, which AT-SPI does implement.
+        .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await
 }
@@ -228,7 +236,8 @@ async fn read_value(
 ) -> Option<String> {
     if has_text {
         if let Ok(p) = TextProxy::builder(conn)
-            .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await
+            .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?
+            .cache_properties(zbus::proxy::CacheProperties::No).build().await
         {
             if let Ok(count) = p.character_count().await {
                 if count > 0 {
@@ -247,7 +256,8 @@ async fn read_value(
     }
     if has_value {
         if let Ok(p) = AtspiValueProxy::builder(conn)
-            .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await
+            .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?
+            .cache_properties(zbus::proxy::CacheProperties::No).build().await
         {
             if let Ok(v) = p.current_value().await {
                 return Some(format!("{v}"));
@@ -273,13 +283,25 @@ async fn read_frame(conn: &zbus::Connection, dest: &str, path: &str) -> Option<V
 }
 
 /// Find the active application (the one whose top-level window has the ACTIVE state), so `ax_dump`
-/// scopes to the frontmost app like the macOS agent. Falls back to the first application.
-async fn find_active_app(conn: &zbus::Connection) -> Option<ObjRef> {
-    let root = accessible(conn, A11Y_ROOT_DEST, A11Y_ROOT_PATH).await.ok()?;
-    let n = root.child_count().await.ok()?;
+/// scopes to the frontmost app like the macOS agent. Falls back to the first application. Returns a
+/// descriptive error (surfaced by `ax_dump`) rather than a bare `None` so failures are diagnosable.
+async fn find_active_app(conn: &zbus::Connection) -> Result<ObjRef, String> {
+    let root = accessible(conn, A11Y_ROOT_DEST, A11Y_ROOT_PATH)
+        .await
+        .map_err(|e| format!("could not reach the AT-SPI desktop root: {e}"))?;
+    let n = root
+        .child_count()
+        .await
+        .map_err(|e| format!("reading the desktop's ChildCount failed: {e}"))?;
+    if n <= 0 {
+        return Err(format!("the AT-SPI desktop reports {n} applications"));
+    }
     let mut first: Option<ObjRef> = None;
     for i in 0..n {
-        let (adest, apath) = root.get_child_at_index(i).await.ok()?;
+        let (adest, apath) = match root.get_child_at_index(i).await {
+            Ok(v) => v,
+            Err(_) => continue, // skip a flaky child, don't abort the whole scan
+        };
         let apath = apath.as_str().to_owned();
         if adest.is_empty() {
             continue;
@@ -295,14 +317,14 @@ async fn find_active_app(conn: &zbus::Connection) -> Option<ObjRef> {
                     if let Ok(win) = accessible(conn, &wdest, wpath.as_str()).await {
                         let st = win.get_state().await.unwrap_or_default();
                         if has_state(&st, STATE_ACTIVE) {
-                            return Some((adest, apath));
+                            return Ok((adest, apath));
                         }
                     }
                 }
             }
         }
     }
-    first
+    first.ok_or_else(|| format!("no usable application among {n} desktop children"))
 }
 
 // ---- op dispatch ----------------------------------------------------------------------------------
@@ -335,8 +357,8 @@ impl Session {
 
     async fn op_dump(&mut self) -> Value {
         let (dest, path) = match find_active_app(&self.conn).await {
-            Some(a) => a,
-            None => return err("no accessible application found (is the AT-SPI bus up?)"),
+            Ok(a) => a,
+            Err(why) => return err(format!("no accessible application to dump: {why}")),
         };
         let mut st = DumpState { conn: self.conn.clone(), refs: Vec::new(), budget: NODE_BUDGET };
         let tree = st.build_node(&dest, &path, 0).await;

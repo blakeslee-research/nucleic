@@ -120,6 +120,19 @@ func runLinuxRoundTrip(_ engine: MacVMEngine) async throws {
         log("      screenshot empty: \(shotSummary)")
     }
 
+    // Phase 1 (docs/LINUX_VM_SEMANTIC_AGENT.md): drive the AT-SPI semantic agent over vsock 2036.
+    if ProcessInfo.processInfo.environment["NUCLEIC_LINUXVM_AXDUMP"] == "1" {
+        // The a11y agent is a systemd *user* service — it only comes up once the GNOME session has
+        // auto-logged in and the a11y bus is running, which is later than the (multi-user) C agent the
+        // boot gate waits on. Give it a moment.
+        log("[2c/3] waiting ~30s for the GNOME session + a11y agent, then ax_dump …")
+        try? await Task.sleep(nanoseconds: 30_000_000_000)
+        let (_, axSummary) = try await engine.performComputerAction(
+            name: name, action: "ax_dump", x: nil, y: nil, text: nil,
+            scrollDirection: nil, scrollAmount: nil, durationMs: nil)
+        log("      ax_dump →\n\(axSummary.prefix(4000))")
+    }
+
     log("[3/3] MacVMEngine.remove (teardown) …")
     _ = await engine.remove(name: name)
 
