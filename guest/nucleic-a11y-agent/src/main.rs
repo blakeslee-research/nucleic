@@ -64,11 +64,15 @@ trait A11yBus {
     fn get_address(&self) -> zbus::Result<String>;
 }
 
+// AT-SPI objects do NOT emit org.freedesktop.DBus.Properties.PropertiesChanged and their root doesn't
+// even implement GetAll (it returns an empty set) — accessibility change notification is a separate
+// event system. So every `#[zbus(property)]` here is marked `emits_changed_signal = "false"`, which
+// makes zbus fetch it with a direct `Get` on each access instead of relying on its (here empty) cache.
 #[zbus::proxy(interface = "org.a11y.atspi.Accessible", assume_defaults = false)]
 trait Accessible {
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "false"))]
     fn name(&self) -> zbus::Result<String>;
-    #[zbus(property, name = "ChildCount")]
+    #[zbus(property(emits_changed_signal = "false"), name = "ChildCount")]
     fn child_count(&self) -> zbus::Result<i32>;
     fn get_child_at_index(&self, index: i32) -> zbus::Result<(String, zvariant::OwnedObjectPath)>;
     fn get_role_name(&self) -> zbus::Result<String>;
