@@ -472,12 +472,7 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.linuxServiceEnabledKey) private var linuxServiceEnabled = false
     @AppStorage(MacVMSettings.linuxExposeByDefaultKey) private var linuxExposeByDefault = true
     @AppStorage(MacVMSettings.linuxComputerUseByDefaultKey) private var linuxComputerUseByDefault = true
-    @AppStorage(MacVMSettings.linuxKernelURLKey) private var linuxKernelURL = ""
-    @AppStorage(MacVMSettings.linuxInitrdURLKey) private var linuxInitrdURL = ""
-    @AppStorage(MacVMSettings.linuxRootfsURLKey) private var linuxRootfsURL = ""
-    @State private var linuxAdvancedExpanded = false
-    /// Which guest's controls the pane currently shows (segmented sub-tab). See `VMScope`.
-    @State private var vmScope: VMScope = .macOS
+    @AppStorage(MacVMSettings.linuxAxAgentEnabledKey) private var linuxAxAgentEnabled = false
 
     // Cross-guest computer-use default + the agent-container tool gate (a container-service setting,
     // surfaced here alongside the VM controls so all virtualization knobs live together).
@@ -527,58 +522,53 @@ private struct MacVMSettingsTab: View {
 
     private var supported: Bool { store.macVMSupported }
 
-    /// Which guest's controls the Virtual Machines pane currently shows. The pane grew to cover two
-    /// independently-gated guest OSes (macOS, Linux) plus knobs shared by both; a segmented sub-tab
-    /// keeps each view short and focused instead of one long stack that interleaves the two guests.
-    private enum VMScope: Int, CaseIterable, Identifiable {
-        case macOS, linux, shared
-        var id: Int { rawValue }
-        var label: String {
-            switch self {
-            case .macOS: "macOS"
-            case .linux: "Linux"
-            case .shared: "Shared"
-            }
-        }
-    }
+    /// True while at least one of the two guest services is enabled — the gate for the shared
+    /// session-default and resource controls, which are meaningless with no VM to run.
+    private var anyServiceEnabled: Bool { serviceEnabled || linuxServiceEnabled }
 
+    /// Single pane covering both guest OSes (macOS, Linux) and the knobs shared by both. Each guest's
+    /// service + base-image controls sit in their own sections; cross-guest session defaults and
+    /// resources follow at the end so they read as "applies to both".
     var body: some View {
-        VStack(spacing: 0) {
-            // Sub-tab bar: pins above the scrolling Form so switching guests doesn't lose scroll
-            // position, and so neither guest's controls pad out the other's.
-            Picker("VM type", selection: $vmScope) {
-                ForEach(VMScope.allCases) { scope in
-                    Text(scope.label).tag(scope)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 2)
-
-            Form {
-                switch vmScope {
-                case .macOS:
-                    macOSServiceSection
-                    macOSBaseImageSection
-                    includedAppsSection
-                case .linux:
-                    linuxServiceSection
-                    linuxBaseImageSection
-                case .shared:
-                    computerUseSection
-                    resourcesSection
-                    runningNowSection
-                }
-            }
-            .formStyle(.grouped)
+        Form {
+            sessionDefaultsSection
+            macOSServiceSection
+            macOSBaseImageSection
+            includedAppsSection
+            linuxServiceSection
+            linuxBaseImageSection
+            computerUseSection
+            resourcesSection
+            runningNowSection
         }
+        .formStyle(.grouped)
         .task { await poll() }
         .onAppear {
             reconcileBaseImageChoice()
             bundledApps = MacVMSettings.bundledAppPaths
         }
+    }
+
+    // MARK: - Shared session defaults
+
+    /// Binding for the merged "Expose to sandboxed sessions by default" toggle. Both guests keep their
+    /// own stored flag (each service reads its own), but the two are always written together here so
+    /// the user sees a single control that governs both. Reads as on only when both are on.
+    private var exposeBothBinding: Binding<Bool> {
+        Binding(
+            get: { exposeByDefault && linuxExposeByDefault },
+            set: { exposeByDefault = $0; linuxExposeByDefault = $0 })
+    }
+
+    @ViewBuilder private var sessionDefaultsSection: some View {
+        Section("Sandboxed sessions") {
+            Toggle("Expose virtual machines to sandboxed sessions by default", isOn: exposeBothBinding)
+                .disabled(!anyServiceEnabled || !supported)
+            Text("New sandboxed sessions get their own isolated macOS and Linux VMs (exec tools) "
+                + "without asking. Applies to whichever guest services are enabled below.")
+                .settingsCaption()
+        }
+        .disabled(!supported)
     }
 
     // MARK: - macOS guest sections
@@ -601,26 +591,24 @@ private struct MacVMSettingsTab: View {
                     }
                     LearnMoreLink(url: SupportURL.macVMs)
                 }
-                Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
-                    .disabled(!serviceEnabled || !supported)
-                Toggle("Virtual computer use", isOn: $computerUseByDefault)
+                Toggle("Kernel-level use", isOn: $computerUseByDefault)
                     .disabled(!serviceEnabled || !supported)
                     .onChange(of: computerUseByDefault) { _, isOn in
-                        // Semantic computer use builds on virtual computer use — turning the base off
+                        // Semantic understanding builds on kernel-level use — turning the base off
                         // turns the dependent off too, so it can't linger enabled on its own.
                         if !isOn { axAgentEnabled = false }
                     }
                 // Descriptions stay visible whenever their toggle is — so the user knows what each does
                 // before turning it on, not only after.
                 Text("Uses virtual drivers to work in the background, without opening a window, "
-                    + "capturing your mouse, or locking your keyboard. Requires no additional setup.")
+                    + "capturing your mouse, or locking your keyboard.")
                     .settingsCaption()
                 if computerUseByDefault {
-                    Toggle("Semantic computer use", isOn: $axAgentEnabled)
+                    Toggle("Semantic understanding", isOn: $axAgentEnabled)
                         .disabled(!serviceEnabled || !supported)
                     Text("Improves the agent's understanding of human interfaces. Uses the guest's "
-                        + "software systems to read and act on the UI at the element level. May "
-                        + "significantly increase token usage.")
+                        + "software systems to read and act on the UI at the element level. "
+                        + "Increases token usage.")
                         .settingsCaption()
                 }
                 LearnMoreLink(url: SupportURL.macVMComputerUse)
@@ -628,13 +616,6 @@ private struct MacVMSettingsTab: View {
                 DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
                     Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
                         .disabled(!serviceEnabled || !supported)
-                    Text("Pops a live guest-screen window for every session macOS VM the instant it "
-                        + "boots — whatever launched it (a session tool or computer use) and whichever "
-                        + "chat is open, or none. The window closes when the VM stops. Normally the screen "
-                        + "is watched on demand (the Control panel's \"Observe\"); this forces it "
-                        + "always-on — useful for Nucleic developers, or anyone diagnosing a VM that "
-                        + "won't behave. (The base-image build has its own progress view above.)")
-                        .settingsCaption()
                 }
             }
     }
@@ -840,26 +821,24 @@ private struct MacVMSettingsTab: View {
                         .settingsCaption()
                     LearnMoreLink(url: SupportURL.macVMs)
                 }
-                Toggle("Expose to sandboxed sessions by default", isOn: $linuxExposeByDefault)
+                Toggle("Kernel-level use", isOn: $linuxComputerUseByDefault)
                     .disabled(!linuxServiceEnabled || !supported)
-                Toggle("Virtual computer use", isOn: $linuxComputerUseByDefault)
-                    .disabled(!linuxServiceEnabled || !supported)
+                    .onChange(of: linuxComputerUseByDefault) { _, isOn in
+                        // Semantic understanding builds on kernel-level use — keep the dependent from
+                        // lingering enabled once its base is turned off.
+                        if !isOn { linuxAxAgentEnabled = false }
+                    }
                 Text("Boots the guest with a virtio-gpu display + USB keyboard/pointer so the agent can "
                     + "see and drive the Linux desktop host-side — no in-guest agent, TCC, or SIP.")
                     .settingsCaption()
-
-                DisclosureGroup("Advanced", isExpanded: $linuxAdvancedExpanded) {
-                    Text("Override the boot artifacts (leave blank for the pinned Ubuntu 26.04 LTS arm64 "
-                        + "defaults). The kernel may be a gzip vmlinuz; it's decompressed automatically.")
+                if linuxComputerUseByDefault {
+                    Toggle("Semantic understanding", isOn: $linuxAxAgentEnabled)
+                        .disabled(!linuxServiceEnabled || !supported)
+                    Text("Improves the agent's understanding of human interfaces. Uses the guest's "
+                        + "accessibility (AT-SPI) systems to read and act on the UI at the element "
+                        + "level. Increases token usage.")
                         .settingsCaption()
-                    TextField("Kernel URL", text: $linuxKernelURL, prompt: Text(MacVMSettings.defaultLinuxKernelURL))
-                        .textFieldStyle(.roundedBorder)
-                    TextField("Initrd URL", text: $linuxInitrdURL, prompt: Text(MacVMSettings.defaultLinuxInitrdURL))
-                        .textFieldStyle(.roundedBorder)
-                    TextField("Root filesystem URL", text: $linuxRootfsURL, prompt: Text(MacVMSettings.defaultLinuxRootfsURL))
-                        .textFieldStyle(.roundedBorder)
                 }
-                .disabled(!linuxServiceEnabled || !supported)
             }
     }
 
