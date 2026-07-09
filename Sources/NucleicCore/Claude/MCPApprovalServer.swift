@@ -867,6 +867,8 @@ public actor MCPApprovalServer {
         linuxVMExecHandlers.removeValue(forKey: token)
         linuxVMComputerHandlers.removeValue(forKey: token)
         linuxContainerHandlers.removeValue(forKey: token)
+        macVMControlHandlers.removeValue(forKey: token)
+        linuxVMControlHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
