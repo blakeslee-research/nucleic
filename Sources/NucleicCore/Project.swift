@@ -483,12 +483,10 @@ public enum ContainerServiceSettings {
     /// in lockstep with `ProjectSandbox.defaultImage` being a bridge-bearing tag (≥ `v4`).
     public static let vsockControlPlaneEnabledKey = "nucleic.container.vsockControlPlane"
 
-    /// Defaults to `true` when unset (so a fresh install gets the vsock control plane); an explicit
-    /// stored `false` still wins. `object(forKey:)` distinguishes "unset" from a stored `false`,
-    /// which `UserDefaults.bool(forKey:)` (always `false` when absent) cannot.
-    public static var vsockControlPlaneEnabled: Bool {
-        defaults.object(forKey: vsockControlPlaneEnabledKey) as? Bool ?? true
-    }
+    /// **Always on.** The vsock control plane is mandatory — there is no longer a user-facing toggle
+    /// to disable it, and any previously stored preference is ignored. The legacy gateway-TCP fallback
+    /// path has been retired now that every shipping sandbox image (≥ `v4`) carries `control-bridge.js`.
+    public static var vsockControlPlaneEnabled: Bool { true }
 
     /// Whether the in-container **bash command tracer** is active. The tracer installs a `DEBUG`/
     /// `EXIT` trap (sourced via `BASH_ENV`) that records EVERY command the agent runs inside a Bash
