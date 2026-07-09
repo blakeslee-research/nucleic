@@ -35,10 +35,13 @@ struct VMMonitorPanel: View {
         case live          // showing a frame
     }
 
-    /// The VM name to track: an explicit target when given (floating guest-display window), otherwise
-    /// the open chat's per-session guest (`nucleic-mac-<short>…`), or nil with no open chat.
-    private var vmName: String? {
-        explicitVMName ?? session.map { MacVMManager.vmName(for: $0.id) }
+    /// The VM name(s) to track: an explicit target when given (floating guest-display window),
+    /// otherwise the open chat's per-session guests — both the macOS (`nucleic-mac-<short>…`) and Linux
+    /// (`nucleic-lin-<short>…`) siblings, since a session may run either. Empty with no open chat.
+    private var candidateVMNames: [String] {
+        if let explicitVMName { return [explicitVMName] }
+        guard let session else { return [] }
+        return [MacVMManager.vmName(for: session.id), MacVMManager.linuxVMName(for: session.id)]
     }
 
     var body: some View {
