@@ -175,13 +175,18 @@ extension MacVMEngine {
         // flow control — a full pipe stalls the host `tar` too — so no unbounded buffering.
         let reader = tarOut.fileHandleForReading
         let streamTask = Task.detached(priority: .utility) { () -> Bool in
+            // ALWAYS signal stdin EOF, even on an early exit (deadline/backpressure/torn channel).
+            // Without it the guest `tar -x` blocks forever waiting for more input, so the guest shell
+            // never exits and never emits its `exit` frame — which would hang `wait()`/the stdout
+            // drain below (and leave the base VM booted) indefinitely. A truncated archive instead
+            // fails `tar` cleanly, surfacing as a nonzero exit rather than a permanent stall.
+            defer { channel.closeStdin() }
             let deadline = Date().addingTimeInterval(1800)  // ≤30 min even for a very large bundle set
             while true {
                 let chunk = reader.availableData
                 if chunk.isEmpty { break }  // host tar closed stdout — archive complete
                 if !channel.writeStdinRaw(chunk, deadline: deadline) { return false }
             }
-            channel.closeStdin()
             return true
         }
 
