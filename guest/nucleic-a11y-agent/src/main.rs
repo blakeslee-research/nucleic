@@ -105,7 +105,7 @@ trait EditableText {
 
 #[zbus::proxy(interface = "org.a11y.atspi.Text", assume_defaults = false)]
 trait Text {
-    #[zbus(property, name = "CharacterCount")]
+    #[zbus(property(emits_changed_signal = "false"), name = "CharacterCount")]
     fn character_count(&self) -> zbus::Result<i32>;
     fn get_text(&self, start_offset: i32, end_offset: i32) -> zbus::Result<String>;
 }
