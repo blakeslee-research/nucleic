@@ -220,7 +220,8 @@ extension MacVMEngine {
 
     /// Wait (bounded) until the agent in `instance` answers a vsock `ping` — the instance-based twin of
     /// ``awaitAgentReady(name:)`` for a VM booted outside the `live` registry (the base injection).
-    private func awaitAgentReady(onInstance instance: MacVMInstance, timeout: TimeInterval = 300)
+    /// Shared by the app and common-package base injectors (`MacVMEngine+InstallPackages.swift`).
+    func awaitAgentReady(onInstance instance: MacVMInstance, timeout: TimeInterval = 300)
         async throws
     {
         let deadline = Date().addingTimeInterval(timeout)
