@@ -415,6 +415,7 @@ public actor MCPApprovalServer {
     public typealias MacVMExecHandler = @Sendable (MacVMExecCall) async -> MacVMExecReply
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
     public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
+    public typealias ContainerToolHandler = @Sendable (ContainerToolCall) async -> ContainerToolReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
     public typealias GitReportHandler = @Sendable (GitReportCall) -> Void
