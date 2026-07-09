@@ -146,6 +146,31 @@ public actor SessionController {
         return isSandboxed
     }
 
+    /// Linux-VM opt-in: exposes `linux_vm_exec` (an isolated per-session Linux VM) when the user has
+    /// enabled the Linux VM service and left sandboxed exposure on (`MacVMSettings.linuxExposeByDefault`),
+    /// the session is sandboxed, and the host can run the VM runtime. The Linux VM is the lighter,
+    /// faster-booting rung between the container and a macOS VM — for GUI/desktop dev a container can't
+    /// do. See docs/LINUX_VM.md.
+    private var allowsLinuxVMExec: Bool {
+        guard MacVMSettings.linuxExposeByDefault, MacVMManager.isSupported else { return false }
+        return isSandboxed
+    }
+
+    /// Linux-VM computer-use opt-in: exposes `linux_vm_computer` (GUI screenshots + mouse/keyboard over
+    /// the session's Linux VM) when the user has opted in (`MacVMSettings.linuxComputerUseByDefault`),
+    /// the session is sandboxed, and the host can run the VM runtime.
+    private var allowsLinuxVMComputer: Bool {
+        guard MacVMSettings.linuxComputerUseByDefault, MacVMManager.isSupported else { return false }
+        return isSandboxed
+    }
+
+    /// Agent-container opt-in: exposes `linux_container` (the agent spins up its own throwaway Linux
+    /// containers for lightweight work) whenever the session is sandboxed and the user hasn't disabled
+    /// it (`ContainerServiceSettings.agentContainersEnabled`). The lightest rung — no VM required.
+    private var allowsAgentContainers: Bool {
+        ContainerServiceSettings.agentContainersEnabled && isSandboxed
+    }
+
     /// Whether this session's `claude` runs inside a container (the same gate `containerSpec()`
     /// uses, minus the side effects of building the spec). When false the agent runs on the host
     /// and already has the full toolchain, so no build-environment guidance is needed.
