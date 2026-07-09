@@ -320,7 +320,9 @@ public struct ResumeSpec: Sendable {
         prompt: AgentInput? = nil, model: String? = nil, effort: String? = nil,
         autoApprove: Bool = false, fork: Bool = false, container: ContainerSpec? = nil,
         allowHostExec: Bool = false, allowMacVMExec: Bool = false,
-        allowMacVMComputer: Bool = false, orchestraActive: Bool = false,
+        allowMacVMComputer: Bool = false, allowLinuxVMExec: Bool = false,
+        allowLinuxVMComputer: Bool = false, allowAgentContainers: Bool = false,
+        orchestraActive: Bool = false,
         appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
