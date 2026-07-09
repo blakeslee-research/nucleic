@@ -1,6 +1,7 @@
 import SwiftUI
 import Foundation
 import NucleicCore
+import NucleicProtocol
 
 /// The home dashboard shown when no chat is selected: a greeting, rollup stats,
 /// and a GitHub-style activity grid of usage over the last several weeks.
