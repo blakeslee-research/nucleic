@@ -52,6 +52,10 @@ public actor MacVMEngine {
         /// True when this VM was booted computer-use-capable (main queue + a host-side surface bound),
         /// so the computer-use dispatch prefers the SIP-free host-IO path over SSH/agent.
         var computerUse: Bool = false
+        /// True while the guest is paused (frozen in RAM) via ``MacVMEngine/suspend(name:)`` — a
+        /// `mac_vm_control`/`linux_vm_control` `suspend`. Reuse (``ensureRunning``) transparently thaws
+        /// it, so a suspended VM is invisible to the exec/computer-use paths.
+        var paused: Bool = false
     }
 
     /// On-disk root for engine artifacts: the cached restore image, the agent-account credential, the
