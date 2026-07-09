@@ -71,8 +71,6 @@ struct SidebarControlPanel: View {
         }
         let inFlight = snapshot.autoship.filter { $0.isInFlight }.count
         if inFlight > 0 { bits.append("\(inFlight) shipping") }
-        let vmCount = snapshot.vms.count
-        if vmCount > 0 { bits.append("\(vmCount) VM\(vmCount == 1 ? "" : "s")") }
         return bits.joined(separator: " · ")
     }
 
