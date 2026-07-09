@@ -307,7 +307,7 @@ Path A (Phases 0–2) is the shippable spine; Phase 3 is the differentiator, ent
 
 1. **A11y-agent language:** Rust (`atspi`, async, single static-ish binary, matches our "small agent"
    ethos) vs. Python (`pyatspi`/GI, faster to prototype, heavier runtime in the image). Recommendation:
-   **Rust**.
+   **Rust**. **✅ Decided: Rust.**
 2. **Transport:** reuse vsock **2035** with op-based dispatch to the a11y component, or a **second
    vsock port** dedicated to a11y (cleaner separation from the static C `ping`/`exec` agent)?
    Recommendation: **second port**, keep the C agent untouched.
