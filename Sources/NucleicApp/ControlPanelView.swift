@@ -579,10 +579,12 @@ private struct MacVMRow: View {
     let onObserve: () -> Void
     let onStop: () -> Void
 
-    /// The row's subtext: the guest OS ("macOS"/"Linux"), with the boot status folded in while the
-    /// guest is still coming up so that state isn't lost when the dot alone carries it.
+    /// The row's subtext: the guest OS ("macOS"/"Linux"), with an activity note (a system-managed
+    /// VM's "Installing apps…") or the boot status folded in so that state isn't lost when the dot
+    /// alone carries it.
     private var subtitle: String {
-        vm.booting ? "\(vm.kindLabel) · Booting…" : vm.kindLabel
+        if let detail = vm.detail { return "\(vm.kindLabel) · \(detail)" }
+        return vm.booting ? "\(vm.kindLabel) · Booting…" : vm.kindLabel
     }
 
     var body: some View {
