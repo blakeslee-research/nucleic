@@ -14,6 +14,9 @@ import Virtualization
 enum MacVMAgentWire {
     /// The Nucleic-reserved vsock port the guest agent listens on.
     static let port: UInt32 = 2035
+    /// The Linux **a11y (AT-SPI) semantic agent** vsock port (docs/LINUX_VM_SEMANTIC_AGENT.md §9 Q2):
+    /// a second port so the static-C `ping`/`exec` agent on ``port`` stays untouched. Same NDJSON wire.
+    static let a11yPort: UInt32 = 2036
     /// Protocol version this client speaks; the agent reports its own in the `ping` reply.
     /// v2 adds the streaming ``Exec`` op — the vsock replacement for the retired SSH exec path.
     /// Mirror of `VMAgentCore.AgentWire.version`; keep the two in lockstep.
