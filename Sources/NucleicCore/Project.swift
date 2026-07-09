@@ -445,6 +445,17 @@ public enum ContainerServiceSettings {
             ?? .oauth
     }
 
+    /// How Nucleic Control container sessions authenticate `codex` — the host ChatGPT-subscription
+    /// login (OAuth, default; kept in sync host↔container by ``CodexAuthFile``) or a user-supplied
+    /// OpenAI API key (`CodexControlAPIKeyStore`, forwarded as `OPENAI_API_KEY`). The API-key mode is
+    /// the escape hatch when the shared OAuth refresh token keeps getting revoked across environments.
+    public static let codexControlAuthModeKey = "nucleic.container.control.codex.authMode"
+
+    public static var codexControlAuthMode: ControlAuthMode {
+        ControlAuthMode(rawValue: defaults.string(forKey: codexControlAuthModeKey) ?? "")
+            ?? .oauth
+    }
+
     /// When on, each agent family gets its *own* shared Nucleic Control container instead of all
     /// piling into the one `nucleic-control`. The model families can otherwise turn competitive in
     /// a shared sandbox — killing each other's processes ("agenticide") — so this isolates them into
