@@ -284,7 +284,7 @@ public struct ControlVMEntry: Identifiable, Sendable, Equatable {
 
     public init(
         sessionID: SessionID?, name: String, title: String, os: GuestOS, booting: Bool,
-        usage: MacVMResourceSample?
+        usage: MacVMResourceSample?, detail: String? = nil, stoppable: Bool = true
     ) {
         self.sessionID = sessionID
         self.name = name
@@ -292,6 +292,8 @@ public struct ControlVMEntry: Identifiable, Sendable, Equatable {
         self.os = os
         self.booting = booting
         self.usage = usage
+        self.detail = detail
+        self.stoppable = stoppable
     }
 }
 
