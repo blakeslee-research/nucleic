@@ -117,6 +117,10 @@ async fn accessible(conn: &zbus::Connection, dest: &str, path: &str) -> zbus::Re
     AccessibleProxy::builder(conn)
         .destination(dest.to_owned())?
         .path(path.to_owned())?
+        // AT-SPI objects don't implement Properties.GetAll (the root returns an empty body), so zbus's
+        // default cache-population would fail every property read with a signature mismatch. Disable
+        // caching → each getter does a direct Properties.Get, which AT-SPI does implement.
+        .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await
 }
