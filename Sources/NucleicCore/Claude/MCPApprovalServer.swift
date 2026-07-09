@@ -1480,6 +1480,64 @@ public actor MCPApprovalServer {
                 let reply = await macVMOperatorHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
+            case Self.linuxVMExecToolName:
+                let call = MacVMExecCall(
+                    command: arguments?["command"]?.stringValue ?? "",
+                    reason: arguments?["reason"]?.stringValue ?? "")
+                guard let linuxVMExecHandler = linuxVMExecHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMExecReply.denied(message: "The Linux VM is not enabled.")
+                            .wireJSON())
+                }
+                let reply = await linuxVMExecHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.linuxVMComputerToolName:
+                let call = MacVMComputerCall(
+                    action: arguments?["action"]?.stringValue ?? "screenshot",
+                    x: arguments?["x"]?.intValue,
+                    y: arguments?["y"]?.intValue,
+                    text: arguments?["text"]?.stringValue,
+                    ref: arguments?["ref"]?.stringValue,
+                    value: arguments?["value"]?.stringValue,
+                    scrollDirection: arguments?["scroll_direction"]?.stringValue,
+                    scrollAmount: arguments?["scroll_amount"]?.intValue,
+                    durationMs: arguments?["duration_ms"]?.intValue)
+                guard let linuxVMComputerHandler = linuxVMComputerHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMComputerReply.denied(message: "VM computer-use is not enabled.")
+                            .deniedJSON())
+                }
+                switch await linuxVMComputerHandler(call) {
+                case .denied(let message):
+                    return toolResult(
+                        id: id, text: MacVMComputerReply.denied(message: message).deniedJSON())
+                case .ok(let text, let image):
+                    if let image {
+                        return toolResult(id: id, text: text, imageBase64: image)
+                    }
+                    return toolResult(id: id, text: text)
+                }
+
+            case Self.linuxContainerToolName:
+                let call = ContainerToolCall(
+                    op: arguments?["op"]?.stringValue ?? "",
+                    name: arguments?["name"]?.stringValue,
+                    image: arguments?["image"]?.stringValue,
+                    command: arguments?["command"]?.stringValue,
+                    workdir: arguments?["workdir"]?.stringValue,
+                    reason: arguments?["reason"]?.stringValue ?? "")
+                guard let linuxContainerHandler = linuxContainerHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: ContainerToolReply.denied(
+                            message: "Agent-managed containers are not enabled.").wireJSON())
+                }
+                let reply = await linuxContainerHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
             default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")
             }
