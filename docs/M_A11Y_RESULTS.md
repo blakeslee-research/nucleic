@@ -107,7 +107,12 @@ WINDOW-relative extents (the two Wayland-broken-geometry symptoms)._
   aren't in the cloud rootfs, so we **bake `linux-modules-<ver>` into the rootfs** (scripts/fetch-kernel-modules.sh)
   and run **depmod + load vsock/virtio_gpu early** (`nucleic-modsetup.service`) before the agent.
 
-  **Still to verify (first step of the probe run):** GNOME desktop package install + AT-SPI bus liveness
-  in the running session (the base build treats apt failures as non-fatal), and the host-side surface
-  screenshot (the headless CLI spike captured none — verify in the app or via mac_vm). The `ax_*`
-  semantic path does not depend on the screenshot.
+  **Liveness confirmed** (clone of the sealed base, checks over vsock): `graphical.target`, **GDM
+  active**, `gnome-shell --mode=user` running; packages present (gnome-shell/session, gdm3,
+  gnome-console, gnome-text-editor, at-spi2-core, python3-gi, gir1.2-atspi-2.0, xwayland);
+  `toolkit-accessibility=true`; `python3 → Atspi import OK`; `modules.dep` present, `vsock` + `virtio_gpu`
+  loaded. So the earlier empty screenshot was the headless CLI spike (no AppKit capture surface), not a
+  missing GPU driver — verify the surface path in the app; the `ax_*` semantic path doesn't need it.
+
+  **Still open (Phase 0 measurement proper):** run `scripts/a11y-probe.py` against GUI apps from within
+  the session a11y bus to fill the coverage/geometry tables above.
