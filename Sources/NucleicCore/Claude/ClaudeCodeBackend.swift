@@ -424,6 +424,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return await self.handleMacVMOperatorCall(call, hostWorktree: hostWorktree)
                 }
             }
+            // macOS-VM lifecycle bridge: expose `mac_vm_control` whenever this session can use the
+            // macOS VM at all (exec or computer-use), so the agent can stop/suspend/resume/restart/kill
+            // the VM it booted. Not gated — it only manages the agent's own disposable VM.
+            if (run.allowMacVMExec || run.allowMacVMComputer), macVMManager != nil {
+                await server.registerMacVMControl(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMControlCall(call)
+                }
+            }
             // Linux-VM bridge: exposes `linux_vm_exec` — this session's own isolated Linux VM (the
             // lighter, faster-booting sibling of the macOS VM), for Linux dev work a container can't do.
             if run.allowLinuxVMExec, macVMManager != nil {
