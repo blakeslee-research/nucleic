@@ -93,18 +93,25 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         let w = e.window
         if visible {
             // Give the (normally off-screen, borderless) HID window real chrome and bring it on-screen
-            // so the user can watch — and click into — the guest. The VM view scales to fit
-            // (autoresizing), so a 1280×800 window shows the whole 1920×1200 guest.
+            // so the user can watch — and click/type into — the guest. The VM view scales to fit
+            // (autoresizing), so a 1280×800 window shows the whole 1920×1200 guest. This is the ONLY
+            // state where the guest may take the user's keyboard: they're deliberately driving it, so
+            // let the window become key and let the view capture system keys.
+            e.view.capturesSystemKeys = true
+            w.isKeyable = true
             w.styleMask = [.titled, .closable, .resizable, .miniaturizable]
             w.title = title
             w.setContentSize(NSSize(width: 1280, height: 800))
             w.center()
+            w.makeKeyAndOrderFront(nil)
             w.makeFirstResponder(e.view)
-            w.orderFrontRegardless()
             NSApp.activate(ignoringOtherApps: true)
         } else {
-            // Back to the invisible, native-size, borderless HID/capture window.
+            // Back to the invisible, native-size, borderless HID/capture window — and lock it back down
+            // so it can never again become key or capture the user's keyboard while the agent drives.
             if w.isKeyWindow { w.resignKey() }
+            w.isKeyable = false
+            e.view.capturesSystemKeys = false
             w.orderOut(nil)
             w.styleMask = [.borderless]
             w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
