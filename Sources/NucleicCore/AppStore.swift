@@ -5379,6 +5379,13 @@ public final class AppStore: ConflictArbiter {
         // The account-wide rate-limit window the CLI reports out of band: mirror the
         // latest one as the coarse fallback for the global quota indicator.
         if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }
+        // Codex pushes its subscription windows the same out-of-band way (there's no endpoint
+        // to poll): keep the freshest snapshot for the Codex quota card, and re-push the
+        // dashboard to paired phones only when it actually changed.
+        if case .codexUsage(let usage) = event.kind, usage != codexUsage {
+            codexUsage = usage
+            broadcast(.dashboard(await dashboardSnapshot()))
+        }
         // A finished turn just consumed quota; refresh the precise subscription usage
         // so the indicator reflects it promptly rather than waiting for the next poll.
         if case .runFinished = event.kind, quotaPollTask != nil {
