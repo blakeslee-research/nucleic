@@ -1910,6 +1910,7 @@ extension DashboardSnapshot {
             tokens: snaps.reduce(0) { $0 + $1.counts.tokens })
 
         let usage = snaps.compactMap(\.usage).first
+        let codexUsage = snaps.compactMap(\.codexUsage).first
 
         var seenProviders = Set<String>()
         var statusFeeds: [WireStatusFeed] = []
