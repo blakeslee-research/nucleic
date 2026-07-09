@@ -86,6 +86,7 @@ extension AgentEvent {
             case .approvalResolved: "approvalResolved"
             case .usage: "usage"
             case .rateLimit: "rateLimit"
+            case .codexUsage: "codexUsage"
             case .turnCompleted: "turnCompleted"
             case .runFinished: "runFinished"
             case .error: "error"
