@@ -472,12 +472,7 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.linuxServiceEnabledKey) private var linuxServiceEnabled = false
     @AppStorage(MacVMSettings.linuxExposeByDefaultKey) private var linuxExposeByDefault = true
     @AppStorage(MacVMSettings.linuxComputerUseByDefaultKey) private var linuxComputerUseByDefault = true
-    @AppStorage(MacVMSettings.linuxKernelURLKey) private var linuxKernelURL = ""
-    @AppStorage(MacVMSettings.linuxInitrdURLKey) private var linuxInitrdURL = ""
-    @AppStorage(MacVMSettings.linuxRootfsURLKey) private var linuxRootfsURL = ""
-    @State private var linuxAdvancedExpanded = false
-    /// Which guest's controls the pane currently shows (segmented sub-tab). See `VMScope`.
-    @State private var vmScope: VMScope = .macOS
+    @AppStorage(MacVMSettings.linuxAxAgentEnabledKey) private var linuxAxAgentEnabled = false
 
     // Cross-guest computer-use default + the agent-container tool gate (a container-service setting,
     // surfaced here alongside the VM controls so all virtualization knobs live together).
