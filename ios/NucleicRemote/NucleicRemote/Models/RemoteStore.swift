@@ -1493,7 +1493,10 @@ final class RemoteStore: ObservableObject {
         if demoMode {
             demoHandle(.approvalRespond(approval.id, decision))
         } else {
-            connection(owningSession: approval.sessionID)?.send(.approvalRespond(approval.id, decision))
+            // Through `send` so an Allow/Deny tapped during the optimistic window is queued and
+            // replayed on connect (a live host resolves it; others no-op on the unknown id), rather
+            // than dropped because the owning Mac's socket is mid-reconnect.
+            send(.approvalRespond(approval.id, decision))
         }
         openApprovals.removeAll { $0.id == approval.id }  // optimistic dismiss; host confirms
     }
