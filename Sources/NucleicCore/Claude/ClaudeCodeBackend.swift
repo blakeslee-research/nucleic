@@ -1169,6 +1169,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // MacVMEngine.performBoot. Only announce the boot when the VM isn't already up; a reuse is
             // quick and needs no note.
             let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
             if !alreadyRunning {
                 emit(
                     .note(NoteEvent(
@@ -1220,6 +1223,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             computerUse: macVMComputerAllowed)
         do {
             let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }
@@ -1279,6 +1285,9 @@ public actor ClaudeCodeBackend: AgentBackend {
         let runningName: String
         do {
             let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
             runningName = name
             activeMacVMName = name
@@ -1392,6 +1401,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             computerUse: linuxVMComputerAllowed)
         do {
             let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
             if !alreadyRunning {
                 emit(
                     .note(NoteEvent(
@@ -1446,6 +1458,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             computerUse: linuxVMComputerAllowed)
         do {
             let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
             activeLinuxVMName = name
             defer { Task { await manager.finished(name: name) } }
