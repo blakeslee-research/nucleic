@@ -41,13 +41,15 @@ apt-get update -y || true
 # snaps) — just Shell + the reference apps.
 log "installing the GNOME Wayland desktop"
 progress "Installing the desktop (GNOME / Mutter + GDM)"
+# NB: kernel modules (incl. virtio_gpu) are baked into the rootfs by the bootstrap to match our
+# external kernel — do NOT apt-install linux-modules here (the kernel isn't dpkg-managed, so apt would
+# drag in a whole second linux-image).
 apt-get install -y --no-install-recommends \
     gnome-session gnome-shell gnome-shell-extension-prefs gdm3 \
     gnome-console gnome-text-editor \
     xwayland dbus-user-session libgl1-mesa-dri \
     at-spi2-core gsettings-desktop-schemas dconf-cli \
     fonts-dejavu-core \
-    linux-modules-extra-"$(uname -r)" \
     || log "WARN: some desktop packages failed to install"
 
 log "installing the dev toolchain"
