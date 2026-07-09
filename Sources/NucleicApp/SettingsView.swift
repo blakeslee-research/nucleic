@@ -728,7 +728,9 @@ private struct MacVMSettingsTab: View {
                     + "~14 GB restore image for a faster reinstall, or re-download it too for a fully "
                     + "clean slate. Running sessions and any configured prebuilt base are unaffected.")
             }
+    }
 
+    @ViewBuilder private var includedAppsSection: some View {
             Section("Included apps") {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Drag in — or browse for — “.app” bundles to bake into the base image's "
