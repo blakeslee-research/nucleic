@@ -15,6 +15,9 @@ enum ModelCatalog {
         "claude-sonnet-5",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-5.6-sol",
         "gpt-5.5",
         "gpt-5.4",
         "gpt-5.4-mini",
@@ -152,6 +155,9 @@ enum ModelCatalog {
         case "claude-sonnet-5": return "Sonnet 5"
         case "claude-sonnet-4-6": return "Sonnet 4.6"
         case "claude-haiku-4-5": return "Haiku 4.5"
+        case "gpt-5.6-terra": return "GPT-5.6 Terra"
+        case "gpt-5.6-luna": return "GPT-5.6 Luna"
+        case "gpt-5.6-sol": return "GPT-5.6 Sol"
         case "gpt-5.5": return "GPT-5.5"
         case "gpt-5.4": return "GPT-5.4"
         case "gpt-5.4-mini": return "GPT-5.4 Mini"
@@ -175,16 +181,17 @@ enum ModelCatalog {
         return version.isEmpty ? "\(familyName)\(suffix)" : "\(familyName) \(version)\(suffix)"
     }
 
-    static let fallbackModel = "claude-opus-4-8[1m]"
+    static let fallbackModel = "claude-fable-5"
     static let fallbackEffort = "high"
+    static let fallbackOrchestraWorkerModel = "claude-sonnet-5"
 
     /// Per-provider default model + effort, **highest priority first**, used to pick a new-chat
     /// default the user can actually run. The first provider the user has connected wins: Claude
-    /// → Opus 4.8 (1M) at high effort, then Codex → GPT-5.5 at medium, then Grok → Grok Build at
+    /// → Fable 5 at high effort, then Codex → GPT-5.5 at medium, then Grok → Grok Build at
     /// "auto" (its only reasoning mode). Consulted by `resolvedDefault` when the stored default's
     /// backend isn't connected — so the default is never a model on a provider the user lacks.
     static let providerDefaults: [(backend: BackendID, model: String, effort: String)] = [
-        (.claudeCode, "claude-opus-4-8[1m]", "high"),
+        (.claudeCode, "claude-fable-5", "high"),
         (.codex, "gpt-5.5", "medium"),
         (.grok, "grok-build", "auto"),
     ]
@@ -233,6 +240,7 @@ enum ModelCatalog {
 
     static let defaultModelKey = "nucleic.defaultModel"
     static let defaultEffortKey = "nucleic.defaultEffort"
+    static let defaultOrchestraWorkerModelKey = "nucleic.defaultOrchestraWorkerModel"
     static let defaultAutoKey = "nucleic.defaultAuto"
     static let defaultAutoShipKey = "nucleic.defaultAutoShip"
 
@@ -241,6 +249,9 @@ enum ModelCatalog {
     }
     static var storedDefaultEffort: String {
         UserDefaults.standard.string(forKey: defaultEffortKey) ?? fallbackEffort
+    }
+    static var storedDefaultOrchestraWorkerModel: String {
+        UserDefaults.standard.string(forKey: defaultOrchestraWorkerModelKey) ?? fallbackOrchestraWorkerModel
     }
     static var storedDefaultAuto: Bool {
         UserDefaults.standard.bool(forKey: defaultAutoKey)
