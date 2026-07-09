@@ -4045,17 +4045,13 @@ public final class AppStore: ConflictArbiter {
             }
         }
 
-        // Walk the live controllers once: count Control sessions, build their autoship entries, and
-        // index every session by its macOS-VM name so a running VM below can show its chat's title
-        // and be observable (mapping covers all sessions, not just Control ones — VMs are per-session).
+        // Walk the live controllers once: count Control sessions and build their autoship entries.
         let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
         let nowDate = now()
         var activeSessions = 0
         var autoship: [AutoshipEntry] = []
-        var sessionByVMName: [String: (id: SessionID, title: String)] = [:]
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
-            sessionByVMName[MacVMManager.vmName(for: session.id)] = (session.id, session.title)
             guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
             activeSessions += 1
             // Show a session when autoship is armed or the queue has acted on it (so the section
@@ -4083,35 +4079,14 @@ public final class AppStore: ConflictArbiter {
             activeSessions: activeSessions, controlProjects: controlProjectIDs.count,
             usage: usage)
 
-        // Per-session macOS guest VMs. Each running VM becomes a row with its session title, live
-        // status (booting until it has an IP), and a cached CPU/RAM sample the background probe keeps
-        // fresh. Only attempted on a host that can run macOS guests; the caches are pruned to the
-        // running set so a stopped VM's last reading doesn't linger.
-        var vms: [ControlVMEntry] = []
-        if macVMSupported, let macVMManager {
-            let running = await macVMManager.runningVMs()
-            let liveNames = Set(running.map(\.name))
-            macVMUsageSamples = macVMUsageSamples.filter { liveNames.contains($0.key) }
-            macVMUsageProbes = macVMUsageProbes.filter { liveNames.contains($0) }
-            for entry in running {
-                let mapped = sessionByVMName[entry.name]
-                vms.append(ControlVMEntry(
-                    sessionID: mapped?.id, name: entry.name,
-                    title: mapped?.title ?? "macOS VM",
-                    booting: entry.ipAddress == nil,
-                    usage: macVMUsageSamples[entry.name]))
-                refreshMacVMUsageInBackground(name: entry.name)
-            }
-            vms.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-        }
+        // Guest VMs are surfaced by the Usage ("Resources") panel — see `usageSnapshot()` — not here.
 
         return ControlSnapshot(
             container: container, autoship: autoship,
             locks: await lockQueueSnapshot(), activity: gitInterceptorEvents,
             // The store keeps a deeper history (for the log), but the panel only renders the recent
             // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
-            commands: Array(commandInterceptorEvents.prefix(80)),
-            vms: vms)
+            commands: Array(commandInterceptorEvents.prefix(80)))
     }
 
     /// Refresh one VM's cached resource sample off the snapshot's critical path. Single-flight per VM
@@ -4182,7 +4157,10 @@ public final class AppStore: ConflictArbiter {
             var titleByVMName: [String: String] = [:]
             for (_, controller) in controllers {
                 let session = await controller.snapshot.session
+                // A session may run either guest OS, so index both its macOS and Linux VM names —
+                // otherwise a Linux VM falls back to a generic title instead of its chat's.
                 titleByVMName[MacVMManager.vmName(for: session.id)] = session.title
+                titleByVMName[MacVMManager.linuxVMName(for: session.id)] = session.title
             }
             let running = await macVMManager.runningVMs()
             let liveNames = Set(running.map(\.name))
