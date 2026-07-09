@@ -102,7 +102,7 @@ storageRoot/
 
 - `linuxServiceEnabled` — master switch (sibling of `serviceEnabled`).
 - `linuxExposeByDefault`, `linuxComputerUseByDefault` — per-session exposure.
-- `linuxKernelURL` / `linuxInitrdURL` / `linuxRootfsURL` — artifact sources (default: Ubuntu 25.10 arm64).
+- `linuxKernelURL` / `linuxInitrdURL` / `linuxRootfsURL` — artifact sources (default: Ubuntu 26.04 LTS arm64).
 - `linuxBasePrebuiltPath` — clone a prebuilt base bundle instead of building.
 
 ## Try it (macvm-spike)
