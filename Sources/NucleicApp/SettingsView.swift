@@ -1604,6 +1604,9 @@ private struct ControlSettingsTab: View {
     @State private var apiKeyDraft = ""
     /// Whether a key is currently in the Keychain, for the "Key saved" / Clear affordances.
     @State private var keySaved = ControlAPIKeyStore.hasKey
+    /// Codex API-key draft + saved-state, siblings of the Claude ones above.
+    @State private var codexAPIKeyDraft = ""
+    @State private var codexKeySaved = CodexControlAPIKeyStore.hasKey
 
     /// True while a force-recreation is in flight, to disable the button and show progress.
     @State private var recreating = false
