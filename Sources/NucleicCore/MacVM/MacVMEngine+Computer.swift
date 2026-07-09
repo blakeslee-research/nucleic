@@ -378,6 +378,96 @@ extension MacVMEngine {
         asuser("\(openPath) -a \(shQuote(app))")
     }
 
+    // MARK: - `open_browser` shortcut
+
+    /// The autologin desktop account on the Linux base (see `guest/linux-base/provision`). GUI apps
+    /// must run inside ITS Wayland/D-Bus session, not as the root the exec agent runs as.
+    static let linuxDesktopUser = "nucleic"
+
+    /// Well-known browsers the `open_browser` shortcut resolves, so the agent can open one by a short,
+    /// stable name instead of guessing the exact app or binary. `macApp` is the macOS `.app` name;
+    /// `linuxBins` are the Linux executables to try in order (first on `PATH` wins). An empty
+    /// `linuxBins` means the browser isn't offered on Linux (e.g. Safari is macOS-only).
+    struct KnownBrowser: Sendable {
+        let key: String
+        let macApp: String
+        let linuxBins: [String]
+    }
+
+    static let knownBrowsers: [KnownBrowser] = [
+        KnownBrowser(key: "safari", macApp: "Safari", linuxBins: []),
+        KnownBrowser(
+            key: "chrome", macApp: "Google Chrome",
+            linuxBins: ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]),
+        KnownBrowser(key: "firefox", macApp: "Firefox", linuxBins: ["firefox", "firefox-esr"]),
+        KnownBrowser(
+            key: "edge", macApp: "Microsoft Edge",
+            linuxBins: ["microsoft-edge", "microsoft-edge-stable"]),
+    ]
+
+    /// Launch a well-known browser in the guest's GUI session, then return a screenshot once its window
+    /// has had a moment to appear. `requested` is a short name (chrome/firefox/safari/edge); empty
+    /// falls back to the guest's stock browser (Safari on macOS, Firefox on the Linux base). An
+    /// unrecognized name — or one not available on this guest — comes back as actionable text so the
+    /// agent can retry with a supported option.
+    func performOpenBrowser(
+        name: String, requested: String?, durationMs: Int?
+    ) async -> (imageBase64: String?, summary: String) {
+        let isLinux = live[name]?.os == .linux
+        let raw = (requested ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = raw.isEmpty ? (isLinux ? "firefox" : "safari") : raw
+        guard let browser = Self.knownBrowsers.first(where: { $0.key == key }) else {
+            let options = Self.knownBrowsers.map(\.key).joined(separator: ", ")
+            return (nil, "Unknown browser '\(key)'. Supported: \(options).")
+        }
+        let command: String
+        if isLinux {
+            guard !browser.linuxBins.isEmpty else {
+                return (
+                    nil,
+                    "\(browser.key) isn't available on the Linux VM (only Firefox ships in the base). "
+                        + "Use open_browser with \"firefox\", or install another browser first."
+                )
+            }
+            command = Self.linuxLaunchBinaryCommand(candidates: browser.linuxBins)
+        } else {
+            command = Self.launchAppCommand(browser.macApp)
+        }
+        _ = try? await run(name: name, command: command, workdir: nil)
+        // A browser cold-starts slower than the screen-affecting HID actions, so wait before capturing
+        // (default 2.5s, bounded like `wait`) to give its window time to paint.
+        let ms = max(0, min(durationMs ?? 2500, 30_000))
+        try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+        // Reuse the normal screenshot path so we capture with whatever this VM supports (surface,
+        // native agent, or the vsock-exec fallback).
+        let shot = try? await performComputerAction(
+            name: name, action: "screenshot", x: nil, y: nil, text: nil,
+            scrollDirection: nil, scrollAmount: nil, durationMs: nil)
+        return (
+            shot?.imageBase64,
+            "Opened \(browser.key); here's the screen now. (It may still be loading — `wait` then "
+                + "`screenshot` if the window isn't up yet.)"
+        )
+    }
+
+    /// Launch the first available GUI binary from `candidates` in the Linux VM's desktop session. The
+    /// exec agent runs as root, but the GNOME/Mutter Wayland desktop belongs to the autologin
+    /// `nucleic` user, so drop to that account with its session runtime dir + Wayland/X/D-Bus env and
+    /// detach (`setsid`, backgrounded) so the launcher returns immediately. Emits `no browser found`
+    /// on stderr and a non-zero exit when nothing matches.
+    static func linuxLaunchBinaryCommand(candidates: [String]) -> String {
+        let user = shQuote(linuxDesktopUser)
+        let picks = candidates.map { shQuote($0) }.joined(separator: " ")
+        return "for b in \(picks); do "
+            + "if command -v \"$b\" >/dev/null 2>&1; then "
+            + "uid=$(id -u \(user)); "
+            + "setsid runuser -u \(user) -- env "
+            + "XDG_RUNTIME_DIR=/run/user/$uid WAYLAND_DISPLAY=wayland-0 DISPLAY=:0 "
+            + "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus "
+            + "\"$b\" >/dev/null 2>&1 & exit 0; fi; done; "
+            + "echo 'no browser found' >&2; exit 1"
+    }
+
     static func cursorPositionCommand() -> String {
         asuser("\(cliclickPath) p")
     }
