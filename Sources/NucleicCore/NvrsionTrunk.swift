@@ -173,6 +173,48 @@ public actor NvrsionTrunk {
         }
     }
 
+    // MARK: Residue capture — raw-shell mutation backstop (NVRSION §3)
+
+    /// Backstop for file mutations that never produced a `fileChange` event — a raw shell command
+    /// (`sed -i`, `echo > file`, `tee`) that slipped past the structured-edit deny in exec/full-auto
+    /// mode. Lands every worktree change currently visible in the trunk that ISN'T owned by another
+    /// session, attributed to `session`, each as its own path-scoped commit — so nothing an agent
+    /// changed is left untracked. `excluding` is the set of repo-relative paths held by OTHER
+    /// sessions (their in-flight work), which must never be swept into this session's commit; the
+    /// shared trunk is one working tree, so their dirty files are visible here too.
+    ///
+    /// Reuses `land` per path (its gate, retry, and idempotent `.noop`), so a file already committed
+    /// by its structured `fileChange` is a harmless no-op. Returns the paths actually committed.
+    public func landResidue(
+        trunkPath: String, session: SessionID, excluding: Set<String>, message: String
+    ) async -> [String] {
+        let dirty = await dirtyPaths(trunkPath: trunkPath)
+        let candidates = dirty.subtracting(excluding).filter { !$0.isEmpty }.sorted()
+        guard !candidates.isEmpty else { return [] }
+        var landed: [String] = []
+        for path in candidates {
+            if case .landed = await land(
+                trunkPath: trunkPath, session: session, paths: [path], message: message)
+            {
+                landed.append(path)
+            }
+        }
+        return landed
+    }
+
+    /// Repo-relative paths currently dirty in the trunk worktree: tracked files modified or deleted
+    /// vs HEAD, plus new untracked files that aren't gitignored (so build artifacts — the common
+    /// legitimate shell output — are never captured). NUL-delimited so odd filenames survive.
+    private func dirtyPaths(trunkPath: String) async -> Set<String> {
+        func nulPaths(_ args: [String]) async -> [String] {
+            guard let res = try? await git.run(args, in: trunkPath), res.ok else { return [] }
+            return res.stdout.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
+        }
+        var paths = Set(await nulPaths(["diff", "--name-only", "-z", "HEAD"]))
+        paths.formUnion(await nulPaths(["ls-files", "--others", "--exclude-standard", "-z"]))
+        return paths
+    }
+
     // MARK: Launch crash-recovery (NVRSION §8)
 
     /// Ensure the trunk exists, then commit any uncommitted residue a crash mid-edit may have left
