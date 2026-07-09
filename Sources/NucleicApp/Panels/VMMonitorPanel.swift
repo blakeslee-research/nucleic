@@ -2,9 +2,10 @@ import SwiftUI
 import AppKit
 import NucleicCore
 
-/// A live view of the session's macOS VM screen — a "monitor" hung off the chat so the user can watch
+/// A live view of the session's VM screen — a "monitor" hung off the chat so the user can watch
 /// the GUI state of the guest the virtual-machine service booted for it (what the agent is doing in it,
-/// a build running, a simulator, Setup Assistant, …).
+/// a build running, a simulator, Setup Assistant, …). Works for either guest OS: a session runs at most
+/// one macOS *or* Linux VM at a time, and the monitor tracks whichever is up.
 ///
 /// It polls the VM's current framebuffer a couple of times a second over the same screen-capture path
 /// computer-use uses (the native in-guest agent's ScreenCaptureKit when present, else SSH
@@ -21,6 +22,9 @@ struct VMMonitorPanel: View {
 
     @State private var frame: NSImage?
     @State private var status: Status = .idle
+    /// The OS of the guest currently being tracked, so placeholder copy reads correctly for macOS vs.
+    /// Linux. `nil` until an entry is matched (no VM running yet).
+    @State private var guestOS: GuestOS?
 
     /// What the monitor is currently showing / waiting on. Drives the placeholder when there's no frame.
     private enum Status: Equatable {
@@ -31,10 +35,13 @@ struct VMMonitorPanel: View {
         case live          // showing a frame
     }
 
-    /// The VM name to track: an explicit target when given (floating guest-display window), otherwise
-    /// the open chat's per-session guest (`nucleic-mac-<short>…`), or nil with no open chat.
-    private var vmName: String? {
-        explicitVMName ?? session.map { MacVMManager.vmName(for: $0.id) }
+    /// The VM name(s) to track: an explicit target when given (floating guest-display window),
+    /// otherwise the open chat's per-session guests — both the macOS (`nucleic-mac-<short>…`) and Linux
+    /// (`nucleic-lin-<short>…`) siblings, since a session may run either. Empty with no open chat.
+    private var candidateVMNames: [String] {
+        if let explicitVMName { return [explicitVMName] }
+        guard let session else { return [] }
+        return [MacVMManager.vmName(for: session.id), MacVMManager.linuxVMName(for: session.id)]
     }
 
     var body: some View {
@@ -77,14 +84,18 @@ struct VMMonitorPanel: View {
     /// clears it.
     private func poll() async {
         frame = nil
-        guard let vmName, store.macVMSupported else {
+        let candidates = candidateVMNames
+        guard !candidates.isEmpty, store.macVMSupported else {
             status = .idle
             return
         }
         while !Task.isCancelled {
             let running = await store.runningMacVMs()
-            if let entry = running.first(where: { $0.name == vmName }) {
-                if let base64 = await store.captureMacVMScreen(name: vmName),
+            // Match whichever of the session's guests (macOS or Linux) is actually up, and capture it
+            // by its real name — the two never run at once for one session.
+            if let entry = running.first(where: { candidates.contains($0.name) }) {
+                guestOS = entry.os
+                if let base64 = await store.captureMacVMScreen(name: entry.name),
                     let image = Self.decode(base64) {
                     frame = image
                     status = .live
@@ -95,6 +106,7 @@ struct VMMonitorPanel: View {
                 // else: keep showing the last good frame despite this capture miss.
             } else {
                 frame = nil
+                guestOS = nil
                 status = .notRunning
             }
             // Refresh briskly while live; back off when there's nothing to show.
@@ -121,15 +133,19 @@ struct VMMonitorPanel: View {
         switch status {
         case .idle:
             session == nil
-                ? "Open a chat to monitor its macOS VM."
-                : "Running a macOS VM needs Apple silicon."
+                ? "Open a chat to monitor its VM."
+                : "Running a VM needs Apple silicon."
         case .notRunning:
-            "No macOS VM is running for this chat. It appears here once the agent uses one."
+            "No VM is running for this chat. It appears here once the agent uses one."
         case .booting:
-            "The macOS VM is starting up…"
+            "The VM is starting up…"
         case .noSignal:
-            "The VM is running, but its screen isn't capturable. Showing the GUI needs a base image "
-                + "provisioned for computer use (Screen Recording permission)."
+            // Only macOS guests need the Screen Recording provisioning; Linux capture just needs the
+            // guest's desktop to come up.
+            guestOS == .linux
+                ? "The VM is running, but its screen isn't capturable yet."
+                : "The VM is running, but its screen isn't capturable. Showing the GUI needs a base "
+                    + "image provisioned for computer use (Screen Recording permission)."
         case .live:
             ""
         }
