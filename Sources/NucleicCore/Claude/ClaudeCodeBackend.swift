@@ -1542,6 +1542,9 @@ public actor ClaudeCodeBackend: AgentBackend {
 
         case "resume":
             let resumed = await manager.resume(name: vmName)
+            // An explicit thaw re-opens the guest's live screen — surface the monitor link, same as the
+            // transparent resume a reusing exec/computer call triggers.
+            if resumed { announceVMOpened(wasRunning: true, wasPaused: true, label: label) }
             return resumed
                 ? .ok(state: "running", message: "Resumed the \(label) VM.")
                 : .denied(message: "The \(label) VM isn't suspended.")
