@@ -1160,6 +1160,25 @@ private struct MacVMSettingsTab: View {
         baseStatus = await store.macVMBaseStatus()
     }
 
+    /// Install the selected common packages into every running VM over vsock (no rebuild).
+    private func pushPackagesToRunningVMs() async {
+        pushingPackages = true
+        packagePushStatus = nil
+        defer { pushingPackages = false }
+        packagePushStatus = await store.pushSelectedPackagesToRunningMacVMs()
+    }
+
+    /// Install the selected common packages into the existing base image (boot → install → power off),
+    /// so new VMs include them without a full rebuild. Refreshes base status afterward.
+    private func addPackagesToBase() async {
+        addingPackagesToBase = true
+        packageAddStatus = "Booting the base image to install packages — this can take a few minutes. "
+            + "It appears in the sidebar under Virtual Machines while it runs."
+        defer { addingPackagesToBase = false }
+        packageAddStatus = await store.addSelectedPackagesToMacVMBase()
+        baseStatus = await store.macVMBaseStatus()
+    }
+
     /// Browse for one or more `.app` bundles to include, defaulting to `/Applications`.
     private func chooseApps() {
         let panel = NSOpenPanel()
