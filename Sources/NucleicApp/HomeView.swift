@@ -101,9 +101,7 @@ struct HomeView: View {
             : AnyLayout(HStackLayout(alignment: .top, spacing: 28))
         return layout {
             activityColumn(frozenDays: frozenDays)
-            // Only mirror the activity height side-by-side; stacked, the card sizes
-            // to its own content at full width.
-            QuotaCard(matchHeight: stacked ? 0 : activityHeight)
+            usageColumn(stacked: stacked)
                 .frame(maxWidth: .infinity, alignment: .top)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
