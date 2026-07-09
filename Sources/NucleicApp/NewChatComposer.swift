@@ -521,6 +521,11 @@ struct NewChatComposer: View {
     /// the thing that lights the send button.
     private var canStart: Bool {
         let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // An ephemeral chat has no project and no attachments — text is the only requirement.
+        if ephemeralMode { return hasText }
+        // A project chat needs a resolved project selection (the send button would otherwise start
+        // nothing); a local one may also start attachment-only, a remote one needs text.
+        guard selectedSummary != nil else { return false }
         return isRemoteProject ? hasText : hasText || !attachments.isEmpty
     }
 
