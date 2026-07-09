@@ -887,7 +887,8 @@ private struct MacVMSettingsTab: View {
                 }
                 .disabled(!supported)
 
-                Toggle("Let agents create their own Linux containers", isOn: $agentContainersEnabled)
+                Toggle("Let agents create lightweight containers for simpler work",
+                    isOn: $agentContainersEnabled)
                     .disabled(!containerServiceEnabled)
             }
     }
