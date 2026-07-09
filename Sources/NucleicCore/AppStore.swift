@@ -1278,7 +1278,9 @@ public final class AppStore: ConflictArbiter {
 
         var failed: [SessionID] = []  // transcript gone → can't reconstruct → drop from sidebar
         for var session in pending {
-            guard let project = projectsByID[session.projectID] else { continue }
+            // `resolvedProject` (not `projectsByID`) so a saved ephemeral chat, whose reserved
+            // project has no DB row, still reconstructs its controller on launch.
+            guard let project = resolvedProject(session.projectID) else { continue }
             let prep = prepared[session.id]
             let events = prep?.events ?? []
             var changed = normalized.contains(session.id)
