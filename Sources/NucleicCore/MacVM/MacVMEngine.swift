@@ -458,14 +458,11 @@ public actor MacVMEngine {
     /// Names of all macOS VMs currently running in this process.
     public func list() async -> [String] { Array(live.keys) }
 
-    /// Running VMs with their discovered IPs, for the settings panel and the Usage panel. Carries
-    /// each guest's OS and configured core count (from the last spec it booted with) so the Usage
-    /// panel can label macOS vs. Linux and re-scale its CPU reading against the host.
+    /// Running VMs with their discovered IPs, for the settings panel and the Control panel. Carries
+    /// each guest's OS so the Control panel's Virtual Machines section can label it macOS vs. Linux.
     public func runningVMs() async -> [MacVMEntry] {
         live.map { name, vm in
-            MacVMEntry(
-                name: name, ipAddress: vm.ipAddress,
-                cpus: lastSpec[name]?.cpus ?? MacVMSettings.defaultVMCPUs, os: vm.os)
+            MacVMEntry(name: name, ipAddress: vm.ipAddress, os: vm.os)
         }
     }
 
