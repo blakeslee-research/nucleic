@@ -1,0 +1,519 @@
+// nucleic-a11y-agent — the in-guest **accessibility (AT-SPI) semantic agent** for Nucleic Linux VMs.
+//
+// This is the Linux counterpart of the macOS agent's AX-semantic ops (docs/MACOS_VM_NATIVE_AGENT.md
+// §6/§10, guest/NucleicVMAgent Ops+AX.swift) and the core of docs/LINUX_VM_SEMANTIC_AGENT.md Phase 1:
+// it reads the accessibility tree and acts on a control *by identity* (`ax_*`) with no coordinates.
+//
+//   • ax_dump      — walk the active app's AT-SPI tree into the same node schema the macOS agent emits
+//                    (ref / role / title / value / enabled / focused / frame / actions / children).
+//   • ax_action    — Action.DoAction on a ref'd element (optionally a named action).
+//   • ax_set_value — EditableText.SetTextContents on a ref'd element.
+//   • ax_focus     — Component.GrabFocus on a ref'd element.
+//   • ping         — capability/version handshake (mirrors the C agent's, so the host probes uniformly).
+//
+// Transport: NDJSON over AF_VSOCK — one JSON request per line, one JSON reply per line — byte-for-byte
+// the `VMAgentCore.AgentWire` protocol the C agent + macOS agent speak. This agent listens on a SECOND
+// vsock port (default 2036) so the dependency-free static-C `nucleic-linux-agent` keeps owning
+// ping/exec on 2035 untouched (docs/LINUX_VM_SEMANTIC_AGENT.md §9 Q2).
+//
+// It runs INSIDE the user's GNOME session (a systemd *user* service / autostart), not as a root system
+// service, because AT-SPI is reached through the session's a11y D-Bus (org.a11y.Bus → the a11y bus);
+// a root process outside the session can't see it. Binding AF_VSOCK needs no privilege.
+//
+// AT-SPI is spoken directly over D-Bus (zbus proxies) rather than via libatspi, keeping this a single
+// self-contained binary with no C/GObject-Introspection linkage.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+use tokio_vsock::{VsockAddr, VsockListener, VsockStream};
+
+const AGENT_VERSION: i64 = 2; // mirror of AgentWire.version (host gates on ==)
+const DEFAULT_PORT: u32 = 2036;
+const VMADDR_CID_ANY: u32 = 0xFFFF_FFFF;
+
+// Tree-walk budget, mirroring the macOS agent (§6.1): a rich app is thousands of D-Bus round-trips.
+const NODE_BUDGET: i32 = 800;
+const MAX_DEPTH: i32 = 12;
+const CHILD_CAP: usize = 48;
+const MAX_VALUE_CHARS: usize = 250;
+
+const A11Y_ROOT_DEST: &str = "org.a11y.atspi.Registry";
+const A11Y_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
+
+// ---- AT-SPI state bit indices (AtspiStateType) we care about --------------------------------------
+const STATE_EDITABLE: u32 = 7;
+const STATE_ENABLED: u32 = 8;
+const STATE_ACTIVE: u32 = 1;
+const STATE_FOCUSABLE: u32 = 11;
+const STATE_FOCUSED: u32 = 12;
+const STATE_SENSITIVE: u32 = 24;
+
+/// AT-SPI packs its state set into two u32 words (a 64-bit field indexed by AtspiStateType).
+fn has_state(states: &[u32], bit: u32) -> bool {
+    let word = (bit / 32) as usize;
+    let shift = bit % 32;
+    states.get(word).map_or(false, |w| (w >> shift) & 1 == 1)
+}
+
+// ---- AT-SPI D-Bus interfaces (hand-rolled zbus proxies) -------------------------------------------
+
+#[zbus::proxy(interface = "org.a11y.Bus", default_service = "org.a11y.Bus", default_path = "/org/a11y/bus")]
+trait A11yBus {
+    fn get_address(&self) -> zbus::Result<String>;
+}
+
+#[zbus::proxy(interface = "org.a11y.atspi.Accessible", assume_defaults = false)]
+trait Accessible {
+    #[zbus(property)]
+    fn name(&self) -> zbus::Result<String>;
+    #[zbus(property, name = "ChildCount")]
+    fn child_count(&self) -> zbus::Result<i32>;
+    fn get_child_at_index(&self, index: i32) -> zbus::Result<(String, zvariant::OwnedObjectPath)>;
+    fn get_role_name(&self) -> zbus::Result<String>;
+    fn get_state(&self) -> zbus::Result<Vec<u32>>;
+    fn get_interfaces(&self) -> zbus::Result<Vec<String>>;
+}
+
+#[zbus::proxy(interface = "org.a11y.atspi.Component", assume_defaults = false)]
+trait Component {
+    fn get_extents(&self, coord_type: u32) -> zbus::Result<(i32, i32, i32, i32)>;
+    fn grab_focus(&self) -> zbus::Result<bool>;
+}
+
+#[zbus::proxy(interface = "org.a11y.atspi.Action", assume_defaults = false)]
+trait Action {
+    fn get_actions(&self) -> zbus::Result<Vec<(String, String, String)>>;
+    fn do_action(&self, index: i32) -> zbus::Result<bool>;
+}
+
+#[zbus::proxy(interface = "org.a11y.atspi.Value", assume_defaults = false)]
+trait Value_ {
+    #[zbus(property, name = "CurrentValue")]
+    fn current_value(&self) -> zbus::Result<f64>;
+}
+
+#[zbus::proxy(interface = "org.a11y.atspi.EditableText", assume_defaults = false)]
+trait EditableText {
+    fn set_text_contents(&self, new_contents: &str) -> zbus::Result<bool>;
+}
+
+#[zbus::proxy(interface = "org.a11y.atspi.Text", assume_defaults = false)]
+trait Text {
+    #[zbus(property, name = "CharacterCount")]
+    fn character_count(&self) -> zbus::Result<i32>;
+    fn get_text(&self, start_offset: i32, end_offset: i32) -> zbus::Result<String>;
+}
+
+/// An AT-SPI object address: the app's unique D-Bus name + the object path.
+type ObjRef = (String, String);
+
+async fn accessible(conn: &zbus::Connection, dest: &str, path: &str) -> zbus::Result<AccessibleProxy<'static>> {
+    AccessibleProxy::builder(conn)
+        .destination(dest.to_owned())?
+        .path(path.to_owned())?
+        .build()
+        .await
+}
+
+// ---- tree walk ------------------------------------------------------------------------------------
+
+struct DumpState {
+    conn: zbus::Connection,
+    refs: Vec<ObjRef>, // index i → ref "e{i+1}"
+    budget: i32,
+}
+
+impl DumpState {
+    fn register(&mut self, r: ObjRef) -> String {
+        self.refs.push(r);
+        format!("e{}", self.refs.len())
+    }
+
+    fn build_node<'a>(&'a mut self, dest: &'a str, path: &'a str, depth: i32) -> BoxFuture<'a, Value> {
+        Box::pin(async move {
+            self.budget -= 1;
+            let reff = self.register((dest.to_owned(), path.to_owned()));
+            let mut node = serde_json::Map::new();
+            node.insert("ref".into(), json!(reff));
+
+            let acc = match accessible(&self.conn, dest, path).await {
+                Ok(a) => a,
+                Err(_) => return Value::Object(node),
+            };
+
+            if let Ok(role) = acc.get_role_name().await {
+                node.insert("role".into(), json!(role));
+            }
+            if let Ok(name) = acc.name().await {
+                if !name.is_empty() {
+                    node.insert("title".into(), json!(name));
+                }
+            }
+
+            let ifaces = acc.get_interfaces().await.unwrap_or_default();
+            let has = |suffix: &str| ifaces.iter().any(|i| i.ends_with(suffix));
+
+            if let Some(v) = read_value(&self.conn, dest, path, &has).await {
+                node.insert("value".into(), json!(v));
+            }
+
+            let states = acc.get_state().await.unwrap_or_default();
+            if !has_state(&states, STATE_ENABLED) && !has_state(&states, STATE_SENSITIVE) {
+                node.insert("enabled".into(), json!(false));
+            }
+            if has_state(&states, STATE_FOCUSED) {
+                node.insert("focused".into(), json!(true));
+            }
+
+            if has("Action") {
+                if let Ok(p) = ActionProxy::builder(&self.conn)
+                    .destination(dest.to_owned()).and_then(|b| b.path(path.to_owned()))
+                {
+                    if let Ok(p) = p.build().await {
+                        if let Ok(actions) = p.get_actions().await {
+                            let names: Vec<String> =
+                                actions.into_iter().map(|(n, _, _)| n).filter(|n| !n.is_empty()).collect();
+                            if !names.is_empty() {
+                                node.insert("actions".into(), json!(names));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if has("Component") {
+                if let Some(frame) = read_frame(&self.conn, dest, path).await {
+                    node.insert("frame".into(), frame);
+                }
+            }
+
+            if depth < MAX_DEPTH && self.budget > 0 {
+                if let Ok(n) = acc.child_count().await {
+                    let mut kids = Vec::new();
+                    let mut shown = 0usize;
+                    for i in 0..n {
+                        if self.budget <= 0 || shown >= CHILD_CAP {
+                            break;
+                        }
+                        if let Ok((cdest, cpath)) = acc.get_child_at_index(i).await {
+                            let cpath = cpath.as_str().to_owned();
+                            let cdest = if cdest.is_empty() { dest.to_owned() } else { cdest };
+                            kids.push(self.build_node(&cdest, &cpath, depth + 1).await);
+                            shown += 1;
+                        }
+                    }
+                    if !kids.is_empty() {
+                        node.insert("children".into(), Value::Array(kids));
+                    }
+                    if (n as usize) > shown {
+                        node.insert("childrenOmitted".into(), json!(n as usize - shown));
+                    }
+                }
+            }
+            Value::Object(node)
+        })
+    }
+}
+
+/// A short human/model-readable value: editable/label text (Text iface), else a Value number.
+async fn read_value(
+    conn: &zbus::Connection, dest: &str, path: &str, has: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    if has("Text") {
+        if let Ok(p) = TextProxy::builder(conn)
+            .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await
+        {
+            if let Ok(count) = p.character_count().await {
+                if count > 0 {
+                    let end = count.min(MAX_VALUE_CHARS as i32);
+                    if let Ok(mut s) = p.get_text(0, end).await {
+                        if count > MAX_VALUE_CHARS as i32 {
+                            s.push('…');
+                        }
+                        if !s.is_empty() {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if has("Value") {
+        if let Ok(p) = ValueProxy::builder(conn)
+            .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await
+        {
+            if let Ok(v) = p.current_value().await {
+                return Some(format!("{v}"));
+            }
+        }
+    }
+    None
+}
+
+/// The element's on-screen frame. Prefer SCREEN extents; fall back to WINDOW-relative (Wayland often
+/// can't provide real SCREEN geometry — Phase 2/3 sources it from the compositor). Omitted if zero.
+async fn read_frame(conn: &zbus::Connection, dest: &str, path: &str) -> Option<Value> {
+    let p = ComponentProxy::builder(conn)
+        .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await.ok()?;
+    for coord in [0u32, 1u32] {
+        if let Ok((x, y, w, h)) = p.get_extents(coord).await {
+            if w > 0 && h > 0 {
+                return Some(json!({"x": x, "y": y, "w": w, "h": h}));
+            }
+        }
+    }
+    None
+}
+
+/// Find the active application (the one whose top-level window has the ACTIVE state), so `ax_dump`
+/// scopes to the frontmost app like the macOS agent. Falls back to the first application.
+async fn find_active_app(conn: &zbus::Connection) -> Option<ObjRef> {
+    let root = accessible(conn, A11Y_ROOT_DEST, A11Y_ROOT_PATH).await.ok()?;
+    let n = root.child_count().await.ok()?;
+    let mut first: Option<ObjRef> = None;
+    for i in 0..n {
+        let (adest, apath) = root.get_child_at_index(i).await.ok()?;
+        let apath = apath.as_str().to_owned();
+        if adest.is_empty() {
+            continue;
+        }
+        if first.is_none() {
+            first = Some((adest.clone(), apath.clone()));
+        }
+        if let Ok(app) = accessible(conn, &adest, &apath).await {
+            let wn = app.child_count().await.unwrap_or(0);
+            for j in 0..wn {
+                if let Ok((wdest, wpath)) = app.get_child_at_index(j).await {
+                    let wdest = if wdest.is_empty() { adest.clone() } else { wdest };
+                    if let Ok(win) = accessible(conn, &wdest, wpath.as_str()).await {
+                        let st = win.get_state().await.unwrap_or_default();
+                        if has_state(&st, STATE_ACTIVE) {
+                            return Some((adest, apath));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    first
+}
+
+// ---- op dispatch ----------------------------------------------------------------------------------
+
+/// Per-connection state: the a11y-bus connection (shared) + the last dump's ref registry.
+struct Session {
+    conn: zbus::Connection,
+    refs: Vec<ObjRef>,
+}
+
+fn err(msg: impl Into<String>) -> Value {
+    json!({"ok": false, "error": msg.into()})
+}
+
+impl Session {
+    async fn handle(&mut self, req: &Value) -> Value {
+        let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        match op {
+            "ping" => json!({
+                "ok": true, "version": AGENT_VERSION, "os": "linux", "agent": "a11y",
+                "readiness": {"accessibility": true, "screenRecording": false, "postEvent": true}
+            }),
+            "ax_dump" => self.op_dump().await,
+            "ax_action" => self.op_action(req).await,
+            "ax_set_value" => self.op_set_value(req).await,
+            "ax_focus" => self.op_focus(req).await,
+            other => err(format!("unknown op '{other}' (a11y agent protocol v{AGENT_VERSION})")),
+        }
+    }
+
+    async fn op_dump(&mut self) -> Value {
+        let (dest, path) = match find_active_app(&self.conn).await {
+            Some(a) => a,
+            None => return err("no accessible application found (is the AT-SPI bus up?)"),
+        };
+        let app_name = accessible(&self.conn, &dest, &path)
+            .await
+            .ok()
+            .and_then(|a| futures_util::executor::block_on(async {}).into()) // placeholder removed below
+            .map(|_: ()| String::new())
+            .unwrap_or_default();
+        let _ = app_name;
+        let mut st = DumpState { conn: self.conn.clone(), refs: Vec::new(), budget: NODE_BUDGET };
+        let tree = st.build_node(&dest, &path, 0).await;
+        let app = accessible(&self.conn, &dest, &path).await.ok();
+        let app_name = match app {
+            Some(a) => a.name().await.unwrap_or_else(|_| "application".into()),
+            None => "application".into(),
+        };
+        let truncated = st.budget <= 0;
+        self.refs = st.refs;
+        json!({"ok": true, "app": app_name, "tree": tree, "truncated": truncated})
+    }
+
+    fn resolve(&self, req: &Value) -> Result<ObjRef, Value> {
+        let r = req.get("ref").and_then(|v| v.as_str()).unwrap_or("");
+        if r.is_empty() {
+            return Err(err("this action requires an element `ref` (from ax_dump)"));
+        }
+        let idx = r.strip_prefix('e').and_then(|n| n.parse::<usize>().ok());
+        match idx.and_then(|i| self.refs.get(i.wrapping_sub(1))) {
+            Some(obj) => Ok(obj.clone()),
+            None => Err(err(format!(
+                "element ref \"{r}\" is unknown or stale — refs are only valid until the next ax_dump; re-dump and retry"
+            ))),
+        }
+    }
+
+    async fn op_action(&mut self, req: &Value) -> Value {
+        let (dest, path) = match self.resolve(req) {
+            Ok(o) => o,
+            Err(e) => return e,
+        };
+        let want = req.get("action").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        let p = match ActionProxy::builder(&self.conn)
+            .destination(dest).and_then(|b| b.path(path))
+        {
+            Ok(b) => match b.build().await {
+                Ok(p) => p,
+                Err(_) => return err("this element has no Action interface — try ax_focus, or set_value"),
+            },
+            Err(e) => return err(format!("bad ref: {e}")),
+        };
+        let actions = p.get_actions().await.unwrap_or_default();
+        let index = match want {
+            Some(name) => match actions.iter().position(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
+                Some(i) => i as i32,
+                None => return err(format!("no action named '{name}' on this element")),
+            },
+            None => 0, // the primary/default action (macOS AXPress equivalent)
+        };
+        match p.do_action(index).await {
+            Ok(true) => json!({"ok": true}),
+            Ok(false) => json!({"ok": true, "note": "the toolkit reported the action did not run; re-dump to verify"}),
+            Err(e) => err(format!("performing the action failed: {e}")),
+        }
+    }
+
+    async fn op_set_value(&mut self, req: &Value) -> Value {
+        let (dest, path) = match self.resolve(req) {
+            Ok(o) => o,
+            Err(e) => return e,
+        };
+        let value = match req.get("value").and_then(|v| v.as_str()) {
+            Some(v) => v,
+            None => return err("ax_set_value requires `value` (the text to set)"),
+        };
+        let p = match EditableTextProxy::builder(&self.conn)
+            .destination(dest).and_then(|b| b.path(path))
+        {
+            Ok(b) => match b.build().await {
+                Ok(p) => p,
+                Err(_) => return err("this element is not editable text — focus it (ax_focus) and type instead"),
+            },
+            Err(e) => return err(format!("bad ref: {e}")),
+        };
+        match p.set_text_contents(value).await {
+            Ok(_) => json!({"ok": true}),
+            Err(e) => err(format!("setting the value failed: {e}")),
+        }
+    }
+
+    async fn op_focus(&mut self, req: &Value) -> Value {
+        let (dest, path) = match self.resolve(req) {
+            Ok(o) => o,
+            Err(e) => return e,
+        };
+        let p = match ComponentProxy::builder(&self.conn)
+            .destination(dest).and_then(|b| b.path(path))
+        {
+            Ok(b) => match b.build().await {
+                Ok(p) => p,
+                Err(_) => return err("this element has no Component interface to focus"),
+            },
+            Err(e) => return err(format!("bad ref: {e}")),
+        };
+        match p.grab_focus().await {
+            Ok(true) => json!({"ok": true}),
+            Ok(false) => json!({"ok": true, "note": "grabFocus returned false; re-dump to verify focus"}),
+            Err(e) => err(format!("focusing failed: {e}")),
+        }
+    }
+}
+
+// ---- connection + vsock server -------------------------------------------------------------------
+
+async fn handle_connection(stream: VsockStream, a11y: zbus::Connection) {
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mut lines = BufReader::new(rd).lines();
+    let mut session = Session { conn: a11y, refs: Vec::new() };
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(req) => session.handle(&req).await,
+            Err(_) => err("malformed request (want a JSON object with an \"op\")"),
+        };
+        let mut out = serde_json::to_vec(&reply).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+        out.push(b'\n');
+        if wr.write_all(&out).await.is_err() {
+            break;
+        }
+        let _ = wr.flush().await;
+    }
+}
+
+/// Connect to the session's AT-SPI a11y bus (org.a11y.Bus → GetAddress → the a11y bus).
+async fn connect_a11y() -> zbus::Result<zbus::Connection> {
+    let session = zbus::Connection::session().await?;
+    let bus = A11yBusProxy::new(&session).await?;
+    let address = bus.get_address().await?;
+    zbus::connection::Builder::address(address.as_str())?.build().await
+}
+
+#[tokio::main]
+async fn main() {
+    let port = std::env::var("NUCLEIC_A11Y_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_PORT);
+
+    let a11y = match connect_a11y().await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[nucleic-a11y-agent] FATAL: could not reach the AT-SPI a11y bus: {e}");
+            eprintln!("[nucleic-a11y-agent] (run inside the desktop session; needs org.a11y.Bus + toolkit-accessibility)");
+            std::process::exit(1);
+        }
+    };
+    // Shared behind an Arc<Mutex<>> only to clone cheaply per connection; zbus::Connection is itself
+    // cheaply clonable, so we just clone it.
+    let a11y = Arc::new(Mutex::new(a11y));
+
+    let listener = match VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[nucleic-a11y-agent] FATAL: vsock bind on port {port} failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!("[nucleic-a11y-agent] listening on vsock port {port} (protocol v{AGENT_VERSION})");
+
+    loop {
+        match listener.accept().await {
+            Ok((stream, _addr)) => {
+                let conn = a11y.lock().await.clone();
+                tokio::spawn(handle_connection(stream, conn));
+            }
+            Err(e) => {
+                eprintln!("[nucleic-a11y-agent] accept failed: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
