@@ -595,14 +595,6 @@ private struct MacVMSettingsTab: View {
             set: { axAgentEnabled = $0; linuxAxAgentEnabled = $0 })
     }
 
-    @ViewBuilder private var sessionDefaultsSection: some View {
-        Section("Sandboxed sessions") {
-            Toggle("Expose virtual machines to sandboxed sessions by default", isOn: exposeBothBinding)
-                .disabled(!anyServiceEnabled || !supported)
-        }
-        .disabled(!supported)
-    }
-
     // MARK: - macOS (base image + included apps)
 
     @ViewBuilder private var macOSSection: some View {
