@@ -1060,6 +1060,20 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// `host_exec`. For the same reason the VM is disposable and can't escape onto the shared host,
     /// **Auto mode approves every call without prompting**; interactive sessions surface an explicit
     /// approval unless the user already chose "Allow for this session".
+    /// Drop the one-time "VM opened" transcript note when a guest boots *fresh* for this session, so
+    /// the chat gets a clickable "Open VM Monitor" affordance (the flagged note the transcript renders
+    /// with a button) the moment the agent first opens a VM. `wasRunning` gates it to a genuine open —
+    /// reusing an already-running VM adds nothing. `label` names the guest OS in the copy.
+    private func announceVMOpened(wasRunning: Bool, label: String) {
+        guard !wasRunning else { return }
+        emit(
+            .note(NoteEvent(
+                text: "Opened the \(label) VM. Open the VM Monitor to watch its screen.",
+                icon: "display",
+                vmMonitor: true)),
+            nativeType: nil)
+    }
+
     private func handleMacVMExecCall(
         _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
     ) async -> MCPApprovalServer.MacVMExecReply {
