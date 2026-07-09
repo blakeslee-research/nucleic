@@ -5,10 +5,14 @@ before building the agent, decide empirically (a) how far semantic-only actions 
 broken AT-SPI screen geometry actually is on our target apps, so Phases 1–3 are scoped by data rather
 than by blog posts. Mirrors [M0_RESULTS.md](M0_RESULTS.md).
 
-**Status: 🟡 pending real-guest run.** The probe (`scripts/a11y-probe.py`) is written and compiles, but
-has **not yet been run in a live GNOME/Wayland guest** — the build container and macOS host have no
-AT-SPI bus. This doc is the template the probe fills; the tables below are placeholders until a run
-lands. (Same "pending real-guest validation" discipline as the macOS agent.)
+**Status: ✅ measured + geometry solved** (Ubuntu 26.04 LTS / GNOME 50 / Mutter). Headlines: **100%
+semantic-action coverage** on GTK4 (coordinates rarely needed to *drive* the UI); the AT-SPI *client*
+API can't report a window's on-screen origin on Wayland, but that's **not a real limitation for us** —
+the whole display/input path is host-owned virtio in ONE coordinate space, so the compositor knows the
+true geometry and Phase 2 sources it. Verified chain: VZ virtio-gpu scanout **1920×1200** = Mutter
+current mode **1920×1200 @ scale 1.0** = host JPEG capture = USB pointer (1:1) = the geometry helper's
+window coords. So `ax_dump` frames are **true, directly-clickable screen pixels** (validated: broken
+`{0,0}` → correct `{610,356}`). Still to measure: Qt / Electron / browser apps.
 
 ---
 
@@ -63,33 +67,74 @@ _Filled from `scripts/a11y-probe.py` output. `cover` = semantically-actionable �
 `scr=0` / `scr=win` = fraction of component nodes whose SCREEN extents are zero-sized / identical to
 WINDOW-relative extents (the two Wayland-broken-geometry symptoms)._
 
-| App | nodes | interactive | coverage | walk(s) | component-nodes | scr=0 | scr=win | geometry |
-|---|---|---|---|---|---|---|---|---|
-| _tbd_ | | | | | | | | |
+First run — **Ubuntu 26.04 LTS, GNOME 50 / Mutter, Wayland** (2026-07-09), via `scripts/a11y-probe.py`
+against the auto-login session's live apps:
 
-### Findings (to be confirmed by the run)
+| App | toolkit | nodes | interactive | coverage | walk(s) | comp-nodes | scr=0 | scr=win | geometry |
+|---|---|---|---|---|---|---|---|---|---|
+| gnome-shell | GTK/compositor | 1388 | 1101 | **100%** | 0.80 | 1387 | 92% | 100% | broken\* |
+| gnome-text-editor | GTK4 | 83 | 11 | **100%** | 0.13 | 82 | 34% | 16% | **usable** |
+| kgx (gnome-console) | GTK4 | 63 | 10 | **100%** | 0.10 | 62 | 23% | 18% | **usable** |
+| xdg-desktop-portal-gtk | GTK | 1 | 0 | — | 0.00 | 0 | — | — | n/a |
 
-1. **Semantic coverage — 🟡 unmeasured.** _Expected high for GTK/Qt (most controls expose an Action,
-   EditableText, Value, or are Focusable); the question is the actual %, and which control classes fall
-   through to needing coordinates._
-2. **Screen geometry — 🟡 unmeasured.** _Expected broken on Wayland (`get_extents(SCREEN)` zeros or ==
-   WINDOW). If confirmed, Phase 2 focused-window fusion is justified; if surprisingly usable on our
-   compositor, Phase 2/3 can be deferred._
-3. **Walk latency — 🟡 unmeasured.** _AT-SPI is D-Bus-chatty; record full-walk time per app, especially
-   the browser, to size the Phase 4 cache/diff work._
-4. **Mutter SDK input/capture smoke — 🟡 not done.** _Confirm the virtual-monitor / libei handles are
-   reachable in the guest (informs whether host-side USB pointer remains the injection path)._
+\* gnome-shell **is** the compositor, so its internal nodes trivially have screen == window (scr=win
+100%); this is not a client-geometry signal. The client apps (text-editor, console) are the real datum.
+
+### Findings
+
+1. **Semantic-action coverage = 100%** on every real app. Every interactive control is reachable by an
+   `ax_*` semantic action (Action / EditableText / Value / Focusable) with **no coordinates**. This is
+   the headline result: **semantic-first is fully sufficient for actionability on GTK4/Wayland**, so
+   geometry barely matters for *driving* the UI (only for overlays/annotation or the rare non-semantic
+   control). ⚠️ Still to measure: **Qt, Electron/Chromium, Firefox** (not installed in the base) — the
+   real coverage ceiling is toolkit-dependent (risk table §6).
+2. **AT-SPI's SCREEN extents are origin-blind — but the *system* geometry is fully known.** The
+   AT-SPI *client* API can't report a window's on-screen origin on Wayland (by design). But this is
+   **not a real limitation here**, because our entire display/input path is host-owned virtio in a
+   single coordinate space: the VZ virtio-gpu scanout is 1920×1200, Mutter's current mode is 1920×1200
+   @ scale 1.0, the host captures that scanout as a 1920×1200 JPEG, and the USB pointer targets those
+   same pixels 1:1. So the compositor's window coordinates ARE screenshot pixels and pointer targets;
+   we just have to read them from the compositor (which knows) rather than the AT-SPI client (which
+   doesn't). That scale-1 invariant is pinned in provisioning so it can't drift.
+
+   Dumping gnome-text-editor's raw AT-SPI frame values shows the client-side blindness (initially I
+   misread the `scr=win` summary as "usable" — wrong):
+   - the **window root reports `SCREEN = {x:0, y:0, w:700, h:520}`** — the size is right but the
+     on-screen **origin is lost** (Mutter doesn't place a 700×520 window at 0,0; the client can't know
+     its surface position, so `getExtents(SCREEN)` falls back to a 0,0 origin);
+   - child nodes are **inconsistent** — e.g. `screen={x:0,y:0,…}` while `window={x:0,y:46,…}` (the
+     screen coords dropped the offset).
+
+   The **WINDOW-relative** extents ARE correct and self-consistent (`window={0,46,…}`). So the only
+   missing piece is the **window's true on-screen origin**, which only the compositor knows. **This
+   confirms the Phase 2 premise:** a focused-window Mutter helper (window origin) fused with AT-SPI's
+   window-relative extents yields true global coordinates. Lesson: trust raw frame values, not the
+   `scr=win` summary heuristic (which counted "screen≠window" as good even when the difference is
+   garbage). Background/unfocused windows still to measure.
+
+   **✅ Phase 2 closed this gap (validated).** The `guest/mutter-geometry-helper/` GNOME Shell extension
+   publishes the compositor's true window frame over `org.nucleic.Geometry`; the agent correlates the
+   AT-SPI app to that window by title and reports `frame = origin + getExtents(WINDOW)`. On a rebuilt
+   26.04 clone the extension returned gnome-text-editor at global `(610, 356, 700, 520)`, and the agent's
+   `ax_dump` frames went from the broken `{x:0,y:0}` to **true global `{x:610,y:356}`** (header) /
+   `{x:610,y:402}` (content). The coordinate fallback (host clicks a non-semantic element's global frame
+   center) rides on these now-accurate coordinates.
+3. **Walk latency is small.** Full walk: client apps ~0.1 s; gnome-shell's ~1.4k-node tree ~0.8 s.
+   Phase 4 cache/diff work isn't urgent for these; re-measure on a browser (largest tree).
+4. **Mutter SDK input/capture smoke — not done** (the host-side USB pointer + virtio-gpu capture remain
+   the injection/capture path regardless; only relevant if Phase 2 needs compositor input).
 
 ---
 
 ## Exit criteria (Phase 0)
 
-- [ ] Semantic-action coverage % known for each app in the set.
-- [ ] Known whether `get_extents(SCREEN)` is usable or broken on the target compositor.
-- [ ] Known whether **background-window** geometry is even needed for our workloads (or focused-window
-      only suffices → Phase 3 may be unnecessary).
-- [ ] Full-tree walk latency recorded per app (sizes Phase 4 perf work).
-- [ ] Compositor decision recorded (GNOME/Mutter vs labwc vs KWin spot-check — §9 Q4).
+- [x] Semantic-action coverage % known — **100%** on GTK4 (text-editor, console) + gnome-shell. Qt /
+      Electron / browser still to measure (not in the base image).
+- [x] Known whether `get_extents(SCREEN)` is usable or broken — **BROKEN** (window on-screen origin
+      lost; reported at 0,0). WINDOW-relative extents are correct. → focused-window Mutter helper needed.
+- [ ] Known whether **background-window** geometry is needed / works (only focused measured so far).
+- [x] Full-tree walk latency recorded — client apps ~0.1 s, gnome-shell ~0.8 s. Browser still to measure.
+- [x] Compositor decision recorded — **GNOME/Mutter, Ubuntu 26.04 LTS** (§9 Q4).
 
 ---
 
@@ -117,12 +162,8 @@ WINDOW-relative extents (the two Wayland-broken-geometry symptoms)._
   **Still open (Phase 0 measurement proper):** run `scripts/a11y-probe.py` against GUI apps from within
   the session a11y bus to fill the coverage/geometry tables above.
 
-- **Phase 1 end-to-end confirmed + an early geometry signal.** Driving `ax_dump` over vsock 2036 (host →
-  Rust a11y agent → AT-SPI) on a live 26.04 clone returned the `gnome-shell` tree with the macOS node
-  schema. Notably the `frame`s came back with **real screen-looking coordinates** (top panel
-  `{x:0,y:0,w:1920,h:1200}`; nested nodes at plausible absolute x/y from `Component.GetExtents(SCREEN)`).
-  If the probe run confirms this across GTK4/Qt apps, **AT-SPI SCREEN geometry may be usable on GNOME
-  50/Mutter** — which would shrink or remove the need for Phase 2/3's compositor-sourced geometry. This
-  contradicts the "Wayland geometry is broken" premise and is the single most important thing for the
-  probe run to pin down. (Caveat: `gnome-shell` is itself the compositor, so its own geometry being
-  correct doesn't prove client apps get correct SCREEN extents — measure real app windows.)
+- **Phase 1 end-to-end confirmed.** Driving `ax_dump` over vsock 2036 (host → Rust a11y agent → AT-SPI)
+  on a live 26.04 clone returned the `gnome-shell` tree with the macOS node schema (refs, roles, titles,
+  actions, children, frames). This validates the full semantic path. (The `frame`s on gnome-shell looked
+  plausible, but gnome-shell is the compositor; the follow-up per-app frame inspection — §Findings 2 —
+  showed **client-app SCREEN geometry is actually broken**.)
