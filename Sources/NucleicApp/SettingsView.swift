@@ -477,6 +477,14 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.linuxRootfsURLKey) private var linuxRootfsURL = ""
     @State private var linuxAdvancedExpanded = false
 
+    // Cross-guest computer-use default + the agent-container tool gate (a container-service setting,
+    // surfaced here alongside the VM controls so all virtualization knobs live together).
+    @AppStorage(MacVMSettings.defaultComputerUseVMTypeKey)
+    private var defaultComputerUseVMType = ComputerUseVMType.linux.rawValue
+    @AppStorage(ContainerServiceSettings.agentContainersEnabledKey)
+    private var agentContainersEnabled = true
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+
     @State private var baseProgress: MacVMBaseProgress?
     /// Ordered list of build phases observed so far in the current build, so completed steps stay
     /// on screen as a checklist and the whole thing visibly advances (rather than one lone spinner
