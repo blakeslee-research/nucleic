@@ -100,11 +100,25 @@ extension MacVMEngine {
             try await awaitAgentReady(onInstance: instance)
             baseMaintenance = MacVMMaintenanceInfo(
                 name: "base-app-install", os: .macOS, activity: "Installing apps…", booting: false)
-            let installed = try await installApps(onInstance: instance, label: "base", appPaths: apps)
+            // Bound the vsock copy so a wedged guest can't hang the whole operation — and leave the
+            // base VM booted — forever. The copy's own stdin pump is already capped at 30 min; this
+            // outer deadline also covers the wait for the guest's `exit` frame, so a guest that stops
+            // responding after the pump surfaces as a clean, recoverable failure (→ force power-off
+            // below) instead of an indefinite stall.
+            let installed: [String]
+            do {
+                installed = try await withAgentTimeout(seconds: 2000) { [apps] in
+                    try await self.installApps(onInstance: instance, label: "base", appPaths: apps)
+                }
+            } catch is MacVMAgentError {  // only the timeout injects this; installApps throws MacVMError
+                throw MacVMError.appInstallFailed(
+                    "the base image stopped responding while copying apps (timed out). It has been "
+                        + "powered off — try again.")
+            }
             await shutdownBaseGuest(instance)  // clean power-off so the disk quiesces before re-cloning
             return installed
         } catch {
-            await instance.stop()  // force power-off on failure; the base disk is unchanged on error
+            await instance.stop()  // force power-off on any failure; the base disk is unchanged on error
             throw error
         }
         #else
