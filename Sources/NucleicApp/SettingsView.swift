@@ -797,105 +797,100 @@ private struct MacVMSettingsTab: View {
 
     // MARK: - Linux guest sections
 
-    @ViewBuilder private var linuxServiceSection: some View {
-            Section("Linux virtual machines") {
-                Toggle("Enable Linux VM service", isOn: $linuxServiceEnabled)
-                    .disabled(!supported)
-                if !supported {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        Text("Running Linux guests requires Apple silicon.").font(.caption)
-                    }
-                } else {
-                    Text("A full GUI Linux guest per session (Ubuntu + a minimal Wayland desktop) — the "
-                        + "sibling of the macOS VM on the same Virtualization stack. Exec and computer use "
-                        + "work over the guest's virtio-gpu display + USB input, no in-guest permissions. "
-                        + "A separate opt-in with its own base-image build.")
-                        .settingsCaption()
-                    LearnMoreLink(url: SupportURL.macVMs)
-                }
-                Toggle("Kernel-level use", isOn: $linuxComputerUseByDefault)
-                    .disabled(!linuxServiceEnabled || !supported)
-                    .onChange(of: linuxComputerUseByDefault) { _, isOn in
-                        // Semantic understanding builds on kernel-level use — keep the dependent from
-                        // lingering enabled once its base is turned off.
-                        if !isOn { linuxAxAgentEnabled = false }
-                    }
-                Text("Boots the guest with a virtio-gpu display + USB keyboard/pointer so the agent can "
-                    + "see and drive the Linux desktop host-side — no in-guest agent, TCC, or SIP.")
-                    .settingsCaption()
-                if linuxComputerUseByDefault {
-                    Toggle("Semantic understanding", isOn: $linuxAxAgentEnabled)
-                        .disabled(!linuxServiceEnabled || !supported)
-                    Text("Improves the agent's understanding of human interfaces. Uses the guest's "
-                        + "accessibility (AT-SPI) systems to read and act on the UI at the element "
-                        + "level. Increases token usage.")
-                        .settingsCaption()
-                }
+    @ViewBuilder private var linuxSection: some View {
+        Section("Linux virtual machines") {
+            if let s = linuxBaseStatus, s.installed {
+                LabeledContent("Base image", value: linuxDistroLabel(s))
             }
-    }
-
-    @ViewBuilder private var linuxBaseImageSection: some View {
-            Section("Linux base image") {
-                if let baseProgress, linuxBuilding {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(seenBuildPhases, id: \.self) { phase in
-                            buildStageRow(
-                                phase,
-                                active: phase == baseProgress.phase && phase != .ready,
-                                fraction: baseProgress.fraction,
-                                detail: phase == baseProgress.phase ? baseProgress.detail : nil)
-                        }
+            if let baseProgress, linuxBuilding {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(seenBuildPhases, id: \.self) { phase in
+                        buildStageRow(
+                            phase,
+                            active: phase == baseProgress.phase && phase != .ready,
+                            fraction: baseProgress.fraction,
+                            detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                     }
-                    Text("This can take a while — downloading the kernel + Ubuntu root filesystem, "
-                        + "assembling the disk in-guest, then installing the desktop + toolchain. It runs "
-                        + "in the background; you can keep working.")
-                        .settingsCaption()
-                } else {
-                    Button {
-                        Task { await runLinuxBaseBuild() }
-                    } label: {
-                        Label(
-                            linuxBaseStatus?.installed == true
-                                ? "Rebuild Linux base image" : "Build Linux base image",
-                            systemImage: "square.and.arrow.down.on.square")
-                            .padding(.vertical, 4)
-                    }
-                    .disabled(!linuxServiceEnabled || !supported || linuxBuilding || linuxDeleting || building)
-                    if let linuxBaseStatus, linuxBaseStatus.installed {
-                        if linuxBaseStatus.provisioned {
-                            Label("Ready — Linux desktop + builds + computer use.",
-                                systemImage: "checkmark.seal.fill")
-                                .font(.caption).foregroundStyle(.green)
-                        } else {
-                            Label("Installed — desktop/toolchain provisioning incomplete; rebuild.",
-                                systemImage: "checkmark.circle").font(.caption)
+                }
+                Text("This can take a while — downloading and assembling the Linux base, then "
+                    + "installing the desktop and toolchain. It runs in the background; you can keep "
+                    + "working.")
+                    .settingsCaption()
+            } else if let s = linuxBaseStatus, s.installed {
+                HStack {
+                    linuxBaseStatusView(s)
+                    Spacer()
+                    Menu {
+                        Button {
+                            Task { await runLinuxBaseBuild() }
+                        } label: {
+                            Label("Rebuild Linux base image", systemImage: "arrow.clockwise")
                         }
                         Button(role: .destructive) {
                             confirmingLinuxDelete = true
                         } label: {
                             Label("Delete Linux base image…", systemImage: "trash")
                         }
-                        .disabled(!supported || linuxBuilding || linuxDeleting)
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .disabled(!supported || linuxBuilding || linuxDeleting)
                 }
-                if let linuxBuildError {
-                    Text(linuxBuildError).font(.caption).foregroundStyle(.red)
+            } else {
+                Button {
+                    Task { await runLinuxBaseBuild() }
+                } label: {
+                    Label("Build Linux base image", systemImage: "square.and.arrow.down.on.square")
+                        .padding(.vertical, 4)
                 }
+                .disabled(!linuxServiceEnabled || !supported || linuxBuilding || linuxDeleting || building)
             }
-            .disabled(!supported)
-            .confirmationDialog(
-                "Delete the installed Linux base image?", isPresented: $confirmingLinuxDelete,
-                titleVisibility: .visible
-            ) {
-                Button("Delete & rebuild", role: .destructive) {
-                    Task { await deleteLinuxBaseImage() }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Removes the installed Linux base so the next build rebuilds it from scratch "
-                    + "(re-downloads the kernel + root filesystem). Running sessions are unaffected.")
+            if let linuxBuildError {
+                Text(linuxBuildError).font(.caption).foregroundStyle(.red)
             }
+
+            Button {
+                showingPackages = true
+            } label: {
+                Label("Packages…", systemImage: "shippingbox")
+                    .padding(.vertical, 4)
+            }
+        }
+        .disabled(!linuxServiceEnabled || !supported)
+        .confirmationDialog(
+            "Delete the installed Linux base image?", isPresented: $confirmingLinuxDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete & rebuild", role: .destructive) {
+                Task { await deleteLinuxBaseImage() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes the installed Linux base so the next build rebuilds it from scratch. "
+                + "Running sessions are unaffected.")
+        }
+    }
+
+    /// The Linux base "Ready — …" status line (or an "incomplete, rebuild" note), mirroring
+    /// ``baseStatusView`` for macOS.
+    @ViewBuilder private func linuxBaseStatusView(_ status: MacVMBaseStatus) -> some View {
+        if status.provisioned {
+            Label("Ready — desktop, builds, and computer use.", systemImage: "checkmark.seal.fill")
+                .font(.caption).foregroundStyle(.green)
+        } else {
+            Label("Installed — desktop/toolchain provisioning incomplete; rebuild.",
+                systemImage: "checkmark.circle").font(.caption)
+        }
+    }
+
+    /// A friendly distro label for the installed Linux base (e.g. "Ubuntu 26.04 LTS"), the Linux
+    /// counterpart to the macOS "Installed guest macOS" version line.
+    private func linuxDistroLabel(_ status: MacVMBaseStatus) -> String {
+        if let v = status.osVersion, !v.isEmpty { return "Ubuntu \(v) LTS" }
+        return "Ubuntu LTS"
     }
 
     // MARK: - Shared sections (apply across both guests)
