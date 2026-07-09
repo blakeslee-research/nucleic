@@ -363,23 +363,27 @@ import Testing
     }
 
     @Test func vmLifecycleGuidanceTracksVMExposure() {
-        // No VM exposed → neither control tool is mentioned.
+        // Distinctive per-block phrases — the Linux block name-drops `mac_vm_control` as "the
+        // sibling of…", so a bare `contains("mac_vm_control")` would cross-match.
+        let macBlock = "manage that macOS VM's lifecycle"
+        let linuxBlock = "manage that Linux VM's lifecycle"
+        // No VM exposed → neither control block appears.
         let none = SessionController.sandboxBuildGuidance(allowHostExec: true)
-        #expect(!none.contains("mac_vm_control"))
-        #expect(!none.contains("linux_vm_control"))
-        // The control tool rides on the VM being usable at all — even computer-use-only exposure.
+        #expect(!none.contains(macBlock))
+        #expect(!none.contains(linuxBlock))
+        // The control block rides on the VM being usable at all — even computer-use-only exposure.
         let macExec = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowMacVMExec: true)
-        #expect(macExec.contains("mac_vm_control"))
-        #expect(!macExec.contains("linux_vm_control"))
+        #expect(macExec.contains(macBlock))
+        #expect(!macExec.contains(linuxBlock))
         let macComputerOnly = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowMacVMExec: false, allowMacVMComputer: true)
-        #expect(macComputerOnly.contains("mac_vm_control"))
+        #expect(macComputerOnly.contains(macBlock))
         // Linux control is gated on the Linux VM independently.
         let linux = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowLinuxVMExec: true)
-        #expect(linux.contains("linux_vm_control"))
-        #expect(!linux.contains("mac_vm_control"))
+        #expect(linux.contains(linuxBlock))
+        #expect(!linux.contains(macBlock))
     }
 
     // MARK: - Computer-use command builders
