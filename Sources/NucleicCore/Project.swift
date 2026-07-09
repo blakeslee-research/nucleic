@@ -509,6 +509,38 @@ public enum ContainerServiceSettings {
         MemoryManagementLevel(rawValue: defaults.string(forKey: memoryManagementKey) ?? "")
             ?? .conservative
     }
+
+    /// Whether a sandboxed agent may spin up its OWN throwaway Linux containers (the `linux_container`
+    /// tool) for lightweight work it wants isolated from its main sandbox — a fresh copy of the same
+    /// image, managed by the agent (create/exec/stop/remove). Containers are the lightest rung of the
+    /// virtualization ladder (far cheaper than a Linux or macOS VM), so this is ON by default whenever
+    /// the container service is on. Turning it off hides the tool without disabling the agent's own
+    /// primary sandbox container.
+    public static let agentContainersEnabledKey = "nucleic.container.agentContainersEnabled"
+
+    /// Whether sandboxed agents are offered the `linux_container` tool (defaults to `true` when unset;
+    /// an explicit stored `false` still wins). Only meaningful while the container service is on.
+    public static var agentContainersEnabled: Bool {
+        serviceEnabled && (defaults.object(forKey: agentContainersEnabledKey) as? Bool ?? true)
+    }
+}
+
+/// Which guest a *general* (OS-agnostic) computer-use task should default to when both the Linux and
+/// macOS VM services are available. Mac-only work (driving Xcode, a macOS/iOS app) always uses the
+/// macOS VM regardless; this only settles the tie for tasks that could run on either desktop. Linux
+/// is the default because a Linux guest is lighter and boots faster (docs/LINUX_VM.md). Surfaced in
+/// Settings ▸ Virtual Machines and fed into the agent's build guidance so it reaches for the right VM.
+public enum ComputerUseVMType: String, CaseIterable, Sendable, Codable {
+    case linux
+    case macOS
+
+    /// Human label for the settings picker and prompt guidance.
+    public var label: String {
+        switch self {
+        case .linux: return "Linux"
+        case .macOS: return "macOS"
+        }
+    }
 }
 
 /// App-wide settings for the **macOS-guest VM** service (Apple `Virtualization` framework) — the
@@ -529,23 +561,29 @@ public enum MacVMSettings {
     public static let serviceEnabledKey = "nucleic.macvm.serviceEnabled"
 
     /// When on, sandboxed sessions expose `mac_vm_exec` (their own isolated macOS VM) by default.
-    /// Only meaningful while the macOS-VM service (above) is on. Off by default.
+    /// Only meaningful while the macOS-VM service (above) is on. On by default.
     public static let exposeByDefaultKey = "nucleic.macvm.exposeByDefault"
 
     /// When on, sandboxed sessions also expose `mac_vm_computer` — GUI computer-use (screenshots +
     /// mouse/keyboard) driving the VM as a Mac dev simulator. A SEPARATE opt-in from `exposeByDefault`.
     /// Capture + input run **host-side** through the guest's virtual display + virtual HID
-    /// (docs/MACOS_VM.md §12), so no in-guest permissions and no SIP are required. Off by default;
+    /// (docs/MACOS_VM.md §12), so no in-guest permissions and no SIP are required. On by default;
     /// only meaningful while the service is on.
     public static let computerUseByDefaultKey = "nucleic.macvm.computerUseByDefault"
 
     /// When on, the base image ALSO installs the optional in-guest **semantic AX agent**
-    /// (`NucleicVMAgent`): Accessibility-based control (act on a UI element by identity) and the only
-    /// channel that works on a macOS 26 guest where the framebuffer bug blanks app-window pixels. It
-    /// needs the guest's TCC grants — hence the one-time **SIP** step (docs/MACOS_VM.md §12.5). OFF by
-    /// default: the DEFAULT computer-use path is host-side virtual IO, which needs neither the agent
-    /// nor SIP. Only meaningful while the service is on.
+    /// (`NucleicVMAgent`): Accessibility-based control (act on a UI element by identity rather than
+    /// screen coordinates). It needs the guest's TCC grants, which are written automatically during the
+    /// base build (docs/MACOS_VM.md §12.5). OFF by default: the DEFAULT computer-use path is host-side
+    /// virtual IO, which needs neither the agent nor those grants. Only meaningful while the service is on.
     public static let axAgentEnabledKey = "nucleic.macvm.axAgentEnabled"
+
+    /// Advanced/diagnostic: when on, the guest-screen **monitor** is opened automatically for every
+    /// per-session macOS VM the instant it boots — no matter what launched it (`mac_vm_exec`,
+    /// `mac_vm_computer`, or provisioning). Normally the monitor is opened on demand (the Control
+    /// panel's "Observe"); this forces it always-on, which is handy for Nucleic developers or anyone
+    /// diagnosing a VM that won't behave. OFF by default. Only meaningful while the service is on.
+    public static let alwaysOpenGuestDisplayKey = "nucleic.macvm.alwaysOpenGuestDisplay"
 
     /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
     /// and present, the engine clones it directly and skips the install+provision path entirely. Empty
@@ -555,11 +593,11 @@ public enum MacVMSettings {
 
     /// Optional path to a local macOS restore `.ipsw`. Empty → the engine fetches
     /// `VZMacOSRestoreImage.latestSupported` over the network (~14 GB) the first time it builds a base.
-    /// The `.ipsw` you supply pins the guest macOS version (e.g. a macOS 26 or 27 restore image).
+    /// The `.ipsw` you supply pins the guest macOS version (e.g. a macOS 27 restore image).
     public static let restoreImagePathKey = "nucleic.macvm.restoreImagePath"
 
     /// Optional **remote** `.ipsw` URL to pin a specific guest macOS version without pre-downloading it
-    /// by hand — e.g. a macOS 27 (or 26, or 15) UniversalMac restore image. The engine downloads it,
+    /// by hand — e.g. a macOS 27 UniversalMac restore image. The engine downloads it,
     /// caches it keyed by filename (so switching versions doesn't collide), and installs from it.
     /// Takes precedence over `latestSupported` but not over an explicit local `restoreImagePath`. Empty
     /// → use `latestSupported` (the newest the host can run; see docs/MACOS_VM.md §guest versions).
@@ -595,20 +633,30 @@ public enum MacVMSettings {
     public static var serviceEnabled: Bool { defaults.bool(forKey: serviceEnabledKey) }
 
     /// Whether sandboxed sessions expose `mac_vm_exec` by default (only while the service is on).
+    /// Defaults to `true` when unset; an explicit stored `false` still wins (`object(forKey:)`
+    /// distinguishes "unset" from a stored `false`, which `bool(forKey:)` cannot).
     public static var exposeByDefault: Bool {
-        serviceEnabled && defaults.bool(forKey: exposeByDefaultKey)
+        serviceEnabled && (defaults.object(forKey: exposeByDefaultKey) as? Bool ?? true)
     }
 
     /// Whether sandboxed sessions expose `mac_vm_computer` (GUI computer-use) by default (only while
     /// the service is on). Host-side virtual IO, so any installed base can serve it — no provisioning.
+    /// Defaults to `true` when unset; an explicit stored `false` still wins.
     public static var computerUseByDefault: Bool {
-        serviceEnabled && defaults.bool(forKey: computerUseByDefaultKey)
+        serviceEnabled && (defaults.object(forKey: computerUseByDefaultKey) as? Bool ?? true)
     }
 
-    /// Whether the base image installs the optional in-guest semantic AX agent (the SIP-gated add-on;
-    /// see ``axAgentEnabledKey``). Only meaningful while the service is on.
+    /// Whether the base image installs the optional in-guest semantic AX agent (the by-identity
+    /// control add-on; see ``axAgentEnabledKey``). Builds on virtual computer use, so it requires
+    /// both the service and ``computerUseByDefault`` to be on.
     public static var axAgentEnabled: Bool {
-        serviceEnabled && defaults.bool(forKey: axAgentEnabledKey)
+        computerUseByDefault && defaults.bool(forKey: axAgentEnabledKey)
+    }
+
+    /// Whether the guest-screen monitor should auto-open for every session VM as it boots (see
+    /// ``alwaysOpenGuestDisplayKey``). Only meaningful while the service is on.
+    public static var alwaysOpenGuestDisplay: Bool {
+        serviceEnabled && defaults.bool(forKey: alwaysOpenGuestDisplayKey)
     }
 
     /// Configured prebuilt-base path, or `nil`/empty when unset.
@@ -654,6 +702,27 @@ public enum MacVMSettings {
         return v.isEmpty ? nil : v
     }
 
+    /// Absolute host paths to user-provided `.app` bundles to bake into the base image's
+    /// `/Applications`. Chosen in Settings ("Base image" → "Included apps", drag-drop or browse) and
+    /// applied during the base build/re-provision: the engine stages each into the provisioning share
+    /// and the guest provisioner copies them into `/Applications` (docs/MACOS_VM.md §4.4). Stored as a
+    /// plain `[String]` (UserDefaults persists string arrays natively).
+    public static let bundledAppPathsKey = "nucleic.macvm.bundledAppPaths"
+
+    /// Configured `.app` bundle paths to include in the base, filtered to those that still exist on
+    /// disk and end in `.app` (a bundle the user moved/deleted since selecting it is silently dropped).
+    public static var bundledAppPaths: [String] {
+        let fm = FileManager.default
+        return (defaults.stringArray(forKey: bundledAppPathsKey) ?? []).filter { path in
+            path.hasSuffix(".app") && fm.fileExists(atPath: path)
+        }
+    }
+
+    /// Persist the list of `.app` bundle paths to include in the base image (see ``bundledAppPaths``).
+    public static func setBundledAppPaths(_ paths: [String]) {
+        defaults.set(paths, forKey: bundledAppPathsKey)
+    }
+
     private static func resource(_ key: String, default fallback: Int) -> Int {
         let v = defaults.integer(forKey: key)
         return v > 0 ? v : fallback
@@ -664,6 +733,92 @@ public enum MacVMSettings {
     public static var baseDiskGiB: Int { resource(baseDiskGiBKey, default: defaultBaseDiskGiB) }
     public static var maxConcurrentVMs: Int {
         resource(maxConcurrentVMsKey, default: defaultMaxConcurrentVMs)
+    }
+
+    // MARK: - Linux guests
+
+    /// Master switch for the **Linux** VM service — the sibling of ``serviceEnabledKey``. Off by
+    /// default: a Linux guest is a separate, heavy opt-in (its own multi-GB base build). When off, no
+    /// Linux VM is booted and the Linux base build is unavailable, regardless of per-session settings.
+    public static let linuxServiceEnabledKey = "nucleic.linuxvm.serviceEnabled"
+    /// When on, sandboxed sessions expose exec against their own isolated **Linux** VM by default (only
+    /// while the Linux service is on). On by default.
+    public static let linuxExposeByDefaultKey = "nucleic.linuxvm.exposeByDefault"
+    /// When on, sandboxed Linux-VM sessions also expose computer-use (host-side virtio-gpu capture +
+    /// USB HID). On by default; only meaningful while the Linux service is on.
+    public static let linuxComputerUseByDefaultKey = "nucleic.linuxvm.computerUseByDefault"
+
+    /// URLs for the Linux boot artifacts. The kernel is an arm64 `Image`; if the source is a gzip
+    /// `vmlinuz` (Ubuntu ships these), the engine gunzips it host-side before boot. Empty → the pinned
+    /// Ubuntu arm64 defaults below, so a Linux base builds with zero configuration.
+    public static let linuxKernelURLKey = "nucleic.linuxvm.kernelURL"
+    public static let linuxInitrdURLKey = "nucleic.linuxvm.initrdURL"
+    public static let linuxRootfsURLKey = "nucleic.linuxvm.rootfsURL"
+    /// Optional path to a **prebuilt** Linux base bundle (kernel + initrd + provisioned rootfs). When
+    /// set and complete, the engine clones it directly and skips the download+build path.
+    public static let linuxBasePrebuiltPathKey = "nucleic.linuxvm.basePrebuiltPath"
+
+    /// Pinned Ubuntu arm64 defaults (**26.04 LTS "resolute"**). Cloud-image kernel + initrd
+    /// (self-consistent with the rootfs's kernel modules) and the cloud root filesystem tarball. The
+    /// latest LTS: long support window, and it ships **GNOME 50 / Mutter** on Wayland — the compositor
+    /// the semantic (accessibility) agent targets (docs/LINUX_VM_SEMANTIC_AGENT.md §3, §Phase 3). A
+    /// GNOME bump is a deliberate, scoped port.
+    ///
+    /// Kernel note: modern Ubuntu arm64 `vmlinuz` is an **EFI-zboot** self-decompressing PE (zstd
+    /// payload), which `VZLinuxBootLoader` cannot boot — it needs a raw arm64 `Image`. The artifact
+    /// pipeline unwraps zboot host-side (``MacVMEngine.prepareBootableKernel``). To skip that (e.g. to
+    /// avoid the host `zstd` dependency), override ``linuxKernelURLKey`` with a **pre-unwrapped** raw
+    /// Image — see `scripts/publish-linux-vm-kernel.sh` for producing/publishing one.
+    public static let defaultLinuxKernelURL =
+        "https://cloud-images.ubuntu.com/releases/resolute/release/unpacked/"
+        + "ubuntu-26.04-server-cloudimg-arm64-vmlinuz-generic"
+    public static let defaultLinuxInitrdURL =
+        "https://cloud-images.ubuntu.com/releases/resolute/release/unpacked/"
+        + "ubuntu-26.04-server-cloudimg-arm64-initrd-generic"
+    public static let defaultLinuxRootfsURL =
+        "https://cloud-images.ubuntu.com/releases/resolute/release/"
+        + "ubuntu-26.04-server-cloudimg-arm64-root.tar.xz"
+
+    /// Whether the Linux-VM service is enabled app-wide.
+    public static var linuxServiceEnabled: Bool { defaults.bool(forKey: linuxServiceEnabledKey) }
+
+    /// Whether sandboxed sessions expose a Linux VM by default (only while the Linux service is on).
+    public static var linuxExposeByDefault: Bool {
+        linuxServiceEnabled && (defaults.object(forKey: linuxExposeByDefaultKey) as? Bool ?? true)
+    }
+
+    /// Whether sandboxed Linux-VM sessions expose computer-use by default (only while on).
+    public static var linuxComputerUseByDefault: Bool {
+        linuxServiceEnabled && (defaults.object(forKey: linuxComputerUseByDefaultKey) as? Bool ?? true)
+    }
+
+    private static func linuxURL(_ key: String, default fallback: String) -> String {
+        let v = (defaults.string(forKey: key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? fallback : v
+    }
+
+    public static var linuxKernelURL: String { linuxURL(linuxKernelURLKey, default: defaultLinuxKernelURL) }
+    public static var linuxInitrdURL: String { linuxURL(linuxInitrdURLKey, default: defaultLinuxInitrdURL) }
+    public static var linuxRootfsURL: String { linuxURL(linuxRootfsURLKey, default: defaultLinuxRootfsURL) }
+
+    /// Configured prebuilt Linux base path, or `nil`/empty when unset.
+    public static var linuxBasePrebuiltPath: String? {
+        let v = (defaults.string(forKey: linuxBasePrebuiltPathKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
+    // MARK: - Default computer-use guest
+
+    /// Which guest a *general* computer-use task defaults to (``ComputerUseVMType``). Only settles the
+    /// tie for OS-agnostic desktop work — Mac-only computer use always uses the macOS VM. Empty/invalid
+    /// → Linux (the lighter, faster-booting default).
+    public static let defaultComputerUseVMTypeKey = "nucleic.vm.defaultComputerUseType"
+
+    /// The configured default computer-use guest, or ``ComputerUseVMType/linux`` when unset/invalid.
+    public static var defaultComputerUseVMType: ComputerUseVMType {
+        ComputerUseVMType(rawValue: defaults.string(forKey: defaultComputerUseVMTypeKey) ?? "")
+            ?? .linux
     }
 }
 

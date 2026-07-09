@@ -19,9 +19,11 @@ public actor ConflictCoordinator {
 
     /// Forward a candidate task to the arbiter for detection + (if needed) the user
     /// prompt. Returns `.noConflict` when nothing is attached.
-    public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ArbitrationOutcome {
+    public func arbitrate(
+        sessionID: SessionID, task: String, files: [String], toolUseID: String? = nil
+    ) async -> ArbitrationOutcome {
         guard let arbiter else { return ArbitrationOutcome(.noConflict) }
-        return await arbiter.arbitrate(sessionID: sessionID, task: task, files: files)
+        return await arbiter.arbitrate(sessionID: sessionID, task: task, files: files, toolUseID: toolUseID)
     }
 
     /// Forward a git op the interceptor shim observed to the arbiter. Best-effort: dropped when

@@ -522,7 +522,8 @@ public actor CodexAppServerBackend: AgentBackend {
             let paths = fileChangePathsByItem[itemId], !paths.isEmpty
         {
             let outcome = await conflictCoordinator.arbitrate(
-                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: paths)
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: paths,
+                toolUseID: itemId)
             switch outcome.resolution {
             case .deferred, .cancelled:
                 try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: nil)))

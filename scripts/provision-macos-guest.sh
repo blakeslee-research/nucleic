@@ -43,6 +43,10 @@ AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 # script or into the agent home; else the shared workspace (virtiofs) if the host staged it there.
 PUBKEY_ARG="${1:-}"
 SHARED_WORKSPACE="/Volumes/My Shared Files/workspace"
+# The host-provisioning share (STATUS/STARTED/provision.log live here). Used to signal the host — e.g.
+# to auto-confirm the Command Line Tools install-on-demand dialog via HID (see Phase 3). Only present
+# during a host-driven base build; harmless when absent.
+PROVISION_SHARE="/Volumes/My Shared Files/nucleic-provision"
 
 echo "▸ Provisioning this macOS guest as Nucleic's golden base (user: $AGENT_USER, home: $AGENT_HOME)"
 
@@ -55,95 +59,123 @@ if ! /usr/bin/dscl . -read "/Users/$AGENT_USER" >/dev/null 2>&1; then
   echo "✗ account '$AGENT_USER' does not exist. Create it in Setup Assistant first (short name: $AGENT_USER)." >&2
   exit 1
 fi
-# We sudo repeatedly; prompt once up front so the rest flows.
-echo "▸ This uses sudo for system settings — you may be prompted for the $AGENT_USER password."
-sudo -v
-
-# ── Phase 1: enable Remote Login (sshd) ──────────────────────────────────────────────────────────
-# Nucleic reaches the guest over SSH; without this the base is unreachable. On recent macOS,
-# `systemsetup -setremotelogin on` may require the caller (Terminal) to have Full Disk Access and can
-# prompt interactively — if it fails, enable it by hand in System Settings ▸ General ▸ Sharing.
-echo "▸ [1/8] Enabling Remote Login (sshd) …"
-if sudo systemsetup -setremotelogin on 2>/dev/null; then
-  echo "  ✓ Remote Login on."
+# We sudo repeatedly. Under a host-driven base build the bootstrap has already primed passwordless
+# sudo (a NOPASSWD sudoers drop-in), so `sudo -v` returns without a prompt; a hands-on run may be
+# asked for the password once here.
+if sudo -n true 2>/dev/null; then
+  echo "▸ sudo is already primed (passwordless) — continuing without a prompt."
 else
-  echo "  ⚠ Could not toggle Remote Login via systemsetup (needs Full Disk Access for Terminal, or a"
-  echo "    GUI prompt). Enable it manually: System Settings ▸ General ▸ Sharing ▸ Remote Login." >&2
+  echo "▸ This uses sudo for system settings — you may be asked for the $AGENT_USER password once."
+  sudo -v
 fi
 
-# ── Phase 2: authorize Nucleic's host public key ─────────────────────────────────────────────────
-echo "▸ [2/8] Installing Nucleic's host public key into $AGENT_HOME/.ssh/authorized_keys …"
-PUBKEY_SRC=""
-if [ -n "$PUBKEY_ARG" ] && [ -f "$PUBKEY_ARG" ]; then
-  PUBKEY_SRC="$PUBKEY_ARG"
+# ── Phases 1–2: legacy SSH access (OFF by default — the control plane is vsock) ───────────────────
+# Nucleic reaches the guest entirely over vsock now (exec + computer-use via the native in-guest
+# agent installed in Phase 7d); Remote Login and an authorized SSH key are no longer part of the
+# control plane and are NOT enabled. Set NUCLEIC_PROVISION_ENABLE_SSH=1 to opt back into the old
+# SSH-over-NAT surface (e.g. for manual debugging) — then a public key may be passed as $1.
+if [ "${NUCLEIC_PROVISION_ENABLE_SSH:-0}" = "1" ]; then
+  echo "▸ [1/8] Enabling Remote Login (sshd) [opt-in] …"
+  if sudo systemsetup -setremotelogin on 2>/dev/null; then
+    echo "  ✓ Remote Login on."
+  else
+    echo "  ⚠ Could not toggle Remote Login via systemsetup (needs Full Disk Access for Terminal)." >&2
+  fi
+
+  echo "▸ [2/8] Installing Nucleic's host public key into $AGENT_HOME/.ssh/authorized_keys …"
+  PUBKEY_SRC=""
+  if [ -n "$PUBKEY_ARG" ] && [ -f "$PUBKEY_ARG" ]; then
+    PUBKEY_SRC="$PUBKEY_ARG"
+  else
+    for cand in \
+      "$(cd "$(dirname "$0")" && pwd)/id_ed25519.pub" \
+      "$AGENT_HOME/id_ed25519.pub" \
+      "$SHARED_WORKSPACE/id_ed25519.pub"; do
+      [ -f "$cand" ] && { PUBKEY_SRC="$cand"; break; }
+    done
+  fi
+  if [ -n "$PUBKEY_SRC" ] && grep -Eq '^(ssh-ed25519|ssh-rsa|ecdsa-|sk-) ' "$PUBKEY_SRC"; then
+    SSH_DIR="$AGENT_HOME/.ssh"; AUTH_KEYS="$SSH_DIR/authorized_keys"
+    mkdir -p "$SSH_DIR"; touch "$AUTH_KEYS"
+    KEY_LINE="$(tr -d '\r' < "$PUBKEY_SRC")"
+    grep -qxF "$KEY_LINE" "$AUTH_KEYS" || printf '%s\n' "$KEY_LINE" >> "$AUTH_KEYS"
+    chmod 700 "$SSH_DIR"; chmod 600 "$AUTH_KEYS"; sudo chown -R "$AGENT_USER":staff "$SSH_DIR"
+    echo "  ✓ key authorized."
+  else
+    echo "  ⚠ NUCLEIC_PROVISION_ENABLE_SSH=1 but no valid public key found — skipping key authorization." >&2
+  fi
 else
-  # Look in a few obvious places the operator may have staged the key.
-  for cand in \
-    "$(cd "$(dirname "$0")" && pwd)/id_ed25519.pub" \
-    "$(cd "$(dirname "$0")" && pwd)/nucleic-id_ed25519.pub" \
-    "$AGENT_HOME/id_ed25519.pub" \
-    "$AGENT_HOME/nucleic-id_ed25519.pub" \
-    "$SHARED_WORKSPACE/id_ed25519.pub"; do
-    [ -f "$cand" ] && { PUBKEY_SRC="$cand"; break; }
-  done
+  echo "▸ [1–2/8] Skipping Remote Login + SSH key (vsock-only base; set NUCLEIC_PROVISION_ENABLE_SSH=1 to opt in)."
 fi
-
-if [ -z "$PUBKEY_SRC" ]; then
-  echo "✗ No Nucleic public key found. Pass it as the first argument, e.g." >&2
-  echo "    ./provision-macos-guest.sh /path/to/id_ed25519.pub" >&2
-  echo "  The host prints its path (…/Nucleic/macvms/ssh/id_ed25519.pub) in build-macos-base.sh." >&2
-  exit 1
-fi
-
-# Basic shape check so we don't authorize garbage.
-if ! grep -Eq '^(ssh-ed25519|ssh-rsa|ecdsa-|sk-) ' "$PUBKEY_SRC"; then
-  echo "✗ $PUBKEY_SRC doesn't look like an OpenSSH public key." >&2
-  exit 1
-fi
-
-SSH_DIR="$AGENT_HOME/.ssh"
-AUTH_KEYS="$SSH_DIR/authorized_keys"
-mkdir -p "$SSH_DIR"
-touch "$AUTH_KEYS"
-# Idempotent: only append if this exact key isn't already authorized.
-KEY_LINE="$(tr -d '\r' < "$PUBKEY_SRC")"
-if grep -qxF "$KEY_LINE" "$AUTH_KEYS"; then
-  echo "  ✓ key already authorized."
-else
-  printf '%s\n' "$KEY_LINE" >> "$AUTH_KEYS"
-  echo "  ✓ key appended."
-fi
-# Ownership + perms sshd insists on (StrictModes): 700 dir, 600 file, owned by agent.
-chmod 700 "$SSH_DIR"
-chmod 600 "$AUTH_KEYS"
-sudo chown -R "$AGENT_USER":staff "$SSH_DIR"
 
 # ── Phase 3: Xcode Command Line Tools (the minimum toolchain) ────────────────────────────────────
 # The CLT give us clang, git, and (crucially) `xcodebuild`/`xcrun`/`simctl`. FULL Xcode + iOS
 # simulators are a separate, larger, Apple-ID-gated download — automated below via `xcodes` but left
 # for the operator to trigger, since it needs credentials.
 echo "▸ [3/8] Installing the Xcode Command Line Tools …"
-if xcode-select -p >/dev/null 2>&1; then
+# CLT are "present" only when the developer dir is set AND clang is actually resolvable. `xcode-select
+# -p` alone can succeed against a half-registered dir, so check `xcrun --find clang` too.
+clt_present() { /usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/xcrun --find clang >/dev/null 2>&1; }
+# macOS ships no `timeout(1)`, and `softwareupdate -l` routinely WEDGES at "Finding available software"
+# on beta / VM guests. Bound any command with perl's alarm (perl is always present) so one hung network
+# call can't stall the whole build. `alarm` survives the exec, so the wrapped process is killed on time.
+run_timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+
+if clt_present; then
   echo "  ✓ CLT already installed at $(xcode-select -p)."
 else
-  # `xcode-select --install` shows a GUI installer; `softwareupdate` can do it headless on newer OSes.
-  # Use the softwareupdate "label" trick so this can complete without a click when possible.
-  touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress 2>/dev/null || true
-  CLT_LABEL="$(softwareupdate -l 2>/dev/null \
-    | grep -E 'Command Line Tools' | tail -1 | sed -E 's/^[* ]*Label: //')" || true
-  if [ -n "${CLT_LABEL:-}" ]; then
-    echo "  installing via softwareupdate: $CLT_LABEL"
-    sudo softwareupdate -i "$CLT_LABEL" --verbose || xcode-select --install || true
-  else
-    echo "  triggering the GUI CLT installer (complete it in the VM window if it appears) …"
-    xcode-select --install || true
-  fi
-  rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress 2>/dev/null || true
-fi
+  # Install HEADLESSLY via softwareupdate — never a bare `xcode-select --install`, which pops a GUI
+  # dialog that would block this unattended build. The on-demand trigger file makes the CLT package
+  # appear in `softwareupdate -l`; it MUST exist *before* we query.
+  TRIGGER=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+  sudo touch "$TRIGGER" 2>/dev/null || touch "$TRIGGER" 2>/dev/null || true
 
-# Accept license + run first-launch for whatever developer tools are selected. Harmless if CLT-only.
-sudo xcodebuild -runFirstLaunch 2>/dev/null || true
-sudo xcodebuild -license accept 2>/dev/null || true
+  # Find the CLT label — each query bounded so a wedged softwareupdate can't hang us. Match the
+  # "* Label: Command Line Tools …" line specifically (NOT the "Title:" line), newest version last.
+  CLT_LABEL=""
+  for attempt in 1 2 3; do
+    CLT_LABEL="$(run_timeout 180 softwareupdate -l 2>/dev/null \
+      | grep -E 'Label:.*Command Line Tools' \
+      | sed -E 's/^.*Label: *//' | sort -V | tail -1)"
+    [ -n "$CLT_LABEL" ] && break
+    echo "  (softwareupdate hasn't listed the CLT package yet — attempt $attempt) …"
+  done
+
+  if [ -n "$CLT_LABEL" ]; then
+    echo "  installing via softwareupdate: $CLT_LABEL"
+    run_timeout 1800 sudo softwareupdate -i "$CLT_LABEL" --verbose || true
+  else
+    # softwareupdate can't enumerate the CLT (the norm on betas — it's not in the SU catalog), so the
+    # on-demand dialog is the only installer. Signal the host to auto-confirm that dialog via HID
+    # (it presses Return → the default "Install"), then trigger it. The host stops when we clear the
+    # sentinel below (once the CLT are present).
+    echo "  ⚠ softwareupdate couldn't enumerate the CLT; using the on-demand installer (host confirms"
+    echo "    its dialog automatically) …" >&2
+    : > "$PROVISION_SHARE/CLT_PROMPT" 2>/dev/null || true
+    sudo xcode-select --install >/dev/null 2>&1 || xcode-select --install >/dev/null 2>&1 || true
+  fi
+  sudo rm -f "$TRIGGER" 2>/dev/null || rm -f "$TRIGGER" 2>/dev/null || true
+
+  # Block (bounded, ≤20 min) until the tools actually land, BEFORE anything invokes xcodebuild/xcrun —
+  # calling those while the CLT are absent is what pops the "command line developer tools" GUI prompt.
+  for i in $(seq 1 80); do
+    clt_present && { echo "  ✓ CLT installed at $(xcode-select -p)."; break; }
+    sleep 15
+  done
+  # Tell the host to stop confirming the (now-handled) CLT dialog.
+  rm -f "$PROVISION_SHARE/CLT_PROMPT" 2>/dev/null || true
+fi
+clt_present || echo "  ⚠ CLT still absent after Phase 3 — downstream steps that need them are guarded/skipped." >&2
+
+# Accept license + run first-launch ONLY once the CLT are present — invoking `xcodebuild` without them
+# triggers the interactive "install the command line developer tools" dialog that stalls the build.
+# (With CLT-only and no full Xcode these just no-op on stderr, which we swallow.)
+if clt_present; then
+  sudo xcodebuild -runFirstLaunch 2>/dev/null || true
+  sudo xcodebuild -license accept 2>/dev/null || true
+else
+  echo "  ⚠ CLT still not present after waiting — skipping xcodebuild first-launch to avoid a GUI prompt." >&2
+fi
 
 # ── Phase 4: Homebrew + dev tools ────────────────────────────────────────────────────────────────
 echo "▸ [4/8] Installing Homebrew + dev tools …"
@@ -164,8 +196,16 @@ eval "$("$BREW" shellenv)"
 echo "  installing packages via brew …"
 # node → node/npm/npx; python → python3/pip3; git + common CLI dev tools. `brew install` is idempotent.
 "$BREW" install node python git jq ripgrep coreutils || true
-# Tooling for the FULL Xcode path (documented below): `xcodes` + `aria2` for fast, resumable downloads.
-"$BREW" install xcodesorg/made/xcodes aria2 2>/dev/null || "$BREW" install xcodes aria2 || true
+# OPTIONAL tooling for the FULL Xcode path (documented below): `xcodes` + `aria2` for fast, resumable
+# downloads. Purely best-effort — `xcodes` has no prebuilt bottle on beta macOS, so Homebrew would try
+# to build it from source and fail (harmless `make` error); we don't need it for the base to work.
+# Keep it fully quiet so a build-from-source failure never looks like a provisioning error.
+if "$BREW" install --quiet aria2 xcodesorg/made/xcodes >/dev/null 2>&1; then
+  echo "  ✓ installed xcodes + aria2 (optional full-Xcode helpers)."
+else
+  echo "  (skipped xcodes — optional, only for the manual full-Xcode install; no beta bottle. aria2 …)"
+  "$BREW" install --quiet aria2 >/dev/null 2>&1 || true
+fi
 
 cat <<'EOF'
   ── FULL Xcode + iOS simulators (optional, needs an Apple ID) ─────────────────────────────────
@@ -490,6 +530,31 @@ echo "    • agent is auto-logged-in:    an Aqua/desktop session is active (not
 echo "    • native agent alive (7d):    cat /tmp/nucleic-vmagent.log — should show 'starting on"
 echo "                                  vsock port 2035' and readiness true×3 (if the app was staged)"
 echo "  ──────────────────────────────────────────────────────────────────────────────────────────────"
+
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# ── Phase 7½: user-provided apps → /Applications ────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# Nucleic stages any .app bundles the operator picked in Settings ("Base image" → "Included apps")
+# into a `user-apps/` subdir of the provisioning share; bake each into the base's /Applications so
+# every session clone has them. Best effort + idempotent: no share/subdir (a hands-on run) or a bad
+# bundle just logs and moves on. Quarantine is stripped so the copied apps launch without Gatekeeper
+# prompting inside the (disposable, NAT-isolated) guest.
+USER_APPS_DIR="$PROVISION_SHARE/user-apps"
+if [ -d "$USER_APPS_DIR" ]; then
+  echo "▸ Installing user-provided apps into /Applications …"
+  shopt -s nullglob
+  for app in "$USER_APPS_DIR"/*.app; do
+    name="$(basename "$app")"
+    dest="/Applications/$name"
+    if sudo rm -rf "$dest" && sudo cp -R "$app" "$dest"; then
+      sudo xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+      echo "  ✓ installed $dest"
+    else
+      echo "  ⚠ failed to install $name — skipping." >&2
+    fi
+  done
+  shopt -u nullglob
+fi
 
 echo ""
 echo "────────────────────────────────────────────────────────────────────────────────────────────────"

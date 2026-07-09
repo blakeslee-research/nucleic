@@ -42,6 +42,12 @@ public actor MacVMManager {
         "nucleic-mac-\(session.short.lowercased())\(ContainerManager.channelSuffix)"
     }
 
+    /// Stable **Linux**-VM name for a session — the `nucleic-lin-<short>` sibling of ``vmName(for:)``.
+    /// A distinct prefix so a session's Linux and macOS clones never collide on the shared clone store.
+    public nonisolated static func linuxVMName(for session: SessionID) -> String {
+        "nucleic-lin-\(session.short.lowercased())\(ContainerManager.channelSuffix)"
+    }
+
     /// Ensure the session's macOS VM is up and return its name plus SSH-reachable IP. Marks a turn as
     /// in-flight; pair with ``finished(name:)``. The concurrent-guest ceiling is enforced *inside* the
     /// engine (atomically, on the actor that owns the live registry), which throws
@@ -90,6 +96,22 @@ public actor MacVMManager {
             scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
     }
 
+    /// Copy `.app` bundles into a running guest's `/Applications` over vsock (forwards to the engine;
+    /// no lifecycle effect) — pushing Settings' "Included apps" into a live clone without a base
+    /// rebuild. Returns the bundle names that landed.
+    @discardableResult
+    public func installApps(name: String, appPaths: [String]) async throws -> [String] {
+        try await engine.installApps(name: name, appPaths: appPaths)
+    }
+
+    /// Inject `.app` bundles into the golden base image without a full rebuild: the engine briefly boots
+    /// the base, copies the apps into `/Applications`, and powers it off (forwards to the engine).
+    /// Returns the bundle names that landed; new session clones include them afterward.
+    @discardableResult
+    public func installAppsIntoBase(appPaths: [String]) async throws -> [String] {
+        try await engine.installAppsIntoBase(appPaths: appPaths)
+    }
+
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
     public func finished(name: String) { finishBookkeeping(name) }
 
@@ -103,13 +125,17 @@ public actor MacVMManager {
     /// removed, else `nil` (including when no such VM existed).
     @discardableResult
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? {
-        let name = Self.vmName(for: session)
-        if waitForActive { await waitUntilIdle(name) }
-        cancelIdleTimer(name)
-        active[name] = nil
-        idleTimeouts[name] = nil
-        let removed = await engine.remove(name: name)
-        return removed ? nil : name
+        // A session may have booted a macOS VM, a Linux VM, or neither — tear down both clone names.
+        var failed: String?
+        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+            if waitForActive { await waitUntilIdle(name) }
+            cancelIdleTimer(name)
+            active[name] = nil
+            idleTimeouts[name] = nil
+            let removed = await engine.remove(name: name)
+            if !removed, await engine.vmExists(name) { failed = name }
+        }
+        return failed
     }
 
     /// Restart the session's VM in place (reclaims host RAM). Skips if a turn is in flight.
@@ -118,6 +144,13 @@ public actor MacVMManager {
         guard (active[name] ?? 0) == 0 else { return }
         cancelIdleTimer(name)
         await engine.restart(name: name)
+    }
+
+    /// Whether the named VM is already booted and ready (forwards to the engine; no lifecycle effect).
+    /// Lets a caller tell a cold boot — which can take a couple of minutes for a fresh clone — from a
+    /// quick reuse before calling ``ensureRunning(_:)``, e.g. to narrate the wait into the transcript.
+    public func isRunning(name: String) async -> Bool {
+        await engine.isRunning(name)
     }
 
     /// The macOS VMs currently running this process, for the settings panel.
@@ -129,6 +162,13 @@ public actor MacVMManager {
     /// it isn't running / can't be captured. No lifecycle effect (doesn't boot or keep the VM alive).
     public func captureScreen(name: String) async -> String? {
         await engine.captureScreen(name: name)
+    }
+
+    /// Best-effort CPU/RAM sample of the named running VM for the Control panel's resource meters, or
+    /// `nil` when it isn't running. No lifecycle effect. Probes the guest over SSH, so callers should
+    /// refresh it off their critical path (see `AppStore.refreshMacVMUsageInBackground`).
+    public func sampleResourceUsage(name: String) async -> MacVMResourceSample? {
+        await engine.sampleResourceUsage(name: name)
     }
 
     /// The one-time base-image build progress (download/install/provision), for the settings panel.
@@ -176,10 +216,49 @@ public actor MacVMManager {
         try await engine.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
     }
 
+    /// Delete the built base image so the next ``buildBaseImage`` reinstalls macOS from scratch.
+    /// `includingRestoreImages` also clears the cached `.ipsw` (forces a fresh download). Throws while
+    /// the base is busy (building / Recovery).
+    public func deleteBaseImage(includingRestoreImages: Bool) async throws {
+        try await engine.deleteBaseImage(includingRestoreImages: includingRestoreImages)
+    }
+
+    // MARK: - Linux base image
+
+    /// Kick off (or no-op if already built) the golden **Linux** base image build (download kernel +
+    /// rootfs, assemble in-guest, provision the desktop + toolchain). Long-running; progress is polled
+    /// via ``baseProgress()`` (shared with the macOS build — only one base builds at a time).
+    public func buildLinuxBaseImage() async throws {
+        try await engine.buildLinuxBaseImage()
+    }
+
+    /// The Linux base image's provisioning status (installed / desktop+toolchain provisioned).
+    public func linuxBaseStatus() async -> MacVMBaseStatus {
+        await engine.currentLinuxBaseStatus()
+    }
+
+    /// Delete the built Linux base so the next ``buildLinuxBaseImage`` rebuilds from scratch.
+    public func deleteLinuxBaseImage() async throws {
+        try await engine.deleteLinuxBaseImage()
+    }
+
+    /// Show or hide the diagnostic monitor window for the in-flight base build (watch a stuck build).
+    public func setBaseProvisionObserver(visible: Bool) async {
+        await engine.setBaseProvisionObserver(visible: visible)
+    }
+
+    /// Show or hide the **operator-assist viewer** for the named session VM: bring its live, interactive
+    /// guest window on-screen so the user can operate it by hand (`mac_vm_request_operator`), or send it
+    /// back off-screen. No lifecycle effect.
+    public func presentOperatorAssist(name: String, visible: Bool) async {
+        await engine.presentOperatorAssist(name: name, visible: visible)
+    }
+
     /// On launch, reconcile on-disk clone bundles — keep only the active sessions' clones (daemonless,
     /// so this is on-disk GC).
     public func reconcile(activeSessions: [SessionID]) async {
-        let keep = Set(activeSessions.map { Self.vmName(for: $0) })
+        var keep = Set(activeSessions.map { Self.vmName(for: $0) })
+        keep.formUnion(activeSessions.map { Self.linuxVMName(for: $0) })
         await engine.reconcileDisk(keepNames: keep)
     }
 

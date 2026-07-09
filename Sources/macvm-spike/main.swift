@@ -76,6 +76,78 @@ func runRoundTrip(_ engine: MacVMEngine) async throws {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
+// Linux-guest spike (NUCLEIC_LINUXVM=1)
+//
+// Proves the Linux VM path on the SAME MacVMEngine: build the Linux base (kernel + rootfs, assembled
+// in-guest), then clone → boot → exec (`uname -a`) → readiness → computer-use screenshot → teardown.
+//   NUCLEIC_LINUXVM=1 NUCLEIC_LINUXVM_BUILD_BASE=1 .build/.../macvm-spike   # one-time base build
+//   NUCLEIC_LINUXVM=1 .build/.../macvm-spike                               # clone/boot/exec/teardown
+// ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+func buildLinuxBase(_ engine: MacVMEngine) async throws {
+    log("[linux-base] MacVMEngine.buildLinuxBaseImage — download kernel/rootfs + assemble + provision …")
+    try await engine.buildLinuxBaseImage()
+    log("✓ Linux base build complete (desktop + toolchain provisioned).")
+}
+
+func runLinuxRoundTrip(_ engine: MacVMEngine) async throws {
+    // A GUI (computer-use) Linux guest, so the virtio-gpu + USB-HID surface path is exercised too.
+    let spec = MacVMSpec(name: "nucleic-linuxvm-spike", os: .linux, computerUse: true)
+
+    log("[1/3] MacVMEngine.ensureRunning — clone Linux base + boot + wait for the vsock agent …")
+    let (name, ip) = try await engine.ensureRunning(spec)
+    log("      up: name=\(name) ip=\(ip)")
+
+    log("[2/3] MacVMEngine.run — exec a command in the Linux guest over vsock …")
+    // Default proves the stdio round-trip; NUCLEIC_LINUXVM_EXEC overrides it for ad-hoc diagnostics
+    // (e.g. AT-SPI / desktop liveness checks against a fresh clone of the sealed base).
+    let defaultCmd = "uname -a; . /etc/os-release 2>/dev/null; echo linuxvm-stdio-ok $PRETTY_NAME"
+    let command = ProcessInfo.processInfo.environment["NUCLEIC_LINUXVM_EXEC"].flatMap {
+        $0.isEmpty ? nil : $0
+    } ?? defaultCmd
+    let (code, out, err) = try await engine.run(name: name, command: command, workdir: nil)
+    log("      exit=\(code)")
+    log("      stdout=\(out)")
+    if !err.isEmpty { log("      stderr=\(err)") }
+
+    log("[2b/3] MacVMEngine.performComputerAction(screenshot) — capture the Linux desktop …")
+    let (shot, shotSummary) = try await engine.performComputerAction(
+        name: name, action: "screenshot", x: nil, y: nil, text: nil,
+        scrollDirection: nil, scrollAmount: nil, durationMs: nil)
+    if let shot {
+        log("      screenshot ok: \(shot.count) base64 chars — \(shotSummary)")
+    } else {
+        log("      screenshot empty: \(shotSummary)")
+    }
+
+    // Phase 1 (docs/LINUX_VM_SEMANTIC_AGENT.md): drive the AT-SPI semantic agent over vsock 2036.
+    if ProcessInfo.processInfo.environment["NUCLEIC_LINUXVM_AXDUMP"] == "1" {
+        // The a11y agent is a systemd *user* service — it only comes up once the GNOME session has
+        // auto-logged in and the a11y bus is running, which is later than the (multi-user) C agent the
+        // boot gate waits on. Give it a moment.
+        log("[2c/3] waiting ~30s for the GNOME session + a11y agent, then ax_dump …")
+        try? await Task.sleep(nanoseconds: 30_000_000_000)
+        let (_, axSummary) = try await engine.performComputerAction(
+            name: name, action: "ax_dump", x: nil, y: nil, text: nil,
+            scrollDirection: nil, scrollAmount: nil, durationMs: nil)
+        log("      ax_dump →\n\(axSummary.prefix(4000))")
+    }
+
+    log("[3/3] MacVMEngine.remove (teardown) …")
+    _ = await engine.remove(name: name)
+
+    let ok = code == 0 && out.contains("linuxvm-stdio-ok")
+    log("")
+    log("─── LINUX RESULTS ───")
+    log("  clone + boot + vsock exec + stdout (full Linux path) : \(ok ? "PASS ✓" : "FAIL ✗")")
+    if ok {
+        log("✓ LINUX SPIKE PASS — the Linux VM clone-and-run path works end-to-end on this machine.")
+        exit(0)
+    }
+    die("Linux-VM path check failed (see above)")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────────
 // Host-side virtual-IO spike (NUCLEIC_MACVM_SPIKE_HOSTIO=1)
 //
 // Proves the SIP-free computer-use path: capture the guest FRAMEBUFFER host-side via a
@@ -282,6 +354,14 @@ func run() async throws {
     // Uses the app's default storage root, so a base built/provisioned by an earlier run (or the
     // Settings action) is found and reused.
     let engine = MacVMEngine()
+    if ProcessInfo.processInfo.environment["NUCLEIC_LINUXVM"] == "1" {
+        if ProcessInfo.processInfo.environment["NUCLEIC_LINUXVM_BUILD_BASE"] == "1" {
+            try await buildLinuxBase(engine)
+            exit(0)
+        }
+        try await runLinuxRoundTrip(engine)
+        return
+    }
     if ProcessInfo.processInfo.environment["NUCLEIC_MACVM_BUILD_BASE"] == "1" {
         try await buildBase(engine)
         exit(0)

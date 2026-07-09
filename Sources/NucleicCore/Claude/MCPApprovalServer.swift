@@ -222,6 +222,112 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `mac_vm_request_operator` tool call: the agent — while driving the session's macOS VM via
+    /// `mac_vm_computer` — hits a step only a human can clear (a CAPTCHA, a login / 2FA prompt, an
+    /// interactive OS dialog) and asks the *user* to take the wheel. Modeled on `host_exec`: the agent
+    /// must justify the request (`reason`) and say exactly what it needs done (`instructions`). The
+    /// handler suspends (like `host_exec`) until the user finishes operating the VM or declines, then
+    /// returns the outcome. Always gated; never auto-approved.
+    public struct MacVMOperatorCall: Sendable {
+        /// The agent's stated justification for why a human is required (rather than the agent driving
+        /// the VM itself). Required by the schema and enforced at the choke point; surfaced on the
+        /// request card as an *unverified claim*.
+        public let reason: String
+        /// What, concretely, the agent needs the user to do in the VM (e.g. "solve the CAPTCHA in the
+        /// Safari window, then click Continue"). Required; shown to the user in the walkthrough popup.
+        public let instructions: String
+        public init(reason: String = "", instructions: String = "") {
+            self.reason = reason
+            self.instructions = instructions
+        }
+    }
+
+    public enum MacVMOperatorReply: Sendable {
+        case denied(message: String)
+        /// The user finished (or gave up on) the hand-off. `completed` is whether they say they did
+        /// what was asked; `note` is an optional free-text message back to the agent.
+        case resolved(completed: Bool, note: String)
+
+        /// Text-block JSON the agent reads back from the tool result.
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .resolved(let completed, let note):
+                return JSONValue.object([
+                    "completed": .bool(completed), "note": .string(note),
+                ]).canonicalString()
+            }
+        }
+    }
+
+    /// A `linux_container` tool call: the agent manages its OWN throwaway Linux container — the
+    /// lightest rung of isolation below a VM. One tool, multiple `op`s: `create` brings up a fresh
+    /// container from an image (defaulting to the agent's own sandbox image) and returns its `name`;
+    /// `exec` runs a shell `command` inside a named container; `stop`/`remove` tear it down; `list`
+    /// enumerates the containers this session created. The `create`/`exec`/`stop`/`remove` ops are
+    /// approval-gated (like `host_exec`/`mac_vm_exec`); `list` is a read-only query.
+    public struct ContainerToolCall: Sendable {
+        /// One of: `create`, `exec`, `stop`, `remove`, `list`.
+        public let op: String
+        /// The container to act on (required for `exec`/`stop`/`remove`; ignored for `list`). For
+        /// `create` it is an optional caller-chosen label (namespaced per session); nil → auto-named.
+        public let name: String?
+        /// For `create`: the OCI image reference to run; nil → the agent's own sandbox image.
+        public let image: String?
+        /// For `exec`: the shell command to run inside the container.
+        public let command: String?
+        /// For `exec`: the working directory inside the container; nil → the image default.
+        public let workdir: String?
+        /// The agent's stated justification, surfaced on the approval card as an *unverified claim*.
+        public let reason: String
+        public init(
+            op: String, name: String? = nil, image: String? = nil, command: String? = nil,
+            workdir: String? = nil, reason: String = ""
+        ) {
+            self.op = op
+            self.name = name
+            self.image = image
+            self.command = command
+            self.workdir = workdir
+            self.reason = reason
+        }
+    }
+
+    public enum ContainerToolReply: Sendable {
+        case denied(message: String)
+        /// A `create`/`stop`/`remove`/`list` op succeeded. `name` echoes the affected container (empty
+        /// for `list`); `names` lists the session's containers (for `list`); `message` is a short note.
+        case ok(name: String, names: [String], message: String)
+        /// An `exec` op ran to completion inside the container.
+        case ran(exitCode: Int32, stdout: String, stderr: String)
+
+        /// Text-block JSON the agent reads back from the tool result.
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .ok(let name, let names, let message):
+                return JSONValue.object([
+                    "ok": .bool(true),
+                    "name": .string(name),
+                    "names": .array(names.map { .string($0) }),
+                    "message": .string(message),
+                ]).canonicalString()
+            case .ran(let exitCode, let stdout, let stderr):
+                return JSONValue.object([
+                    "exit_code": .number(Double(exitCode)),
+                    "stdout": .string(stdout),
+                    "stderr": .string(stderr),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
     /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
@@ -308,6 +414,8 @@ public actor MCPApprovalServer {
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
     public typealias MacVMExecHandler = @Sendable (MacVMExecCall) async -> MacVMExecReply
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
+    public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
+    public typealias ContainerToolHandler = @Sendable (ContainerToolCall) async -> ContainerToolReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
     public typealias GitReportHandler = @Sendable (GitReportCall) -> Void
@@ -343,6 +451,22 @@ public actor MCPApprovalServer {
     /// Fully-qualified name — pre-allowed so the computer-use action reaches our handler directly
     /// (no per-action prompt). Only advertised when a handler is registered.
     public static let qualifiedMacVMComputerToolName = "mcp__nucleic__mac_vm_computer"
+    public static let macVMOperatorToolName = "mac_vm_request_operator"
+    /// Fully-qualified name — pre-allowed like `host_exec` so the operator-help request reaches our
+    /// handler directly (the handler is the sole gate). Only advertised when a handler is registered.
+    public static let qualifiedMacVMOperatorToolName = "mcp__nucleic__mac_vm_request_operator"
+    public static let linuxVMExecToolName = "linux_vm_exec"
+    /// Fully-qualified name — pre-allowed like `mac_vm_exec` so the call reaches our handler directly
+    /// (the handler is the sole gate). Only advertised when a handler is registered.
+    public static let qualifiedLinuxVMExecToolName = "mcp__nucleic__linux_vm_exec"
+    public static let linuxVMComputerToolName = "linux_vm_computer"
+    /// Fully-qualified name — pre-allowed so the computer-use action reaches our handler directly
+    /// (no per-action prompt). Only advertised when a handler is registered.
+    public static let qualifiedLinuxVMComputerToolName = "mcp__nucleic__linux_vm_computer"
+    public static let linuxContainerToolName = "linux_container"
+    /// Fully-qualified name — pre-allowed so the container lifecycle op reaches our handler directly
+    /// (the handler is the sole gate). Only advertised when a handler is registered.
+    public static let qualifiedLinuxContainerToolName = "mcp__nucleic__linux_container"
 
     private var listener: NWListener?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
@@ -357,6 +481,10 @@ public actor MCPApprovalServer {
     private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var macVMComputerHandlers: [String: MacVMComputerHandler] = [:]
+    private var macVMOperatorHandlers: [String: MacVMOperatorHandler] = [:]
+    private var linuxVMExecHandlers: [String: MacVMExecHandler] = [:]
+    private var linuxVMComputerHandlers: [String: MacVMComputerHandler] = [:]
+    private var linuxContainerHandlers: [String: ContainerToolHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
@@ -597,6 +725,7 @@ public actor MCPApprovalServer {
         hostExecHandlers.removeAll()
         macVMExecHandlers.removeAll()
         macVMComputerHandlers.removeAll()
+        macVMOperatorHandlers.removeAll()
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
@@ -629,6 +758,30 @@ public actor MCPApprovalServer {
         macVMComputerHandlers[token] = handler
     }
 
+    /// Register the per-session `mac_vm_request_operator` handler. Registering it both advertises the
+    /// tool in `tools/list` for this token and routes operator-help requests to the assist coordinator.
+    public func registerMacVMOperator(token: String, handler: @escaping MacVMOperatorHandler) {
+        macVMOperatorHandlers[token] = handler
+    }
+
+    /// Register the per-session `linux_vm_exec` handler. Registering it both advertises the tool in
+    /// `tools/list` for this token and routes calls to the Linux-VM runner (see docs/LINUX_VM.md).
+    public func registerLinuxVMExec(token: String, handler: @escaping MacVMExecHandler) {
+        linuxVMExecHandlers[token] = handler
+    }
+
+    /// Register the per-session `linux_vm_computer` handler — advertises the tool and routes
+    /// computer-use actions to the Linux-VM GUI driver.
+    public func registerLinuxVMComputer(token: String, handler: @escaping MacVMComputerHandler) {
+        linuxVMComputerHandlers[token] = handler
+    }
+
+    /// Register the per-session `linux_container` handler — advertises the tool and routes the
+    /// agent's container lifecycle ops (create/exec/stop/remove/list) to the container runner.
+    public func registerLinuxContainer(token: String, handler: @escaping ContainerToolHandler) {
+        linuxContainerHandlers[token] = handler
+    }
+
     /// Register the per-session `git` interceptor report handler under the same bearer token.
     /// Called for the `POST /git-event` route the in-container shim uses.
     public func registerGitReport(token: String, handler: @escaping GitReportHandler) {
@@ -652,6 +805,10 @@ public actor MCPApprovalServer {
         hostExecHandlers.removeValue(forKey: token)
         macVMExecHandlers.removeValue(forKey: token)
         macVMComputerHandlers.removeValue(forKey: token)
+        macVMOperatorHandlers.removeValue(forKey: token)
+        linuxVMExecHandlers.removeValue(forKey: token)
+        linuxVMComputerHandlers.removeValue(forKey: token)
+        linuxContainerHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
@@ -994,7 +1151,7 @@ public actor MCPApprovalServer {
                                 + "ax_dump → act on a ref → ax_dump again (refs go stale after the UI "
                                 + "changes). The ax_* actions need the VM's native agent; if the reply "
                                 + "says it's unavailable, use screenshots + pixel actions. If screenshots "
-                                + "come back blank (a macOS 26 guest), rely on `ax_dump` — it is "
+                                + "come back blank or unavailable, rely on `ax_dump` — it is "
                                 + "framebuffer-independent. This runs in the VM sandbox, so actions are "
                                 + "NOT individually approval-gated. Prefer `mac_vm_exec` for headless "
                                 + "build/test commands; use this when you need to look at or operate the "
@@ -1034,6 +1191,192 @@ public actor MCPApprovalServer {
                                 "duration_ms": .object(["type": .string("integer")]),
                             ]),
                             "required": .array([.string("action")]),
+                        ]),
+                    ]))
+            }
+            // Only advertise mac_vm_request_operator when this session opted into VM computer-use.
+            if macVMOperatorHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.macVMOperatorToolName),
+                        "description": .string(
+                            "Ask the Nucleic USER to take the wheel and operate this session's macOS VM "
+                                + "by hand — a LAST-RESORT hand-off for the rare step you cannot do "
+                                + "yourself with `mac_vm_computer`, because it genuinely requires a human: "
+                                + "solving a CAPTCHA, completing a login / two-factor prompt, accepting a "
+                                + "one-time interactive OS dialog. Do NOT use it for ordinary GUI work you "
+                                + "can drive yourself (clicking, typing, launching apps) — that is what "
+                                + "`mac_vm_computer` is for; use this ONLY when a real person is required. "
+                                + "When you call it, Nucleic shows the user a request card, and if they "
+                                + "accept, opens an interactive viewer of the VM they can click and type "
+                                + "into, with your `instructions` shown alongside. The call BLOCKS until "
+                                + "the user finishes or declines. Pass `instructions`: exactly what the "
+                                + "user should do in the VM, specific and self-contained (name the window "
+                                + "/ page and the concrete action). Pass `reason`: why a human is required "
+                                + "rather than you doing it. Returns {completed, note}: `completed` is "
+                                + "whether the user says they did it, `note` is any message they left — "
+                                + "read both, then continue (re-screenshot the VM to confirm state). Every "
+                                + "call needs explicit user consent and is NEVER auto-approved."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "instructions": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "What the user should do in the VM, concretely and "
+                                            + "self-contained (e.g. \"solve the CAPTCHA in the Safari "
+                                            + "window, then click Continue\"). Required."),
+                                ]),
+                                "reason": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Why this step needs a human rather than you driving the VM "
+                                            + "yourself. Required; empty or vague reasons are rejected."),
+                                ]),
+                            ]),
+                            "required": .array([.string("instructions"), .string("reason")]),
+                        ]),
+                    ]))
+            }
+            // Only advertise linux_vm_exec when this session opted into the Linux VM.
+            if linuxVMExecHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.linuxVMExecToolName),
+                        "description": .string(
+                            "Run a command inside this session's isolated Linux VM (Apple "
+                                + "Virtualization) — a real, disposable Linux machine with its own kernel, "
+                                + "separate from both this Linux container AND any `linux_container` you "
+                                + "create. Use it ONLY for Linux dev work a container CANNOT do: things that "
+                                + "need a real kernel (custom kernel modules, systemd, nested "
+                                + "virtualization, low-level networking) or a full desktop/GUI. For ordinary "
+                                + "build/test/scripting, stay in this container or a `linux_container` — the "
+                                + "VM is heavier. Prefer this over a macOS VM whenever the choice is open "
+                                + "(it is lighter and boots faster). The command runs over the VM's vsock "
+                                + "agent; the session's repo is shared into the VM (the tool mounts it and "
+                                + "runs there by default). Pass a single shell `command`, plus `reason`: why "
+                                + "a container can't do this and it needs the Linux VM. Returns {exit_code, "
+                                + "stdout, stderr}. Every call needs explicit user approval and is NEVER "
+                                + "auto-approved."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "command": .object(["type": .string("string")]),
+                                "reason": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Why this needs the Linux VM (a real kernel, systemd, or a "
+                                            + "desktop/GUI) rather than the container. Required; empty or "
+                                            + "vague reasons are rejected."),
+                                ]),
+                            ]),
+                            "required": .array([.string("command"), .string("reason")]),
+                        ]),
+                    ]))
+            }
+            // Only advertise linux_vm_computer when this session opted into Linux VM computer-use.
+            if linuxVMComputerHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.linuxVMComputerToolName),
+                        "description": .string(
+                            "Drive the GUI of this session's isolated Linux VM like your own Linux "
+                                + "desktop — a computer-use loop for a real, disposable machine. Use it to "
+                                + "SEE and operate a Linux desktop app or GUI you can't test headlessly. "
+                                + "Each call performs ONE `action` and returns a fresh screenshot, so work "
+                                + "in a loop: screenshot → decide → act → screenshot. The screenshot is the "
+                                + "full screen at native pixels, so target `x`,`y` exactly as you see them. "
+                                + "Actions: `screenshot`; `left_click`/`right_click`/`double_click` at "
+                                + "`x`,`y`; `mouse_move` to `x`,`y`; `left_click_drag` to `x`,`y`; `type` "
+                                + "the literal `text`; `key` a chord in `text` (e.g. \"ctrl+s\", \"return\", "
+                                + "\"tab\"); `scroll` with `scroll_direction`+`scroll_amount`; `launch_app` "
+                                + "the app named in `text`; `cursor_position`; `wait` `duration_ms`. The "
+                                + "semantic `ax_*` actions are macOS-only and unavailable here — use pixel "
+                                + "actions. This runs in the VM sandbox, so actions are NOT individually "
+                                + "approval-gated."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "action": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "One of: screenshot, left_click, right_click, double_click, "
+                                            + "mouse_move, left_click_drag, type, key, scroll, "
+                                            + "cursor_position, launch_app, wait."),
+                                ]),
+                                "x": .object(["type": .string("integer")]),
+                                "y": .object(["type": .string("integer")]),
+                                "text": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Text to type, a key/chord for `key`, or an app name for "
+                                            + "`launch_app`."),
+                                ]),
+                                "scroll_direction": .object(["type": .string("string")]),
+                                "scroll_amount": .object(["type": .string("integer")]),
+                                "duration_ms": .object(["type": .string("integer")]),
+                            ]),
+                            "required": .array([.string("action")]),
+                        ]),
+                    ]))
+            }
+            // Only advertise linux_container when the agent may create its own containers.
+            if linuxContainerHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.linuxContainerToolName),
+                        "description": .string(
+                            "Spin up and manage your OWN throwaway Linux containers — the LIGHTEST "
+                                + "isolation available, far cheaper than any VM. Reach for it for "
+                                + "lightweight work you want kept separate from your main sandbox: trying a "
+                                + "risky install, testing a build in a fresh checkout, or running something "
+                                + "you don't want touching your working tree. PREFER a container over a "
+                                + "Linux VM for anything that doesn't need a real kernel, systemd, or a GUI "
+                                + "— it covers almost all ordinary build/test/scripting. Managed lifecycle "
+                                + "via `op`: `create` starts a container (optional `image`, defaults to your "
+                                + "sandbox image; optional `name` label) and returns its `name`; `exec` runs "
+                                + "a `command` (optional `workdir`) in the named container; `stop` and "
+                                + "`remove` tear it down; `list` returns the containers you created. "
+                                + "`create`/`exec`/`stop`/`remove` need user approval (pass `reason`); `list` "
+                                + "is a free query. Returns {ok, name, names, message} or, for `exec`, "
+                                + "{exit_code, stdout, stderr}."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "op": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "One of: create, exec, stop, remove, list."),
+                                ]),
+                                "name": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "The container to act on (exec/stop/remove), or an optional "
+                                            + "label for create."),
+                                ]),
+                                "image": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "For create: the OCI image; omit for your own sandbox image."),
+                                ]),
+                                "command": .object([
+                                    "type": .string("string"),
+                                    "description": .string("For exec: the shell command to run."),
+                                ]),
+                                "workdir": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "For exec: the working directory inside the container."),
+                                ]),
+                                "reason": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Why you need this container op. Required for "
+                                            + "create/exec/stop/remove; empty or vague reasons are "
+                                            + "rejected."),
+                                ]),
+                            ]),
+                            "required": .array([.string("op")]),
                         ]),
                     ]))
             }
@@ -1122,6 +1465,78 @@ public actor MCPApprovalServer {
                     }
                     return toolResult(id: id, text: text)
                 }
+
+            case Self.macVMOperatorToolName:
+                let call = MacVMOperatorCall(
+                    reason: arguments?["reason"]?.stringValue ?? "",
+                    instructions: arguments?["instructions"]?.stringValue ?? "")
+                guard let macVMOperatorHandler = macVMOperatorHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMOperatorReply.denied(message: "The macOS VM is not enabled.")
+                            .wireJSON())
+                }
+                // Suspends until the user finishes operating the VM (or declines).
+                let reply = await macVMOperatorHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.linuxVMExecToolName:
+                let call = MacVMExecCall(
+                    command: arguments?["command"]?.stringValue ?? "",
+                    reason: arguments?["reason"]?.stringValue ?? "")
+                guard let linuxVMExecHandler = linuxVMExecHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMExecReply.denied(message: "The Linux VM is not enabled.")
+                            .wireJSON())
+                }
+                let reply = await linuxVMExecHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.linuxVMComputerToolName:
+                let call = MacVMComputerCall(
+                    action: arguments?["action"]?.stringValue ?? "screenshot",
+                    x: arguments?["x"]?.intValue,
+                    y: arguments?["y"]?.intValue,
+                    text: arguments?["text"]?.stringValue,
+                    ref: arguments?["ref"]?.stringValue,
+                    value: arguments?["value"]?.stringValue,
+                    scrollDirection: arguments?["scroll_direction"]?.stringValue,
+                    scrollAmount: arguments?["scroll_amount"]?.intValue,
+                    durationMs: arguments?["duration_ms"]?.intValue)
+                guard let linuxVMComputerHandler = linuxVMComputerHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMComputerReply.denied(message: "VM computer-use is not enabled.")
+                            .deniedJSON())
+                }
+                switch await linuxVMComputerHandler(call) {
+                case .denied(let message):
+                    return toolResult(
+                        id: id, text: MacVMComputerReply.denied(message: message).deniedJSON())
+                case .ok(let text, let image):
+                    if let image {
+                        return toolResult(id: id, text: text, imageBase64: image)
+                    }
+                    return toolResult(id: id, text: text)
+                }
+
+            case Self.linuxContainerToolName:
+                let call = ContainerToolCall(
+                    op: arguments?["op"]?.stringValue ?? "",
+                    name: arguments?["name"]?.stringValue,
+                    image: arguments?["image"]?.stringValue,
+                    command: arguments?["command"]?.stringValue,
+                    workdir: arguments?["workdir"]?.stringValue,
+                    reason: arguments?["reason"]?.stringValue ?? "")
+                guard let linuxContainerHandler = linuxContainerHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: ContainerToolReply.denied(
+                            message: "Agent-managed containers are not enabled.").wireJSON())
+                }
+                let reply = await linuxContainerHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
 
             default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")

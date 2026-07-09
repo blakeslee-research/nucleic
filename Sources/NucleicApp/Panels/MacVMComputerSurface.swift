@@ -38,11 +38,17 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         let view = VZVirtualMachineView(frame: frame)
         view.virtualMachine = vm
         view.capturesSystemKeys = true
+        // Scale with the window so the diagnostic monitor can present at a smaller size (the view
+        // letterboxes the guest to fit); off-screen it stays at native 1920×1200 for capture/HID.
+        view.autoresizingMask = [.width, .height]
 
         // Off-screen host window: ordered-in (so the view's Metal layer renders) but positioned far
-        // off any display, and never made key (so it never steals focus). If a future macOS ever
-        // refuses to render an off-screen window, host this view in the VM monitor instead.
-        let window = NSWindow(
+        // off any display, and not made key by default (so it never steals focus). It CAN become key
+        // on demand (`KeyableWindow` overrides `canBecomeKey`) — the base-build bootstrap needs that,
+        // because VZVirtualMachineView only forwards keyboard to the guest from a key window, and a
+        // plain `.borderless` window can never become key. If a future macOS ever refuses to render an
+        // off-screen window, host this view in the VM monitor instead.
+        let window = KeyableWindow(
             contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = view
         window.isReleasedWhenClosed = false
@@ -57,8 +63,47 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
     func detach(name: String) async {
         guard let e = entries.removeValue(forKey: name) else { return }
+        if e.window.isKeyWindow { e.window.resignKey() }
         e.view.virtualMachine = nil
         e.window.orderOut(nil)
+    }
+
+    func setObserverVisible(name: String, visible: Bool) async {
+        setWindowOnScreen(name, visible: visible, title: "Nucleic base VM — diagnostic monitor")
+    }
+
+    func presentOperatorAssist(name: String, visible: Bool) async {
+        // Same on-screen mechanism as the diagnostic monitor, but titled for the user-facing hand-off
+        // (`mac_vm_request_operator`): the user drives the guest by hand to clear a captcha / login.
+        setWindowOnScreen(name, visible: visible, title: "macOS VM — you're driving (agent needs help)")
+    }
+
+    /// Bring the surface's live `VZVirtualMachineView` on-screen in a titled window (or send it back
+    /// off-screen). Shared by the diagnostic monitor and the operator-assist viewer — both just need
+    /// the normally-invisible HID window to become a real, clickable, key window.
+    private func setWindowOnScreen(_ name: String, visible: Bool, title: String) {
+        guard let e = entries[name] else { return }
+        let w = e.window
+        if visible {
+            // Give the (normally off-screen, borderless) HID window real chrome and bring it on-screen
+            // so the user can watch — and click into — the guest. The VM view scales to fit
+            // (autoresizing), so a 1280×800 window shows the whole 1920×1200 guest.
+            w.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+            w.title = title
+            w.setContentSize(NSSize(width: 1280, height: 800))
+            w.center()
+            w.makeFirstResponder(e.view)
+            w.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            // Back to the invisible, native-size, borderless HID/capture window.
+            if w.isKeyWindow { w.resignKey() }
+            w.orderOut(nil)
+            w.styleMask = [.borderless]
+            w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
+            w.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+            w.orderFrontRegardless()
+        }
     }
 
     func cursorPosition(name: String) async -> Point? {
@@ -120,13 +165,11 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             postScroll(dx: dx, dy: dy, view: view)
 
         case let .key(chord):
-            if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s, window: window, view: view) }
+            if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s, view: view, name: name) }
 
         case let .text(text):
             for ch in text {
-                if let s = MacVMKeyMap.stroke(forCharacter: ch) {
-                    postStroke(s, window: window, view: view, characters: String(ch))
-                }
+                if let s = MacVMKeyMap.stroke(forCharacter: ch) { postStroke(s, view: view, name: name) }
             }
         }
         entries[name] = e
@@ -161,29 +204,107 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         view.scrollWheel(with: e)
     }
 
-    private func postStroke(
-        _ s: MacVMKeyStroke, window: NSWindow, view: NSView, characters: String = ""
-    ) {
-        var flags: NSEvent.ModifierFlags = []
-        if s.command { flags.insert(.command) }
-        if s.shift { flags.insert(.shift) }
-        if s.option { flags.insert(.option) }
-        if s.control { flags.insert(.control) }
-        if s.function { flags.insert(.function) }
-        for type in [NSEvent.EventType.keyDown, .keyUp] {
-            if let e = NSEvent.keyEvent(
-                with: type, location: .zero, modifierFlags: flags,
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, characters: characters, charactersIgnoringModifiers: characters,
-                isARepeat: false, keyCode: s.keyCode)
-            {
-                window.sendEvent(e)
-            }
+    /// Append the keyboard-injection preconditions for the base-build VM to a host-readable log, so a
+    /// stuck provisioning run can be diagnosed without eyes on the guest: is the VM window key, is the
+    /// VZ view first responder, is the app active? Provisioning-only (keyed off the base surface name)
+    /// and best-effort — never throws into the input path.
+    /// Append one line to the base-VM HID diagnostic log (host-readable at
+    /// `$TMPDIR/nucleic-hid-diag.log`). Provisioning-only (keyed off the base surface name) and
+    /// best-effort — never throws into the input path.
+    private func diagWrite(_ name: String, _ line: String) {
+        guard name == MacVMEngine.baseProvisionSurfaceName else { return }
+        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("nucleic-hid-diag.log")
+        guard let data = "\(Date()) \(line)\n".data(using: .utf8) else { return }
+        if let fh = try? FileHandle(forWritingTo: url) {
+            defer { try? fh.close() }
+            fh.seekToEndOfFile()
+            fh.write(data)
+        } else {
+            try? data.write(to: url)
         }
+    }
+
+    private func postStroke(_ s: MacVMKeyStroke, view: NSView, name: String) {
+        // Deliver keystrokes to the guest in the BACKGROUND, exactly like the mouse path — hand the
+        // events straight to the VZVirtualMachineView's responder instead of routing them through
+        // `NSApp`/key-window dispatch. That routing is what forced the app to activate and steal focus
+        // (AppKit sends key events only to the *key* window); calling the view's methods directly
+        // bypasses it, so the surface window never needs to be key or on-screen.
+        //
+        // Two subtleties:
+        //  • CGEvent backing — VZVirtualMachineView derives the guest HID scancode from the event's
+        //    underlying CGEvent (a hand-built `NSEvent.keyEvent` has none and types nothing).
+        //  • Modifiers are their OWN `flagsChanged` events — the view tracks the guest's modifier state
+        //    from those, NOT from a `.command` flag on a keyDown. So ⌘Space must be: press ⌘
+        //    (flagsChanged) → Space down/up → release ⌘, or it arrives as a bare Space.
+
+        // (virtualKey, flag) for each held modifier, in a stable press order. Each flag combines the
+        // device-INDEPENDENT mask (.maskCommand …) with the device-DEPENDENT left-key bit (NX_DEVICE*
+        // masks: LCMD 0x8, LSHIFT 0x2, LALT 0x20, LCTL 0x1). A real keypress carries both; when we hand
+        // events straight to the view (rather than posting them through the system, which would fill
+        // these in), VZVirtualMachineView needs the device bit to recognize the modifier — with only
+        // the independent mask, ⌘Space arrives as a bare Space.
+        func flag(_ mask: CGEventFlags, _ deviceBit: UInt64) -> CGEventFlags {
+            CGEventFlags(rawValue: mask.rawValue | deviceBit)
+        }
+        var mods: [(UInt16, CGEventFlags)] = []
+        if s.command { mods.append((0x37, flag(.maskCommand, 0x8))) }    // kVK_Command  + NX_DEVICELCMD
+        if s.shift { mods.append((0x38, flag(.maskShift, 0x2))) }        // kVK_Shift    + NX_DEVICELSHIFT
+        if s.option { mods.append((0x3A, flag(.maskAlternate, 0x20))) }  // kVK_Option   + NX_DEVICELALT
+        if s.control { mods.append((0x3B, flag(.maskControl, 0x1))) }    // kVK_Control  + NX_DEVICELCTL
+        if s.function { mods.append((0x3F, .maskSecondaryFn)) }          // kVK_Function
+
+        var trace: [String] = []
+        var flags: CGEventFlags = []
+        // Press modifiers: accumulate the flag and emit a flagsChanged for each.
+        for (code, flag) in mods {
+            flags.insert(flag)
+            trace.append("fcDown(\(code))=\(postCGKey(virtualKey: code, keyDown: true, flags: flags, type: .flagsChanged, to: view))")
+        }
+        // The key itself, down then up, with the modifiers held.
+        trace.append("down=\(postCGKey(virtualKey: s.keyCode, keyDown: true, flags: flags, type: .keyDown, to: view))")
+        trace.append("up=\(postCGKey(virtualKey: s.keyCode, keyDown: false, flags: flags, type: .keyUp, to: view))")
+        // Release modifiers in reverse: clear the flag and emit a flagsChanged for each.
+        for (code, flag) in mods.reversed() {
+            flags.remove(flag)
+            trace.append("fcUp(\(code))=\(postCGKey(virtualKey: code, keyDown: false, flags: [], type: .flagsChanged, to: view))")
+        }
+        if !mods.isEmpty {
+            diagWrite(name, "stroke key=0x\(String(s.keyCode, radix: 16)) mods=\(mods.count) \(trace.joined(separator: " "))")
+        }
+    }
+
+    /// Build one CGEvent-backed key/modifier event and hand it straight to the VM view's responder.
+    /// Returns whether an `NSEvent` was actually produced and delivered (for diagnostics).
+    @discardableResult
+    private func postCGKey(
+        virtualKey: UInt16, keyDown: Bool, flags: CGEventFlags, type: CGEventType, to view: NSView
+    ) -> Bool {
+        guard let cg = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: keyDown)
+        else { return false }
+        cg.flags = flags
+        cg.type = type  // a modifier press is a flagsChanged, not a keyDown
+        guard let e = NSEvent(cgEvent: cg) else { return false }
+        switch type {
+        case .flagsChanged: view.flagsChanged(with: e)
+        case .keyUp: view.keyUp(with: e)
+        default: view.keyDown(with: e)
+        }
+        return true
     }
 }
 
 extension NSEvent.EventType {
     fileprivate var isMouseDown: Bool { self == .leftMouseDown || self == .rightMouseDown }
+}
+
+/// A borderless window that can still become key/main on demand. Background input delivery doesn't
+/// need it (keystrokes go straight to the view's responder), but the opt-in diagnostic monitor does:
+/// when shown, the user can click into the window and drive the guest by hand, which requires it to be
+/// able to take key. Plain `.borderless` windows return `false` for both.
+private final class KeyableWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }
 #endif

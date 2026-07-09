@@ -56,12 +56,19 @@ struct SettingsView: View {
         } detail: {
             detailPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Match the main window's detail surface. Each pane is a grouped `Form`, whose
+                // default scroll background is the system window gray (a warmer, lighter tone than
+                // our theme). Hide that and paint the app's own `AppTheme.background` so the Settings
+                // pane reads identically to the normal window's detail column (RootView paints the
+                // same fill there).
+                .scrollContentBackground(.hidden)
+                .background(AppTheme.background)
         }
         .navigationSplitViewStyle(.balanced)
         // Fixed overall width so the settings window can't be resized narrow (which is what
-        // drove the sidebar's auto-collapse). 378pt sidebar + ~382pt detail = 760. Height stays
+        // drove the sidebar's auto-collapse). 378pt sidebar + ~462pt detail = 840. Height stays
         // flexible.
-        .frame(minWidth: 760, idealWidth: 760, maxWidth: 760, minHeight: 560, maxHeight: .infinity)
+        .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
@@ -402,12 +409,13 @@ private struct SandboxSettingsTab: View {
                 // toggle is forced on and locked while one exists (reconcileContainerService).
                 Toggle("Enable container service", isOn: $containerServiceEnabled)
                     .disabled(store.containerServiceLockedOn)
+                LearnMoreLink("How agent sandboxing works", url: SupportURL.sandboxes)
 
                 if store.containerServiceLockedOn {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "lock.fill")
                             .foregroundStyle(.secondary)
-                        Text("Required by your Nucleic Control projects, so it stays on. Remove or "
+                        Text("Required by your Nucleic Control projects. Remove or "
                              + "convert every Control project to turn it off.")
                             .font(.caption)
                     }
@@ -449,30 +457,133 @@ private struct SandboxSettingsTab: View {
 private struct MacVMSettingsTab: View {
     @Environment(AppStore.self) private var store
     @AppStorage(MacVMSettings.serviceEnabledKey) private var serviceEnabled = false
-    @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = false
-    @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = false
+    @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = true
+    @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = true
     @AppStorage(MacVMSettings.axAgentEnabledKey) private var axAgentEnabled = false
-    @AppStorage(MacVMSettings.basePrebuiltPathKey) private var basePrebuiltPath = ""
-    @AppStorage(MacVMSettings.restoreImagePathKey) private var restoreImagePath = ""
+    @AppStorage(MacVMSettings.alwaysOpenGuestDisplayKey) private var alwaysOpenGuestDisplay = false
     @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
-    @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = ""
+    @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = "macos27-devbeta"
     @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
     @AppStorage(MacVMSettings.vmMemoryGiBKey) private var vmMemoryGiB = MacVMSettings.defaultVMMemoryGiB
     @AppStorage(MacVMSettings.maxConcurrentVMsKey)
     private var maxConcurrent = MacVMSettings.defaultMaxConcurrentVMs
 
+    // Linux VM service (a separate, independently-gated guest OS on the same Virtualization stack).
+    @AppStorage(MacVMSettings.linuxServiceEnabledKey) private var linuxServiceEnabled = false
+    @AppStorage(MacVMSettings.linuxExposeByDefaultKey) private var linuxExposeByDefault = true
+    @AppStorage(MacVMSettings.linuxComputerUseByDefaultKey) private var linuxComputerUseByDefault = true
+    @AppStorage(MacVMSettings.linuxKernelURLKey) private var linuxKernelURL = ""
+    @AppStorage(MacVMSettings.linuxInitrdURLKey) private var linuxInitrdURL = ""
+    @AppStorage(MacVMSettings.linuxRootfsURLKey) private var linuxRootfsURL = ""
+    @State private var linuxAdvancedExpanded = false
+    /// Which guest's controls the pane currently shows (segmented sub-tab). See `VMScope`.
+    @State private var vmScope: VMScope = .macOS
+
+    // Cross-guest computer-use default + the agent-container tool gate (a container-service setting,
+    // surfaced here alongside the VM controls so all virtualization knobs live together).
+    @AppStorage(MacVMSettings.defaultComputerUseVMTypeKey)
+    private var defaultComputerUseVMType = ComputerUseVMType.linux.rawValue
+    @AppStorage(ContainerServiceSettings.agentContainersEnabledKey)
+    private var agentContainersEnabled = true
+    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
+
     @State private var baseProgress: MacVMBaseProgress?
+    /// Ordered list of build phases observed so far in the current build, so completed steps stay
+    /// on screen as a checklist and the whole thing visibly advances (rather than one lone spinner
+    /// that reads as "frozen" during a long indeterminate phase). Reset whenever no build is running.
+    @State private var seenBuildPhases: [MacVMBaseProgress.Phase] = []
     @State private var runningVMs: [MacVMEntry] = []
     @State private var baseOSVersion: String?
     @State private var baseStatus: MacVMBaseStatus?
     @State private var buildError: String?
     @State private var building = false
-    @State private var recoveryBooting = false
+    @State private var deleting = false
+    // Linux base build/state (the build-progress bar `baseProgress` is shared — only one base builds
+    // at a time — and routed to whichever section started it via `linuxBuilding`).
+    @State private var linuxBaseStatus: MacVMBaseStatus?
+    @State private var linuxBuildError: String?
+    @State private var linuxBuilding = false
+    @State private var linuxDeleting = false
+    @State private var confirmingLinuxDelete = false
+    /// Drives the "Delete base image" destructive confirmation dialog.
+    @State private var confirmingBaseDelete = false
+    /// Whether the base-build diagnostic monitor window is currently shown.
+    @State private var observingBaseVM = false
+    /// Whether the "Advanced" power-user toggles under the service section are expanded.
+    @State private var serviceAdvancedExpanded = false
+    /// Host paths of the user-picked `.app` bundles to bake into the base image's `/Applications`
+    /// (Settings → "Included apps"). Loaded from / written back to `MacVMSettings.bundledAppPaths`.
+    @State private var bundledApps: [String] = []
+    /// Whether an app bundle is currently being dragged over the "Included apps" drop zone.
+    @State private var appDropTargeted = false
+    /// True while a "Copy to running VMs" push is in flight (disables the button).
+    @State private var pushingApps = false
+    /// The outcome of the last "Copy to running VMs" push, shown beneath the button.
+    @State private var appPushStatus: String?
+    /// True while an "Add to base image" injection (boot base → copy → power off) is in flight.
+    @State private var addingToBase = false
+    /// The outcome of the last "Add to base image" injection, shown beneath the button.
+    @State private var baseAddStatus: String?
 
     private var supported: Bool { store.macVMSupported }
 
+    /// Which guest's controls the Virtual Machines pane currently shows. The pane grew to cover two
+    /// independently-gated guest OSes (macOS, Linux) plus knobs shared by both; a segmented sub-tab
+    /// keeps each view short and focused instead of one long stack that interleaves the two guests.
+    private enum VMScope: Int, CaseIterable, Identifiable {
+        case macOS, linux, shared
+        var id: Int { rawValue }
+        var label: String {
+            switch self {
+            case .macOS: "macOS"
+            case .linux: "Linux"
+            case .shared: "Shared"
+            }
+        }
+    }
+
     var body: some View {
-        Form {
+        VStack(spacing: 0) {
+            // Sub-tab bar: pins above the scrolling Form so switching guests doesn't lose scroll
+            // position, and so neither guest's controls pad out the other's.
+            Picker("VM type", selection: $vmScope) {
+                ForEach(VMScope.allCases) { scope in
+                    Text(scope.label).tag(scope)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 2)
+
+            Form {
+                switch vmScope {
+                case .macOS:
+                    macOSServiceSection
+                    macOSBaseImageSection
+                    includedAppsSection
+                case .linux:
+                    linuxServiceSection
+                    linuxBaseImageSection
+                case .shared:
+                    computerUseSection
+                    resourcesSection
+                    runningNowSection
+                }
+            }
+            .formStyle(.grouped)
+        }
+        .task { await poll() }
+        .onAppear {
+            reconcileBaseImageChoice()
+            bundledApps = MacVMSettings.bundledAppPaths
+        }
+    }
+
+    // MARK: - macOS guest sections
+
+    @ViewBuilder private var macOSServiceSection: some View {
             Section("macOS virtual machines") {
                 Toggle("Enable macOS VM service", isOn: $serviceEnabled)
                     .disabled(!supported)
@@ -482,53 +593,85 @@ private struct MacVMSettingsTab: View {
                         Text("Running macOS guests requires Apple silicon.").font(.caption)
                     }
                 } else {
-                    Text("Gives each sandboxed agent its own isolated macOS VM (the `mac_vm_exec` "
-                        + "tool) for Xcode, the simulators, and codesign — so parallel agents run "
-                        + "Mac builds without colliding on the shared host. Heavy: several GB of RAM "
-                        + "per VM, plus a one-time base-image install.")
-                        .settingsCaption()
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "internaldrive.fill").foregroundStyle(.orange)
-                        Text("Keep at least **64 GB** of free disk space before enabling. The golden base image, its downloaded restore image, and each per-session VM disk add up fast — running low can stall builds or corrupt a VM mid-run.")
+                        Text("Keep at least 64 GB of free disk space before enabling — the base "
+                            + "image, restore image, and per-session VM disks add up fast.")
                             .font(.caption)
                     }
+                    LearnMoreLink(url: SupportURL.macVMs)
                 }
                 Toggle("Expose to sandboxed sessions by default", isOn: $exposeByDefault)
                     .disabled(!serviceEnabled || !supported)
-                Toggle("Enable computer use (screen + mouse/keyboard)", isOn: $computerUseByDefault)
+                Toggle("Virtual computer use", isOn: $computerUseByDefault)
                     .disabled(!serviceEnabled || !supported)
-                if computerUseByDefault {
-                    Text("Lets agents SEE and drive the VM's GUI (the `mac_vm_computer` tool) as a Mac "
-                        + "dev simulator. Capture + input run **host-side** through the VM's virtual "
-                        + "display and virtual keyboard/mouse — no in-guest setup, no permissions, no "
-                        + "SIP. Works on any installed base. See docs/MACOS_VM.md.")
-                        .settingsCaption()
-                    Toggle("Semantic AX agent (advanced — needs SIP disabled once)", isOn: $axAgentEnabled)
-                        .disabled(!serviceEnabled || !supported)
-                    if axAgentEnabled {
-                        Text("Also installs the in-guest NucleicVMAgent for **semantic** control (act on "
-                            + "a UI element by identity via `ax_*`) and to drive app windows on a macOS 26 "
-                            + "guest, where the VZ framebuffer bug blanks them in pixel screenshots. This "
-                            + "is the one path that needs the guest's TCC grants — hence a one-time SIP "
-                            + "step after building the base (below).")
-                            .settingsCaption()
+                    .onChange(of: computerUseByDefault) { _, isOn in
+                        // Semantic computer use builds on virtual computer use — turning the base off
+                        // turns the dependent off too, so it can't linger enabled on its own.
+                        if !isOn { axAgentEnabled = false }
                     }
+                // Descriptions stay visible whenever their toggle is — so the user knows what each does
+                // before turning it on, not only after.
+                Text("Uses virtual drivers to work in the background, without opening a window, "
+                    + "capturing your mouse, or locking your keyboard. Requires no additional setup.")
+                    .settingsCaption()
+                if computerUseByDefault {
+                    Toggle("Semantic computer use", isOn: $axAgentEnabled)
+                        .disabled(!serviceEnabled || !supported)
+                    Text("Improves the agent's understanding of human interfaces. Uses the guest's "
+                        + "software systems to read and act on the UI at the element level. May "
+                        + "significantly increase token usage.")
+                        .settingsCaption()
+                }
+                LearnMoreLink(url: SupportURL.macVMComputerUse)
+
+                DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
+                    Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
+                        .disabled(!serviceEnabled || !supported)
+                    Text("Pops a live guest-screen window for every session macOS VM the instant it "
+                        + "boots — whatever launched it (a session tool or computer use) and whichever "
+                        + "chat is open, or none. The window closes when the VM stops. Normally the screen "
+                        + "is watched on demand (the Control panel's \"Observe\"); this forces it "
+                        + "always-on — useful for Nucleic developers, or anyone diagnosing a VM that "
+                        + "won't behave. (The base-image build has its own progress view above.)")
+                        .settingsCaption()
                 }
             }
+    }
 
+    @ViewBuilder private var macOSBaseImageSection: some View {
             Section("Base image") {
                 if let baseOSVersion {
                     LabeledContent("Installed guest macOS", value: baseOSVersion)
                 }
-                if let baseProgress {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(baseProgress.label).font(.caption)
-                        if let fraction = baseProgress.fraction {
-                            ProgressView(value: fraction)
-                        } else {
-                            ProgressView()
+                if let baseProgress, !linuxBuilding {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(seenBuildPhases, id: \.self) { phase in
+                            buildStageRow(
+                                phase,
+                                active: phase == baseProgress.phase && phase != .ready,
+                                fraction: baseProgress.fraction,
+                                detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                         }
                     }
+                    Text("This can take a while — installing and provisioning macOS downloads several "
+                        + "gigabytes and reboots the guest a few times. You can leave this and keep working; "
+                        + "it runs in the background.")
+                        .settingsCaption()
+                    Button {
+                        Task {
+                            observingBaseVM.toggle()
+                            await store.setMacVMBaseObserver(visible: observingBaseVM)
+                        }
+                    } label: {
+                        Label(
+                            observingBaseVM ? "Hide VM screen" : "Show VM screen",
+                            systemImage: observingBaseVM ? "eye.slash" : "eye")
+                    }
+                    Text("Opens a live window of the base VM during the build — watch (or click into) a "
+                        + "build that's stuck, e.g. a first-boot Setup Assistant blocking the automated "
+                        + "provisioning.")
+                        .settingsCaption()
                 } else {
                     Button {
                         Task { await runBaseBuild() }
@@ -537,22 +680,28 @@ private struct MacVMSettingsTab: View {
                             baseStatus?.installed == true
                                 ? "Rebuild / re-provision base image" : "Build base image",
                             systemImage: "square.and.arrow.down.on.square")
+                            .padding(.vertical, 4)
                     }
-                    .disabled(!supported || building)
-                    Text("One click: downloads + installs macOS (~14 GB), creates the agent account "
-                        + "(macOS 27), and installs the dev toolchain (Xcode, node, python) — plus the "
-                        + "in-guest agent when computer use is on. See docs/MACOS_VM.md. Or point at a "
-                        + "prebuilt bundle below.")
-                        .settingsCaption()
+                    .disabled(!supported || building || deleting)
+                    LearnMoreLink("How base-image builds work", url: SupportURL.macVMBaseImage)
                     if let baseStatus, baseStatus.installed {
                         baseStatusView(baseStatus)
+                        Button(role: .destructive) {
+                            confirmingBaseDelete = true
+                        } label: {
+                            Label("Delete base image…", systemImage: "trash")
+                        }
+                        .disabled(!supported || building || deleting)
+                        Text("Removes the installed base so the next build reinstalls macOS from "
+                            + "scratch — unlike Rebuild, which only re-runs provisioning on the existing "
+                            + "install. Re-downloads the ~14 GB restore image.")
+                            .settingsCaption()
                     }
                 }
                 if let buildError {
                     Text(buildError).font(.caption).foregroundStyle(.red)
                 }
-                Picker("Guest macOS image", selection: $restoreImageChoice) {
-                    Text("Latest supported (default)").tag("")
+                Picker("Base macOS version", selection: $restoreImageChoice) {
                     ForEach(Self.ipswCatalog) { choice in
                         Text(choice.label).tag(choice.id)
                     }
@@ -560,58 +709,363 @@ private struct MacVMSettingsTab: View {
                 .onChange(of: restoreImageChoice) { _, newValue in
                     applyIPSWChoice(newValue)
                 }
-                Text("Pick a guest macOS to install, or leave on **Latest supported** for the newest the "
-                    + "host can run (a macOS N guest needs a macOS N+ host). Entries whose image isn't "
-                    + "published yet fall back to the latest until their `.ipsw` ships. Override with an "
-                    + "explicit path or URL under **Advanced**. See docs/MACOS_VM.md.")
+            }
+            .disabled(!supported)
+            .confirmationDialog(
+                "Delete the installed base image?", isPresented: $confirmingBaseDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Delete & reinstall (keep download)", role: .destructive) {
+                    Task { await deleteBaseImage(includingRestoreImages: false) }
+                }
+                Button("Delete & re-download everything", role: .destructive) {
+                    Task { await deleteBaseImage(includingRestoreImages: true) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Removes the installed macOS base so the next build reinstalls from scratch — "
+                    + "unlike Rebuild, which only re-provisions the existing install. Keep the cached "
+                    + "~14 GB restore image for a faster reinstall, or re-download it too for a fully "
+                    + "clean slate. Running sessions and any configured prebuilt base are unaffected.")
+            }
+    }
+
+    @ViewBuilder private var includedAppsSection: some View {
+            Section("Included apps") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Drag in — or browse for — “.app” bundles to bake into the base image's "
+                        + "Applications folder, so every session VM has them. They're included when you "
+                        + "build the base — or add them to an existing base (or running VMs) with the "
+                        + "buttons below, no full rebuild needed.")
+                        .settingsCaption()
+
+                    if bundledApps.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.down")
+                                .foregroundStyle(.secondary)
+                            Text("Drop “.app” bundles here, or use “Add app…”.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
+                    } else {
+                        ForEach(bundledApps, id: \.self) { path in
+                            includedAppRow(path)
+                        }
+                    }
+
+                    HStack {
+                        Button {
+                            chooseApps()
+                        } label: {
+                            Label("Add app…", systemImage: "plus")
+                        }
+                        if !bundledApps.isEmpty {
+                            Spacer()
+                            Text("^[\(bundledApps.count) app](inflect: true)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(
+                            appDropTargeted ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear),
+                            style: StrokeStyle(lineWidth: 2, dash: [5]))
+                )
+                .dropDestination(for: URL.self) { urls, _ in
+                    addApps(urls)
+                } isTargeted: { appDropTargeted = $0 }
+
+                if let baseStatus, baseStatus.installed {
+                    Button {
+                        Task { await addAppsToBase() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if addingToBase { ProgressView().controlSize(.small) }
+                            Label("Add to base image", systemImage: "square.and.arrow.down.on.square")
+                        }
+                    }
+                    .disabled(addingToBase || building || deleting || bundledApps.isEmpty)
+                    Text("Adds the apps above to the existing base image without a full rebuild: boots "
+                        + "the base briefly, copies them into its Applications folder, and powers it "
+                        + "off. New session VMs then include them. (Takes a minute or two.)")
+                        .settingsCaption()
+                    if let baseAddStatus {
+                        Text(baseAddStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
+                if !runningVMs.isEmpty {
+                    Button {
+                        Task { await pushAppsToRunningVMs() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if pushingApps { ProgressView().controlSize(.small) }
+                            Label(
+                                "Copy to \(runningVMs.count) running VM\(runningVMs.count == 1 ? "" : "s")",
+                                systemImage: "arrow.down.app")
+                        }
+                    }
+                    .disabled(pushingApps || bundledApps.isEmpty)
+                    Text("Also streams the apps into each already-running VM's Applications folder over "
+                        + "the guest agent (no restart). Existing copies are replaced.")
+                        .settingsCaption()
+                    if let appPushStatus {
+                        Text(appPushStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(!serviceEnabled || !supported)
+    }
+
+    // MARK: - Linux guest sections
+
+    @ViewBuilder private var linuxServiceSection: some View {
+            Section("Linux virtual machines") {
+                Toggle("Enable Linux VM service", isOn: $linuxServiceEnabled)
+                    .disabled(!supported)
+                if !supported {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text("Running Linux guests requires Apple silicon.").font(.caption)
+                    }
+                } else {
+                    Text("A full GUI Linux guest per session (Ubuntu + a minimal Wayland desktop) — the "
+                        + "sibling of the macOS VM on the same Virtualization stack. Exec and computer use "
+                        + "work over the guest's virtio-gpu display + USB input, no in-guest permissions. "
+                        + "A separate opt-in with its own base-image build.")
+                        .settingsCaption()
+                    LearnMoreLink(url: SupportURL.macVMs)
+                }
+                Toggle("Expose to sandboxed sessions by default", isOn: $linuxExposeByDefault)
+                    .disabled(!linuxServiceEnabled || !supported)
+                Toggle("Virtual computer use", isOn: $linuxComputerUseByDefault)
+                    .disabled(!linuxServiceEnabled || !supported)
+                Text("Boots the guest with a virtio-gpu display + USB keyboard/pointer so the agent can "
+                    + "see and drive the Linux desktop host-side — no in-guest agent, TCC, or SIP.")
                     .settingsCaption()
 
-                DisclosureGroup("Advanced") {
-                    LabeledContent("Prebuilt base bundle") {
-                        HStack {
-                            TextField("optional path", text: $basePrebuiltPath)
-                                .textFieldStyle(.roundedBorder)
-                            Button("Browse…") { chooseBasePrebuiltBundle() }
-                        }
-                    }
-                    LabeledContent("Restore image (.ipsw)") {
-                        HStack {
-                            TextField("optional local path", text: $restoreImagePath)
-                                .textFieldStyle(.roundedBorder)
-                            Button("Browse…") { chooseRestoreImage() }
-                        }
-                    }
-                    LabeledContent("Restore image URL") {
-                        TextField("optional .ipsw URL (pin a macOS version)", text: $restoreImageURL)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    Text("A local path or URL takes precedence over the picker above. Leave all empty to "
-                        + "install the newest macOS the host can run. See docs/MACOS_VM.md.")
+                DisclosureGroup("Advanced", isExpanded: $linuxAdvancedExpanded) {
+                    Text("Override the boot artifacts (leave blank for the pinned Ubuntu 26.04 LTS arm64 "
+                        + "defaults). The kernel may be a gzip vmlinuz; it's decompressed automatically.")
                         .settingsCaption()
+                    TextField("Kernel URL", text: $linuxKernelURL, prompt: Text(MacVMSettings.defaultLinuxKernelURL))
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Initrd URL", text: $linuxInitrdURL, prompt: Text(MacVMSettings.defaultLinuxInitrdURL))
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Root filesystem URL", text: $linuxRootfsURL, prompt: Text(MacVMSettings.defaultLinuxRootfsURL))
+                        .textFieldStyle(.roundedBorder)
+                }
+                .disabled(!linuxServiceEnabled || !supported)
+            }
+    }
+
+    @ViewBuilder private var linuxBaseImageSection: some View {
+            Section("Linux base image") {
+                if let baseProgress, linuxBuilding {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(seenBuildPhases, id: \.self) { phase in
+                            buildStageRow(
+                                phase,
+                                active: phase == baseProgress.phase && phase != .ready,
+                                fraction: baseProgress.fraction,
+                                detail: phase == baseProgress.phase ? baseProgress.detail : nil)
+                        }
+                    }
+                    Text("This can take a while — downloading the kernel + Ubuntu root filesystem, "
+                        + "assembling the disk in-guest, then installing the desktop + toolchain. It runs "
+                        + "in the background; you can keep working.")
+                        .settingsCaption()
+                } else {
+                    Button {
+                        Task { await runLinuxBaseBuild() }
+                    } label: {
+                        Label(
+                            linuxBaseStatus?.installed == true
+                                ? "Rebuild Linux base image" : "Build Linux base image",
+                            systemImage: "square.and.arrow.down.on.square")
+                            .padding(.vertical, 4)
+                    }
+                    .disabled(!linuxServiceEnabled || !supported || linuxBuilding || linuxDeleting || building)
+                    if let linuxBaseStatus, linuxBaseStatus.installed {
+                        if linuxBaseStatus.provisioned {
+                            Label("Ready — Linux desktop + builds + computer use.",
+                                systemImage: "checkmark.seal.fill")
+                                .font(.caption).foregroundStyle(.green)
+                        } else {
+                            Label("Installed — desktop/toolchain provisioning incomplete; rebuild.",
+                                systemImage: "checkmark.circle").font(.caption)
+                        }
+                        Button(role: .destructive) {
+                            confirmingLinuxDelete = true
+                        } label: {
+                            Label("Delete Linux base image…", systemImage: "trash")
+                        }
+                        .disabled(!supported || linuxBuilding || linuxDeleting)
+                    }
+                }
+                if let linuxBuildError {
+                    Text(linuxBuildError).font(.caption).foregroundStyle(.red)
                 }
             }
             .disabled(!supported)
+            .confirmationDialog(
+                "Delete the installed Linux base image?", isPresented: $confirmingLinuxDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Delete & rebuild", role: .destructive) {
+                    Task { await deleteLinuxBaseImage() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Removes the installed Linux base so the next build rebuilds it from scratch "
+                    + "(re-downloads the kernel + root filesystem). Running sessions are unaffected.")
+            }
+    }
 
+    // MARK: - Shared sections (apply across both guests)
+
+    @ViewBuilder private var computerUseSection: some View {
+            Section("Computer use") {
+                Picker("Default computer use VM type", selection: $defaultComputerUseVMType) {
+                    ForEach(ComputerUseVMType.allCases, id: \.rawValue) { type in
+                        Text(type.label).tag(type.rawValue)
+                    }
+                }
+                .disabled(!supported)
+                Text("Which guest a general computer-use task uses when either desktop would do. "
+                    + "Mac-only work (Xcode, a macOS/iOS app) always uses the macOS VM; Linux is lighter "
+                    + "and boots faster, so it's the default. Agents still escalate from a container to a "
+                    + "VM only when the work genuinely needs one.")
+                    .settingsCaption()
+
+                Toggle("Let agents create their own Linux containers", isOn: $agentContainersEnabled)
+                    .disabled(!containerServiceEnabled)
+                Text("Exposes the lightweight `linux_container` tool so a sandboxed agent can spin up its "
+                    + "own throwaway Linux containers for isolated work — the cheapest rung below a VM. "
+                    + "Requires the container sandbox service.")
+                    .settingsCaption()
+            }
+    }
+
+    @ViewBuilder private var resourcesSection: some View {
             Section("Per-session VM resources") {
                 Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
                 Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
                 Stepper("Max concurrent VMs: \(maxConcurrent)", value: $maxConcurrent, in: 1...8)
-                Text("macOS caps how many macOS guests run at once (2 on recent releases); extra "
-                    + "agents queue for a VM rather than failing.")
+                Text("Applies to macOS and Linux guests alike. macOS caps how many macOS guests run at "
+                    + "once (2 on recent releases); extra agents queue for a VM rather than failing.")
                     .settingsCaption()
             }
-            .disabled(!serviceEnabled || !supported)
+            .disabled((!serviceEnabled && !linuxServiceEnabled) || !supported)
+    }
 
-            if !runningVMs.isEmpty {
-                Section("Running now") {
-                    ForEach(runningVMs, id: \.name) { vm in
-                        LabeledContent(vm.name, value: vm.ipAddress ?? "booting…")
-                    }
+    @ViewBuilder private var runningNowSection: some View {
+        if !runningVMs.isEmpty {
+            Section("Running now") {
+                ForEach(runningVMs, id: \.name) { vm in
+                    LabeledContent(vm.name, value: vm.ipAddress ?? "booting…")
                 }
             }
+        } else {
+            Section("Running now") {
+                Text("No virtual machines are running right now.")
+                    .settingsCaption()
+            }
         }
-        .formStyle(.grouped)
-        .task { await poll() }
+    }
+
+    // MARK: - Included apps (baked into the base image's /Applications)
+
+    /// One row in the "Included apps" list: the app's Finder icon, its name, its full path, and a
+    /// remove control.
+    @ViewBuilder
+    private func includedAppRow(_ path: String) -> some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                .resizable()
+                .frame(width: 22, height: 22)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(Self.appDisplayName(path)).font(.callout)
+                Text(path)
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer()
+            Button {
+                removeApp(path)
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Remove")
+        }
+    }
+
+    /// The user-facing app name (bundle name minus the `.app` extension).
+    private static func appDisplayName(_ path: String) -> String {
+        ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+    }
+
+    /// Add dragged/browsed URLs, keeping only existing `.app` bundles and de-duplicating against the
+    /// current list. Returns whether anything was accepted (also the `.dropDestination` result).
+    @discardableResult
+    private func addApps(_ urls: [URL]) -> Bool {
+        let fm = FileManager.default
+        let apps = urls.filter {
+            $0.pathExtension.lowercased() == "app" && fm.fileExists(atPath: $0.path)
+        }
+        guard !apps.isEmpty else { return false }
+        var updated = bundledApps
+        for url in apps where !updated.contains(url.path) {
+            updated.append(url.path)
+        }
+        guard updated != bundledApps else { return false }
+        bundledApps = updated
+        MacVMSettings.setBundledAppPaths(bundledApps)
+        return true
+    }
+
+    /// Drop an app from the include list (does not touch the source bundle on disk).
+    private func removeApp(_ path: String) {
+        bundledApps.removeAll { $0 == path }
+        MacVMSettings.setBundledAppPaths(bundledApps)
+    }
+
+    /// Copy the configured apps into every running VM over vsock (no rebuild), surfacing the outcome.
+    private func pushAppsToRunningVMs() async {
+        pushingApps = true
+        appPushStatus = nil
+        defer { pushingApps = false }
+        appPushStatus = await store.pushIncludedAppsToRunningMacVMs()
+    }
+
+    /// Inject the configured apps into the existing base image (boot → copy → power off), so new VMs
+    /// include them without a full rebuild. Refreshes base status afterward.
+    private func addAppsToBase() async {
+        addingToBase = true
+        baseAddStatus = nil
+        defer { addingToBase = false }
+        baseAddStatus = await store.addIncludedAppsToMacVMBase()
+        baseStatus = await store.macVMBaseStatus()
+    }
+
+    /// Browse for one or more `.app` bundles to include, defaulting to `/Applications`.
+    private func chooseApps() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.application]
+        panel.treatsFilePackagesAsDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.message = "Choose “.app” bundles to include in the macOS VM base image"
+        panel.prompt = "Add"
+        if panel.runModal() == .OK { addApps(panel.urls) }
     }
 
     // MARK: - Guest-image (.ipsw) catalog
@@ -640,68 +1094,34 @@ private struct MacVMSettingsTab: View {
         ipswCatalog.first { $0.id == id }
     }
 
-    /// Apply a picker selection: write the chosen image's URL into the restore-image URL setting
-    /// (empty for the default entry or a not-yet-published placeholder).
+    /// Apply a picker selection: point the restore-image URL at the chosen catalog image (empty for a
+    /// not-yet-published placeholder, which the engine treats as "latest supported").
     private func applyIPSWChoice(_ id: String) {
         restoreImageURL = Self.ipswChoice(for: id)?.url ?? ""
     }
 
-    /// Browse for a local `.ipsw` restore image and store its path.
-    private func chooseRestoreImage() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [UTType(filenameExtension: "ipsw")].compactMap { $0 }
-        panel.message = "Choose a macOS restore image (.ipsw)"
-        if panel.runModal() == .OK, let url = panel.url { restoreImagePath = url.path }
+    /// Resolve the picker selection on appearance: an unknown/legacy value falls back to the default
+    /// image and the chosen image's URL is kept in sync. Also clears any stale manual restore-source
+    /// overrides left by the removed "Advanced" panel so they can't silently override the picker.
+    private func reconcileBaseImageChoice() {
+        UserDefaults.standard.removeObject(forKey: MacVMSettings.basePrebuiltPathKey)
+        UserDefaults.standard.removeObject(forKey: MacVMSettings.restoreImagePathKey)
+        if Self.ipswChoice(for: restoreImageChoice) == nil { restoreImageChoice = "macos27-devbeta" }
+        applyIPSWChoice(restoreImageChoice)
     }
 
-    /// Browse for a prebuilt golden base VM bundle (a directory/package) and store its path.
-    private func chooseBasePrebuiltBundle() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.message = "Choose a prebuilt base VM bundle"
-        if panel.runModal() == .OK, let url = panel.url { basePrebuiltPath = url.path }
-    }
-
-    /// Post-build status: exec-ready vs. fully computer-use-ready, with the one-time SIP guidance +
-    /// Recovery button when computer use is enabled but SIP is still on in the guest.
+    /// Post-build status: exec-ready vs. fully computer-use-ready. Semantic AX ships in the base
+    /// image and its grants are written automatically during the build, so once the base is
+    /// provisioned everything — builds, computer use, and semantic AX — is ready.
     @ViewBuilder
     private func baseStatusView(_ status: MacVMBaseStatus) -> some View {
-        // Computer use works host-side on any installed base (no SIP). Show the readiness line, and the
-        // one-time SIP/Recovery step ONLY for the optional semantic AX agent when it's enabled but not
-        // yet ready.
-        if status.axAgentReady {
+        // Computer use works host-side on any installed base; a fully provisioned base adds the toolchain.
+        if status.provisioned {
             Label("Ready — builds + computer use + semantic AX.", systemImage: "checkmark.seal.fill")
-                .font(.caption).foregroundStyle(.green)
-        } else if status.provisioned {
-            Label("Ready — builds + computer use.", systemImage: "checkmark.seal.fill")
                 .font(.caption).foregroundStyle(.green)
         } else {
             Label("Computer use ready. Toolchain provisioning incomplete — rebuild.",
                 systemImage: "checkmark.circle").font(.caption)
-        }
-        if axAgentEnabled && !status.axAgentReady && status.accountProvisioned {
-            VStack(alignment: .leading, spacing: 6) {
-                Label(
-                    "The optional semantic AX agent needs SIP disabled in the guest — a one-time step:",
-                    systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.orange)
-                Text("1. Click **Boot base in Recovery**.\n"
-                    + "2. In the VM: **Utilities ▸ Terminal**, run `csrutil disable`.\n"
-                    + "3. Reboot, then shut the VM down.\n"
-                    + "4. Click **Build base image** again to apply the permissions.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button {
-                    Task { await bootRecovery() }
-                } label: {
-                    Label("Boot base in Recovery", systemImage: "lifepreserver")
-                }
-                .disabled(recoveryBooting)
-            }
         }
     }
 
@@ -710,46 +1130,119 @@ private struct MacVMSettingsTab: View {
         buildError = nil
         defer { building = false }
         do {
-            let path = restoreImagePath.trimmingCharacters(in: .whitespaces)
-            try await store.buildMacVMBaseImage(localRestoreImagePath: path.isEmpty ? nil : path)
+            try await store.buildMacVMBaseImage(localRestoreImagePath: nil)
         } catch {
             buildError = "\(error)"
         }
     }
 
-    /// Boot the golden base into recoveryOS in an interactive window so the operator can
-    /// `csrutil disable` — the lone computer-use step that can't be scripted over SSH.
-    private func bootRecovery() async {
-        recoveryBooting = true
-        buildError = nil
-        defer { recoveryBooting = false }
-        // Claim the base exclusively so a build or a fresh session clone can't read its disk while the
-        // Recovery VM has it booted writable; released when the window closes.
-        let path: String
+    /// Kick off the Linux base build. `linuxBuilding` routes the shared progress bar to the Linux
+    /// section (only one base builds at a time).
+    private func runLinuxBaseBuild() async {
+        linuxBuilding = true
+        linuxBuildError = nil
+        defer { linuxBuilding = false }
         do {
-            path = try await store.beginMacVMBaseRecovery()
+            try await store.buildLinuxVMBaseImage()
+        } catch {
+            linuxBuildError = "\(error)"
+        }
+        linuxBaseStatus = await store.linuxVMBaseStatus()
+    }
+
+    /// Delete the installed Linux base so the next build rebuilds from scratch.
+    private func deleteLinuxBaseImage() async {
+        linuxDeleting = true
+        linuxBuildError = nil
+        defer { linuxDeleting = false }
+        do {
+            try await store.deleteLinuxVMBaseImage()
+            linuxBaseStatus = await store.linuxVMBaseStatus()
+        } catch {
+            linuxBuildError = "\(error)"
+        }
+    }
+
+    /// Delete the installed base (and cached restore image) so the next build reinstalls macOS from
+    /// scratch. Refreshes status immediately so the panel flips back to "Build base image".
+    private func deleteBaseImage(includingRestoreImages: Bool) async {
+        deleting = true
+        buildError = nil
+        defer { deleting = false }
+        do {
+            try await store.deleteMacVMBaseImage(includingRestoreImages: includingRestoreImages)
+            baseStatus = await store.macVMBaseStatus()
+            baseOSVersion = await store.macVMBaseOSVersion()
         } catch {
             buildError = "\(error)"
-            return
         }
-        #if arch(arm64)
-        MacVMRecoveryWindowController.present(baseRootPath: path) {
-            Task { await store.endMacVMBaseRecovery() }
-        }
-        #else
-        await store.endMacVMBaseRecovery()
-        buildError = "Recovery boot requires Apple silicon."
-        #endif
     }
 
     /// Poll base-build progress + the live VM list while the tab is open.
     private func poll() async {
         while !Task.isCancelled {
-            baseProgress = await store.macVMBaseProgress()
+            let progress = await store.macVMBaseProgress()
+            recordBuildPhase(progress)
+            baseProgress = progress
+            // The build ended (surface detached, monitor auto-hidden) — reset the toggle to match.
+            if progress == nil, observingBaseVM {
+                observingBaseVM = false
+                await store.setMacVMBaseObserver(visible: false)
+            }
             runningVMs = await store.runningMacVMs()
             baseOSVersion = await store.macVMBaseOSVersion()
             baseStatus = await store.macVMBaseStatus()
+            linuxBaseStatus = await store.linuxVMBaseStatus()
             try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    /// Grow (or reset) the observed-phase checklist. Phases are reported one at a time and advance
+    /// monotonically, so appending each newly-seen phase preserves build order; a `nil` progress
+    /// (no build running) clears the list for the next run.
+    private func recordBuildPhase(_ progress: MacVMBaseProgress?) {
+        guard let progress else {
+            if !seenBuildPhases.isEmpty { seenBuildPhases = [] }
+            return
+        }
+        if !seenBuildPhases.contains(progress.phase) {
+            seenBuildPhases.append(progress.phase)
+        }
+    }
+
+    /// One row in the build checklist: a green check for a completed stage, or the stage label plus
+    /// an animated linear bar (indeterminate, or determinate when the phase reports a fraction) for
+    /// the stage in progress.
+    @ViewBuilder
+    private func buildStageRow(
+        _ phase: MacVMBaseProgress.Phase, active: Bool, fraction: Double?, detail: String? = nil
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: active ? "circle.fill" : "checkmark.circle.fill")
+                .font(.caption2)
+                .foregroundStyle(active ? AnyShapeStyle(.tint) : AnyShapeStyle(.green))
+                .frame(width: 14)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(MacVMBaseProgress(phase: phase).label)
+                    .font(.caption)
+                    .fontWeight(active ? .semibold : .regular)
+                    .foregroundStyle(active ? .primary : .secondary)
+                if active {
+                    if let fraction {
+                        ProgressView(value: fraction).progressViewStyle(.linear)
+                    } else {
+                        ProgressView().progressViewStyle(.linear)
+                    }
+                    if let detail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
         }
     }
 }
@@ -1128,6 +1621,7 @@ private struct ControlSettingsTab: View {
 
                 Toggle("Enable Nucleic Control on all projects", isOn: $controlByDefault)
                     .disabled(!containerServiceEnabled)
+                LearnMoreLink("What is Nucleic Control?", url: SupportURL.nucleicControl)
             }
 
             Section {
@@ -1502,5 +1996,42 @@ private extension View {
         self.font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Canonical links into the public support site (`nucleic.blakeslee.xyz/support`). The full
+/// how-to lives on the web, so a toggle keeps a one-line hint here and defers the detail —
+/// setup steps, requirements, gotchas — to the matching article via `LearnMoreLink`.
+private enum SupportURL {
+    private static let base = "https://nucleic.blakeslee.xyz"
+    static let home = URL(string: "\(base)/support.html")!
+    static let nucleicControl = URL(string: "\(base)/support/nucleic-control.html")!
+    static let sandboxes = URL(string: "\(base)/support/sandboxes.html")!
+    static let macVMs = URL(string: "\(base)/support/virtual-machines.html")!
+    static let macVMBaseImage = URL(string: "\(base)/support/macos-vm-base-image.html")!
+    static let macVMComputerUse = URL(string: "\(base)/support/macos-vm-computer-use.html")!
+    static let macVMAXAgent = URL(string: "\(base)/support/macos-vm-ax-agent.html")!
+}
+
+/// A compact, caption-weight "Learn more" link to a support article. Sits directly under a
+/// toggle's short hint, replacing the long inline instructions that used to clutter the UI.
+private struct LearnMoreLink: View {
+    private let label: String
+    private let url: URL
+
+    init(_ label: String = "Learn more", url: URL) {
+        self.label = label
+        self.url = url
+    }
+
+    var body: some View {
+        Link(destination: url) {
+            HStack(spacing: 3) {
+                Text(label)
+                Image(systemName: "arrow.up.right").imageScale(.small)
+            }
+            .font(.caption)
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

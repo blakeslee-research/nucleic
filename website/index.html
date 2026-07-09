@@ -97,8 +97,8 @@
   .nav{display:flex;align-items:center;gap:22px;font-size:14px;color:var(--ink-soft)}
   .nav a{text-decoration:none}
   .nav .lk:hover{color:var(--ink)}
-  /* Top-bar download (and the iPhone-app link beside it) stays hidden until the
-     hero's download scrolls out of view — the hero carries both until then */
+  /* Top-bar download (and the Support + iPhone-app links beside it) stay hidden until
+     the hero's download scrolls out of view — the hero carries them until then */
   #nav-dl,#nav-ip{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);transition:opacity .2s ease, transform .2s ease, visibility .2s ease}
   #nav-dl.show,#nav-ip.show{opacity:1;visibility:visible;pointer-events:auto;transform:none}
   .btn{
@@ -786,6 +786,30 @@
   .ncard p{margin:0;color:var(--ink-soft);font-size:13.5px;line-height:1.55}
   .native .foot-note{margin:22px 0 0;font-family:var(--mono);font-size:12px;color:var(--ink-faint);text-align:center}
 
+  /* ---------- virtualization (the isolation pillar) ---------- */
+  .virt{padding:56px 0 16px}
+  .virt .head{max-width:56ch;margin:0 0 30px}
+  .virt .head h2{font-size:clamp(24px,3.4vw,34px);font-weight:600;letter-spacing:-.025em;margin:8px 0 12px}
+  .virt .head h2 .em{
+    background:linear-gradient(100deg,var(--rust),var(--pink) 45%,var(--magenta) 70%,var(--blue));
+    -webkit-background-clip:text;background-clip:text;color:transparent;
+  }
+  .virt .head p{margin:0;color:var(--ink-soft);font-size:15.5px;max-width:54ch}
+  .virt-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  @media (max-width:760px){.virt-grid{grid-template-columns:1fr}}
+  .vcard{
+    position:relative;border:1px solid var(--line);border-radius:16px;background:var(--panel);
+    padding:24px 24px 26px;overflow:hidden;
+  }
+  /* a faint corner wash so the pillar reads a touch richer than the plain cards */
+  .vcard::after{
+    content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;
+    background:radial-gradient(120% 130% at 100% 0%, color-mix(in srgb,var(--blue) 7%,transparent), transparent 46%);
+  }
+  .vcard .ic{width:26px;height:26px;display:block;margin-bottom:15px}
+  .vcard h3{font-size:17px;font-weight:600;letter-spacing:-.01em;margin:0 0 7px}
+  .vcard p{margin:0;color:var(--ink-soft);font-size:14px;line-height:1.6}
+
   /* ---------- trust line (inside the access card) ---------- */
   .panel-trust{max-width:80ch;margin:22px auto 0;font-size:12.5px;color:var(--ink-soft);letter-spacing:.01em;line-height:1.6}
 
@@ -802,7 +826,7 @@
   .access p{color:var(--ink-soft);margin:14px auto 0;max-width:40ch;font-size:15.5px}
   .access .cta-row{justify-content:center}
 
-  footer{border-top:1px solid var(--line-2);padding:30px 0 50px}
+  footer{border-top:1px solid var(--line-2);padding:30px 0 88px}
   .foot{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;color:var(--ink-faint);font-size:13px}
   .foot .mono{font-size:12px}
   .foot-end{display:flex;flex-direction:column;align-items:flex-end;gap:4px;text-align:right}
@@ -1481,6 +1505,38 @@
   </div>
 </section>
 
+<!-- ===== virtualization ===== -->
+<section class="virt" id="virtualization">
+  <div class="wrap">
+    <div class="head">
+      <div class="kicker">Built on virtualization</div>
+      <h2>Real machines, <span class="em">summoned on demand</span>.</h2>
+      <p>When an agent needs a safe place to work, Nucleic conjures a real machine for it — a genuine computer running right on your Mac, walled off from everything else. The agent can install, run, and break whatever it likes inside, and your Mac never feels a thing. When the work is done, the machine simply disappears.</p>
+    </div>
+    <div class="virt-grid">
+
+      <div class="vcard">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg>
+        <h3>A real place to work</h3>
+        <p>Not a flimsy wrapper — a genuine machine, with real walls around it. An agent gets room to work exactly as it would on its own computer, while your Mac stays completely untouched.</p>
+      </div>
+
+      <div class="vcard">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--rust)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8 20h8M12 16.5V20"/></svg>
+        <h3>A whole Mac in a window</h3>
+        <p>For work that needs a real Mac — building an app, clicking through a live interface — Nucleic hands an agent an entire macOS to itself, right there on screen for you to watch it work.</p>
+      </div>
+
+      <div class="vcard">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--magenta)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 9"/><path d="M3 21v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 15"/></svg>
+        <h3>Fresh every time, gone when done</h3>
+        <p>Machines appear the moment they're needed and vanish the moment they're not — clean on every run, with no leftover state, nothing to reset, and nothing left behind.</p>
+      </div>
+
+    </div>
+  </div>
+</section>
+
 <!-- ===== native to Apple ===== -->
 <section class="native" id="native">
   <div class="wrap">
@@ -1583,6 +1639,7 @@
       Nucleic
     </div>
     <div class="foot-links">
+      <a href="/support.html">Support</a>
       <a href="/trusted-tester.html">Trusted testers</a>
       <a href="/privacy.html">Privacy</a>
       <a href="/terms.html">Terms</a>
@@ -1649,7 +1706,7 @@
 <script>
   // Reveal the top-bar "Download for Apple Silicon" button and the "iPhone app"
   // link only once the hero's own download button has scrolled out of view above
-  // the viewport — until then the hero carries both, and the bar stays aligned.
+  // the viewport — until then the hero carries them, and the bar stays aligned.
   (function () {
     var navBtn = document.getElementById("nav-dl");
     var navIp = document.getElementById("nav-ip");

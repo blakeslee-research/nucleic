@@ -1083,6 +1083,14 @@ public final class AppStore: ConflictArbiter {
     private var controlUsageSample: ContainerResourceSample?
     private var controlUsageProbe: Task<Void, Never>?
 
+    /// Last-known resource samples for the Control panel's per-session macOS-VM meters, keyed by VM
+    /// name and refreshed *off* the snapshot's critical path — same rationale as `controlUsageSample`:
+    /// the probe SSHes into the guest (a two-sample `top` sleeps ~1 s), so `controlSnapshot` serves the
+    /// cached reading and a background task keeps it fresh. `macVMUsageProbes` is the per-name
+    /// single-flight guard, and both are pruned to the currently-running set each snapshot.
+    private var macVMUsageSamples: [String: MacVMResourceSample] = [:]
+    private var macVMUsageProbes: Set<String> = []
+
     /// The shared sandbox container's in-flight first-run download (kernel / runtime / image pull +
     /// unpack), or `nil` when nothing is downloading — the steady state once everything is cached.
     /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
@@ -1096,6 +1104,14 @@ public final class AppStore: ConflictArbiter {
     /// `arbitrate` grant), since new work can land and ship anew. Lives on the `@MainActor` so
     /// the check-and-set in `markShippedIfLanded` is atomic against concurrent git reports.
     private var agentMergeShippedSessions: Set<SessionID> = []
+
+    /// Per session, the id of the edit tool call that most recently arbitrated each (normalized,
+    /// repo-relative) path. `recordLockEvent` reads it to tag a lock-acquire/wait note with the
+    /// edit it brackets, so a subagent's lock notes route into its transcript card (via the
+    /// projection's tool-call→parent map) instead of the main transcript. Keyed by exactly the
+    /// `ConflictDetector.normalize`d path the `LockManager` reports back, so lookup is exact.
+    /// Bounded by the files a live session has touched; cleared wholesale in `forgetShipState`.
+    private var editToolUseByPath: [SessionID: [String: String]] = [:]
 
     public init(
         database: any SessionMetadataStore,
@@ -1704,11 +1720,72 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.runningVMs()
     }
 
+    /// Copy the currently-configured "Included apps" (``MacVMSettings/bundledAppPaths``) into every
+    /// running per-session macOS VM over vsock, so live clones get them without a base rebuild. Returns
+    /// a short, human-readable summary for the settings panel (how many VMs got the apps, and any
+    /// per-VM failures). Never throws — a VM that fails is folded into the summary.
+    public func pushIncludedAppsToRunningMacVMs() async -> String {
+        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        let apps = MacVMSettings.bundledAppPaths
+        guard !apps.isEmpty else { return "No included apps are configured to copy." }
+        let running = await macVMManager.runningVMs()
+        guard !running.isEmpty else { return "No macOS VMs are running to copy into." }
+
+        var succeeded = 0
+        var failures: [String] = []
+        for vm in running {
+            do {
+                let installed = try await macVMManager.installApps(name: vm.name, appPaths: apps)
+                if !installed.isEmpty { succeeded += 1 }
+            } catch {
+                failures.append("\(vm.name): \(error)")
+            }
+        }
+
+        let appWord = apps.count == 1 ? "app" : "apps"
+        let vmWord = running.count == 1 ? "VM" : "VMs"
+        if failures.isEmpty {
+            return "Copied \(apps.count) \(appWord) into \(succeeded) running \(vmWord)."
+        }
+        let failLine = failures.joined(separator: "; ")
+        if succeeded == 0 {
+            return "Couldn't copy into any running \(vmWord): \(failLine)"
+        }
+        return "Copied into \(succeeded) of \(running.count) \(vmWord); \(failures.count) failed: \(failLine)"
+    }
+
+    /// Inject the currently-configured "Included apps" into the golden base image without a full
+    /// rebuild (the engine boots the base briefly, copies them in, and powers it off), so every future
+    /// session clone includes them. Returns a short, human-readable summary for the settings panel;
+    /// never throws — a failure is folded into the message.
+    public func addIncludedAppsToMacVMBase() async -> String {
+        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        let apps = MacVMSettings.bundledAppPaths
+        guard !apps.isEmpty else { return "No included apps are configured to add." }
+        do {
+            let installed = try await macVMManager.installAppsIntoBase(appPaths: apps)
+            let n = installed.count
+            guard n > 0 else { return "No apps were added (the selected bundles no longer exist)." }
+            return "Added \(n) app\(n == 1 ? "" : "s") to the base image. New VMs will include "
+                + "\(n == 1 ? "it" : "them")."
+        } catch {
+            return "Couldn't add apps to the base image: \(error)"
+        }
+    }
+
     /// The current GUI screenshot (base64 JPEG) of a running per-session macOS VM, for the live monitor
     /// panel. `nil` when the service isn't wired, the VM isn't running, or capture is unavailable.
     public func captureMacVMScreen(name: String) async -> String? {
         guard let macVMManager else { return nil }
         return await macVMManager.captureScreen(name: name)
+    }
+
+    /// Show or hide the **operator-assist viewer** for the named session VM — the live, interactive
+    /// guest window the user drives by hand when the agent calls `mac_vm_request_operator`. `visible:
+    /// true` brings it on-screen (over which the walkthrough popup floats); `false` returns it
+    /// off-screen once the hand-off is done. No-op when the VM service isn't wired.
+    public func presentMacVMOperatorViewer(name: String, visible: Bool) async {
+        await macVMManager?.presentOperatorAssist(name: name, visible: visible)
     }
 
     /// Kick off the (long, one-time) golden base-image build: download + install macOS, create the
@@ -1721,6 +1798,51 @@ public final class AppStore: ConflictArbiter {
             throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
         }
         try await macVMManager.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
+    }
+
+    /// Delete the built base image so the next ``buildMacVMBaseImage(localRestoreImagePath:)`` reinstalls
+    /// macOS **from scratch** (the full install, not the reentrant re-provision). When
+    /// `includingRestoreImages` is set, the cached `.ipsw` is cleared too, so the restore image is
+    /// re-downloaded. Throws if the base is busy (a build in flight or a Recovery window open).
+    public func deleteMacVMBaseImage(includingRestoreImages: Bool) async throws {
+        guard let macVMManager else {
+            throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
+        }
+        try await macVMManager.deleteBaseImage(includingRestoreImages: includingRestoreImages)
+    }
+
+    /// Show or hide the diagnostic monitor window for the in-flight base build — a live
+    /// `VZVirtualMachineView` of the provisioning guest, for watching a build that's stuck.
+    public func setMacVMBaseObserver(visible: Bool) async {
+        await macVMManager?.setBaseProvisionObserver(visible: visible)
+    }
+
+    // MARK: - Linux VM base image (settings panel)
+
+    /// The **Linux** base image's provisioning status (installed / desktop+toolchain provisioned), for
+    /// the settings panel. Shares the build-progress bar with the macOS base via ``macVMBaseProgress()``
+    /// (only one base builds at a time).
+    public func linuxVMBaseStatus() async -> MacVMBaseStatus {
+        await macVMManager?.linuxBaseStatus() ?? MacVMBaseStatus(os: .linux)
+    }
+
+    /// Kick off the (long, one-time) golden **Linux** base-image build: download the kernel + rootfs,
+    /// assemble the root filesystem in-guest, then provision the minimal Wayland desktop + toolchain.
+    /// Progress is polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
+    public func buildLinuxVMBaseImage() async throws {
+        guard let macVMManager else {
+            throw MacVMError.unavailable("the Linux VM service isn't wired in this build")
+        }
+        try await macVMManager.buildLinuxBaseImage()
+    }
+
+    /// Delete the built Linux base so the next ``buildLinuxVMBaseImage()`` rebuilds from scratch.
+    /// Throws if the base is busy (a build in flight).
+    public func deleteLinuxVMBaseImage() async throws {
+        guard let macVMManager else {
+            throw MacVMError.unavailable("the Linux VM service isn't wired in this build")
+        }
+        try await macVMManager.deleteLinuxBaseImage()
     }
 
     public func renameProject(_ id: ProjectID, to name: String) async {
@@ -2775,6 +2897,7 @@ public final class AppStore: ConflictArbiter {
         shipStatuses[id] = nil
         shippedAt[id] = nil
         agentMergeShippedSessions.remove(id)
+        editToolUseByPath[id] = nil
     }
 
     /// React to a merge-queue status change: mirror it for the UI, log a transcript note
@@ -2910,13 +3033,24 @@ public final class AppStore: ConflictArbiter {
         // fold it onto the edit's tool card it brackets (LOCKING §4) instead of leaving it as a
         // standalone row — which, anchored after the tool-use start, otherwise always renders
         // after the call. The plain text/icon remain the fallback for an unfoldable note.
+        //
+        // `waiting`/`acquired` are also tagged with the edit that acquired the lock (looked up by
+        // path), so a subagent's contention notes nest in its transcript card rather than leaking
+        // to the main transcript. `released` is left untagged: it fires at land/turn-end — after
+        // the editing subagent has returned — so it is a session-level moment, and tagging a note
+        // emitted outside its subagent's live scope would also risk the incremental projector
+        // diverging across a seal seam.
+        let owner = editToolUseByPath[sessionID]
+        func editOf(_ paths: [String]) -> String? { paths.lazy.compactMap { owner?[$0] }.first }
         switch event {
         case .waiting(let paths):
             await controller.note("Waiting for a lock on \(Self.lockPathList(paths))…", icon: "hourglass",
-                                  lockEvent: true, lock: NoteLock(state: .waiting, paths: paths))
+                                  lockEvent: true, lock: NoteLock(state: .waiting, paths: paths),
+                                  toolCallID: editOf(paths))
         case .acquired(let paths):
             await controller.note("Lock acquired on \(Self.lockPathList(paths)).", icon: "lock.fill",
-                                  lockEvent: true, lock: NoteLock(state: .acquired, paths: paths))
+                                  lockEvent: true, lock: NoteLock(state: .acquired, paths: paths),
+                                  toolCallID: editOf(paths))
         case .released(let paths):
             await controller.note("Lock released on \(Self.lockPathList(paths)).", icon: "lock.open",
                                   lockEvent: true, lock: NoteLock(state: .released, paths: paths))
@@ -2974,7 +3108,9 @@ public final class AppStore: ConflictArbiter {
     /// Acquire their locks in the session's root-tree domain — granted instantly if free, else the
     /// call parks in the queue (all-or-nothing + demotion) until every file is free, then resumes.
     /// No prompt (automatic). Fail-open on any gap so a coordination miss never blocks an agent.
-    public func arbitrate(sessionID: SessionID, task: String, files: [String]) async -> ArbitrationOutcome {
+    public func arbitrate(
+        sessionID: SessionID, task: String, files: [String], toolUseID: String? = nil
+    ) async -> ArbitrationOutcome {
         guard let controller = controllers[sessionID] else { return ArbitrationOutcome(.noConflict) }
         let session = await controller.snapshot.session
         guard let domain = lockDomain(for: session) else { return ArbitrationOutcome(.noConflict) }
@@ -2991,6 +3127,14 @@ public final class AppStore: ConflictArbiter {
             .map { stripWorktreePrefix($0, session.worktreePath) }
             .map(ConflictDetector.normalize).filter { !$0.isEmpty }
         guard !candidateFiles.isEmpty else { return ArbitrationOutcome(.noConflict) }  // nothing predicted to lock yet
+
+        // Remember which edit is acquiring these paths so the lock-lifecycle notes the LockManager
+        // emits (keyed only by session + path) can be attributed back to that edit — and thus nest
+        // in the subagent's card when the edit belongs to one. Only the real edit gate carries a
+        // tool-use id; the pre-edit `check_conflict` probe passes nil and leaves the map untouched.
+        if let toolUseID, !toolUseID.isEmpty {
+            for path in candidateFiles { editToolUseByPath[sessionID, default: [:]][path] = toolUseID }
+        }
 
         let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
         if willWait {
@@ -3233,7 +3377,7 @@ public final class AppStore: ConflictArbiter {
                     // what landed (a `.noop` changed nothing, so it stays silent).
                     await controller.note(
                         "\(NoteEvent.nvrsionPrefix) landed \(rel) · \(sha.prefix(7))",
-                        icon: "checkmark.circle")
+                        icon: "checkmark.circle", toolCallID: change.toolCallID)
                 }
                 // Keep-warm (NVRSION §4): the file is landed but stays held; mark it warm so the
                 // sweep releases it once it goes idle past the project's keepWarmIdle (or at turn-end).
@@ -3242,10 +3386,10 @@ public final class AppStore: ConflictArbiter {
                 startNvrsionKeepWarmIfNeeded()
             case .rejected(let why):
                 await controller.note("\(NoteEvent.nvrsionPrefix) pre-land check rejected \(rel): \(why)",
-                                      icon: "exclamationmark.triangle")
+                                      icon: "exclamationmark.triangle", toolCallID: change.toolCallID)
             case .failed(let why):
                 await controller.note("\(NoteEvent.nvrsionPrefix) could not land \(rel): \(why)",
-                                      icon: "exclamationmark.triangle")
+                                      icon: "exclamationmark.triangle", toolCallID: change.toolCallID)
             }
         case .runFinished:
             // Turn-end: if this turn landed work, fold its contribution into the trunk's running
@@ -3887,13 +4031,17 @@ public final class AppStore: ConflictArbiter {
             }
         }
 
-        // Walk the live controllers once: count Control sessions and build their autoship entries.
+        // Walk the live controllers once: count Control sessions, build their autoship entries, and
+        // index every session by its macOS-VM name so a running VM below can show its chat's title
+        // and be observable (mapping covers all sessions, not just Control ones — VMs are per-session).
         let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
         let nowDate = now()
         var activeSessions = 0
         var autoship: [AutoshipEntry] = []
+        var sessionByVMName: [String: (id: SessionID, title: String)] = [:]
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
+            sessionByVMName[MacVMManager.vmName(for: session.id)] = (session.id, session.title)
             guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
             activeSessions += 1
             // Show a session when autoship is armed or the queue has acted on it (so the section
@@ -3921,12 +4069,49 @@ public final class AppStore: ConflictArbiter {
             activeSessions: activeSessions, controlProjects: controlProjectIDs.count,
             usage: usage)
 
+        // Per-session macOS guest VMs. Each running VM becomes a row with its session title, live
+        // status (booting until it has an IP), and a cached CPU/RAM sample the background probe keeps
+        // fresh. Only attempted on a host that can run macOS guests; the caches are pruned to the
+        // running set so a stopped VM's last reading doesn't linger.
+        var vms: [ControlVMEntry] = []
+        if macVMSupported, let macVMManager {
+            let running = await macVMManager.runningVMs()
+            let liveNames = Set(running.map(\.name))
+            macVMUsageSamples = macVMUsageSamples.filter { liveNames.contains($0.key) }
+            macVMUsageProbes = macVMUsageProbes.filter { liveNames.contains($0) }
+            for entry in running {
+                let mapped = sessionByVMName[entry.name]
+                vms.append(ControlVMEntry(
+                    sessionID: mapped?.id, name: entry.name,
+                    title: mapped?.title ?? "macOS VM",
+                    booting: entry.ipAddress == nil,
+                    usage: macVMUsageSamples[entry.name]))
+                refreshMacVMUsageInBackground(name: entry.name)
+            }
+            vms.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
+
         return ControlSnapshot(
             container: container, autoship: autoship,
             locks: await lockQueueSnapshot(), activity: gitInterceptorEvents,
             // The store keeps a deeper history (for the log), but the panel only renders the recent
             // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
-            commands: Array(commandInterceptorEvents.prefix(80)))
+            commands: Array(commandInterceptorEvents.prefix(80)),
+            vms: vms)
+    }
+
+    /// Refresh one VM's cached resource sample off the snapshot's critical path. Single-flight per VM
+    /// (a probe already in flight for `name` is left to finish), so a slow guest `top` can't pile up a
+    /// new probe on every 2 s poll. Mirrors `refreshControlUsageInBackground` for the container.
+    private func refreshMacVMUsageInBackground(name: String) {
+        guard !macVMUsageProbes.contains(name), let macVMManager else { return }
+        macVMUsageProbes.insert(name)
+        Task { [weak self] in
+            let sample = await macVMManager.sampleResourceUsage(name: name)
+            guard let self else { return }
+            if let sample { self.macVMUsageSamples[name] = sample }
+            self.macVMUsageProbes.remove(name)
+        }
     }
 
     /// Refresh the cached container resource sample off the snapshot's critical path. Single-flight:

@@ -1,14 +1,17 @@
 import Foundation
 
 /// Computer-use over the macOS guest: the agent SEES the VM's screen (screenshots) and DRIVES its
-/// mouse / keyboard / apps, using the VM as its own Mac development simulator. Everything runs in the
-/// guest over the existing SSH channel; the framework has no host-side screen/input API for Mac guests.
+/// mouse / keyboard / apps, using the VM as its own Mac development simulator. The framework has no
+/// host-side screen/input API for Mac guests, so this is done two ways — both **network-free**:
+///   • the **host-side surface** (`VZVirtualMachineView` framebuffer + synthesized HID) — the default,
+///     needs no guest software, no TCC, no SIP; and
+///   • the **native in-guest agent** over vsock (AX-semantic ops, and pixel ops via CGEvent).
 ///
-/// **The one governing fact** (see docs/MACOS_VM.md §computer-use): an SSH command lands in launchd's
-/// *Background* domain, but `screencapture`/`cliclick` must run inside the console user's *Aqua* GUI
-/// session. So every command here is re-dispatched with `launchctl asuser $(id -u) <abs-path>`, and the
-/// base image is provisioned with **auto-login** (so an Aqua session exists) plus pre-granted **Screen
-/// Recording** + **Accessibility** TCC (the tools no-op / capture black without them).
+/// A last-resort fallback drives `screencapture`/`cliclick` inside the guest **over the vsock exec
+/// channel** (``run``). Because those tools must run in the console user's *Aqua* GUI session (an exec
+/// lands in launchd's *Background* domain), each is re-dispatched with `launchctl asuser $(id -u)
+/// <abs-path>`, and it needs Screen Recording + Accessibility TCC — which is why the surface/agent
+/// paths above are preferred (they avoid those permission prompts entirely).
 ///
 /// Coordinates: the VZ display is 1920×1200 @ 80 PPI (1×, non-Retina), so screenshot pixels map 1:1 to
 /// click coordinates — the agent targets exactly what it sees, no scaling.
@@ -23,26 +26,42 @@ extension MacVMEngine {
     /// captures; `cursor_position` returns the pointer location as text; `wait` pauses then captures.
     /// Invalid/missing coordinates yield a `denied`-style text with no image (the caller maps it).
     ///
-    /// Routing (docs/MACOS_VM.md §12):
-    ///   1. `ax_*` semantic actions → the **native in-guest agent** (optional AX add-on; needs the
-    ///      agent + its TCC grants, i.e. SIP). No SSH/host equivalent.
+    /// Routing (docs/MACOS_VM.md §12) — every path is network-free:
+    ///   1. `ax_*` semantic actions → the **native in-guest agent** over vsock (needs the AX TCC
+    ///      grants, written automatically during the base build). No host equivalent.
     ///   2. all **pixel** actions → the **host-side surface** (VZVirtualMachineView framebuffer capture
     ///      + synthesized HID) when the VM has one — the default, SIP-free path. `launch_app` has no
-    ///      HID analogue, so it uses SSH `open -a` (which needs no TCC either).
-    ///   3. legacy fallback (a VM booted without a surface): the native agent's pixel ops, else the SSH
-    ///      `screencapture`/`cliclick` path.
+    ///      HID analogue, so it uses the agent's vsock exec `open -a` (which needs no TCC either).
+    ///   3. legacy fallback (a VM booted without a surface): the native agent's pixel ops, else the
+    ///      vsock-exec `screencapture`/`cliclick` path.
     public func performComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
         ref: String? = nil, value: String? = nil,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
         if Self.axActions.contains(action) {
+            // Linux: route to the in-guest **AT-SPI semantic agent** (docs/LINUX_VM_SEMANTIC_AGENT.md)
+            // over its own vsock port. Same `ax_*` NDJSON wire as macOS, so the AX handler is reused; if
+            // the agent isn't present (base built without it, or not up yet), fall back to pixels.
+            if live[name]?.os == .linux {
+                guard let client = await linuxA11yClient(name: name) else {
+                    return (
+                        nil,
+                        "The '\(action)' semantic AX action needs the in-guest AT-SPI agent, which this "
+                            + "Linux VM doesn't have (rebuild the base with the a11y agent). Use screenshot "
+                            + "+ pixel actions (left_click / type / scroll) instead."
+                    )
+                }
+                return await performAXComputerAction(
+                    name: name, client: client, action: action, x: x, y: y, text: text,
+                    ref: ref, value: value)
+            }
             guard let client = await agentClient(name: name) else {
                 return (
                     nil,
                     "The '\(action)' action needs the optional semantic AX agent, which this VM "
-                        + "doesn't have (enable it in Settings ▸ Virtual Machines — it needs the "
-                        + "one-time SIP step). Use screenshot + pixel actions instead."
+                        + "doesn't have (enable it in Settings ▸ Virtual Machines and rebuild the base). "
+                        + "Use screenshot + pixel actions instead."
                 )
             }
             return await performAXComputerAction(
@@ -55,7 +74,8 @@ extension MacVMEngine {
                 name: name, action: action, x: x, y: y, text: text,
                 scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
         }
-        // Legacy fallback: a VM booted without a surface (agent pixel ops, then SSH).
+        // Legacy fallback: a VM booted without a surface (agent pixel ops, then the vsock-exec
+        // screencapture/cliclick path).
         if let client = await agentClient(name: name),
             let native = await performAgentComputerAction(
                 name: name, client: client, action: action, x: x, y: y, text: text,
@@ -64,7 +84,7 @@ extension MacVMEngine {
         {
             return native
         }
-        return try await performSSHComputerAction(
+        return try await performShellComputerAction(
             name: name, action: action, x: x, y: y, text: text,
             scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
     }
@@ -148,9 +168,10 @@ extension MacVMEngine {
         }
     }
 
-    /// Today's SSH + `launchctl asuser` + screencapture/cliclick implementation — the fallback path
-    /// (and the only one on a pre-agent base image).
-    func performSSHComputerAction(
+    /// The `launchctl asuser` + screencapture/cliclick implementation, driven over the **vsock exec
+    /// channel** (``run``) — the last-resort fallback for a VM with the agent but no host surface and
+    /// where the agent's native pixel ops didn't apply. Prefer the surface/agent paths (no TCC).
+    func performShellComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
@@ -221,11 +242,10 @@ extension MacVMEngine {
         return (
             nil,
             "The action ran, but no screenshot came back (empty or too large). The guest may be "
-                + "missing Screen Recording permission (TCC), the display may not be ready yet, or — on "
-                + "a macOS 26/27 guest — the known VZ framebuffer bug may be blanking app windows. On "
-                + "such guests use the semantic `ax_dump` + `ax_*` actions instead (they read and drive "
-                + "the UI without pixels, via the VM's native agent); a macOS 15 base image is the "
-                + "fallback only when that agent isn't installed (see docs/MACOS_VM_NATIVE_AGENT.md).")
+                + "missing Screen Recording permission (TCC), or the display may not be ready yet. If "
+                + "screenshots stay blank or unavailable, use the semantic `ax_dump` + `ax_*` actions "
+                + "instead (they read and drive the UI without pixels, via the VM's native agent; see "
+                + "docs/MACOS_VM_NATIVE_AGENT.md).")
     }
 
     func screenSummary(for action: String) -> String {

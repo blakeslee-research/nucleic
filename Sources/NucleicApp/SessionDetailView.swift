@@ -1823,10 +1823,36 @@ struct ApprovalBar: View {
         return .init(command: request.input["command"]?.stringValue ?? "", others: others)
     }
 
+    /// Whether this is a `mac_vm_request_operator` request — the agent asking the user to operate the
+    /// session's macOS VM by hand (CAPTCHA / login). Rendered as its own card with an "Open viewer &
+    /// help" action, rather than the raw `{"instructions": …}` JSON the generic detail box would show.
+    private var isOperatorAssist: Bool {
+        request.toolName == MCPApprovalServer.qualifiedMacVMOperatorToolName
+    }
+
+    /// The agent's instructions for an operator-assist request — what the user should do in the VM.
+    private var operatorInstructions: String? {
+        guard isOperatorAssist,
+              let s = request.input["instructions"]?.stringValue,
+              !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return s
+    }
+
+    /// The agent's stated reason a human is required, for an operator-assist request (a claim).
+    private var operatorReason: String? {
+        guard isOperatorAssist,
+              let s = request.input["reason"]?.stringValue,
+              !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return s
+    }
+
     /// Whether a structured card carries the request's detail — when one does, the title row
     /// just states the gate and the card supplies the specifics.
     private var showsCard: Bool {
         gitBlock != nil || shellBlock != nil || hostExecCommand != nil || hostCommandConflict != nil
+            || isOperatorAssist
     }
 
     var body: some View {
@@ -1847,7 +1873,7 @@ struct ApprovalBar: View {
                         .textSelection(.enabled)
                     // The host-exec and conflict cards name the tool in their own headers, so the
                     // generic `mcp__…__host_exec · hostExec` line would only repeat it less legibly.
-                    if hostExecCommand == nil, hostCommandConflict == nil {
+                    if hostExecCommand == nil, hostCommandConflict == nil, !isOperatorAssist {
                         Text("\(request.toolName) · \(request.risk.rawValue)")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
@@ -1882,6 +1908,13 @@ struct ApprovalBar: View {
                     reasonAudit = await store.intelligence.auditHostExecReason(
                         command: hostExecCommand, reason: reason)
                 }
+            } else if isOperatorAssist {
+                // A `mac_vm_request_operator` call: the agent needs the user to operate the VM by hand.
+                // Show what to do + why, instead of the raw `{"instructions": …}` JSON; the buttons
+                // below open the interactive viewer.
+                MacVMOperatorRequestCard(
+                    instructions: operatorInstructions ?? "",
+                    reason: operatorReason, tint: palette.attention)
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
@@ -1908,6 +1941,17 @@ struct ApprovalBar: View {
                     Button("Run anyway") { respond(.allow()) }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent)
+                } else if isOperatorAssist {
+                    // Operator hand-off: "Decline" tells the agent the user won't help; "Open viewer &
+                    // help" hands the user the interactive VM + a walkthrough popup. The popup — NOT
+                    // this button — resolves the approval (with {completed, note}) once the user is done,
+                    // so opening the viewer leaves the request pending on purpose.
+                    Button("Decline") { respond(.deny(reason: "The user declined to help operate the VM.")) }
+                    Button("Open viewer & help") {
+                        MacVMOperatorAssistController.shared.begin(request: request, store: store)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
                 } else {
                     Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
                     if request.risk == .hostExec {

@@ -556,7 +556,8 @@ public actor GrokACPBackend: AgentBackend {
         let editPaths = GrokACPDecoder.editPaths(forKind: kindStr, rawInput: rawInput, locations: locations)
         if let conflictCoordinator, !editPaths.isEmpty {
             let outcome = await conflictCoordinator.arbitrate(
-                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths)
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
+                toolUseID: toolCallID)
             switch outcome.resolution {
             case .deferred, .cancelled:
                 await reply(.deny(reason: nil))  // blocked: another active Nucleic agent owns these files

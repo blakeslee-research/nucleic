@@ -4,10 +4,9 @@ import PackageDescription
 // The native in-guest automation agent for Nucleic's macOS VMs (docs/MACOS_VM_NATIVE_AGENT.md).
 //
 // A SEPARATE package from the main Nucleic one on purpose: the main package's platform floor is
-// macOS 26 (the host app needs the macOS-26 containerization framework), but this binary runs INSIDE
-// the guest — and the recommended computer-use guest is macOS 15 (Sequoia), because of the Tahoe
-// framebuffer bug (docs/MACOS_VM.md §12.6). SwiftPM has no per-target platform floors, so the agent
-// gets its own package with a macOS 14 floor (`SCScreenshotManager` is macOS 14+).
+// macOS 26 (the host app's deployment floor), but this binary runs INSIDE the guest. SwiftPM has no
+// per-target platform floors, so the agent gets its own package with a macOS 14 floor so it can run
+// in the guest session (`SCScreenshotManager` is macOS 14+).
 //
 // Built on the HOST (scripts/build-vm-agent.sh wraps it into a signed NucleicVMAgent.app) and baked
 // into the golden base image by scripts/provision-macos-guest.sh; never shipped with the host app.

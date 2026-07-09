@@ -22,18 +22,37 @@ public struct MacVMBundle: Sendable, Equatable {
     public let root: URL
     public init(root: URL) { self.root = root }
 
+    // macOS-guest artifacts (Mac platform identity + NVRAM).
     public var hardwareModelURL: URL { root.appendingPathComponent("HardwareModel") }
     public var machineIdentifierURL: URL { root.appendingPathComponent("MachineIdentifier") }
     public var auxiliaryStorageURL: URL { root.appendingPathComponent("AuxiliaryStorage") }
+    /// The system disk — the macOS install, or (for a Linux guest) the ext4 root filesystem.
     public var diskImageURL: URL { root.appendingPathComponent("Disk.img") }
     public var macAddressURL: URL { root.appendingPathComponent("MACAddress") }
     public var metadataURL: URL { root.appendingPathComponent("bundle.json") }
 
-    /// True when every artifact needed to boot the guest is present.
-    public var isComplete: Bool {
+    // Linux-guest artifacts (`VZLinuxBootLoader` boots an external kernel + initrd; there is no
+    // in-disk bootloader). The kernel is an *uncompressed* arm64 `Image`; the cmdline is persisted so
+    // a clone boots with the exact command line the base was provisioned under.
+    public var kernelURL: URL { root.appendingPathComponent("vmlinux") }
+    public var initrdURL: URL { root.appendingPathComponent("initrd.img") }
+    public var cmdlineURL: URL { root.appendingPathComponent("cmdline") }
+
+    /// True when every artifact needed to boot a **macOS** guest is present.
+    public var isComplete: Bool { isComplete(for: .macOS) }
+
+    /// True when every artifact needed to boot `os` is present. A macOS guest needs the Mac platform
+    /// identity + NVRAM + disk; a Linux guest needs the kernel + initrd + rootfs disk.
+    public func isComplete(for os: GuestOS) -> Bool {
         let fm = FileManager.default
-        return [hardwareModelURL, machineIdentifierURL, auxiliaryStorageURL, diskImageURL]
-            .allSatisfy { fm.fileExists(atPath: $0.path) }
+        let required: [URL]
+        switch os {
+        case .macOS:
+            required = [hardwareModelURL, machineIdentifierURL, auxiliaryStorageURL, diskImageURL]
+        case .linux:
+            required = [kernelURL, initrdURL, diskImageURL]
+        }
+        return required.allSatisfy { fm.fileExists(atPath: $0.path) }
     }
 }
 
@@ -46,7 +65,8 @@ extension MacVMEngine {
     /// pointer to the explicit build path — the ~14 GB install + toolchain provisioning is a deliberate
     /// one-time action (Settings ▸ Virtual Machines ▸ Build base image, `macvm-spike`, or
     /// `scripts/build-macos-base.sh`), never a surprise on an agent's first turn.
-    func ensureBaseBundle() async throws -> MacVMBundle {
+    func ensureBaseBundle(for os: GuestOS = .macOS) async throws -> MacVMBundle {
+        if os == .linux { return try ensureLinuxBaseBundle() }
         if let prebuilt = MacVMSettings.basePrebuiltPath {
             let bundle = MacVMBundle(root: URL(fileURLWithPath: prebuilt))
             if bundle.isComplete { return bundle }
@@ -105,6 +125,25 @@ extension MacVMEngine {
     /// Release the base after a Recovery window closes (its VM powered off), re-allowing builds/clones.
     public func endBaseRecovery() { baseRecoveryActive = false }
 
+    /// Delete the engine-built golden base so the next ``buildBaseImage`` reinstalls macOS **from
+    /// scratch** (the full install path, not the reentrant re-provision). Removes the base bundle and,
+    /// when `includingRestoreImages` is set, the cached `.ipsw` too — so the restore image is also
+    /// re-downloaded. Refuses while the base is busy (a build in flight or a Recovery window open), so
+    /// it can't yank the disk out from under a running install. A configured *prebuilt* base is left
+    /// untouched (Nucleic didn't create it); this only clears `builtBaseDir`.
+    public func deleteBaseImage(includingRestoreImages: Bool) throws {
+        guard !baseIsBusy else {
+            throw MacVMError.baseBusy(
+                baseBuilding
+                    ? "a base image build is in progress — wait for it to finish, then delete."
+                    : "the base is open in a Recovery window — close it first.")
+        }
+        let fm = FileManager.default
+        try? fm.removeItem(at: builtBaseDir)
+        if includingRestoreImages { try? fm.removeItem(at: restoreDir) }
+        baseProgress = nil
+    }
+
     /// Read the base's provisioning status from `bundle.json` (all-false when absent/unreadable).
     func readBaseStatus(_ bundle: MacVMBundle) -> MacVMBaseStatus {
         guard let data = try? Data(contentsOf: bundle.metadataURL),
@@ -125,17 +164,28 @@ extension MacVMEngine {
     /// Produce a per-session clone of `base`: copy the small identity + NVRAM files, copy-on-write the
     /// large system disk (instant + space-efficient on APFS), and assign a fresh NAT MAC. Returns the
     /// assigned MAC. The clone is what the session actually boots — the base stays pristine.
-    func cloneBase(_ base: MacVMBundle, to dest: MacVMBundle) throws -> String {
+    func cloneBase(_ base: MacVMBundle, to dest: MacVMBundle, os: GuestOS = .macOS) throws -> String {
         let fm = FileManager.default
         do {
             try? fm.removeItem(at: dest.root)
             try fm.createDirectory(at: dest.root, withIntermediateDirectories: true)
-            try fm.copyItem(at: base.hardwareModelURL, to: dest.hardwareModelURL)
-            try fm.copyItem(at: base.machineIdentifierURL, to: dest.machineIdentifierURL)
-            // Aux storage (NVRAM) must be per-VM writable, so each clone gets its own copy.
-            try fm.copyItem(at: base.auxiliaryStorageURL, to: dest.auxiliaryStorageURL)
-            // The multi-GB system disk: clone copy-on-write via clonefile(2). Falls back to a full
-            // copy on a non-APFS volume (clonefile returns non-zero).
+            switch os {
+            case .macOS:
+                try fm.copyItem(at: base.hardwareModelURL, to: dest.hardwareModelURL)
+                try fm.copyItem(at: base.machineIdentifierURL, to: dest.machineIdentifierURL)
+                // Aux storage (NVRAM) must be per-VM writable, so each clone gets its own copy.
+                try fm.copyItem(at: base.auxiliaryStorageURL, to: dest.auxiliaryStorageURL)
+            case .linux:
+                // No Mac platform identity/NVRAM. The kernel + initrd + cmdline are read-only and
+                // small, so copy them straight through (the clone boots the same kernel as the base).
+                try fm.copyItem(at: base.kernelURL, to: dest.kernelURL)
+                try fm.copyItem(at: base.initrdURL, to: dest.initrdURL)
+                if fm.fileExists(atPath: base.cmdlineURL.path) {
+                    try fm.copyItem(at: base.cmdlineURL, to: dest.cmdlineURL)
+                }
+            }
+            // The multi-GB system disk (macOS install / Linux rootfs): clone copy-on-write via
+            // clonefile(2). Falls back to a full copy on a non-APFS volume (clonefile returns non-zero).
             if clonefile(base.diskImageURL.path, dest.diskImageURL.path, 0) != 0 {
                 try fm.copyItem(at: base.diskImageURL, to: dest.diskImageURL)
             }
@@ -147,32 +197,6 @@ extension MacVMEngine {
         return mac
     }
 
-    // MARK: - Host SSH key
-
-    /// Ensure the host SSH keypair exists (generating an ed25519 pair with `ssh-keygen` on first use);
-    /// return the public key text, which provisioning bakes into the base's `agent` account so Nucleic
-    /// can log in without a password.
-    @discardableResult
-    func ensureSSHKey() throws -> String {
-        let fm = FileManager.default
-        try fm.createDirectory(
-            at: sshKeyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !fm.fileExists(atPath: sshKeyURL.path) {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-            p.arguments = ["-t", "ed25519", "-N", "", "-C", "nucleic-macvm", "-f", sshKeyURL.path]
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = pipe
-            try p.run()
-            p.waitUntilExit()
-            guard p.terminationStatus == 0 else {
-                throw MacVMError.provisionFailed("ssh-keygen exited \(p.terminationStatus)")
-            }
-        }
-        return try String(contentsOf: sshPublicKeyURL, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 }
 
 #if arch(arm64)
@@ -189,6 +213,22 @@ extension MacVMEngine {
     /// objects — no engine-actor state — so both the actor and the main-actor GUI window (the Recovery
     /// helper) can build a config from the same code without crossing isolation.
     public nonisolated static func makeConfiguration(
+        bundle: MacVMBundle, os: GuestOS = .macOS, cpus: Int, memoryGiB: Int, mac: String,
+        mounts: [MacVMSpec.Mount]
+    ) throws -> VZVirtualMachineConfiguration {
+        switch os {
+        case .macOS:
+            return try makeMacConfiguration(
+                bundle: bundle, cpus: cpus, memoryGiB: memoryGiB, mac: mac, mounts: mounts)
+        case .linux:
+            return try makeLinuxConfiguration(
+                bundle: bundle, cpus: cpus, memoryGiB: memoryGiB, mac: mac, mounts: mounts)
+        }
+    }
+
+    /// Assemble the config for a **macOS** guest (the original ``makeConfiguration`` body): the Mac
+    /// platform + `VZMacOSBootLoader` + `VZMac*` graphics/keyboard/trackpad.
+    public nonisolated static func makeMacConfiguration(
         bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount]
     ) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
@@ -202,18 +242,21 @@ extension MacVMEngine {
         let attachment = try VZDiskImageStorageDeviceAttachment(url: bundle.diskImageURL, readOnly: false)
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
 
-        // NAT networking with this clone's pinned MAC (so its DHCP lease is discoverable). NAT needs
-        // no restricted entitlement — deliberately NOT bridged (`com.apple.vm.networking` would get an
-        // ad-hoc-signed binary killed at launch; see signing/spike.entitlements).
+        // NAT networking — kept **only for the guest's own outbound internet** (brew / npm / xcodebuild
+        // dependencies). It is NOT part of the host↔guest control plane anymore: that is 100% vsock (no
+        // SSH, no DHCP-lease discovery, no incoming-connection/local-network permission surface). NAT
+        // needs no restricted entitlement — deliberately NOT bridged (`com.apple.vm.networking` would
+        // get an ad-hoc-signed binary killed at launch; see signing/spike.entitlements). The pinned MAC
+        // is still used for the best-effort IP shown in the settings panel.
         let net = VZVirtioNetworkDeviceConfiguration()
         net.macAddress = VZMACAddress(string: mac) ?? VZMACAddress.randomLocallyAdministered()
         net.attachment = VZNATNetworkDeviceAttachment()
         config.networkDevices = [net]
 
-        // vsock channel for the native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md §3): the host
-        // reaches the agent via VZVirtioSocketDevice.connect(toPort:), no NAT/DHCP/SSH involved.
-        // Exactly one socket device per VM (the framework's limit); harmless on a base image that
-        // doesn't run the agent — the engine's probe just falls back to SSH.
+        // vsock channel for the native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md §3) — the **sole**
+        // host↔guest channel: the host reaches the agent via VZVirtioSocketDevice.connect(toPort:) for
+        // exec, computer-use, and readiness. Exactly one socket device per VM (the framework's limit);
+        // harmless on the clean install during a base build, before the agent is installed.
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
 
         config.graphicsDevices = [Self.makeGraphics()]
@@ -311,7 +354,6 @@ extension MacVMEngine {
         }
         baseBuilding = true
         defer { baseBuilding = false }
-        try ensureSSHKey()
         let fm = FileManager.default
 
         // Reentrancy: if the base is already installed + account-provisioned, skip the multi-GB
@@ -325,7 +367,10 @@ extension MacVMEngine {
                     "the installed base has no key-authorized `agent` account yet — finish account "
                         + "setup first (docs/MACOS_VM.md §4).")
             }
-            try await provisionAndFinalize(bundle: existingBase, base: status)
+            // Reentrant re-provision: the account already exists, so this is a normal boot (no
+            // declarative first-boot options).
+            try await provisionAndFinalize(
+                bundle: existingBase, base: status, declarativeFirstBoot: false)
             return
         }
 
@@ -356,10 +401,11 @@ extension MacVMEngine {
         try? fm.removeItem(at: tmpBundle.root)
         try fm.createDirectory(at: tmpBundle.root, withIntermediateDirectories: true)
 
-        // Set inside the install do-block once the base is published; the toolchain/agent
-        // provisioning pass then runs AFTER the catch, so its (non-install) errors aren't wrapped
-        // with the install-failure host/guest hint.
-        var provisionTarget: (bundle: MacVMBundle, status: MacVMBaseStatus)?
+        // Set inside the install do-block once the base is published; the provisioning pass then runs
+        // AFTER the catch, so its (non-install) errors aren't wrapped with the install-failure hint.
+        // `declarativeFirstBoot` is true for a macOS-27 guest: the provisioning boot IS the first boot
+        // after restore, so it carries `VZMacGuestProvisioningOptions` to create the `agent` account.
+        var provisionTarget: (bundle: MacVMBundle, status: MacVMBaseStatus, declarativeFirstBoot: Bool)?
 
         do {
             try createInstallPlatform(into: tmpBundle, requirements: requirements)
@@ -382,30 +428,25 @@ extension MacVMEngine {
             }
             await instance.stop()
 
-            // macOS 27 host + 27 guest: declarative first-boot provisioning creates the agent
-            // account, auto-login, and Remote Login unattended, and authorizes Nucleic's key —
-            // retiring the manual Setup-Assistant step for the latest guests (docs/MACOS_VM.md
-            // §4.4). Best-effort: a failure leaves the installed base for the manual path.
-            var accountProvisioned = false
-            if #available(macOS 27.0, *), osv.majorVersion >= 27 {
-                accountProvisioned = await firstBootProvisionAccount(config: config, mac: installMAC)
-            }
-
-            // Record the installed guest macOS version + account state, then publish the base FIRST
-            // (so a later provisioning failure can't discard the multi-GB install) and provision it
-            // in place afterwards.
+            // Publish the clean install FIRST (so a later provisioning failure can't discard the
+            // multi-GB install), then provision it in place. `accountProvisioned` starts false and is
+            // set true by the provisioning pass once the declarative first boot has created the account.
             let installedStatus = MacVMBaseStatus(
-                installed: true, accountProvisioned: accountProvisioned,
+                installed: true, accountProvisioned: false,
                 osVersion: guestVersion, buildVersion: restoreImage.buildVersion)
             writeBaseStatus(tmpBundle, installedStatus)
             try? fm.removeItem(at: builtBaseDir)
             try fm.moveItem(at: tmpBundle.root, to: builtBaseDir)
 
-            if accountProvisioned {
-                provisionTarget = (MacVMBundle(root: builtBaseDir), installedStatus)
+            if #available(macOS 27.0, *), osv.majorVersion >= 27 {
+                // macOS 27 guest: the provisioning boot is the first boot after restore and carries
+                // `VZMacGuestProvisioningOptions` to create the `agent` account + auto-login (no Remote
+                // Login — the control plane is vsock). See `provisionBase` (docs/MACOS_VM.md §4.4).
+                provisionTarget = (MacVMBundle(root: builtBaseDir), installedStatus, true)
             } else {
-                // ≤26 / first-boot-failed: no SSH-reachable account yet, so provisioning can't run.
-                // Leave the installed base for the manual Setup-Assistant path (docs/MACOS_VM.md §4.2).
+                // Unsupported (pre-27) guest: no unattended account-creation path — declarative
+                // provisioning is macOS 27+, and we don't drive Setup Assistant. Leave the installed
+                // base for the manual path (§4.2).
                 baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
             }
         } catch {
@@ -413,22 +454,24 @@ extension MacVMEngine {
             baseProgress = nil
             if let e = error as? MacVMError { throw e }
             // A newer-than-host guest can pass the hardware-model check yet still fail to install:
-            // `VZMacOSInstaller` can't install a guest newer than the host (and Apple has confirmed a
-            // 26-host↔27-IPSW installer incompatibility specifically). Add an actionable hint.
+            // `VZMacOSInstaller` can't install a guest newer than the host. Add an actionable hint.
             let hostMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
             var hint = ""
             if osv.majorVersion > hostMajor {
                 hint = " — note: installing a macOS \(osv.majorVersion) guest from a macOS \(hostMajor) "
-                    + "host is not supported (a guest can't be newer than the host; macOS 26→27 install "
-                    + "is a known Apple limitation). Build the base on a macOS \(osv.majorVersion) host, "
-                    + "or pin an older restore image (Settings ▸ Virtual Machines)."
+                    + "host is not supported: the guest can't be newer than the host, and macOS 27 is "
+                    + "required. Build the base on a host running at least macOS \(osv.majorVersion) "
+                    + "(Settings ▸ Virtual Machines)."
             }
             throw MacVMError.installFailed(String(describing: error) + hint)
         }
 
-        // The install + account are published; now provision the toolchain + native agent over SSH.
+        // The clean install is published; now create the account (declarative first boot) and provision
+        // the toolchain + native agent — all host-side (HID bootstrap) + VirtioFS, no network.
         if let target = provisionTarget {
-            try await provisionAndFinalize(bundle: target.bundle, base: target.status)
+            try await provisionAndFinalize(
+                bundle: target.bundle, base: target.status,
+                declarativeFirstBoot: target.declarativeFirstBoot)
         }
     }
 
@@ -510,8 +553,9 @@ extension MacVMEngine {
     }
 
     /// Download a URL to `dest`, reporting `\.fractionCompleted` as it streams (the restore image is
-    /// ~14 GB, so a determinate bar matters).
-    private func downloadFile(
+    /// ~14 GB, so a determinate bar matters). Internal (not private) so the Linux base build reuses it
+    /// for the kernel / initrd / rootfs downloads.
+    func downloadFile(
         from url: URL, to dest: URL, onFraction: @escaping @Sendable (Double) -> Void
     ) async throws {
         let retainer = ProgressRetainer()

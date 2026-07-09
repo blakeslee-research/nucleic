@@ -6,9 +6,10 @@ import Virtualization
 /// In-process **macOS-guest VM runtime** built directly on Apple's `Virtualization` framework — the
 /// Mac-native counterpart to ``ContainerEngine``. Where the container engine boots Linux guests via
 /// the `containerization` framework, this actor boots real macOS guests: it owns a golden **base
-/// bundle** (a provisioned macOS install with the dev toolchain + an SSH-reachable `agent` account),
+/// bundle** (a provisioned macOS install with the dev toolchain + the native in-guest `agent`),
 /// clones it copy-on-write per session, boots each clone on its own serial `VZVirtualMachine` queue,
-/// and `exec`s commands inside over SSH so an agent can build/test Mac targets in isolation.
+/// and `exec`s commands inside **over vsock** (the native agent's streaming exec) so an agent can
+/// build/test Mac targets in isolation — no SSH, no NAT, no network in the host↔guest control plane.
 ///
 /// **Daemonless ⇒ ephemeral**, exactly like the container engine: no VM survives the app process, so
 /// the `live` registry starts empty each launch and `reconcile` is on-disk GC. The per-session clone
@@ -27,14 +28,22 @@ public actor MacVMEngine {
         /// The native in-guest agent channel for this VM (docs/MACOS_VM_NATIVE_AGENT.md), probed
         /// lazily by ``MacVMEngine/agentClient(name:)`` and cached here for the VM's lifetime.
         var agent: MacVMAgentState = .unprobed
+        /// The Linux **a11y (AT-SPI) semantic agent** channel (docs/LINUX_VM_SEMANTIC_AGENT.md) — a
+        /// separate vsock port from the C `ping`/`exec` agent above, probed lazily by
+        /// ``MacVMEngine/linuxA11yClient(name:)``. Only meaningful for Linux guests.
+        var a11yAgent: MacVMAgentState = .unprobed
         #endif
+        /// Which guest OS this VM is running — selects the exec shell and gates macOS-only computer-use
+        /// paths (the semantic AX ops have no Linux equivalent).
+        let os: GuestOS
         /// The clone bundle this VM booted from (its writable disk + aux storage live here).
         let bundle: MacVMBundle
-        /// Locally-administered MAC assigned to this clone, used to find its DHCP lease.
+        /// Locally-administered MAC assigned to this clone, used only to find its NAT DHCP lease for
+        /// the settings-panel IP display (the control plane is vsock).
         let macAddress: String
-        /// The account Nucleic SSHes in as.
+        /// The guest account the native agent runs as (created by declarative provisioning).
         let sshUser: String
-        /// The guest's NAT IP once discovered (`nil` until DHCP + SSH come up).
+        /// The guest's NAT IP for display, once discovered — best-effort and not on any control path.
         var ipAddress: String?
         /// Configured memory ceiling in bytes, for the resource sample.
         let memoryCeilingBytes: UInt64
@@ -45,8 +54,8 @@ public actor MacVMEngine {
         var computerUse: Bool = false
     }
 
-    /// On-disk root for engine artifacts: the cached restore image, the host SSH keypair, the golden
-    /// base bundle, and per-session clone bundles.
+    /// On-disk root for engine artifacts: the cached restore image, the agent-account credential, the
+    /// golden base bundle, and per-session clone bundles.
     let storageRoot: URL
     /// Live VMs keyed by logical name. Empty at launch (nothing survives the app process).
     var live: [String: LiveVM] = [:]
@@ -86,15 +95,23 @@ public actor MacVMEngine {
     /// ``beginBaseRecovery()``/``endBaseRecovery()``. Both flags block cutting a fresh session clone
     /// from the base, since cloning reads the base disk that would then be mid-write.
     var baseRecoveryActive = false
+    /// True while the base is booted writable to **inject user apps** into its `/Applications`
+    /// (``installAppsIntoBase(appPaths:)`` — the "add an app without a full rebuild" path). Like the
+    /// build/Recovery flags it must block cutting a fresh clone while the base disk is mid-write.
+    var baseAppInstalling = false
+    /// Whether the operator asked to watch the base-build VM in a diagnostic monitor window. Applied
+    /// when the provisioning surface attaches, and toggled live via ``setBaseProvisionObserver(visible:)``.
+    var baseObserverRequested = false
 
-    /// The base disk is being written (a build/provisioning pass, or a Recovery session), so it must
-    /// not be read for a copy-on-write clone right now (a torn read would corrupt the clone).
-    var baseIsBusy: Bool { baseBuilding || baseRecoveryActive }
+    /// The base disk is being written (a build/provisioning pass, a Recovery session, or an app
+    /// injection), so it must not be read for a copy-on-write clone right now (a torn read would
+    /// corrupt the clone).
+    var baseIsBusy: Bool { baseBuilding || baseRecoveryActive || baseAppInstalling }
 
     /// Host-side computer-use surface (VZVirtualMachineView framebuffer capture + HID injection),
-    /// injected by the app layer at startup. `nil` in headless/spike contexts — computer use then
-    /// falls back to the SSH path. Only computer-use VMs (main-queue) get a surface bound.
-    private var surfaceHost: (any MacVMSurfaceHost)?
+    /// injected by the app layer at startup. `nil` in headless/spike contexts. Bound to computer-use
+    /// VMs (main-queue) for the agent, and to the base-build VM to drive the HID provisioning bootstrap.
+    var surfaceHost: (any MacVMSurfaceHost)?
 
     /// Wire the app-layer host-IO surface (called once at startup, like the manager injection).
     public func setSurfaceHost(_ host: any MacVMSurfaceHost) { surfaceHost = host }
@@ -136,11 +153,16 @@ public actor MacVMEngine {
     var instancesDir: URL { storageRoot.appendingPathComponent("instances", isDirectory: true) }
     /// The golden base bundle the engine builds when the user hasn't supplied a prebuilt one.
     var builtBaseDir: URL { storageRoot.appendingPathComponent("base", isDirectory: true) }
+    /// The golden **Linux** base bundle (kernel + initrd + provisioned ext4 rootfs).
+    var builtLinuxBaseDir: URL { storageRoot.appendingPathComponent("linux-base", isDirectory: true) }
+    /// Cached Linux boot artifacts (downloaded kernel `Image`, initrd, Ubuntu Base rootfs tarball),
+    /// version-keyed by source filename like the restore-image cache.
+    var linuxArtifactsDir: URL { storageRoot.appendingPathComponent("linux-artifacts", isDirectory: true) }
     /// Cached restore images (`.ipsw`).
     var restoreDir: URL { storageRoot.appendingPathComponent("restore", isDirectory: true) }
-    /// Host SSH keypair whose public half is baked into the base by provisioning.
-    var sshKeyURL: URL { storageRoot.appendingPathComponent("ssh/id_ed25519") }
-    var sshPublicKeyURL: URL { sshKeyURL.appendingPathExtension("pub") }
+    /// Small persisted credentials the base build needs (currently just the generated `agent`-account
+    /// password used to prime sudo during provisioning). No SSH keys — the control plane is vsock.
+    var credentialsDir: URL { storageRoot.appendingPathComponent("credentials", isDirectory: true) }
 
     /// Per-session clone bundle for `name`.
     func instanceBundle(for name: String) -> MacVMBundle {
@@ -195,15 +217,11 @@ public actor MacVMEngine {
     /// dedup/ceiling gate, so it never double-boots a name or overshoots the ceiling.
     private func performBoot(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         #if arch(arm64)
-        // Guarantee the host SSH keypair exists before we try to reach the guest, so `ssh -i <key>`
-        // never points at a missing file (a prebuilt base can be booted without the in-app build path
-        // ever having generated it). The guest must authorize this key's public half (provisioning).
-        try ensureSSHKey()
-        // Resolve (building if necessary) the golden base, then clone it for this session.
-        let base = try await ensureBaseBundle()
+        // Resolve (building if necessary) the golden base for this guest OS, then clone it.
+        let base = try await ensureBaseBundle(for: spec.os)
         let bundle = instanceBundle(for: spec.name)
         let mac: String
-        if bundle.isComplete {
+        if bundle.isComplete(for: spec.os) {
             // Reuse an existing clone (idle-restart / relaunch): its identity + MAC persist on disk.
             // This touches only the clone's own disk, so it's safe even while the base is busy.
             mac = (try? String(contentsOf: bundle.macAddressURL, encoding: .utf8))?
@@ -215,13 +233,13 @@ public actor MacVMEngine {
                 throw MacVMError.baseBusy(
                     "the base image is being provisioned or edited — retry once it's done")
             }
-            mac = try cloneBase(base, to: bundle)
+            mac = try cloneBase(base, to: bundle, os: spec.os)
         }
 
         let config: VZVirtualMachineConfiguration
         do {
             config = try Self.makeConfiguration(
-                bundle: bundle, cpus: spec.cpus, memoryGiB: spec.memoryGiB, mac: mac,
+                bundle: bundle, os: spec.os, cpus: spec.cpus, memoryGiB: spec.memoryGiB, mac: mac,
                 mounts: spec.mounts)
         } catch {
             throw MacVMError.startFailed("configuration: \(error)")
@@ -237,7 +255,7 @@ public actor MacVMEngine {
 
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
         live[spec.name] = LiveVM(
-            instance: instance, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
+            instance: instance, os: spec.os, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
             ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
             computerUse: spec.computerUse)
         syncBackgroundActivity()
@@ -257,14 +275,17 @@ public actor MacVMEngine {
             Task { await self?.handleGuestStopped(name) }
         }
 
-        // Discover the NAT IP from the DHCP lease file, then wait for sshd to answer. First boot of a
-        // fresh clone can take a couple of minutes (login window + launchd); reuse is quicker.
+        // Wait until the in-guest agent answers over vsock — the readiness gate. First boot of a fresh
+        // clone can take a couple of minutes (login window + launchd + the agent's LaunchAgent); reuse
+        // is quicker.
         do {
-            let ip = try await awaitGuestReady(mac: mac, user: spec.sshUser)
-            live[spec.name]?.ipAddress = ip
+            try await awaitAgentReady(name: spec.name)
+            // Best-effort NAT IP for the settings-panel display only; never gates readiness.
+            let ip = Self.leaseIP(forMAC: mac) ?? ""
+            live[spec.name]?.ipAddress = ip.isEmpty ? nil : ip
             return (spec.name, ip)
         } catch {
-            // The VM came up but never answered — tear it back down so a retry starts clean.
+            // The VM came up but the agent never answered — tear it back down so a retry starts clean.
             await instance.stop()
             live[spec.name] = nil
             syncBackgroundActivity()
@@ -290,14 +311,14 @@ public actor MacVMEngine {
         #endif
     }
 
-    /// Run `argv` inside the named guest over SSH, returning a ``ProcessHandle`` whose stdio is the
-    /// remote command's stdio (streamed through the local `ssh` client). The agent's mac-VM tool
-    /// treats it identically to a host or containerized process.
+    /// Run `argv` inside the named guest **over vsock** (the in-guest agent's streaming `exec` op),
+    /// returning a ``ProcessHandle`` whose stdio is the remote command's stdio. The agent's mac-VM
+    /// tool treats it identically to a host or containerized process — see ``MacVMExecChannel``.
     public func exec(
         name: String, workdir: String?, env: [String: String], argv: [String]
     ) async throws -> any ProcessHandle {
         let body = argv.map(Self.shQuote).joined(separator: " ")
-        return try sshHandle(name: name, workdir: workdir, env: env, remoteBody: body)
+        return try await execHandle(name: name, workdir: workdir, env: env, remoteBody: body)
     }
 
     /// Convenience one-shot used by the `mac_vm_exec` tool: run a shell `command` inside the guest and
@@ -305,7 +326,7 @@ public actor MacVMEngine {
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:]
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
-        let handle = try sshHandle(name: name, workdir: workdir, env: env, remoteBody: command)
+        let handle = try await execHandle(name: name, workdir: workdir, env: env, remoteBody: command)
         // Drain both streams concurrently, then await exit — a big build must not deadlock on a full
         // stderr pipe while we read stdout (or vice versa).
         async let out = Self.collect(handle.stdoutLines)
@@ -323,7 +344,7 @@ public actor MacVMEngine {
     func rawStdout(
         name: String, command: String, maxBytes: Int = 8 * 1024 * 1024
     ) async throws -> (text: String, truncated: Bool) {
-        let handle = try sshHandle(name: name, workdir: nil, env: [:], remoteBody: command)
+        let handle = try await execHandle(name: name, workdir: nil, env: [:], remoteBody: command)
         let result = await Self.collectBounded(handle.stdoutLines, cap: maxBytes)
         _ = await handle.wait()
         return result
@@ -387,8 +408,11 @@ public actor MacVMEngine {
     public func isRunning(_ name: String) async -> Bool { live[name] != nil }
 
     /// True if the VM is running, or has a persisted clone bundle on disk (stopped but re-bootable).
+    /// OS-agnostic: a clone directory holds either a macOS or a Linux guest, so accept either shape.
     public func vmExists(_ name: String) async -> Bool {
-        live[name] != nil || instanceBundle(for: name).isComplete
+        if live[name] != nil { return true }
+        let bundle = instanceBundle(for: name)
+        return bundle.isComplete(for: .macOS) || bundle.isComplete(for: .linux)
     }
 
     /// Names of all macOS VMs currently running in this process.
@@ -403,13 +427,67 @@ public actor MacVMEngine {
     /// ceiling before booting another (macOS caps simultaneous macOS guests).
     public func runningCount() async -> Int { live.count }
 
-    /// Best-effort resource sample for the VM panel. CPU is not exposed by the framework for Mac
-    /// guests, so it's reported as `0`; memory total is the configured ceiling and `used` is best-effort
-    /// via the guest (left at `0` here — a future revision can SSH `vm_stat`). `nil` when not running.
+    /// Best-effort resource sample for the VM panel. The Virtualization framework exposes no CPU or
+    /// memory figures for a macOS guest, so we probe from *inside* it over SSH: `vm_stat` for memory
+    /// (instantaneous and reliable) and a two-sample `top` for CPU (the first `top` sample is
+    /// meaningless, hence `-l 2`). Both ride one round-trip. Memory total is the configured ceiling
+    /// (= `hw.memsize` in the guest), so it needs no probe. Returns a ceiling-only sample (used/CPU
+    /// zero) when the guest isn't reachable yet, and `nil` when the VM isn't running at all.
+    ///
+    /// This is called off the Control panel's critical path (a background refresh that caches the
+    /// result), never inline — the `top -l 2` read alone sleeps ~1 s in the guest.
     public func sampleResourceUsage(name: String) async -> MacVMResourceSample? {
         guard let entry = live[name] else { return nil }
+        let total = entry.memoryCeilingBytes
+        // No IP yet → still booting; skip the SSH probe and report the ceiling only.
+        guard entry.ipAddress != nil else {
+            return MacVMResourceSample(cpuPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: total)
+        }
+        let probe = "vm_stat; echo __CPU__; top -l 2 -n 0 | awk '/CPU usage/{c=$0} END{print c}'"
+        let stdout = (try? await run(name: name, command: probe, workdir: nil))?.stdout ?? ""
+        return Self.parseResourceProbe(stdout, memoryTotal: total)
+    }
+
+    /// Parse the guest resource probe (`vm_stat` + a `top` "CPU usage" line) into a sample. Used
+    /// memory is `(active + wired + compressed) × page-size`; CPU is `100 − idle%` from `top`. Pure
+    /// and total-driven so it's unit-testable without a live guest — a blank/garbled probe yields a
+    /// ceiling-only sample (zeros) rather than throwing.
+    static func parseResourceProbe(_ output: String, memoryTotal: UInt64) -> MacVMResourceSample {
+        var pageSize: UInt64 = 4096
+        var active: UInt64 = 0, wired: UInt64 = 0, compressed: UInt64 = 0
+        var cpuPercent = 0.0
+
+        for raw in output.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            // `vm_stat` header carries the page size, e.g. "… (page size of 16384 bytes)".
+            if line.contains("page size of"), let n = Self.trailingUInt(in: line) { pageSize = n }
+            else if line.hasPrefix("Pages active:"), let n = Self.trailingUInt(in: line) { active = n }
+            else if line.hasPrefix("Pages wired down:"), let n = Self.trailingUInt(in: line) { wired = n }
+            else if line.hasPrefix("Pages occupied by compressor:"),
+                let n = Self.trailingUInt(in: line) { compressed = n }
+            else if line.contains("CPU usage"), let idle = Self.idlePercent(in: line) {
+                cpuPercent = max(0, 100 - idle)
+            }
+        }
+
+        let used = (active &+ wired &+ compressed) &* pageSize
         return MacVMResourceSample(
-            cpuPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: entry.memoryCeilingBytes)
+            cpuPercent: cpuPercent, memoryUsedBytes: used, memoryTotalBytes: memoryTotal)
+    }
+
+    /// The integer formed by the digits at the end of a `vm_stat` line (e.g. "Pages active: 123456."
+    /// → 123456, "…page size of 16384 bytes)" picks up 16384 since it's the only run of digits).
+    private static func trailingUInt(in line: String) -> UInt64? {
+        let digits = String(line.unicodeScalars.filter { CharacterSet.decimalDigits.contains($0) })
+        return UInt64(digits)
+    }
+
+    /// The idle percentage from a `top` "CPU usage: 4.76% user, 9.52% sys, 85.71% idle" line.
+    private static func idlePercent(in line: String) -> Double? {
+        guard let range = line.range(of: "% idle") else { return nil }
+        let number = line[..<range.lowerBound]
+            .reversed().prefix { $0.isNumber || $0 == "." }.reversed()
+        return Double(String(number))
     }
 
     // MARK: - Host-side computer-use surface (SIP-free framebuffer capture + HID injection)
@@ -438,6 +516,14 @@ public actor MacVMEngine {
     func surfaceCursor(name: String) async -> Point? {
         guard hasComputerSurface(name) else { return nil }
         return await surfaceHost?.cursorPosition(name: name)
+    }
+
+    /// Show/hide the operator-assist viewer for a computer-use VM: bring its live, interactive
+    /// `VZVirtualMachineView` on-screen so the user can drive the guest by hand (`mac_vm_request_operator`),
+    /// or send it back off-screen. No-op without a computer-use surface for `name`.
+    func presentOperatorAssist(name: String, visible: Bool) async {
+        guard hasComputerSurface(name) else { return }
+        await surfaceHost?.presentOperatorAssist(name: name, visible: visible)
     }
 
     /// Current GUI framebuffer of the named guest as a base64 JPEG, for the live **VM monitor** panel.
@@ -482,45 +568,59 @@ public actor MacVMEngine {
         }
     }
 
-    // MARK: - SSH plumbing
+    // MARK: - vsock exec plumbing
 
-    /// Build a `ProcessHandle` for a command run inside the guest over SSH. The local `ssh` client is
-    /// spawned via a plain host ``ChildProcess`` — so all the robust line-buffered stdio + signal
-    /// plumbing is reused, and the backend decode loop can't tell a guest exec from a host one.
-    private func sshHandle(
+    /// Build a `ProcessHandle` for a command run inside the guest **over vsock** — a dedicated
+    /// connection to the in-guest agent's streaming `exec` op (docs/MACOS_VM_NATIVE_AGENT.md §4.4). This
+    /// replaced the `ssh`-over-NAT handle: no IP discovery, no host-key churn, no Remote Login, no
+    /// network permission surface. The composed script is identical to what sshd used to run, so the
+    /// guest's toolchain PATH (via `/etc/zshenv`) resolves the same way.
+    ///
+    /// Each exec gets its OWN vsock connection (the agent listener is one thread per connection), so a
+    /// multi-minute build never blocks the control channel and concurrent execs don't interfere.
+    private func execHandle(
         name: String, workdir: String?, env: [String: String], remoteBody: String
-    ) throws -> any ProcessHandle {
-        guard let entry = live[name], let ip = entry.ipAddress else {
-            throw MacVMError.notRunning(name)
-        }
-        let script = Self.remoteScript(workdir: workdir, env: env, body: remoteBody)
-        let args = Self.sshArgs(
-            ip: ip, user: entry.sshUser, keyPath: sshKeyURL.path, remoteCommand: script)
-        // Spawn `ssh` from a scratch cwd on the host; the working directory that matters is the
-        // guest-side `cd` baked into `script`.
-        let spec = ProcessSpec(
-            executable: "/usr/bin/ssh", args: args, cwd: NSTemporaryDirectory(), stdinMode: .pipe)
-        return try ChildProcess(spec: spec)
+    ) async throws -> any ProcessHandle {
+        #if arch(arm64)
+        return try await openExecChannel(name: name, workdir: workdir, env: env, remoteBody: remoteBody)
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
     }
 
-    /// The `ssh` argv Nucleic uses to reach a guest: identity-only auth against the per-run key, no
-    /// host-key persistence (a fresh clone rotates its host key, so pinning would spuriously fail),
-    /// batch mode (never prompt), and a short connect timeout. The remote command is passed as one
-    /// argument so the guest's login shell runs it verbatim.
-    static func sshArgs(ip: String, user: String, keyPath: String, remoteCommand: String) -> [String] {
-        [
-            "-i", keyPath,
-            "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "LogLevel=ERROR",
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=10",
-            "-o", "ServerAliveInterval=15",
-            "\(user)@\(ip)",
-            remoteCommand,
-        ]
+    #if arch(arm64)
+    /// Open a dedicated vsock exec channel to the named guest and dispatch `remoteBody` (wrapped with
+    /// env/workdir by ``remoteScript``). Returns the concrete ``MacVMExecChannel`` so bulk callers can
+    /// stream binary stdin (``MacVMExecChannel/writeStdinRaw(_:deadline:)``); ``execHandle`` erases it
+    /// to `any ProcessHandle` for the ordinary exec path.
+    func openExecChannel(
+        name: String, workdir: String?, env: [String: String], remoteBody: String
+    ) async throws -> MacVMExecChannel {
+        guard let entry = live[name] else { throw MacVMError.notRunning(name) }
+        return try await openExecChannel(
+            instance: entry.instance, label: name, workdir: workdir, env: env, remoteBody: remoteBody)
     }
+
+    /// Open an exec channel directly on a ``MacVMInstance`` — for VMs the engine boots OUTSIDE the
+    /// `live` registry (the base app-injection boot), which have no name to look up. `label` is used
+    /// only in the error message.
+    func openExecChannel(
+        instance: MacVMInstance, label: String, workdir: String?, env: [String: String],
+        remoteBody: String
+    ) async throws -> MacVMExecChannel {
+        let script = Self.remoteScript(workdir: workdir, env: env, body: remoteBody)
+        let box: UncheckedSendableBox<VZVirtioSocketConnection>
+        do {
+            box = try await withAgentTimeout(seconds: 10) {
+                try await instance.connectAgent(port: MacVMAgentWire.port)
+            }
+        } catch {
+            throw MacVMError.agentUnavailable(
+                "could not open an exec channel to \"\(label)\": \(error)")
+        }
+        return MacVMExecChannel(connection: box, command: script)
+    }
+    #endif
 
     /// Compose the remote shell script: export the extra env, `cd` into the working directory, then
     /// run the body. The guest's toolchain PATH is made available to non-login shells by provisioning
@@ -567,26 +667,45 @@ public actor MacVMEngine {
         return out
     }
 
-    // MARK: - Guest readiness / IP discovery
+    // MARK: - Guest readiness
 
-    /// Poll the vmnet NAT DHCP lease file for `mac`'s address, then wait until sshd answers. Bounded so
-    /// a guest that never comes up fails cleanly rather than hanging a turn.
-    func awaitGuestReady(mac: String, user: String) async throws -> String {
-        let deadline = Date().addingTimeInterval(240)  // first boot: login window + launchd + sshd
-        var ip: String?
+    /// Wait until the in-guest agent answers a vsock `ping`, bounded. This IS the boot-readiness gate:
+    /// the host↔guest control plane is vsock-only, so "the agent answers" is exactly "the guest is
+    /// usable for exec + computer-use". No DHCP lease, no sshd, no IP on the critical path.
+    ///
+    /// On success the live `ping` channel is cached as the VM's control client, so the first
+    /// computer-use op doesn't pay a second probe. Non-sticky: a failed probe just retries (unlike the
+    /// lazy ``agentClient(name:)``, whose `.unavailable` is sticky for the VM's lifetime).
+    func awaitAgentReady(name: String) async throws {
+        #if arch(arm64)
+        guard let instance = live[name]?.instance else { throw MacVMError.notRunning(name) }
+        let deadline = Date().addingTimeInterval(300)  // first boot: login window + launchd + agent
         while Date() < deadline {
-            if ip == nil { ip = Self.leaseIP(forMAC: mac) }
-            if let ip, await probeSSH(ip: ip, user: user) { return ip }
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if let box = try? await withAgentTimeout(seconds: 5, {
+                try await instance.connectAgent(port: MacVMAgentWire.port)
+            }) {
+                let client = MacVMAgentClient(connection: box)
+                if let pong = try? await client.request(op: "ping", timeout: 5),
+                    pong["version"]?.intValue == MacVMAgentWire.version
+                {
+                    if live[name] != nil { live[name]?.agent = .available(client) }
+                    return
+                }
+                await client.close()
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
-        throw MacVMError.sshUnavailable(
-            ip == nil
-                ? "no DHCP lease appeared for \(mac) within the boot deadline"
-                : "sshd at \(ip!) never answered within the boot deadline")
+        throw MacVMError.agentUnavailable(
+            "the in-guest agent never answered a vsock ping for \"\(name)\" within the boot deadline")
+        #else
+        throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
+        #endif
     }
 
     /// Look up the IPv4 address currently leased to `mac` in `/var/db/dhcpd_leases` (written by
-    /// Apple's vmnet NAT DHCP server). Reads the file, then delegates to the pure ``parseLeases``.
+    /// Apple's vmnet NAT DHCP server) — **display only** now (the NAT device exists purely for the
+    /// guest's own outbound internet; the control plane is vsock). Reads the file, then delegates to
+    /// the pure ``parseLeases``.
     static func leaseIP(forMAC mac: String) -> String? {
         guard let text = try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8)
         else { return nil }
@@ -619,15 +738,6 @@ public actor MacVMEngine {
     static func normalizeMAC(_ mac: String) -> String {
         mac.split(separator: ":").compactMap { UInt8($0, radix: 16) }
             .map { String(format: "%02x", $0) }.joined(separator: ":")
-    }
-
-    /// One quick SSH probe — `true` when the guest answers `true` over SSH within the connect timeout.
-    private func probeSSH(ip: String, user: String) async -> Bool {
-        let args = Self.sshArgs(ip: ip, user: user, keyPath: sshKeyURL.path, remoteCommand: "true")
-        guard let handle = try? ChildProcess(spec: ProcessSpec(
-            executable: "/usr/bin/ssh", args: args, cwd: NSTemporaryDirectory(), stdinMode: .closed))
-        else { return false }
-        return await handle.wait() == 0
     }
 
     /// A fresh locally-administered MAC (the U/L bit set, multicast bit clear) as a colon string.

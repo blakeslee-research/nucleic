@@ -184,6 +184,19 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var macVMComputerAllowed = false
     /// Name of the macOS VM the current session booted for `mac_vm_exec` (for the `finished` callback).
     private var activeMacVMName: String?
+    /// As ``macVMExecSessionGranted``, for `linux_vm_exec`.
+    private var linuxVMExecSessionGranted = false
+    /// Whether this session opted into Linux-VM computer use (`run.allowLinuxVMComputer`) — set for
+    /// both the Linux exec and computer specs so the Linux VM boots computer-use-capable consistently.
+    private var linuxVMComputerAllowed = false
+    /// Name of the Linux VM the current session booted (for the `finished` callback).
+    private var activeLinuxVMName: String?
+    /// Set when the user picks "Allow for this session" on a `linux_container` prompt, so further
+    /// container ops run without re-prompting.
+    private var linuxContainerSessionGranted = false
+    /// The throwaway containers this session created via `linux_container`, keyed by logical name,
+    /// so `list` can enumerate them and `exec` can re-ensure one that idle-stopped between calls.
+    private var agentContainerSpecs: [String: ContainerSpec] = [:]
     public private(set) var backendSessionID: String?
 
     public init(
@@ -226,6 +239,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             allowHostExec: resume.allowHostExec,
             allowMacVMExec: resume.allowMacVMExec,
             allowMacVMComputer: resume.allowMacVMComputer,
+            allowLinuxVMExec: resume.allowLinuxVMExec,
+            allowLinuxVMComputer: resume.allowLinuxVMComputer,
+            allowAgentContainers: resume.allowAgentContainers,
             orchestraActive: resume.orchestraActive,
             appendSystemPrompt: resume.appendSystemPrompt)
         return makeStream(run: run, resumeArgs: args)
@@ -399,6 +415,43 @@ public actor ClaudeCodeBackend: AgentBackend {
                     guard let self else { return .denied(message: "Session terminated") }
                     return await self.handleMacVMComputerCall(call, hostWorktree: hostWorktree)
                 }
+                // macOS-VM operator-assist bridge: rides on computer-use (the interactive host-side
+                // surface only exists for a computer-use VM). Its handler is the sole gate — every
+                // `mac_vm_request_operator` call surfaces an approval (never auto-approved) and, once
+                // the user accepts, hands them an interactive viewer to operate the VM by hand.
+                await server.registerMacVMOperator(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMOperatorCall(call, hostWorktree: hostWorktree)
+                }
+            }
+            // Linux-VM bridge: exposes `linux_vm_exec` — this session's own isolated Linux VM (the
+            // lighter, faster-booting sibling of the macOS VM), for Linux dev work a container can't do.
+            if run.allowLinuxVMExec, macVMManager != nil {
+                let hostWorktree = run.worktree
+                await server.registerLinuxVMExec(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleLinuxVMExecCall(call, hostWorktree: hostWorktree)
+                }
+            }
+            // Linux-VM computer-use bridge: exposes `linux_vm_computer` (GUI over the Linux VM).
+            linuxVMComputerAllowed = run.allowLinuxVMComputer
+            if run.allowLinuxVMComputer, macVMManager != nil {
+                let hostWorktree = run.worktree
+                await server.registerLinuxVMComputer(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleLinuxVMComputerCall(call, hostWorktree: hostWorktree)
+                }
+            }
+            // Agent-container bridge: exposes `linux_container` so the agent can spin up its own
+            // throwaway Linux containers (the lightest rung). Needs a container manager to run them.
+            if run.allowAgentContainers, containerManager != nil {
+                let sessionImage = run.container?.image ?? ProjectSandbox.defaultImage
+                let hostWorktree = run.worktree
+                await server.registerLinuxContainer(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleLinuxContainerCall(
+                        call, defaultImage: sessionImage, hostWorktree: hostWorktree)
+                }
             }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
@@ -472,6 +525,19 @@ public actor ClaudeCodeBackend: AgentBackend {
             // prompt (the VM sandbox is the safety boundary).
             if run.allowMacVMComputer, macVMManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedMacVMComputerToolName)
+                // Pre-allow `mac_vm_request_operator` too (rides on computer-use); our handler gates it.
+                allowedTools.append(MCPApprovalServer.qualifiedMacVMOperatorToolName)
+            }
+            // Pre-allow the Linux-VM tools for the same reason (our handler is the sole gate).
+            if run.allowLinuxVMExec, macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMExecToolName)
+            }
+            if run.allowLinuxVMComputer, macVMManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMComputerToolName)
+            }
+            // Pre-allow `linux_container` so lifecycle ops reach our handler directly (the sole gate).
+            if run.allowAgentContainers, containerManager != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedLinuxContainerToolName)
             }
             // Orchestra: pre-allow the subagent-spawn tools so a fan-out runs without an approval
             // prompt on every spawn. Only the *spawn* is auto-approved — the subagent's own inner
@@ -798,7 +864,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             // conflicts.) Re-arbitrating is cheap: a file this session already holds re-grants
             // instantly via the LockManager fast-path, and a contended file correctly blocks.
             let outcome = await conflictCoordinator.arbitrate(
-                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths)
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
+                toolUseID: call.toolUseID)
             switch outcome.resolution {
             case .deferred:
                 return .deny(message:
@@ -986,12 +1053,13 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// Gate + run a `mac_vm_exec` call: like `host_exec`, it always surfaces an explicit approval
-    /// (unless the user chose "Allow for this session"), then boots or reuses **this session's own**
-    /// isolated macOS VM and runs the command inside it over SSH. `hostWorktree` is shared into the VM
-    /// so the build sees the repo (guest path `/Volumes/My Shared Files/workspace`). Because each
-    /// session gets a distinct VM, there is no shared-host concurrency gate — parallel agents don't
-    /// collide the way they do on `host_exec`.
+    /// Gate + run a `mac_vm_exec` call: it boots or reuses **this session's own** isolated macOS VM and
+    /// runs the command inside it over SSH. `hostWorktree` is shared into the VM so the build sees the
+    /// repo (guest path `/Volumes/My Shared Files/workspace`). Because each session gets a distinct VM,
+    /// there is no shared-host concurrency gate — parallel agents don't collide the way they do on
+    /// `host_exec`. For the same reason the VM is disposable and can't escape onto the shared host,
+    /// **Auto mode approves every call without prompting**; interactive sessions surface an explicit
+    /// approval unless the user already chose "Allow for this session".
     private func handleMacVMExecCall(
         _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
     ) async -> MCPApprovalServer.MacVMExecReply {
@@ -1004,7 +1072,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: HostExecPolicy.missingReasonMessage())
         }
 
-        if !macVMExecSessionGranted {
+        // Auto mode waves every macOS-VM command through: the VM is isolated and disposable and can't
+        // reach the shared host, so there's nothing a per-command prompt would protect.
+        if !autoApprove, !macVMExecSessionGranted {
             let request = ApprovalRequest(
                 id: .generate(),
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"),
@@ -1051,10 +1121,27 @@ public actor ClaudeCodeBackend: AgentBackend {
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         do {
+            // Narrate the wait so a cold start doesn't read as a hang (mirrors the host-command wait
+            // notes): a fresh clone's first boot can take a couple of minutes — see
+            // MacVMEngine.performBoot. Only announce the boot when the VM isn't already up; a reuse is
+            // quick and needs no note.
+            let alreadyRunning = await manager.isRunning(name: vmName)
+            if !alreadyRunning {
+                emit(
+                    .note(NoteEvent(
+                        text: "Booting the macOS VM (a first boot can take a couple of minutes)…",
+                        icon: "hourglass")),
+                    nativeType: nil)
+            }
             // First call boots the VM (a fresh clone can take a couple of minutes); later calls reuse it.
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }  // re-arm the idle timer after the turn
+            emit(
+                .note(NoteEvent(
+                    text: "Running in the macOS VM: \(Self.oneLine(call.command))",
+                    icon: "play.fill")),
+                nativeType: nil)
             let result = try await manager.run(
                 name: name, command: call.command, workdir: guestWorkdir)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
@@ -1100,6 +1187,415 @@ public actor ClaudeCodeBackend: AgentBackend {
         } catch {
             return .denied(message: "macOS VM error: \(String(describing: error))")
         }
+    }
+
+    /// Gate a `mac_vm_request_operator` call: the agent asks the *user* to operate this session's macOS
+    /// VM by hand for a step only a human can clear (CAPTCHA / login / interactive dialog). Modeled on
+    /// `handleHostExecCall` — surface an approval carrying the agent's (unverified) `reason` +
+    /// `instructions`, and suspend until the user finishes or declines. The VM is booted/kept alive for
+    /// the whole hand-off so the interactive host-side surface exists when the user opens the viewer; the
+    /// in-app card + walkthrough popup drive the viewer and resolve this approval. Never auto-approved.
+    private func handleMacVMOperatorCall(
+        _ call: MCPApprovalServer.MacVMOperatorCall, hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMOperatorReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The macOS VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the macOS VM.")
+        }
+        // The user needs to know what to do — an empty instruction set is refused (the agent retries
+        // with real instructions), and the reason must justify why a human is required (reuse the
+        // host_exec reason gate — same "deliberate, well-explained" intent).
+        let instructions = call.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !instructions.isEmpty else {
+            return .denied(
+                message: "Provide `instructions`: exactly what the user should do in the VM.")
+        }
+        guard HostExecPolicy.isAcceptableReason(call.reason) else {
+            return .denied(message: HostExecPolicy.missingReasonMessage())
+        }
+
+        // Boot/reuse this session's VM with the computer-use surface so the viewer the user opens is
+        // the real, interactive guest. `ensureRunning` marks the turn busy (disarming the idle timer);
+        // the matching `finished` runs only when this handler returns — i.e. after the user is done — so
+        // the VM stays alive for the whole hand-off.
+        let vmName = MacVMManager.vmName(for: sid)
+        let shareName = "workspace"
+        let spec = MacVMSpec(
+            name: vmName,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            workdir: "/Volumes/My Shared Files/\(shareName)",
+            sshUser: MacVMSettings.sshUser,
+            computerUse: macVMComputerAllowed)
+        let runningName: String
+        do {
+            let (name, _) = try await manager.ensureRunning(spec)
+            runningName = name
+            activeMacVMName = name
+        } catch {
+            return .denied(message: "macOS VM error: \(String(describing: error))")
+        }
+        defer { Task { await manager.finished(name: runningName) } }
+
+        let request = ApprovalRequest(
+            id: .generate(),
+            sessionID: sid,
+            toolCallID: nil,
+            toolName: MCPApprovalServer.qualifiedMacVMOperatorToolName,
+            input: .object([
+                "reason": .string(call.reason),
+                "instructions": .string(instructions),
+                // The VM the viewer should open, so the in-app card can present the right guest.
+                "vm_name": .string(runningName),
+            ]),
+            title: "VM help needed: \(Self.oneLine(instructions))",
+            // Reuse the host-exec risk so the request is always surfaced, never auto-approved, and
+            // offers no "Allow Always" — each hand-off is a one-off. The card is chosen by toolName.
+            risk: .hostExec,
+            createdAt: configuration.now())
+
+        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+        let resolved = await approvals.waitForDecision(request)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        switch resolved.decision {
+        case .deny(let reason):
+            return .denied(message: reason ?? "The user declined to operate the VM.")
+        case .cancelRun:
+            interruptRequested = true
+            handle?.sendSignal(SIGINT)
+            return .denied(message: "The user cancelled the run.")
+        case .allow(let updatedInput):
+            // The walkthrough popup resolves with {completed, note}; default to completed when absent
+            // (a plain Allow with no payload reads as "the user handled it").
+            let completed = updatedInput?["completed"]?.boolValue ?? true
+            let note = updatedInput?["note"]?.stringValue ?? ""
+            return .resolved(completed: completed, note: note)
+        case .allowAlways:
+            return .resolved(completed: true, note: "")
+        }
+    }
+
+    /// Gate + run a `linux_vm_exec` call: boots/reuses this session's isolated **Linux** VM (the
+    /// lighter, faster-booting sibling of the macOS VM) and runs the command inside it over the vsock
+    /// agent. The repo is shared in over virtiofs; because the Linux base has no automount, the handler
+    /// mounts the share on demand and runs from it. Gated like `mac_vm_exec` — approved per call (or per
+    /// session), never auto-approved through Claude's path; Auto mode waves it through (the VM is
+    /// isolated and disposable).
+    private func handleLinuxVMExecCall(
+        _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMExecReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The Linux VM service is not available.")
+        }
+        guard HostExecPolicy.isAcceptableReason(call.reason) else {
+            return .denied(message: HostExecPolicy.missingReasonMessage())
+        }
+        if !autoApprove, !linuxVMExecSessionGranted {
+            let request = ApprovalRequest(
+                id: .generate(),
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+                toolCallID: nil,
+                toolName: MCPApprovalServer.qualifiedLinuxVMExecToolName,
+                input: .object([
+                    "command": .string(call.command),
+                    "reason": .string(call.reason),
+                ]),
+                title: "Run in Linux VM: \(Self.oneLine(call.command))",
+                risk: .hostExec,
+                createdAt: configuration.now())
+            emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+            let resolved = await approvals.waitForDecision(request)
+            emit(.approvalResolved(resolved), nativeType: nil)
+            switch resolved.decision {
+            case .deny(let reason):
+                return .denied(message: reason ?? "The user denied running in the Linux VM.")
+            case .cancelRun:
+                interruptRequested = true
+                handle?.sendSignal(SIGINT)
+                return .denied(message: "The user cancelled the run.")
+            case .allowAlways:
+                linuxVMExecSessionGranted = true
+            case .allow:
+                break
+            }
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the Linux VM.")
+        }
+        let vmName = MacVMManager.linuxVMName(for: sid)
+        let shareName = "workspace"
+        // The Linux base does NOT automount virtiofs (its fstab carries only root — see
+        // guest/linux-base/bootstrap/init), so mount the session share on demand and run from it.
+        // `nucleicshare` is the fixed virtiofs tag both sides agree on (MacVMEngine+LinuxConfig).
+        let guestMountRoot = "/mnt/nucleic"
+        let guestWorkdir = "\(guestMountRoot)/\(shareName)"
+        let spec = MacVMSpec(
+            name: vmName,
+            os: .linux,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            workdir: guestWorkdir,
+            sshUser: MacVMSettings.sshUser,
+            computerUse: linuxVMComputerAllowed)
+        do {
+            let alreadyRunning = await manager.isRunning(name: vmName)
+            if !alreadyRunning {
+                emit(
+                    .note(NoteEvent(
+                        text: "Booting the Linux VM (a first boot can take a couple of minutes)…",
+                        icon: "hourglass")),
+                    nativeType: nil)
+            }
+            let (name, _) = try await manager.ensureRunning(spec)
+            activeLinuxVMName = name
+            defer { Task { await manager.finished(name: name) } }
+            emit(
+                .note(NoteEvent(
+                    text: "Running in the Linux VM: \(Self.oneLine(call.command))",
+                    icon: "play.fill")),
+                nativeType: nil)
+            let mountPrep =
+                "mkdir -p \(guestMountRoot); mountpoint -q \(guestMountRoot) 2>/dev/null || "
+                + "mount -t virtiofs nucleicshare \(guestMountRoot) 2>/dev/null || true; "
+            let wrapped = mountPrep
+                + "cd \(guestWorkdir) 2>/dev/null || cd \(guestMountRoot) 2>/dev/null || true; "
+                + call.command
+            let result = try await manager.run(name: name, command: wrapped, workdir: nil)
+            return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
+        } catch {
+            return .denied(message: "Linux VM error: \(String(describing: error))")
+        }
+    }
+
+    /// Perform one `linux_vm_computer` action against this session's Linux VM and return the
+    /// post-action screenshot. Boots/reuses the SAME VM `linux_vm_exec` uses. Not per-action gated —
+    /// exposure is the opt-in boundary (the blast radius is the agent's own disposable VM).
+    private func handleLinuxVMComputerCall(
+        _ call: MCPApprovalServer.MacVMComputerCall, hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMComputerReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The Linux VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the Linux VM.")
+        }
+        let vmName = MacVMManager.linuxVMName(for: sid)
+        let shareName = "workspace"
+        let spec = MacVMSpec(
+            name: vmName,
+            os: .linux,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            workdir: "/mnt/nucleic/\(shareName)",
+            sshUser: MacVMSettings.sshUser,
+            computerUse: linuxVMComputerAllowed)
+        do {
+            let (name, _) = try await manager.ensureRunning(spec)
+            activeLinuxVMName = name
+            defer { Task { await manager.finished(name: name) } }
+            let (image, summary) = try await manager.performComputerAction(
+                name: name, action: call.action, x: call.x, y: call.y, text: call.text,
+                ref: call.ref, value: call.value,
+                scrollDirection: call.scrollDirection, scrollAmount: call.scrollAmount,
+                durationMs: call.durationMs)
+            return .ok(text: summary, imageBase64: image)
+        } catch {
+            return .denied(message: "Linux VM error: \(String(describing: error))")
+        }
+    }
+
+    /// Handle a `linux_container` call: the agent manages its own throwaway Linux containers. `list` is
+    /// a free query; `create`/`exec`/`stop`/`remove` are approval-gated (reuse the host_exec reason
+    /// gate). Containers run under a session-scoped `nucleic-scr-<short>-…` name; the idle timer stops
+    /// them and launch-time disk GC reaps their clones, so a forgotten container costs nothing durable.
+    private func handleLinuxContainerCall(
+        _ call: MCPApprovalServer.ContainerToolCall, defaultImage: String, hostWorktree: String
+    ) async -> MCPApprovalServer.ContainerToolReply {
+        guard let manager = containerManager else {
+            return .denied(message: "Agent-managed containers are not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for containers.")
+        }
+        let op = call.op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // `list` is a read-only query — no approval.
+        if op == "list" {
+            let names = agentContainerSpecs.keys.sorted()
+            return .ok(
+                name: "", names: names,
+                message: names.isEmpty
+                    ? "You have not created any containers this session."
+                    : "\(names.count) container(s).")
+        }
+        guard ["create", "exec", "stop", "remove"].contains(op) else {
+            return .denied(
+                message: "Unknown op '\(call.op)'. Use create, exec, stop, remove, or list.")
+        }
+        // Gate the mutating ops behind a reason + approval (like host_exec / mac_vm_exec).
+        guard HostExecPolicy.isAcceptableReason(call.reason) else {
+            return .denied(message: HostExecPolicy.missingReasonMessage())
+        }
+        if !autoApprove, !linuxContainerSessionGranted {
+            let title: String
+            switch op {
+            case "create": title = "Create Linux container" + (call.image.map { " (\($0))" } ?? "")
+            case "exec": title = "Run in Linux container: \(Self.oneLine(call.command ?? ""))"
+            case "stop": title = "Stop Linux container \(call.name ?? "")"
+            default: title = "Remove Linux container \(call.name ?? "")"
+            }
+            let request = ApprovalRequest(
+                id: .generate(),
+                sessionID: sid,
+                toolCallID: nil,
+                toolName: MCPApprovalServer.qualifiedLinuxContainerToolName,
+                input: .object([
+                    "op": .string(op),
+                    "name": .string(call.name ?? ""),
+                    "image": .string(call.image ?? ""),
+                    "command": .string(call.command ?? ""),
+                    "reason": .string(call.reason),
+                ]),
+                title: title,
+                risk: .hostExec,
+                createdAt: configuration.now())
+            emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+            let resolved = await approvals.waitForDecision(request)
+            emit(.approvalResolved(resolved), nativeType: nil)
+            switch resolved.decision {
+            case .deny(let reason):
+                return .denied(message: reason ?? "The user denied the container op.")
+            case .cancelRun:
+                interruptRequested = true
+                handle?.sendSignal(SIGINT)
+                return .denied(message: "The user cancelled the run.")
+            case .allowAlways:
+                linuxContainerSessionGranted = true
+            case .allow:
+                break
+            }
+        }
+
+        switch op {
+        case "create":
+            let logical = agentContainerName(for: sid, label: call.name)
+            if agentContainerSpecs[logical] != nil {
+                return .denied(
+                    message: "A container named \(logical) already exists — exec into it, or remove "
+                        + "it first.")
+            }
+            let image = call.image.flatMap { $0.isEmpty ? nil : $0 } ?? defaultImage
+            let spec = ContainerSpec(
+                name: logical,
+                image: image,
+                mounts: [ContainerSpec.Mount(
+                    host: hostWorktree, container: hostWorktree, readOnly: false)],
+                workdir: hostWorktree,
+                env: [:],
+                idleTimeout: TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds),
+                claudeHomeStaging: "",
+                claudeHomeWritable: "")
+            do {
+                _ = try await manager.ensureRunning(spec)
+                await manager.finished(name: logical)  // arm the idle timer; the agent execs later
+                agentContainerSpecs[logical] = spec
+                return .ok(
+                    name: logical, names: agentContainerSpecs.keys.sorted(),
+                    message: "Created container \(logical) from \(image).")
+            } catch {
+                return .denied(message: "Container error: \(String(describing: error))")
+            }
+
+        case "exec":
+            guard let logical = call.name.flatMap({ $0.isEmpty ? nil : $0 }),
+                let spec = agentContainerSpecs[logical]
+            else {
+                return .denied(
+                    message: "Unknown container. Create one first, or check `list` for the name.")
+            }
+            guard let command = call.command.flatMap({ $0.isEmpty ? nil : $0 }) else {
+                return .denied(message: "Provide a `command` to exec.")
+            }
+            do {
+                _ = try await manager.ensureRunning(spec)  // restart it if it idle-stopped
+                defer { Task { await manager.finished(name: logical) } }
+                let handle = try await manager.exec(
+                    name: logical, workdir: call.workdir ?? spec.workdir, env: [:],
+                    argv: ["/bin/sh", "-lc", command])
+                let (code, out, err) = await drainContainerExec(handle)
+                return .ran(exitCode: code, stdout: out, stderr: err)
+            } catch {
+                return .denied(message: "Container error: \(String(describing: error))")
+            }
+
+        case "stop":
+            guard let logical = call.name.flatMap({ $0.isEmpty ? nil : $0 }),
+                agentContainerSpecs[logical] != nil
+            else {
+                return .denied(message: "Unknown container. Check `list` for the name.")
+            }
+            await manager.stopAgentContainer(name: logical)
+            return .ok(
+                name: logical, names: agentContainerSpecs.keys.sorted(),
+                message: "Stopped \(logical) (its disk is kept; exec restarts it).")
+
+        default:  // "remove"
+            guard let logical = call.name.flatMap({ $0.isEmpty ? nil : $0 }),
+                agentContainerSpecs[logical] != nil
+            else {
+                return .denied(message: "Unknown container. Check `list` for the name.")
+            }
+            let removed = await manager.removeAgentContainer(name: logical)
+            agentContainerSpecs[logical] = nil
+            return .ok(
+                name: logical, names: agentContainerSpecs.keys.sorted(),
+                message: removed ? "Removed \(logical)." : "Removed \(logical) (was not running).")
+        }
+    }
+
+    /// Drain a container `exec` handle to completion: collect stdout/stderr concurrently and await the
+    /// exit code. The line streams strip the trailing newline, so re-add one per line. `nonisolated`
+    /// so the two `async let` collectors run off-actor (and don't serialize on this actor).
+    private nonisolated func drainContainerExec(
+        _ handle: any ProcessHandle
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        func collect(_ stream: AsyncThrowingStream<Data, Error>) async -> String {
+            var acc = Data()
+            do {
+                for try await line in stream {
+                    acc.append(line)
+                    acc.append(0x0a)
+                }
+            } catch {}
+            return String(decoding: acc, as: UTF8.self)
+        }
+        async let out = collect(handle.stdoutLines)
+        async let err = collect(handle.stderrLines)
+        let code = await handle.wait()
+        return (code, await out, await err)
+    }
+
+    /// A session-scoped logical name for an agent-created container. `label` (if given) is sanitized to
+    /// `[a-z0-9-]`; otherwise a `scratch-N` name is generated. Carries the build-channel suffix so
+    /// launch-time disk GC (`ContainerManager.ownsContainer`) reaps only this channel's clones.
+    private func agentContainerName(for sid: SessionID, label: String?) -> String {
+        let base = "nucleic-scr-\(sid.short.lowercased())"
+        let suffix = ContainerManager.channelSuffix
+        if let label, !label.isEmpty {
+            let cleaned = label.lowercased().map { $0.isLetter || $0.isNumber ? $0 : Character("-") }
+            let safe = String(cleaned.prefix(24))
+            let trimmed = safe.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            if !trimmed.isEmpty { return "\(base)-\(trimmed)\(suffix)" }
+        }
+        var n = 1
+        while agentContainerSpecs["\(base)-scratch\(n)\(suffix)"] != nil { n += 1 }
+        return "\(base)-scratch\(n)\(suffix)"
     }
 
     /// How the user answered a host-command conflict prompt (HOST_EXEC §concurrency).

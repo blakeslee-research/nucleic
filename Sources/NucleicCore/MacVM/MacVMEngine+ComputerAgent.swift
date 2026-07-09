@@ -97,8 +97,8 @@ extension MacVMEngine {
         return (
             nil,
             screenSummary(for: action) + " No screenshot came back — the guest may lack Screen "
-                + "Recording permission, or (on a macOS 26 guest) the VZ framebuffer bug blanks all "
-                + "capture. Use `ax_dump` to inspect the UI semantically instead."
+                + "Recording permission, or the capture may be unavailable. Use `ax_dump` to inspect "
+                + "the UI semantically instead."
         )
     }
 
@@ -194,7 +194,7 @@ extension MacVMEngine {
     }
 
     /// The mutating AX actions return a screenshot when capture works (helpful on healthy guests)
-    /// and a re-dump hint always (the ONLY observation channel on a blank-framebuffer guest).
+    /// and a re-dump hint always (the ONLY observation channel when capture is blank or unavailable).
     private func withPostActionScreenshot(
         name: String, client: MacVMAgentClient, summary: String
     ) async -> (imageBase64: String?, summary: String) {

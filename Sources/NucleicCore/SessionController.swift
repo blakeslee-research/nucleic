@@ -146,6 +146,31 @@ public actor SessionController {
         return isSandboxed
     }
 
+    /// Linux-VM opt-in: exposes `linux_vm_exec` (an isolated per-session Linux VM) when the user has
+    /// enabled the Linux VM service and left sandboxed exposure on (`MacVMSettings.linuxExposeByDefault`),
+    /// the session is sandboxed, and the host can run the VM runtime. The Linux VM is the lighter,
+    /// faster-booting rung between the container and a macOS VM — for GUI/desktop dev a container can't
+    /// do. See docs/LINUX_VM.md.
+    private var allowsLinuxVMExec: Bool {
+        guard MacVMSettings.linuxExposeByDefault, MacVMManager.isSupported else { return false }
+        return isSandboxed
+    }
+
+    /// Linux-VM computer-use opt-in: exposes `linux_vm_computer` (GUI screenshots + mouse/keyboard over
+    /// the session's Linux VM) when the user has opted in (`MacVMSettings.linuxComputerUseByDefault`),
+    /// the session is sandboxed, and the host can run the VM runtime.
+    private var allowsLinuxVMComputer: Bool {
+        guard MacVMSettings.linuxComputerUseByDefault, MacVMManager.isSupported else { return false }
+        return isSandboxed
+    }
+
+    /// Agent-container opt-in: exposes `linux_container` (the agent spins up its own throwaway Linux
+    /// containers for lightweight work) whenever the session is sandboxed and the user hasn't disabled
+    /// it (`ContainerServiceSettings.agentContainersEnabled`). The lightest rung — no VM required.
+    private var allowsAgentContainers: Bool {
+        ContainerServiceSettings.agentContainersEnabled && isSandboxed
+    }
+
     /// Whether this session's `claude` runs inside a container (the same gate `containerSpec()`
     /// uses, minus the side effects of building the spec). When false the agent runs on the host
     /// and already has the full toolchain, so no build-environment guidance is needed.
@@ -164,7 +189,10 @@ public actor SessionController {
         guard isSandboxed else { return nil }
         return Self.sandboxBuildGuidance(
             allowHostExec: allowsHostExec, allowMacVMExec: allowsMacVMExec,
-            allowMacVMComputer: allowsMacVMComputer)
+            allowMacVMComputer: allowsMacVMComputer,
+            allowLinuxVMExec: allowsLinuxVMExec, allowLinuxVMComputer: allowsLinuxVMComputer,
+            allowAgentContainers: allowsAgentContainers,
+            defaultComputerUseVMType: MacVMSettings.defaultComputerUseVMType)
     }
 
     /// The effort actually sent to the backend. `orchestra` is a Nucleic-only orchestration
@@ -229,7 +257,10 @@ public actor SessionController {
     /// (Node/npm, Python/pip, make/gcc — see containers/nucleic-sandbox/Dockerfile) and routes
     /// Swift/macOS builds to the host via `host_exec` when that's permitted.
     static func sandboxBuildGuidance(
-        allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false
+        allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false,
+        allowLinuxVMExec: Bool = false, allowLinuxVMComputer: Bool = false,
+        allowAgentContainers: Bool = false,
+        defaultComputerUseVMType: ComputerUseVMType = .linux
     ) -> String {
         let base = """
             Build environment: you are running inside a Linux container sandbox, not on the macOS \
@@ -261,13 +292,84 @@ public actor SessionController {
             native agent is available, PREFER the semantic actions: `ax_dump` shows the frontmost \
             app's accessibility tree (every control's role/title/value/frame with a `ref`), then act \
             by identity with `ax_press`/`ax_set_value`/`ax_focus` — far more reliable than guessing \
-            pixel coordinates, and it keeps working even when screenshots come back blank (a known \
-            macOS 26 guest bug). Fall back to screenshot + pixel clicks when a control has no AX \
+            pixel coordinates, and it keeps working even when screenshots come back blank or \
+            unavailable. Fall back to screenshot + pixel clicks when a control has no AX \
             action or the reply says the native agent is unavailable. These actions run in \
             the VM sandbox and are NOT individually approved, so you can move quickly. Prefer \
             `mac_vm_exec` for headless build/test; use `mac_vm_computer` when you need to look at or \
-            operate the screen.
+            operate the screen. If you hit a GUI step only a human can clear — a CAPTCHA, a login or \
+            two-factor prompt, an interactive OS dialog — do NOT get stuck: call \
+            `mac_vm_request_operator` to ask the USER to take the wheel. Pass `instructions` (exactly \
+            what they should do in the VM) and a `reason` (why a human is required); Nucleic shows \
+            them the request and, if they accept, hands them an interactive viewer of this VM. The \
+            call blocks until they finish and returns {completed, note} — read both, then \
+            re-screenshot to confirm the state before continuing.
             """ : ""
+        // Agent-created containers: the lightest isolation, cheaper than any VM. Introduced before the
+        // Linux-VM block so the ladder reads container → Linux VM → macOS VM.
+        let container = allowAgentContainers ? "\n\n" + """
+            You can spin up your OWN throwaway Linux containers with the `linux_container` tool — the \
+            LIGHTEST isolation available, far cheaper than any VM. Reach for it when you want \
+            lightweight work in a clean, disposable environment kept separate from your main sandbox: \
+            trying a risky install, testing a build in a fresh checkout, or running something you don't \
+            want touching your working tree. It is a managed lifecycle — `op: "create"` starts a \
+            container (optionally an `image`; defaults to your own sandbox image) and returns its \
+            `name`, `op: "exec"` runs a `command` in that `name`, `op: "stop"`/`op: "remove"` tear it \
+            down, and `op: "list"` shows the ones you created. Prefer a container over a Linux VM for \
+            anything that doesn't need a real kernel, systemd, or a GUI — it covers almost all ordinary \
+            build/test/scripting work, and you should reach for it before escalating to a VM.
+            """ : ""
+        let linuxVM = allowLinuxVMExec ? "\n\n" + """
+            You also have a `linux_vm_exec` tool: it runs a command inside THIS session's own isolated \
+            Linux VM — a real, disposable Linux machine with its own kernel, separate from both this \
+            container and any container you create. Use it ONLY for Linux dev work a container CANNOT \
+            do: things that need a real kernel (custom kernel modules, systemd, nested virtualization, \
+            low-level networking) or a full desktop/GUI. For ordinary build/test/scripting, stay in \
+            this container or a `linux_container` — the VM is heavier. Like the other tools, calling it \
+            IS how you request approval; pass a `reason` for why a container can't do this. The first \
+            call boots the VM (a minute or two); later calls reuse it.
+            """ : ""
+        let linuxComputer = allowLinuxVMComputer ? "\n\n" + """
+            You can also SEE and OPERATE the Linux VM's screen with `linux_vm_computer` — a \
+            computer-use loop like `mac_vm_computer` (each call performs one action and returns a \
+            screenshot): screenshot → decide → act → screenshot. Use it to drive a Linux desktop app \
+            or GUI you can't test headlessly. Pixel actions only — click/type/key/scroll/launch_app at \
+            the screen's real coordinates; the semantic `ax_*` actions are macOS-only. Actions run in \
+            the VM sandbox and are NOT individually approved.
+            """ : ""
+        // The escalation ladder — a short policy that ties the rungs together, naming only the tools
+        // actually exposed this run so it never points the agent at an unavailable tool.
+        var rungs: [String] = [
+            "this container"
+                + (allowAgentContainers ? " (or a `linux_container` you create)" : "")
+                + " for ordinary build, test, and scripting",
+        ]
+        if allowLinuxVMExec {
+            rungs.append(
+                "a Linux VM (`linux_vm_exec`) only for Linux work a container can't do — a real "
+                    + "kernel, systemd, or a desktop/GUI")
+        }
+        if allowMacVMExec {
+            rungs.append(
+                "a macOS VM (`mac_vm_exec`) only for Mac-only work — Xcode, the simulators, codesign, "
+                    + "or running/diagnosing a macOS/iOS build")
+        }
+        let ladder: String = {
+            // Only worth stating the ladder when there's an actual choice to make (a VM rung exists).
+            guard allowLinuxVMExec || allowMacVMExec else { return "" }
+            var text = "\n\n" + "Choosing where to run work — always pick the LIGHTEST option that "
+                + "can do the job, and only escalate when it genuinely can't: "
+                + rungs.enumerated()
+                    .map { "(\($0.offset + 1)) \($0.element)" }
+                    .joined(separator: "; ") + "."
+            if allowLinuxVMExec && allowMacVMExec {
+                text += " Prefer a Linux VM over a macOS VM whenever the choice is open — it is "
+                    + "lighter and boots faster. For a general computer-use task that could run on "
+                    + "either desktop, default to the \(defaultComputerUseVMType.label) VM."
+            }
+            return text
+        }()
+        let tail = macVM + computer + container + linuxVM + linuxComputer + ladder
         if allowHostExec {
             return base + " " + """
                 A `host_exec` tool runs a command on the macOS host (in this session's worktree) \
@@ -296,14 +398,14 @@ public actor SessionController {
                 host_exec for work the container can do, for installing software, or for \
                 `git`/`gh` (host git/gh is blocked — it bypasses the shared-trunk version control; \
                 run git in the container instead).
-                """ + macVM + computer
+                """ + tail
         }
         return base + " " + """
             Host execution is disabled for this session, so the Swift/Xcode toolchain is \
             unavailable: Swift packages and macOS apps cannot be built, run, or tested here. Do \
             not attempt `swift` or `xcodebuild` in the container — they are not installed. If a \
             task requires building or running a Swift/macOS target, say so rather than guessing.
-            """ + macVM + computer
+            """ + tail
     }
 
     /// The nvrsion version-control guidance text (NVRSION). Separated like `sandboxBuildGuidance`
@@ -687,6 +789,9 @@ public actor SessionController {
             allowHostExec: allowsHostExec,
             allowMacVMExec: allowsMacVMExec,
             allowMacVMComputer: allowsMacVMComputer,
+            allowLinuxVMExec: allowsLinuxVMExec,
+            allowLinuxVMComputer: allowsLinuxVMComputer,
+            allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
@@ -706,6 +811,9 @@ public actor SessionController {
             allowHostExec: allowsHostExec,
             allowMacVMExec: allowsMacVMExec,
             allowMacVMComputer: allowsMacVMComputer,
+            allowLinuxVMExec: allowsLinuxVMExec,
+            allowLinuxVMComputer: allowsLinuxVMComputer,
+            allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
@@ -847,6 +955,9 @@ public actor SessionController {
                 container: container, allowHostExec: allowsHostExec,
                 allowMacVMExec: allowsMacVMExec,
                 allowMacVMComputer: allowsMacVMComputer,
+                allowLinuxVMExec: allowsLinuxVMExec,
+                allowLinuxVMComputer: allowsLinuxVMComputer,
+                allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
@@ -859,6 +970,9 @@ public actor SessionController {
                 container: container, allowHostExec: allowsHostExec,
                 allowMacVMExec: allowsMacVMExec,
                 allowMacVMComputer: allowsMacVMComputer,
+                allowLinuxVMExec: allowsLinuxVMExec,
+                allowLinuxVMComputer: allowsLinuxVMComputer,
+                allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
@@ -1346,8 +1460,8 @@ public actor SessionController {
     /// Inject a system-generated log line into the transcript (e.g. a user-triggered
     /// git action from the header). Appears in the chat as a muted note and is
     /// persisted/broadcast like any other event; never changes lifecycle state.
-    public func note(_ text: String, icon: String? = nil, autoshipShipped: Bool = false, lockEvent: Bool = false, lock: NoteLock? = nil) async {
-        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon, autoshipShipped: autoshipShipped, lockEvent: lockEvent, lock: lock))))
+    public func note(_ text: String, icon: String? = nil, autoshipShipped: Bool = false, lockEvent: Bool = false, lock: NoteLock? = nil, toolCallID: String? = nil) async {
+        await ingest(synthetic(.note(NoteEvent(text: text, icon: icon, autoshipShipped: autoshipShipped, lockEvent: lockEvent, lock: lock, toolCallID: toolCallID))))
     }
 
     public func discard(force: Bool) async throws {
