@@ -134,7 +134,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "Virtual Machines"
         case .control: "Control"
         case .git: "Git"
-        case .orbital: "Orbital"
+        case .antimatter: "Antimatter"
         case .usage: "Usage"
         }
     }
