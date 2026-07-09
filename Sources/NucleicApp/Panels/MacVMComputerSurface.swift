@@ -21,7 +21,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     static let fbHeight = 1200
 
     private struct Entry {
-        let window: NSWindow
+        let window: KeyableWindow
         let view: VZVirtualMachineView
         /// Host-tracked pointer position in guest space (top-left origin), since we synthesize moves.
         var cursor: CGPoint
