@@ -133,15 +133,19 @@ struct VMMonitorPanel: View {
         switch status {
         case .idle:
             session == nil
-                ? "Open a chat to monitor its macOS VM."
-                : "Running a macOS VM needs Apple silicon."
+                ? "Open a chat to monitor its VM."
+                : "Running a VM needs Apple silicon."
         case .notRunning:
-            "No macOS VM is running for this chat. It appears here once the agent uses one."
+            "No VM is running for this chat. It appears here once the agent uses one."
         case .booting:
-            "The macOS VM is starting up…"
+            "The VM is starting up…"
         case .noSignal:
-            "The VM is running, but its screen isn't capturable. Showing the GUI needs a base image "
-                + "provisioned for computer use (Screen Recording permission)."
+            // Only macOS guests need the Screen Recording provisioning; Linux capture just needs the
+            // guest's desktop to come up.
+            guestOS == .linux
+                ? "The VM is running, but its screen isn't capturable yet."
+                : "The VM is running, but its screen isn't capturable. Showing the GUI needs a base "
+                    + "image provisioned for computer use (Screen Recording permission)."
         case .live:
             ""
         }
