@@ -521,6 +521,17 @@ private struct MacVMSettingsTab: View {
     @State private var addingToBase = false
     /// The outcome of the last "Add to base image" injection, shown beneath the button.
     @State private var baseAddStatus: String?
+    /// Ids of the common packages (``MacVMPackage``) opted into installing in the base image (Settings →
+    /// "Common packages"). Loaded from / written back to `MacVMSettings.selectedPackageIDs`.
+    @State private var selectedPackageIDs: Set<String> = []
+    /// True while a "Copy to running VMs" package push is in flight (disables the button).
+    @State private var pushingPackages = false
+    /// The outcome of the last package "Copy to running VMs" push, shown beneath the button.
+    @State private var packagePushStatus: String?
+    /// True while an "Add to base image" package injection is in flight.
+    @State private var addingPackagesToBase = false
+    /// The outcome of the last package "Add to base image" injection, shown beneath the button.
+    @State private var packageAddStatus: String?
 
     private var supported: Bool { store.macVMSupported }
 
