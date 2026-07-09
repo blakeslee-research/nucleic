@@ -393,6 +393,7 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         if lockEvent { try c.encode(lockEvent, forKey: .lockEvent) }
         try c.encodeIfPresent(lock, forKey: .lock)
         try c.encodeIfPresent(toolCallID, forKey: .toolCallID)
+        if vmMonitor { try c.encode(vmMonitor, forKey: .vmMonitor) }
     }
 
     /// Prefix shared by every autoship transcript note (merging/merged/conflict/failed).
