@@ -5,11 +5,14 @@ before building the agent, decide empirically (a) how far semantic-only actions 
 broken AT-SPI screen geometry actually is on our target apps, so Phases 1–3 are scoped by data rather
 than by blog posts. Mirrors [M0_RESULTS.md](M0_RESULTS.md).
 
-**Status: ✅ first run landed** (Ubuntu 26.04 LTS / GNOME 50 / Mutter). Headlines: **100% semantic-action
-coverage** on GTK4 (coordinates rarely needed to *drive* the UI), but **SCREEN geometry IS broken** —
-window on-screen origin is lost (confirmed by raw frame inspection, §Findings 2), so the Phase 2
-compositor-geometry work is justified for the coordinate-fallback minority path. Still to measure: Qt /
-Electron / browser apps, and background/unfocused windows.
+**Status: ✅ measured + geometry solved** (Ubuntu 26.04 LTS / GNOME 50 / Mutter). Headlines: **100%
+semantic-action coverage** on GTK4 (coordinates rarely needed to *drive* the UI); the AT-SPI *client*
+API can't report a window's on-screen origin on Wayland, but that's **not a real limitation for us** —
+the whole display/input path is host-owned virtio in ONE coordinate space, so the compositor knows the
+true geometry and Phase 2 sources it. Verified chain: VZ virtio-gpu scanout **1920×1200** = Mutter
+current mode **1920×1200 @ scale 1.0** = host JPEG capture = USB pointer (1:1) = the geometry helper's
+window coords. So `ax_dump` frames are **true, directly-clickable screen pixels** (validated: broken
+`{0,0}` → correct `{610,356}`). Still to measure: Qt / Electron / browser apps.
 
 ---
 
