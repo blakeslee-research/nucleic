@@ -228,6 +228,32 @@ struct SidebarControlPanel: View {
         return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
     }
 
+    // MARK: - Virtual Machines
+
+    /// The per-session guest VMs running right now — one card each, showing the session that started
+    /// it, whether it's a macOS or Linux guest, a live CPU/RAM meter, and an "Observe" button that
+    /// opens the session and hangs the live screen monitor off it. Shown only while at least one VM
+    /// is up.
+    @ViewBuilder
+    private func vmSection(_ vms: [ControlVMEntry]) -> some View {
+        section("Virtual Machines") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(vms) { vm in
+                    MacVMRow(vm: vm, onObserve: { observe(vm) })
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    /// Open the VM's session and surface its live screen monitor. No-op for a VM we couldn't map back
+    /// to a live session (the button is hidden in that case, so this is belt-and-suspenders).
+    private func observe(_ vm: ControlVMEntry) {
+        guard let sessionID = vm.sessionID else { return }
+        store.openSessionID = sessionID
+        panels.revealVMMonitor()
+    }
+
     // MARK: - Autoship
 
     @ViewBuilder
