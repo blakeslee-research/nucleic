@@ -4947,6 +4947,10 @@ public final class AppStore: ConflictArbiter {
         if let name = await containerManager?.teardown(id, waitForActive: false) {
             reportSandboxCleanupFailures([name])
         }
+        // Delete is permanent — remove the chat's guest VM(s) and their on-disk clones too.
+        if let vmName = await macVMManager?.teardown(id, waitForActive: false) {
+            reportVMCleanupFailure(vmName)
+        }
         observers[id]?.cancel()
         observers[id] = nil
         controllers[id] = nil
