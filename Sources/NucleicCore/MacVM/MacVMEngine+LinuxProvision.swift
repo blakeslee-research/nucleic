@@ -45,14 +45,18 @@ extension MacVMEngine {
     /// console (the console log lands next to the bundle for diagnosis).
     func runLinuxBootstrapBoot(bundle: MacVMBundle, artifacts: LinuxArtifacts) async throws {
         let initramfs = try ensureBootstrapInitramfs()
-        let payload = try stageProvisioningPayload(rootfsTarball: artifacts.rootfsTarball)
-        defer { try? FileManager.default.removeItem(at: payload) }
+        let payloadDir = try stageProvisioningPayload(rootfsTarball: artifacts.rootfsTarball)
+        defer { try? FileManager.default.removeItem(at: payloadDir) }
+        // The payload rides in as a raw tar on a second virtio-blk disk (not virtiofs): modern Ubuntu
+        // arm64 kernels ship virtiofs as a module absent from the busybox initramfs, but virtio_blk is
+        // built-in. `/init` finds the disk by its `ustar` magic and untars it.
+        let payloadDisk = try makePayloadDiskImage(from: payloadDir)
+        defer { try? FileManager.default.removeItem(at: payloadDisk) }
 
         let config = try makeLinuxPhaseConfig(
             kernel: bundle.kernelURL, initrd: initramfs, cmdline: "console=hvc0",
             rootDisk: bundle.diskImageURL, consoleLog: bundle.root.appendingPathComponent("bootstrap.log"),
-            withNetwork: false, withVsock: false,
-            shares: [(Self.nucleicProvisionTag, payload, true)])
+            withNetwork: false, withVsock: false, payloadDisk: payloadDisk)
 
         try await bootAndAwaitPowerOff(
             config: config, label: "linux-bootstrap", timeout: 600,
