@@ -22,6 +22,9 @@ struct VMMonitorPanel: View {
 
     @State private var frame: NSImage?
     @State private var status: Status = .idle
+    /// The OS of the guest currently being tracked, so placeholder copy reads correctly for macOS vs.
+    /// Linux. `nil` until an entry is matched (no VM running yet).
+    @State private var guestOS: GuestOS?
 
     /// What the monitor is currently showing / waiting on. Drives the placeholder when there's no frame.
     private enum Status: Equatable {
