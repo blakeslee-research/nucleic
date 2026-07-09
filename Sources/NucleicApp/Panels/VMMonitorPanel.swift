@@ -84,14 +84,18 @@ struct VMMonitorPanel: View {
     /// clears it.
     private func poll() async {
         frame = nil
-        guard let vmName, store.macVMSupported else {
+        let candidates = candidateVMNames
+        guard !candidates.isEmpty, store.macVMSupported else {
             status = .idle
             return
         }
         while !Task.isCancelled {
             let running = await store.runningMacVMs()
-            if let entry = running.first(where: { $0.name == vmName }) {
-                if let base64 = await store.captureMacVMScreen(name: vmName),
+            // Match whichever of the session's guests (macOS or Linux) is actually up, and capture it
+            // by its real name — the two never run at once for one session.
+            if let entry = running.first(where: { candidates.contains($0.name) }) {
+                guestOS = entry.os
+                if let base64 = await store.captureMacVMScreen(name: entry.name),
                     let image = Self.decode(base64) {
                     frame = image
                     status = .live
@@ -102,6 +106,7 @@ struct VMMonitorPanel: View {
                 // else: keep showing the last good frame despite this capture miss.
             } else {
                 frame = nil
+                guestOS = nil
                 status = .notRunning
             }
             // Refresh briskly while live; back off when there's nothing to show.
