@@ -861,7 +861,9 @@ private struct MacVMSettingsTab: View {
                 }
                 .disabled(!linuxServiceEnabled || !supported)
             }
+    }
 
+    @ViewBuilder private var linuxBaseImageSection: some View {
             Section("Linux base image") {
                 if let baseProgress, linuxBuilding {
                     VStack(alignment: .leading, spacing: 8) {
