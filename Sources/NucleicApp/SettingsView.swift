@@ -1829,6 +1829,15 @@ private struct ChatSettingsTab: View {
                     ForEach(ArchivedWorktreeCleanupPolicy.allCases) { Text($0.label).tag($0.rawValue) }
                 }
             }
+
+            Section("Scratch chats") {
+                Toggle("Keep scratch chats by default", isOn: $scratchSavedByDefault)
+                Text(scratchSavedByDefault
+                    ? "New out-of-project (Scratch) chats are kept when you close their window; switch a chat to Ephemeral in its window to discard it on close."
+                    : "New out-of-project (Scratch) chats are discarded — along with their scratch workspace — when you close their window; switch a chat to Saved in its window to keep it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .onAppear { pushDefaults() }
