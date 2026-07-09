@@ -364,17 +364,59 @@ struct Session {
 }
 
 impl Session {
-    /// The focused window's global origin from the geometry helper, or `None` if the helper isn't
-    /// present (extension not installed/enabled) — then frames fall back to raw AT-SPI extents.
-    async fn focused_origin(&self) -> Option<(i32, i32)> {
+    /// The active window's global origin + title from the compositor geometry helper, or `None` if the
+    /// helper isn't present (extension not installed/enabled). The title lets `ax_dump` pick the
+    /// matching AT-SPI app (so the dump + geometry agree even without keyboard focus).
+    async fn focused_window(&self) -> Option<(i32, i32, String)> {
         let g = GeometryProxy::new(&self.session).await.ok()?;
-        let (x, y, w, h, _title) = g.get_focused_window_frame().await.ok()?;
+        let (x, y, w, h, title) = g.get_focused_window_frame().await.ok()?;
         if w > 0 && h > 0 {
-            Some((x, y))
+            Some((x, y, title))
         } else {
             None
         }
     }
+
+    /// Just the origin (for the coordinate-fallback in `ax_action`).
+    async fn focused_origin(&self) -> Option<(i32, i32)> {
+        self.focused_window().await.map(|(x, y, _)| (x, y))
+    }
+}
+
+/// Find the application whose top-level window's title matches `title` (from the compositor helper), so
+/// the dump targets the same window the helper reports the geometry for — independent of AT-SPI's
+/// focus state. Returns the application's object ref.
+async fn find_app_by_window_title(conn: &zbus::Connection, title: &str) -> Option<ObjRef> {
+    let root = accessible(conn, A11Y_ROOT_DEST, A11Y_ROOT_PATH).await.ok()?;
+    let n = root.child_count().await.ok()?;
+    for i in 0..n {
+        let (adest, apath) = match root.get_child_at_index(i).await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let apath = apath.as_str().to_owned();
+        if adest.is_empty() {
+            continue;
+        }
+        if let Ok(app) = accessible(conn, &adest, &apath).await {
+            let wn = app.child_count().await.unwrap_or(0);
+            for j in 0..wn {
+                if let Ok((wd, wp)) = app.get_child_at_index(j).await {
+                    let wd = if wd.is_empty() { adest.clone() } else { wd };
+                    if let Ok(win) = accessible(conn, &wd, wp.as_str()).await {
+                        if let Ok(name) = win.name().await {
+                            if !name.is_empty()
+                                && (name == title || title.contains(&name) || name.contains(title))
+                            {
+                                return Some((adest, apath));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn err(msg: impl Into<String>) -> Value {
