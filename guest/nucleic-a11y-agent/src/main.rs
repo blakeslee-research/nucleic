@@ -573,8 +573,11 @@ async fn main() {
     loop {
         match listener.accept().await {
             Ok((stream, _addr)) => {
-                let conn = a11y.lock().await.clone();
-                tokio::spawn(handle_connection(stream, conn));
+                let (sbus, a11y) = {
+                    let g = buses.lock().await;
+                    (g.0.clone(), g.1.clone())
+                };
+                tokio::spawn(handle_connection(stream, a11y, sbus));
             }
             Err(e) => {
                 eprintln!("[nucleic-a11y-agent] accept failed: {e}");
