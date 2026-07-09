@@ -440,24 +440,42 @@ impl Session {
             Err(e) => return e,
         };
         let want = req.get("action").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-        let p = match ActionProxy::builder(&self.conn)
-            .destination(dest).and_then(|b| b.path(path))
+        // Gather this element's semantic actions (empty if it has no Action interface at all).
+        let actions = match ActionProxy::builder(&self.conn)
+            .destination(dest.clone())
+            .and_then(|b| b.path(path.clone()))
         {
             Ok(b) => match b.build().await {
-                Ok(p) => p,
-                Err(_) => return err("this element has no Action interface — try ax_focus, or set_value"),
+                Ok(p) => (p.get_actions().await.unwrap_or_default(), Some(p)),
+                Err(_) => (Vec::new(), None),
             },
             Err(e) => return err(format!("bad ref: {e}")),
         };
-        let actions = p.get_actions().await.unwrap_or_default();
+        let (names, proxy) = actions;
+
+        // No semantic action available (and none was named) → coordinate fallback: hand the host the
+        // element's true global frame so it can click the center via the surface pointer. This is the
+        // rare path — Phase 0 measured ~100% semantic-action coverage on GTK.
+        if names.is_empty() && want.is_none() {
+            let origin = self.focused_origin().await;
+            return match read_frame(&self.conn, &dest, &path, origin).await {
+                Some(frame) => json!({
+                    "ok": true, "fallback": "click", "frame": frame,
+                    "note": "no semantic action; click the frame center"
+                }),
+                None => err("this element has no semantic action and no geometry to click"),
+            };
+        }
+
+        let proxy = proxy.unwrap(); // names non-empty ⇒ proxy present
         let index = match want {
-            Some(name) => match actions.iter().position(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
+            Some(name) => match names.iter().position(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
                 Some(i) => i as i32,
                 None => return err(format!("no action named '{name}' on this element")),
             },
             None => 0, // the primary/default action (macOS AXPress equivalent)
         };
-        match p.do_action(index).await {
+        match proxy.do_action(index).await {
             Ok(true) => json!({"ok": true}),
             Ok(false) => json!({"ok": true, "note": "the toolkit reported the action did not run; re-dump to verify"}),
             Err(e) => err(format!("performing the action failed: {e}")),
