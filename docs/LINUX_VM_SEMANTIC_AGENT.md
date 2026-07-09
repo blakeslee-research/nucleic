@@ -18,8 +18,18 @@
 Companion to [LINUX_VM.md](LINUX_VM.md) (which this extends), [MACOS_VM_NATIVE_AGENT.md](MACOS_VM_NATIVE_AGENT.md)
 (the macOS semantic agent we reach parity with), and [VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md).
 
-**Status:** design / not yet started. Sequenced so that **every phase ships usable value** and the
-expensive parts are only entered if measurement forces them.
+**Status:** in progress. Sequenced so that **every phase ships usable value** and the expensive parts
+are only entered if measurement forces them.
+
+**Done so far:**
+- **Base migrated to the plan's target compositor.** The Linux base now provisions **GNOME 49 / Mutter
+  on Wayland** (was labwc): pinned artifacts bumped to **Ubuntu 25.10 "questing"** (`Project.swift`),
+  `provision-linux-guest.sh` installs `gnome-shell`/`gdm3` with auto-login and turns the **AT-SPI bus
+  on** system-wide (`toolkit-accessibility`). Pending a real base rebuild + boot validation on the host.
+- **Phase 0 probe written** (`scripts/a11y-probe.py`) with the results template
+  (`docs/M_A11Y_RESULTS.md`). Pending a real-guest run (no AT-SPI bus in the build container/host).
+
+**Resolved decisions (see §9):** a11y-agent language = **Rust**; compositor = **GNOME 49 / Mutter**.
 
 ---
 
