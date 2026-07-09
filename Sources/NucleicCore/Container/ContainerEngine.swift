@@ -737,32 +737,6 @@ public actor ContainerEngine {
             memoryTotalBytes: s2.memory?.limitBytes ?? 0)
     }
 
-    /// A per-container usage reading for the Usage panel: the live CPU/RAM sample plus the core
-    /// count the sample was normalized against, so a caller can re-scale `cpuPercent` (which is
-    /// relative to *this* container's cores) into a share of the whole machine.
-    public struct ContainerUsageProbe: Sendable, Equatable {
-        public let name: String
-        public let cpus: Int
-        public let sample: ContainerResourceSample?
-    }
-
-    /// Sample every live container at once for the Usage panel — one `ContainerUsageProbe` per
-    /// running container (name, its configured core count, and a best-effort CPU/RAM reading). Each
-    /// sample carries the ~200 ms CPU-delta sleep of `sampleResourceUsage`, so callers run this off
-    /// their critical path (the panel refreshes it in the background and serves the last reading).
-    public func sampleAllUsage() async -> [ContainerUsageProbe] {
-        var out: [ContainerUsageProbe] = []
-        // Snapshot the keys first so the sequence of awaited samples can't trip over a concurrent
-        // start/stop mutating `live` mid-iteration.
-        for name in Array(live.keys) {
-            guard let entry = live[name] else { continue }
-            let cpus = max(1, entry.container.cpus)
-            let sample = await sampleResourceUsage(name: name)
-            out.append(ContainerUsageProbe(name: name, cpus: cpus, sample: sample))
-        }
-        return out.sorted { $0.name < $1.name }
-    }
-
     // MARK: - Automatic memory reclamation (balloon)
 
     /// Start the autoballoon driver if it isn't already running. Idempotent.
