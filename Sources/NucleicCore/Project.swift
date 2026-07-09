@@ -726,17 +726,20 @@ public enum MacVMSettings {
     /// set and complete, the engine clones it directly and skips the download+build path.
     public static let linuxBasePrebuiltPathKey = "nucleic.linuxvm.basePrebuiltPath"
 
-    /// Pinned Ubuntu arm64 defaults (24.04 "noble"). Cloud-image kernel + initrd (self-consistent with
-    /// the rootfs's kernel modules) and the cloud root filesystem tarball.
+    /// Pinned Ubuntu arm64 defaults (25.10 "questing"). Cloud-image kernel + initrd (self-consistent
+    /// with the rootfs's kernel modules) and the cloud root filesystem tarball. Pinned to 25.10 because
+    /// it ships **GNOME 49 / Mutter**, the Wayland compositor the semantic (accessibility) agent targets
+    /// — its geometry work is version-coupled to Mutter internals, so this pin is deliberate and a
+    /// GNOME bump is a scoped port (docs/LINUX_VM_SEMANTIC_AGENT.md §3, §Phase 3).
     public static let defaultLinuxKernelURL =
-        "https://cloud-images.ubuntu.com/releases/noble/release/unpacked/"
-        + "ubuntu-24.04-server-cloudimg-arm64-vmlinuz-generic"
+        "https://cloud-images.ubuntu.com/releases/questing/release/unpacked/"
+        + "ubuntu-25.10-server-cloudimg-arm64-vmlinuz-generic"
     public static let defaultLinuxInitrdURL =
-        "https://cloud-images.ubuntu.com/releases/noble/release/unpacked/"
-        + "ubuntu-24.04-server-cloudimg-arm64-initrd-generic"
+        "https://cloud-images.ubuntu.com/releases/questing/release/unpacked/"
+        + "ubuntu-25.10-server-cloudimg-arm64-initrd-generic"
     public static let defaultLinuxRootfsURL =
-        "https://cloud-images.ubuntu.com/releases/noble/release/"
-        + "ubuntu-24.04-server-cloudimg-arm64-root.tar.xz"
+        "https://cloud-images.ubuntu.com/releases/questing/release/"
+        + "ubuntu-25.10-server-cloudimg-arm64-root.tar.xz"
 
     /// Whether the Linux-VM service is enabled app-wide.
     public static var linuxServiceEnabled: Bool { defaults.bool(forKey: linuxServiceEnabledKey) }
