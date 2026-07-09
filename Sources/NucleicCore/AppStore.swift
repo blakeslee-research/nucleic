@@ -4872,6 +4872,11 @@ public final class AppStore: ConflictArbiter {
             if let name = await containerManager?.teardown(id, waitForActive: false) {
                 reportSandboxCleanupFailures([name])
             }
+            // …and its guest VM(s): a macOS/Linux VM holds far more host RAM (and a big on-disk
+            // clone) than the container, so tear it down now rather than leaking it until launch.
+            if let vmName = await macVMManager?.teardown(id, waitForActive: false) {
+                reportVMCleanupFailure(vmName)
+            }
             await reapSharedControlContainerIfUnused()
         } else {
             // Unarchiving: if the cleanup sweep reclaimed this chat's worktree while it was
