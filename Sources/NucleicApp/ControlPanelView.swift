@@ -257,6 +257,15 @@ struct SidebarControlPanel: View {
         panels.revealVMMonitor()
     }
 
+    /// Stop this VM now to free its host RAM. The on-disk clone stays, so its chat reboots it on the
+    /// next turn. Refresh the snapshot right after so the row drops out once the guest is down.
+    private func stop(_ vm: ControlVMEntry) {
+        Task {
+            await store.stopControlVM(name: vm.name)
+            snapshot = await store.controlSnapshot()
+        }
+    }
+
     // MARK: - Autoship
 
     @ViewBuilder
