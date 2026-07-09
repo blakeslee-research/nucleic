@@ -91,10 +91,16 @@ storageRoot/
 
 - The **bootstrap initramfs** is built on-demand on the Mac (`scripts/build-linux-bootstrap.sh` needs
   only a busybox download + `ar`/`tar`/`gzip`/`python3`, all present with the Xcode command line tools).
-- The **agent binary** can't be compiled on macOS (it's a Linux binary), so it's a build/CI artifact:
-  run `guest/nucleic-linux-agent/build.sh` in the Linux container and bundle the output. The engine
-  resolves it via `NUCLEIC_LINUX_ASSETS`, a bundled `LinuxAssets` resource, or the repo build dir, and
-  errors clearly if it's absent.
+- The **agent binaries** can't be compiled on macOS (they're Linux arm64 binaries), so they're
+  build/CI artifacts: the static-C `nucleic-linux-agent` (`guest/nucleic-linux-agent/build.sh`) and the
+  Rust AT-SPI agent `nucleic-a11y-agent` (`guest/nucleic-a11y-agent/build.sh`, docs/LINUX_VM_SEMANTIC_AGENT.md).
+  The engine resolves each from `guest/<agent>/build/`, a bundled `LinuxAssets` resource, or
+  `NUCLEIC_LINUX_ASSETS`; the a11y agent is optional (absent → host falls back to pixels).
+- **CI:** `.github/workflows/linux-vm-agents.yml` builds both agents on an arm64 runner (+ unwraps the
+  pinned kernel via `scripts/publish-linux-vm-kernel.sh`), uploads them as workflow artifacts, and
+  publishes them to GHCR as single-blob OCI artifacts (`nucleic-linux-agent`, `nucleic-a11y-agent`,
+  `nucleic-linux-vm-kernel`) — the same distribution channel as `nucleic-kernel`/`nucleic-sandbox`.
+  Commit the built binaries into `guest/<agent>/build/` (the path the base build reads).
 
 ## Settings
 

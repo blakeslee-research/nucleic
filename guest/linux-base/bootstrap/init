@@ -103,6 +103,14 @@ if [ -f /mnt/prov/nucleic-a11y-agent ]; then
     mkdir -p /mnt/root/etc/systemd/user
     cp /mnt/prov/nucleic-a11y-agent.service /mnt/root/etc/systemd/user/nucleic-a11y-agent.service
     chmod 0644 /mnt/root/etc/systemd/user/nucleic-a11y-agent.service
+    # Phase 2: the Mutter geometry helper GNOME Shell extension (focused-window global origin).
+    if [ -f /mnt/prov/geometry-extension.js ]; then
+        EXTDIR="/mnt/root/usr/share/gnome-shell/extensions/nucleic-geometry@nucleic.xyz"
+        mkdir -p "$EXTDIR"
+        cp /mnt/prov/geometry-metadata.json "$EXTDIR/metadata.json"
+        cp /mnt/prov/geometry-extension.js  "$EXTDIR/extension.js"
+        chmod 0644 "$EXTDIR/metadata.json" "$EXTDIR/extension.js"
+    fi
 fi
 
 # Enable: module setup EARLY (sysinit, before the agent), then the agent (always) + first-boot

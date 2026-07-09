@@ -110,6 +110,18 @@ trait Text {
     fn get_text(&self, start_offset: i32, end_offset: i32) -> zbus::Result<String>;
 }
 
+/// The Nucleic geometry helper (a GNOME Shell extension, docs/LINUX_VM_SEMANTIC_AGENT.md Phase 2) —
+/// the compositor's source of truth for the focused window's global origin, which AT-SPI can't provide
+/// on Wayland. Lives on the SESSION bus (where gnome-shell publishes it), not the a11y bus.
+#[zbus::proxy(
+    interface = "org.nucleic.Geometry",
+    default_service = "org.nucleic.Geometry",
+    default_path = "/org/nucleic/Geometry"
+)]
+trait Geometry {
+    fn get_focused_window_frame(&self) -> zbus::Result<(i32, i32, i32, i32, String)>;
+}
+
 /// An AT-SPI object address: the app's unique D-Bus name + the object path.
 type ObjRef = (String, String);
 
@@ -131,6 +143,9 @@ struct DumpState {
     conn: zbus::Connection,
     refs: Vec<ObjRef>, // index i → ref "e{i+1}"
     budget: i32,
+    /// The focused window's global origin from the compositor (Phase 2). When present, node frames are
+    /// `origin + getExtents(WINDOW)` (true global); when absent, we fall back to `getExtents(SCREEN)`.
+    origin: Option<(i32, i32)>,
 }
 
 impl DumpState {
@@ -197,7 +212,7 @@ impl DumpState {
             }
 
             if has_component {
-                if let Some(frame) = read_frame(&self.conn, dest, path).await {
+                if let Some(frame) = read_frame(&self.conn, dest, path, self.origin).await {
                     node.insert("frame".into(), frame);
                 }
             }
@@ -267,11 +282,22 @@ async fn read_value(
     None
 }
 
-/// The element's on-screen frame. Prefer SCREEN extents; fall back to WINDOW-relative (Wayland often
-/// can't provide real SCREEN geometry — Phase 2/3 sources it from the compositor). Omitted if zero.
-async fn read_frame(conn: &zbus::Connection, dest: &str, path: &str) -> Option<Value> {
+/// The element's global on-screen frame. AT-SPI's `getExtents(SCREEN)` loses the window origin on
+/// Wayland (docs/M_A11Y_RESULTS.md), so when the compositor gave us the focused window's `origin`
+/// (Phase 2) we compute the true global frame as `origin + getExtents(WINDOW)`. Without the helper we
+/// fall back to SCREEN (best-effort, likely origin-less) then WINDOW-relative. Omitted if zero-size.
+async fn read_frame(
+    conn: &zbus::Connection, dest: &str, path: &str, origin: Option<(i32, i32)>,
+) -> Option<Value> {
     let p = ComponentProxy::builder(conn)
         .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await.ok()?;
+    if let Some((ox, oy)) = origin {
+        if let Ok((x, y, w, h)) = p.get_extents(1).await {
+            if w > 0 && h > 0 {
+                return Some(json!({"x": ox + x, "y": oy + y, "w": w, "h": h}));
+            }
+        }
+    }
     for coord in [0u32, 1u32] {
         if let Ok((x, y, w, h)) = p.get_extents(coord).await {
             if w > 0 && h > 0 {
@@ -329,10 +355,68 @@ async fn find_active_app(conn: &zbus::Connection) -> Result<ObjRef, String> {
 
 // ---- op dispatch ----------------------------------------------------------------------------------
 
-/// Per-connection state: the a11y-bus connection (shared) + the last dump's ref registry.
+/// Per-connection state: the a11y-bus connection + the session-bus connection (for the compositor
+/// geometry helper) + the last dump's ref registry.
 struct Session {
-    conn: zbus::Connection,
+    conn: zbus::Connection,    // AT-SPI a11y bus
+    session: zbus::Connection, // session bus (org.nucleic.Geometry lives here)
     refs: Vec<ObjRef>,
+}
+
+impl Session {
+    /// The active window's global origin + title from the compositor geometry helper, or `None` if the
+    /// helper isn't present (extension not installed/enabled). The title lets `ax_dump` pick the
+    /// matching AT-SPI app (so the dump + geometry agree even without keyboard focus).
+    async fn focused_window(&self) -> Option<(i32, i32, String)> {
+        let g = GeometryProxy::new(&self.session).await.ok()?;
+        let (x, y, w, h, title) = g.get_focused_window_frame().await.ok()?;
+        if w > 0 && h > 0 {
+            Some((x, y, title))
+        } else {
+            None
+        }
+    }
+
+    /// Just the origin (for the coordinate-fallback in `ax_action`).
+    async fn focused_origin(&self) -> Option<(i32, i32)> {
+        self.focused_window().await.map(|(x, y, _)| (x, y))
+    }
+}
+
+/// Find the application whose top-level window's title matches `title` (from the compositor helper), so
+/// the dump targets the same window the helper reports the geometry for — independent of AT-SPI's
+/// focus state. Returns the application's object ref.
+async fn find_app_by_window_title(conn: &zbus::Connection, title: &str) -> Option<ObjRef> {
+    let root = accessible(conn, A11Y_ROOT_DEST, A11Y_ROOT_PATH).await.ok()?;
+    let n = root.child_count().await.ok()?;
+    for i in 0..n {
+        let (adest, apath) = match root.get_child_at_index(i).await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let apath = apath.as_str().to_owned();
+        if adest.is_empty() {
+            continue;
+        }
+        if let Ok(app) = accessible(conn, &adest, &apath).await {
+            let wn = app.child_count().await.unwrap_or(0);
+            for j in 0..wn {
+                if let Ok((wd, wp)) = app.get_child_at_index(j).await {
+                    let wd = if wd.is_empty() { adest.clone() } else { wd };
+                    if let Ok(win) = accessible(conn, &wd, wp.as_str()).await {
+                        if let Ok(name) = win.name().await {
+                            if !name.is_empty()
+                                && (name == title || title.contains(&name) || name.contains(title))
+                            {
+                                return Some((adest, apath));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn err(msg: impl Into<String>) -> Value {
@@ -356,11 +440,32 @@ impl Session {
     }
 
     async fn op_dump(&mut self) -> Value {
-        let (dest, path) = match find_active_app(&self.conn).await {
-            Ok(a) => a,
-            Err(why) => return err(format!("no accessible application to dump: {why}")),
+        // Prefer the compositor helper's active window: it gives both the true global origin AND the
+        // title, so we dump the exact window it measured — correct even with no AT-SPI focus. Fall back
+        // to AT-SPI's own active-app heuristic (and no origin) when the helper isn't present.
+        let (dest, path, origin) = match self.focused_window().await {
+            Some((ox, oy, title))
+                if !title.is_empty() =>
+            {
+                match find_app_by_window_title(&self.conn, &title).await {
+                    Some((d, p)) => (d, p, Some((ox, oy))),
+                    None => match find_active_app(&self.conn).await {
+                        Ok((d, p)) => (d, p, None),
+                        Err(why) => return err(format!("no accessible application to dump: {why}")),
+                    },
+                }
+            }
+            _ => match find_active_app(&self.conn).await {
+                Ok((d, p)) => (d, p, None),
+                Err(why) => return err(format!("no accessible application to dump: {why}")),
+            },
         };
-        let mut st = DumpState { conn: self.conn.clone(), refs: Vec::new(), budget: NODE_BUDGET };
+        let mut st = DumpState {
+            conn: self.conn.clone(),
+            refs: Vec::new(),
+            budget: NODE_BUDGET,
+            origin,
+        };
         let tree = st.build_node(&dest, &path, 0).await;
         let app = accessible(&self.conn, &dest, &path).await.ok();
         let app_name = match app {
@@ -392,24 +497,42 @@ impl Session {
             Err(e) => return e,
         };
         let want = req.get("action").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-        let p = match ActionProxy::builder(&self.conn)
-            .destination(dest).and_then(|b| b.path(path))
+        // Gather this element's semantic actions (empty if it has no Action interface at all).
+        let actions = match ActionProxy::builder(&self.conn)
+            .destination(dest.clone())
+            .and_then(|b| b.path(path.clone()))
         {
             Ok(b) => match b.build().await {
-                Ok(p) => p,
-                Err(_) => return err("this element has no Action interface — try ax_focus, or set_value"),
+                Ok(p) => (p.get_actions().await.unwrap_or_default(), Some(p)),
+                Err(_) => (Vec::new(), None),
             },
             Err(e) => return err(format!("bad ref: {e}")),
         };
-        let actions = p.get_actions().await.unwrap_or_default();
+        let (names, proxy) = actions;
+
+        // No semantic action available (and none was named) → coordinate fallback: hand the host the
+        // element's true global frame so it can click the center via the surface pointer. This is the
+        // rare path — Phase 0 measured ~100% semantic-action coverage on GTK.
+        if names.is_empty() && want.is_none() {
+            let origin = self.focused_origin().await;
+            return match read_frame(&self.conn, &dest, &path, origin).await {
+                Some(frame) => json!({
+                    "ok": true, "fallback": "click", "frame": frame,
+                    "note": "no semantic action; click the frame center"
+                }),
+                None => err("this element has no semantic action and no geometry to click"),
+            };
+        }
+
+        let proxy = proxy.unwrap(); // names non-empty ⇒ proxy present
         let index = match want {
-            Some(name) => match actions.iter().position(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
+            Some(name) => match names.iter().position(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
                 Some(i) => i as i32,
                 None => return err(format!("no action named '{name}' on this element")),
             },
             None => 0, // the primary/default action (macOS AXPress equivalent)
         };
-        match p.do_action(index).await {
+        match proxy.do_action(index).await {
             Ok(true) => json!({"ok": true}),
             Ok(false) => json!({"ok": true, "note": "the toolkit reported the action did not run; re-dump to verify"}),
             Err(e) => err(format!("performing the action failed: {e}")),
@@ -464,10 +587,10 @@ impl Session {
 
 // ---- connection + vsock server -------------------------------------------------------------------
 
-async fn handle_connection(stream: VsockStream, a11y: zbus::Connection) {
+async fn handle_connection(stream: VsockStream, a11y: zbus::Connection, sbus: zbus::Connection) {
     let (rd, mut wr) = tokio::io::split(stream);
     let mut lines = BufReader::new(rd).lines();
-    let mut session = Session { conn: a11y, refs: Vec::new() };
+    let mut session = Session { conn: a11y, session: sbus, refs: Vec::new() };
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
@@ -485,12 +608,14 @@ async fn handle_connection(stream: VsockStream, a11y: zbus::Connection) {
     }
 }
 
-/// Connect to the session's AT-SPI a11y bus (org.a11y.Bus → GetAddress → the a11y bus).
-async fn connect_a11y() -> zbus::Result<zbus::Connection> {
+/// Connect to the session bus and, via it, the AT-SPI a11y bus (org.a11y.Bus → GetAddress → the a11y
+/// bus). Returns both: the session bus (for the org.nucleic.Geometry helper) and the a11y bus.
+async fn connect_buses() -> zbus::Result<(zbus::Connection, zbus::Connection)> {
     let session = zbus::Connection::session().await?;
     let bus = A11yBusProxy::new(&session).await?;
     let address = bus.get_address().await?;
-    zbus::connection::Builder::address(address.as_str())?.build().await
+    let a11y = zbus::connection::Builder::address(address.as_str())?.build().await?;
+    Ok((session, a11y))
 }
 
 #[tokio::main]
@@ -500,7 +625,7 @@ async fn main() {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(DEFAULT_PORT);
 
-    let a11y = match connect_a11y().await {
+    let (sbus, a11y) = match connect_buses().await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[nucleic-a11y-agent] FATAL: could not reach the AT-SPI a11y bus: {e}");
@@ -508,9 +633,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    // Shared behind an Arc<Mutex<>> only to clone cheaply per connection; zbus::Connection is itself
-    // cheaply clonable, so we just clone it.
-    let a11y = Arc::new(Mutex::new(a11y));
+    // zbus::Connection is cheaply clonable; the Mutex just guards the shared handles across accepts.
+    let buses = Arc::new(Mutex::new((sbus, a11y)));
 
     let listener = match VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, port)) {
         Ok(l) => l,
@@ -524,8 +648,11 @@ async fn main() {
     loop {
         match listener.accept().await {
             Ok((stream, _addr)) => {
-                let conn = a11y.lock().await.clone();
-                tokio::spawn(handle_connection(stream, conn));
+                let (sbus, a11y) = {
+                    let g = buses.lock().await;
+                    (g.0.clone(), g.1.clone())
+                };
+                tokio::spawn(handle_connection(stream, a11y, sbus));
             }
             Err(e) => {
                 eprintln!("[nucleic-a11y-agent] accept failed: {e}");
