@@ -801,6 +801,19 @@ public enum MacVMSettings {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
     }
+
+    // MARK: - Default computer-use guest
+
+    /// Which guest a *general* computer-use task defaults to (``ComputerUseVMType``). Only settles the
+    /// tie for OS-agnostic desktop work — Mac-only computer use always uses the macOS VM. Empty/invalid
+    /// → Linux (the lighter, faster-booting default).
+    public static let defaultComputerUseVMTypeKey = "nucleic.vm.defaultComputerUseType"
+
+    /// The configured default computer-use guest, or ``ComputerUseVMType/linux`` when unset/invalid.
+    public static var defaultComputerUseVMType: ComputerUseVMType {
+        ComputerUseVMType(rawValue: defaults.string(forKey: defaultComputerUseVMTypeKey) ?? "")
+            ?? .linux
+    }
 }
 
 /// A registered git repository plus per-project configuration.
