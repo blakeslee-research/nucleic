@@ -7730,6 +7730,9 @@ extension AppStore: SyncHostBridge {
         // A session mid-transfer is inert here (mesh P5) — don't hand out a subscribable snapshot.
         guard !transferringSessions.contains(id), let controller = controllers[id] else { return nil }
         let snap = await controller.snapshot
+        // Ephemeral (Scratch) chats are local-only — a peer should never be able to subscribe to one
+        // (belt-and-suspenders: they're already absent from `sessionSummaries`, so undiscoverable).
+        guard !isEphemeral(snap.session) else { return nil }
         let all = await controller.transcriptSoFar()
         let events: [AgentEvent]
         if let sinceSeq {
