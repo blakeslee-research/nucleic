@@ -1077,6 +1077,25 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    /// Drop the one-time "VM opened" transcript note when a guest becomes usable *anew* for this
+    /// session, so the chat gets a clickable "Open VM Monitor" affordance (the flagged note the
+    /// transcript renders with a button). Fires on a cold open — it wasn't live (a fresh clone, or a
+    /// reboot from a stopped / idle-stopped clone) — and on a thaw from suspension — it was live but
+    /// paused, which `ensureRunning` (or an explicit `mac_vm_control resume`) transparently resumes.
+    /// Both flags are the VM's state *before* the boot, since a suspended VM still reads as running
+    /// (it stays in the live registry, just paused) and would otherwise slip past. A plain reuse of an
+    /// already-running, unpaused VM adds nothing. `label` names the guest OS in the copy.
+    private func announceVMOpened(wasRunning: Bool, wasPaused: Bool, label: String) {
+        guard !wasRunning || wasPaused else { return }
+        let verb = wasPaused ? "Resumed" : "Opened"
+        emit(
+            .note(NoteEvent(
+                text: "\(verb) the \(label) VM. Open the VM Monitor to watch its screen.",
+                icon: "display",
+                vmMonitor: true)),
+            nativeType: nil)
+    }
+
     /// Gate + run a `mac_vm_exec` call: it boots or reuses **this session's own** isolated macOS VM and
     /// runs the command inside it over SSH. `hostWorktree` is shared into the VM so the build sees the
     /// repo (guest path `/Volumes/My Shared Files/workspace`). Because each session gets a distinct VM,
@@ -1084,20 +1103,6 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// `host_exec`. For the same reason the VM is disposable and can't escape onto the shared host,
     /// **Auto mode approves every call without prompting**; interactive sessions surface an explicit
     /// approval unless the user already chose "Allow for this session".
-    /// Drop the one-time "VM opened" transcript note when a guest boots *fresh* for this session, so
-    /// the chat gets a clickable "Open VM Monitor" affordance (the flagged note the transcript renders
-    /// with a button) the moment the agent first opens a VM. `wasRunning` gates it to a genuine open —
-    /// reusing an already-running VM adds nothing. `label` names the guest OS in the copy.
-    private func announceVMOpened(wasRunning: Bool, label: String) {
-        guard !wasRunning else { return }
-        emit(
-            .note(NoteEvent(
-                text: "Opened the \(label) VM. Open the VM Monitor to watch its screen.",
-                icon: "display",
-                vmMonitor: true)),
-            nativeType: nil)
-    }
-
     private func handleMacVMExecCall(
         _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
     ) async -> MCPApprovalServer.MacVMExecReply {
