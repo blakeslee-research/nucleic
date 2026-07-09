@@ -603,9 +603,13 @@ private struct MacVMRow: View {
                         .buttonStyle(.borderless).font(.caption).controlSize(.small)
                         .help("Open this VM's chat and watch its screen in a live monitor")
                 }
-                Button("Stop", systemImage: "stop.circle") { onStop() }
-                    .buttonStyle(.borderless).font(.caption).controlSize(.small)
-                    .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
+                // A system-managed VM (the base-image maintenance boot) is driven by the app itself —
+                // no manual Stop, since tearing it down mid-op would corrupt the base disk.
+                if vm.stoppable {
+                    Button("Stop", systemImage: "stop.circle") { onStop() }
+                        .buttonStyle(.borderless).font(.caption).controlSize(.small)
+                        .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
+                }
             }
             // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
             if let usage = vm.usage {
