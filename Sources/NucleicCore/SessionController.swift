@@ -305,6 +305,71 @@ public actor SessionController {
             call blocks until they finish and returns {completed, note} — read both, then \
             re-screenshot to confirm the state before continuing.
             """ : ""
+        // Agent-created containers: the lightest isolation, cheaper than any VM. Introduced before the
+        // Linux-VM block so the ladder reads container → Linux VM → macOS VM.
+        let container = allowAgentContainers ? "\n\n" + """
+            You can spin up your OWN throwaway Linux containers with the `linux_container` tool — the \
+            LIGHTEST isolation available, far cheaper than any VM. Reach for it when you want \
+            lightweight work in a clean, disposable environment kept separate from your main sandbox: \
+            trying a risky install, testing a build in a fresh checkout, or running something you don't \
+            want touching your working tree. It is a managed lifecycle — `op: "create"` starts a \
+            container (optionally an `image`; defaults to your own sandbox image) and returns its \
+            `name`, `op: "exec"` runs a `command` in that `name`, `op: "stop"`/`op: "remove"` tear it \
+            down, and `op: "list"` shows the ones you created. Prefer a container over a Linux VM for \
+            anything that doesn't need a real kernel, systemd, or a GUI — it covers almost all ordinary \
+            build/test/scripting work, and you should reach for it before escalating to a VM.
+            """ : ""
+        let linuxVM = allowLinuxVMExec ? "\n\n" + """
+            You also have a `linux_vm_exec` tool: it runs a command inside THIS session's own isolated \
+            Linux VM — a real, disposable Linux machine with its own kernel, separate from both this \
+            container and any container you create. Use it ONLY for Linux dev work a container CANNOT \
+            do: things that need a real kernel (custom kernel modules, systemd, nested virtualization, \
+            low-level networking) or a full desktop/GUI. For ordinary build/test/scripting, stay in \
+            this container or a `linux_container` — the VM is heavier. Like the other tools, calling it \
+            IS how you request approval; pass a `reason` for why a container can't do this. The first \
+            call boots the VM (a minute or two); later calls reuse it.
+            """ : ""
+        let linuxComputer = allowLinuxVMComputer ? "\n\n" + """
+            You can also SEE and OPERATE the Linux VM's screen with `linux_vm_computer` — a \
+            computer-use loop like `mac_vm_computer` (each call performs one action and returns a \
+            screenshot): screenshot → decide → act → screenshot. Use it to drive a Linux desktop app \
+            or GUI you can't test headlessly. Pixel actions only — click/type/key/scroll/launch_app at \
+            the screen's real coordinates; the semantic `ax_*` actions are macOS-only. Actions run in \
+            the VM sandbox and are NOT individually approved.
+            """ : ""
+        // The escalation ladder — a short policy that ties the rungs together, naming only the tools
+        // actually exposed this run so it never points the agent at an unavailable tool.
+        var rungs: [String] = [
+            "this container"
+                + (allowAgentContainers ? " (or a `linux_container` you create)" : "")
+                + " for ordinary build, test, and scripting",
+        ]
+        if allowLinuxVMExec {
+            rungs.append(
+                "a Linux VM (`linux_vm_exec`) only for Linux work a container can't do — a real "
+                    + "kernel, systemd, or a desktop/GUI")
+        }
+        if allowMacVMExec {
+            rungs.append(
+                "a macOS VM (`mac_vm_exec`) only for Mac-only work — Xcode, the simulators, codesign, "
+                    + "or running/diagnosing a macOS/iOS build")
+        }
+        let ladder: String = {
+            // Only worth stating the ladder when there's an actual choice to make (a VM rung exists).
+            guard allowLinuxVMExec || allowMacVMExec else { return "" }
+            var text = "\n\n" + "Choosing where to run work — always pick the LIGHTEST option that "
+                + "can do the job, and only escalate when it genuinely can't: "
+                + rungs.enumerated()
+                    .map { "(\($0.offset + 1)) \($0.element)" }
+                    .joined(separator: "; ") + "."
+            if allowLinuxVMExec && allowMacVMExec {
+                text += " Prefer a Linux VM over a macOS VM whenever the choice is open — it is "
+                    + "lighter and boots faster. For a general computer-use task that could run on "
+                    + "either desktop, default to the \(defaultComputerUseVMType.label) VM."
+            }
+            return text
+        }()
+        let tail = macVM + computer + container + linuxVM + linuxComputer + ladder
         if allowHostExec {
             return base + " " + """
                 A `host_exec` tool runs a command on the macOS host (in this session's worktree) \
