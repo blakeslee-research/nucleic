@@ -1737,9 +1737,6 @@ private struct ControlSettingsTab: View {
                 Toggle("Agent Lifecycle Protection", isOn: $splitContainersByBackend)
                     .disabled(!containerServiceEnabled)
 
-                Toggle("Control plane over vsock", isOn: $vsockControlPlane)
-                    .disabled(!containerServiceEnabled)
-
                 Toggle("Trace shell commands", isOn: $commandTracing)
                     .disabled(!containerServiceEnabled)
             }
