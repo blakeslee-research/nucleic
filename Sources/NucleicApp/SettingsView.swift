@@ -1058,7 +1058,10 @@ private struct MacVMSettingsTab: View {
     /// include them without a full rebuild. Refreshes base status afterward.
     private func addAppsToBase() async {
         addingToBase = true
-        baseAddStatus = nil
+        // Live status while the (multi-minute) boot → copy → power-off runs: the base image also
+        // appears in the sidebar's Virtual Machines section while this is in flight.
+        baseAddStatus = "Booting the base image to install apps — this can take a few minutes. "
+            + "It appears in the sidebar under Virtual Machines while it runs."
         defer { addingToBase = false }
         baseAddStatus = await store.addIncludedAppsToMacVMBase()
         baseStatus = await store.macVMBaseStatus()
@@ -1851,6 +1854,7 @@ private struct AgentsSettingsTab: View {
 
     @AppStorage(ModelCatalog.defaultModelKey) private var defaultModel = ModelCatalog.fallbackModel
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
+    @AppStorage(ModelCatalog.defaultOrchestraWorkerModelKey) private var defaultOrchestraWorkerModel = ModelCatalog.fallbackOrchestraWorkerModel
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
@@ -1872,6 +1876,13 @@ private struct AgentsSettingsTab: View {
                 }
                 Picker("Default \(ModelCatalog.effortNoun(for: defaultModel).lowercased())", selection: $defaultEffort) {
                     ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
+                }
+                Picker("Orchestra worker model", selection: $defaultOrchestraWorkerModel) {
+                    ForEach(ModelCatalog.models, id: \.self) { sku in
+                        (Text(ModelCatalog.displayName(sku))
+                            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
+                        ).tag(sku)
+                    }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
                 Toggle("Autoship new chats", isOn: $defaultAutoShip)
@@ -1916,6 +1927,7 @@ private struct AgentsSettingsTab: View {
             pushDefaults()
         }
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }
+        .onChange(of: defaultOrchestraWorkerModel) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
         .onChange(of: defaultAutoShip) { _, _ in
             if defaultAutoShip { defaultAuto = true }  // shipping implies autonomous
@@ -1926,6 +1938,7 @@ private struct AgentsSettingsTab: View {
     private func pushDefaults() {
         store.defaultModel = defaultModel
         store.defaultEffort = defaultEffort
+        store.defaultOrchestraWorkerModel = defaultOrchestraWorkerModel
         store.defaultAuto = defaultAuto
         store.defaultAutoShip = defaultAutoShip
     }
