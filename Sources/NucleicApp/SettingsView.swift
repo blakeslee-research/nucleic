@@ -961,20 +961,20 @@ private struct MacVMSettingsTab: View {
                     .settingsCaption()
             }
             .disabled((!serviceEnabled && !linuxServiceEnabled) || !supported)
+    }
 
-            if !runningVMs.isEmpty {
-                Section("Running now") {
-                    ForEach(runningVMs, id: \.name) { vm in
-                        LabeledContent(vm.name, value: vm.ipAddress ?? "booting…")
-                    }
+    @ViewBuilder private var runningNowSection: some View {
+        if !runningVMs.isEmpty {
+            Section("Running now") {
+                ForEach(runningVMs, id: \.name) { vm in
+                    LabeledContent(vm.name, value: vm.ipAddress ?? "booting…")
                 }
             }
-        }
-        .formStyle(.grouped)
-        .task { await poll() }
-        .onAppear {
-            reconcileBaseImageChoice()
-            bundledApps = MacVMSettings.bundledAppPaths
+        } else {
+            Section("Running now") {
+                Text("No virtual machines are running right now.")
+                    .settingsCaption()
+            }
         }
     }
 
