@@ -99,7 +99,7 @@ struct SettingsView: View {
         case .virtualMachines: MacVMSettingsTab()
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
-        case .orbital: RemoteSettingsTab()
+        case .antimatter: RemoteSettingsTab()
         }
     }
 }
@@ -117,7 +117,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case virtualMachines = 7
     case control = 8
     case git = 9
-    case orbital = 10
+    case antimatter = 10
     case usage = 11
 
     var id: Int { rawValue }
@@ -134,7 +134,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "Virtual Machines"
         case .control: "Control"
         case .git: "Git"
-        case .orbital: "Orbital"
+        case .antimatter: "Antimatter"
         case .usage: "Usage"
         }
     }
@@ -151,7 +151,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "desktopcomputer"
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
-        case .orbital: "network"
+        case .antimatter: "network"
         case .usage: "gauge.with.dots.needle.67percent"
         }
     }
@@ -181,7 +181,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .interface: [.general, .appearance, .notifications, .chats]
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines, .control]
-        case .connectivity: [.git, .orbital]
+        case .connectivity: [.git, .antimatter]
         }
     }
 }
@@ -2154,7 +2154,7 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// The "Orbital" tab: the meshing service, device pairing, and the sibling Macs meshed with
+/// The "Antimatter" tab: the meshing service, device pairing, and the sibling Macs meshed with
 /// this one (host side).
 private struct RemoteSettingsTab: View {
     var body: some View {

@@ -4,7 +4,7 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// Settings ▸ Orbital ▸ "Mesh" section (host side, UX_IOS §7): runs the sync server and pairs
+/// Settings ▸ Antimatter ▸ "Mesh" section (host side, UX_IOS §7): runs the sync server and pairs
 /// devices. "Enable meshing service" starts the listener; "Add device…" shows the pairing QR a
 /// phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are folded in via
 /// `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were merged.
