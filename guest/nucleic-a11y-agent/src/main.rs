@@ -256,7 +256,8 @@ async fn read_value(
     }
     if has_value {
         if let Ok(p) = AtspiValueProxy::builder(conn)
-            .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await
+            .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?
+            .cache_properties(zbus::proxy::CacheProperties::No).build().await
         {
             if let Ok(v) = p.current_value().await {
                 return Some(format!("{v}"));
