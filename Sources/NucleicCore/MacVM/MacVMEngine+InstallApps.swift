@@ -77,7 +77,15 @@ extension MacVMEngine {
         }
 
         baseAppInstalling = true
-        defer { baseAppInstalling = false }
+        // Publish the base as a running, system-managed VM so the Control panel's Virtual Machines
+        // section shows it (with a live activity note) alongside the per-session guests while apps
+        // install — the user's indication that the base is booted and working.
+        baseMaintenance = MacVMMaintenanceInfo(
+            name: "base-app-install", os: .macOS, activity: "Starting…", booting: true)
+        defer {
+            baseAppInstalling = false
+            baseMaintenance = nil
+        }
 
         let config = try Self.makeConfiguration(
             bundle: base, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
@@ -90,6 +98,8 @@ extension MacVMEngine {
         }
         do {
             try await awaitAgentReady(onInstance: instance)
+            baseMaintenance = MacVMMaintenanceInfo(
+                name: "base-app-install", os: .macOS, activity: "Installing apps…", booting: false)
             let installed = try await installApps(onInstance: instance, label: "base", appPaths: apps)
             await shutdownBaseGuest(instance)  // clean power-off so the disk quiesces before re-cloning
             return installed
