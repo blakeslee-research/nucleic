@@ -480,6 +480,12 @@ public actor MacVMEngine {
     /// ceiling before booting another (macOS caps simultaneous macOS guests).
     public func runningCount() async -> Int { live.count }
 
+    /// The system-managed base-image VM booted for maintenance right now (app injection), or `nil`
+    /// when the base isn't running for that. Kept separate from ``runningVMs()`` — that list drives
+    /// the settings "Running now" / "Copy to running VMs" actions, which target per-session guests,
+    /// not this transient base boot.
+    public func baseMaintenanceVM() async -> MacVMMaintenanceInfo? { baseMaintenance }
+
     /// Best-effort resource sample for the VM panel. The Virtualization framework exposes no CPU or
     /// memory figures for a macOS guest, so we probe from *inside* it over SSH: `vm_stat` for memory
     /// (instantaneous and reliable) and a two-sample `top` for CPU (the first `top` sample is
