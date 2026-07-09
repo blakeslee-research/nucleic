@@ -175,8 +175,9 @@ public actor MCPApprovalServer {
         public let x: Int?
         public let y: Int?
         /// Payload for `type` (literal text), `key` (a chord like `cmd+s`, `return`, `tab`),
-        /// `launch_app` (an application name), or `ax_press` (an optional AX action name to perform
-        /// instead of the default `AXPress`, e.g. `AXShowMenu`).
+        /// `launch_app` (an application name), `open_browser` (a short browser name like `chrome` or
+        /// `firefox`), or `ax_press` (an optional AX action name to perform instead of the default
+        /// `AXPress`, e.g. `AXShowMenu`).
         public let text: String?
         /// For the `ax_*` element actions: the element handle from the last `ax_dump`/`ax_element_at`.
         public let ref: String?
