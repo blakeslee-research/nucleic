@@ -4079,14 +4079,36 @@ public final class AppStore: ConflictArbiter {
             activeSessions: activeSessions, controlProjects: controlProjectIDs.count,
             usage: usage)
 
-        // Guest VMs are surfaced by the Usage ("Resources") panel — see `usageSnapshot()` — not here.
+        // Per-session guest VMs. Each running VM becomes a row with its session title, guest OS,
+        // live status (booting until it has an IP), and a cached CPU/RAM sample the background probe
+        // keeps fresh. Only attempted on a host that can run guests; the caches are pruned to the
+        // running set so a stopped VM's last reading doesn't linger.
+        var vms: [ControlVMEntry] = []
+        if macVMSupported, let macVMManager {
+            let running = await macVMManager.runningVMs()
+            let liveNames = Set(running.map(\.name))
+            macVMUsageSamples = macVMUsageSamples.filter { liveNames.contains($0.key) }
+            macVMUsageProbes = macVMUsageProbes.filter { liveNames.contains($0) }
+            for entry in running {
+                let mapped = sessionByVMName[entry.name]
+                vms.append(ControlVMEntry(
+                    sessionID: mapped?.id, name: entry.name,
+                    title: mapped?.title ?? (entry.os == .linux ? "Linux VM" : "macOS VM"),
+                    os: entry.os,
+                    booting: entry.ipAddress == nil,
+                    usage: macVMUsageSamples[entry.name]))
+                refreshMacVMUsageInBackground(name: entry.name)
+            }
+            vms.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
 
         return ControlSnapshot(
             container: container, autoship: autoship,
             locks: await lockQueueSnapshot(), activity: gitInterceptorEvents,
             // The store keeps a deeper history (for the log), but the panel only renders the recent
             // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
-            commands: Array(commandInterceptorEvents.prefix(80)))
+            commands: Array(commandInterceptorEvents.prefix(80)),
+            vms: vms)
     }
 
     /// Refresh one VM's cached resource sample off the snapshot's critical path. Single-flight per VM
