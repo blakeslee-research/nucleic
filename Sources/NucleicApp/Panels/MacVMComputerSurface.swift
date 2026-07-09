@@ -313,12 +313,19 @@ extension NSEvent.EventType {
     fileprivate var isMouseDown: Bool { self == .leftMouseDown || self == .rightMouseDown }
 }
 
-/// A borderless window that can still become key/main on demand. Background input delivery doesn't
-/// need it (keystrokes go straight to the view's responder), but the opt-in diagnostic monitor does:
-/// when shown, the user can click into the window and drive the guest by hand, which requires it to be
-/// able to take key. Plain `.borderless` windows return `false` for both.
+/// A borderless window whose ability to become key/main is opt-in via ``isKeyable``, defaulting to
+/// `false`. This matters for input isolation: a `VZVirtualMachineView` in a key window routes the
+/// host's real keyboard into the guest, so the normally off-screen, agent-driven HID window must NOT be
+/// able to take key — otherwise it can win key focus on app activation and silently "capture" the
+/// user's typing. Background agent input needs no key window (keystrokes go straight to the view's
+/// responder). Only when the window is deliberately brought on-screen for the diagnostic monitor /
+/// operator-assist hand-off — where the user drives the guest by hand — is ``isKeyable`` flipped `true`
+/// so it can take key. Plain `.borderless` windows return `false` for both unconditionally.
 private final class KeyableWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    /// When `true`, the window may become key/main (on-screen, user-driven). `false` off-screen so the
+    /// guest can never capture the user's keyboard while the agent has exclusive control.
+    var isKeyable = false
+    override var canBecomeKey: Bool { isKeyable }
+    override var canBecomeMain: Bool { isKeyable }
 }
 #endif
