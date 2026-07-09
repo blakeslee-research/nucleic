@@ -132,7 +132,6 @@ extension MacVMEngine {
     private func installApps(
         onInstance instance: MacVMInstance, label: String, appPaths: [String]
     ) async throws -> [String] {
-        let fm = FileManager.default
         // Keep existing `.app` directories, de-duplicated by destination leaf name (last path wins).
         var sourceByLeaf: [String: URL] = [:]
         var order: [String] = []
