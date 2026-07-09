@@ -66,10 +66,11 @@ in-guest semantic agent targets (docs/LINUX_VM_SEMANTIC_AGENT.md); a GNOME bump 
    in over virtiofs. `/init` formats `/dev/vda`, unpacks the rootfs, installs the agent + a first-boot
    unit + fstab + DHCP, and powers off.
 2. **Provision boot** — the installed rootfs boots; `nucleic-firstboot.service` runs
-   `provision-linux-guest.sh` once: `apt` installs a **minimal Wayland session** (the `labwc`
-   compositor + `greetd` auto-login + a terminal) so the surface has a live screen, plus the dev
-   toolchain (build tools, git, node, python). It writes `/var/lib/nucleic/provisioned`; the host waits
-   on that over the agent, then powers off to seal the base.
+   `provision-linux-guest.sh` once: `apt` installs a **GNOME 49 Wayland session** (`gnome-shell` /
+   Mutter + `gdm3` auto-login + GTK4 apps) so the surface has a live screen, turns the **AT-SPI
+   accessibility bus on** system-wide (`toolkit-accessibility`, the semantic agent's precondition), and
+   installs the dev toolchain (build tools, git, node, python + the AT-SPI GI bindings). It writes
+   `/var/lib/nucleic/provisioned`; the host waits on that over the agent, then powers off to seal the base.
 
 Session VMs are instant copy-on-write clones of the sealed base (`clonefile(2)` on the rootfs disk),
 exactly like the macOS path.
