@@ -608,6 +608,15 @@ public actor CodexAppServerBackend: AgentBackend {
         _ request: JSONRPCConnection.InboundRequest, rpc: JSONRPCConnection
     ) async {
         let requested = request.params["permissions"] ?? .object([:])
+        // Auto-allow permission grants that concern Nucleic's own `nucleic` MCP server — Nucleic
+        // already gates those tools itself, so re-prompting here would be a redundant second gate.
+        if Self.concernsNucleicMCP(request) {
+            try? await rpc.reply(
+                to: request.id,
+                result: CodexDecisionMapping.permissionsReply(
+                    for: .allow(), requestedPermissions: requested))
+            return
+        }
         let approval = ApprovalRequest(
             id: .generate(),
             sessionID: sessionID ?? SessionID(rawValue: "unknown"),
