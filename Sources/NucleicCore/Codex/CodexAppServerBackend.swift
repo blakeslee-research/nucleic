@@ -510,6 +510,17 @@ public actor CodexAppServerBackend: AgentBackend {
                 : CodexDecisionMapping.reviewReply(for: decision)
         }
 
+        // Structured-edit enforcement (shared with Claude/Grok): deny raw shell that mutates a
+        // workspace file (`sed -i`, `echo > file`, `tee`, …) so it can't bypass the
+        // fileChange→trunk-commit + conflict path. Best-effort at this layer — Codex only asks when
+        // its sandbox/approval policy requires it; the residue-capture backstop covers the rest.
+        if fields.toolName == "Bash", let command = fields.input["command"]?.stringValue,
+            let reason = WorktreeMutationGuard.denialReason(command: command)
+        {
+            try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: reason)))
+            return
+        }
+
         // Conflict pre-check (Nucleic Control): a file-change edit acquires locks on its paths before
         // the patch applies — joining Codex to the lock/arbitration system. Runs ahead of the
         // always-rule cache so an "always allow" can't slip a conflicting edit past. The approval
