@@ -83,15 +83,21 @@ against the auto-login session's live apps:
    geometry barely matters for *driving* the UI (only for overlays/annotation or the rare non-semantic
    control). ⚠️ Still to measure: **Qt, Electron/Chromium, Firefox** (not installed in the base) — the
    real coverage ceiling is toolkit-dependent (risk table §6).
-2. **Client-app SCREEN geometry is USABLE — contradicts the Wayland-broken premise.** For the GTK4
-   client apps, `scr=win` is only **16–18%** (SCREEN extents differ from WINDOW-relative → a real
-   surface origin is applied) and non-zero extents dominate. `Component.GetExtents(SCREEN)` returns
-   real-looking global coordinates (the `ax_dump` of the top panel/clock landed at plausible absolute
-   x/y). The `scr=0` fraction (23–34%) is consistent with genuinely hidden/zero-size nodes, not
-   universal breakage. **Implication: Phase 2/3's compositor-sourced geometry may be unnecessary** on
-   this pinned GNOME 50 / Mutter — a big scope change. Needs one confirmation: measure a known-geometry
-   test window's reported `frame` vs. its true on-screen pixels (tolerance check), and check
-   background/unfocused windows.
+2. **SCREEN geometry IS broken (corrected after inspecting raw frames).** An initial read of the
+   summary `scr=win` stat suggested SCREEN geometry was usable — **that was wrong.** Dumping
+   gnome-text-editor's actual frame values shows the classic Wayland breakage:
+   - the **window root reports `SCREEN = {x:0, y:0, w:700, h:520}`** — the size is right but the
+     on-screen **origin is lost** (Mutter doesn't place a 700×520 window at 0,0; the client can't know
+     its surface position, so `getExtents(SCREEN)` falls back to a 0,0 origin);
+   - child nodes are **inconsistent** — e.g. `screen={x:0,y:0,…}` while `window={x:0,y:46,…}` (the
+     screen coords dropped the offset).
+
+   The **WINDOW-relative** extents ARE correct and self-consistent (`window={0,46,…}`). So the only
+   missing piece is the **window's true on-screen origin**, which only the compositor knows. **This
+   confirms the Phase 2 premise:** a focused-window Mutter helper (window origin) fused with AT-SPI's
+   window-relative extents yields true global coordinates. Lesson: trust raw frame values, not the
+   `scr=win` summary heuristic (which counted "screen≠window" as good even when the difference is
+   garbage). Background/unfocused windows still to measure.
 3. **Walk latency is small.** Full walk: client apps ~0.1 s; gnome-shell's ~1.4k-node tree ~0.8 s.
    Phase 4 cache/diff work isn't urgent for these; re-measure on a browser (largest tree).
 4. **Mutter SDK input/capture smoke — not done** (the host-side USB pointer + virtio-gpu capture remain
