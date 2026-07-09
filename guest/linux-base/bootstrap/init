@@ -45,11 +45,12 @@ log "extracting the provisioning payload from $PROV"
 tar -x -f "$PROV" -C /mnt/prov || fail "extracting the provisioning payload from $PROV failed"
 
 log "formatting the root disk ($ROOTDISK)"
-# busybox ships mkfs.ext2; the ext4 driver mounts ext2 read/write, which is fine for a disposable
-# clone. Use 4 KiB blocks: at the default 1 KiB block size a ~96 GiB disk has ~100M blocks / tens of
-# thousands of block groups, which busybox mke2fs chokes on; 4 KiB quarters the block count. (A
-# journalled ext4 via a static mke2fs is a documented upgrade — see docs/LINUX_VM.md.)
-mkfs.ext2 -b 4096 -F "$ROOTDISK" || fail "mkfs.ext2 $ROOTDISK failed"
+# busybox provides the `mke2fs` applet (there is no `mkfs.ext2` alias); it makes an ext2 fs that the
+# kernel's ext4 driver mounts read/write, which is fine for a disposable clone. Use 4 KiB blocks: at
+# the default 1 KiB block size a ~96 GiB disk has tens of thousands of block groups, which is slow and
+# fragile; 4 KiB quarters the block count. (A journalled ext4 via a static mke2fs is a documented
+# upgrade — see docs/LINUX_VM.md.)
+mke2fs -F -b 4096 "$ROOTDISK" || fail "mke2fs $ROOTDISK failed"
 mount -t ext2 "$ROOTDISK" /mnt/root || fail "could not mount the new root filesystem"
 
 log "unpacking the root filesystem"
