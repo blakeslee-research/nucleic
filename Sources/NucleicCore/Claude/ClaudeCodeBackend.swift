@@ -184,6 +184,19 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var macVMComputerAllowed = false
     /// Name of the macOS VM the current session booted for `mac_vm_exec` (for the `finished` callback).
     private var activeMacVMName: String?
+    /// As ``macVMExecSessionGranted``, for `linux_vm_exec`.
+    private var linuxVMExecSessionGranted = false
+    /// Whether this session opted into Linux-VM computer use (`run.allowLinuxVMComputer`) — set for
+    /// both the Linux exec and computer specs so the Linux VM boots computer-use-capable consistently.
+    private var linuxVMComputerAllowed = false
+    /// Name of the Linux VM the current session booted (for the `finished` callback).
+    private var activeLinuxVMName: String?
+    /// Set when the user picks "Allow for this session" on a `linux_container` prompt, so further
+    /// container ops run without re-prompting.
+    private var linuxContainerSessionGranted = false
+    /// Logical names of the throwaway containers this session created via `linux_container`, so
+    /// `list` can enumerate them and teardown can reap them.
+    private var agentContainerNames: Set<String> = []
     public private(set) var backendSessionID: String?
 
     public init(
