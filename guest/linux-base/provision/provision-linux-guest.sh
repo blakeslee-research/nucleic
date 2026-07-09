@@ -61,6 +61,30 @@ apt-get install -y --no-install-recommends \
     nodejs npm \
     || log "WARN: some toolchain packages failed to install"
 
+# Firefox, preinstalled as a reference browser for the computer-use / semantic agent. Ubuntu's own
+# `firefox` apt package is only a transitional shim that installs the Snap, but this base is
+# deliberately snap-free (see the desktop block above), so we pull the real .deb from Mozilla's
+# official APT repo and pin it above the Ubuntu shim. curl + ca-certificates come from the toolchain
+# block above.
+log "installing Firefox (Mozilla APT repo, .deb — no snap)"
+progress "Installing Firefox"
+install -d -m 0755 /etc/apt/keyrings
+if curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg -o /etc/apt/keyrings/packages.mozilla.org.asc; then
+    echo 'deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main' \
+        > /etc/apt/sources.list.d/mozilla.list
+    # Prefer Mozilla's builds over the Ubuntu snap transitional package.
+    cat > /etc/apt/preferences.d/mozilla <<EOF
+Package: *
+Pin: origin packages.mozilla.org
+Pin-Priority: 1000
+EOF
+    apt-get update -y || true
+    apt-get install -y --no-install-recommends firefox \
+        || log "WARN: Firefox failed to install"
+else
+    log "WARN: could not fetch Mozilla signing key; skipping Firefox"
+fi
+
 # The interactive desktop account GDM auto-logs into.
 log "creating the nucleic account"
 progress "Configuring the desktop session"
