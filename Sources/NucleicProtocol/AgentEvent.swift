@@ -477,6 +477,7 @@ extension AgentEvent.Kind: Codable {
         case .approvalResolved(let p): try p.encode(to: encoder)
         case .usage(let p): try p.encode(to: encoder)
         case .rateLimit(let p): try p.encode(to: encoder)
+        case .codexUsage(let p): try p.encode(to: encoder)
         case .turnCompleted(let p): try p.encode(to: encoder)
         case .runFinished(let p): try p.encode(to: encoder)
         case .error(let p): try p.encode(to: encoder)
