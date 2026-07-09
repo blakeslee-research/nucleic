@@ -107,6 +107,12 @@ public actor MacVMEngine {
     /// when the provisioning surface attaches, and toggled live via ``setBaseProvisionObserver(visible:)``.
     var baseObserverRequested = false
 
+    /// The system-managed base-image VM currently booted for maintenance (injecting user apps without
+    /// a full rebuild), surfaced to the Control panel's VM section so the running base is visible
+    /// alongside the per-session guests. `nil` in the steady state. Actor-guarded; read via
+    /// ``baseMaintenanceVM()``.
+    var baseMaintenance: MacVMMaintenanceInfo?
+
     /// The base disk is being written (a build/provisioning pass, a Recovery session, or an app
     /// injection), so it must not be read for a copy-on-write clone right now (a torn read would
     /// corrupt the clone).
