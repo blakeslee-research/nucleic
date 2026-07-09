@@ -250,12 +250,13 @@ extension MacVMEngine {
 
     // MARK: - Phase config builder
 
-    /// Assemble a VZ config for one base-build boot: an external kernel + initrd, a single writable root
-    /// disk, a serial console → `consoleLog`, and (optionally) NAT networking, the vsock agent device,
-    /// and virtiofs shares. Deliberately minimal — no graphics/HID (the base build is headless).
+    /// Assemble a VZ config for one base-build boot: an external kernel + initrd, a writable root disk,
+    /// a serial console → `consoleLog`, and (optionally) NAT networking, the vsock agent device, and a
+    /// read-only **payload disk** (a raw tar the bootstrap untars). Deliberately minimal — no graphics/HID
+    /// (the base build is headless).
     func makeLinuxPhaseConfig(
         kernel: URL, initrd: URL, cmdline: String, rootDisk: URL, consoleLog: URL,
-        withNetwork: Bool, withVsock: Bool, shares: [(tag: String, dir: URL, readOnly: Bool)]
+        withNetwork: Bool, withVsock: Bool, payloadDisk: URL?
     ) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
         config.platform = VZGenericPlatformConfiguration()
@@ -267,8 +268,16 @@ extension MacVMEngine {
         config.cpuCount = Self.clampCPU(MacVMSettings.defaultVMCPUs)
         config.memorySize = Self.clampMemory(UInt64(MacVMSettings.defaultVMMemoryGiB) * 1024 * 1024 * 1024)
 
-        let attachment = try VZDiskImageStorageDeviceAttachment(url: rootDisk, readOnly: false)
-        config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
+        // Root disk first (→ /dev/vda), then the read-only payload tar (→ /dev/vdb) when provided. The
+        // bootstrap `/init` doesn't rely on that ordering — it detects each by content — but keeping root
+        // first matches the phase-2 boot (which attaches only the root disk).
+        let rootAttachment = try VZDiskImageStorageDeviceAttachment(url: rootDisk, readOnly: false)
+        var storage: [VZStorageDeviceConfiguration] = [VZVirtioBlockDeviceConfiguration(attachment: rootAttachment)]
+        if let payloadDisk {
+            let payloadAttachment = try VZDiskImageStorageDeviceAttachment(url: payloadDisk, readOnly: true)
+            storage.append(VZVirtioBlockDeviceConfiguration(attachment: payloadAttachment))
+        }
+        config.storageDevices = storage
 
         if withNetwork {
             let net = VZVirtioNetworkDeviceConfiguration()
@@ -287,17 +296,29 @@ extension MacVMEngine {
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
 
-        if !shares.isEmpty {
-            config.directorySharingDevices = shares.map { share in
-                let fs = VZVirtioFileSystemDeviceConfiguration(tag: share.tag)
-                fs.share = VZSingleDirectoryShare(
-                    directory: VZSharedDirectory(url: share.dir, readOnly: share.readOnly))
-                return fs
-            }
-        }
-
         try config.validate()
         return config
+    }
+
+    /// Pack the staged provisioning payload directory into a single **ustar** tar written as a raw disk
+    /// image (its bytes ARE the disk). The bootstrap attaches it read-only as a second virtio-blk device
+    /// and untars it — no filesystem driver, so it needs only the built-in `virtio_blk`. ustar puts a
+    /// `ustar` magic at byte 257 of the first header, which `/init` uses to tell the payload disk from
+    /// the (empty) root disk regardless of enumeration order. tar pads to 512-multiple records, which
+    /// satisfies VZ's disk-size requirement.
+    func makePayloadDiskImage(from dir: URL) throws -> URL {
+        let image = storageRoot.appendingPathComponent("linux-prov-payload.img")
+        try? FileManager.default.removeItem(at: image)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        // `-C dir .` archives the payload files at the archive root (./rootfs.tar.xz, ./nucleic-…).
+        proc.arguments = ["--format", "ustar", "-cf", image.path, "-C", dir.path, "."]
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0, FileManager.default.fileExists(atPath: image.path) else {
+            throw MacVMError.installFailed("could not pack the Linux provisioning payload into a tar disk image")
+        }
+        return image
     }
 }
 #endif
