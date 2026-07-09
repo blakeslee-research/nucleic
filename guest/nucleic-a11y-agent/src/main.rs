@@ -336,13 +336,6 @@ impl Session {
             Some(a) => a,
             None => return err("no accessible application found (is the AT-SPI bus up?)"),
         };
-        let app_name = accessible(&self.conn, &dest, &path)
-            .await
-            .ok()
-            .and_then(|a| futures_util::executor::block_on(async {}).into()) // placeholder removed below
-            .map(|_: ()| String::new())
-            .unwrap_or_default();
-        let _ = app_name;
         let mut st = DumpState { conn: self.conn.clone(), refs: Vec::new(), budget: NODE_BUDGET };
         let tree = st.build_node(&dest, &path, 0).await;
         let app = accessible(&self.conn, &dest, &path).await.ok();
