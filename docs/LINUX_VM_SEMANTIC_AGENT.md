@@ -320,7 +320,8 @@ Path A (Phases 0–2) is the shippable spine; Phase 3 is the differentiator, ent
    **Rust**. **✅ Decided: Rust.**
 2. **Transport:** reuse vsock **2035** with op-based dispatch to the a11y component, or a **second
    vsock port** dedicated to a11y (cleaner separation from the static C `ping`/`exec` agent)?
-   Recommendation: **second port**, keep the C agent untouched.
+   Recommendation: **second port**, keep the C agent untouched. **✅ Decided: second port (2036);** the
+   C agent stays on 2035.
 3. **Phase 3 provider:** feed the compositor geometry service from **AT-SPI trees** (no toolkit
    patches) vs. carry Newton's **GTK4 provider** push. Decide from Phase 0 geometry data.
 4. **Compositor:** GNOME/Mutter (assumed) vs. evaluate **KWin** (its scripting D-Bus exposes window
