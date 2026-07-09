@@ -1734,6 +1734,9 @@ struct ApprovalBar: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
     let request: ApprovalRequest
+    /// When set, the request belongs to a specific (off-screen) session — the ephemeral popup
+    /// window — so answers route there rather than to the single open session. nil = open session.
+    var sessionID: SessionID? = nil
 
     /// The on-device model's cross-check of a host_exec reason against its command, filled in
     /// asynchronously by the `.task` below. Nil while the check is in flight (the card shows
