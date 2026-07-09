@@ -43,36 +43,30 @@ echo "    kernel=$kver pkgver=$pkgver"
 printf '%s' "$kver" > "$OUT_DIR/kernel-release"
 
 POOL="http://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux"
-debs="linux-modules-${kver}_${pkgver}_arm64.deb linux-modules-extra-${kver}_${pkgver}_arm64.deb"
+deb="linux-modules-${kver}_${pkgver}_arm64.deb"
 
 extract_root="$work/root"
 mkdir -p "$extract_root"
-for deb in $debs; do
-    echo "==> fetching $deb"
-    if ! curl -fSL "$POOL/$deb" -o "$work/pkg.deb"; then
-        # -extra is optional (not all releases ship it); core is required.
-        case "$deb" in
-            linux-modules-extra-*) echo "    (no -extra package; skipping)"; continue ;;
-            *) echo "required modules package $deb not found" >&2; exit 3 ;;
-        esac
-    fi
-    ( cd "$work" && ar x pkg.deb )
-    echo "    extracting data payload"
-    if [ -f "$work/data.tar.zst" ]; then
-        ( cd "$extract_root" && { zstd -dc "$work/data.tar.zst" | tar -x; } )
-    elif [ -f "$work/data.tar.xz" ]; then
-        tar -C "$extract_root" -xJf "$work/data.tar.xz"
-    elif [ -f "$work/data.tar.gz" ]; then
-        tar -C "$extract_root" -xzf "$work/data.tar.gz"
-    else
-        echo "unexpected .deb layout (no data.tar.*)" >&2; exit 4
-    fi
-    rm -f "$work/data.tar."* "$work/control.tar."* "$work/pkg.deb" "$work/debian-binary"
+echo "==> fetching $deb"
+curl -fSL "$POOL/$deb" -o "$work/pkg.deb" || { echo "required modules package $deb not found" >&2; exit 3; }
+( cd "$work" && ar x pkg.deb )
+echo "==> extracting data payload"
+# The data member may be plain `data.tar` (Ubuntu's linux-modules) or compressed. Handle all.
+if   [ -f "$work/data.tar" ];     then tar -C "$extract_root" -xf  "$work/data.tar"
+elif [ -f "$work/data.tar.zst" ]; then ( cd "$extract_root" && zstd -dc "$work/data.tar.zst" | tar -x )
+elif [ -f "$work/data.tar.xz" ];  then tar -C "$extract_root" -xJf "$work/data.tar.xz"
+elif [ -f "$work/data.tar.gz" ];  then tar -C "$extract_root" -xzf "$work/data.tar.gz"
+else echo "unexpected .deb layout (no data.tar*)" >&2; exit 4
+fi
+
+# Ubuntu 26.04 is merged-usr: modules live at usr/lib/modules/<ver>.
+moddir=""
+for cand in "usr/lib/modules/$kver" "lib/modules/$kver"; do
+    [ -d "$extract_root/$cand" ] && { moddir="$cand"; break; }
 done
+[ -n "$moddir" ] || { echo "no modules dir for $kver in the deb" >&2; exit 5; }
 
-[ -d "$extract_root/lib/modules/$kver" ] || { echo "no /lib/modules/$kver extracted" >&2; exit 5; }
-
-echo "==> packing modules.tar.gz"
-# Pack just the module tree (paths relative to the rootfs root: ./lib/modules/<ver>/…).
-tar -C "$extract_root" -czf "$OUT_DIR/modules.tar.gz" "lib/modules/$kver"
+echo "==> packing modules.tar.gz ($moddir)"
+# Pack with the merged-usr path preserved so it lands at /usr/lib/modules/<ver> in the rootfs.
+tar -C "$extract_root" -czf "$OUT_DIR/modules.tar.gz" "$moddir"
 echo "    wrote $OUT_DIR/modules.tar.gz ($(wc -c < "$OUT_DIR/modules.tar.gz") bytes) for $kver"
