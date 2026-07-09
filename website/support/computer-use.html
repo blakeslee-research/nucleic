@@ -195,81 +195,68 @@
 
   <section id="what">
     <h2><span class="n">01</span>What computer use is</h2>
-    <p class="lede">Computer use lets an agent <strong>see</strong> and drive a macOS VM's GUI through the <code>mac_vm_computer</code> tool — think of the VM as a Mac dev simulator the agent can look at and operate.</p>
-    <p>It's the visual counterpart to <code>mac_vm_exec</code>, which runs headless shell commands inside the VM. Where <code>mac_vm_exec</code> is for scripting and builds, computer use is for anything with a screen. Reach for it when the agent needs to:</p>
+    <p class="lede">Computer use lets an agent <strong>see</strong> and drive a virtual machine's screen — clicking, typing, and scrolling through its interface — rather than only running commands.</p>
+    <p>It's the visual counterpart to running commands in the VM. Where commands are for scripting and builds, computer use is for anything with a screen. Reach for it when the agent needs to:</p>
     <ul>
-      <li>Look at or click through an app it just built, to confirm the UI actually behaves.</li>
-      <li>Drive <strong>Xcode</strong> or the <strong>Simulator</strong> UI — the parts you can't reach from the command line.</li>
-      <li>Check how something renders — a layout, a web page, a window — by taking an actual screenshot of the VM's display.</li>
+      <li>Look at or click through an app it just built, to confirm the interface actually behaves.</li>
+      <li>Drive a tool's window — the parts you can't reach from the command line.</li>
+      <li>Check how something renders — a layout, a web page, a window — by taking an actual screenshot.</li>
     </ul>
+    <p>Nucleic offers computer use in two forms. They <strong>stack</strong>: semantic understanding is an add-on to kernel-level use, not a replacement for it. Both are available for macOS and Linux virtual machines alike.</p>
   </section>
 
-  <section id="no-setup">
-    <h2><span class="n">02</span>Why it needs no setup</h2>
-    <p>In the default path, screen capture and input both happen <strong>host-side</strong>, inside Apple's Virtualization framework. Screenshots come from the VM's virtual display, and clicks and keystrokes are injected into its virtual keyboard and mouse. The agent never reaches into the guest to do any of this — it works the display and input devices from the outside.</p>
-    <p>That design is why there's nothing to install and nothing to configure inside the VM:</p>
+  <section id="kernel">
+    <h2><span class="n">02</span>Kernel-level use</h2>
+    <p>Kernel-level use is the foundation. The agent works the machine <strong>from the outside</strong>, the way a person at the keyboard would: it takes a screenshot of the screen, then moves the pointer, clicks, scrolls, and types.</p>
+    <p>Through it, an agent can:</p>
     <ul>
-      <li><strong>Nothing runs inside the guest.</strong> No helper app, no login agent — capture and input live in the framework on your Mac.</li>
-      <li><strong>The guest grants no permissions.</strong> No <span class="ui">Accessibility</span>, no <span class="ui">Screen Recording</span> — because no in-guest software is asking for them.</li>
-      <li><strong>The guest's security posture stays untouched.</strong> No in-guest changes are made to capture the screen or inject input.</li>
+      <li><strong>Take a screenshot</strong> of the screen.</li>
+      <li><strong>Move and click the pointer</strong>, including press-and-drag.</li>
+      <li><strong>Scroll</strong> and <strong>type text</strong>, with modifier keys for shortcuts.</li>
+      <li><strong>Launch apps</strong> in the machine.</li>
     </ul>
-    <p>Because it depends only on the virtual display and input devices, the default path works on <strong>any installed base image</strong> — there's no special build variant to produce first.</p>
-  </section>
-
-  <section id="enable">
-    <h2><span class="n">03</span>Turning it on</h2>
-    <p>In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">macOS virtual machines</span>, turn on <span class="ui">Kernel-level use</span>. Sessions then expose the <code>mac_vm_computer</code> tool to the agent.</p>
-    <p>The first call to the tool boots that session's VM, which takes a minute or two; later calls reuse the already-running VM, so they're fast. You don't launch anything by hand — the agent invokes the tool and the session's VM spins up on demand.</p>
-    <p>Two things need to be in place first:</p>
-    <ul>
-      <li><strong>The macOS VM service is on.</strong> See <a href="/support/virtual-machines.html">macOS virtual machines: overview</a> for requirements and how to enable it.</li>
-      <li><strong>A base image is built.</strong> Computer use runs against an installed VM, so you need a built base first — see <a href="/support/macos-vm-base-image.html">Building the base image</a>.</li>
-    </ul>
-  </section>
-
-  <section id="actions">
-    <h2><span class="n">04</span>What the agent can do</h2>
-    <p>Through the <code>mac_vm_computer</code> tool, an agent can:</p>
-    <ul>
-      <li><strong>Take a screenshot</strong> of the VM's screen.</li>
-      <li><strong>Move and click the mouse</strong>, including press-and-drag.</li>
-      <li><strong>Scroll</strong> with a real scroll wheel.</li>
-      <li><strong>Type text</strong>, with modifier keys for shortcuts.</li>
-      <li><strong>Launch apps</strong> in the guest.</li>
-    </ul>
-    <p>These compose into a simple <strong>screenshot → decide → act</strong> loop: the agent captures the screen, chooses an action, performs it, then captures the screen again to see what changed — the same way a person watches a display and reacts to it.</p>
+    <p>These compose into a simple <strong>screenshot → decide → act</strong> loop: capture the screen, choose an action, perform it, then capture again to see what changed. It works quietly in the background — no window opens on your Mac, and it never captures your own mouse or keyboard. There's nothing to set up: it's ready as soon as a base image is built.</p>
   </section>
 
   <section id="semantic">
-    <h2><span class="n">05</span>When to add the semantic agent</h2>
-    <p>The default pixel path is enough for most GUI work. There's also an optional in-guest <strong>semantic AX agent</strong> you can layer on top. Add it when you want to:</p>
+    <h2><span class="n">03</span>Semantic understanding</h2>
+    <p>Semantic understanding layers on top of kernel-level use to give the agent a <strong>structured view of the interface</strong> — the on-screen controls as named elements rather than just pixels. With it, the agent can:</p>
     <ul>
-      <li><strong>Act on a UI element by identity</strong> — press a specific button by its role and title — rather than guessing and clicking pixel coordinates.</li>
-      <li><strong>Inspect an app's accessibility tree</strong> — roles, values, and focus state — when debugging a Mac or iOS app's UI.</li>
+      <li><strong>Act on a control by identity</strong> — press a specific button by its name — instead of guessing and clicking coordinates.</li>
+      <li><strong>Read the interface's structure</strong> — the controls present, their values, and what's focused — when it needs to understand a screen precisely.</li>
     </ul>
-    <p>The two paths differ mainly in setup versus capability:</p>
+    <p>This makes GUI automation far more reliable, since the agent targets controls by what they are rather than where they happen to sit. The trade-off is that reading and reasoning over the interface's structure <strong>increases token usage</strong>, so it's worth turning on when you specifically want robust, by-identity control.</p>
+  </section>
+
+  <section id="compare">
+    <h2><span class="n">04</span>Which to use</h2>
     <table class="ftable">
-      <thead><tr><th>Path</th><th>Trade-off</th></tr></thead>
+      <thead><tr><th>Kind</th><th>What you get</th></tr></thead>
       <tbody>
         <tr>
-          <td>Host-side pixel<br>(default)</td>
-          <td><strong>Zero setup.</strong> Screenshot-and-click through the virtual display and input devices — no in-guest software and no permissions.</td>
+          <td>Kernel-level use</td>
+          <td><strong>See and drive the screen</strong> with screenshots, clicks, and typing. Works in the background with no setup. The right default for most GUI work.</td>
         </tr>
         <tr>
-          <td>Semantic AX<br>(optional)</td>
-          <td>Adds <strong>by-identity control</strong> and lets an agent inspect the guest's accessibility tree — at the cost of an <strong>in-guest agent</strong> baked into the base image, provisioned automatically on macOS&nbsp;27.</td>
+          <td>Semantic understanding</td>
+          <td>Adds a <strong>structured, by-identity</strong> view of the interface for more robust automation — at the cost of higher token usage. An add-on to kernel-level use, not a replacement.</td>
         </tr>
       </tbody>
     </table>
-    <div class="callout tip"><span class="lbl">If you want by-identity control</span>The semantic path is an add-on to the default, not a replacement — the ordinary screenshot-and-click actions still work. See <a href="/support/macos-vm-ax-agent.html">Setting up AX-based computer use</a> for what gets installed.</div>
+    <div class="callout tip"><span class="lbl">Rule of thumb</span>Start with kernel-level use. Turn on semantic understanding when you want the agent to act on controls by identity or to read an interface precisely.</div>
+  </section>
+
+  <section id="enable">
+    <h2><span class="n">05</span>Turning them on</h2>
+    <p>In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Computer use</span>, turn on <span class="ui">Kernel-level use</span>. Once it's on, <span class="ui">Semantic understanding</span> appears beneath it — turn that on too if you want the structured view. Both apply to whichever virtual machines you've enabled.</p>
+    <p>Computer use runs against a built virtual machine, so you'll need a base image first — see <a href="/support/virtual-machines.html">Virtual machines: overview</a>.</p>
   </section>
 
 </div>
 
 <div class="wrap related">
   <h2>Related guides</h2>
-  <a href="/support/macos-vm-ax-agent.html">Setting up AX-based computer use<span class="arw" aria-hidden="true">&rarr;</span></a>
-  <a href="/support/virtual-machines.html">macOS virtual machines: overview<span class="arw" aria-hidden="true">&rarr;</span></a>
+  <a href="/support/virtual-machines.html">Virtual machines: overview<span class="arw" aria-hidden="true">&rarr;</span></a>
   <a href="/support/macos-vm-base-image.html">Building the base image<span class="arw" aria-hidden="true">&rarr;</span></a>
 </div>
 </main>
