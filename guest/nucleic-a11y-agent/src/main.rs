@@ -440,11 +440,26 @@ impl Session {
     }
 
     async fn op_dump(&mut self) -> Value {
-        let (dest, path) = match find_active_app(&self.conn).await {
-            Ok(a) => a,
-            Err(why) => return err(format!("no accessible application to dump: {why}")),
+        // Prefer the compositor helper's active window: it gives both the true global origin AND the
+        // title, so we dump the exact window it measured — correct even with no AT-SPI focus. Fall back
+        // to AT-SPI's own active-app heuristic (and no origin) when the helper isn't present.
+        let (dest, path, origin) = match self.focused_window().await {
+            Some((ox, oy, title))
+                if !title.is_empty() =>
+            {
+                match find_app_by_window_title(&self.conn, &title).await {
+                    Some((d, p)) => (d, p, Some((ox, oy))),
+                    None => match find_active_app(&self.conn).await {
+                        Ok((d, p)) => (d, p, None),
+                        Err(why) => return err(format!("no accessible application to dump: {why}")),
+                    },
+                }
+            }
+            _ => match find_active_app(&self.conn).await {
+                Ok((d, p)) => (d, p, None),
+                Err(why) => return err(format!("no accessible application to dump: {why}")),
+            },
         };
-        let origin = self.focused_origin().await;
         let mut st = DumpState {
             conn: self.conn.clone(),
             refs: Vec::new(),
