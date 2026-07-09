@@ -2546,11 +2546,16 @@ public final class AppStore: ConflictArbiter {
     /// The project the user is currently working in — the open chat's project, or
     /// the open project page — else nil on the home dashboard.
     public var contextProjectID: ProjectID? {
+        let resolved: ProjectID?
         if let sessionID = openSessionID {
-            return openSession?.projectID
+            resolved = openSession?.projectID
                 ?? summaries.first(where: { $0.id == sessionID })?.projectID
+        } else {
+            resolved = openProjectID
         }
-        return openProjectID
+        // The reserved ephemeral project is not a real, taggable project — treat it as unfiled so a
+        // quick to-do captured from an (unlikely) open scratch chat isn't tagged to it.
+        return resolved == Self.ephemeralProjectID ? nil : resolved
     }
 
     /// Open the quick-add sheet seeded with the project the user is currently in
