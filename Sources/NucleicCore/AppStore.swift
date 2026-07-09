@@ -2507,6 +2507,10 @@ public final class AppStore: ConflictArbiter {
         ephemeralPersistedSessions.remove(id)
         await deleteSession(id)
         EphemeralScratch.remove(base: ephemeralScratchBase, session: id)
+        // deleteSession removes the DB row but leaves the transcript on disk; a discarded scratch
+        // chat leaves nothing behind, so drop its transcript directory too.
+        try? FileManager.default.removeItem(
+            at: transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true))
     }
 
     /// Local branches in a project's repo, for the new-chat base-branch selector.
