@@ -536,7 +536,6 @@ private struct MacVMSettingsTab: View {
         Form {
             virtualizationEngineSection
             computerUseSection
-            sessionDefaultsSection
             macOSSection
             linuxSection
             resourcesSection
@@ -547,6 +546,9 @@ private struct MacVMSettingsTab: View {
         .onAppear {
             reconcileBaseImageChoice()
             bundledApps = MacVMSettings.bundledAppPaths
+            // Exposing a session's own VMs is now always-on — normalize any stored opt-out.
+            exposeByDefault = true
+            linuxExposeByDefault = true
         }
         .sheet(isPresented: $showingPackages) { LinuxPackagesSheet() }
     }
@@ -555,9 +557,9 @@ private struct MacVMSettingsTab: View {
 
     @ViewBuilder private var virtualizationEngineSection: some View {
         Section("Virtualization engine") {
-            Toggle("Enable macOS virtual machines", isOn: $serviceEnabled)
+            Toggle("macOS", isOn: $serviceEnabled)
                 .disabled(!supported)
-            Toggle("Enable Linux virtual machines", isOn: $linuxServiceEnabled)
+            Toggle("Linux", isOn: $linuxServiceEnabled)
                 .disabled(!supported)
             if !supported {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -571,15 +573,6 @@ private struct MacVMSettingsTab: View {
     }
 
     // MARK: - Shared session defaults
-
-    /// Binding for the merged "Expose to sandboxed sessions by default" toggle. Both guests keep their
-    /// own stored flag (each service reads its own), but the two are always written together here so
-    /// the user sees a single control that governs both. Reads as on only when both are on.
-    private var exposeBothBinding: Binding<Bool> {
-        Binding(
-            get: { exposeByDefault && linuxExposeByDefault },
-            set: { exposeByDefault = $0; linuxExposeByDefault = $0 })
-    }
 
     /// True when both guests are set to allow kernel-level use — the "on" state of the merged
     /// "Kernel-level use" toggle, and the gate for whether "Semantic understanding" is shown.
@@ -602,14 +595,6 @@ private struct MacVMSettingsTab: View {
         Binding(
             get: { axAgentEnabled && linuxAxAgentEnabled },
             set: { axAgentEnabled = $0; linuxAxAgentEnabled = $0 })
-    }
-
-    @ViewBuilder private var sessionDefaultsSection: some View {
-        Section("Sandboxed sessions") {
-            Toggle("Expose virtual machines to sandboxed sessions by default", isOn: exposeBothBinding)
-                .disabled(!anyServiceEnabled || !supported)
-        }
-        .disabled(!supported)
     }
 
     // MARK: - macOS (base image + included apps)
@@ -718,19 +703,10 @@ private struct MacVMSettingsTab: View {
     }
 
     /// The "Included apps" controls — a drop zone plus the import/copy actions — merged inline into
-    /// the macOS section. No sub-header or blurb: the drop zone's placeholder is self-explanatory.
+    /// the macOS section. Dropped `.app` bundles are baked into the base image.
     @ViewBuilder private var includedAppsControls: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if bundledApps.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "square.and.arrow.down")
-                        .foregroundStyle(.secondary)
-                    Text("Drop “.app” bundles here, or use “Add app…”.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 6)
-            } else {
+            if !bundledApps.isEmpty {
                 ForEach(bundledApps, id: \.self) { path in
                     includedAppRow(path)
                 }
@@ -741,6 +717,16 @@ private struct MacVMSettingsTab: View {
                     chooseApps()
                 } label: {
                     Label("Add app…", systemImage: "plus")
+                }
+                if let baseStatus, baseStatus.installed {
+                    Button {
+                        Task { await addAppsToBase() }
+                    } label: {
+                        Label(
+                            addingToBase ? "Importing…" : "Import",
+                            systemImage: "square.and.arrow.down.on.square")
+                    }
+                    .disabled(addingToBase || building || deleting || bundledApps.isEmpty)
                 }
                 if !bundledApps.isEmpty {
                     Spacer()
@@ -761,20 +747,8 @@ private struct MacVMSettingsTab: View {
             addApps(urls)
         } isTargeted: { appDropTargeted = $0 }
 
-        if let baseStatus, baseStatus.installed {
-            Button {
-                Task { await addAppsToBase() }
-            } label: {
-                HStack(spacing: 6) {
-                    if addingToBase { ProgressView().controlSize(.small) }
-                    Label("Import", systemImage: "square.and.arrow.down.on.square")
-                }
-                .padding(.vertical, 4)
-            }
-            .disabled(addingToBase || building || deleting || bundledApps.isEmpty)
-            if let baseAddStatus {
-                Text(baseAddStatus).font(.caption).foregroundStyle(.secondary)
-            }
+        if let baseAddStatus {
+            Text(baseAddStatus).font(.caption).foregroundStyle(.secondary)
         }
 
         if !runningVMs.isEmpty {
@@ -856,7 +830,6 @@ private struct MacVMSettingsTab: View {
                 showingPackages = true
             } label: {
                 Label("Packages…", systemImage: "shippingbox")
-                    .padding(.vertical, 4)
             }
         }
         .disabled(!linuxServiceEnabled || !supported)
@@ -914,7 +887,8 @@ private struct MacVMSettingsTab: View {
                 }
                 .disabled(!supported)
 
-                Toggle("Let agents create their own Linux containers", isOn: $agentContainersEnabled)
+                Toggle("Let agents create lightweight containers for simpler work",
+                    isOn: $agentContainersEnabled)
                     .disabled(!containerServiceEnabled)
             }
     }

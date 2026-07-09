@@ -222,12 +222,8 @@
     <h2><span class="n">03</span>Turning it on</h2>
     <ol class="steps">
       <li>
-        <h3>Enable the service</h3>
-        <p>In <span class="ui">Settings ▸ Virtual Machines</span>, turn on <span class="ui">Enable macOS VM service</span>.</p>
-      </li>
-      <li>
-        <h3>Optionally expose it to sessions</h3>
-        <p>Turn on <span class="ui">Expose virtual machines to sandboxed sessions by default</span> so sessions get the <code>mac_vm_exec</code> tool automatically, without opting in per session.</p>
+        <h3>Enable the engine</h3>
+        <p>In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Virtualization engine</span>, turn on <span class="ui">macOS</span> (or <span class="ui">Linux</span>). Sandboxed sessions then get their own VM automatically — the exec tool is exposed without any per-session opt-in.</p>
       </li>
       <li>
         <h3>Build the one-time base image</h3>
