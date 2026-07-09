@@ -45,10 +45,8 @@ const A11Y_ROOT_DEST: &str = "org.a11y.atspi.Registry";
 const A11Y_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 
 // ---- AT-SPI state bit indices (AtspiStateType) we care about --------------------------------------
-const STATE_EDITABLE: u32 = 7;
 const STATE_ENABLED: u32 = 8;
 const STATE_ACTIVE: u32 = 1;
-const STATE_FOCUSABLE: u32 = 11;
 const STATE_FOCUSED: u32 = 12;
 const STATE_SENSITIVE: u32 = 24;
 
@@ -247,7 +245,7 @@ async fn read_value(
             }
         }
     }
-    if has("Value") {
+    if has_value {
         if let Ok(p) = AtspiValueProxy::builder(conn)
             .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await
         {
