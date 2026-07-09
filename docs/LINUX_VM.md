@@ -55,10 +55,12 @@ cc -O2 -pthread -o /tmp/t guest/nucleic-linux-agent/test/loopback_test.c && /tmp
 macOS has no Linux filesystem tooling, so the ext4 root disk is assembled **inside the guest** across
 two in-framework boots (`MacVMEngine+LinuxBase.swift`, `MacVMEngine+LinuxProvision.swift`). The host
 only downloads (and version-caches) three artifacts: an uncompressed arm64 kernel `Image` (gunzipped
-host-side if it's a gzip `vmlinuz`), a matching initrd, and the Ubuntu root filesystem tarball. Pinned
-Ubuntu 25.10 (questing) arm64 defaults ship in `MacVMSettings`, so it builds with zero configuration.
-25.10 is pinned (not the 24.04 LTS) because it ships **GNOME 49 / Mutter**, the Wayland compositor the
-in-guest semantic agent targets (docs/LINUX_VM_SEMANTIC_AGENT.md); a GNOME bump is a deliberate port.
+host-side — modern Ubuntu arm64 `vmlinuz` is an EFI-**zboot** self-decompressing PE, unwrapped to a raw
+`Image` the way a gzip `vmlinuz` is gunzipped, since `VZLinuxBootLoader` needs a raw Image), a matching
+initrd, and the Ubuntu root filesystem tarball. Pinned **Ubuntu 26.04 LTS (resolute)** arm64 defaults
+ship in `MacVMSettings`, so it builds with zero configuration — the latest LTS, and it ships **GNOME 50
+/ Mutter**, the Wayland compositor the in-guest semantic agent targets
+(docs/LINUX_VM_SEMANTIC_AGENT.md); a GNOME bump is a deliberate port.
 
 1. **Bootstrap boot** — the kernel + a tiny **busybox initramfs** (`guest/linux-base/bootstrap/init`,
    built by `scripts/build-linux-bootstrap.sh`) boot with the empty root disk attached and the
