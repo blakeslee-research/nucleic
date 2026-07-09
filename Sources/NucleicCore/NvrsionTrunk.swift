@@ -208,7 +208,8 @@ public actor NvrsionTrunk {
     private func dirtyPaths(trunkPath: String) async -> Set<String> {
         func nulPaths(_ args: [String]) async -> [String] {
             guard let res = try? await git.run(args, in: trunkPath), res.ok else { return [] }
-            return res.stdout.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
+            return res.stdout.split(separator: "\0" as Character, omittingEmptySubsequences: true)
+                .map(String.init)
         }
         var paths = Set(await nulPaths(["diff", "--name-only", "-z", "HEAD"]))
         paths.formUnion(await nulPaths(["ls-files", "--others", "--exclude-standard", "-z"]))
