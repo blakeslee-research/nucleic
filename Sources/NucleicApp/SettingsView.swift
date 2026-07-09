@@ -830,7 +830,6 @@ private struct MacVMSettingsTab: View {
                 showingPackages = true
             } label: {
                 Label("Packages…", systemImage: "shippingbox")
-                    .padding(.vertical, 4)
             }
         }
         .disabled(!linuxServiceEnabled || !supported)
