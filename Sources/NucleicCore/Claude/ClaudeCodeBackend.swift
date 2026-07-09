@@ -170,6 +170,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Whether the current run is in auto-approve mode (set per run). Edit tools are routed
     /// through us even in auto mode for a conflict pre-check; on no-conflict they auto-allow.
     private var autoApprove = false
+    /// During Orchestra, native Claude Task/Agent spawns are blocked so worker creation goes through
+    /// Nucleic's managed `nucleic_subagent` tool, where model selection and lifecycle are enforced.
+    private var blockNativeSubagentSpawns = false
     /// Set once the user picks "Allow for this session" on a `host_exec` prompt, so further host
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
     /// only an explicit user choice does. Persists across turns (actor lives for the session).
@@ -243,6 +246,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             allowLinuxVMComputer: resume.allowLinuxVMComputer,
             allowAgentContainers: resume.allowAgentContainers,
             orchestraActive: resume.orchestraActive,
+            orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
             appendSystemPrompt: resume.appendSystemPrompt)
         return makeStream(run: run, resumeArgs: args)
     }
@@ -305,6 +309,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.spawnStalled = false
         self.reportedBackgroundWaitCutoff = false
         self.autoApprove = run.autoApprove
+        self.blockNativeSubagentSpawns = run.orchestraActive && run.orchestraSubagentSpawner != nil
 
         do {
             // 0. Resolve the approval server for this run. Sessions that share a Nucleic Control
@@ -469,6 +474,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                         call, defaultImage: sessionImage, hostWorktree: hostWorktree)
                 }
             }
+            // Orchestra worker bridge: the fan-out tool creates Nucleic sessions instead of opaque
+            // provider-native background tasks, so Nucleic enforces the configured worker model and
+            // observes the worker lifecycle/transcript like any other chat.
+            if run.orchestraActive, let spawner = run.orchestraSubagentSpawner {
+                await server.registerOrchestraSubagent(token: token) { call in
+                    let request = OrchestraSubagentRequest(task: call.task, prompt: call.prompt)
+                    return await spawner(request)
+                }
+            }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
@@ -563,13 +577,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.allowAgentContainers, containerManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedLinuxContainerToolName)
             }
-            // Orchestra: pre-allow the subagent-spawn tools so a fan-out runs without an approval
-            // prompt on every spawn. Only the *spawn* is auto-approved — the subagent's own inner
-            // tool calls (Edit/Bash/…) aren't in this list, so they still route through the
-            // approval server and the conflict coordinator. Names match the spawn tools the rest
-            // of the core recognizes (`RiskClassifier`, transcript projection).
-            if run.orchestraActive {
-                allowedTools += ["Task", "Agent"]
+            // Orchestra: pre-allow only Nucleic's managed subagent tool. Native Task/Agent are
+            // deliberately not pre-allowed here, so worker spawning flows through Nucleic where the
+            // app can enforce the configured worker model and observe the worker lifecycle.
+            if run.orchestraActive, run.orchestraSubagentSpawner != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraSubagentToolName)
             }
             if !allowedTools.isEmpty {
                 args += ["--allowedTools", allowedTools.joined(separator: ",")]
@@ -875,6 +887,25 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleApprovalCall(_ call: MCPApprovalServer.ApprovalCall) async
         -> MCPApprovalServer.Reply
     {
+        if blockNativeSubagentSpawns, call.toolName == "Task" || call.toolName == "Agent" {
+            return .deny(message:
+                "Orchestra worker spawning must go through Nucleic's `nucleic_subagent` tool so "
+                    + "Nucleic can manage the worker lifecycle and enforce the configured worker model. "
+                    + "Call `nucleic_subagent` with a short task label and complete worker prompt.")
+        }
+
+        // Structured-edit enforcement: a raw shell command that mutates a workspace file
+        // (`sed -i`, `echo > file`, `tee`, …) bypasses the fileChange→trunk-commit + conflict
+        // path, so deny it and steer the agent to the structured edit tool. Runs ahead of the
+        // always-rule cache and the auto-approve blanket so neither an "allow always" rule nor
+        // auto mode can slip an untracked mutation through. Truly throwaway output (/tmp,
+        // /dev/null) is allowed; the residue-capture backstop covers anything this misses.
+        if call.toolName == "Bash", let command = call.input["command"]?.stringValue,
+            let reason = WorktreeMutationGuard.denialReason(command: command)
+        {
+            return .deny(message: reason)
+        }
+
         // Conflict pre-check (internal project management): edit-class tools are routed here
         // even in auto mode. Before the edit lands, ask Nucleic whether the target file
         // overlaps another active agent's work. Runs ahead of the always-rule cache so an

@@ -203,12 +203,15 @@ public actor CodexAppServerBackend: AgentBackend {
                 let (name, _) = try await containerManager.ensureRunning(cspec)
                 activeContainerName = name
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
+                // Extra `codex` args (before the `app-server` subcommand) that wire it to our MCP
+                // endpoint when the per-container control server is up.
+                var mcpArgs: [String] = []
                 // Git/gh/command interceptor: Codex's in-container shims POST observed ops to the
                 // shared per-container approval server (over the relayed socket, via the in-guest
                 // bridge), which forwards them to the conflict coordinator (release + activity feed),
-                // exactly as Claude/Grok. Codex's approvals stay native, so only the report routes
-                // register — the acquire side is the file-change arbitration in handleReviewApproval.
-                if cspec.installGitInterceptor, conflictCoordinator != nil,
+                // exactly as Claude/Grok. Codex's file/command approvals stay native; the same server
+                // also exposes Nucleic's MCP tools (starting with `check_conflict`) at `/mcp`.
+                if cspec.installGitInterceptor, let conflictCoordinator,
                     let registry = approvalServerRegistry
                 {
                     let server = await registry.server(for: cspec.name)
@@ -225,16 +228,33 @@ public actor CodexAppServerBackend: AgentBackend {
                     await server.registerCommandReport(token: token) { [weak self] call in
                         Task { await self?.handleCommandReport(call) }
                     }
+                    // `check_conflict` MCP tool: the proactive conflict probe Claude has, so Codex can
+                    // avoid colliding with another active session before it starts editing.
+                    let sid = run.sessionID
+                    await server.registerConflict(token: token) { call in
+                        let outcome = await conflictCoordinator.arbitrate(
+                            sessionID: sid, task: call.task, files: call.files)
+                        return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
+                    }
                     env.merge(
                         CommandInterceptor.hookEnv(
                             host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
                             token: token, sessionID: run.sessionID,
                             commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
+                    // Point Codex at our MCP server: streamable HTTP over the in-guest control bridge
+                    // (same endpoint Claude uses), authenticated by the per-session bearer token read
+                    // from the env var — so the token stays out of any config file on disk.
+                    env["NUCLEIC_MCP_TOKEN"] = token
+                    mcpArgs = [
+                        "-c",
+                        "mcp_servers.nucleic.url=\"http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp\"",
+                        "-c", "mcp_servers.nucleic.bearer_token_env_var=\"NUCLEIC_MCP_TOKEN\"",
+                    ]
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
-                    argv: [configuration.executable, "app-server"],
+                    argv: [configuration.executable] + mcpArgs + ["app-server"],
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
                 let spec = ProcessSpec(
@@ -510,6 +530,26 @@ public actor CodexAppServerBackend: AgentBackend {
                 : CodexDecisionMapping.reviewReply(for: decision)
         }
 
+        // Structured-edit enforcement (shared with Claude/Grok): deny raw shell that mutates a
+        // workspace file (`sed -i`, `echo > file`, `tee`, …) so it can't bypass the
+        // fileChange→trunk-commit + conflict path. Best-effort at this layer — Codex only asks when
+        // its sandbox/approval policy requires it; the residue-capture backstop covers the rest.
+        if fields.toolName == "Bash", let command = fields.input["command"]?.stringValue,
+            let reason = WorktreeMutationGuard.denialReason(command: command)
+        {
+            try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: reason)))
+            return
+        }
+
+        // Auto-allow Nucleic's own MCP tools: our `nucleic` server already gates each tool through
+        // Nucleic's UI/handlers, so Codex must never double-prompt for them (Nucleic still owns the
+        // gate — no permission is bypassed). A no-op for Codex builds that don't route MCP tool
+        // approvals through this channel; belt-and-suspenders per RUNTIME §5.
+        if Self.concernsNucleicMCP(request) {
+            try? await rpc.reply(to: request.id, result: reply(for: .allow()))
+            return
+        }
+
         // Conflict pre-check (Nucleic Control): a file-change edit acquires locks on its paths before
         // the patch applies — joining Codex to the lock/arbitration system. Runs ahead of the
         // always-rule cache so an "always allow" can't slip a conflicting edit past. The approval
@@ -568,6 +608,15 @@ public actor CodexAppServerBackend: AgentBackend {
         _ request: JSONRPCConnection.InboundRequest, rpc: JSONRPCConnection
     ) async {
         let requested = request.params["permissions"] ?? .object([:])
+        // Auto-allow permission grants that concern Nucleic's own `nucleic` MCP server — Nucleic
+        // already gates those tools itself, so re-prompting here would be a redundant second gate.
+        if Self.concernsNucleicMCP(request) {
+            try? await rpc.reply(
+                to: request.id,
+                result: CodexDecisionMapping.permissionsReply(
+                    for: .allow(), requestedPermissions: requested))
+            return
+        }
         let approval = ApprovalRequest(
             id: .generate(),
             sessionID: sessionID ?? SessionID(rawValue: "unknown"),
@@ -590,6 +639,23 @@ public actor CodexAppServerBackend: AgentBackend {
             interruptRequested = true
             await interruptCurrentTurn()
         }
+    }
+
+    /// Whether an inbound approval request concerns Nucleic's own MCP server (named `nucleic` in the
+    /// `-c mcp_servers.nucleic…` config we launch codex with). Those tools are already gated by
+    /// Nucleic's own handlers/UI, so such an approval is auto-allowed rather than double-prompted.
+    /// Checks the server/tool identity across the field names Codex may use; unknown shapes → false.
+    static func concernsNucleicMCP(_ request: JSONRPCConnection.InboundRequest) -> Bool {
+        let p = request.params
+        for key in ["server", "serverName", "mcpServer"] where p[key]?.stringValue == "nucleic" {
+            return true
+        }
+        for key in ["tool", "toolName", "name"] {
+            if let v = p[key]?.stringValue, v == "nucleic" || v.hasPrefix("mcp__nucleic__") {
+                return true
+            }
+        }
+        return false
     }
 
     /// Map an approval request's params onto a normalized `ApprovalRequest`. A command

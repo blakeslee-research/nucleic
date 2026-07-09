@@ -556,6 +556,22 @@ if [ -d "$USER_APPS_DIR" ]; then
   shopt -u nullglob
 fi
 
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# ── Phase 7¾: common packages (operator-selected) → install ─────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# When the operator opts into any "Common packages" in Settings, the host stages a generated
+# `install-packages.sh` (from Sources/NucleicCore/MacVM/MacVMPackage.swift) into the provisioning
+# share; each package fetches + installs itself into the guest (e.g. the latest Google Chrome, over
+# the guest's NAT network — provisioning has network up by this point). Best effort + idempotent: no
+# staged installer (a hands-on run, or nothing selected) just skips this. Runs as `agent` (admin, so
+# /Applications is writable) — the same script the after-the-fact vsock path runs into a live guest.
+PKG_INSTALLER="$PROVISION_SHARE/install-packages.sh"
+[ -f "$PKG_INSTALLER" ] || PKG_INSTALLER="$(cd "$(dirname "$0")" && pwd)/install-packages.sh"
+if [ -f "$PKG_INSTALLER" ]; then
+  echo "▸ Installing operator-selected common packages …"
+  /bin/bash "$PKG_INSTALLER" || echo "  ⚠ common-package install reported errors (continuing)." >&2
+fi
+
 echo ""
 echo "────────────────────────────────────────────────────────────────────────────────────────────────"
 echo "✓ Provisioning complete. This guest is now Nucleic's golden base."

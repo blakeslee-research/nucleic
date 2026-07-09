@@ -1734,6 +1734,9 @@ struct ApprovalBar: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
     let request: ApprovalRequest
+    /// When set, the request belongs to a specific (off-screen) session — the ephemeral popup
+    /// window — so answers route there rather than to the single open session. nil = open session.
+    var sessionID: SessionID? = nil
 
     /// The on-device model's cross-check of a host_exec reason against its command, filled in
     /// asynchronously by the `.task` below. Nil while the check is in flight (the card shows
@@ -1979,7 +1982,11 @@ struct ApprovalBar: View {
 
     private func respond(_ decision: Decision) {
         let id = request.id
-        Task { await store.respondToOpenApproval(id, decision) }
+        if let sessionID {
+            Task { await store.respondToApproval(id, decision, inSession: sessionID) }
+        } else {
+            Task { await store.respondToOpenApproval(id, decision) }
+        }
     }
 }
 
@@ -2034,6 +2041,8 @@ struct AskUserQuestionBar: View {
     @Environment(\.appPalette) private var palette
     let request: ApprovalRequest
     let questions: [AskUserQuestion.Question]
+    /// See `ApprovalBar.sessionID` — routes answers to the ephemeral popup's session. nil = open.
+    var sessionID: SessionID? = nil
 
     /// Selected option labels per question text.
     @State private var selected: [String: Set<String>] = [:]
@@ -2201,7 +2210,11 @@ struct AskUserQuestionBar: View {
 
     private func respond(_ decision: Decision) {
         let id = request.id
-        Task { await store.respondToOpenApproval(id, decision) }
+        if let sessionID {
+            Task { await store.respondToApproval(id, decision, inSession: sessionID) }
+        } else {
+            Task { await store.respondToOpenApproval(id, decision) }
+        }
     }
 }
 

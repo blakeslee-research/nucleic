@@ -202,8 +202,9 @@ export interface ApnsResult {
 }
 
 /** Per-request APNs header overrides. `collapseId` sets `apns-collapse-id` (coalesce/recall);
- * `priority` overrides the default `10` — a `background` clear must ride `5`, which Apple requires
- * for `content-available`-only pushes (a `10` is rejected). */
+ * `priority` overrides the default `10` — a `background` clear must ride `5` (Apple requires it for
+ * `content-available`-only pushes; a `10` is rejected), and a routine `liveactivity` update rides
+ * `5` so it stays off the ActivityKit budget (see `sendLiveActivityApns`). */
 interface PostOptions {
   collapseId?: string;
   priority?: string;
@@ -291,13 +292,26 @@ export async function sendApnsAdopt(
 }
 
 /** Send to a Live Activity's per-activity push token (a different topic + push type than an
- * alert, per Apple's ActivityKit push contract). */
+ * alert, per Apple's ActivityKit push contract).
+ *
+ * `priority` is the crux of push-to-start reliability. Apple meters ActivityKit pushes against a
+ * per-app **budget** that *shrinks the longer the app is backgrounded*; a `10` (high-priority) push
+ * counts against it, a `5` (low-priority) push does not, and Apple's guidance is to **mix 5 and 10**
+ * so routine traffic can't starve the budget. Sending *every* Live Activity push at `10` (the old
+ * behavior) let a busy session's frequent content-state updates drain the budget while the phone was
+ * away — so a later push-to-**start** got throttled/dropped, which is exactly "the glance won't
+ * start after the app's been backgrounded a while" (ordinary alert pushes aren't budgeted, so they
+ * kept working). Callers now ride `5` for a routine (silent) update and reserve `10` for the pushes
+ * that must land promptly: the start, the end, and an alerting "needs you" update. */
 export async function sendLiveActivityApns(
   cfg: ApnsConfig,
   activityPushToken: string,
   payload: Record<string, unknown>,
+  priority = "10",
   now = Date.now(),
   fetchImpl: typeof fetch = fetch,
 ): Promise<ApnsResult> {
-  return postApns(cfg, activityPushToken, payload, "liveactivity", `${cfg.topic}.push-type.liveactivity`, now, fetchImpl);
+  return postApns(cfg, activityPushToken, payload, "liveactivity", `${cfg.topic}.push-type.liveactivity`, now, fetchImpl, {
+    priority,
+  });
 }

@@ -189,6 +189,89 @@ struct AppStoreTests {
                 .appendingPathComponent(".nucleic/worktrees/make-a-file/made.txt")))
     }
 
+    // MARK: - Ephemeral (out-of-project / Scratch) chats
+
+    @Test func ephemeralChatUsesReservedProjectAndScratchDir() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        // A real project exists, to prove the ephemeral chat doesn't attach to it.
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+
+        let id = try #require(await store.startEphemeralChat(message: "hello scratch"))
+
+        // Carries the reserved project id, and is excluded from every project-facing surface.
+        let summary = try #require(store.summaries.first { $0.id == id })
+        #expect(summary.projectID == AppStore.ephemeralProjectID)
+        #expect(!store.projects.contains { $0.id == AppStore.ephemeralProjectID })
+        #expect(!store.sidebarProjects.contains { $0.id == AppStore.ephemeralProjectID })
+        #expect(store.summaries(for: projectID).isEmpty)
+
+        // Local-only: never surfaced to phones/peers.
+        let wire = await store.sessionSummaries()
+        #expect(!wire.contains { $0.sessionID == id })
+
+        // Runs in a per-session, git-init'd scratch dir under <support>/scratch — no worktree/ship.
+        let snap = try #require(await store.liveSnapshot(id))
+        let scratchDir = EphemeralScratch.dir(base: store.ephemeralScratchBase, session: id).path
+        #expect(snap.session.worktreePath == scratchDir)
+        #expect(snap.session.autoShip == false)
+        #expect(snap.session.baseSHA == nil)  // no worktree ⇒ no fork point
+        #expect(FileManager.default.fileExists(atPath: scratchDir))
+        #expect(FileManager.default.fileExists(
+            atPath: (scratchDir as NSString).appendingPathComponent(".git")))
+    }
+
+    @Test func concurrentEphemeralChatsGetDistinctScratchDirs() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let a = try #require(await store.startEphemeralChat(message: "one"))
+        let b = try #require(await store.startEphemeralChat(message: "two"))
+        #expect(a != b)
+        let dirA = EphemeralScratch.dir(base: store.ephemeralScratchBase, session: a).path
+        let dirB = EphemeralScratch.dir(base: store.ephemeralScratchBase, session: b).path
+        #expect(dirA != dirB)
+        #expect(FileManager.default.fileExists(atPath: dirA))
+        #expect(FileManager.default.fileExists(atPath: dirB))
+    }
+
+    @Test func trulyEphemeralChatDiscardedOnWindowClose() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let id = try #require(await store.startEphemeralChat(message: "throwaway"))
+        let scratchDir = EphemeralScratch.dir(base: store.ephemeralScratchBase, session: id).path
+        #expect(FileManager.default.fileExists(atPath: scratchDir))
+
+        // Mark truly ephemeral, then close its window → session, transcript, and scratch dir gone.
+        store.setEphemeralPersistence(id, saved: false)
+        await store.handleEphemeralWindowClosed(id)
+
+        #expect(!store.summaries.contains { $0.id == id })
+        #expect(await store.liveSnapshot(id) == nil)
+        #expect(!FileManager.default.fileExists(atPath: scratchDir))
+    }
+
+    @Test func savedEphemeralChatKeptOnWindowClose() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let id = try #require(await store.startEphemeralChat(message: "keep me"))
+        let scratchDir = EphemeralScratch.dir(base: store.ephemeralScratchBase, session: id).path
+
+        // Saved (the default) → closing the window keeps everything.
+        #expect(store.isEphemeralSaved(id))
+        await store.handleEphemeralWindowClosed(id)
+
+        #expect(store.summaries.contains { $0.id == id })
+        #expect(FileManager.default.fileExists(atPath: scratchDir))
+    }
+
     // MARK: - nvrsion (NVRSION) — shared-trunk mode, end to end
 
     /// Turn a control project into an nvrsion project and return the refreshed `Project`.

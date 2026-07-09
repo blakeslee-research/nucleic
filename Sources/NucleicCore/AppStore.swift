@@ -314,6 +314,9 @@ public final class AppStore: ConflictArbiter {
     /// Whether the floating composer, when its chat starts, should leave the user on their
     /// current view (⌘N, background) rather than jumping to the new session (⌘⇧N, reveal).
     public var newChatComposerStartsInBackground: Bool = false
+    /// Whether the floating composer should open straight into ephemeral (Scratch) chat mode,
+    /// set by the "New Scratch Chat" command. Reset each time the composer is presented.
+    public var newChatComposerStartsEphemeral: Bool = false
     /// Project to pre-select in the quick-add sheet (set when capturing from a
     /// project page; nil for a global Cmd-T capture).
     public var quickTodoProjectID: ProjectID?
@@ -626,6 +629,7 @@ public final class AppStore: ConflictArbiter {
     /// Defaults applied to newly-created chats (set by the app from Settings).
     public var defaultModel: String?
     public var defaultEffort: String?
+    public var defaultOrchestraWorkerModel: String?
     public var defaultAuto: Bool = false
     public var defaultAutoShip: Bool = false
 
@@ -684,6 +688,38 @@ public final class AppStore: ConflictArbiter {
     private var controllers: [SessionID: SessionController] = [:]
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
+
+    // MARK: - Ephemeral (out-of-project) chats
+
+    /// Reserved id for the single hidden pseudo-project that owns every ephemeral, out-of-project
+    /// chat. It has no DB row and never enters `projects`/`projectsByID`, so it can't leak into the
+    /// sidebar, project pickers, the dashboard, or peer/iOS sync — its sessions live only in the
+    /// popup Scratch window. Chats under it run the full agent (tools and all) in a disposable
+    /// per-session scratch dir instead of a project worktree; there's no branch, worktree, or ship.
+    public static let ephemeralProjectID = ProjectID(rawValue: "nucleic.ephemeral")
+
+    /// Base directory for per-session ephemeral scratch workspaces: `<support>/scratch` (a sibling
+    /// of the owned `sessions/` transcript tree). Each ephemeral chat gets its own git-init'd
+    /// subdirectory `<base>/<sessionID>` so concurrent scratch chats never collide.
+    var ephemeralScratchBase: URL {
+        transcriptsDir.deletingLastPathComponent().appendingPathComponent("scratch", isDirectory: true)
+    }
+
+    /// The in-memory record backing ephemeral chats. Never persisted and never added to
+    /// `projects`/`projectsByID`; `resolvedProject(_:)` is the only way to reach it. Non-control, so
+    /// its sessions run on the host with full tools and never gain autoship/orchestra.
+    var ephemeralProject: Project {
+        Project(
+            id: Self.ephemeralProjectID, name: "Scratch", rootPath: ephemeralScratchBase.path,
+            defaultBranch: GitRef("main"), defaultBackend: .claudeCode)
+    }
+
+    /// Ephemeral sessions the user has marked "Saved" (kept, project-less) rather than truly
+    /// ephemeral (discarded with their scratch dir when their window closes). Seeded at creation
+    /// from the `savedByDefault` setting; flipped by the in-window Ephemeral/Saved switch. Saved
+    /// chats already persist in the DB under the reserved id, so this set only governs the
+    /// discard-on-close decision — a truly-ephemeral chat is absent from it.
+    private var ephemeralPersistedSessions: Set<SessionID> = []
 
     /// On-disk cache of transcripts synced from other devices (full-transcript mesh sync), a
     /// sibling of the owned `sessions/` tree. Lets this Mac serve and instantly open a peer's
@@ -1245,7 +1281,9 @@ public final class AppStore: ConflictArbiter {
 
         var failed: [SessionID] = []  // transcript gone → can't reconstruct → drop from sidebar
         for var session in pending {
-            guard let project = projectsByID[session.projectID] else { continue }
+            // `resolvedProject` (not `projectsByID`) so a saved ephemeral chat, whose reserved
+            // project has no DB row, still reconstructs its controller on launch.
+            guard let project = resolvedProject(session.projectID) else { continue }
             let prep = prepared[session.id]
             let events = prep?.events ?? []
             var changed = normalized.contains(session.id)
@@ -1262,6 +1300,10 @@ public final class AppStore: ConflictArbiter {
             else { failed.append(session.id); continue }  // transcript gone (reconcile cleans up)
             controllers[session.id] = controller
             namedSessions.insert(session.id)  // already named; don't rename on resume
+            // An ephemeral chat still in the DB at launch survived a prior run — a truly-ephemeral
+            // one is discarded (row deleted) on window close, so its presence here means "Saved".
+            // Seed the Saved set so its scratch dir is kept and its window reads "Saved".
+            if isEphemeral(session) { ephemeralPersistedSessions.insert(session.id) }
             observe(controller, session.id)
             // Re-publish only when Phase 1's summary is now stale (normalized/backfilled),
             // and persist the normalized row then too.
@@ -1792,6 +1834,58 @@ public final class AppStore: ConflictArbiter {
                 + "\(n == 1 ? "it" : "them")."
         } catch {
             return "Couldn't add apps to the base image: \(error)"
+        }
+    }
+
+    /// Install the currently-selected "Common packages" (``MacVMSettings/selectedPackageIDs``) into
+    /// every running per-session macOS VM over vsock, so live clones get them without a base rebuild.
+    /// Returns a short, human-readable summary for the settings panel. Never throws — a VM that fails is
+    /// folded into the summary.
+    public func pushSelectedPackagesToRunningMacVMs() async -> String {
+        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        let ids = MacVMSettings.selectedPackageIDs
+        guard !ids.isEmpty else { return "No common packages are selected to install." }
+        let running = await macVMManager.runningVMs()
+        guard !running.isEmpty else { return "No macOS VMs are running to install into." }
+
+        var succeeded = 0
+        var failures: [String] = []
+        for vm in running {
+            do {
+                let installed = try await macVMManager.installPackages(name: vm.name, packageIDs: ids)
+                if !installed.isEmpty { succeeded += 1 }
+            } catch {
+                failures.append("\(vm.name): \(error)")
+            }
+        }
+
+        let pkgWord = ids.count == 1 ? "package" : "packages"
+        let vmWord = running.count == 1 ? "VM" : "VMs"
+        if failures.isEmpty {
+            return "Installed \(ids.count) \(pkgWord) into \(succeeded) running \(vmWord)."
+        }
+        let failLine = failures.joined(separator: "; ")
+        if succeeded == 0 {
+            return "Couldn't install into any running \(vmWord): \(failLine)"
+        }
+        return "Installed into \(succeeded) of \(running.count) \(vmWord); \(failures.count) failed: \(failLine)"
+    }
+
+    /// Install the currently-selected "Common packages" into the golden base image without a full
+    /// rebuild (the engine boots the base briefly, installs them, and powers it off), so every future
+    /// session clone includes them. Returns a short, human-readable summary; never throws.
+    public func addSelectedPackagesToMacVMBase() async -> String {
+        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        let ids = MacVMSettings.selectedPackageIDs
+        guard !ids.isEmpty else { return "No common packages are selected to add." }
+        do {
+            let installed = try await macVMManager.installPackagesIntoBase(packageIDs: ids)
+            let n = installed.count
+            guard n > 0 else { return "No packages were installed (none of the selection succeeded)." }
+            return "Added \(n) package\(n == 1 ? "" : "s") to the base image. New VMs will include "
+                + "\(n == 1 ? "it" : "them")."
+        } catch {
+            return "Couldn't add packages to the base image: \(error)"
         }
     }
 
@@ -2352,7 +2446,22 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    public func project(_ id: ProjectID) -> Project? { projectsByID[id] }
+    public func project(_ id: ProjectID) -> Project? { resolvedProject(id) }
+
+    /// Resolve a project id to its record, including the hidden ephemeral pseudo-project (which
+    /// lives only in memory, never in `projectsByID`). Every path that must reconstruct or theme a
+    /// session's project — controller rebuild on load, title/palette lookups, transcript export —
+    /// goes through here so an ephemeral session resolves without leaking the reserved project into
+    /// the sidebar/pickers (which map `projects`, not this).
+    func resolvedProject(_ id: ProjectID) -> Project? {
+        id == Self.ephemeralProjectID ? ephemeralProject : projectsByID[id]
+    }
+
+    /// Whether a session is an ephemeral, out-of-project (Scratch) chat.
+    func isEphemeral(_ session: Session) -> Bool { session.projectID == Self.ephemeralProjectID }
+    func isEphemeral(_ summary: SessionSummary) -> Bool {
+        summary.projectID == Self.ephemeralProjectID
+    }
 
     /// Whether Orchestra is *actually in effect* for `summary`: selected AND its project is under
     /// Nucleic Control — the same gate the host applies in `SessionController.orchestraActive`. The
@@ -2402,6 +2511,118 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    // MARK: - Ephemeral chat lifecycle
+
+    /// Start an ephemeral, out-of-project (Scratch) chat: the full agent runs with its tools in a
+    /// disposable per-session scratch dir under the reserved pseudo-project — no worktree, branch,
+    /// or ship, and never broadcast to peers/iOS. Returns the new session id (the caller opens it
+    /// in the popup Scratch window); does NOT touch `openSessionID` since the reserved project isn't
+    /// in the sidebar and the main window can't render it.
+    @discardableResult
+    public func startEphemeralChat(
+        message: String, model: String? = nil, effort: String? = nil, auto: Bool? = nil
+    ) async -> SessionID? {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            return try await createSession(
+                in: ephemeralProject, title: RandomName.generate(), prompt: text,
+                model: model, effort: effort, useWorktree: false, auto: auto, autoShip: false,
+                ephemeral: true)
+        } catch {
+            lastError = "New scratch chat failed: \(error)"
+            return nil
+        }
+    }
+
+    /// All ephemeral chats, newest first — the source for the popup window's Scratch-chats list.
+    /// (They're deliberately absent from the main sidebar, which lists per visible project.)
+    public var ephemeralSummaries: [SessionSummary] {
+        summaries.filter { $0.projectID == Self.ephemeralProjectID }
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Whether an ephemeral chat is marked "Saved" (kept) rather than truly ephemeral.
+    public func isEphemeralSaved(_ id: SessionID) -> Bool { ephemeralPersistedSessions.contains(id) }
+
+    /// Flip an ephemeral chat between Saved (kept, project-less) and truly ephemeral (discarded on
+    /// window close). Driven by the in-window Ephemeral/Saved switch.
+    public func setEphemeralPersistence(_ id: SessionID, saved: Bool) {
+        if saved { ephemeralPersistedSessions.insert(id) }
+        else { ephemeralPersistedSessions.remove(id) }
+    }
+
+    /// Called when an ephemeral chat's window closes: a truly-ephemeral chat (not in the Saved set)
+    /// is discarded outright — session record, transcript, and scratch dir all removed. A Saved
+    /// chat is left intact so it can be reopened from the Scratch-chats list.
+    public func handleEphemeralWindowClosed(_ id: SessionID) async {
+        guard !ephemeralPersistedSessions.contains(id) else { return }
+        await deleteEphemeralSession(id)
+    }
+
+    /// Tear down an ephemeral chat and reclaim its scratch dir. Reuses the standard `deleteSession`
+    /// teardown (controller discard is a no-op for a worktree-less session), then removes the
+    /// per-session scratch directory. Never broadcasts — ephemeral chats were never shared.
+    public func deleteEphemeralSession(_ id: SessionID) async {
+        ephemeralPersistedSessions.remove(id)
+        await deleteSession(id)
+        EphemeralScratch.remove(base: ephemeralScratchBase, session: id)
+        // deleteSession removes the DB row but leaves the transcript on disk; a discarded scratch
+        // chat leaves nothing behind, so drop its transcript directory too.
+        try? FileManager.default.removeItem(
+            at: transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true))
+    }
+
+    // MARK: - Session-scoped drivers (for the ephemeral popup window)
+    //
+    // The main window renders exactly one session through the single `openSession*` slot. The
+    // Scratch popup window hosts a session *off* that slot, so it drives its controller directly by
+    // id through these helpers instead of going through `openSessionID`. They're generic by id but
+    // exist for the popup — a project chat is always driven through the open-session path.
+
+    /// The current session record + pending approvals for a live session, or nil if it has no
+    /// controller (e.g. already discarded).
+    public func liveSnapshot(_ id: SessionID) async -> SessionController.Snapshot? {
+        await controllers[id]?.snapshot
+    }
+
+    /// The full transcript so far for a live session — the popup's initial seed before it starts
+    /// streaming new events via `subscribeLive`.
+    public func liveTranscript(_ id: SessionID) async -> [AgentEvent] {
+        await controllers[id]?.transcriptSoFar() ?? []
+    }
+
+    /// A live event stream for a session, for the popup to follow output as it arrives. nil if the
+    /// session has no controller.
+    public func subscribeLive(_ id: SessionID) async -> AsyncStream<AgentEvent>? {
+        await controllers[id]?.subscribe()
+    }
+
+    /// Send a message to a specific (not-necessarily-open) session — the popup composer's send.
+    public func sendToSession(_ id: SessionID, _ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let controller = controllers[id] else { return }
+        do {
+            try await controller.sendInput(AgentInput(text: trimmed), display: QueuedMessage(text: text))
+            maybeNameSession(id, firstMessage: trimmed)
+        } catch {
+            lastError = "Send failed: \(error)"
+        }
+    }
+
+    /// Answer an approval in a specific session — the popup's approval bar.
+    public func respondToApproval(
+        _ approvalID: ApprovalID, _ decision: Decision, inSession id: SessionID
+    ) async {
+        guard let controller = controllers[id] else { return }
+        do { try await controller.respondToApproval(approvalID, decision, by: localResponderID) }
+        catch { lastError = "Approval failed: \(error)" }
+    }
+
+    /// Interrupt the running turn of a specific session — the popup's Stop button.
+    public func interruptSession(_ id: SessionID) async {
+        await controllers[id]?.interrupt()
+    }
+
     /// Local branches in a project's repo, for the new-chat base-branch selector.
     /// Falls back to the project's default branch on any error.
     public func branches(in project: Project) async -> [String] {
@@ -2435,11 +2656,16 @@ public final class AppStore: ConflictArbiter {
     /// The project the user is currently working in — the open chat's project, or
     /// the open project page — else nil on the home dashboard.
     public var contextProjectID: ProjectID? {
+        let resolved: ProjectID?
         if let sessionID = openSessionID {
-            return openSession?.projectID
+            resolved = openSession?.projectID
                 ?? summaries.first(where: { $0.id == sessionID })?.projectID
+        } else {
+            resolved = openProjectID
         }
-        return openProjectID
+        // The reserved ephemeral project is not a real, taggable project — treat it as unfiled so a
+        // quick to-do captured from an (unlikely) open scratch chat isn't tagged to it.
+        return resolved == Self.ephemeralProjectID ? nil : resolved
     }
 
     /// Open the quick-add sheet seeded with the project the user is currently in
@@ -2457,8 +2683,9 @@ public final class AppStore: ConflictArbiter {
     /// Open the floating new-chat composer over the window — the home chat bar as a quick-launch
     /// panel, reachable from anywhere (a session, a project page, or home). `background` (⌘N)
     /// starts the chat without navigating to it; the default (⌘⇧N) jumps to the new session.
-    public func presentNewChatComposer(background: Bool = false) {
+    public func presentNewChatComposer(background: Bool = false, ephemeral: Bool = false) {
         newChatComposerStartsInBackground = background
+        newChatComposerStartsEphemeral = ephemeral
         newChatComposerPresented = true
     }
 
@@ -3860,11 +4087,23 @@ public final class AppStore: ConflictArbiter {
         } else {
             observed = nil
         }
-        guard let op = observed else { return }
         guard let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
-        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return }
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled else { return }
 
+        // Structured-edit backstop (NVRSION): a raw shell command may have mutated worktree files
+        // without emitting a `fileChange` (e.g. `sed -i`, `echo > file` that slipped past the deny
+        // in exec/full-auto mode). Capture that residue into the trunk so nothing an agent changed
+        // is left untracked. Runs for unclassified commands (unknown effect) and known-mutating
+        // ones; known read-only commands and git/gh (owned by their own interceptors) are skipped.
+        if isNvrsionSession(session, in: project), let trunkPath = session.worktreePath,
+            observed?.isMutating != false, !Self.isVCSCommand(call)
+        {
+            await captureCommandResidue(
+                sessionID: sessionID, controller: controller, session: session, trunkPath: trunkPath)
+        }
+
+        guard let op = observed else { return }
         let preview = Self.outputPreview(stdout: call.stdout, stderr: call.stderr)
         let event = CommandInterceptorEvent(
             sessionID: sessionID, sessionTitle: session.title, command: op.command,
@@ -3877,6 +4116,43 @@ public final class AppStore: ConflictArbiter {
         }
         commandLog.notice(
             "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(op.label, privacy: .public)")
+    }
+
+    /// Land any untracked worktree residue a shell command left behind, attributed to this session
+    /// but never sweeping up a file another session currently holds a lock on (the trunk is one
+    /// shared working tree). Surfaces a transcript note and arms auto-integration when it commits.
+    private func captureCommandResidue(
+        sessionID: SessionID, controller: SessionController, session: Session, trunkPath: String
+    ) async {
+        let ownedByOthers = Set(
+            await lockManager.rawState().holds
+                .filter { $0.session != sessionID }
+                .map(\.path))
+        let landed = await nvrsionTrunk.landResidue(
+            trunkPath: trunkPath, session: sessionID, excluding: ownedByOthers,
+            message: "nvrsion: captured shell edit")
+        guard !landed.isEmpty else { return }
+        nvrsionPendingByID[session.projectID] = true
+        for rel in landed { nvrsionTurnLanded[sessionID, default: []].insert(rel) }
+        reconsiderNvrsionAutoIntegration(session.projectID)
+        let list = landed.count <= 3
+            ? landed.joined(separator: ", ")
+            : "\(landed.prefix(3).joined(separator: ", ")) +\(landed.count - 3) more"
+        await controller.note(
+            "\(NoteEvent.nvrsionPrefix) captured untracked shell edit: \(list)",
+            icon: "checkmark.circle")
+    }
+
+    /// Whether a reported command is a git/gh invocation — those mutate files as a side effect of
+    /// version-control ops that the dedicated git/gh interceptors already track, so residue capture
+    /// skips them to avoid re-committing (e.g.) a `git checkout`'s working-tree changes.
+    private static func isVCSCommand(_ call: MCPApprovalServer.CommandReportCall) -> Bool {
+        let head =
+            call.argv.first
+            ?? call.commandLine?.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init)
+            ?? ""
+        let name = (head as NSString).lastPathComponent
+        return name == "git" || name == "gh"
     }
 
     /// A single-line, length-capped preview of a command's captured output for the feed's
@@ -4114,6 +4390,15 @@ public final class AppStore: ConflictArbiter {
                 refreshMacVMUsageInBackground(name: entry.name)
             }
             vms.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            // The transient base-image VM booted to inject user apps (Settings → Import) is
+            // system-managed — not in the per-session `live` registry — so surface it as its own row
+            // (no Observe/Stop, with a live activity note) after the session guests, so the user sees
+            // the base is running while apps install.
+            if let m = await macVMManager.baseMaintenanceVM() {
+                vms.append(ControlVMEntry(
+                    sessionID: nil, name: m.name, title: "Base image", os: m.os,
+                    booting: m.booting, usage: nil, detail: m.activity, stoppable: false))
+            }
         }
 
         return ControlSnapshot(
@@ -4480,7 +4765,7 @@ public final class AppStore: ConflictArbiter {
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
-        autoShip: Bool? = nil, attachments: [PendingAttachment] = []
+        autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         let resolvedModel = model ?? defaultModel
@@ -4499,13 +4784,19 @@ public final class AppStore: ConflictArbiter {
                 trunkBranch: nvrsion.trunkBranch, base: project.defaultBranch.value)
         }
 
+        // An ephemeral, out-of-project chat runs in its own disposable, git-init'd scratch dir
+        // (`<support>/scratch/<sessionID>`) — never a project worktree. No branch, no ship.
+        let ephemeralScratchPath: String? = ephemeral
+            ? try await EphemeralScratch.create(base: ephemeralScratchBase, session: sessionID)
+            : nil
+
         // With a worktree (the default), the chat runs on its own isolated branch.
         // Without one, it runs directly in the project's main checkout on the chosen
         // branch — no isolation, so merges/discards have nothing to remove.
-        let worktree: Worktree? = (useWorktree && nvrsionTrunkPath == nil)
+        let worktree: Worktree? = (useWorktree && nvrsionTrunkPath == nil && !ephemeral)
             ? try await worktrees.create(for: sessionID, in: project, base: resolvedBase, slug: title)
             : nil
-        let worktreePath = nvrsionTrunkPath ?? worktree?.path ?? project.rootPath
+        let worktreePath = ephemeralScratchPath ?? nvrsionTrunkPath ?? worktree?.path ?? project.rootPath
 
         let transcriptURL = transcriptsDir
             .appendingPathComponent(sessionID.rawValue)
@@ -4533,8 +4824,9 @@ public final class AppStore: ConflictArbiter {
         // Lock-domain wiring (LOCKING §3.2): the base we fork from is the release target
         // (`parentRef`). If that base is another live session's branch this is a nested child —
         // inherit that session's `rootRef` (the tree's top-level branch) and link to it; else
-        // this base *is* the root of a new tree.
-        let parentSession = await liveSession(whoseBranchIs: resolvedBase.value)
+        // this base *is* the root of a new tree. Ephemeral chats never nest: they all sit on their
+        // own scratch `main`, so skip the scan (it would otherwise match a sibling scratch chat).
+        let parentSession = ephemeral ? nil : await liveSession(whoseBranchIs: resolvedBase.value)
         // nvrsion sessions all live on the shared trunk branch (their lock domain, NVRSION §10);
         // they have no fork point (`baseSHA`) and no nesting — the trunk is the one shared base.
         let nvrsionBranch = nvrsionTrunkPath != nil ? project.nvrsion?.trunkBranch : nil
@@ -4551,19 +4843,33 @@ public final class AppStore: ConflictArbiter {
             autoShip: resolvedAutoShip,
             createdAt: now(), updatedAt: now())
 
+        let subagentSpawner: OrchestraSubagentSpawner = { [weak self] request in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available to spawn a worker.")
+            }
+            return await self.spawnOrchestraSubagent(request, parent: session, project: project)
+        }
         let controller = SessionController(
             session: session, backend: backendFactory(session), transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
-            metadataStore: database, conversational: true, now: now)
+            metadataStore: database, conversational: true,
+            orchestraSubagentSpawner: subagentSpawner, now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try? await database.saveSession(session)
         upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
-        // Push the new row to connected viewers (phones, peer Macs mirroring this sidebar).
-        // An *idle* creation (empty prompt — Cmd-N, or a peer's remote "New chat") emits no
-        // transcript event, so without this it stays invisible to them until the next
-        // reconnect or unrelated broadcast.
-        broadcast(.sessionUpdated(wireSummary(for: session)))
+        if ephemeral {
+            // Seed the per-session persistence choice from the app default; the in-window
+            // Ephemeral/Saved switch flips it later. Saved chats stay in the DB under the reserved
+            // id; truly-ephemeral ones (absent from the set) are discarded when their window closes.
+            if EphemeralChatPolicy.savedByDefault { ephemeralPersistedSessions.insert(sessionID) }
+        } else {
+            // Push the new row to connected viewers (phones, peer Macs mirroring this sidebar).
+            // An *idle* creation (empty prompt — Cmd-N, or a peer's remote "New chat") emits no
+            // transcript event, so without this it stays invisible to them until the next
+            // reconnect or unrelated broadcast. Ephemeral chats are local-only and never broadcast.
+            broadcast(.sessionUpdated(wireSummary(for: session)))
+        }
 
         observe(controller, sessionID)
         if !trimmedPrompt.isEmpty {
@@ -4571,6 +4877,57 @@ public final class AppStore: ConflictArbiter {
             maybeNameSession(sessionID, firstMessage: trimmedPrompt)
         }
         return sessionID
+    }
+
+
+    /// Spawn one Orchestra worker as a first-class Nucleic session and wait for its turn to finish.
+    /// The parent receives the worker's final assistant text, while the app retains the full child
+    /// lifecycle: sidebar row, transcript, approvals, sandbox/container command observation, and model.
+    private func spawnOrchestraSubagent(
+        _ request: OrchestraSubagentRequest, parent: Session, project: Project
+    ) async -> OrchestraSubagentResult {
+        let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else {
+            return .denied(message: "Worker prompt is required.")
+        }
+        let workerModel = defaultOrchestraWorkerModel ?? parent.model
+        let title = Self.orchestraWorkerTitle(for: request.task)
+        do {
+            let id = try await createSession(
+                in: project, title: title, prompt: prompt,
+                model: workerModel, effort: OrchestrationMode.resolvedOrchestraEffort,
+                useWorktree: !project.nvrsionActive, auto: true, autoShip: false)
+            guard let controller = controllers[id] else {
+                return .failed(
+                    sessionID: id, title: title, model: workerModel,
+                    message: "Worker session was created but its controller is unavailable.")
+            }
+            await controller.join()
+            let snapshot = await controller.snapshot
+            let events = await controller.transcriptSoFar()
+            let lastError = events.reversed().compactMap { event -> AgentError? in
+                if case .error(let error) = event.kind { return error }
+                return nil
+            }.first
+            if let lastError {
+                return .failed(
+                    sessionID: id, title: snapshot.session.title, model: snapshot.session.model,
+                    message: lastError.message)
+            }
+            let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .completed(
+                sessionID: id, title: snapshot.session.title, model: snapshot.session.model,
+                output: output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+        } catch {
+            return .failed(sessionID: nil, title: title, model: workerModel, message: "\(error)")
+        }
+    }
+
+    private static func orchestraWorkerTitle(for task: String) -> String {
+        let trimmed = task.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.isEmpty ? "Orchestra worker" : trimmed
+        let collapsed = base.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return collapsed.count <= 64 ? collapsed : String(collapsed.prefix(61)) + "..."
     }
 
     public func respondToOpenApproval(_ id: ApprovalID, _ decision: Decision) async {
@@ -5229,9 +5586,26 @@ public final class AppStore: ConflictArbiter {
         let stale = summaries.filter { summary in
             summary.isCompleted && !summary.archived && !summary.favorite
                 && summary.id != openSessionID && summary.updatedAt <= cutoff
+                // Ephemeral (Scratch) chats have their own discard-on-close lifecycle — never
+                // auto-archive them (they don't live in the sidebar this sweep tidies).
+                && summary.projectID != Self.ephemeralProjectID
         }
         for summary in stale {
             await setSessionArchived(summary.id, true)
+        }
+    }
+
+    /// Reclaim ephemeral scratch directories with no live session — orphans left by a crash or by a
+    /// truly-ephemeral chat whose window never got a clean close. Run at launch, after `loadSessions`
+    /// has reconstructed every persisted (Saved) ephemeral chat into a controller, so any scratch dir
+    /// not backed by a controller is genuinely dead. Best-effort; failures are retried next launch.
+    public func sweepOrphanedScratchDirs() {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: ephemeralScratchBase, includingPropertiesForKeys: nil) else { return }
+        let live = Set(controllers.keys.map(\.rawValue))
+        for dir in dirs where !live.contains(dir.lastPathComponent) {
+            try? fm.removeItem(at: dir)
         }
     }
 
@@ -7469,6 +7843,8 @@ extension AppStore: SyncHostBridge {
         var result: [WireSessionSummary] = []
         for (id, controller) in controllers where !transferringSessions.contains(id) {
             let snap = await controller.snapshot
+            // Ephemeral (Scratch) chats are local-only — never surface them to phones/peers.
+            if isEphemeral(snap.session) { continue }
             result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals))
         }
         // Moved-away sessions (mesh P5) have no controller but still ship as read-only "Moved to
@@ -7487,6 +7863,9 @@ extension AppStore: SyncHostBridge {
         // A session mid-transfer is inert here (mesh P5) — don't hand out a subscribable snapshot.
         guard !transferringSessions.contains(id), let controller = controllers[id] else { return nil }
         let snap = await controller.snapshot
+        // Ephemeral (Scratch) chats are local-only — a peer should never be able to subscribe to one
+        // (belt-and-suspenders: they're already absent from `sessionSummaries`, so undiscoverable).
+        guard !isEphemeral(snap.session) else { return nil }
         let all = await controller.transcriptSoFar()
         let events: [AgentEvent]
         if let sinceSeq {

@@ -110,6 +110,70 @@ import Testing
         #expect(script == "echo hi")
     }
 
+    // MARK: - Host-path re-creation
+
+    @Test func hostPathScriptMacSymlinksOriginalPathToShare() {
+        let script = MacVMEngine.hostPathRecreationScript(
+            os: .macOS,
+            mounts: [MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)])
+        let s = try! #require(script)
+        // Only creates the link when the path is absent or already a symlink — never clobbers a dir.
+        #expect(s.contains("if [ -L '/Users/me/proj' ] || [ ! -e '/Users/me/proj' ]; then"))
+        // Parent chain created with sudo, then the symlink → the automounted share.
+        #expect(s.contains("sudo mkdir -p '/Users/me'"))
+        #expect(s.contains("sudo ln -sfn '/Volumes/My Shared Files/workspace' '/Users/me/proj'"))
+        // macOS never bind-mounts.
+        #expect(!s.contains("mount --bind"))
+    }
+
+    @Test func hostPathScriptLinuxBindMountsWithSymlinkFallback() {
+        let script = MacVMEngine.hostPathRecreationScript(
+            os: .linux,
+            mounts: [MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)])
+        let s = try! #require(script)
+        // Mounts the session virtiofs at the share root first…
+        #expect(s.contains("mount -t virtiofs 'nucleicshare' '/mnt/nucleic'"))
+        // …then bind-mounts the share at the identical host path, symlinking if the bind can't be made.
+        #expect(s.contains("mkdir -p '/Users/me/proj'"))
+        #expect(s.contains("mount --bind '/mnt/nucleic/workspace' '/Users/me/proj'"))
+        #expect(s.contains("ln -sfn '/mnt/nucleic/workspace' '/Users/me/proj'"))
+        // Linux runs as root — no sudo needed.
+        #expect(!s.contains("sudo "))
+    }
+
+    @Test func hostPathScriptSkipsWhenHostEqualsGuestPath() {
+        // A mount whose host path already IS the guest share path would self-reference — nothing to do.
+        #expect(MacVMEngine.hostPathRecreationScript(
+            os: .macOS,
+            mounts: [MacVMSpec.Mount(
+                host: "/Volumes/My Shared Files/workspace", name: "workspace", readOnly: false)]) == nil)
+        #expect(MacVMEngine.hostPathRecreationScript(
+            os: .linux,
+            mounts: [MacVMSpec.Mount(
+                host: "/mnt/nucleic/workspace", name: "workspace", readOnly: false)]) == nil)
+    }
+
+    @Test func hostPathScriptRespectsOptOutAndEmptyMounts() {
+        #expect(MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: []) == nil)
+        #expect(MacVMEngine.hostPathRecreationScript(
+            os: .macOS,
+            mounts: [MacVMSpec.Mount(
+                host: "/Users/me/proj", name: "workspace", readOnly: false,
+                recreateHostPath: false)]) == nil)
+    }
+
+    @Test func hostPathScriptHandlesMultipleMounts() {
+        let script = MacVMEngine.hostPathRecreationScript(
+            os: .macOS,
+            mounts: [
+                MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false),
+                MacVMSpec.Mount(host: "/opt/data", name: "data", readOnly: true),
+            ])
+        let s = try! #require(script)
+        #expect(s.contains("'/Volumes/My Shared Files/workspace' '/Users/me/proj'"))
+        #expect(s.contains("'/Volumes/My Shared Files/data' '/opt/data'"))
+    }
+
     // MARK: - vsock exec framing (the SSH exec path was retired for the in-guest agent)
 
     @Test func execRequestLineCarriesOpAndCommand() throws {
@@ -445,6 +509,31 @@ import Testing
         #expect(MacVMEngine.launchAppCommand("Xcode").hasSuffix("/usr/bin/open -a 'Xcode'"))
     }
 
+    // MARK: - `open_browser` shortcut
+
+    @Test func knownBrowsersCoverChromeAndFirefox() {
+        let keys = Set(MacVMEngine.knownBrowsers.map(\.key))
+        #expect(keys.isSuperset(of: ["chrome", "firefox", "safari", "edge"]))
+        let chrome = MacVMEngine.knownBrowsers.first { $0.key == "chrome" }
+        #expect(chrome?.macApp == "Google Chrome")
+        #expect(chrome?.linuxBins.contains("google-chrome") == true)
+        // Safari is macOS-only, so it isn't offered on Linux (empty binary list).
+        #expect(MacVMEngine.knownBrowsers.first { $0.key == "safari" }?.linuxBins.isEmpty == true)
+    }
+
+    @Test func linuxLaunchBinaryCommandDropsToDesktopUserAndDetaches() {
+        let cmd = MacVMEngine.linuxLaunchBinaryCommand(candidates: ["firefox", "firefox-esr"])
+        // Tries each candidate on PATH, in order.
+        #expect(cmd.contains("for b in 'firefox' 'firefox-esr'; do"))
+        #expect(cmd.contains("command -v \"$b\""))
+        // Runs as the autologin desktop user (not the root the exec agent runs as), detached.
+        #expect(cmd.contains("runuser -u 'nucleic'"))
+        #expect(cmd.contains("setsid"))
+        // Carries the desktop session's Wayland/X/D-Bus environment.
+        #expect(cmd.contains("WAYLAND_DISPLAY=wayland-0"))
+        #expect(cmd.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"))
+    }
+
     // MARK: - Native in-guest agent (docs/MACOS_VM_NATIVE_AGENT.md)
 
     @Test func agentRequestLineIsOneJSONObjectPerLine() throws {
@@ -641,4 +730,54 @@ import Testing
         #expect(!MacVMEngine.linuxCacheName(for: url).hasSuffix(".ipsw"))
     }
     #endif
+
+    // MARK: - Common packages (MacVMPackage)
+
+    @Test func chromeCatalogEntryIsInstallableXcodeIsPlaceholder() {
+        // Chrome is a real, automatable install; Xcode is present but grayed-out scaffolding for now.
+        #expect(MacVMPackage.chrome.isInstallable)
+        #expect(MacVMPackage.chrome.installScript != nil)
+        #expect(MacVMPackage.xcode.available == false)
+        #expect(MacVMPackage.xcode.isInstallable == false)
+        #expect(MacVMPackage.xcode.unavailableNote != nil)  // the UI shows a "why" next to the row
+        #expect(MacVMPackage.named("chrome") == MacVMPackage.chrome)
+        #expect(MacVMPackage.named("nope") == nil)
+    }
+
+    @Test func installShellCoversOnlyInstallableIDsAndEmitsMarkers() throws {
+        // Unknown and unavailable ids are dropped; an all-unusable set yields nil so callers skip the
+        // guest round-trip entirely.
+        #expect(MacVMPackage.installShell(forIDs: []) == nil)
+        #expect(MacVMPackage.installShell(forIDs: ["xcode", "bogus"]) == nil)
+
+        let shell = try #require(MacVMPackage.installShell(forIDs: ["chrome", "xcode"]))
+        #expect(shell.contains("Google Chrome"))
+        #expect(shell.contains("googlechrome.dmg"))
+        // Each package runs in its own set -e subshell and prints the success marker with its id.
+        #expect(shell.contains("set -e"))
+        #expect(shell.contains("\(MacVMPackage.okMarker) chrome"))
+        // Xcode has no install script, so it must not appear as an install step.
+        #expect(!shell.contains("\(MacVMPackage.okMarker) xcode"))
+    }
+
+    @Test func installedIDsParsesOnlyMarkedPackages() {
+        let output = """
+        ▸ Installing Google Chrome …
+          ↓ downloading Google Chrome …
+          ✓ Google Chrome installed.
+        \(MacVMPackage.okMarker) chrome
+        """
+        #expect(MacVMPackage.installedIDs(fromOutput: output) == ["chrome"])
+        #expect(MacVMPackage.installedIDs(fromOutput: "nothing here").isEmpty)
+    }
+
+    @Test func selectedPackageIDsPersistAndFilterOutUnavailable() async throws {
+        let suite = UserDefaults(suiteName: "macvm-pkgs-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.selectedPackageIDs.isEmpty)
+            // A grayed-out (xcode) or unknown id can never be selected — only installable ids survive.
+            MacVMSettings.setSelectedPackageIDs(["chrome", "xcode", "bogus"])
+            #expect(MacVMSettings.selectedPackageIDs == ["chrome"])
+        }
+    }
 }

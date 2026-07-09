@@ -74,7 +74,8 @@ ship in `MacVMSettings`, so it builds with zero configuration — the latest LTS
    `provision-linux-guest.sh` once: `apt` installs a **GNOME Wayland session** (`gnome-shell` /
    Mutter + `gdm3` auto-login + GTK4 apps) so the surface has a live screen, turns the **AT-SPI
    accessibility bus on** system-wide (`toolkit-accessibility`, the semantic agent's precondition), and
-   installs the dev toolchain (build tools, git, node, python + the AT-SPI GI bindings). It writes
+   installs the dev toolchain (build tools, git, node, python + the AT-SPI GI bindings) plus **Firefox**
+   (the real `.deb` from Mozilla's APT repo, not the Ubuntu snap) as a reference browser. It writes
    `/var/lib/nucleic/provisioned`; the host waits on that over the agent, then powers off to seal the base.
 
 Session VMs are instant copy-on-write clones of the sealed base (`clonefile(2)` on the rootfs disk),
@@ -101,6 +102,22 @@ storageRoot/
   publishes them to GHCR as single-blob OCI artifacts (`nucleic-linux-agent`, `nucleic-a11y-agent`,
   `nucleic-linux-vm-kernel`) — the same distribution channel as `nucleic-kernel`/`nucleic-sandbox`.
   Commit the built binaries into `guest/<agent>/build/` (the path the base build reads).
+
+## File sharing + host-path re-creation
+
+The session's repo is a **virtiofs** share (tag `nucleicshare`). Unlike macOS there is no automount:
+the exec path mounts it on demand at `/mnt/nucleic`, and each share is a subdirectory
+`/mnt/nucleic/<name>` (the run's worktree is `workspace`, so the default workdir is
+`/mnt/nucleic/workspace`).
+
+Because that guest path differs from the host path, build artifacts that hardcode an absolute path
+(SwiftPM `.build`, `compile_commands.json`, `.o` debug maps, caches) would break. So once the agent is
+ready the engine re-creates each share's **original host path** inside the guest by **bind-mounting**
+the share there — a real directory backed by the same virtiofs inode, matching the container's
+identical-path model — falling back to a symlink if the bind can't be made
+(`MacVMEngine+HostPaths.swift`, `MacVMSpec.Mount.recreateHostPath`, default on). The step is
+idempotent and best-effort; a share that can't be reconstructed is logged and skipped. macOS uses a
+symlink instead — see [MACOS_VM.md §6.1](MACOS_VM.md).
 
 ## Lifecycle control — `linux_vm_control`
 

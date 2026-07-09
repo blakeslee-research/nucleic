@@ -77,7 +77,15 @@ extension MacVMEngine {
         }
 
         baseAppInstalling = true
-        defer { baseAppInstalling = false }
+        // Publish the base as a running, system-managed VM so the Control panel's Virtual Machines
+        // section shows it (with a live activity note) alongside the per-session guests while apps
+        // install — the user's indication that the base is booted and working.
+        baseMaintenance = MacVMMaintenanceInfo(
+            name: "base-app-install", os: .macOS, activity: "Starting…", booting: true)
+        defer {
+            baseAppInstalling = false
+            baseMaintenance = nil
+        }
 
         let config = try Self.makeConfiguration(
             bundle: base, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
@@ -90,11 +98,27 @@ extension MacVMEngine {
         }
         do {
             try await awaitAgentReady(onInstance: instance)
-            let installed = try await installApps(onInstance: instance, label: "base", appPaths: apps)
+            baseMaintenance = MacVMMaintenanceInfo(
+                name: "base-app-install", os: .macOS, activity: "Installing apps…", booting: false)
+            // Bound the vsock copy so a wedged guest can't hang the whole operation — and leave the
+            // base VM booted — forever. The copy's own stdin pump is already capped at 30 min; this
+            // outer deadline also covers the wait for the guest's `exit` frame, so a guest that stops
+            // responding after the pump surfaces as a clean, recoverable failure (→ force power-off
+            // below) instead of an indefinite stall.
+            let installed: [String]
+            do {
+                installed = try await withAgentTimeout(seconds: 2000) { [apps] in
+                    try await self.installApps(onInstance: instance, label: "base", appPaths: apps)
+                }
+            } catch is MacVMAgentError {  // only the timeout injects this; installApps throws MacVMError
+                throw MacVMError.appInstallFailed(
+                    "the base image stopped responding while copying apps (timed out). It has been "
+                        + "powered off — try again.")
+            }
             await shutdownBaseGuest(instance)  // clean power-off so the disk quiesces before re-cloning
             return installed
         } catch {
-            await instance.stop()  // force power-off on failure; the base disk is unchanged on error
+            await instance.stop()  // force power-off on any failure; the base disk is unchanged on error
             throw error
         }
         #else
@@ -108,7 +132,6 @@ extension MacVMEngine {
     private func installApps(
         onInstance instance: MacVMInstance, label: String, appPaths: [String]
     ) async throws -> [String] {
-        let fm = FileManager.default
         // Keep existing `.app` directories, de-duplicated by destination leaf name (last path wins).
         var sourceByLeaf: [String: URL] = [:]
         var order: [String] = []
@@ -165,13 +188,18 @@ extension MacVMEngine {
         // flow control — a full pipe stalls the host `tar` too — so no unbounded buffering.
         let reader = tarOut.fileHandleForReading
         let streamTask = Task.detached(priority: .utility) { () -> Bool in
+            // ALWAYS signal stdin EOF, even on an early exit (deadline/backpressure/torn channel).
+            // Without it the guest `tar -x` blocks forever waiting for more input, so the guest shell
+            // never exits and never emits its `exit` frame — which would hang `wait()`/the stdout
+            // drain below (and leave the base VM booted) indefinitely. A truncated archive instead
+            // fails `tar` cleanly, surfacing as a nonzero exit rather than a permanent stall.
+            defer { channel.closeStdin() }
             let deadline = Date().addingTimeInterval(1800)  // ≤30 min even for a very large bundle set
             while true {
                 let chunk = reader.availableData
                 if chunk.isEmpty { break }  // host tar closed stdout — archive complete
                 if !channel.writeStdinRaw(chunk, deadline: deadline) { return false }
             }
-            channel.closeStdin()
             return true
         }
 
@@ -192,7 +220,8 @@ extension MacVMEngine {
 
     /// Wait (bounded) until the agent in `instance` answers a vsock `ping` — the instance-based twin of
     /// ``awaitAgentReady(name:)`` for a VM booted outside the `live` registry (the base injection).
-    private func awaitAgentReady(onInstance instance: MacVMInstance, timeout: TimeInterval = 300)
+    /// Shared by the app and common-package base injectors (`MacVMEngine+InstallPackages.swift`).
+    func awaitAgentReady(onInstance instance: MacVMInstance, timeout: TimeInterval = 300)
         async throws
     {
         let deadline = Date().addingTimeInterval(timeout)
@@ -218,7 +247,8 @@ extension MacVMEngine {
     /// Cleanly power the injection guest off (so the base disk quiesces before it's cloned again):
     /// ask the guest to `shutdown -h` via the agent account's password, then wait for it to stop,
     /// force-stopping only if it overruns. Best effort — a torn disk is the thing we're avoiding.
-    private func shutdownBaseGuest(_ instance: MacVMInstance) async {
+    /// Shared by the app and common-package base injectors (`MacVMEngine+InstallPackages.swift`).
+    func shutdownBaseGuest(_ instance: MacVMInstance) async {
         if let password = try? resolveAgentPassword() {
             let body = "printf '%s\\n' \(Self.shQuote(password)) | /usr/bin/sudo -S -k /sbin/shutdown -h now"
             // Fire-and-forget: the connection dies as the guest powers down, so don't await an exit.

@@ -107,6 +107,12 @@ public actor MacVMEngine {
     /// when the provisioning surface attaches, and toggled live via ``setBaseProvisionObserver(visible:)``.
     var baseObserverRequested = false
 
+    /// The system-managed base-image VM currently booted for maintenance (injecting user apps without
+    /// a full rebuild), surfaced to the Control panel's VM section so the running base is visible
+    /// alongside the per-session guests. `nil` in the steady state. Actor-guarded; read via
+    /// ``baseMaintenanceVM()``.
+    var baseMaintenance: MacVMMaintenanceInfo?
+
     /// The base disk is being written (a build/provisioning pass, a Recovery session, or an app
     /// injection), so it must not be read for a copy-on-write clone right now (a torn read would
     /// corrupt the clone).
@@ -287,6 +293,10 @@ public actor MacVMEngine {
         // is quicker.
         do {
             try await awaitAgentReady(name: spec.name)
+            // Re-create the repo's original host path inside the guest (bind-mount on Linux, symlink on
+            // macOS) so build artifacts that hardcode an absolute path still resolve — see
+            // MacVMEngine+HostPaths. Idempotent + best-effort: never fails the boot.
+            await recreateHostPaths(spec)
             // Best-effort NAT IP for the settings-panel display only; never gates readiness.
             let ip = Self.leaseIP(forMAC: mac) ?? ""
             live[spec.name]?.ipAddress = ip.isEmpty ? nil : ip
@@ -469,6 +479,12 @@ public actor MacVMEngine {
     /// Number of macOS guests currently running — the manager consults this against the configured
     /// ceiling before booting another (macOS caps simultaneous macOS guests).
     public func runningCount() async -> Int { live.count }
+
+    /// The system-managed base-image VM booted for maintenance right now (app injection), or `nil`
+    /// when the base isn't running for that. Kept separate from ``runningVMs()`` — that list drives
+    /// the settings "Running now" / "Copy to running VMs" actions, which target per-session guests,
+    /// not this transient base boot.
+    public func baseMaintenanceVM() async -> MacVMMaintenanceInfo? { baseMaintenance }
 
     /// Best-effort resource sample for the VM panel. The Virtualization framework exposes no CPU or
     /// memory figures for a macOS guest, so we probe from *inside* it over SSH: `vm_stat` for memory

@@ -341,6 +341,26 @@ container's identical-path bind mounts, a macOS guest auto-mounts virtiofs share
 working directory is **`/Volumes/My Shared Files/workspace`**. No in-guest mount action is required —
 the automount tag does it.
 
+### 6.1 Host-path re-creation
+
+Because the guest sees the repo at a *different* path than the host, any build artifact that captured
+an absolute path — SwiftPM's `.build`, Xcode DerivedData, `compile_commands.json`, `.o` debug maps,
+generated project references, package caches — points at a directory that doesn't exist in the guest,
+and the build fails. To fix this the engine re-creates each share's **original host path** inside the
+guest once the agent is ready (`MacVMEngine+HostPaths.swift`, driven by
+`MacVMSpec.Mount.recreateHostPath`, default on). The mechanism is per-OS:
+
+* **macOS** — the guest **symlinks** the original host path → `/Volumes/My Shared Files/<name>`
+  (macOS only automounts virtiofs at that fixed location; arbitrary mount points aren't supported).
+  The provisioned `agent` account's passwordless sudo creates the parent chain + the link, and only a
+  path that's absent or already a symlink is touched — a real directory is never clobbered.
+* **Linux** — the guest **bind-mounts** the share at the identical path, so it's a real directory
+  backed by the same virtiofs inode (matching the container's identical-path model), falling back to a
+  symlink if the bind can't be made (see [LINUX_VM.md](LINUX_VM.md)).
+
+The step is idempotent (safe on every boot / clone restart) and best-effort — a share that can't be
+reconstructed logs and is skipped; the build just falls back to the guest share path.
+
 ---
 
 ## 7. Entitlements
@@ -434,6 +454,30 @@ advertised (and pre-allowed) whenever the session can use the macOS VM at all, i
 | `baseDiskGiB` | 96 | System-disk size the base is installed into; clones inherit it CoW. |
 | `maxConcurrentVMs` | 2 | Concurrent running-guest ceiling — macOS caps simultaneous macOS guests (§10.1). |
 | `sshUser` | `agent` | The in-guest account Nucleic SSHes in as (baked into the base by provisioning). |
+| `bundledAppPaths` | unset | Host paths of user-provided `.app` bundles to bake into the base's `/Applications` (§9.1). |
+| `selectedPackages` | unset | Ids of the **common packages** (`MacVMPackage`) to install into the base (§9.1). |
+
+### 9.1 Baking in apps & common packages
+
+Two ways to customize what every session clone ships with, both surfaced under Settings → "macOS
+virtual machines":
+
+- **Included apps** (`bundledAppPaths`) — local `.app` bundles the *operator supplies*. The engine
+  stages each into the provisioning share's `user-apps/` and the provisioner copies them into the
+  guest's `/Applications` (`provision-macos-guest.sh` §7½).
+- **Common packages** (`selectedPackages`) — curated, well-known tools the *guest fetches and installs
+  itself* (`MacVMPackage.catalog`). Currently **Google Chrome** (latest stable, a public universal DMG,
+  fully unattended) and **Xcode** (a grayed-out placeholder — a macOS 27 guest needs an Apple-ID-gated
+  Xcode *beta* that can't be fetched unattended, so it's scaffolding for a future automatable path).
+  `MacVMPackage.installShell(forIDs:)` is the single source of truth for the guest-side install shell:
+  the engine writes it into the share as `install-packages.sh`, which the provisioner runs
+  (`provision-macos-guest.sh` §7¾).
+
+Both also install **after the fact** without a full rebuild, via the same Settings controls:
+`MacVMEngine.installApps…` / `installPackages…` (`MacVMEngine+InstallApps.swift` /
+`MacVMEngine+InstallPackages.swift`) run over the native agent's vsock `exec`, either into a **running**
+session clone ("Install/Copy to running VMs") or into the **golden base** ("Import" — boot writable →
+install → power off clean, so future clones inherit it).
 
 ---
 
@@ -514,6 +558,10 @@ One tool, an `action` discriminator:
   primitive in the input path, so a scroll maps to repeated arrow-key presses in the intended
   direction. Treat it as coarse.
 - `launch_app` — bring up an app by name (`open -a`).
+- `open_browser` — a shortcut over `launch_app`: open a well-known browser by short name (`chrome`,
+  `firefox`, `safari`, `edge`; default `safari`), resolving the right `.app`/binary per guest OS so the
+  agent needn't know install paths, then waiting for its window before the screenshot. On the Linux
+  base only `firefox` ships preinstalled. See `MacVMEngine.knownBrowsers`.
 - `cursor_position` — read back where the pointer is.
 - `wait` — sleep briefly to let the UI settle between actions.
 

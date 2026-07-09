@@ -36,10 +36,21 @@ public struct MacVMSpec: Sendable, Equatable {
         /// filesystem-safe single token; defaults are derived from the host path's last component.
         public let name: String
         public let readOnly: Bool
-        public init(host: String, name: String, readOnly: Bool) {
+        /// Re-create the share's original **host** path (``host``) inside the guest, so build artifacts
+        /// that hardcode an absolute path (SwiftPM `.build`, DerivedData, `compile_commands.json`, `.o`
+        /// files, generated Xcode references, tool caches) resolve to the same repo even though virtiofs
+        /// surfaces it at a different guest path (`/Volumes/My Shared Files/<name>` on macOS,
+        /// `/mnt/nucleic/<name>` on Linux). The engine recreates it once per boot, per-OS: a Linux guest
+        /// **bind-mounts** the share at the identical path (a real directory — highest fidelity); a macOS
+        /// guest **symlinks** it (arbitrary virtiofs mount points aren't supported there). See
+        /// ``MacVMEngine/hostPathRecreationScript(os:mounts:)``. Default on; set false for aux shares
+        /// whose host path shouldn't be reconstructed.
+        public let recreateHostPath: Bool
+        public init(host: String, name: String, readOnly: Bool, recreateHostPath: Bool = true) {
             self.host = host
             self.name = name
             self.readOnly = readOnly
+            self.recreateHostPath = recreateHostPath
         }
     }
 

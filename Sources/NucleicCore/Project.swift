@@ -483,12 +483,10 @@ public enum ContainerServiceSettings {
     /// in lockstep with `ProjectSandbox.defaultImage` being a bridge-bearing tag (≥ `v4`).
     public static let vsockControlPlaneEnabledKey = "nucleic.container.vsockControlPlane"
 
-    /// Defaults to `true` when unset (so a fresh install gets the vsock control plane); an explicit
-    /// stored `false` still wins. `object(forKey:)` distinguishes "unset" from a stored `false`,
-    /// which `UserDefaults.bool(forKey:)` (always `false` when absent) cannot.
-    public static var vsockControlPlaneEnabled: Bool {
-        defaults.object(forKey: vsockControlPlaneEnabledKey) as? Bool ?? true
-    }
+    /// **Always on.** The vsock control plane is mandatory — there is no longer a user-facing toggle
+    /// to disable it, and any previously stored preference is ignored. The legacy gateway-TCP fallback
+    /// path has been retired now that every shipping sandbox image (≥ `v4`) carries `control-bridge.js`.
+    public static var vsockControlPlaneEnabled: Bool { true }
 
     /// Whether the in-container **bash command tracer** is active. The tracer installs a `DEBUG`/
     /// `EXIT` trap (sourced via `BASH_ENV`) that records EVERY command the agent runs inside a Bash
@@ -736,6 +734,25 @@ public enum MacVMSettings {
     /// Persist the list of `.app` bundle paths to include in the base image (see ``bundledAppPaths``).
     public static func setBundledAppPaths(_ paths: [String]) {
         defaults.set(paths, forKey: bundledAppPathsKey)
+    }
+
+    /// Ids of the **common packages** (``MacVMPackage``) the operator opted into installing in the base
+    /// image — Settings ("macOS virtual machines" → "Common packages"). Unlike ``bundledAppPaths``
+    /// (local `.app` bundles the user supplies), these are well-known tools the guest fetches and
+    /// installs itself during provisioning (e.g. the latest Chrome). Stored as a plain `[String]`.
+    public static let selectedPackagesKey = "nucleic.macvm.selectedPackages"
+
+    /// Selected common-package ids, filtered to catalog entries that are actually installable (an
+    /// unknown or not-yet-supported/grayed-out id is silently dropped — a placeholder can never be
+    /// selected). Order follows the stored selection.
+    public static var selectedPackageIDs: [String] {
+        let installable = Set(MacVMPackage.catalog.filter { $0.isInstallable }.map { $0.id })
+        return (defaults.stringArray(forKey: selectedPackagesKey) ?? []).filter { installable.contains($0) }
+    }
+
+    /// Persist the selected common-package ids (see ``selectedPackageIDs``).
+    public static func setSelectedPackageIDs(_ ids: [String]) {
+        defaults.set(ids, forKey: selectedPackagesKey)
     }
 
     private static func resource(_ key: String, default fallback: Int) -> Int {

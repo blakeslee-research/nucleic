@@ -579,10 +579,12 @@ private struct MacVMRow: View {
     let onObserve: () -> Void
     let onStop: () -> Void
 
-    /// The row's subtext: the guest OS ("macOS"/"Linux"), with the boot status folded in while the
-    /// guest is still coming up so that state isn't lost when the dot alone carries it.
+    /// The row's subtext: the guest OS ("macOS"/"Linux"), with an activity note (a system-managed
+    /// VM's "Installing apps…") or the boot status folded in so that state isn't lost when the dot
+    /// alone carries it.
     private var subtitle: String {
-        vm.booting ? "\(vm.kindLabel) · Booting…" : vm.kindLabel
+        if let detail = vm.detail { return "\(vm.kindLabel) · \(detail)" }
+        return vm.booting ? "\(vm.kindLabel) · Booting…" : vm.kindLabel
     }
 
     var body: some View {
@@ -601,9 +603,13 @@ private struct MacVMRow: View {
                         .buttonStyle(.borderless).font(.caption).controlSize(.small)
                         .help("Open this VM's chat and watch its screen in a live monitor")
                 }
-                Button("Stop", systemImage: "stop.circle") { onStop() }
-                    .buttonStyle(.borderless).font(.caption).controlSize(.small)
-                    .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
+                // A system-managed VM (the base-image maintenance boot) is driven by the app itself —
+                // no manual Stop, since tearing it down mid-op would corrupt the base disk.
+                if vm.stoppable {
+                    Button("Stop", systemImage: "stop.circle") { onStop() }
+                        .buttonStyle(.borderless).font(.caption).controlSize(.small)
+                        .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
+                }
             }
             // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
             if let usage = vm.usage {
