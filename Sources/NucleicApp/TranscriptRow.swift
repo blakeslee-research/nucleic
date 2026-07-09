@@ -124,6 +124,9 @@ struct TranscriptRow: View, Equatable {
     /// Invoked when the "Log in" button on an authentication error is tapped. `nil` hides
     /// the button (falling back to a plain error line). Only the auth-error row uses it.
     var onLogin: (() -> Void)? = nil
+    /// Invoked when the "Open VM Monitor" button on a "VM opened" note is tapped. `nil` hides
+    /// the button (falling back to a plain note line). Only the VM-opened note uses it.
+    var onOpenVMMonitor: (() -> Void)? = nil
 
     /// Row identity for SwiftUI's diff (via `.equatable()` at the transcript's ForEach).
     /// The closure properties make the default structural comparison always-false, so every
