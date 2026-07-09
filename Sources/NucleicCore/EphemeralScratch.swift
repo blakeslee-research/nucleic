@@ -9,6 +9,18 @@ import Foundation
 ///
 /// Lifecycle is caller-driven (`AppStore`): `create` on session start, `remove` when a
 /// truly-ephemeral chat's window closes or on the launch sweep that reclaims orphans.
+/// User preference governing whether new ephemeral chats are kept (saved, project-less) or truly
+/// discarded when their window closes. Backed by a single `UserDefaults` key so NucleicCore (which
+/// seeds each session's choice at creation) and the SwiftUI Settings toggle read the same value.
+public enum EphemeralChatPolicy {
+    /// Whether new scratch chats are saved by default. Defaults to `true` (kept) when unset.
+    public static let savedByDefaultKey = "nucleic.ephemeral.savedByDefault"
+
+    public static var savedByDefault: Bool {
+        UserDefaults.standard.object(forKey: savedByDefaultKey) as? Bool ?? true
+    }
+}
+
 public enum EphemeralScratch {
     /// The scratch directory for a session, without touching the filesystem.
     public static func dir(base: URL, session: SessionID) -> URL {
