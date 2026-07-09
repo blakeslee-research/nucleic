@@ -533,12 +533,14 @@ async fn handle_connection(stream: VsockStream, a11y: zbus::Connection, sbus: zb
     }
 }
 
-/// Connect to the session's AT-SPI a11y bus (org.a11y.Bus → GetAddress → the a11y bus).
-async fn connect_a11y() -> zbus::Result<zbus::Connection> {
+/// Connect to the session bus and, via it, the AT-SPI a11y bus (org.a11y.Bus → GetAddress → the a11y
+/// bus). Returns both: the session bus (for the org.nucleic.Geometry helper) and the a11y bus.
+async fn connect_buses() -> zbus::Result<(zbus::Connection, zbus::Connection)> {
     let session = zbus::Connection::session().await?;
     let bus = A11yBusProxy::new(&session).await?;
     let address = bus.get_address().await?;
-    zbus::connection::Builder::address(address.as_str())?.build().await
+    let a11y = zbus::connection::Builder::address(address.as_str())?.build().await?;
+    Ok((session, a11y))
 }
 
 #[tokio::main]
