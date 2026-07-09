@@ -2452,6 +2452,63 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    // MARK: - Ephemeral chat lifecycle
+
+    /// Start an ephemeral, out-of-project (Scratch) chat: the full agent runs with its tools in a
+    /// disposable per-session scratch dir under the reserved pseudo-project — no worktree, branch,
+    /// or ship, and never broadcast to peers/iOS. Returns the new session id (the caller opens it
+    /// in the popup Scratch window); does NOT touch `openSessionID` since the reserved project isn't
+    /// in the sidebar and the main window can't render it.
+    @discardableResult
+    public func startEphemeralChat(
+        message: String, model: String? = nil, effort: String? = nil, auto: Bool? = nil
+    ) async -> SessionID? {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            return try await createSession(
+                in: ephemeralProject, title: RandomName.generate(), prompt: text,
+                model: model, effort: effort, useWorktree: false, auto: auto, autoShip: false,
+                ephemeral: true)
+        } catch {
+            lastError = "New scratch chat failed: \(error)"
+            return nil
+        }
+    }
+
+    /// All ephemeral chats, newest first — the source for the popup window's Scratch-chats list.
+    /// (They're deliberately absent from the main sidebar, which lists per visible project.)
+    public var ephemeralSummaries: [SessionSummary] {
+        summaries.filter { $0.projectID == Self.ephemeralProjectID }
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Whether an ephemeral chat is marked "Saved" (kept) rather than truly ephemeral.
+    public func isEphemeralSaved(_ id: SessionID) -> Bool { ephemeralPersistedSessions.contains(id) }
+
+    /// Flip an ephemeral chat between Saved (kept, project-less) and truly ephemeral (discarded on
+    /// window close). Driven by the in-window Ephemeral/Saved switch.
+    public func setEphemeralPersistence(_ id: SessionID, saved: Bool) {
+        if saved { ephemeralPersistedSessions.insert(id) }
+        else { ephemeralPersistedSessions.remove(id) }
+    }
+
+    /// Called when an ephemeral chat's window closes: a truly-ephemeral chat (not in the Saved set)
+    /// is discarded outright — session record, transcript, and scratch dir all removed. A Saved
+    /// chat is left intact so it can be reopened from the Scratch-chats list.
+    public func handleEphemeralWindowClosed(_ id: SessionID) async {
+        guard !ephemeralPersistedSessions.contains(id) else { return }
+        await deleteEphemeralSession(id)
+    }
+
+    /// Tear down an ephemeral chat and reclaim its scratch dir. Reuses the standard `deleteSession`
+    /// teardown (controller discard is a no-op for a worktree-less session), then removes the
+    /// per-session scratch directory. Never broadcasts — ephemeral chats were never shared.
+    public func deleteEphemeralSession(_ id: SessionID) async {
+        ephemeralPersistedSessions.remove(id)
+        await deleteSession(id)
+        EphemeralScratch.remove(base: ephemeralScratchBase, session: id)
+    }
+
     /// Local branches in a project's repo, for the new-chat base-branch selector.
     /// Falls back to the project's default branch on any error.
     public func branches(in project: Project) async -> [String] {
