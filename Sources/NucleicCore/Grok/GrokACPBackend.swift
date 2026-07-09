@@ -425,6 +425,28 @@ public actor GrokACPBackend: AgentBackend {
         return result["sessionId"]?.stringValue ?? resumeSessionID ?? ""
     }
 
+    /// The ACP `mcpServers` array advertising Nucleic's own MCP server to grok — an HTTP transport
+    /// entry pointing at `/mcp` over the in-guest control bridge, authenticated by this run's bearer
+    /// token. Empty when there's no control server (host runs), so grok stays hermetic there. Shape
+    /// follows the ACP HTTP `McpServer` (`type:"http"`, `headers:[{name,value}]`).
+    private func nucleicMCPServers() -> JSONValue {
+        guard let token = interceptorToken else { return .array([]) }
+        let url = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
+        return .array([
+            .object([
+                "type": .string("http"),
+                "name": .string("nucleic"),
+                "url": .string(url),
+                "headers": .array([
+                    .object([
+                        "name": .string("Authorization"),
+                        "value": .string("Bearer \(token)"),
+                    ])
+                ]),
+            ])
+        ])
+    }
+
     /// Decode + emit one drained notification (actor-isolated so the decoder never crosses an
     /// isolation boundary).
     private func handleNotification(_ note: JSONRPCConnection.Notification) {
