@@ -380,6 +380,8 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.lock = try c.decodeIfPresent(NoteLock.self, forKey: .lock)
         // Notes predating owner-tagging default to untagged (route to the main transcript).
         self.toolCallID = try c.decodeIfPresent(String.self, forKey: .toolCallID)
+        // Notes predating the VM-monitor marker default to "not a VM-opened note".
+        self.vmMonitor = try c.decodeIfPresent(Bool.self, forKey: .vmMonitor) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
