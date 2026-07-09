@@ -949,7 +949,9 @@ private struct MacVMSettingsTab: View {
                     + "Requires the container sandbox service.")
                     .settingsCaption()
             }
+    }
 
+    @ViewBuilder private var resourcesSection: some View {
             Section("Per-session VM resources") {
                 Stepper("CPUs: \(vmCPUs)", value: $vmCPUs, in: 1...32)
                 Stepper("Memory: \(vmMemoryGiB) GB", value: $vmMemoryGiB, in: 2...128)
