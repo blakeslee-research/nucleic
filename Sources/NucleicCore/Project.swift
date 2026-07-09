@@ -171,14 +171,18 @@ public struct ProjectNvrsion: Sendable, Codable, Equatable {
 /// *per-project* `ProjectSandbox` config above — they never sandbox sessions on their own.
 /// Surfaced in Settings → General; read here so `NucleicCore` (e.g. `SessionController`,
 /// `AppStore`) and the SwiftUI layer agree on the same keys.
-/// How a Nucleic Control container session authenticates `claude`.
+/// How a Nucleic Control container session authenticates its agent. Shared by Claude
+/// (``ContainerServiceSettings/controlAuthMode``) and Codex
+/// (``ContainerServiceSettings/codexControlAuthMode``); the concrete credential store and env var
+/// differ per provider.
 public enum ControlAuthMode: String, CaseIterable, Sendable {
-    /// Reuse the host's Claude subscription login — the macOS Keychain OAuth credentials,
-    /// exported into the per-session claude-home as `.credentials.json`. The default.
+    /// Reuse the host's subscription login — Claude's macOS Keychain OAuth credentials (exported as
+    /// `.credentials.json`) or Codex's `~/.codex/auth.json`, kept coherent host↔container by the
+    /// login-sync path. The default.
     case oauth
-    /// Use a user-supplied Anthropic API key (stored in the Keychain via `ControlAPIKeyStore`),
-    /// forwarded as `ANTHROPIC_API_KEY`. For when the host OAuth login doesn't work in the
-    /// container, or the user would rather bill an API key.
+    /// Use a user-supplied API key (stored in the Keychain via `ControlAPIKeyStore` /
+    /// `CodexControlAPIKeyStore`), forwarded as `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`. For when the
+    /// host OAuth login doesn't work in the container, or the user would rather bill an API key.
     case apiKey
 }
 
