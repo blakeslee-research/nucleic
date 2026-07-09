@@ -100,6 +100,14 @@ against the auto-login session's live apps:
    window-relative extents yields true global coordinates. Lesson: trust raw frame values, not the
    `scr=win` summary heuristic (which counted "screen≠window" as good even when the difference is
    garbage). Background/unfocused windows still to measure.
+
+   **✅ Phase 2 closed this gap (validated).** The `guest/mutter-geometry-helper/` GNOME Shell extension
+   publishes the compositor's true window frame over `org.nucleic.Geometry`; the agent correlates the
+   AT-SPI app to that window by title and reports `frame = origin + getExtents(WINDOW)`. On a rebuilt
+   26.04 clone the extension returned gnome-text-editor at global `(610, 356, 700, 520)`, and the agent's
+   `ax_dump` frames went from the broken `{x:0,y:0}` to **true global `{x:610,y:356}`** (header) /
+   `{x:610,y:402}` (content). The coordinate fallback (host clicks a non-semantic element's global frame
+   center) rides on these now-accurate coordinates.
 3. **Walk latency is small.** Full walk: client apps ~0.1 s; gnome-shell's ~1.4k-node tree ~0.8 s.
    Phase 4 cache/diff work isn't urgent for these; re-measure on a browser (largest tree).
 4. **Mutter SDK input/capture smoke — not done** (the host-side USB pointer + virtio-gpu capture remain
