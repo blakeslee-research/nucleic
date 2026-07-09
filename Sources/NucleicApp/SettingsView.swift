@@ -2043,10 +2043,9 @@ private enum SupportURL {
     static let home = URL(string: "\(base)/support.html")!
     static let nucleicControl = URL(string: "\(base)/support/nucleic-control.html")!
     static let sandboxes = URL(string: "\(base)/support/sandboxes.html")!
-    static let macVMs = URL(string: "\(base)/support/virtual-machines.html")!
+    static let virtualMachines = URL(string: "\(base)/support/virtual-machines.html")!
     static let macVMBaseImage = URL(string: "\(base)/support/macos-vm-base-image.html")!
-    static let macVMComputerUse = URL(string: "\(base)/support/macos-vm-computer-use.html")!
-    static let macVMAXAgent = URL(string: "\(base)/support/macos-vm-ax-agent.html")!
+    static let computerUse = URL(string: "\(base)/support/computer-use.html")!
 }
 
 /// A compact, caption-weight "Learn more" link to a support article. Sits directly under a
