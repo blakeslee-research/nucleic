@@ -1091,6 +1091,13 @@ public final class AppStore: ConflictArbiter {
     private var macVMUsageSamples: [String: MacVMResourceSample] = [:]
     private var macVMUsageProbes: Set<String> = []
 
+    /// Last-known per-container usage for the Usage panel, refreshed off the snapshot's critical path
+    /// exactly like the meters above. Unlike `controlUsageSample` (a single aggregate reading for the
+    /// Control panel's one container row), this samples *every* live container so the Usage panel can
+    /// list each with its own load. `containerUsageProbe` is the single-flight guard.
+    private var containerUsageSamples: [ContainerEngine.ContainerUsageProbe] = []
+    private var containerUsageProbe: Task<Void, Never>?
+
     /// The shared sandbox container's in-flight first-run download (kernel / runtime / image pull +
     /// unpack), or `nil` when nothing is downloading — the steady state once everything is cached.
     /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
