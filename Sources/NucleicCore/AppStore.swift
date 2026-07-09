@@ -7710,6 +7710,8 @@ extension AppStore: SyncHostBridge {
         var result: [WireSessionSummary] = []
         for (id, controller) in controllers where !transferringSessions.contains(id) {
             let snap = await controller.snapshot
+            // Ephemeral (Scratch) chats are local-only — never surface them to phones/peers.
+            if isEphemeral(snap.session) { continue }
             result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals))
         }
         // Moved-away sessions (mesh P5) have no controller but still ship as read-only "Moved to
