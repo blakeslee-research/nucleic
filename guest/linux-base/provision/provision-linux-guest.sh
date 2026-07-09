@@ -105,6 +105,9 @@ sleep-inactive-battery-type='nothing'
 
 [org/gnome/shell]
 welcome-dialog-last-shown-version='99.0'
+# Enable the Nucleic geometry helper extension (Phase 2) if it was baked in; harmless if absent.
+disable-user-extensions=false
+enabled-extensions=['nucleic-geometry@nucleic.xyz']
 EOF
 dconf update || log "WARN: dconf update failed"
 
