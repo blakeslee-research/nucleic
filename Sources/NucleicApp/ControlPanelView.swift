@@ -2,20 +2,23 @@ import SwiftUI
 import NucleicCore
 
 /// The sidebar "Control" mode (see `SidebarMode`): a cross-session view of the whole Nucleic
-/// Control subsystem, gathered from `AppStore.controlSnapshot()`. Four stacked sections —
+/// Control subsystem, gathered from `AppStore.controlSnapshot()`. Stacked sections —
 ///
 ///  1. **Container** — health of the shared `nucleic-control` sandbox (running/stopped, resources,
 ///     how many Control sessions and projects it serves).
-///  2. **Autoship** — each Control session's merge-queue state (armed → queued → merging →
+///  2. **Virtual Machines** — the per-session guest VMs running now, each labeled by the session
+///     that started it and whether it's a macOS or Linux guest, with a live CPU/RAM meter.
+///  3. **Autoship** — each Control session's merge-queue state (armed → queued → merging →
 ///     shipped / failed).
-///  3. **File locks** — which sessions hold a lock on each file and which are queued behind them
+///  4. **File locks** — which sessions hold a lock on each file and which are queued behind them
 ///     (with the deadlock banner + release controls), exactly as the old Interlock pane.
-///  4. **Activity** — the git-interceptor feed: the merges/commits/rebases the in-container shim
+///  5. **Activity** — the git-interceptor feed: the merges/commits/rebases the in-container shim
 ///     observed with certainty, newest-first.
 ///
-/// All four are Control-only by design (locking, autoship, the container, and the interceptor are
-/// one bundle), so this panel is the single place that surfaces them. It polls while shown — the
-/// container probe and lock footprints aren't observable — and the loop cancels on a mode switch.
+/// These are Control-adjacent by design (locking, autoship, the container, the per-session VMs, and
+/// the interceptor are one bundle), so this panel is the single place that surfaces them. It polls
+/// while shown — the container/VM probes and lock footprints aren't observable — and the loop cancels
+/// on a mode switch.
 struct SidebarControlPanel: View {
     /// Cap for the card list — eight session cards, matching the Recents section. The pane
     /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
@@ -71,6 +74,8 @@ struct SidebarControlPanel: View {
         }
         let inFlight = snapshot.autoship.filter { $0.isInFlight }.count
         if inFlight > 0 { bits.append("\(inFlight) shipping") }
+        let vmCount = snapshot.vms.count
+        if vmCount > 0 { bits.append("\(vmCount) VM\(vmCount == 1 ? "" : "s")") }
         return bits.joined(separator: " · ")
     }
 
@@ -101,6 +106,7 @@ struct SidebarControlPanel: View {
         if let snapshot {
             VStack(alignment: .leading, spacing: 16) {
                 containerSection(snapshot.container)
+                if !snapshot.vms.isEmpty { vmSection(snapshot.vms) }
                 if !snapshot.autoship.isEmpty { autoshipSection(snapshot.autoship) }
                 locksSection(snapshot.locks)
                 if !snapshot.activity.isEmpty { activitySection(snapshot.activity) }
@@ -223,6 +229,32 @@ struct SidebarControlPanel: View {
             String(format: "%.1f", Double(bytes) / 1_073_741_824)
         }
         return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
+    }
+
+    // MARK: - Virtual Machines
+
+    /// The per-session guest VMs running right now — one card each, showing the session that started
+    /// it, whether it's a macOS or Linux guest, a live CPU/RAM meter, and an "Observe" button that
+    /// opens the session and hangs the live screen monitor off it. Shown only while at least one VM
+    /// is up.
+    @ViewBuilder
+    private func vmSection(_ vms: [ControlVMEntry]) -> some View {
+        section("Virtual Machines") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(vms) { vm in
+                    MacVMRow(vm: vm, onObserve: { observe(vm) })
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    /// Open the VM's session and surface its live screen monitor. No-op for a VM we couldn't map back
+    /// to a live session (the button is hidden in that case, so this is belt-and-suspenders).
+    private func observe(_ vm: ControlVMEntry) {
+        guard let sessionID = vm.sessionID else { return }
+        store.openSessionID = sessionID
+        panels.revealVMMonitor()
     }
 
     // MARK: - Autoship
@@ -488,10 +520,7 @@ private struct DownloadBar: View {
 /// color-coded by load — green below 70%, amber 70–89%, red 90%+ — so a container creeping toward
 /// its memory ceiling (the status-137 OOM threshold) reads at a glance. `detail` (e.g. used/total
 /// GB) rides the tooltip so both lines stay the same shape.
-///
-/// Shared with the sidebar Usage panel (`SidebarUsagePanel`), which renders the same CPU/RAM meters
-/// per container/VM and for the combined total — hence module-internal rather than file-private.
-struct ResourceMeter: View {
+private struct ResourceMeter: View {
     @Environment(\.appPalette) private var palette
     let label: String
     let percent: Double
@@ -526,6 +555,60 @@ struct ResourceMeter: View {
                 .frame(width: 34, alignment: .trailing)
         }
         .help(detail.map { "\(label): \($0)" } ?? "\(label): \(Int(percent.rounded()))%")
+    }
+}
+
+/// One running per-session guest VM in the Control panel's Virtual Machines section: an identity row
+/// (status dot + the session's title, with the opaque VM name in the tooltip and the guest OS —
+/// "macOS"/"Linux" — as the subtext) trailed by an "Observe" button, over the CPU/RAM meters once a
+/// probe has landed. The dot carries status (amber while booting, green once running); "Observe"
+/// opens the session and hangs its live screen monitor off the chat. The button is hidden when the VM
+/// couldn't be mapped back to a live session (nothing to open).
+private struct MacVMRow: View {
+    @Environment(\.appPalette) private var palette
+    let vm: ControlVMEntry
+    let onObserve: () -> Void
+
+    /// The row's subtext: the guest OS ("macOS"/"Linux"), with the boot status folded in while the
+    /// guest is still coming up so that state isn't lost when the dot alone carries it.
+    private var subtitle: String {
+        vm.booting ? "\(vm.kindLabel) · Booting…" : vm.kindLabel
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle().fill(vm.booting ? palette.attention : palette.success)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(vm.title).font(.callout).lineLimit(1).truncationMode(.middle)
+                    Text(subtitle)
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if vm.sessionID != nil {
+                    Button("Observe", systemImage: "display") { onObserve() }
+                        .buttonStyle(.borderless).font(.caption).controlSize(.small)
+                        .help("Open this VM's chat and watch its screen in a live monitor")
+                }
+            }
+            // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
+            if let usage = vm.usage {
+                VStack(spacing: 4) {
+                    ResourceMeter(label: "CPU", percent: usage.cpuPercent)
+                    ResourceMeter(
+                        label: "RAM", percent: usage.memoryPercent,
+                        detail: Self.memoryDetail(usage))
+                }
+            }
+        }
+        .help(vm.name)
+    }
+
+    /// "4.2 / 8.0 GB" — used vs. total for the RAM meter's tooltip (VM analogue of the container's).
+    private static func memoryDetail(_ u: MacVMResourceSample) -> String {
+        func gb(_ bytes: UInt64) -> String { String(format: "%.1f", Double(bytes) / 1_073_741_824) }
+        return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
     }
 }
 

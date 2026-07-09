@@ -1098,12 +1098,6 @@ public final class AppStore: ConflictArbiter {
     private var macVMUsageSamples: [String: MacVMResourceSample] = [:]
     private var macVMUsageProbes: Set<String> = []
 
-    /// Last-known per-container usage for the Usage panel, refreshed off the snapshot's critical path
-    /// exactly like the meters above. Unlike `controlUsageSample` (a single aggregate reading for the
-    /// Control panel's one container row), this samples *every* live container so the Usage panel can
-    /// list each with its own load. `containerUsageProbe` is the single-flight guard.
-    private var containerUsageSamples: [ContainerEngine.ContainerUsageProbe] = []
-    private var containerUsageProbe: Task<Void, Never>?
 
     /// The shared sandbox container's in-flight first-run download (kernel / runtime / image pull +
     /// unpack), or `nil` when nothing is downloading — the steady state once everything is cached.
@@ -4045,13 +4039,19 @@ public final class AppStore: ConflictArbiter {
             }
         }
 
-        // Walk the live controllers once: count Control sessions and build their autoship entries.
+        // Walk the live controllers once: count Control sessions, build their autoship entries, and
+        // index every session by its guest-VM name(s) so a running VM below can show its chat's title
+        // and be observable (mapping covers all sessions, not just Control ones — VMs are per-session,
+        // and a session may run either a macOS or a Linux guest).
         let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
         let nowDate = now()
         var activeSessions = 0
         var autoship: [AutoshipEntry] = []
+        var sessionByVMName: [String: (id: SessionID, title: String)] = [:]
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
+            sessionByVMName[MacVMManager.vmName(for: session.id)] = (session.id, session.title)
+            sessionByVMName[MacVMManager.linuxVMName(for: session.id)] = (session.id, session.title)
             guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
             activeSessions += 1
             // Show a session when autoship is armed or the queue has acted on it (so the section
@@ -4079,14 +4079,36 @@ public final class AppStore: ConflictArbiter {
             activeSessions: activeSessions, controlProjects: controlProjectIDs.count,
             usage: usage)
 
-        // Guest VMs are surfaced by the Usage ("Resources") panel — see `usageSnapshot()` — not here.
+        // Per-session guest VMs. Each running VM becomes a row with its session title, guest OS,
+        // live status (booting until it has an IP), and a cached CPU/RAM sample the background probe
+        // keeps fresh. Only attempted on a host that can run guests; the caches are pruned to the
+        // running set so a stopped VM's last reading doesn't linger.
+        var vms: [ControlVMEntry] = []
+        if macVMSupported, let macVMManager {
+            let running = await macVMManager.runningVMs()
+            let liveNames = Set(running.map(\.name))
+            macVMUsageSamples = macVMUsageSamples.filter { liveNames.contains($0.key) }
+            macVMUsageProbes = macVMUsageProbes.filter { liveNames.contains($0) }
+            for entry in running {
+                let mapped = sessionByVMName[entry.name]
+                vms.append(ControlVMEntry(
+                    sessionID: mapped?.id, name: entry.name,
+                    title: mapped?.title ?? (entry.os == .linux ? "Linux VM" : "macOS VM"),
+                    os: entry.os,
+                    booting: entry.ipAddress == nil,
+                    usage: macVMUsageSamples[entry.name]))
+                refreshMacVMUsageInBackground(name: entry.name)
+            }
+            vms.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
 
         return ControlSnapshot(
             container: container, autoship: autoship,
             locks: await lockQueueSnapshot(), activity: gitInterceptorEvents,
             // The store keeps a deeper history (for the log), but the panel only renders the recent
             // slice — bounds the per-poll snapshot copy + SwiftUI diffing of this chattier feed.
-            commands: Array(commandInterceptorEvents.prefix(80)))
+            commands: Array(commandInterceptorEvents.prefix(80)),
+            vms: vms)
     }
 
     /// Refresh one VM's cached resource sample off the snapshot's critical path. Single-flight per VM
@@ -4114,99 +4136,6 @@ public final class AppStore: ConflictArbiter {
             guard let self else { return }
             self.controlUsageSample = sample
             self.controlUsageProbe = nil
-        }
-    }
-
-    /// Aggregate live resource usage for the sidebar "Usage" panel — every container and guest VM
-    /// Nucleic is running right now, each with a CPU/RAM reading and its share of the whole machine's
-    /// CPU, plus the host core count those shares are computed against. The combined total (derived on
-    /// the snapshot) is "% of this Mac's CPU used by all Nucleic virts." Polled by the panel; like
-    /// `controlSnapshot` it never awaits the (slow) probes inline — they refresh in the background and
-    /// it serves the last cached readings, so a stalled guest degrades a meter, not the panel.
-    public func usageSnapshot() async -> ResourceUsageSnapshot {
-        let hostCores = max(1, ProcessInfo.processInfo.processorCount)
-        var entries: [ResourceUsageEntry] = []
-
-        // Containers — the shared control container(s) plus any per-session sandbox containers.
-        if ContainerServiceSettings.serviceEnabled, let containerManager {
-            // Friendly type labels for the known control containers (from the same source the Control
-            // panel's rows use); anything else live is a per-session sandbox container.
-            let controlLabels = Dictionary(
-                (await containerManager.controlContainers()).map { ($0.name, $0.typeLabel) },
-                uniquingKeysWith: { first, _ in first })
-            refreshContainerUsagesInBackground()
-            for probe in containerUsageSamples {
-                let sample = probe.sample
-                entries.append(ResourceUsageEntry(
-                    kind: .container,
-                    title: controlLabels[probe.name] ?? "Sandbox container",
-                    name: probe.name, booting: false,
-                    cpuPercent: sample?.cpuPercent ?? 0,
-                    memoryUsedBytes: sample?.memoryUsedBytes ?? 0,
-                    memoryTotalBytes: sample?.memoryTotalBytes ?? 0,
-                    machineCPUPercent: Self.machineCPUShare(
-                        cpuPercent: sample?.cpuPercent ?? 0, cores: probe.cpus, hostCores: hostCores)))
-            }
-        } else {
-            containerUsageSamples = []
-        }
-
-        // Guest VMs — one row per running macOS/Linux guest, titled by its session's chat when we can
-        // map it back (mapping covers all sessions, since a VM is per-session).
-        if macVMSupported, let macVMManager {
-            var titleByVMName: [String: String] = [:]
-            for (_, controller) in controllers {
-                let session = await controller.snapshot.session
-                // A session may run either guest OS, so index both its macOS and Linux VM names —
-                // otherwise a Linux VM falls back to a generic title instead of its chat's.
-                titleByVMName[MacVMManager.vmName(for: session.id)] = session.title
-                titleByVMName[MacVMManager.linuxVMName(for: session.id)] = session.title
-            }
-            let running = await macVMManager.runningVMs()
-            let liveNames = Set(running.map(\.name))
-            macVMUsageSamples = macVMUsageSamples.filter { liveNames.contains($0.key) }
-            macVMUsageProbes = macVMUsageProbes.filter { liveNames.contains($0) }
-            for vm in running.sorted(by: { $0.name < $1.name }) {
-                refreshMacVMUsageInBackground(name: vm.name)
-                let sample = macVMUsageSamples[vm.name]
-                let kind: ResourceUsageEntry.Kind = vm.os == .linux ? .linuxVM : .macVM
-                let fallback = vm.os == .linux ? "Linux VM" : "macOS VM"
-                entries.append(ResourceUsageEntry(
-                    kind: kind, title: titleByVMName[vm.name] ?? fallback, name: vm.name,
-                    booting: vm.ipAddress == nil,
-                    cpuPercent: sample?.cpuPercent ?? 0,
-                    memoryUsedBytes: sample?.memoryUsedBytes ?? 0,
-                    memoryTotalBytes: sample?.memoryTotalBytes ?? 0,
-                    machineCPUPercent: Self.machineCPUShare(
-                        cpuPercent: sample?.cpuPercent ?? 0, cores: vm.cpus, hostCores: hostCores)))
-            }
-        } else {
-            macVMUsageSamples = [:]
-            macVMUsageProbes = []
-        }
-
-        return ResourceUsageSnapshot(hostCores: hostCores, entries: entries)
-    }
-
-    /// Re-scale an entity's local CPU utilization (0…100, over its OWN `cores`) into a share of the
-    /// whole machine (0…100, over `hostCores`): a container pinning all 4 of its cores on an 8-core
-    /// Mac is at 100% locally but 50% of the machine. Clamped so a noisy probe can't overshoot.
-    private static func machineCPUShare(cpuPercent: Double, cores: Int, hostCores: Int) -> Double {
-        guard hostCores > 0 else { return 0 }
-        let coresUsed = max(0, cpuPercent) / 100 * Double(max(1, cores))
-        return min(100, coresUsed / Double(hostCores) * 100)
-    }
-
-    /// Refresh the per-container usage cache off the snapshot's critical path. Single-flight: a probe
-    /// already running is left to finish, so a slow container `statistics()` can't pile up a new probe
-    /// on every 2 s poll. Mirrors `refreshControlUsageInBackground`, but samples every live container.
-    private func refreshContainerUsagesInBackground() {
-        guard containerUsageProbe == nil, let containerManager else { return }
-        containerUsageProbe = Task { [weak self] in
-            let samples = await containerManager.containerUsages()
-            guard let self else { return }
-            self.containerUsageSamples = samples
-            self.containerUsageProbe = nil
         }
     }
 

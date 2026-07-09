@@ -1,19 +1,16 @@
 import Foundation
 
-/// One running guest VM, for the VM settings panel and the Usage panel. `cpus`/`os` let the Usage
-/// panel re-scale a guest's in-VM CPU reading into a share of the whole machine and tell macOS from
-/// Linux guests; both default so the settings panel's existing call sites are unaffected.
+/// One running guest VM, for the VM settings panel and the Control panel's Virtual Machines section.
+/// `os` lets the Control panel show whether the guest is a macOS or Linux VM as its subtext; it
+/// defaults so the settings panel's existing call sites are unaffected.
 public struct MacVMEntry: Sendable, Equatable {
     public let name: String
     public let ipAddress: String?
-    /// Configured virtual CPU count of the guest (the denominator its in-VM `cpuPercent` is over).
-    public let cpus: Int
-    /// Which guest OS this VM boots — selects the Usage panel's macOS vs. Linux glyph/label.
+    /// Which guest OS this VM boots — surfaced as the Control panel VM row's "macOS"/"Linux" subtext.
     public let os: GuestOS
-    public init(name: String, ipAddress: String?, cpus: Int = 1, os: GuestOS = .macOS) {
+    public init(name: String, ipAddress: String?, os: GuestOS = .macOS) {
         self.name = name
         self.ipAddress = ipAddress
-        self.cpus = max(1, cpus)
         self.os = os
     }
 }
