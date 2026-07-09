@@ -618,7 +618,10 @@ struct NewChatComposerSheet: View {
     @State private var draft = ""
 
     var body: some View {
-        NewChatComposer(draft: $draft, floating: true, background: store.newChatComposerStartsInBackground)
+        NewChatComposer(
+            draft: $draft, floating: true,
+            background: store.newChatComposerStartsInBackground,
+            initialEphemeral: store.newChatComposerStartsEphemeral)
             // The panel keeps its own rounded card chrome; the sheet's own background is
             // cleared below so the window shows through the empty space around it.
             .background(.regularMaterial, in: .rect(cornerRadius: 16))
