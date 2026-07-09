@@ -551,6 +551,17 @@ public actor GrokACPBackend: AgentBackend {
             try? await rpc.reply(to: request.id, result: .object(["outcome": outcome]))
         }
 
+        // Structured-edit enforcement (shared with Claude/Codex): deny raw shell that mutates a
+        // workspace file (`sed -i`, `echo > file`, `tee`, …) so it can't bypass the
+        // fileChange→trunk-commit + conflict path. Steers grok to its structured edit tool; the
+        // residue-capture backstop covers anything that doesn't surface a permission request.
+        if toolName == "Bash", let command = input["command"]?.stringValue,
+            let denial = WorktreeMutationGuard.denialReason(command: command)
+        {
+            await reply(.deny(reason: denial))
+            return
+        }
+
         // Conflict pre-check (internal project management): arbitrate every edit-class call so each
         // touched file acquires its own lock before the edit lands (LOCKING §4.5).
         let editPaths = GrokACPDecoder.editPaths(forKind: kindStr, rawInput: rawInput, locations: locations)
