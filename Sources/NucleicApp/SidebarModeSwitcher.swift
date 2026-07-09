@@ -151,8 +151,8 @@ struct SidebarModeSwitcher: View {
 
     private func helpText(_ m: SidebarMode) -> String {
         switch m {
-        case .recents:
-            return "Recent chats across every project"
+        case .usage:
+            return "Resource usage across all Nucleic containers and VMs"
         case .intelligence:
             if afmFrozen {
                 let held = afmWaiting > 0 ? " — \(afmWaiting) held" : ""
