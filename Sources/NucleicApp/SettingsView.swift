@@ -99,7 +99,7 @@ struct SettingsView: View {
         case .virtualMachines: MacVMSettingsTab()
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
-        case .orbital: RemoteSettingsTab()
+        case .antimatter: RemoteSettingsTab()
         }
     }
 }
