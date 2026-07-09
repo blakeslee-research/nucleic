@@ -451,6 +451,13 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return await self.handleLinuxVMComputerCall(call, hostWorktree: hostWorktree)
                 }
             }
+            // Linux-VM lifecycle bridge: the Linux sibling of `mac_vm_control` above.
+            if (run.allowLinuxVMExec || run.allowLinuxVMComputer), macVMManager != nil {
+                await server.registerLinuxVMControl(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleLinuxVMControlCall(call)
+                }
+            }
             // Agent-container bridge: exposes `linux_container` so the agent can spin up its own
             // throwaway Linux containers (the lightest rung). Needs a container manager to run them.
             if run.allowAgentContainers, containerManager != nil {
