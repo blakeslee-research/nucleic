@@ -275,6 +275,18 @@ extension MacVMEngine {
                 + "`guest/nucleic-linux-agent/build.sh`, then rebuild the base.")
     }
 
+    /// Resolve the prebuilt Linux **a11y (AT-SPI) agent binary** (Rust). Also a build/CI artifact; its
+    /// absence is non-fatal (the caller ships the base without semantic ax_* and the host falls back to
+    /// pixels), so this returns `nil` rather than throwing when it isn't built.
+    func linuxA11yAgentBinaryURL() throws -> URL {
+        let fm = FileManager.default
+        let candidate = linuxAsset("guest/nucleic-a11y-agent/build/nucleic-a11y-agent")
+        guard fm.fileExists(atPath: candidate.path) else {
+            throw MacVMError.provisionFailed("the Linux a11y agent binary is not built")
+        }
+        return candidate
+    }
+
     /// Resolve a repo-relative Linux asset. Order: `NUCLEIC_LINUX_ASSETS` override, a bundled
     /// `LinuxAssets` resource dir, else the repo root inferred from this source file (dev / spike /
     /// tests). Returns the path even if absent so callers surface a precise "missing X" error.
