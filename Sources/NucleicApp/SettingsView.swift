@@ -151,7 +151,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "desktopcomputer"
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
-        case .orbital: "network"
+        case .antimatter: "network"
         case .usage: "gauge.with.dots.needle.67percent"
         }
     }
