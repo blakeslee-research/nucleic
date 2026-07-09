@@ -88,9 +88,17 @@ against the auto-login session's live apps:
    geometry barely matters for *driving* the UI (only for overlays/annotation or the rare non-semantic
    control). ⚠️ Still to measure: **Qt, Electron/Chromium, Firefox** (not installed in the base) — the
    real coverage ceiling is toolkit-dependent (risk table §6).
-2. **SCREEN geometry IS broken (corrected after inspecting raw frames).** An initial read of the
-   summary `scr=win` stat suggested SCREEN geometry was usable — **that was wrong.** Dumping
-   gnome-text-editor's actual frame values shows the classic Wayland breakage:
+2. **AT-SPI's SCREEN extents are origin-blind — but the *system* geometry is fully known.** The
+   AT-SPI *client* API can't report a window's on-screen origin on Wayland (by design). But this is
+   **not a real limitation here**, because our entire display/input path is host-owned virtio in a
+   single coordinate space: the VZ virtio-gpu scanout is 1920×1200, Mutter's current mode is 1920×1200
+   @ scale 1.0, the host captures that scanout as a 1920×1200 JPEG, and the USB pointer targets those
+   same pixels 1:1. So the compositor's window coordinates ARE screenshot pixels and pointer targets;
+   we just have to read them from the compositor (which knows) rather than the AT-SPI client (which
+   doesn't). That scale-1 invariant is pinned in provisioning so it can't drift.
+
+   Dumping gnome-text-editor's raw AT-SPI frame values shows the client-side blindness (initially I
+   misread the `scr=win` summary as "usable" — wrong):
    - the **window root reports `SCREEN = {x:0, y:0, w:700, h:520}`** — the size is right but the
      on-screen **origin is lost** (Mutter doesn't place a 700×520 window at 0,0; the client can't know
      its surface position, so `getExtents(SCREEN)` falls back to a 0,0 origin);
