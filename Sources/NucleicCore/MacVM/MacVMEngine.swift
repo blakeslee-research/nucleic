@@ -193,6 +193,9 @@ public actor MacVMEngine {
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         lastSpec[spec.name] = spec
         if let existing = live[spec.name], let ip = existing.ipAddress {
+            // Transparently thaw a VM the agent suspended (`*_vm_control suspend`) before handing it
+            // back, so exec/computer-use never has to know it was frozen.
+            if existing.paused { _ = await resume(name: spec.name) }
             return (spec.name, ip)
         }
         // Join an in-flight boot for the same name rather than starting a second one.
