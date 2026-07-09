@@ -352,15 +352,6 @@ public actor ContainerManager {
         return nil
     }
 
-    /// Live CPU/RAM of **every** container Nucleic is currently running — the shared control
-    /// container(s) and any per-session sandbox containers — for the Usage panel. One probe per live
-    /// container (its opaque physical name, configured cores, and a best-effort sample). Best-effort
-    /// and off the critical path (each sample carries a short CPU-delta sleep). Naming is left opaque
-    /// here; the caller maps the control containers back to friendly type labels.
-    public func containerUsages() async -> [ContainerEngine.ContainerUsageProbe] {
-        await engine.sampleAllUsage()
-    }
-
     /// The shared engine's in-flight artifact download (kernel / init / image pull + unpack), for
     /// the Control panel's progress bar and the chat's delay hint. One engine backs every container,
     /// so this is a single, cheap read (no I/O); `nil` whenever everything is cached and nothing is
