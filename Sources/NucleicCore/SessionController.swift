@@ -257,7 +257,10 @@ public actor SessionController {
     /// (Node/npm, Python/pip, make/gcc — see containers/nucleic-sandbox/Dockerfile) and routes
     /// Swift/macOS builds to the host via `host_exec` when that's permitted.
     static func sandboxBuildGuidance(
-        allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false
+        allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false,
+        allowLinuxVMExec: Bool = false, allowLinuxVMComputer: Bool = false,
+        allowAgentContainers: Bool = false,
+        defaultComputerUseVMType: ComputerUseVMType = .linux
     ) -> String {
         let base = """
             Build environment: you are running inside a Linux container sandbox, not on the macOS \
