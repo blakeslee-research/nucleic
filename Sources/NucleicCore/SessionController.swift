@@ -884,6 +884,9 @@ public actor SessionController {
                 container: container, allowHostExec: allowsHostExec,
                 allowMacVMExec: allowsMacVMExec,
                 allowMacVMComputer: allowsMacVMComputer,
+                allowLinuxVMExec: allowsLinuxVMExec,
+                allowLinuxVMComputer: allowsLinuxVMComputer,
+                allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
@@ -896,6 +899,9 @@ public actor SessionController {
                 container: container, allowHostExec: allowsHostExec,
                 allowMacVMExec: allowsMacVMExec,
                 allowMacVMComputer: allowsMacVMComputer,
+                allowLinuxVMExec: allowsLinuxVMExec,
+                allowLinuxVMComputer: allowsLinuxVMComputer,
+                allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
