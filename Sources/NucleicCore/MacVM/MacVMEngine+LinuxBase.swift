@@ -297,8 +297,8 @@ extension MacVMEngine {
         proc.waitUntilExit()
         // gunzip/zstd exit non-zero on trailing garbage after a valid stream (harmless for us — the
         // Image decodes fully first), so accept a non-empty output over a hard status check.
-        let size = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? 0
-        if proc.terminationStatus != 0 && (size ?? 0) == 0 {
+        let size = ((try? fm.attributesOfItem(atPath: dest.path))?[.size] as? Int) ?? 0
+        if proc.terminationStatus != 0 && size == 0 {
             throw MacVMError.kernelMissing("could not \(comp)-decompress the kernel image")
         }
     }
