@@ -314,6 +314,9 @@ public final class AppStore: ConflictArbiter {
     /// Whether the floating composer, when its chat starts, should leave the user on their
     /// current view (⌘N, background) rather than jumping to the new session (⌘⇧N, reveal).
     public var newChatComposerStartsInBackground: Bool = false
+    /// Whether the floating composer should open straight into ephemeral (Scratch) chat mode,
+    /// set by the "New Scratch Chat" command. Reset each time the composer is presented.
+    public var newChatComposerStartsEphemeral: Bool = false
     /// Project to pre-select in the quick-add sheet (set when capturing from a
     /// project page; nil for a global Cmd-T capture).
     public var quickTodoProjectID: ProjectID?
