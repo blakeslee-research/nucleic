@@ -12,15 +12,15 @@ import NucleicCore
 /// "Usage" replaced the old "Recents" tab: recent chats are already listed per-project in the tree
 /// below, whereas nothing else surfaced how much of the Mac the sandbox fleet is using.
 enum SidebarMode: String, CaseIterable, Identifiable {
-    case usage
-    case intelligence
     case control
+    case intelligence
+    case usage
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .usage: "Usage"
+        case .usage: "Resources"
         case .intelligence: "Queue"
         case .control: "Control"
         }
