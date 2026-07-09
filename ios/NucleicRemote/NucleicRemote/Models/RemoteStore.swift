@@ -769,6 +769,9 @@ final class RemoteStore: ObservableObject {
             self.rebuildAggregate()
             self.refreshAggregate()
             self.flushPendingNotificationDecision()
+            // A link just came up — replay any intents the user took while we were optimistically
+            // pretending to be connected.
+            self.flushPendingActions()
             // A host that just connected (or reconnected) needs the current Live Activity token
             // so it can push while the phone is away — and the push-to-start token so it can create
             // the glance cold when work starts before the app is opened.
