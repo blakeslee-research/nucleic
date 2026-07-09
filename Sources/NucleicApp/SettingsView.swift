@@ -536,7 +536,6 @@ private struct MacVMSettingsTab: View {
         Form {
             virtualizationEngineSection
             computerUseSection
-            sessionDefaultsSection
             macOSSection
             linuxSection
             resourcesSection
@@ -547,6 +546,9 @@ private struct MacVMSettingsTab: View {
         .onAppear {
             reconcileBaseImageChoice()
             bundledApps = MacVMSettings.bundledAppPaths
+            // Exposing a session's own VMs is now always-on — normalize any stored opt-out.
+            exposeByDefault = true
+            linuxExposeByDefault = true
         }
         .sheet(isPresented: $showingPackages) { LinuxPackagesSheet() }
     }
