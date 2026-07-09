@@ -1369,6 +1369,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeLinuxVMName = name
             defer { Task { await manager.finished(name: name) } }
+            announceVMOpened(wasRunning: alreadyRunning, label: "Linux")
             emit(
                 .note(NoteEvent(
                     text: "Running in the Linux VM: \(Self.oneLine(call.command))",
