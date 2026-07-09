@@ -296,6 +296,18 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A Nucleic-managed Orchestra subagent request. Unlike Claude's native `Task` tool, this
+    /// creates an ordinary Nucleic session so the app owns the worker lifecycle, transcript,
+    /// sandbox/control routing, and model selection.
+    public struct OrchestraSubagentCall: Sendable {
+        public let task: String
+        public let prompt: String
+        public init(task: String, prompt: String) {
+            self.task = task
+            self.prompt = prompt
+        }
+    }
+
     public enum ContainerToolReply: Sendable {
         case denied(message: String)
         /// A `create`/`stop`/`remove`/`list` op succeeded. `name` echoes the affected container (empty
@@ -451,6 +463,7 @@ public actor MCPApprovalServer {
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
     public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
     public typealias ContainerToolHandler = @Sendable (ContainerToolCall) async -> ContainerToolReply
+    public typealias OrchestraSubagentHandler = @Sendable (OrchestraSubagentCall) async -> OrchestraSubagentResult
     public typealias VMControlHandler = @Sendable (VMControlCall) async -> VMControlReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
@@ -511,6 +524,9 @@ public actor MCPApprovalServer {
     public static let linuxVMControlToolName = "linux_vm_control"
     /// Fully-qualified name — the Linux-VM sibling of ``qualifiedMacVMControlToolName``.
     public static let qualifiedLinuxVMControlToolName = "mcp__nucleic__linux_vm_control"
+    public static let orchestraSubagentToolName = "nucleic_subagent"
+    /// Fully-qualified name — pre-allowed in Orchestra so spawning goes through Nucleic's handler.
+    public static let qualifiedOrchestraSubagentToolName = "mcp__nucleic__nucleic_subagent"
 
     private var listener: NWListener?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
@@ -529,6 +545,7 @@ public actor MCPApprovalServer {
     private var linuxVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var linuxVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var linuxContainerHandlers: [String: ContainerToolHandler] = [:]
+    private var orchestraSubagentHandlers: [String: OrchestraSubagentHandler] = [:]
     private var macVMControlHandlers: [String: VMControlHandler] = [:]
     private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
@@ -772,6 +789,7 @@ public actor MCPApprovalServer {
         macVMExecHandlers.removeAll()
         macVMComputerHandlers.removeAll()
         macVMOperatorHandlers.removeAll()
+        orchestraSubagentHandlers.removeAll()
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
@@ -826,6 +844,12 @@ public actor MCPApprovalServer {
     /// agent's container lifecycle ops (create/exec/stop/remove/list) to the container runner.
     public func registerLinuxContainer(token: String, handler: @escaping ContainerToolHandler) {
         linuxContainerHandlers[token] = handler
+    }
+
+    /// Register the per-session Nucleic-managed Orchestra subagent handler. Registering it advertises
+    /// `nucleic_subagent` and routes worker spawning back into the app instead of Claude's native Task.
+    public func registerOrchestraSubagent(token: String, handler: @escaping OrchestraSubagentHandler) {
+        orchestraSubagentHandlers[token] = handler
     }
 
     /// Register the per-session `mac_vm_control` handler — advertises the tool and routes the agent's
@@ -901,6 +925,7 @@ public actor MCPApprovalServer {
         linuxVMExecHandlers.removeValue(forKey: token)
         linuxVMComputerHandlers.removeValue(forKey: token)
         linuxContainerHandlers.removeValue(forKey: token)
+        orchestraSubagentHandlers.removeValue(forKey: token)
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
@@ -1032,6 +1057,20 @@ public actor MCPApprovalServer {
     }
 
     // MARK: - MCP / JSON-RPC dispatch
+
+    /// Whether `token` has any agent-callable MCP tool registered (ignoring the passive git/gh/
+    /// command report routes, which aren't tools). Gates the `/mcp` endpoint: Claude registers
+    /// `approve`; Codex/Grok register `check_conflict` (and the capability tools) but not `approve`,
+    /// so authorizing on `approve` alone would lock them out. Each tool is still individually gated
+    /// on its own handler in `tools/list` + `tools/call`, so a token only sees what it registered.
+    private func hasRegisteredMCPTool(_ token: String) -> Bool {
+        handlers[token] != nil || conflictHandlers[token] != nil || hostExecHandlers[token] != nil
+            || macVMExecHandlers[token] != nil || macVMComputerHandlers[token] != nil
+            || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
+            || linuxVMComputerHandlers[token] != nil || linuxContainerHandlers[token] != nil
+            || orchestraSubagentHandlers[token] != nil || macVMControlHandlers[token] != nil
+            || linuxVMControlHandlers[token] != nil
+    }
 
     private func handle(_ request: HTTPRequest) async -> HTTPResponse {
         guard request.method == "POST" else {
@@ -1474,6 +1513,39 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Only advertise nucleic_subagent when Orchestra is active for this session.
+            if orchestraSubagentHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraSubagentToolName),
+                        "description": .string(
+                            "Spawn a Nucleic-managed worker subagent for Orchestra. Use this instead "
+                                + "of native Task/Agent tools: Nucleic creates an ordinary observed "
+                                + "session for the worker, applies the user's configured worker model, "
+                                + "routes it through Nucleic Control/sandboxing, tracks its transcript "
+                                + "and approvals, waits for it to finish, then returns its final output. "
+                                + "Pass `task`: a short label for the worker session, and `prompt`: the "
+                                + "complete self-contained instructions the worker should execute. "
+                                + "Use multiple calls for independent subtasks when parallel worker "
+                                + "sessions are useful. Returns {ok, session_id, title, model, output} "
+                                + "or {ok:false, message}."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "task": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Short label for the worker session."),
+                                ]),
+                                "prompt": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Complete, self-contained instructions for the worker."),
+                                ]),
+                            ]),
+                            "required": .array([.string("task"), .string("prompt")]),
+                        ]),
+                    ]))
+            }
             // Only advertise mac_vm_control when this session can use the macOS VM (exec or computer).
             if macVMControlHandlers[token] != nil {
                 tools.append(Self.vmControlToolSchema(
@@ -1642,6 +1714,20 @@ public actor MCPApprovalServer {
                             message: "Agent-managed containers are not enabled.").wireJSON())
                 }
                 let reply = await linuxContainerHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.orchestraSubagentToolName:
+                let call = OrchestraSubagentCall(
+                    task: arguments?["task"]?.stringValue ?? "",
+                    prompt: arguments?["prompt"]?.stringValue ?? "")
+                guard let orchestraSubagentHandler = orchestraSubagentHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraSubagentResult.denied(
+                            message: "Nucleic-managed Orchestra subagents are not enabled.")
+                            .wireJSON())
+                }
+                let reply = await orchestraSubagentHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.macVMControlToolName:
