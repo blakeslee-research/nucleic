@@ -198,7 +198,7 @@
     <h2><span class="n">01</span>What the base image is</h2>
     <p class="lede">The base image is a golden macOS install that Nucleic builds once and stores in its Application Support folder. Every per-session VM is a fast <strong>copy-on-write clone</strong> of it, so the base is built and provisioned a single time and reused for every agent.</p>
     <p>Because the clone shares the base's disk blocks until it writes new ones, spinning up a fresh VM for a session is near-instant — the slow, one-time work of installing and provisioning macOS is already done and baked into the base. Everything an agent needs at runtime lives in that one image.</p>
-    <div class="callout note"><span class="lbl">Prerequisite</span>The macOS VM service must be on before you can build. In <span class="ui">Settings ▸ Virtual Machines</span>, turn on <span class="ui">Enable macOS VM service</span> — see <a href="/support/virtual-machines.html">macOS virtual machines: overview</a> for requirements and disk space.</div>
+    <div class="callout note"><span class="lbl">Prerequisite</span>The macOS engine must be on before you can build. In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Virtualization engine</span>, turn on <span class="ui">macOS</span> — see <a href="/support/virtual-machines.html">Virtual machines: overview</a> for requirements and disk space.</div>
   </section>
 
   <section id="build">
