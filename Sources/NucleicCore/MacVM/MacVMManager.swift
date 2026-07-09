@@ -244,6 +244,13 @@ public actor MacVMManager {
         await engine.runningVMs()
     }
 
+    /// The system-managed base-image VM booted for maintenance right now (app injection), for the
+    /// Control panel's Virtual Machines section, or `nil` when none is running. Kept separate from
+    /// ``runningVMs()`` (see the engine method).
+    public func baseMaintenanceVM() async -> MacVMMaintenanceInfo? {
+        await engine.baseMaintenanceVM()
+    }
+
     /// Current GUI screenshot (base64 JPEG) of the named VM for the live monitor panel, or `nil` when
     /// it isn't running / can't be captured. No lifecycle effect (doesn't boot or keep the VM alive).
     public func captureScreen(name: String) async -> String? {
