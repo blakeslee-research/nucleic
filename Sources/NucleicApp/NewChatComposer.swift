@@ -214,7 +214,7 @@ struct NewChatComposer: View {
                 .buttonStyle(.plain)
                 .frame(width: sendButtonWidth)
                 .help(submitMode.detail)
-                .disabled(selectedSummary == nil || !canStart)
+                .disabled(!canStart)
             }
             HStack(spacing: 8) {
                 autoToggle
