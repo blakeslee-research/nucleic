@@ -123,7 +123,7 @@ extension MacVMEngine {
             // Publish the installed-but-unprovisioned base first (so a provisioning failure doesn't
             // discard the multi-GB rootfs), then provision in place.
             var status = MacVMBaseStatus(
-                installed: true, provisioned: false, osVersion: "24.04", os: .linux)
+                installed: true, provisioned: false, osVersion: "25.10", os: .linux)
             writeBaseStatus(tmp, status)
             try? fm.removeItem(at: builtLinuxBaseDir)
             try fm.moveItem(at: tmp.root, to: builtLinuxBaseDir)

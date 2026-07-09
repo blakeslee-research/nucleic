@@ -56,7 +56,9 @@ macOS has no Linux filesystem tooling, so the ext4 root disk is assembled **insi
 two in-framework boots (`MacVMEngine+LinuxBase.swift`, `MacVMEngine+LinuxProvision.swift`). The host
 only downloads (and version-caches) three artifacts: an uncompressed arm64 kernel `Image` (gunzipped
 host-side if it's a gzip `vmlinuz`), a matching initrd, and the Ubuntu root filesystem tarball. Pinned
-Ubuntu 24.04 (noble) arm64 defaults ship in `MacVMSettings`, so it builds with zero configuration.
+Ubuntu 25.10 (questing) arm64 defaults ship in `MacVMSettings`, so it builds with zero configuration.
+25.10 is pinned (not the 24.04 LTS) because it ships **GNOME 49 / Mutter**, the Wayland compositor the
+in-guest semantic agent targets (docs/LINUX_VM_SEMANTIC_AGENT.md); a GNOME bump is a deliberate port.
 
 1. **Bootstrap boot** — the kernel + a tiny **busybox initramfs** (`guest/linux-base/bootstrap/init`,
    built by `scripts/build-linux-bootstrap.sh`) boot with the empty root disk attached and the
@@ -64,10 +66,11 @@ Ubuntu 24.04 (noble) arm64 defaults ship in `MacVMSettings`, so it builds with z
    in over virtiofs. `/init` formats `/dev/vda`, unpacks the rootfs, installs the agent + a first-boot
    unit + fstab + DHCP, and powers off.
 2. **Provision boot** — the installed rootfs boots; `nucleic-firstboot.service` runs
-   `provision-linux-guest.sh` once: `apt` installs a **minimal Wayland session** (the `labwc`
-   compositor + `greetd` auto-login + a terminal) so the surface has a live screen, plus the dev
-   toolchain (build tools, git, node, python). It writes `/var/lib/nucleic/provisioned`; the host waits
-   on that over the agent, then powers off to seal the base.
+   `provision-linux-guest.sh` once: `apt` installs a **GNOME 49 Wayland session** (`gnome-shell` /
+   Mutter + `gdm3` auto-login + GTK4 apps) so the surface has a live screen, turns the **AT-SPI
+   accessibility bus on** system-wide (`toolkit-accessibility`, the semantic agent's precondition), and
+   installs the dev toolchain (build tools, git, node, python + the AT-SPI GI bindings). It writes
+   `/var/lib/nucleic/provisioned`; the host waits on that over the agent, then powers off to seal the base.
 
 Session VMs are instant copy-on-write clones of the sealed base (`clonefile(2)` on the rootfs disk),
 exactly like the macOS path.
@@ -94,7 +97,7 @@ storageRoot/
 
 - `linuxServiceEnabled` — master switch (sibling of `serviceEnabled`).
 - `linuxExposeByDefault`, `linuxComputerUseByDefault` — per-session exposure.
-- `linuxKernelURL` / `linuxInitrdURL` / `linuxRootfsURL` — artifact sources (default: Ubuntu 24.04 arm64).
+- `linuxKernelURL` / `linuxInitrdURL` / `linuxRootfsURL` — artifact sources (default: Ubuntu 25.10 arm64).
 - `linuxBasePrebuiltPath` — clone a prebuilt base bundle instead of building.
 
 ## Try it (macvm-spike)

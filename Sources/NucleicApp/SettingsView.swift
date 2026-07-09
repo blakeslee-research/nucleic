@@ -776,7 +776,7 @@ private struct MacVMSettingsTab: View {
                     .settingsCaption()
 
                 DisclosureGroup("Advanced", isExpanded: $linuxAdvancedExpanded) {
-                    Text("Override the boot artifacts (leave blank for the pinned Ubuntu 24.04 arm64 "
+                    Text("Override the boot artifacts (leave blank for the pinned Ubuntu 25.10 arm64 "
                         + "defaults). The kernel may be a gzip vmlinuz; it's decompressed automatically.")
                         .settingsCaption()
                     TextField("Kernel URL", text: $linuxKernelURL, prompt: Text(MacVMSettings.defaultLinuxKernelURL))

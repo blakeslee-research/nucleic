@@ -18,8 +18,18 @@
 Companion to [LINUX_VM.md](LINUX_VM.md) (which this extends), [MACOS_VM_NATIVE_AGENT.md](MACOS_VM_NATIVE_AGENT.md)
 (the macOS semantic agent we reach parity with), and [VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md).
 
-**Status:** design / not yet started. Sequenced so that **every phase ships usable value** and the
-expensive parts are only entered if measurement forces them.
+**Status:** in progress. Sequenced so that **every phase ships usable value** and the expensive parts
+are only entered if measurement forces them.
+
+**Done so far:**
+- **Base migrated to the plan's target compositor.** The Linux base now provisions **GNOME 49 / Mutter
+  on Wayland** (was labwc): pinned artifacts bumped to **Ubuntu 25.10 "questing"** (`Project.swift`),
+  `provision-linux-guest.sh` installs `gnome-shell`/`gdm3` with auto-login and turns the **AT-SPI bus
+  on** system-wide (`toolkit-accessibility`). Pending a real base rebuild + boot validation on the host.
+- **Phase 0 probe written** (`scripts/a11y-probe.py`) with the results template
+  (`docs/M_A11Y_RESULTS.md`). Pending a real-guest run (no AT-SPI bus in the build container/host).
+
+**Resolved decisions (see §9):** a11y-agent language = **Rust**; compositor = **GNOME 49 / Mutter**.
 
 ---
 
@@ -297,7 +307,7 @@ Path A (Phases 0–2) is the shippable spine; Phase 3 is the differentiator, ent
 
 1. **A11y-agent language:** Rust (`atspi`, async, single static-ish binary, matches our "small agent"
    ethos) vs. Python (`pyatspi`/GI, faster to prototype, heavier runtime in the image). Recommendation:
-   **Rust**.
+   **Rust**. **✅ Decided: Rust.**
 2. **Transport:** reuse vsock **2035** with op-based dispatch to the a11y component, or a **second
    vsock port** dedicated to a11y (cleaner separation from the static C `ping`/`exec` agent)?
    Recommendation: **second port**, keep the C agent untouched.
@@ -305,5 +315,6 @@ Path A (Phases 0–2) is the shippable spine; Phase 3 is the differentiator, ent
    patches) vs. carry Newton's **GTK4 provider** push. Decide from Phase 0 geometry data.
 4. **Compositor:** GNOME/Mutter (assumed) vs. evaluate **KWin** (its scripting D-Bus exposes window
    geometry more readily, which could make Phase 2 cheaper). Recommendation: **confirm GNOME**, spot-
-   check KWin during Phase 0.
+   check KWin during Phase 0. **✅ Decided: GNOME 49 / Mutter** — base migrated (Ubuntu 25.10, GDM,
+   AT-SPI on). KWin spot-check deferred (not blocking).
 5. **Coverage bar:** which apps must reach semantic parity (defines "done" and the Phase 0 app set)?
