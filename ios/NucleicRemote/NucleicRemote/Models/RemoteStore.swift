@@ -1828,7 +1828,8 @@ final class RemoteStore: ObservableObject {
     private func demoMutateTodos(_ transform: ([WireTodo]) -> [WireTodo]) {
         dashboard = DashboardSnapshot(
             counts: dashboard.counts, activity: dashboard.activity, projects: dashboard.projects,
-            todos: transform(dashboard.todos), usage: dashboard.usage, statusFeeds: dashboard.statusFeeds)
+            todos: transform(dashboard.todos), usage: dashboard.usage,
+            codexUsage: dashboard.codexUsage, statusFeeds: dashboard.statusFeeds)
     }
 
 
