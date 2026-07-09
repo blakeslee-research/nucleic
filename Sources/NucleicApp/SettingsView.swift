@@ -612,235 +612,187 @@ private struct MacVMSettingsTab: View {
         .disabled(!supported)
     }
 
-    // MARK: - macOS guest sections
+    // MARK: - macOS (base image + included apps)
 
-    @ViewBuilder private var macOSServiceSection: some View {
-            Section("macOS virtual machines") {
-                Toggle("Enable macOS VM service", isOn: $serviceEnabled)
-                    .disabled(!supported)
-                if !supported {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        Text("Running macOS guests requires Apple silicon.").font(.caption)
-                    }
-                } else {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "internaldrive.fill").foregroundStyle(.orange)
-                        Text("Keep at least 64 GB of free disk space before enabling — the base "
-                            + "image, restore image, and per-session VM disks add up fast.")
-                            .font(.caption)
-                    }
-                    LearnMoreLink(url: SupportURL.macVMs)
-                }
-                Toggle("Kernel-level use", isOn: $computerUseByDefault)
-                    .disabled(!serviceEnabled || !supported)
-                    .onChange(of: computerUseByDefault) { _, isOn in
-                        // Semantic understanding builds on kernel-level use — turning the base off
-                        // turns the dependent off too, so it can't linger enabled on its own.
-                        if !isOn { axAgentEnabled = false }
-                    }
-                // Descriptions stay visible whenever their toggle is — so the user knows what each does
-                // before turning it on, not only after.
-                Text("Uses virtual drivers to work in the background, without opening a window, "
-                    + "capturing your mouse, or locking your keyboard.")
-                    .settingsCaption()
-                if computerUseByDefault {
-                    Toggle("Semantic understanding", isOn: $axAgentEnabled)
-                        .disabled(!serviceEnabled || !supported)
-                    Text("Improves the agent's understanding of human interfaces. Uses the guest's "
-                        + "software systems to read and act on the UI at the element level. "
-                        + "Increases token usage.")
-                        .settingsCaption()
-                }
-                LearnMoreLink(url: SupportURL.macVMComputerUse)
-
-                DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
-                    Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
-                        .disabled(!serviceEnabled || !supported)
-                }
+    @ViewBuilder private var macOSSection: some View {
+        Section("macOS virtual machines") {
+            if let baseOSVersion {
+                LabeledContent("Base image", value: "macOS \(baseOSVersion)")
             }
-    }
-
-    @ViewBuilder private var macOSBaseImageSection: some View {
-            Section("Base image") {
-                if let baseOSVersion {
-                    LabeledContent("Installed guest macOS", value: baseOSVersion)
+            if let baseProgress, !linuxBuilding {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(seenBuildPhases, id: \.self) { phase in
+                        buildStageRow(
+                            phase,
+                            active: phase == baseProgress.phase && phase != .ready,
+                            fraction: baseProgress.fraction,
+                            detail: phase == baseProgress.phase ? baseProgress.detail : nil)
+                    }
                 }
-                if let baseProgress, !linuxBuilding {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(seenBuildPhases, id: \.self) { phase in
-                            buildStageRow(
-                                phase,
-                                active: phase == baseProgress.phase && phase != .ready,
-                                fraction: baseProgress.fraction,
-                                detail: phase == baseProgress.phase ? baseProgress.detail : nil)
+                Text("This can take a while — installing and provisioning macOS downloads several "
+                    + "gigabytes and reboots the guest a few times. You can leave this and keep working; "
+                    + "it runs in the background.")
+                    .settingsCaption()
+                Button {
+                    Task {
+                        observingBaseVM.toggle()
+                        await store.setMacVMBaseObserver(visible: observingBaseVM)
+                    }
+                } label: {
+                    Label(
+                        observingBaseVM ? "Hide VM screen" : "Show VM screen",
+                        systemImage: observingBaseVM ? "eye.slash" : "eye")
+                }
+            } else if let baseStatus, baseStatus.installed {
+                // Built: the status line reads as "Ready — …", with the destructive/rebuild actions
+                // tucked into a trailing "…" menu so the settled state stays uncluttered.
+                HStack {
+                    baseStatusView(baseStatus)
+                    Spacer()
+                    Menu {
+                        Button {
+                            Task { await runBaseBuild() }
+                        } label: {
+                            Label("Rebuild / re-provision base image", systemImage: "arrow.clockwise")
                         }
-                    }
-                    Text("This can take a while — installing and provisioning macOS downloads several "
-                        + "gigabytes and reboots the guest a few times. You can leave this and keep working; "
-                        + "it runs in the background.")
-                        .settingsCaption()
-                    Button {
-                        Task {
-                            observingBaseVM.toggle()
-                            await store.setMacVMBaseObserver(visible: observingBaseVM)
-                        }
-                    } label: {
-                        Label(
-                            observingBaseVM ? "Hide VM screen" : "Show VM screen",
-                            systemImage: observingBaseVM ? "eye.slash" : "eye")
-                    }
-                    Text("Opens a live window of the base VM during the build — watch (or click into) a "
-                        + "build that's stuck, e.g. a first-boot Setup Assistant blocking the automated "
-                        + "provisioning.")
-                        .settingsCaption()
-                } else {
-                    Button {
-                        Task { await runBaseBuild() }
-                    } label: {
-                        Label(
-                            baseStatus?.installed == true
-                                ? "Rebuild / re-provision base image" : "Build base image",
-                            systemImage: "square.and.arrow.down.on.square")
-                            .padding(.vertical, 4)
-                    }
-                    .disabled(!supported || building || deleting)
-                    LearnMoreLink("How base-image builds work", url: SupportURL.macVMBaseImage)
-                    if let baseStatus, baseStatus.installed {
-                        baseStatusView(baseStatus)
                         Button(role: .destructive) {
                             confirmingBaseDelete = true
                         } label: {
                             Label("Delete base image…", systemImage: "trash")
                         }
-                        .disabled(!supported || building || deleting)
-                        Text("Removes the installed base so the next build reinstalls macOS from "
-                            + "scratch — unlike Rebuild, which only re-runs provisioning on the existing "
-                            + "install. Re-downloads the ~14 GB restore image.")
-                            .settingsCaption()
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .disabled(!supported || building || deleting)
                 }
-                if let buildError {
-                    Text(buildError).font(.caption).foregroundStyle(.red)
+            } else {
+                Button {
+                    Task { await runBaseBuild() }
+                } label: {
+                    Label("Build base image", systemImage: "square.and.arrow.down.on.square")
+                        .padding(.vertical, 4)
                 }
-                Picker("Base macOS version", selection: $restoreImageChoice) {
-                    ForEach(Self.ipswCatalog) { choice in
-                        Text(choice.label).tag(choice.id)
-                    }
-                }
-                .onChange(of: restoreImageChoice) { _, newValue in
-                    applyIPSWChoice(newValue)
+                .disabled(!supported || building || deleting)
+                LearnMoreLink("How base-image builds work", url: SupportURL.macVMBaseImage)
+            }
+            if let buildError {
+                Text(buildError).font(.caption).foregroundStyle(.red)
+            }
+            Picker("Base macOS version", selection: $restoreImageChoice) {
+                ForEach(Self.ipswCatalog) { choice in
+                    Text(choice.label).tag(choice.id)
                 }
             }
-            .disabled(!supported)
-            .confirmationDialog(
-                "Delete the installed base image?", isPresented: $confirmingBaseDelete,
-                titleVisibility: .visible
-            ) {
-                Button("Delete & reinstall (keep download)", role: .destructive) {
-                    Task { await deleteBaseImage(includingRestoreImages: false) }
-                }
-                Button("Delete & re-download everything", role: .destructive) {
-                    Task { await deleteBaseImage(includingRestoreImages: true) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Removes the installed macOS base so the next build reinstalls from scratch — "
-                    + "unlike Rebuild, which only re-provisions the existing install. Keep the cached "
-                    + "~14 GB restore image for a faster reinstall, or re-download it too for a fully "
-                    + "clean slate. Running sessions and any configured prebuilt base are unaffected.")
+            .onChange(of: restoreImageChoice) { _, newValue in
+                applyIPSWChoice(newValue)
             }
+
+            includedAppsControls
+
+            DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
+                Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
+                    .disabled(!serviceEnabled || !supported)
+            }
+        }
+        .disabled(!serviceEnabled || !supported)
+        .confirmationDialog(
+            "Delete the installed base image?", isPresented: $confirmingBaseDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete & reinstall (keep download)", role: .destructive) {
+                Task { await deleteBaseImage(includingRestoreImages: false) }
+            }
+            Button("Delete & re-download everything", role: .destructive) {
+                Task { await deleteBaseImage(includingRestoreImages: true) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes the installed macOS base so the next build reinstalls from scratch — "
+                + "unlike Rebuild, which only re-provisions the existing install. Keep the cached "
+                + "~14 GB restore image for a faster reinstall, or re-download it too for a fully "
+                + "clean slate. Running sessions and any configured prebuilt base are unaffected.")
+        }
     }
 
-    @ViewBuilder private var includedAppsSection: some View {
-            Section("Included apps") {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Drag in — or browse for — “.app” bundles to bake into the base image's "
-                        + "Applications folder, so every session VM has them. They're included when you "
-                        + "build the base — or add them to an existing base (or running VMs) with the "
-                        + "buttons below, no full rebuild needed.")
-                        .settingsCaption()
-
-                    if bundledApps.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "square.and.arrow.down")
-                                .foregroundStyle(.secondary)
-                            Text("Drop “.app” bundles here, or use “Add app…”.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 6)
-                    } else {
-                        ForEach(bundledApps, id: \.self) { path in
-                            includedAppRow(path)
-                        }
-                    }
-
-                    HStack {
-                        Button {
-                            chooseApps()
-                        } label: {
-                            Label("Add app…", systemImage: "plus")
-                        }
-                        if !bundledApps.isEmpty {
-                            Spacer()
-                            Text("^[\(bundledApps.count) app](inflect: true)")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
+    /// The "Included apps" controls — a drop zone plus the import/copy actions — merged inline into
+    /// the macOS section. No sub-header or blurb: the drop zone's placeholder is self-explanatory.
+    @ViewBuilder private var includedAppsControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if bundledApps.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.and.arrow.down")
+                        .foregroundStyle(.secondary)
+                    Text("Drop “.app” bundles here, or use “Add app…”.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(
-                            appDropTargeted ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear),
-                            style: StrokeStyle(lineWidth: 2, dash: [5]))
-                )
-                .dropDestination(for: URL.self) { urls, _ in
-                    addApps(urls)
-                } isTargeted: { appDropTargeted = $0 }
-
-                if let baseStatus, baseStatus.installed {
-                    Button {
-                        Task { await addAppsToBase() }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if addingToBase { ProgressView().controlSize(.small) }
-                            Label("Add to base image", systemImage: "square.and.arrow.down.on.square")
-                        }
-                    }
-                    .disabled(addingToBase || building || deleting || bundledApps.isEmpty)
-                    Text("Adds the apps above to the existing base image without a full rebuild: boots "
-                        + "the base briefly, copies them into its Applications folder, and powers it "
-                        + "off. New session VMs then include them. (Takes a minute or two.)")
-                        .settingsCaption()
-                    if let baseAddStatus {
-                        Text(baseAddStatus).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-
-                if !runningVMs.isEmpty {
-                    Button {
-                        Task { await pushAppsToRunningVMs() }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if pushingApps { ProgressView().controlSize(.small) }
-                            Label(
-                                "Copy to \(runningVMs.count) running VM\(runningVMs.count == 1 ? "" : "s")",
-                                systemImage: "arrow.down.app")
-                        }
-                    }
-                    .disabled(pushingApps || bundledApps.isEmpty)
-                    Text("Also streams the apps into each already-running VM's Applications folder over "
-                        + "the guest agent (no restart). Existing copies are replaced.")
-                        .settingsCaption()
-                    if let appPushStatus {
-                        Text(appPushStatus).font(.caption).foregroundStyle(.secondary)
-                    }
+                .padding(.vertical, 6)
+            } else {
+                ForEach(bundledApps, id: \.self) { path in
+                    includedAppRow(path)
                 }
             }
-            .disabled(!serviceEnabled || !supported)
+
+            HStack {
+                Button {
+                    chooseApps()
+                } label: {
+                    Label("Add app…", systemImage: "plus")
+                }
+                if !bundledApps.isEmpty {
+                    Spacer()
+                    Text("^[\(bundledApps.count) app](inflect: true)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(
+                    appDropTargeted ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear),
+                    style: StrokeStyle(lineWidth: 2, dash: [5]))
+        )
+        .dropDestination(for: URL.self) { urls, _ in
+            addApps(urls)
+        } isTargeted: { appDropTargeted = $0 }
+
+        if let baseStatus, baseStatus.installed {
+            Button {
+                Task { await addAppsToBase() }
+            } label: {
+                HStack(spacing: 6) {
+                    if addingToBase { ProgressView().controlSize(.small) }
+                    Label("Import", systemImage: "square.and.arrow.down.on.square")
+                }
+                .padding(.vertical, 4)
+            }
+            .disabled(addingToBase || building || deleting || bundledApps.isEmpty)
+            if let baseAddStatus {
+                Text(baseAddStatus).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+
+        if !runningVMs.isEmpty {
+            Button {
+                Task { await pushAppsToRunningVMs() }
+            } label: {
+                HStack(spacing: 6) {
+                    if pushingApps { ProgressView().controlSize(.small) }
+                    Label(
+                        "Copy to \(runningVMs.count) running VM\(runningVMs.count == 1 ? "" : "s")",
+                        systemImage: "arrow.down.app")
+                }
+            }
+            .disabled(pushingApps || bundledApps.isEmpty)
+            if let appPushStatus {
+                Text(appPushStatus).font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     // MARK: - Linux guest sections
