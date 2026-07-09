@@ -744,7 +744,7 @@ import Testing
         #expect(MacVMPackage.named("nope") == nil)
     }
 
-    @Test func installShellCoversOnlyInstallableIDsAndEmitsMarkers() {
+    @Test func installShellCoversOnlyInstallableIDsAndEmitsMarkers() throws {
         // Unknown and unavailable ids are dropped; an all-unusable set yields nil so callers skip the
         // guest round-trip entirely.
         #expect(MacVMPackage.installShell(forIDs: []) == nil)
