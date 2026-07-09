@@ -39,8 +39,8 @@ apt-get update -y || true
 # registry the semantic agent consumes), and the bits a host-driven desktop needs (virtio_gpu lives in
 # linux-modules-extra for our external cloud kernel). Deliberately NOT the full ubuntu-desktop (no
 # snaps) — just Shell + the reference apps.
-log "installing the GNOME 49 Wayland desktop"
-progress "Installing the desktop (GNOME 49 / Mutter + GDM)"
+log "installing the GNOME Wayland desktop"
+progress "Installing the desktop (GNOME / Mutter + GDM)"
 apt-get install -y --no-install-recommends \
     gnome-session gnome-shell gnome-shell-extension-prefs gdm3 \
     gnome-console gnome-text-editor \
