@@ -166,8 +166,10 @@ extension MacVMEngine {
 
     // MARK: - Provisioning payload + bootstrap initramfs
 
-    /// Stage the phase-1 provisioning payload into a temp directory the bootstrap mounts over virtiofs:
-    /// the Ubuntu rootfs tarball, the vsock agent binary, and the provisioning script + systemd units.
+    /// Stage the phase-1 provisioning payload into a temp directory (packed into the payload disk by
+    /// ``makePayloadDiskImage``): the Ubuntu rootfs tarball, the vsock agent binary, the provisioning
+    /// script + systemd units, and the **kernel modules** matching the external kernel (baked into the
+    /// rootfs by the bootstrap — the cloud rootfs ships none, and modern kernels modularize vsock/gpu).
     func stageProvisioningPayload(rootfsTarball: URL) throws -> URL {
         let fm = FileManager.default
         let dir = storageRoot.appendingPathComponent("linux-prov-payload", isDirectory: true)
@@ -188,7 +190,40 @@ extension MacVMEngine {
         try fm.copyItem(
             at: linuxAsset("guest/linux-base/provision/nucleic-firstboot.service"),
             to: dir.appendingPathComponent("nucleic-firstboot.service"))
+        try stageKernelModules(into: dir)
         return dir
+    }
+
+    /// Fetch the `linux-modules{,-extra}-<ver>-generic` matching the external kernel (version pinned by
+    /// the cloud image manifest) into `dir/modules.tar.gz` via `scripts/fetch-kernel-modules.sh`. The
+    /// base boots an external kernel against a modules-less cloud rootfs; without these the in-guest
+    /// agent can't bind AF_VSOCK (module) and the desktop has no virtio_gpu.
+    private func stageKernelModules(into dir: URL) throws {
+        // Derive the image manifest URL from the rootfs URL (…-root.tar.xz → ….manifest).
+        var manifest = MacVMSettings.linuxRootfsURL
+        for suffix in ["-root.tar.xz", "-root.tar.gz"] where manifest.hasSuffix(suffix) {
+            manifest = String(manifest.dropLast(suffix.count)) + ".manifest"
+            break
+        }
+        let script = linuxAsset("scripts/fetch-kernel-modules.sh")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [script.path, manifest, dir.path]
+        // macOS has no system zstd (Debian debs are data.tar.zst); make Homebrew/CI zstd discoverable.
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+        proc.environment = env
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0,
+            FileManager.default.fileExists(atPath: dir.appendingPathComponent("modules.tar.gz").path)
+        else {
+            throw MacVMError.provisionFailed(
+                "could not fetch the kernel modules matching the external kernel "
+                    + "(scripts/fetch-kernel-modules.sh exited \(proc.terminationStatus)). The base boots an "
+                    + "external kernel against a modules-less cloud rootfs; without vsock/gpu modules the "
+                    + "in-guest agent can't come up. Needs curl + a zstd decoder on PATH (brew install zstd).")
+        }
     }
 
     /// Build (once, cached) the bootstrap initramfs via `scripts/build-linux-bootstrap.sh` — portable
