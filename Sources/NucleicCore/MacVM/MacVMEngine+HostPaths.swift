@@ -25,6 +25,7 @@ private let hostPathLog = Logger(subsystem: "com.nucleic", category: "macvm.host
 // The script is idempotent (safe to run on every boot / clone restart) and best-effort (a failure for
 // one share never aborts the others or the boot). It is built by a pure function so it's unit-testable.
 
+#if arch(arm64)
 extension MacVMEngine {
     /// Where a **macOS** guest automounts virtiofs shares (Apple's fixed automount location); each
     /// share appears as `<root>/<name>`.
