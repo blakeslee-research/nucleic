@@ -4681,11 +4681,18 @@ public final class AppStore: ConflictArbiter {
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try? await database.saveSession(session)
         upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
-        // Push the new row to connected viewers (phones, peer Macs mirroring this sidebar).
-        // An *idle* creation (empty prompt — Cmd-N, or a peer's remote "New chat") emits no
-        // transcript event, so without this it stays invisible to them until the next
-        // reconnect or unrelated broadcast.
-        broadcast(.sessionUpdated(wireSummary(for: session)))
+        if ephemeral {
+            // Seed the per-session persistence choice from the app default; the in-window
+            // Ephemeral/Saved switch flips it later. Saved chats stay in the DB under the reserved
+            // id; truly-ephemeral ones (absent from the set) are discarded when their window closes.
+            if EphemeralChatPolicy.savedByDefault { ephemeralPersistedSessions.insert(sessionID) }
+        } else {
+            // Push the new row to connected viewers (phones, peer Macs mirroring this sidebar).
+            // An *idle* creation (empty prompt — Cmd-N, or a peer's remote "New chat") emits no
+            // transcript event, so without this it stays invisible to them until the next
+            // reconnect or unrelated broadcast. Ephemeral chats are local-only and never broadcast.
+            broadcast(.sessionUpdated(wireSummary(for: session)))
+        }
 
         observe(controller, sessionID)
         if !trimmedPrompt.isEmpty {
