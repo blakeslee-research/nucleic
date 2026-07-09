@@ -1590,6 +1590,8 @@ private struct ControlSettingsTab: View {
     private var controlMemoryGiB = ContainerServiceSettings.recommendedControlContainerMemoryGiB()
     @AppStorage(ContainerServiceSettings.controlAuthModeKey)
     private var authMode = ControlAuthMode.oauth.rawValue
+    @AppStorage(ContainerServiceSettings.codexControlAuthModeKey)
+    private var codexAuthMode = ControlAuthMode.oauth.rawValue
     @AppStorage(ContainerServiceSettings.splitControlContainersByBackendKey)
     private var splitContainersByBackend = false
     @AppStorage(ContainerServiceSettings.vsockControlPlaneEnabledKey)
