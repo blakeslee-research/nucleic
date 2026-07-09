@@ -509,6 +509,38 @@ public enum ContainerServiceSettings {
         MemoryManagementLevel(rawValue: defaults.string(forKey: memoryManagementKey) ?? "")
             ?? .conservative
     }
+
+    /// Whether a sandboxed agent may spin up its OWN throwaway Linux containers (the `linux_container`
+    /// tool) for lightweight work it wants isolated from its main sandbox — a fresh copy of the same
+    /// image, managed by the agent (create/exec/stop/remove). Containers are the lightest rung of the
+    /// virtualization ladder (far cheaper than a Linux or macOS VM), so this is ON by default whenever
+    /// the container service is on. Turning it off hides the tool without disabling the agent's own
+    /// primary sandbox container.
+    public static let agentContainersEnabledKey = "nucleic.container.agentContainersEnabled"
+
+    /// Whether sandboxed agents are offered the `linux_container` tool (defaults to `true` when unset;
+    /// an explicit stored `false` still wins). Only meaningful while the container service is on.
+    public static var agentContainersEnabled: Bool {
+        serviceEnabled && (defaults.object(forKey: agentContainersEnabledKey) as? Bool ?? true)
+    }
+}
+
+/// Which guest a *general* (OS-agnostic) computer-use task should default to when both the Linux and
+/// macOS VM services are available. Mac-only work (driving Xcode, a macOS/iOS app) always uses the
+/// macOS VM regardless; this only settles the tie for tasks that could run on either desktop. Linux
+/// is the default because a Linux guest is lighter and boots faster (docs/LINUX_VM.md). Surfaced in
+/// Settings ▸ Virtual Machines and fed into the agent's build guidance so it reaches for the right VM.
+public enum ComputerUseVMType: String, CaseIterable, Sendable, Codable {
+    case linux
+    case macOS
+
+    /// Human label for the settings picker and prompt guidance.
+    public var label: String {
+        switch self {
+        case .linux: return "Linux"
+        case .macOS: return "macOS"
+        }
+    }
 }
 
 /// App-wide settings for the **macOS-guest VM** service (Apple `Virtualization` framework) — the
