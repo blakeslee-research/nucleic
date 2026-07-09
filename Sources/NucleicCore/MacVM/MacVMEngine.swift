@@ -392,6 +392,39 @@ public actor MacVMEngine {
         syncBackgroundActivity()
     }
 
+    /// Suspend (pause/freeze) the named running guest in place: it keeps its host RAM but stops
+    /// consuming CPU, and ``resume(name:)`` thaws it instantly. Cheaper to resume than a ``stop``→boot,
+    /// but (unlike stop) does NOT free the guest's RAM. Returns `true` once paused; `false` when the VM
+    /// isn't running or the guest couldn't be paused.
+    @discardableResult
+    public func suspend(name: String) async -> Bool {
+        #if arch(arm64)
+        guard let entry = live[name] else { return false }
+        let ok = await entry.instance.pause()
+        if ok { live[name]?.paused = true }
+        return ok
+        #else
+        return false
+        #endif
+    }
+
+    /// Resume (thaw) a suspended guest. Returns `true` once resumed; `false` when the VM isn't running
+    /// or wasn't paused.
+    @discardableResult
+    public func resume(name: String) async -> Bool {
+        #if arch(arm64)
+        guard let entry = live[name] else { return false }
+        let ok = await entry.instance.resume()
+        if ok { live[name]?.paused = false }
+        return ok
+        #else
+        return false
+        #endif
+    }
+
+    /// Whether the named VM is currently paused (suspended). `false` when it isn't running.
+    public func isPaused(_ name: String) async -> Bool { live[name]?.paused ?? false }
+
     /// Stop then re-boot the guest in place (reuses the clone; reclaims the host RAM a long-running VM
     /// holds). No-op if the engine never saw this VM.
     public func restart(name: String) async {
