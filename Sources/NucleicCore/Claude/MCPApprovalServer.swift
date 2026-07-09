@@ -1129,43 +1129,53 @@ public actor MCPApprovalServer {
             return rpcResult(id: id, result: .object([:]))
 
         case "tools/list":
-            var tools: [JSONValue] = [
-                .object([
-                    "name": .string(Self.toolName),
-                    "description": .string(
-                        "Ask the Nucleic user to approve or deny a gated tool call."),
-                    "inputSchema": .object([
-                        "type": .string("object"),
-                        "properties": .object([
-                            "tool_name": .object(["type": .string("string")]),
-                            "input": .object(["type": .string("object")]),
-                            "tool_use_id": .object(["type": .string("string")]),
-                        ]),
-                        "required": .array([.string("tool_name"), .string("input")]),
-                    ]),
-                ]),
-                .object([
-                    "name": .string(Self.conflictToolName),
-                    "description": .string(
-                        "Before starting a distinct task that edits files, check whether it "
-                            + "conflicts with another currently-active Nucleic agent. Pass a "
-                            + "one-line task description and the repo-relative files/areas you "
-                            + "expect to change. If the result says the task was deferred or "
-                            + "cancelled, STOP and do not edit; if it says proceed (or there is "
-                            + "no conflict), continue."),
-                    "inputSchema": .object([
-                        "type": .string("object"),
-                        "properties": .object([
-                            "task": .object(["type": .string("string")]),
-                            "files": .object([
-                                "type": .string("array"),
-                                "items": .object(["type": .string("string")]),
+            var tools: [JSONValue] = []
+            // `approve` — only for tokens whose backend drives approvals through us (Claude). Codex
+            // and Grok use their own native approvals and never register this handler, so it stays
+            // hidden from them rather than advertising a tool they can't use.
+            if handlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.toolName),
+                        "description": .string(
+                            "Ask the Nucleic user to approve or deny a gated tool call."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "tool_name": .object(["type": .string("string")]),
+                                "input": .object(["type": .string("object")]),
+                                "tool_use_id": .object(["type": .string("string")]),
                             ]),
+                            "required": .array([.string("tool_name"), .string("input")]),
                         ]),
-                        "required": .array([.string("task")]),
-                    ]),
-                ]),
-            ]
+                    ]))
+            }
+            // `check_conflict` — any backend that registered the conflict handler (Claude, Codex,
+            // Grok), so every agent can proactively avoid colliding with another active session.
+            if conflictHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.conflictToolName),
+                        "description": .string(
+                            "Before starting a distinct task that edits files, check whether it "
+                                + "conflicts with another currently-active Nucleic agent. Pass a "
+                                + "one-line task description and the repo-relative files/areas you "
+                                + "expect to change. If the result says the task was deferred or "
+                                + "cancelled, STOP and do not edit; if it says proceed (or there is "
+                                + "no conflict), continue."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "task": .object(["type": .string("string")]),
+                                "files": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("string")]),
+                                ]),
+                            ]),
+                            "required": .array([.string("task")]),
+                        ]),
+                    ]))
+            }
             // Only advertise host_exec when this session opted into host build/run.
             if hostExecHandlers[token] != nil {
                 tools.append(
