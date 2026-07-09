@@ -334,16 +334,34 @@ struct RootView: View {
     @ViewBuilder
     private var topModeSection: some View {
         switch sidebarMode {
-        case .usage:
-            // The live resource-usage rollup that replaced Recents: every container/VM Nucleic is
-            // running, each with its own CPU/RAM meter, over a combined "share of this Mac" total.
-            // Renders `embedded` as a single list row like the other queue panes so it scrolls with
-            // the list (recent chats it displaced are still listed per-project in the tree below).
-            SidebarUsagePanel(bodyHeight: sectionMaxHeight)
+        case .recents:
+            // Lead with a status header, the way the AI and Control panels open with
+            // their own one-line summary (running/idle, lock counts) and a divider. Here
+            // it's a glanceable rollup of the recent chats — how many there are, how many
+            // are working, how many are waiting on you — so the space above the list
+            // carries information instead of sitting blank.
+            let recents = store.recentSummaries()
+            recentsHeader(recents)
+                // The queue panes carry the divider's lower gap inside their single row; the
+                // Recents header is its own list row, so its divider reads tighter against the
+                // first session below. Add the matching gap explicitly.
+                .padding(.bottom, 8)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
-                .transition(.move(edge: .top).combined(with: .opacity))
+            // "Recents" pins the most-recently-active chats across every project, each
+            // tagged with its project name (see `recentsRow`), so the user lands back on
+            // what they were doing without hunting per-project.
+            // Key these rows by a Recents-specific identity, NOT the raw `SessionID`.
+            // A recent session also appears under its own project further down this
+            // same `List`, so sharing `id` across both rows is a duplicate-ID bug:
+            // SwiftUI reuses one row's content for the other, which is why the
+            // project-name subtext would drop out of Recents or bleed onto the
+            // in-project row. The distinct id keeps the two rows independent.
+            ForEach(recents, id: \.recentsRowID) { summary in
+                recentsRow(summary)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
         case .intelligence:
             SidebarIntelligencePanel(bodyHeight: sectionMaxHeight)
                 .listRowInsets(EdgeInsets())
