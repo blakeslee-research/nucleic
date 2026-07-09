@@ -1414,7 +1414,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeLinuxVMName = name
             defer { Task { await manager.finished(name: name) } }
-            announceVMOpened(wasRunning: alreadyRunning, label: "Linux")
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux")
             emit(
                 .note(NoteEvent(
                     text: "Running in the Linux VM: \(Self.oneLine(call.command))",
@@ -1464,7 +1464,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeLinuxVMName = name
             defer { Task { await manager.finished(name: name) } }
-            announceVMOpened(wasRunning: alreadyRunning, label: "Linux")
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux")
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
                 ref: call.ref, value: call.value,
