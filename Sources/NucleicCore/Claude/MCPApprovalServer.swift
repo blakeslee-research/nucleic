@@ -1440,6 +1440,18 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Only advertise mac_vm_control when this session can use the macOS VM (exec or computer).
+            if macVMControlHandlers[token] != nil {
+                tools.append(Self.vmControlToolSchema(
+                    name: Self.macVMControlToolName, osLabel: "macOS",
+                    sibling: Self.macVMExecToolName))
+            }
+            // Only advertise linux_vm_control when this session can use the Linux VM.
+            if linuxVMControlHandlers[token] != nil {
+                tools.append(Self.vmControlToolSchema(
+                    name: Self.linuxVMControlToolName, osLabel: "Linux",
+                    sibling: Self.linuxVMExecToolName))
+            }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
