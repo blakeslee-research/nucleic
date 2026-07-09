@@ -736,6 +736,25 @@ public enum MacVMSettings {
         defaults.set(paths, forKey: bundledAppPathsKey)
     }
 
+    /// Ids of the **common packages** (``MacVMPackage``) the operator opted into installing in the base
+    /// image — Settings ("macOS virtual machines" → "Common packages"). Unlike ``bundledAppPaths``
+    /// (local `.app` bundles the user supplies), these are well-known tools the guest fetches and
+    /// installs itself during provisioning (e.g. the latest Chrome). Stored as a plain `[String]`.
+    public static let selectedPackagesKey = "nucleic.macvm.selectedPackages"
+
+    /// Selected common-package ids, filtered to catalog entries that are actually installable (an
+    /// unknown or not-yet-supported/grayed-out id is silently dropped — a placeholder can never be
+    /// selected). Order follows the stored selection.
+    public static var selectedPackageIDs: [String] {
+        let installable = Set(MacVMPackage.catalog.filter { $0.isInstallable }.map { $0.id })
+        return (defaults.stringArray(forKey: selectedPackagesKey) ?? []).filter { installable.contains($0) }
+    }
+
+    /// Persist the selected common-package ids (see ``selectedPackageIDs``).
+    public static func setSelectedPackageIDs(_ ids: [String]) {
+        defaults.set(ids, forKey: selectedPackagesKey)
+    }
+
     private static func resource(_ key: String, default fallback: Int) -> Int {
         let v = defaults.integer(forKey: key)
         return v > 0 ? v : fallback

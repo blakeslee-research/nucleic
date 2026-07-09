@@ -454,6 +454,30 @@ advertised (and pre-allowed) whenever the session can use the macOS VM at all, i
 | `baseDiskGiB` | 96 | System-disk size the base is installed into; clones inherit it CoW. |
 | `maxConcurrentVMs` | 2 | Concurrent running-guest ceiling — macOS caps simultaneous macOS guests (§10.1). |
 | `sshUser` | `agent` | The in-guest account Nucleic SSHes in as (baked into the base by provisioning). |
+| `bundledAppPaths` | unset | Host paths of user-provided `.app` bundles to bake into the base's `/Applications` (§9.1). |
+| `selectedPackages` | unset | Ids of the **common packages** (`MacVMPackage`) to install into the base (§9.1). |
+
+### 9.1 Baking in apps & common packages
+
+Two ways to customize what every session clone ships with, both surfaced under Settings → "macOS
+virtual machines":
+
+- **Included apps** (`bundledAppPaths`) — local `.app` bundles the *operator supplies*. The engine
+  stages each into the provisioning share's `user-apps/` and the provisioner copies them into the
+  guest's `/Applications` (`provision-macos-guest.sh` §7½).
+- **Common packages** (`selectedPackages`) — curated, well-known tools the *guest fetches and installs
+  itself* (`MacVMPackage.catalog`). Currently **Google Chrome** (latest stable, a public universal DMG,
+  fully unattended) and **Xcode** (a grayed-out placeholder — a macOS 27 guest needs an Apple-ID-gated
+  Xcode *beta* that can't be fetched unattended, so it's scaffolding for a future automatable path).
+  `MacVMPackage.installShell(forIDs:)` is the single source of truth for the guest-side install shell:
+  the engine writes it into the share as `install-packages.sh`, which the provisioner runs
+  (`provision-macos-guest.sh` §7¾).
+
+Both also install **after the fact** without a full rebuild, via the same Settings controls:
+`MacVMEngine.installApps…` / `installPackages…` (`MacVMEngine+InstallApps.swift` /
+`MacVMEngine+InstallPackages.swift`) run over the native agent's vsock `exec`, either into a **running**
+session clone ("Install/Copy to running VMs") or into the **golden base** ("Import" — boot writable →
+install → power off clean, so future clones inherit it).
 
 ---
 

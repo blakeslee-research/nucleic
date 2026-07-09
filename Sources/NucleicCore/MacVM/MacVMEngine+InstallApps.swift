@@ -220,7 +220,8 @@ extension MacVMEngine {
 
     /// Wait (bounded) until the agent in `instance` answers a vsock `ping` — the instance-based twin of
     /// ``awaitAgentReady(name:)`` for a VM booted outside the `live` registry (the base injection).
-    private func awaitAgentReady(onInstance instance: MacVMInstance, timeout: TimeInterval = 300)
+    /// Shared by the app and common-package base injectors (`MacVMEngine+InstallPackages.swift`).
+    func awaitAgentReady(onInstance instance: MacVMInstance, timeout: TimeInterval = 300)
         async throws
     {
         let deadline = Date().addingTimeInterval(timeout)
@@ -246,7 +247,8 @@ extension MacVMEngine {
     /// Cleanly power the injection guest off (so the base disk quiesces before it's cloned again):
     /// ask the guest to `shutdown -h` via the agent account's password, then wait for it to stop,
     /// force-stopping only if it overruns. Best effort — a torn disk is the thing we're avoiding.
-    private func shutdownBaseGuest(_ instance: MacVMInstance) async {
+    /// Shared by the app and common-package base injectors (`MacVMEngine+InstallPackages.swift`).
+    func shutdownBaseGuest(_ instance: MacVMInstance) async {
         if let password = try? resolveAgentPassword() {
             let body = "printf '%s\\n' \(Self.shQuote(password)) | /usr/bin/sudo -S -k /sbin/shutdown -h now"
             // Fire-and-forget: the connection dies as the guest powers down, so don't await an exit.

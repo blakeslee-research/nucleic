@@ -216,6 +216,16 @@ extension MacVMEngine {
             }
         }
 
+        // Stage the guest-side installer for any operator-selected "Common packages" (Settings) as
+        // `install-packages.sh`; the provisioner runs it near the end and each package fetches +
+        // installs itself in the guest (e.g. the latest Chrome, over the guest's NAT network). Nothing
+        // selected → no file, and the provisioner skips the phase.
+        if let pkgShell = MacVMPackage.installShell(forIDs: MacVMSettings.selectedPackageIDs) {
+            try? pkgShell.write(
+                to: stageDir.appendingPathComponent("install-packages.sh"),
+                atomically: true, encoding: .utf8)
+        }
+
         let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
         try Self.provisionBootstrapScript(user: user).write(
             to: bootstrapURL, atomically: true, encoding: .utf8)

@@ -140,6 +140,22 @@ public actor MacVMManager {
         try await engine.installAppsIntoBase(appPaths: appPaths)
     }
 
+    /// Install "Common packages" (``MacVMPackage``) into a running guest over vsock (forwards to the
+    /// engine; no lifecycle effect) — pushing Settings' selection into a live clone without a rebuild.
+    /// Returns the package ids that landed.
+    @discardableResult
+    public func installPackages(name: String, packageIDs: [String]) async throws -> [String] {
+        try await engine.installPackages(name: name, packageIDs: packageIDs)
+    }
+
+    /// Install "Common packages" into the golden base image without a full rebuild: the engine briefly
+    /// boots the base, runs the installer, and powers it off (forwards to the engine). Returns the ids
+    /// that landed; new session clones include them afterward.
+    @discardableResult
+    public func installPackagesIntoBase(packageIDs: [String]) async throws -> [String] {
+        try await engine.installPackagesIntoBase(packageIDs: packageIDs)
+    }
+
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
     public func finished(name: String) { finishBookkeeping(name) }
 

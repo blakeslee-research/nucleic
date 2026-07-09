@@ -521,6 +521,17 @@ private struct MacVMSettingsTab: View {
     @State private var addingToBase = false
     /// The outcome of the last "Add to base image" injection, shown beneath the button.
     @State private var baseAddStatus: String?
+    /// Ids of the common packages (``MacVMPackage``) opted into installing in the base image (Settings →
+    /// "Common packages"). Loaded from / written back to `MacVMSettings.selectedPackageIDs`.
+    @State private var selectedPackageIDs: Set<String> = []
+    /// True while a "Copy to running VMs" package push is in flight (disables the button).
+    @State private var pushingPackages = false
+    /// The outcome of the last package "Copy to running VMs" push, shown beneath the button.
+    @State private var packagePushStatus: String?
+    /// True while an "Add to base image" package injection is in flight.
+    @State private var addingPackagesToBase = false
+    /// The outcome of the last package "Add to base image" injection, shown beneath the button.
+    @State private var packageAddStatus: String?
 
     private var supported: Bool { store.macVMSupported }
 
@@ -546,6 +557,7 @@ private struct MacVMSettingsTab: View {
         .onAppear {
             reconcileBaseImageChoice()
             bundledApps = MacVMSettings.bundledAppPaths
+            selectedPackageIDs = Set(MacVMSettings.selectedPackageIDs)
             // Exposing a session's own VMs is now always-on — normalize any stored opt-out.
             exposeByDefault = true
             linuxExposeByDefault = true
@@ -677,6 +689,8 @@ private struct MacVMSettingsTab: View {
 
             includedAppsControls
 
+            commonPackagesControls
+
             DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
                 Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
                     .disabled(!serviceEnabled || !supported)
@@ -767,6 +781,85 @@ private struct MacVMSettingsTab: View {
                 Text(appPushStatus).font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// The "Common packages" controls — a checklist of curated tools the guest fetches and installs
+    /// itself (e.g. the latest Chrome), plus the same import/copy actions as "Included apps". Entries
+    /// the platform can't automate yet (``MacVMPackage/available`` == false) show grayed out with a
+    /// note, so the UI advertises what's coming without letting it be selected.
+    @ViewBuilder private var commonPackagesControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Common packages")
+                .font(.callout.weight(.medium))
+            Text("Tools the VM downloads and installs itself — no bundle to supply.")
+                .font(.caption).foregroundStyle(.secondary)
+
+            ForEach(MacVMPackage.catalog) { pkg in
+                commonPackageRow(pkg)
+            }
+
+            HStack {
+                if let baseStatus, baseStatus.installed {
+                    Button {
+                        Task { await addPackagesToBase() }
+                    } label: {
+                        Label(
+                            addingPackagesToBase ? "Importing…" : "Import",
+                            systemImage: "square.and.arrow.down.on.square")
+                    }
+                    .disabled(addingPackagesToBase || building || deleting || selectedPackageIDs.isEmpty)
+                }
+                if !selectedPackageIDs.isEmpty {
+                    Spacer()
+                    Text("^[\(selectedPackageIDs.count) package](inflect: true) selected")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        if let packageAddStatus {
+            Text(packageAddStatus).font(.caption).foregroundStyle(.secondary)
+        }
+
+        if !runningVMs.isEmpty {
+            Button {
+                Task { await pushPackagesToRunningVMs() }
+            } label: {
+                HStack(spacing: 6) {
+                    if pushingPackages { ProgressView().controlSize(.small) }
+                    Label(
+                        "Install in \(runningVMs.count) running VM\(runningVMs.count == 1 ? "" : "s")",
+                        systemImage: "arrow.down.app")
+                }
+            }
+            .disabled(pushingPackages || selectedPackageIDs.isEmpty)
+            if let packagePushStatus {
+                Text(packagePushStatus).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// One row in the "Common packages" checklist: a toggle bound to the selection for installable
+    /// packages, or a disabled row with the "coming soon" note for placeholders.
+    @ViewBuilder private func commonPackageRow(_ pkg: MacVMPackage) -> some View {
+        Toggle(isOn: Binding(
+            get: { selectedPackageIDs.contains(pkg.id) },
+            set: { on in
+                if on { selectedPackageIDs.insert(pkg.id) } else { selectedPackageIDs.remove(pkg.id) }
+                MacVMSettings.setSelectedPackageIDs(MacVMPackage.catalog.map(\.id)
+                    .filter { selectedPackageIDs.contains($0) })
+            })
+        ) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(pkg.name).font(.callout)
+                Text(pkg.available ? pkg.summary : (pkg.unavailableNote ?? pkg.summary))
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .toggleStyle(.checkbox)
+        .disabled(!pkg.isInstallable)
     }
 
     // MARK: - Linux guest sections
@@ -1064,6 +1157,25 @@ private struct MacVMSettingsTab: View {
             + "It appears in the sidebar under Virtual Machines while it runs."
         defer { addingToBase = false }
         baseAddStatus = await store.addIncludedAppsToMacVMBase()
+        baseStatus = await store.macVMBaseStatus()
+    }
+
+    /// Install the selected common packages into every running VM over vsock (no rebuild).
+    private func pushPackagesToRunningVMs() async {
+        pushingPackages = true
+        packagePushStatus = nil
+        defer { pushingPackages = false }
+        packagePushStatus = await store.pushSelectedPackagesToRunningMacVMs()
+    }
+
+    /// Install the selected common packages into the existing base image (boot → install → power off),
+    /// so new VMs include them without a full rebuild. Refreshes base status afterward.
+    private func addPackagesToBase() async {
+        addingPackagesToBase = true
+        packageAddStatus = "Booting the base image to install packages — this can take a few minutes. "
+            + "It appears in the sidebar under Virtual Machines while it runs."
+        defer { addingPackagesToBase = false }
+        packageAddStatus = await store.addSelectedPackagesToMacVMBase()
         baseStatus = await store.macVMBaseStatus()
     }
 

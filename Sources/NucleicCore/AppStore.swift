@@ -1837,6 +1837,58 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Install the currently-selected "Common packages" (``MacVMSettings/selectedPackageIDs``) into
+    /// every running per-session macOS VM over vsock, so live clones get them without a base rebuild.
+    /// Returns a short, human-readable summary for the settings panel. Never throws — a VM that fails is
+    /// folded into the summary.
+    public func pushSelectedPackagesToRunningMacVMs() async -> String {
+        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        let ids = MacVMSettings.selectedPackageIDs
+        guard !ids.isEmpty else { return "No common packages are selected to install." }
+        let running = await macVMManager.runningVMs()
+        guard !running.isEmpty else { return "No macOS VMs are running to install into." }
+
+        var succeeded = 0
+        var failures: [String] = []
+        for vm in running {
+            do {
+                let installed = try await macVMManager.installPackages(name: vm.name, packageIDs: ids)
+                if !installed.isEmpty { succeeded += 1 }
+            } catch {
+                failures.append("\(vm.name): \(error)")
+            }
+        }
+
+        let pkgWord = ids.count == 1 ? "package" : "packages"
+        let vmWord = running.count == 1 ? "VM" : "VMs"
+        if failures.isEmpty {
+            return "Installed \(ids.count) \(pkgWord) into \(succeeded) running \(vmWord)."
+        }
+        let failLine = failures.joined(separator: "; ")
+        if succeeded == 0 {
+            return "Couldn't install into any running \(vmWord): \(failLine)"
+        }
+        return "Installed into \(succeeded) of \(running.count) \(vmWord); \(failures.count) failed: \(failLine)"
+    }
+
+    /// Install the currently-selected "Common packages" into the golden base image without a full
+    /// rebuild (the engine boots the base briefly, installs them, and powers it off), so every future
+    /// session clone includes them. Returns a short, human-readable summary; never throws.
+    public func addSelectedPackagesToMacVMBase() async -> String {
+        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        let ids = MacVMSettings.selectedPackageIDs
+        guard !ids.isEmpty else { return "No common packages are selected to add." }
+        do {
+            let installed = try await macVMManager.installPackagesIntoBase(packageIDs: ids)
+            let n = installed.count
+            guard n > 0 else { return "No packages were installed (none of the selection succeeded)." }
+            return "Added \(n) package\(n == 1 ? "" : "s") to the base image. New VMs will include "
+                + "\(n == 1 ? "it" : "them")."
+        } catch {
+            return "Couldn't add packages to the base image: \(error)"
+        }
+    }
+
     /// The current GUI screenshot (base64 JPEG) of a running per-session macOS VM, for the live monitor
     /// panel. `nil` when the service isn't wired, the VM isn't running, or capture is unavailable.
     public func captureMacVMScreen(name: String) async -> String? {
