@@ -1644,6 +1644,28 @@ public actor MCPApprovalServer {
                 let reply = await linuxContainerHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
+            case Self.macVMControlToolName:
+                let call = VMControlCall(op: arguments?["op"]?.stringValue ?? "")
+                guard let macVMControlHandler = macVMControlHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: VMControlReply.denied(message: "The macOS VM is not enabled.")
+                            .wireJSON())
+                }
+                let reply = await macVMControlHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.linuxVMControlToolName:
+                let call = VMControlCall(op: arguments?["op"]?.stringValue ?? "")
+                guard let linuxVMControlHandler = linuxVMControlHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: VMControlReply.denied(message: "The Linux VM is not enabled.")
+                            .wireJSON())
+                }
+                let reply = await linuxVMControlHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
             default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")
             }
