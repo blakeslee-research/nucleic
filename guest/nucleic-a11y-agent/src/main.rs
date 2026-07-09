@@ -282,11 +282,22 @@ async fn read_value(
     None
 }
 
-/// The element's on-screen frame. Prefer SCREEN extents; fall back to WINDOW-relative (Wayland often
-/// can't provide real SCREEN geometry — Phase 2/3 sources it from the compositor). Omitted if zero.
-async fn read_frame(conn: &zbus::Connection, dest: &str, path: &str) -> Option<Value> {
+/// The element's global on-screen frame. AT-SPI's `getExtents(SCREEN)` loses the window origin on
+/// Wayland (docs/M_A11Y_RESULTS.md), so when the compositor gave us the focused window's `origin`
+/// (Phase 2) we compute the true global frame as `origin + getExtents(WINDOW)`. Without the helper we
+/// fall back to SCREEN (best-effort, likely origin-less) then WINDOW-relative. Omitted if zero-size.
+async fn read_frame(
+    conn: &zbus::Connection, dest: &str, path: &str, origin: Option<(i32, i32)>,
+) -> Option<Value> {
     let p = ComponentProxy::builder(conn)
         .destination(dest.to_owned()).ok()?.path(path.to_owned()).ok()?.build().await.ok()?;
+    if let Some((ox, oy)) = origin {
+        if let Ok((x, y, w, h)) = p.get_extents(1).await {
+            if w > 0 && h > 0 {
+                return Some(json!({"x": ox + x, "y": oy + y, "w": w, "h": h}));
+            }
+        }
+    }
     for coord in [0u32, 1u32] {
         if let Ok((x, y, w, h)) = p.get_extents(coord).await {
             if w > 0 && h > 0 {
