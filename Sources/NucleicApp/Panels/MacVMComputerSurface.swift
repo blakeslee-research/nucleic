@@ -76,35 +76,53 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     }
 
     func setObserverVisible(name: String, visible: Bool) async {
-        setWindowOnScreen(name, visible: visible, title: "Nucleic base VM — diagnostic monitor")
+        // The base-build diagnostic monitor is an explicit, operator-driven hand-off (watch — and, if
+        // needed, click into — a misbehaving base build), so it opts into user control.
+        setWindowOnScreen(
+            name, visible: visible, title: "Nucleic base VM — diagnostic monitor", interactive: true)
     }
 
     func presentOperatorAssist(name: String, visible: Bool) async {
         // Same on-screen mechanism as the diagnostic monitor, but titled for the user-facing hand-off
         // (`mac_vm_request_operator`): the user drives the guest by hand to clear a captcha / login.
-        setWindowOnScreen(name, visible: visible, title: "macOS VM — you're driving (agent needs help)")
+        setWindowOnScreen(
+            name, visible: visible, title: "macOS VM — you're driving (agent needs help)",
+            interactive: true)
     }
 
     /// Bring the surface's live `VZVirtualMachineView` on-screen in a titled window (or send it back
-    /// off-screen). Shared by the diagnostic monitor and the operator-assist viewer — both just need
-    /// the normally-invisible HID window to become a real, clickable, key window.
-    private func setWindowOnScreen(_ name: String, visible: Bool, title: String) {
+    /// off-screen). Shared by the base-build diagnostic monitor and the operator-assist viewer.
+    ///
+    /// `interactive` is the ONLY thing that ever hands the guest's keyboard/mouse to the user, and it's
+    /// deliberately decoupled from mere visibility: showing the window never grants control on its own.
+    /// The agent-driven default (off-screen) AND any non-interactive on-screen use keep the window
+    /// unkeyable with system-key capture off, so the user can't type or click into the VM — only the
+    /// two explicit, user-consented hand-offs (`setObserverVisible`, `presentOperatorAssist`) pass
+    /// `interactive: true`. The agent's synthesized HID goes straight to the view's responder and is
+    /// unaffected by any of this.
+    private func setWindowOnScreen(
+        _ name: String, visible: Bool, title: String, interactive: Bool = false
+    ) {
         guard let e = entries[name] else { return }
         let w = e.window
         if visible {
-            // Give the (normally off-screen, borderless) HID window real chrome and bring it on-screen
-            // so the user can watch — and click/type into — the guest. The VM view scales to fit
-            // (autoresizing), so a 1280×800 window shows the whole 1920×1200 guest. This is the ONLY
-            // state where the guest may take the user's keyboard: they're deliberately driving it, so
-            // let the window become key and let the view capture system keys.
-            e.view.capturesSystemKeys = true
-            w.isKeyable = true
+            // Give the (normally off-screen, borderless) HID window real chrome and bring it on-screen.
+            // The VM view scales to fit (autoresizing), so a 1280×800 window shows the whole 1920×1200
+            // guest. Hand the user the keyboard/mouse ONLY for an explicit `interactive` hand-off —
+            // where they're deliberately driving the guest; a non-interactive show stays observe-only
+            // (unkeyable, no system-key capture), so the guest still can't take the user's input.
+            e.view.capturesSystemKeys = interactive
+            w.isKeyable = interactive
             w.styleMask = [.titled, .closable, .resizable, .miniaturizable]
             w.title = title
             w.setContentSize(NSSize(width: 1280, height: 800))
             w.center()
-            w.makeKeyAndOrderFront(nil)
-            w.makeFirstResponder(e.view)
+            if interactive {
+                w.makeKeyAndOrderFront(nil)
+                w.makeFirstResponder(e.view)
+            } else {
+                w.orderFrontRegardless()
+            }
             NSApp.activate(ignoringOtherApps: true)
         } else {
             // Back to the invisible, native-size, borderless HID/capture window — and lock it back down
