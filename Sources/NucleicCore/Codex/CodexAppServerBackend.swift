@@ -641,6 +641,23 @@ public actor CodexAppServerBackend: AgentBackend {
         }
     }
 
+    /// Whether an inbound approval request concerns Nucleic's own MCP server (named `nucleic` in the
+    /// `-c mcp_servers.nucleic…` config we launch codex with). Those tools are already gated by
+    /// Nucleic's own handlers/UI, so such an approval is auto-allowed rather than double-prompted.
+    /// Checks the server/tool identity across the field names Codex may use; unknown shapes → false.
+    static func concernsNucleicMCP(_ request: JSONRPCConnection.InboundRequest) -> Bool {
+        let p = request.params
+        for key in ["server", "serverName", "mcpServer"] where p[key]?.stringValue == "nucleic" {
+            return true
+        }
+        for key in ["tool", "toolName", "name"] {
+            if let v = p[key]?.stringValue, v == "nucleic" || v.hasPrefix("mcp__nucleic__") {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Map an approval request's params onto a normalized `ApprovalRequest`. A command
     /// approval becomes a `Bash{command}` call (shared risk classifier + command-summary UI);
     /// a file-change approval carries no path in its params (it references the already-announced
