@@ -403,12 +403,13 @@ public actor GrokACPBackend: AgentBackend {
 
     /// Open the ACP session: `session/load` by id when resuming an agent that supports it, else a
     /// fresh `session/new` (a resume against an agent without `loadSession` degrades to a new
-    /// session — its new id becomes the resumable handle). `mcpServers` is empty: Nucleic runs
-    /// hermetic sessions, and approvals ride ACP's native permission request, not an MCP server.
+    /// session — its new id becomes the resumable handle). `mcpServers` carries Nucleic's own MCP
+    /// server (`check_conflict` + the capability tools) over the in-guest control bridge; grok's
+    /// file/command approvals still ride ACP's native permission request.
     private func openSession(
         rpc: JSONRPCConnection, run: RunSpec, resumeSessionID: String?, supportsLoad: Bool
     ) async throws -> String {
-        let mcpServers = JSONValue.array([])
+        let mcpServers = nucleicMCPServers()
         if let resumeSessionID, supportsLoad {
             _ = try await rpc.request("session/load", params: .object([
                 "sessionId": .string(resumeSessionID),
