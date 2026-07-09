@@ -390,14 +390,38 @@ public actor NvrsionTrunk {
             let merge = try? await git.run(["merge", "--squash", trunkBranch], in: dir)
             guard let merge else { return .failed("git did not run") }
             if !merge.ok {
-                // Capture the conflicted paths, then reset (── --squash sets no MERGE_HEAD, so only a
-                // hard reset is the true inverse, mirroring WorktreeManager.integrate).
+                // A non-zero `merge --squash` means conflicts *occurred*. Two very different situations
+                // produce it, told apart by the unmerged (`U`) file list:
+                //
+                //  • Files still in `U` → a genuine unresolved conflict (the base was edited outside the
+                //    trunk). Reset (── --squash sets no MERGE_HEAD, so only a hard reset is the true
+                //    inverse, mirroring WorktreeManager.integrate) and surface the paths to resolve.
+                //
+                //  • No `U` files → every conflict was auto-resolved and staged (repo-wide `rerere` is on,
+                //    so a recorded resolution replays here), yet `--squash` still exits non-zero merely
+                //    because a conflict *happened*. That's a *resolved* merge, not a failure — fall
+                //    through to the commit path so the resolution actually ships. (Without this, an
+                //    rerere-resolved promotion reported the bogus "conflicted in <unknown>" and reset,
+                //    silently discarding a complete resolution.)
                 let conflicts = (try? await git.run(
                     ["diff", "--name-only", "--diff-filter=U"], in: dir))?
                     .stdout.split(separator: "\n").map(String.init) ?? []
-                _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
-                nvrsionLog.error("nvrsion promote CONFLICT base=\(base, privacy: .public) files=\(conflicts.joined(separator: ","), privacy: .public)")
-                return .conflicted(conflicts.isEmpty ? ["<unknown>"] : conflicts)
+                if !conflicts.isEmpty {
+                    _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
+                    nvrsionLog.error("nvrsion promote CONFLICT base=\(base, privacy: .public) files=\(conflicts.joined(separator: ","), privacy: .public)")
+                    return .conflicted(conflicts)
+                }
+                // No `U` files. Guard against a non-conflict merge error (dirty tree, unrelated
+                // histories, …) masquerading as "resolved": those stage nothing. If the index is empty,
+                // it's a real failure — reset and report it rather than committing an empty promotion.
+                if let staged = try? await git.run(["diff", "--cached", "--quiet"], in: dir),
+                   staged.status == 0 {
+                    _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
+                    let why = merge.stderr.isEmpty ? "merge --squash failed with no changes staged" : merge.stderr
+                    nvrsionLog.error("nvrsion promote MERGE-FAIL base=\(base, privacy: .public) why=\(why, privacy: .public)")
+                    return .failed(why)
+                }
+                nvrsionLog.info("nvrsion promote: squash reported conflicts, all auto-resolved via rerere; committing staged resolution. base=\(base, privacy: .public)")
             }
             // --squash stages without committing; commit unless the squash was a no-op.
             if let staged = try? await git.run(["diff", "--cached", "--quiet"], in: dir), staged.status == 0 {
