@@ -799,6 +799,13 @@ public enum MacVMSettings {
         linuxServiceEnabled && (defaults.object(forKey: linuxComputerUseByDefaultKey) as? Bool ?? true)
     }
 
+    /// Whether the Linux base enables the in-guest semantic (AT-SPI) agent (see
+    /// ``linuxAxAgentEnabledKey``). Builds on Linux kernel-level computer use, so it requires both the
+    /// service and ``linuxComputerUseByDefault`` to be on.
+    public static var linuxAxAgentEnabled: Bool {
+        linuxComputerUseByDefault && defaults.bool(forKey: linuxAxAgentEnabledKey)
+    }
+
     private static func linuxURL(_ key: String, default fallback: String) -> String {
         let v = (defaults.string(forKey: key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? fallback : v
