@@ -167,6 +167,59 @@ public struct ContainerSpec: Sendable, Equatable {
     }
 }
 
+
+// MARK: - Nucleic-managed Orchestra subagents
+
+/// A single Orchestra worker spawn, as requested by the agent's `nucleic_subagent` tool call.
+/// `task` is the short label shown in the UI; `prompt` is the full instruction for the worker.
+public struct OrchestraSubagentRequest: Sendable, Equatable {
+    public let task: String
+    public let prompt: String
+
+    public init(task: String, prompt: String) {
+        self.task = task
+        self.prompt = prompt
+    }
+}
+
+/// The outcome of a Nucleic-managed Orchestra worker, serialized back to the requesting agent
+/// via ``wireJSON()``. `denied` means the spawn was refused (feature off / app unavailable);
+/// `completed`/`failed` carry the observed worker session's identity, model, and final output.
+public enum OrchestraSubagentResult: Sendable, Equatable {
+    case denied(message: String)
+    case completed(sessionID: SessionID, title: String, model: String?, output: String)
+    case failed(sessionID: SessionID?, title: String?, model: String?, message: String)
+
+    public func wireJSON() -> String {
+        switch self {
+        case .denied(let message):
+            return JSONValue.object([
+                "denied": .bool(true),
+                "message": .string(message),
+            ]).canonicalString()
+        case .completed(let sessionID, let title, let model, let output):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "session_id": .string(sessionID.rawValue),
+                "title": .string(title),
+                "model": model.map(JSONValue.string) ?? .null,
+                "output": .string(output),
+            ]).canonicalString()
+        case .failed(let sessionID, let title, let model, let message):
+            return JSONValue.object([
+                "ok": .bool(false),
+                "session_id": sessionID.map { .string($0.rawValue) } ?? .null,
+                "title": title.map(JSONValue.string) ?? .null,
+                "model": model.map(JSONValue.string) ?? .null,
+                "message": .string(message),
+            ]).canonicalString()
+        }
+    }
+}
+
+public typealias OrchestraSubagentSpawner =
+    @MainActor @Sendable (OrchestraSubagentRequest) async -> OrchestraSubagentResult
+
 // MARK: - Run / resume / input specs (BACKEND_PROTOCOL §2.2)
 
 public enum ApprovalPolicy: Sendable {
@@ -227,10 +280,13 @@ public struct RunSpec: Sendable {
     public let allowAgentContainers: Bool
     /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
     /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
-    /// uses it to pre-allow the subagent-spawn tools (`Task`/`Agent`) so a fan-out isn't
-    /// interrupted by an approval prompt on every spawn; other backends ignore it. The fan-out
+    /// uses it to expose Nucleic's managed subagent tool; other backends ignore it. The fan-out
     /// consent itself rides in separately on `appendSystemPrompt`.
     public let orchestraActive: Bool
+    /// Nucleic-managed subagent spawner for Orchestra. When present, the backend exposes a
+    /// Nucleic MCP tool whose calls create ordinary observed Nucleic sessions using the configured
+    /// worker model, rather than letting the provider's opaque background subagent mechanism choose.
+    public let orchestraSubagentSpawner: OrchestraSubagentSpawner?
     public let mcpConfigPath: URL?
     public let appendSystemPrompt: String?
     public let extraEnv: [String: String]
@@ -253,6 +309,7 @@ public struct RunSpec: Sendable {
         allowLinuxVMComputer: Bool = false,
         allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
+        orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
         extraEnv: [String: String] = [:],
@@ -274,6 +331,7 @@ public struct RunSpec: Sendable {
         self.allowLinuxVMComputer = allowLinuxVMComputer
         self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
+        self.orchestraSubagentSpawner = orchestraSubagentSpawner
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
         self.extraEnv = extraEnv
@@ -306,11 +364,13 @@ public struct ResumeSpec: Sendable {
     public let allowLinuxVMComputer: Bool
     /// Expose the `linux_container` tool on this resumed turn (re-applied each turn). See `RunSpec`.
     public let allowAgentContainers: Bool
-    /// Orchestra is in effect for this resumed turn — pre-allow the subagent-spawn tools so a
-    /// fan-out isn't interrupted by an approval prompt on every spawn. Re-applied each turn (the
-    /// CLI doesn't persist `--allowedTools` across `--resume`), since every follow-up Claude turn
-    /// is a fresh single-shot `--resume` run. See `RunSpec.orchestraActive`.
+    /// Orchestra is in effect for this resumed turn — fan-out reaches Nucleic's managed
+    /// worker-session spawner. Re-applied each turn (the CLI doesn't persist `--allowedTools`
+    /// across `--resume`), since every follow-up Claude turn is a fresh single-shot `--resume` run.
+    /// See `RunSpec.orchestraActive`.
     public let orchestraActive: Bool
+    /// Nucleic-managed subagent spawner for this resumed turn. See `RunSpec`.
+    public let orchestraSubagentSpawner: OrchestraSubagentSpawner?
     /// Re-applied every resumed turn (the CLI doesn't persist it across `--resume`), so
     /// environment guidance like the sandbox build instructions stays in effect. See `RunSpec`.
     public let appendSystemPrompt: String?
@@ -323,6 +383,7 @@ public struct ResumeSpec: Sendable {
         allowMacVMComputer: Bool = false, allowLinuxVMExec: Bool = false,
         allowLinuxVMComputer: Bool = false, allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
+        orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
         appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
@@ -341,6 +402,7 @@ public struct ResumeSpec: Sendable {
         self.allowLinuxVMComputer = allowLinuxVMComputer
         self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
+        self.orchestraSubagentSpawner = orchestraSubagentSpawner
         self.appendSystemPrompt = appendSystemPrompt
     }
 }
