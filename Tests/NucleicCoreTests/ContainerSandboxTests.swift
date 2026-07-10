@@ -84,12 +84,17 @@ struct ContainerSandboxTests {
         #expect(ContainerManager.claudeControlContainerName == "nucleic-control-claude\(s)")
         #expect(ContainerManager.codexControlContainerName == "nucleic-control-codex\(s)")
         #expect(ContainerManager.xaiControlContainerName == "nucleic-control-xai\(s)")
+        #expect(ContainerManager.opencodeControlContainerName == "nucleic-control-opencode\(s)")
+        #expect(ContainerManager.hermesControlContainerName == "nucleic-control-hermes\(s)")
+        #expect(ContainerManager.cursorControlContainerName == "nucleic-control-cursor\(s)")
         // Every shared name is distinct (a duplicate would let one family's sweep clobber another's).
         #expect(Set(ContainerManager.allSharedControlContainerNames).count
             == ContainerManager.allSharedControlContainerNames.count)
         #expect(ContainerManager.allSharedControlContainerNames ==
             ["nucleic-control\(s)", "nucleic-control-claude\(s)",
-             "nucleic-control-codex\(s)", "nucleic-control-xai\(s)"])
+             "nucleic-control-codex\(s)", "nucleic-control-xai\(s)",
+             "nucleic-control-opencode\(s)", "nucleic-control-hermes\(s)",
+             "nucleic-control-cursor\(s)"])
 
         // A per-session name never equals a shared name.
         let perSession = ContainerManager.containerName(
@@ -157,8 +162,11 @@ struct ContainerSandboxTests {
         #expect(r.contains(ContainerManager.claudeControlContainerName))
         #expect(r.contains(ContainerManager.codexControlContainerName))
         #expect(r.contains(ContainerManager.xaiControlContainerName))
+        #expect(r.contains(ContainerManager.opencodeControlContainerName))
+        #expect(r.contains(ContainerManager.hermesControlContainerName))
+        #expect(r.contains(ContainerManager.cursorControlContainerName))
         #expect(!r.contains(ContainerManager.sharedControlContainerName))
-        #expect(r.count == 3)
+        #expect(r.count == 6)
     }
 
     /// The physical name hides the agent family (so a glimpsed sibling can't be identified) and keeps
