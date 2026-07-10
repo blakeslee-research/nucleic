@@ -1183,7 +1183,14 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
         let vmName = MacVMManager.vmName(for: sid)
         let shareName = "workspace"
-        let guestWorkdir = "/Volumes/My Shared Files/\(shareName)"
+        let sharePath = "/Volumes/My Shared Files/\(shareName)"
+        // Run from the re-created **identical host path** (so build artifacts that hardcode it resolve),
+        // falling back to the share path since host-path re-creation is best-effort — see
+        // MacVMEngine+HostPaths. The command is wrapped with a resilient `cd`, so the spec/run `workdir`
+        // is left nil (remoteScript's strict `cd || exit 1` would abort if the identical path were
+        // absent). The identical path is what we advertise as the guest working directory.
+        let guestWorkdir = hostWorktree
+        let cdPrefix = MacVMSpec.workdirPrefix([guestWorkdir, sharePath])
         // Honor the user's configured per-session VM resources + SSH account (Settings ▸ Virtual
         // Machines), not the bare `MacVMSpec` defaults.
         let spec = MacVMSpec(
