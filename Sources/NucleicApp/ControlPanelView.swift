@@ -107,8 +107,8 @@ struct SidebarControlPanel: View {
             VStack(alignment: .leading, spacing: 16) {
                 containerSection(snapshot.container)
                 if !snapshot.vms.isEmpty { vmSection(snapshot.vms) }
-                if !snapshot.autoship.isEmpty { autoshipSection(snapshot.autoship) }
                 locksSection(snapshot.locks)
+                if !snapshot.autoship.isEmpty { autoshipSection(snapshot.autoship) }
                 if !snapshot.activity.isEmpty { activitySection(snapshot.activity) }
                 if !snapshot.commands.isEmpty { commandsSection(snapshot.commands) }
                 if isQuiet(snapshot) { quietNote }
