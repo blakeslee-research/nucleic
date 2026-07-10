@@ -58,6 +58,10 @@ let package = Package(
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
         // Product (binary / process) name varies by channel — see `appProductName`.
         .executable(name: appProductName, targets: ["NucleicApp"]),
+        // The headless Antimatter runner host (docs/ANTIMATTER_RUNNER.md §9): the same
+        // NucleicCore runtime as the app, no UI. Runs on a spare Mac today (self-host v0);
+        // the Linux build for the cloud container is CLOUD_RUNTIME Phase 2.
+        .executable(name: "nucleicd", targets: ["nucleicd"]),
         .executable(name: "nucleic-spike", targets: ["nucleic-spike"]),
         .executable(name: "fake-claude", targets: ["fake-claude"]),
         .executable(name: "fake-grok", targets: ["fake-grok"]),
@@ -141,6 +145,7 @@ let package = Package(
         // at build time, so the hash is baked into the binary (correct even on a
         // packaged beta / rc / stable archive, where git isn't present at runtime).
         .plugin(name: "EmbedGitCommit", capability: .buildTool()),
+        .executableTarget(name: "nucleicd", dependencies: ["NucleicCore"]),
         .executableTarget(name: "nucleic-spike", dependencies: ["NucleicCore"]),
         .executableTarget(name: "fake-claude", dependencies: ["NucleicCore"]),
         .executableTarget(name: "fake-grok", dependencies: ["NucleicCore"]),

@@ -251,6 +251,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             allowAgentContainers: resume.allowAgentContainers,
             orchestraActive: resume.orchestraActive,
             orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
+            orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             appendSystemPrompt: resume.appendSystemPrompt)
         return makeStream(run: run, resumeArgs: args)
     }
@@ -503,6 +506,26 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return await spawner(request)
                 }
             }
+            // Supervisor drive loop: `nucleic_supervise` (block for worker events) and
+            // `nucleic_reply_to_worker` (answer a worker's question). Present for an active supervisor
+            // alongside the spawner.
+            if run.orchestraActive, let supervise = run.orchestraSuperviseHandler {
+                await server.registerOrchestraSupervise(token: token) { await supervise() }
+            }
+            if run.orchestraActive, let replyToWorker = run.orchestraReplyToWorkerHandler {
+                await server.registerOrchestraReplyToWorker(token: token) { call in
+                    let request = OrchestraReplyRequest(
+                        workerID: SessionID(rawValue: call.workerID), reply: call.reply)
+                    return await replyToWorker(request)
+                }
+            }
+            // Worker-side bridge: `nucleic_ask_supervisor`. Present ONLY for a machine-spawned worker
+            // (the app injects the handler iff this run is a worker), so it's the run's worker marker.
+            if let askSupervisor = run.orchestraAskSupervisorHandler {
+                await server.registerOrchestraAskSupervisor(token: token) { call in
+                    await askSupervisor(call.question)
+                }
+            }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
@@ -605,6 +628,18 @@ public actor ClaudeCodeBackend: AgentBackend {
             // app can enforce the configured worker model and observe the worker lifecycle.
             if run.orchestraActive, run.orchestraSubagentSpawner != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraSubagentToolName)
+            }
+            // Supervisor drive/reply tools — pre-allowed so they reach our handlers directly, like the
+            // spawner (they suspend/mutate the worker channel, never the permission path).
+            if run.orchestraActive, run.orchestraSuperviseHandler != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraSuperviseToolName)
+            }
+            if run.orchestraActive, run.orchestraReplyToWorkerHandler != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName)
+            }
+            // Worker-side ask tool — pre-allowed for a machine-spawned worker.
+            if run.orchestraAskSupervisorHandler != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName)
             }
             if !allowedTools.isEmpty {
                 args += ["--allowedTools", allowedTools.joined(separator: ",")]
@@ -1156,7 +1191,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// engine op runs; the tool reply still carries the settled-state message the agent reads. Callers
     /// gate this on the VM actually being in a state the op will change, so a no-op isn't narrated.
     private func announceVMTransition(_ text: String, icon: String) {
-        emit(.note(NoteEvent(text: text, icon: icon)), nativeType: nil)
+        // `narratesTool` marks this as the pretty stand-in for the `*_vm_control` tool card, so the
+        // transcript drops that redundant card and shows only this line (TranscriptProjection).
+        emit(.note(NoteEvent(text: text, icon: icon, narratesTool: true)), nativeType: nil)
     }
 
     /// Format an error thrown while booting/reusing a session VM into an agent-facing message. When the

@@ -242,6 +242,15 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // parent's Subagents panel. See `Session.spawnedBySessionID`.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN spawned_by_session_id TEXT;")
         }
+        migrator.registerMigration("v26-subagent-root") { db in
+            // The *root* of a subagent's spawn lineage — the top-level chat the whole worker tree
+            // descends from. A subagent can itself spawn subagents (Orchestra nesting); this rolls
+            // every descendant up under the one root chat, while `spawned_by_session_id` keeps the
+            // direct spawner. Nullable — nil for a user-started chat and for a subagent spawned
+            // before this column existed (its direct-parent tag still lists it) — so existing rows
+            // migrate untouched. See `Session.rootSpawnedBySessionID`.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN root_spawned_by_session_id TEXT;")
+        }
         return migrator
     }
 
@@ -558,6 +567,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var root_ref: String?
     var parent_session_id: String?
     var spawned_by_session_id: String?
+    var root_spawned_by_session_id: String?
     var model: String?
     var effort: String?
     var last_seq: Int64
@@ -602,6 +612,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         root_ref = s.rootRef
         parent_session_id = s.parentSessionID?.rawValue
         spawned_by_session_id = s.spawnedBySessionID?.rawValue
+        root_spawned_by_session_id = s.rootSpawnedBySessionID?.rawValue
         model = s.model
         effort = s.effort
         last_seq = Int64(s.lastSeq)
@@ -651,6 +662,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             rootRef: root_ref,
             parentSessionID: parent_session_id.map { SessionID(rawValue: $0) },
             spawnedBySessionID: spawned_by_session_id.map { SessionID(rawValue: $0) },
+            rootSpawnedBySessionID: root_spawned_by_session_id.map { SessionID(rawValue: $0) },
             model: model,
             effort: effort,
             lastSeq: UInt64(max(0, last_seq)),

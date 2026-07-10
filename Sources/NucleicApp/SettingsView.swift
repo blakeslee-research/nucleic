@@ -393,6 +393,7 @@ private struct SandboxSettingsTab: View {
     @Environment(AppStore.self) private var store
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
+    @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
@@ -437,6 +438,23 @@ private struct SandboxSettingsTab: View {
                     .disabled(!containerServiceEnabled)
             }
 
+            Section("Host access") {
+                Toggle(isOn: $hostExecEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Allow the host_exec tool")
+                        Text("Lets sandboxed agents request to run commands on the host machine "
+                             + "(outside the container) — e.g. building or running a macOS binary. "
+                             + "Each call still needs your explicit approval. Turn this off to remove "
+                             + "the escape hatch entirely: the tool is never offered and the agent is "
+                             + "never told it exists, regardless of a project's \"Allow host build/run\" "
+                             + "setting.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .disabled(!containerServiceEnabled)
+            }
+
             // Per-session sandbox resource controls aren't wired up yet; show them disabled and
             // grayed out so the capability is visible but clearly not yet available.
             Section("Per-Session sandbox (coming soon)") {
@@ -461,6 +479,7 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = true
     @AppStorage(MacVMSettings.axAgentEnabledKey) private var axAgentEnabled = false
     @AppStorage(MacVMSettings.autoOpenVMMonitorsKey) private var autoOpenVMMonitors = false
+    @AppStorage(MacVMSettings.pictureInPictureVMMonitorsKey) private var pipVMMonitors = true
     @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
     @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = "macos27-devbeta"
     @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
@@ -995,6 +1014,16 @@ private struct MacVMSettingsTab: View {
                     .disabled(!anyServiceEnabled || !supported)
                 Text("Shows the open chat's VM screen in the right column while it has a VM running, "
                     + "and closes it again when you switch to a chat without one.")
+                    .settingsCaption()
+
+                Toggle("Float VM monitors in Picture in Picture", isOn: $pipVMMonitors)
+                    .disabled(!anyServiceEnabled || !supported)
+                    .onChange(of: pipVMMonitors) { _, on in
+                        if !on { VMMonitorPiPController.shared.hide() }  // retract immediately
+                    }
+                Text("Keeps the open chat's VM screen in a small window that floats above all other "
+                    + "windows — even other apps — while it has a VM running. Look-only: it never "
+                    + "captures your mouse or keyboard.")
                     .settingsCaption()
             }
     }

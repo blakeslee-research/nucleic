@@ -45,7 +45,8 @@ $(TAILSCALE_XCFRAMEWORK): scripts/build-tailscalekit.sh
 .PHONY: dev run canary beta rc stable test clean tailscalekit app-dev app-canary app-beta app-rc app-stable apps \
         dmg-canary dmg-beta dmg-rc dmg-stable release-canary release-beta release-rc release-stable \
         ios-release ios-release-beta ios-release-canary \
-        sync-versions edge-deps edge-build edge-test edge-deploy
+        sync-versions edge-deps edge-build edge-test edge-deploy \
+        runner-deps runner-build runner-test runner-deploy
 
 ## tailscalekit: build the vendored TailscaleKit.xcframework (Tailnet sync transport)
 tailscalekit: $(TAILSCALE_XCFRAMEWORK)
@@ -187,3 +188,28 @@ edge-test: $(EDGE_DIR)/node_modules
 ## edge-deploy: build, then deploy the Worker to Cloudflare (wrangler deploy)
 edge-deploy: edge-build
 	cd $(EDGE_DIR) && npm run deploy
+
+# --- nucleic-runner cloud service (Cloudflare Worker; cloud/nucleic-runner) ---
+# The Antimatter runner control plane (docs/ANTIMATTER_RUNNER.md §8): pool enrollment,
+# placement/load-balancing, the max-containers cap, container lifecycle.
+
+RUNNER_DIR := cloud/nucleic-runner
+
+$(RUNNER_DIR)/node_modules: $(RUNNER_DIR)/package.json $(RUNNER_DIR)/package-lock.json
+	cd $(RUNNER_DIR) && npm install
+	@touch $@
+
+## runner-deps: install the nucleic-runner Worker's npm dependencies
+runner-deps: $(RUNNER_DIR)/node_modules
+
+## runner-build: typecheck + bundle the Worker without uploading (wrangler dry-run)
+runner-build: $(RUNNER_DIR)/node_modules
+	cd $(RUNNER_DIR) && npm run typecheck && npm run check
+
+## runner-test: run the nucleic-runner Worker unit tests
+runner-test: $(RUNNER_DIR)/node_modules
+	cd $(RUNNER_DIR) && npm test
+
+## runner-deploy: build, then deploy the Worker to Cloudflare (wrangler deploy)
+runner-deploy: runner-build
+	cd $(RUNNER_DIR) && npm run deploy

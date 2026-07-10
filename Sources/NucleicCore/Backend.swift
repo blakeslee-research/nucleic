@@ -185,13 +185,15 @@ public struct OrchestraSubagentRequest: Sendable, Equatable {
     }
 }
 
-/// The outcome of a Nucleic-managed Orchestra worker, serialized back to the requesting agent
-/// via ``wireJSON()``. `denied` means the spawn was refused (feature off / app unavailable);
-/// `completed`/`failed` carry the observed worker session's identity, model, and final output.
+/// The immediate acknowledgement of a `nucleic_subagent` spawn, serialized back to the supervisor
+/// via ``wireJSON()``. Orchestra's spawn is **non-blocking**: the tool returns as soon as the worker
+/// is registered and started, so the supervisor gets a `worker_id` to track (and drive via
+/// `nucleic_supervise` / `nucleic_reply_to_worker`) rather than the worker's final output. `denied`
+/// means the spawn was refused (feature off / app unavailable); the worker's completion, failure, and
+/// any questions arrive later as ``OrchestraWorkerEvent``s drained by `nucleic_supervise`.
 public enum OrchestraSubagentResult: Sendable, Equatable {
     case denied(message: String)
-    case completed(sessionID: SessionID, title: String, model: String?, output: String)
-    case failed(sessionID: SessionID?, title: String?, model: String?, message: String)
+    case spawned(workerID: SessionID, title: String, model: String?)
 
     public func wireJSON() -> String {
         switch self {
@@ -200,28 +202,146 @@ public enum OrchestraSubagentResult: Sendable, Equatable {
                 "denied": .bool(true),
                 "message": .string(message),
             ]).canonicalString()
-        case .completed(let sessionID, let title, let model, let output):
+        case .spawned(let workerID, let title, let model):
             return JSONValue.object([
                 "ok": .bool(true),
-                "session_id": .string(sessionID.rawValue),
+                "worker_id": .string(workerID.rawValue),
+                "status": .string("running"),
                 "title": .string(title),
                 "model": model.map(JSONValue.string) ?? .null,
-                "output": .string(output),
             ]).canonicalString()
-        case .failed(let sessionID, let title, let model, let message):
+        }
+    }
+}
+
+/// One thing a worker did that the supervisor must act on, surfaced through `nucleic_supervise`.
+/// `question` is a live `nucleic_ask_supervisor` call awaiting a `nucleic_reply_to_worker`;
+/// `completed`/`failed` are terminal (the worker's turn ended). `workerID` is the worker session id
+/// the supervisor received from the spawn ack, so it can match events to dispatched work.
+public enum OrchestraWorkerEvent: Sendable, Equatable {
+    case question(workerID: SessionID, task: String, question: String)
+    case completed(workerID: SessionID, task: String, model: String?, output: String)
+    case failed(workerID: SessionID, task: String, message: String)
+
+    public func jsonValue() -> JSONValue {
+        switch self {
+        case .question(let workerID, let task, let question):
+            return .object([
+                "worker_id": .string(workerID.rawValue),
+                "task": .string(task),
+                "kind": .string("question"),
+                "question": .string(question),
+            ])
+        case .completed(let workerID, let task, let model, let output):
+            return .object([
+                "worker_id": .string(workerID.rawValue),
+                "task": .string(task),
+                "kind": .string("completed"),
+                "model": model.map(JSONValue.string) ?? .null,
+                "output": .string(output),
+            ])
+        case .failed(let workerID, let task, let message):
+            return .object([
+                "worker_id": .string(workerID.rawValue),
+                "task": .string(task),
+                "kind": .string("failed"),
+                "message": .string(message),
+            ])
+        }
+    }
+}
+
+/// The result of a `nucleic_supervise` drain: the batch of worker events since the last call plus
+/// how many workers are still running. The supervisor loops `nucleic_supervise` until
+/// `remainingRunning == 0` and it has collected every worker's terminal event.
+public struct OrchestraSuperviseResult: Sendable, Equatable {
+    public let events: [OrchestraWorkerEvent]
+    public let remainingRunning: Int
+
+    public init(events: [OrchestraWorkerEvent], remainingRunning: Int) {
+        self.events = events
+        self.remainingRunning = remainingRunning
+    }
+
+    public func wireJSON() -> String {
+        JSONValue.object([
+            "events": .array(events.map { $0.jsonValue() }),
+            "remaining_running": .number(Double(remainingRunning)),
+        ]).canonicalString()
+    }
+}
+
+/// A supervisor's answer to a worker's `nucleic_ask_supervisor`, addressed by `workerID`.
+public struct OrchestraReplyRequest: Sendable, Equatable {
+    public let workerID: SessionID
+    public let reply: String
+
+    public init(workerID: SessionID, reply: String) {
+        self.workerID = workerID
+        self.reply = reply
+    }
+}
+
+/// The outcome of a `nucleic_reply_to_worker` call: `ok` when the reply reached a waiting worker,
+/// `unknown` when no worker with that id is currently awaiting an answer (already answered, finished,
+/// or a bad id).
+public enum OrchestraReplyResult: Sendable, Equatable {
+    case ok
+    case unknown(message: String)
+
+    public func wireJSON() -> String {
+        switch self {
+        case .ok:
+            return JSONValue.object(["ok": .bool(true)]).canonicalString()
+        case .unknown(let message):
             return JSONValue.object([
                 "ok": .bool(false),
-                "session_id": sessionID.map { .string($0.rawValue) } ?? .null,
-                "title": title.map(JSONValue.string) ?? .null,
-                "model": model.map(JSONValue.string) ?? .null,
                 "message": .string(message),
             ]).canonicalString()
         }
     }
 }
 
+/// The answer handed back to a worker's `nucleic_ask_supervisor`. `answered` carries the supervisor's
+/// reply; `unavailable` means the supervisor's run ended before it answered (coordinator teardown), so
+/// the worker is told to proceed autonomously rather than hang.
+public enum OrchestraAskSupervisorResult: Sendable, Equatable {
+    case answered(String)
+    case unavailable(message: String)
+
+    public func wireJSON() -> String {
+        switch self {
+        case .answered(let answer):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "answer": .string(answer),
+            ]).canonicalString()
+        case .unavailable(let message):
+            return JSONValue.object([
+                "ok": .bool(false),
+                "supervisor_unavailable": .bool(true),
+                "answer": .string(message),
+            ]).canonicalString()
+        }
+    }
+}
+
+/// Spawns a worker for the supervisor and returns immediately with a tracking id (non-blocking).
 public typealias OrchestraSubagentSpawner =
     @MainActor @Sendable (OrchestraSubagentRequest) async -> OrchestraSubagentResult
+
+/// Supervisor side: blocks until the supervisor's workers report ≥1 event, then drains them.
+public typealias OrchestraSuperviseHandler =
+    @MainActor @Sendable () async -> OrchestraSuperviseResult
+
+/// Supervisor side: delivers a reply to a worker waiting in `nucleic_ask_supervisor`.
+public typealias OrchestraReplyToWorkerHandler =
+    @MainActor @Sendable (OrchestraReplyRequest) async -> OrchestraReplyResult
+
+/// Worker side: routes a worker's question up to its supervisor and blocks until the reply.
+/// Injected only for machine-spawned worker sessions; its presence is what marks a run as a worker.
+public typealias OrchestraAskSupervisorHandler =
+    @MainActor @Sendable (String) async -> OrchestraAskSupervisorResult
 
 // MARK: - Run / resume / input specs (BACKEND_PROTOCOL §2.2)
 
@@ -290,6 +410,14 @@ public struct RunSpec: Sendable {
     /// Nucleic MCP tool whose calls create ordinary observed Nucleic sessions using the configured
     /// worker model, rather than letting the provider's opaque background subagent mechanism choose.
     public let orchestraSubagentSpawner: OrchestraSubagentSpawner?
+    /// Supervisor-side Orchestra drive handler: exposes `nucleic_supervise` (drain worker events).
+    /// Present alongside `orchestraSubagentSpawner` for a supervisor run.
+    public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
+    /// Supervisor-side Orchestra reply handler: exposes `nucleic_reply_to_worker`.
+    public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
+    /// Worker-side Orchestra handler: exposes `nucleic_ask_supervisor`. Present *only* for a
+    /// machine-spawned worker run — its presence is what tells the backend this run is a worker.
+    public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
     public let mcpConfigPath: URL?
     public let appendSystemPrompt: String?
     public let extraEnv: [String: String]
@@ -313,6 +441,9 @@ public struct RunSpec: Sendable {
         allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
         orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
+        orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
+        orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
         extraEnv: [String: String] = [:],
@@ -335,6 +466,9 @@ public struct RunSpec: Sendable {
         self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
         self.orchestraSubagentSpawner = orchestraSubagentSpawner
+        self.orchestraSuperviseHandler = orchestraSuperviseHandler
+        self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
+        self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
         self.extraEnv = extraEnv
@@ -374,6 +508,11 @@ public struct ResumeSpec: Sendable {
     public let orchestraActive: Bool
     /// Nucleic-managed subagent spawner for this resumed turn. See `RunSpec`.
     public let orchestraSubagentSpawner: OrchestraSubagentSpawner?
+    /// Supervisor-side drive/reply handlers for this resumed turn, re-applied each turn. See `RunSpec`.
+    public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
+    public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
+    /// Worker-side ask handler for this resumed turn (present only for worker sessions). See `RunSpec`.
+    public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
     /// Re-applied every resumed turn (the CLI doesn't persist it across `--resume`), so
     /// environment guidance like the sandbox build instructions stays in effect. See `RunSpec`.
     public let appendSystemPrompt: String?
@@ -387,6 +526,9 @@ public struct ResumeSpec: Sendable {
         allowLinuxVMComputer: Bool = false, allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
         orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
+        orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
+        orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
@@ -406,6 +548,9 @@ public struct ResumeSpec: Sendable {
         self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
         self.orchestraSubagentSpawner = orchestraSubagentSpawner
+        self.orchestraSuperviseHandler = orchestraSuperviseHandler
+        self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
+        self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.appendSystemPrompt = appendSystemPrompt
     }
 }

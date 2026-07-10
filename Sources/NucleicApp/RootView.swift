@@ -552,10 +552,20 @@ struct RootView: View {
     private func watchAutoVMMonitor() async {
         guard store.macVMSupported else { return }
         while !Task.isCancelled {
-            if MacVMSettings.autoOpenVMMonitors, await openSessionHasRunningVM() {
+            let hasVM = await openSessionHasRunningVM()
+            // The docked, in-column monitor (off by default).
+            if MacVMSettings.autoOpenVMMonitors, hasVM {
                 panels.autoRevealVMMonitor()
             } else {
                 panels.autoCloseVMMonitor()
+            }
+            // The floating Picture-in-Picture monitor (on by default) — same follow-the-chat rule, but
+            // hovering above every other window instead of docking. Read-only, so it never captures the
+            // host's mouse or keyboard.
+            if MacVMSettings.pictureInPictureVMMonitors, hasVM, let session = store.openSession {
+                VMMonitorPiPController.shared.show(session: session, store: store)
+            } else {
+                VMMonitorPiPController.shared.hide()
             }
             try? await Task.sleep(for: .seconds(2))
         }

@@ -657,6 +657,7 @@ private struct FileLockCard: View {
                 LockEntryRow(
                     title: waiter.title, subtitle: nil, fullPath: lock.path,
                     icon: "hourglass", tint: palette.attention,
+                    titleAsSubtext: true,
                     indent: 16,
                     onOpen: { onOpen(waiter.sessionID) },
                     onRelease: nil)
@@ -677,6 +678,9 @@ private struct LockEntryRow: View {
     var fullPath: String?
     let icon: String
     let tint: Color
+    /// Renders the title with the same dimmer subtext styling used for session names under
+    /// active locks. Used for waiting rows, whose title *is* a session name rather than a file.
+    var titleAsSubtext: Bool = false
     /// Leading indent, used to nest waiting rows under the file their holder locked.
     var indent: CGFloat = 0
     let onOpen: () -> Void
@@ -691,7 +695,10 @@ private struct LockEntryRow: View {
                 .foregroundStyle(tint)
                 .frame(width: 8)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).lineLimit(1).truncationMode(.middle)
+                Text(title)
+                    .font(titleAsSubtext ? .caption2 : nil)
+                    .foregroundStyle(titleAsSubtext ? .secondary : .primary)
+                    .lineLimit(1).truncationMode(.middle)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }

@@ -16,7 +16,9 @@ File locks (LOCKING) don't help here: a build touches no *predicted-edit* files,
 acquires a lock. Two failure modes follow when agents run in parallel:
 
 1. **Toolchain thrash.** Two `swift build`s (or any heavy build) racing on one machine each slow the
-   other down and oversubscribe CPU/IO.
+   other down and oversubscribe CPU/IO. (We tolerate this between sessions in their *own* worktrees —
+   see §3's exemption — and gate only the shared-build-directory case below, which is *wrong*, not
+   merely slow.)
 2. **Shared build directory (the sharp edge).** nvrsion sessions (NVRSION) share **one trunk
    worktree**, so two builds there write the *same* `.build`/derived-data directory and corrupt each
    other — not merely slow, but wrong.
@@ -59,6 +61,15 @@ command word + coarse category, then layers a token net. **Comparison is scoped 
 (most sharply a shared trunk's build directory, NVRSION); two commands in *different* projects share
 only host CPU, which we deliberately tolerate. Within a project, two commands conflict when **any**
 holds:
+
+**Own-worktree sessions are exempt.** The whole feature exists because sessions can *share* a build
+directory. A session running in its **own** dedicated worktree shares its build directory with no
+one, so nothing it runs can collide — `AppStore.beginHostCommand` returns `.clear` for it up front
+(`hostCommandSessionHasOwnWorktree`) and registers nothing, so it neither warns nor is warned about.
+Only the genuinely shared cases stay gated: nvrsion sessions on the one trunk (`resolvedTrunkPath`),
+and worktree-less sessions editing the project root (`rootPath`). Everything else is a per-session
+checkout and runs freely. This is what keeps two ordinary (per-session-worktree) sessions building at
+once from flagging each other — they don't share a `.build`/derived-data dir.
 
 1. **Identical** after whitespace/case normalization — unmistakably the same op.
 2. **Both builds** — both classify to the `build` category (`swift`, `make`, `npm`, `cargo`, `gcc`,

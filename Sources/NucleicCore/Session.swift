@@ -72,6 +72,16 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// this field means *only* "machine-spawned worker of session X". Drives hiding the worker from
     /// the sidebar and listing it under its parent's Subagents panel. `nil` for a user-started chat.
     public var spawnedBySessionID: SessionID?
+    /// The *root* of this subagent's spawn lineage — the top-level (user-started) chat every worker
+    /// in the tree ultimately descends from. A subagent may itself spawn subagents (Orchestra
+    /// nesting): `spawnedBySessionID` records the *direct* spawner, while this records the topmost
+    /// supervisor, so the whole descendant tree — however deep — rolls up under the one root chat's
+    /// Subagents panel and tag. Set at spawn by inheriting the parent's root (or, for a direct
+    /// worker of a top-level chat, the parent's id). For a direct worker it equals
+    /// `spawnedBySessionID`; for a deeper worker the two diverge. `nil` iff `spawnedBySessionID` is
+    /// (a user-started chat is its own root, not a subagent). Never `nil` while `spawnedBySessionID`
+    /// is set. Like `spawnedBySessionID`, not carried on the wire (a remote summary reads `nil`).
+    public var rootSpawnedBySessionID: SessionID?
     /// Model alias or full id passed via `--model` (nil = CLI default).
     public var model: String?
     /// Reasoning effort passed via `--effort` (low/medium/high/xhigh/max; nil = default).
@@ -184,6 +194,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         rootRef: String? = nil,
         parentSessionID: SessionID? = nil,
         spawnedBySessionID: SessionID? = nil,
+        rootSpawnedBySessionID: SessionID? = nil,
         model: String? = nil,
         effort: String? = nil,
         lastSeq: UInt64 = 0,
@@ -227,6 +238,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.rootRef = rootRef
         self.parentSessionID = parentSessionID
         self.spawnedBySessionID = spawnedBySessionID
+        self.rootSpawnedBySessionID = rootSpawnedBySessionID
         self.model = model
         self.effort = effort
         self.lastSeq = lastSeq

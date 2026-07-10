@@ -112,6 +112,24 @@ public enum ClientMsg: Sendable, Equatable {
     /// its own screen). `.control` scope; send only when the host advertised
     /// `WireCapabilities.canMintPairingCode`.
     case respondMacPair(String, Bool)
+
+    /// The answer to a delegated intelligence request (`HostMsg.intelligenceRequest`, runner §5) —
+    /// an AFM-capable device ran one `IntelligenceProviding` call locally and returns the outputs
+    /// (or an error, so the host falls straight back to heuristics). Keyed by the request id.
+    /// Read-only in effect (it only feeds soft-AI summaries/classification). Send only when the
+    /// host advertised `WireCapabilities.canDelegateIntelligence`; an older host throws on the
+    /// unknown tag.
+    case intelligenceResult(WireIntelligenceResult)
+    /// Push this device's credential manifest — descriptors + refresh leases, never secret bytes
+    /// (runner §6). The host learns what it can ask for (`HostMsg.credentialNeeded`) and who
+    /// refreshes each kind. Scope ≥ approve. Send only when the host advertised
+    /// `WireCapabilities.canReceiveSealedCredentials`; an older host throws on the unknown tag.
+    case credentialManifest(CredentialManifest)
+    /// Deliver credential records sealed to the host's sealing key (runner §6) — answering a
+    /// `credentialNeeded`, or proactively after this device refreshed a token. The host can only
+    /// open boxes sealed to *its* key; everything in between carries ciphertext. Scope ≥ approve.
+    /// Same gating as `credentialManifest`.
+    case credentialProvision(SealedCredentialEnvelope)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -188,6 +206,22 @@ public enum HostMsg: Sendable, Equatable {
     /// as `macPairRequested`.
     case macPairResolved(String, Bool)
 
+    /// One delegated intelligence call (runner §5), pushed only to clients that advertised
+    /// `WireClientCapabilities.canProvideIntelligence`. The device runs it on its local AFM
+    /// queue and answers `ClientMsg.intelligenceResult` with the same id. Safe as a new tag
+    /// (`.unknown` fallback), but an executor ALSO needs a `SyncClient.Event.intelligenceRequest`
+    /// case + `messageLoop` branch, or it silently drops the work.
+    case intelligenceRequest(WireIntelligenceRequest)
+    /// The host lacks (or lost) credentials it needs to run agents (runner §6): which kinds, and
+    /// the X25519 key to seal them to. A holding device answers `ClientMsg.credentialProvision`.
+    /// Safe as a new tag (`.unknown` fallback) with the same `SyncClient.Event` caveat.
+    case credentialNeeded(WireCredentialNeed)
+    /// The host rotated a credential itself (it holds the refresh lease) and mirrors the new
+    /// revision back, sealed to this device's own sealing key from its last manifest (runner §6) —
+    /// the cloud analogue of `syncClaudeLoginBack`. Same forward-compat notes as
+    /// `credentialNeeded`.
+    case credentialUpdate(SealedCredentialEnvelope)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -216,6 +250,8 @@ private enum EnvelopeKey: String, CodingKey {
     case qr
     // Forwarded Mac-pair approval (approve a Mac join from the phone).
     case macPairRequest, deviceID, approved
+    // Antimatter runner: intelligence delegation + credential mesh (docs/ANTIMATTER_RUNNER.md).
+    case intelligence, intelligenceResult, credentialNeed, credentials, manifest
 }
 
 extension ClientMsg: Codable {
@@ -322,6 +358,14 @@ extension ClientMsg: Codable {
             self = .respondMacPair(
                 try c.decode(String.self, forKey: .deviceID),
                 try c.decode(Bool.self, forKey: .approved))
+        case "intelligenceResult":
+            self = .intelligenceResult(
+                try c.decode(WireIntelligenceResult.self, forKey: .intelligenceResult))
+        case "credentialManifest":
+            self = .credentialManifest(try c.decode(CredentialManifest.self, forKey: .manifest))
+        case "credentialProvision":
+            self = .credentialProvision(
+                try c.decode(SealedCredentialEnvelope.self, forKey: .credentials))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -452,6 +496,15 @@ extension ClientMsg: Codable {
             try c.encode("respondMacPair", forKey: .t)
             try c.encode(deviceID, forKey: .deviceID)
             try c.encode(approve, forKey: .approved)
+        case .intelligenceResult(let result):
+            try c.encode("intelligenceResult", forKey: .t)
+            try c.encode(result, forKey: .intelligenceResult)
+        case .credentialManifest(let manifest):
+            try c.encode("credentialManifest", forKey: .t)
+            try c.encode(manifest, forKey: .manifest)
+        case .credentialProvision(let envelope):
+            try c.encode("credentialProvision", forKey: .t)
+            try c.encode(envelope, forKey: .credentials)
         }
     }
 }
@@ -497,6 +550,14 @@ extension HostMsg: Codable {
             self = .macPairResolved(
                 try c.decode(String.self, forKey: .deviceID),
                 try c.decode(Bool.self, forKey: .approved))
+        case "intelligenceRequest":
+            self = .intelligenceRequest(
+                try c.decode(WireIntelligenceRequest.self, forKey: .intelligence))
+        case "credentialNeeded":
+            self = .credentialNeeded(try c.decode(WireCredentialNeed.self, forKey: .credentialNeed))
+        case "credentialUpdate":
+            self = .credentialUpdate(
+                try c.decode(SealedCredentialEnvelope.self, forKey: .credentials))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -560,6 +621,15 @@ extension HostMsg: Codable {
             try c.encode("macPairResolved", forKey: .t)
             try c.encode(deviceID, forKey: .deviceID)
             try c.encode(approved, forKey: .approved)
+        case .intelligenceRequest(let request):
+            try c.encode("intelligenceRequest", forKey: .t)
+            try c.encode(request, forKey: .intelligence)
+        case .credentialNeeded(let need):
+            try c.encode("credentialNeeded", forKey: .t)
+            try c.encode(need, forKey: .credentialNeed)
+        case .credentialUpdate(let envelope):
+            try c.encode("credentialUpdate", forKey: .t)
+            try c.encode(envelope, forKey: .credentials)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

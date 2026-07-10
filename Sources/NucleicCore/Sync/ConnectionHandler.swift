@@ -253,7 +253,8 @@ actor ConnectionHandler {
             capabilities: capabilities,
             modelCatalog: await bridge.modelCatalog,
             channel: hostChannel,
-            addresses: await bridge.localAddresses)
+            addresses: await bridge.localAddresses,
+            hostKind: (await bridge.hostKind).rawValue)
         send(.welcome(welcome))
 
         // Mesh "join": push our roster right after the welcome so a device that scanned a
@@ -447,6 +448,28 @@ actor ConnectionHandler {
             // over the socket) or backgrounded (needs the host to push-to-start it). Steers only the
             // glance path (UX_IOS §5.3); the host keys it by device.
             await host?.setDeviceForeground(deviceID: deviceID, foreground: foreground)
+        case .intelligenceResult(let result):
+            // Answer to a delegated intelligence call (runner §5). Only a host that advertised
+            // `canDelegateIntelligence` ever solicits these; the bridge correlates by request id
+            // and drops stale/unknown ids, so no extra scope gate — the result only feeds soft-AI
+            // summaries/classification. Defaulted no-op on a Mac host.
+            await bridge.receiveIntelligenceResult(result, from: deviceID)
+        case .credentialManifest(let manifest):
+            // Credential-mesh metadata (runner §6): descriptors + refresh leases, never secret
+            // bytes. Approve scope — the same trust that lets a device answer approvals lets it
+            // tell the host what credentials it could provide. Defaulted no-op on a Mac host.
+            guard grantedScope >= .approve else {
+                send(.error(WireError(code: .unauthorized, message: "scope too low"))); return
+            }
+            await bridge.receiveCredentialManifest(manifest, from: deviceID)
+        case .credentialProvision(let envelope):
+            // Sealed credential delivery (runner §6). The host can only open boxes sealed to its
+            // own sealing key, so a stray envelope is inert; approve scope keeps view-only devices
+            // from pushing credentials at all. Defaulted no-op on a Mac host.
+            guard grantedScope >= .approve else {
+                send(.error(WireError(code: .unauthorized, message: "scope too low"))); return
+            }
+            await bridge.receiveCredentialProvision(envelope, from: deviceID)
         }
     }
 

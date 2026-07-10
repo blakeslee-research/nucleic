@@ -55,6 +55,16 @@ public actor SyncClient {
         case macPairRequested(WireMacPairRequest)
         /// The pending Mac-pair (by `deviceID`) was answered/withdrawn — dismiss the prompt.
         case macPairResolved(String, Bool)
+        /// The host delegated one intelligence call here (runner §5) — run it on the local AFM
+        /// queue and answer `ClientMsg.intelligenceResult` with the same id. Pushed only when
+        /// this client advertised `WireClientCapabilities.canProvideIntelligence`.
+        case intelligenceRequest(WireIntelligenceRequest)
+        /// The host lacks credentials it needs to run agents (runner §6) — a holding device
+        /// seals them to the carried key and answers `ClientMsg.credentialProvision`.
+        case credentialNeeded(WireCredentialNeed)
+        /// The host rotated a credential (it holds the refresh lease) and mirrors the new
+        /// revision, sealed to this device's sealing key — merge into the local vault.
+        case credentialUpdate(SealedCredentialEnvelope)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -291,6 +301,9 @@ public actor SyncClient {
             case .pairingCode(let qr): emit?.yield(.pairingCode(qr))
             case .macPairRequested(let req): emit?.yield(.macPairRequested(req))
             case .macPairResolved(let id, let ok): emit?.yield(.macPairResolved(id, ok))
+            case .intelligenceRequest(let req): emit?.yield(.intelligenceRequest(req))
+            case .credentialNeeded(let need): emit?.yield(.credentialNeeded(need))
+            case .credentialUpdate(let envelope): emit?.yield(.credentialUpdate(envelope))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

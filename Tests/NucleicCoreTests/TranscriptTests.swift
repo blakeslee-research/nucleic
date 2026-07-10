@@ -602,4 +602,63 @@ import Testing
             Issue.record("a partially-matched lock note should stay standalone"); return
         }
     }
+
+    // MARK: - Narrated tool-card suppression (VM control)
+
+    private func vmControlEvent(
+        _ seq: UInt64, _ id: String, _ op: String,
+        name: String = MCPApprovalServer.qualifiedMacVMControlToolName
+    ) -> AgentEvent {
+        makeEvent(seq: seq, kind: .toolCallCompleted(
+            ToolCall(toolCallID: id, name: name, input: ["op": .string(op)])))
+    }
+
+    private func narrationNote(_ seq: UInt64, _ text: String) -> AgentEvent {
+        makeEvent(seq: seq, kind: .note(NoteEvent(text: text, icon: "power", narratesTool: true)))
+    }
+
+    /// A `mac_vm_control` op the backend narrates ("Shutting down the macOS VM…") drops its generic
+    /// tool card in favor of that pretty inline line — the card would just repeat the call.
+    @Test func narratedVMControlCardDropsInFavorOfItsNote() {
+        let (items, _) = TranscriptProjection.items([
+            vmControlEvent(0, "v1", "stop"),
+            narrationNote(1, "Shutting down the macOS VM…"),
+        ], worktreeRoot: nil)
+        // Only the pretty line survives; the redundant card is gone.
+        #expect(items.count == 1)
+        guard case .event(let event) = items[0], case .note(let note) = event.kind,
+              note.narratesTool, note.text == "Shutting down the macOS VM…" else {
+            Issue.record("expected only the narration note to remain"); return
+        }
+    }
+
+    /// The suppression is note-driven: a control op with no narration note (a `status` query, or a
+    /// no-op the backend chose not to narrate) keeps its card, so nothing silently vanishes.
+    @Test func unnarratedVMControlCardIsKept() {
+        let (items, _) = TranscriptProjection.items([
+            vmControlEvent(0, "v1", "status"),
+        ], worktreeRoot: nil)
+        #expect(items.count == 1)
+        guard case .tool(_, let call, _, _, _) = items[0],
+              call.name == MCPApprovalServer.qualifiedMacVMControlToolName else {
+            Issue.record("expected the un-narrated control card to remain"); return
+        }
+    }
+
+    /// The drop only ever claims a VM-control card: a narration note whose nearest preceding card is
+    /// some other tool leaves that card alone and stays a standalone row itself — never eating an
+    /// unrelated card, and never lost.
+    @Test func narrationNoteNeverDropsAnUnrelatedCard() {
+        let (items, _) = TranscriptProjection.items([
+            toolEvent(0, "t1", "Read", "A.swift"),
+            narrationNote(1, "Shutting down the macOS VM…"),
+        ], worktreeRoot: nil)
+        #expect(items.count == 2)
+        guard case .tool(_, let call, _, _, _) = items[0], call.name == "Read" else {
+            Issue.record("expected the unrelated Read card to survive"); return
+        }
+        guard case .event = items[1] else {
+            Issue.record("expected the orphan narration note to stay standalone"); return
+        }
+    }
 }

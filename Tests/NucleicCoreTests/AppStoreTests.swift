@@ -342,6 +342,58 @@ struct AppStoreTests {
         #expect(await arbitration.value.resolution == .proceed)
     }
 
+    // MARK: - Host-command concurrency (HOST_EXEC §concurrency) — own-worktree exemption
+
+    @Test func hostCommandGateExemptsSessionsInTheirOwnWorktree() async throws {
+        // Classic (per-session-worktree) sessions each build in their own checkout, so two similar
+        // host commands must NOT flag each other: the gate is skipped up front and nothing is
+        // registered, leaving each invisible to the other (HOST_EXEC §concurrency, own-worktree
+        // exemption). This is the case the user asked us to stop warning about.
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let created = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        // Empty prompt → no agent run, so the worktrees/controllers exist without racing a turn.
+        let a = try await store.createSession(in: created, title: "alpha", prompt: "")
+        let b = try await store.createSession(in: created, title: "bravo", prompt: "")
+
+        // A "starts" a build: cleared, and — being in its own worktree — registers no slot.
+        #expect(await store.beginHostCommand(sessionID: a, command: "swift build", override: false) == .clear)
+        #expect(store.runningHostCommands.isEmpty)
+        // B starts a similar build: still cleared (A is invisible, and B is itself exempt).
+        #expect(
+            await store.beginHostCommand(
+                sessionID: b, command: "swift build && swift test", override: false) == .clear)
+        #expect(store.runningHostCommands.isEmpty)
+    }
+
+    @Test func hostCommandGateStillFlagsSharedTrunkSessions() async throws {
+        // nvrsion sessions share the one trunk build directory, so two builds there DO contend —
+        // the gate still fires and names the other session (HOST_EXEC §concurrency). Proves the
+        // exemption is scoped to *own*-worktree sessions, not a blanket disable.
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let created = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+        #expect(project.nvrsionActive)
+
+        let a = try await store.createSession(in: project, title: "alpha", prompt: "")
+        let b = try await store.createSession(in: project, title: "bravo", prompt: "")
+
+        // A claims a slot for its build; being on the shared trunk it IS registered.
+        #expect(await store.beginHostCommand(sessionID: a, command: "swift build", override: false) == .clear)
+        #expect(store.runningHostCommands[a] != nil)
+        // B's different-toolchain build on the same trunk conflicts, naming A.
+        guard case .conflict(let conflicts) = await store.beginHostCommand(
+            sessionID: b, command: "cargo build", override: false)
+        else { Issue.record("expected a conflict on the shared trunk"); return }
+        #expect(conflicts.contains { $0.sessionID == a })
+    }
+
     @Test func nvrsionKeepWarmSweepReleasesAnIdleHeldLock() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
@@ -842,19 +894,62 @@ struct AppStoreTests {
         await waitFor { store.summaries.first { $0.id == supervisor }?.status == .awaitingInput }
         let parent = try #require(await store.liveSnapshot(supervisor)).session
 
+        // The spawn is non-blocking: it returns a worker_id right away while the worker runs.
         let result = await store.spawnOrchestraSubagent(
             OrchestraSubagentRequest(task: "scan", prompt: "check it"),
             parent: parent, project: project)
 
-        guard case .completed(let workerID, _, _, _) = result else {
-            Issue.record("expected .completed, got \(result)")
+        guard case .spawned(let workerID, _, _) = result else {
+            Issue.record("expected .spawned, got \(result)")
             return
         }
         let workerSummary = try #require(store.summaries.first { $0.id == workerID })
         #expect(workerSummary.spawnedBySessionID == supervisor)
-        // The supervisor consumed the worker's reply — the finished worker is put away
-        // immediately, so it never lingers as an "active" chat.
-        #expect(workerSummary.archived == true)
+
+        // The worker runs on its own task; once it finishes, it is put away immediately so it never
+        // lingers as an "active" chat. (The supervise/complete event flow is covered deterministically
+        // by OrchestraWorkerCoordinatorTests.)
+        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        #expect(store.summaries.first { $0.id == workerID }?.archived == true)
+    }
+
+    @Test func nestedSubagentsRollUpUnderTheRootSupervisor() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        // Root → worker A → worker B: B is spawned by a session that is itself a subagent, so the
+        // whole tree must roll up under the root, not stop at A.
+        let root = try await store.createSession(in: project, title: "boss", prompt: "go")
+        let workerA = try await store.createSession(
+            in: project, title: "minion-a", prompt: "go", spawnedBy: root)
+        await waitFor { store.summaries.first { $0.id == workerA }?.status == .awaitingInput }
+        let workerB = try await store.createSession(
+            in: project, title: "minion-b", prompt: "go", spawnedBy: workerA)
+        await waitFor { store.summaries.first { $0.id == workerB }?.status == .awaitingInput }
+
+        // Tag: the direct spawner is preserved, and the root is propagated down the chain.
+        let a = try #require(store.summaries.first { $0.id == workerA })
+        let b = try #require(store.summaries.first { $0.id == workerB })
+        #expect(a.spawnedBySessionID == root)
+        #expect(a.rootSpawnedBySessionID == root)  // a direct worker's root is its supervisor
+        #expect(b.spawnedBySessionID == workerA)    // direct spawner unchanged
+        #expect(b.rootSpawnedBySessionID == root)   // …but it still rolls up under the root
+
+        // List: the root's Subagents panel shows the entire tree; an intermediate worker shows
+        // only its own direct children.
+        // (Set-compared: under the fixed test clock A and B share a `createdAt`, so their sort
+        // order isn't meaningful — only membership is.)
+        #expect(Set(store.subagentSummaries(for: root).map(\.id)) == [workerA, workerB])
+        #expect(store.subagentSummaries(for: workerA).map(\.id) == [workerB])
+
+        // Cascade still reaps the whole tree when the root goes away (recurses via the direct tag).
+        await store.deleteSession(root)
+        #expect(!store.summaries.contains { $0.id == root })
+        #expect(!store.summaries.contains { $0.id == workerA })
+        #expect(!store.summaries.contains { $0.id == workerB })
     }
 
     @Test func loadSessionsSweepsWorkersOrphanedByAMissingSupervisor() async throws {

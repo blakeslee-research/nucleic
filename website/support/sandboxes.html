@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>How agent sandboxing works — Nucleic Support</title>
-<meta name="description" content="How Nucleic sandboxes coding agents: each session runs in its own lightweight Linux VM on Apple's containerization framework, isolated from your host and from other sessions." />
+<meta name="description" content="Nucleic runs every sandboxed coding session in its own lightweight Linux VM on Apple's containerization framework — isolated from your Mac and from every other session." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -172,7 +172,7 @@
   <div class="wrap">
     <div class="kicker">Sandboxes</div>
     <h1>How agent <span class="em">sandboxing</span> works</h1>
-    <p class="lede">Every sandboxed session runs in its own lightweight Linux VM, built on Apple's containerization framework — isolated from your Mac and from every other session.</p>
+    <p class="lede">Every sandboxed session gets its own lightweight Linux VM, built on Apple's containerization framework. Isolated from your Mac. Isolated from every other session.</p>
   </div>
 </section>
 
@@ -195,26 +195,26 @@
 
   <section id="what">
     <h2><span class="n">01</span>What the sandbox is</h2>
-    <p class="lede">When you sandbox a session, Nucleic runs the coding agent inside its own isolated Linux VM — a fresh one per session, spun up on demand and thrown away when it's done.</p>
-    <p>The VM is built on Apple's in-process <strong>containerization framework</strong> — the same API behind Apple's <code>container</code> CLI. It's <strong>not Docker</strong>, and there's <strong>no background daemon</strong>: everything runs inside the Nucleic app process. Because the VMs are bounded by that process, they're torn down when Nucleic quits and recreated on demand the next time you launch.</p>
-    <p>The agent itself is spawned as a container process, and its input and output ride a <code>vsock</code> channel back to the host. That means Nucleic drives the sandboxed agent exactly the way it would drive a plain local process — the sandbox is transparent to everything upstream. Your project's git worktree is bind-mounted into the container, so the agent edits the same files you'd expect, just from inside the VM.</p>
-    <div class="callout note"><span class="lbl">Good to know</span>There's nothing to install and no daemon to keep running. The container service lives and dies with the Nucleic app — quit Nucleic and every sandbox VM goes away with it.</div>
+    <p class="lede">When you sandbox a session, Nucleic runs the coding agent in its own isolated Linux VM. A fresh one for every session — created on demand, gone when the session ends.</p>
+    <p>The VM is built on Apple's in-process <strong>containerization framework</strong> — the same API behind Apple's <code>container</code> CLI. It isn't <strong>Docker</strong>, and there's <strong>no background daemon</strong>. Everything runs inside the Nucleic app process, so VMs are torn down when Nucleic quits and recreated on demand the next time you launch.</p>
+    <p>The agent runs as a container process, with its input and output carried over a <code>vsock</code> channel back to the host. So Nucleic drives a sandboxed agent exactly as it would a plain local process — the sandbox is invisible to everything upstream. And because your project's git worktree is bind-mounted into the container, the agent edits the files you expect, just from inside the VM.</p>
+    <div class="callout note"><span class="lbl">Good to know</span>Nothing to install. No daemon to keep running. The container service lives and dies with the Nucleic app — quit Nucleic, and every sandbox VM goes with it.</div>
   </section>
 
   <section id="isolates">
     <h2><span class="n">02</span>What it isolates</h2>
-    <p>Each sandbox is walled off along three axes — files, network, and the host — so a session can't reach past its own boundary.</p>
+    <p>Each sandbox is isolated in three ways — files, network, and the host — so a session can't reach past its own boundary.</p>
     <ul>
-      <li><strong>Files.</strong> Concurrent sessions get separate mounts and cannot corrupt each other's files. Every session sees its own worktree and nothing else.</li>
+      <li><strong>Files.</strong> Every session sees its own worktree and nothing else. Concurrent sessions get separate mounts, so they can't corrupt each other's files.</li>
       <li><strong>Network.</strong> The container reaches the network through a NAT'd virtual interface. It has internet <em>egress</em> — enough for <code>git</code>, <code>npm</code>, and agent-provider API calls — but <strong>no inbound exposed ports</strong>. Nothing on your network can reach into the sandbox.</li>
-      <li><strong>The host.</strong> The control plane — the approval server plus the git and command interceptors — talks to the host over <code>vsock</code>, not over a network socket. Because that channel isn't network traffic, there are <strong>no macOS firewall prompts</strong> to click through.</li>
+      <li><strong>The host.</strong> The control plane — the approval server plus the git and command interceptors — talks to the host over <code>vsock</code>, not over a network socket. That channel isn't network traffic, so there are <strong>no macOS firewall prompts</strong> to click through.</li>
     </ul>
-    <p>The net effect: a sandboxed agent can do its work and phone out to the services it legitimately needs, while staying isolated from your Mac and from every other running session.</p>
+    <p>The result: a sandboxed agent can do its work and reach the services it legitimately needs, while staying isolated from your Mac and from every other running session.</p>
   </section>
 
   <section id="enable">
     <h2><span class="n">03</span>Turning it on</h2>
-    <p>Sandboxing is controlled from one place, with a per-project default you can opt into:</p>
+    <p>You control sandboxing in one place, with a default for new projects you can opt into:</p>
     <ol class="steps">
       <li>
         <h3>Enable the container service</h3>
@@ -222,15 +222,15 @@
       </li>
       <li>
         <h3>Optionally sandbox new projects by default</h3>
-        <p>Turn on <span class="ui">Sandbox new projects by default</span> so every new project starts sandboxed. You can still flip sandboxing per project afterward.</p>
+        <p>Turn on <span class="ui">Sandbox new projects by default</span> so every new project starts sandboxed. You can still change it for any project later.</p>
       </li>
     </ol>
-    <div class="callout tip"><span class="lbl">Control keeps it on</span>While any <a href="/support/nucleic-control.html">Nucleic Control</a> project exists, the container service is pinned on and the toggle is locked — Control can't run without it. You'll see <em>"Required by your Nucleic Control projects, so it stays on."</em> Remove the last Control project and the toggle unlocks again.</div>
+    <div class="callout tip"><span class="lbl">Control keeps it on</span>While you have any <a href="/support/nucleic-control.html">Nucleic Control</a> project, the container service stays on and the toggle is locked — Control can't run without it. You'll see <em>"Required by your Nucleic Control projects, so it stays on."</em> Remove your last Control project, and the toggle unlocks.</div>
   </section>
 
   <section id="options">
     <h2><span class="n">04</span>Per-project options</h2>
-    <p>Each project's sandbox can be tuned independently. The knobs live in the project's settings:</p>
+    <p>You can tune each project's sandbox independently. These options live in the project's settings:</p>
     <table class="ftable">
       <thead><tr><th>Option</th><th>What it does</th></tr></thead>
       <tbody>
@@ -240,54 +240,54 @@
         </tr>
         <tr>
           <td>Image</td>
-          <td>Point the sandbox at a custom container <strong>image</strong> instead of the default root image.</td>
+          <td>Use a custom container <strong>image</strong> instead of the default root image.</td>
         </tr>
         <tr>
           <td>Idle timeout</td>
-          <td>How long the container can sit idle before it stops to free resources — default <strong>15 minutes</strong>. It reboots quickly on the next turn, so the pause is nearly invisible.</td>
+          <td>How long the container can sit idle before it stops to free resources — <strong>15 minutes</strong> by default. It reboots quickly on the next turn, so you'll barely notice the pause.</td>
         </tr>
         <tr>
           <td>Host exec</td>
-          <td>Allow the approval-gated <code>host_exec</code> tool, which lets the sandboxed agent run a command on the host Mac. It's <strong>never auto-approved</strong> — every call is gated on your explicit approval.</td>
+          <td>Allow the approval-gated <code>host_exec</code> tool, which lets the sandboxed agent run a command on the host Mac. It's <strong>never auto-approved</strong> — every call waits for your explicit approval.</td>
         </tr>
         <tr>
           <td>Setup script</td>
-          <td>A per-project <strong>setup script</strong> that runs at session start — the place to install dependencies before the agent gets going.</td>
+          <td>A per-project <strong>setup script</strong> that runs when the session starts — the place to install dependencies before the agent gets to work.</td>
         </tr>
       </tbody>
     </table>
-    <div class="callout note"><span class="lbl">Idle, not gone</span>An idle-stopped container isn't discarded — its state comes back on the next turn after a quick reboot. The timeout just keeps parked sessions from holding resources.</div>
+    <div class="callout note"><span class="lbl">Idle, not gone</span>An idle-stopped container isn't discarded — its state comes back after a quick reboot on the next turn. The timeout simply keeps parked sessions from holding onto resources.</div>
   </section>
 
   <section id="toolchain">
     <h2><span class="n">05</span>Why the Swift/Xcode toolchain isn't inside</h2>
-    <p>The sandbox image deliberately <strong>omits the Swift/Xcode toolchain</strong> — the container is Linux, and it simply can't run it. So Mac-only work — Swift builds, <code>xcodebuild</code>, <code>codesign</code>, simulators — has to escape the sandbox. There are two ways out:</p>
+    <p>The sandbox image deliberately <strong>omits the Swift/Xcode toolchain</strong> — the container is Linux, and it simply can't run it. So Mac-only work — Swift builds, <code>xcodebuild</code>, <code>codesign</code>, simulators — has to leave the sandbox. There are two ways out:</p>
     <table class="ftable">
       <thead><tr><th>Path</th><th>What it is</th></tr></thead>
       <tbody>
         <tr>
           <td>host_exec</td>
-          <td>Runs the command on the <strong>shared host Mac</strong>. It's concurrency-gated, so parallel agents don't thrash the one host. Good for occasional Mac-side commands, but it shares a single machine across sessions.</td>
+          <td>Runs the command on the <strong>shared host Mac</strong>. It's concurrency-gated, so parallel agents don't overwhelm the one host. Good for the occasional Mac-side command, but every session shares a single machine.</td>
         </tr>
         <tr>
           <td>macOS VM<br>(preferred)</td>
-          <td>Gives each session its <strong>own isolated Mac</strong> through <code>mac_vm_exec</code>. Because every agent gets a separate VM, this is the path to use for <strong>parallel Mac builds</strong> — sessions don't contend for one shared host.</td>
+          <td>Gives each session its <strong>own isolated Mac</strong> through <code>mac_vm_exec</code>. Every agent gets a separate VM, so this is the path for <strong>parallel Mac builds</strong> — sessions never compete for one shared host.</td>
         </tr>
       </tbody>
     </table>
-    <p>For anything more than a stray Mac-side command — and especially when several agents are building at once — reach for a per-session <a href="/support/virtual-machines.html">macOS VM</a> rather than piling everything onto the shared host through <code>host_exec</code>.</p>
+    <p>For anything more than the occasional Mac-side command — especially when several agents are building at once — use a per-session <a href="/support/virtual-machines.html">macOS VM</a> instead of sending everything to the shared host through <code>host_exec</code>.</p>
     <div class="callout tip"><span class="lbl">Rule of thumb</span>One-off Mac command? <code>host_exec</code> is fine. Real Mac builds, or several agents building in parallel? Give each one its own macOS VM.</div>
   </section>
 
   <section id="requirements">
     <h2><span class="n">06</span>Requirements &amp; storage</h2>
-    <p>Sandboxing needs <strong>macOS&nbsp;27 or later on Apple silicon</strong>.</p>
-    <p>On first use, Nucleic downloads and caches two things under its Application Support folder:</p>
+    <p>Sandboxing requires <strong>macOS&nbsp;27 or later on Apple silicon</strong>.</p>
+    <p>The first time you use it, Nucleic downloads and caches two things under its Application Support folder:</p>
     <ul>
       <li>A <strong>Linux kernel</strong> — small.</li>
       <li>The <strong>sandbox root image</strong> — about <strong>14&nbsp;GB</strong>.</li>
     </ul>
-    <p>That first download is a one-time cost. Later sessions reuse the cache, so spinning up a new sandbox is fast and doesn't re-fetch anything.</p>
+    <p>You download it once. Every session after that reuses the cache, so new sandboxes start fast — nothing is fetched again.</p>
   </section>
 
 </div>

@@ -640,6 +640,12 @@ final class HostConnection {
         case .macPairResolved(let deviceID, _):
             // Answered on this Mac or another device (or timed out) — dismiss the prompt.
             callbacks.macPairResolved(deviceID)
+        case .intelligenceRequest, .credentialNeeded, .credentialUpdate:
+            // Antimatter runner verbs (docs/ANTIMATTER_RUNNER.md §5–6): a runner host delegating
+            // intelligence work or asking for / mirroring sealed credentials. Inert here until the
+            // phone-side executor/vault land — and a host only sends these to clients that
+            // advertised the matching `WireClientCapabilities`, which this app doesn't yet.
+            break
         case .wireError(let error):
             if error.code == .channelMismatch {
                 connectivity = .failed(error.message)

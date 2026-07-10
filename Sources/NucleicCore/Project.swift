@@ -528,6 +528,19 @@ public enum ContainerServiceSettings {
     public static var agentContainersEnabled: Bool {
         serviceEnabled && (defaults.object(forKey: agentContainersEnabledKey) as? Bool ?? true)
     }
+
+    /// App-wide master switch for the `host_exec` tool — the agent's escape hatch to run commands on
+    /// the macOS host, OUTSIDE the sandbox container. ON by default whenever the container service is
+    /// on; turning it off hides the tool entirely — it is never advertised to the agent, and the
+    /// system prompt never mentions it exists — regardless of any per-project "Allow host build/run"
+    /// opt-in. A hard kill switch that sits above the per-project setting.
+    public static let hostExecEnabledKey = "nucleic.container.hostExecEnabled"
+
+    /// Whether sandboxed agents may be offered the `host_exec` tool at all (defaults to `true` when
+    /// unset; an explicit stored `false` still wins). Only meaningful while the container service is on.
+    public static var hostExecEnabled: Bool {
+        serviceEnabled && (defaults.object(forKey: hostExecEnabledKey) as? Bool ?? true)
+    }
 }
 
 /// Which guest a *general* (OS-agnostic) computer-use task should default to when both the Linux and
@@ -588,6 +601,14 @@ public enum MacVMSettings {
     /// has no VM — so the guest screen follows the conversation without manually adding the panel.
     /// OFF by default. Only meaningful while a guest service (macOS or Linux) is on.
     public static let autoOpenVMMonitorsKey = "nucleic.macvm.autoOpenVMMonitors"
+
+    /// When on, the open chat's VM screen is shown in a small **Picture-in-Picture** window that floats
+    /// above every other window — even other apps — while that chat has a VM running, following the
+    /// conversation the same way ``autoOpenVMMonitorsKey`` follows the right column. Like every VM
+    /// interface surface it is look-only (the read-only monitor, no `VZVirtualMachineView`), so it never
+    /// captures the host's mouse or keyboard. ON by default. Only meaningful while a guest service
+    /// (macOS or Linux) is on.
+    public static let pictureInPictureVMMonitorsKey = "nucleic.macvm.pipVMMonitors"
 
     /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
     /// and present, the engine clones it directly and skips the install+provision path entirely. Empty
@@ -672,6 +693,14 @@ public enum MacVMSettings {
     /// meaningful while a guest service (macOS or Linux) is on.
     public static var autoOpenVMMonitors: Bool {
         (serviceEnabled || linuxServiceEnabled) && defaults.bool(forKey: autoOpenVMMonitorsKey)
+    }
+
+    /// Whether the open chat's VM screen should float over everything as a Picture-in-Picture window
+    /// while that chat has a VM up (see ``pictureInPictureVMMonitorsKey``). Defaults to `true` when
+    /// unset; an explicit stored `false` still wins. Only meaningful while a guest service is on.
+    public static var pictureInPictureVMMonitors: Bool {
+        (serviceEnabled || linuxServiceEnabled)
+            && (defaults.object(forKey: pictureInPictureVMMonitorsKey) as? Bool ?? true)
     }
 
     /// Configured prebuilt-base path, or `nil`/empty when unset.
@@ -870,6 +899,81 @@ public enum MacVMSettings {
     public static var defaultComputerUseVMType: ComputerUseVMType {
         ComputerUseVMType(rawValue: defaults.string(forKey: defaultComputerUseVMTypeKey) ?? "")
             ?? .linux
+    }
+}
+
+/// How the runner pool's load balancer places a new session sandbox
+/// (docs/ANTIMATTER_RUNNER.md §7). Raw-string-backed so a future policy round-trips through an
+/// older client's Settings without throwing. Mirrors the `BalancerPolicy` union in
+/// `cloud/nucleic-runner/src/pool.ts`.
+public struct RunnerBalancerPolicy: RawRepresentable, Sendable, Equatable, Hashable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    /// Place on the sandbox with the fewest live sessions (default) — evens load out.
+    public static let leastSessions = RunnerBalancerPolicy(rawValue: "least-sessions")
+    /// Rotate through live sandboxes in id order — predictable spread regardless of load.
+    public static let roundRobin = RunnerBalancerPolicy(rawValue: "round-robin")
+
+    public var displayName: String {
+        switch rawValue {
+        case "least-sessions": return "Least sessions"
+        case "round-robin": return "Round robin"
+        default: return rawValue.capitalized
+        }
+    }
+}
+
+/// Antimatter runner settings (docs/ANTIMATTER_RUNNER.md §7): the **max containers** cap and the
+/// **load balancer** policy the user sets in Settings ▸ Antimatter ▸ Runner. These configure the
+/// runner *pool* (the Mac pushes them to the control plane via `PATCH /v1/pool/settings`, which
+/// clamps them server-side too); they mirror the macOS VM cap pattern (`MacVMSettings`
+/// maxConcurrent + `MacVMManager.ensureRunning` enforcement) onto the cloud pool.
+public enum RunnerSettings {
+    private static var defaults: UserDefaults { ContainerServiceSettings.defaults }
+
+    /// Total containers the pool may run at once (host-of-record included). 1 ⇒ every session
+    /// runs in place in the host container — the shared-container model, no fan-out. Clamped to
+    /// ``maxContainersRange``; the pool re-clamps on `PATCH /settings` so a stale client can't
+    /// exceed it. Mirrors `nucleic.macvm.maxConcurrent`.
+    public static let maxContainersKey = "nucleic.runner.maxContainers"
+    /// The load-balancer policy (``RunnerBalancerPolicy``).
+    public static let balancerPolicyKey = "nucleic.runner.balancerPolicy"
+    /// Whether the runner is enabled at all (the "Enable runner" switch). Off by default; a
+    /// runner only provisions when the user turns it on, like every other service switch.
+    public static let serviceEnabledKey = "nucleic.runner.serviceEnabled"
+    /// The runner control-plane base URL (dev/self-host override). Empty ⇒ the production
+    /// `runner.nucleic.blakeslee.xyz`.
+    public static let controlURLKey = "nucleic.runner.controlURL"
+
+    public static let defaultMaxContainers = 4
+    /// Same 1…16 bounds the Worker enforces (`MAX_CONTAINERS_RANGE` in pool.ts), so the stepper
+    /// and the server agree.
+    public static let maxContainersRange = 1...16
+
+    /// Whether the runner service is enabled app-wide.
+    public static var serviceEnabled: Bool { defaults.bool(forKey: serviceEnabledKey) }
+
+    /// The configured max-container cap, clamped to ``maxContainersRange``. Unset ⇒
+    /// ``defaultMaxContainers``.
+    public static var maxContainers: Int {
+        let stored = defaults.object(forKey: maxContainersKey) as? Int ?? defaultMaxContainers
+        return min(maxContainersRange.upperBound, max(maxContainersRange.lowerBound, stored))
+    }
+
+    /// The configured balancer policy, or ``RunnerBalancerPolicy/leastSessions`` when unset.
+    public static var balancerPolicy: RunnerBalancerPolicy {
+        switch defaults.string(forKey: balancerPolicyKey) {
+        case RunnerBalancerPolicy.roundRobin.rawValue: return .roundRobin
+        default: return .leastSessions
+        }
+    }
+
+    /// Configured control-plane URL, or `nil`/empty when unset (⇒ production).
+    public static var controlURL: String? {
+        let v = (defaults.string(forKey: controlURLKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
     }
 }
 

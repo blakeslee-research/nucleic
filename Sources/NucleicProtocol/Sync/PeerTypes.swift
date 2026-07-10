@@ -122,24 +122,35 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// exactly like `WireCapabilities.canListPeers` gates `peerList`. Omitted ⇒ `false`, so an
     /// older device that only knows the display-only `listPeers` path is left on it.
     public let canSyncRoster: Bool
+    /// Whether this device can execute delegated intelligence requests on its local Apple
+    /// Foundation Models (`HostMsg.intelligenceRequest` → `ClientMsg.intelligenceResult`) — an
+    /// AFM-capable Mac/iPhone standing in for the models a cloud runner doesn't have
+    /// (docs/ANTIMATTER_RUNNER.md §5). A host only pushes requests to devices that set this.
+    /// Omitted ⇒ `false`.
+    public let canProvideIntelligence: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
-        canSyncRoster: Bool = false
+        canSyncRoster: Bool = false, canProvideIntelligence: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
         self.canRunAgents = canRunAgents
         self.canSyncRoster = canSyncRoster
+        self.canProvideIntelligence = canProvideIntelligence
     }
 
-    private enum CodingKeys: String, CodingKey { case mesh, canHost, canRunAgents, canSyncRoster }
+    private enum CodingKeys: String, CodingKey {
+        case mesh, canHost, canRunAgents, canSyncRoster, canProvideIntelligence
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.mesh = try c.decodeIfPresent(Int.self, forKey: .mesh) ?? 0
         self.canHost = try c.decodeIfPresent(Bool.self, forKey: .canHost) ?? false
         self.canRunAgents = try c.decodeIfPresent(Bool.self, forKey: .canRunAgents) ?? false
         self.canSyncRoster = try c.decodeIfPresent(Bool.self, forKey: .canSyncRoster) ?? false
+        self.canProvideIntelligence =
+            try c.decodeIfPresent(Bool.self, forKey: .canProvideIntelligence) ?? false
     }
 }
 

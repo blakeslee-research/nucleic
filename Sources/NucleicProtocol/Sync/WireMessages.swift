@@ -183,6 +183,18 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// predates this tag and would throw on it, so the phone must gate `setForeground` on *this* bit,
     /// not the older one. Omitted ⇒ `false`.
     public let canReceiveForegroundState: Bool
+    /// Whether this host delegates intelligence work (docs/ANTIMATTER_RUNNER.md §5) — it may push
+    /// `HostMsg.intelligenceRequest` to clients advertising
+    /// `WireClientCapabilities.canProvideIntelligence`, and it understands the
+    /// `ClientMsg.intelligenceResult` answer. A client must not send `intelligenceResult` unless
+    /// this is set — an older host throws on the unknown tag. Omitted ⇒ `false`.
+    public let canDelegateIntelligence: Bool
+    /// Whether this host accepts the credential-mesh verbs (docs/ANTIMATTER_RUNNER.md §6) —
+    /// `ClientMsg.credentialManifest` (descriptors + refresh leases, no secrets) and
+    /// `ClientMsg.credentialProvision` (records sealed to the host's sealing key, answering
+    /// `HostMsg.credentialNeeded`). A client must not send either unless this is set; an older
+    /// host throws on the unknown tag. Omitted ⇒ `false`.
+    public let canReceiveSealedCredentials: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -190,7 +202,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canUpdateAddresses: Bool = false, canReceiveSessionTransfer: Bool = false,
         canSyncRoster: Bool = false, canSyncTranscripts: Bool = false,
         canPushLiveActivity: Bool = false, canPushToStartLiveActivity: Bool = false,
-        canMintPairingCode: Bool = false, canReceiveForegroundState: Bool = false
+        canMintPairingCode: Bool = false, canReceiveForegroundState: Bool = false,
+        canDelegateIntelligence: Bool = false, canReceiveSealedCredentials: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -204,6 +217,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canPushToStartLiveActivity = canPushToStartLiveActivity
         self.canMintPairingCode = canMintPairingCode
         self.canReceiveForegroundState = canReceiveForegroundState
+        self.canDelegateIntelligence = canDelegateIntelligence
+        self.canReceiveSealedCredentials = canReceiveSealedCredentials
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -211,6 +226,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canUpdateAddresses, canReceiveSessionTransfer, canSyncRoster, canSyncTranscripts
         case canPushLiveActivity, canPushToStartLiveActivity, canMintPairingCode
         case canReceiveForegroundState
+        case canDelegateIntelligence, canReceiveSealedCredentials
     }
 
     public init(from decoder: Decoder) throws {
@@ -235,6 +251,10 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canMintPairingCode) ?? false
         self.canReceiveForegroundState =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveForegroundState) ?? false
+        self.canDelegateIntelligence =
+            try c.decodeIfPresent(Bool.self, forKey: .canDelegateIntelligence) ?? false
+        self.canReceiveSealedCredentials =
+            try c.decodeIfPresent(Bool.self, forKey: .canReceiveSealedCredentials) ?? false
     }
 }
 
@@ -268,12 +288,18 @@ public struct Welcome: Sendable, Codable, Equatable {
     /// Where this host can currently be dialed (mesh P4). Clients persist these per host so
     /// reconnect hints stay fresh without a new pairing QR. Optional; a pre-mesh host omits it.
     public let addresses: PeerAddresses?
+    /// What kind of host this is (`PeerKind` raw value: "mac"/"cloud"/…), so a device pairing
+    /// directly with it pins the right kind rather than assuming a Mac (docs/ANTIMATTER_RUNNER.md
+    /// §3 — a runner is a `.cloud` host). Optional/raw-string: a host that predates the field
+    /// decodes as `nil` and the peer keeps its `.mac` default; an unknown future kind round-trips
+    /// as its raw value.
+    public let hostKind: String?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
         grantedScope: DeviceScope, host: HostInfo, capabilities: WireCapabilities,
         modelCatalog: WireModelCatalog = .empty, channel: ReleaseChannel? = nil,
-        addresses: PeerAddresses? = nil
+        addresses: PeerAddresses? = nil, hostKind: String? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.grantedScope = grantedScope
@@ -282,10 +308,12 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.modelCatalog = modelCatalog
         self.channel = channel
         self.addresses = addresses
+        self.hostKind = hostKind
     }
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion, grantedScope, host, capabilities, modelCatalog, channel, addresses
+        case hostKind
     }
 
     public init(from decoder: Decoder) throws {
@@ -297,7 +325,11 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.modelCatalog = try c.decodeIfPresent(WireModelCatalog.self, forKey: .modelCatalog) ?? .empty
         self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
         self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
+        self.hostKind = try c.decodeIfPresent(String.self, forKey: .hostKind)
     }
+
+    /// The host's kind, defaulting to `.mac` for a host that predates the field.
+    public var kind: PeerKind { hostKind.map(PeerKind.init(rawValue:)) ?? .mac }
 }
 
 /// The relay credential the host issues a device (mesh P2): the roomID it belongs to and a

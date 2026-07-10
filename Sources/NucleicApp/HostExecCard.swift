@@ -348,17 +348,23 @@ struct HostExecToolCard: View {
     }
 
     /// The command's output, revealed on expand: a return glyph and the text in a monospaced
-    /// block, tinted `danger` when the call errored. Mirrors `ToolCallRow`'s result body.
+    /// block, tinted `danger` when the call errored. Mirrors `ToolCallRow`'s result body,
+    /// including its render cap — a huge host command output laid out uncapped in the eager
+    /// transcript stack would stall the main thread.
     private func outputBody(_ output: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        let (shown, elided) = TranscriptRow.cappedOutput(output)
+        return HStack(alignment: .top, spacing: 8) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
                 .font(.caption2)
                 .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.tertiary))
                 .frame(width: 15)
-            Text(output)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(shown)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+                    .textSelection(.enabled)
+                if elided > 0 { TruncatedOutputNote(elided: elided) }
+            }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10).padding(.vertical, 6)

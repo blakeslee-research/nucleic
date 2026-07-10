@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Building the base image — Nucleic Support</title>
-<meta name="description" content="The one-time golden base install every Nucleic macOS VM is cloned from: what the build does, choosing a guest macOS version, and pinning a specific restore image." />
+<meta name="description" content="Every Nucleic macOS VM starts from one golden base image. Learn what the build does, how to choose a guest macOS version, and how to pin a specific restore image." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -173,7 +173,7 @@
   <div class="wrap">
     <div class="kicker">Virtual Machines</div>
     <h1>Building the <span class="em">base image</span></h1>
-    <p class="lede">Before any macOS VM can boot, Nucleic builds a one-time golden base image — the clean, provisioned macOS that every per-session VM is cloned from.</p>
+    <p class="lede">Every macOS VM starts from the same place. Nucleic builds a golden base image once — a clean, fully provisioned macOS that every per-session VM is cloned from.</p>
   </div>
 </section>
 
@@ -196,78 +196,78 @@
 
   <section id="what">
     <h2><span class="n">01</span>What the base image is</h2>
-    <p class="lede">The base image is a golden macOS install that Nucleic builds once and stores in its Application Support folder. Every per-session VM is a fast <strong>copy-on-write clone</strong> of it, so the base is built and provisioned a single time and reused for every agent.</p>
-    <p>Because the clone shares the base's disk blocks until it writes new ones, spinning up a fresh VM for a session is near-instant — the slow, one-time work of installing and provisioning macOS is already done and baked into the base. Everything an agent needs at runtime lives in that one image.</p>
-    <div class="callout note"><span class="lbl">Prerequisite</span>The macOS engine must be on before you can build. In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Virtualization engine</span>, turn on <span class="ui">macOS</span> — see <a href="/support/virtual-machines.html">Virtual machines: overview</a> for requirements and disk space.</div>
+    <p class="lede">The base image is a golden install of macOS. Nucleic builds it once, stores it in its Application Support folder, and makes every per-session VM a fast <strong>copy-on-write clone</strong> of it. Build and provision once. Reuse for every agent.</p>
+    <p>Each clone shares the base's disk blocks until it writes new ones, so a fresh VM spins up almost instantly. The slow work — installing and provisioning macOS — happens once, baked into the base. Everything an agent needs at runtime is already in that one image.</p>
+    <div class="callout note"><span class="lbl">Prerequisite</span>You'll need the macOS engine turned on before you can build. In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Virtualization engine</span>, turn on <span class="ui">macOS</span>. See <a href="/support/virtual-machines.html">Virtual machines: overview</a> for requirements and disk space.</div>
   </section>
 
   <section id="build">
     <h2><span class="n">02</span>The one-click build</h2>
-    <p>Building the base is a single action. In <span class="ui">Settings ▸ Virtual Machines ▸ Base image</span>, click <span class="ui">Build base image</span>. In one step it:</p>
+    <p>Building the base takes one action. In <span class="ui">Settings ▸ Virtual Machines ▸ Base image</span>, click <span class="ui">Build base image</span>. One click does it all:</p>
     <ol class="steps">
       <li>
         <h3>Downloads and installs macOS</h3>
-        <p>Nucleic fetches the restore image (about a <strong>14&nbsp;GB</strong> download) and installs a clean copy of macOS into the golden base.</p>
+        <p>Nucleic downloads the restore image — about <strong>14&nbsp;GB</strong> — and installs a clean copy of macOS into the golden base.</p>
       </li>
       <li>
         <h3>Creates the agent account</h3>
-        <p>It provisions the guest account an agent logs into and works from, configured to auto-log-in so a cloned VM lands straight on the desktop.</p>
+        <p>Nucleic sets up the guest account an agent logs in to and works from. It's configured to log in automatically, so a cloned VM lands straight on the desktop.</p>
       </li>
       <li>
         <h3>Installs the dev toolchain</h3>
-        <p>It installs the developer tooling — <strong>Xcode</strong>, <strong>node</strong>, and <strong>python</strong> — plus the in-guest agent if the semantic AX agent is enabled.</p>
+        <p>Nucleic installs the developer tools — <strong>Xcode</strong>, <strong>node</strong>, and <strong>python</strong> — plus the in-guest agent if the semantic AX agent is enabled.</p>
       </li>
     </ol>
-    <p>On macOS&nbsp;27, this is fully unattended — you click once and come back to a finished base, with provisioning handled end to end.</p>
+    <p>On macOS&nbsp;27, the build runs fully unattended. Click once, and come back to a finished base — provisioning handled end to end.</p>
   </section>
 
   <section id="version">
     <h2><span class="n">03</span>Choosing a guest macOS version</h2>
-    <p>The <span class="ui">Guest macOS image</span> picker chooses which version of macOS goes into the base. It defaults to <span class="ui">Latest supported (default)</span> — the newest macOS your host can run — which is the right choice for most builds.</p>
-    <p>When you pick a specific version, remember the <strong>host-must-be-at-least-guest</strong> rule: a macOS&nbsp;N guest needs a macOS&nbsp;N-or-newer host. You can't run a guest that's newer than the Mac hosting it.</p>
-    <div class="callout note"><span class="lbl">Good to know</span>Entries whose restore image hasn't been published yet fall back to the latest available macOS until their image ships. Once the image is out, that version becomes selectable on its own.</div>
+    <p>The <span class="ui">Guest macOS image</span> picker sets which version of macOS goes into the base. It defaults to <span class="ui">Latest supported (default)</span> — the newest macOS your host can run. For most builds, that's the right choice.</p>
+    <p>Picking a specific version? Keep one rule in mind: <strong>the host must be at least as new as the guest</strong>. A macOS&nbsp;N guest needs a macOS&nbsp;N-or-newer host — you can't run a guest that's newer than the Mac hosting it.</p>
+    <div class="callout note"><span class="lbl">Good to know</span>If a version's restore image hasn't been published yet, it falls back to the latest available macOS until its image ships. Once the image is out, that version becomes selectable on its own.</div>
   </section>
 
   <section id="advanced">
     <h2><span class="n">04</span>Advanced: pin a specific image or reuse a prebuilt base</h2>
-    <p>Under the Base image section's <span class="ui">Advanced</span> disclosure you can override the picker. Three fields are available:</p>
+    <p>Want more control? Open the <span class="ui">Advanced</span> disclosure in the Base image section to override the picker. You'll find three fields:</p>
     <table class="ftable">
       <thead><tr><th>Field</th><th>What it does</th></tr></thead>
       <tbody>
         <tr>
           <td>Prebuilt base bundle</td>
-          <td>A path to a base someone already built. Point Nucleic at it to <strong>skip install and provisioning entirely</strong> and reuse the finished base as-is.</td>
+          <td>The path to a base that's already been built. Point Nucleic at it to <strong>skip install and provisioning entirely</strong> and reuse the finished base as is.</td>
         </tr>
         <tr>
           <td>Restore image (.ipsw)</td>
-          <td>A local path to a specific macOS restore image. Pins the base to that <strong>exact macOS version</strong> instead of the newest the host can run.</td>
+          <td>A local path to a specific macOS restore image. It pins the base to that <strong>exact macOS version</strong> instead of the newest your host can run.</td>
         </tr>
         <tr>
           <td>Restore image URL</td>
-          <td>A URL to a specific restore image. Also pins an exact version, fetched from that address.</td>
+          <td>A URL to a specific restore image. It also pins an exact version — downloaded from that address.</td>
         </tr>
       </tbody>
     </table>
-    <p>A local path or URL <strong>takes precedence over the picker</strong>. Leave both empty to install the newest macOS the host can run.</p>
+    <p>A local path or URL <strong>takes precedence over the picker</strong>. Leave both empty, and Nucleic installs the newest macOS your host can run.</p>
   </section>
 
   <section id="rebuild">
     <h2><span class="n">05</span>Rebuilding / re-provisioning</h2>
-    <p>Once a base exists, the button changes to <span class="ui">Rebuild / re-provision base image</span>. Rebuild when you've changed what the base needs to contain — most commonly:</p>
+    <p>Once you've built a base, the button changes to <span class="ui">Rebuild / re-provision base image</span>. Rebuild whenever the base needs to contain something new — most commonly:</p>
     <ul>
-      <li><strong>After you enable the semantic AX agent</strong> — a rebuild installs <code>NucleicVMAgent</code> into the base and, on macOS&nbsp;27, writes its permission grants automatically. See <a href="/support/macos-vm-ax-agent.html">setting up AX-based computer use</a>.</li>
+      <li><strong>After you turn on the semantic AX agent</strong> — rebuilding installs <code>NucleicVMAgent</code> into the base and, on macOS&nbsp;27, writes its permission grants automatically. See <a href="/support/macos-vm-ax-agent.html">setting up AX-based computer use</a>.</li>
     </ul>
-    <div class="callout warn"><span class="lbl">Heads up</span>Keep plenty of free disk space — <strong>at least 64&nbsp;GB</strong>. The base image, the 14&nbsp;GB restore image, and each per-session clone all add up, and a build needs room to work.</div>
+    <div class="callout warn"><span class="lbl">Heads up</span>Keep plenty of free disk space — <strong>at least 64&nbsp;GB</strong>. Between the base image, the 14&nbsp;GB restore image, and each per-session clone, space adds up fast. And a build needs room to work.</div>
   </section>
 
   <section id="after">
     <h2><span class="n">06</span>After it's built</h2>
-    <p>The base-image status line reports readiness, so you always know what the current base supports:</p>
+    <p>The base-image status line tells you exactly what your current base supports:</p>
     <ul>
-      <li><span class="ui">Ready — builds + computer use.</span> — the base is provisioned and host-side computer use works on any base, with no extra setup.</li>
-      <li><span class="ui">Ready — builds + computer use + semantic AX.</span> — the optional in-guest agent is installed and fully granted too.</li>
+      <li><span class="ui">Ready — builds + computer use.</span> — the base is provisioned, and host-side computer use works on any base with no extra setup.</li>
+      <li><span class="ui">Ready — builds + computer use + semantic AX.</span> — the optional in-guest agent is installed and fully granted, too.</li>
     </ul>
-    <p>From here, turn on what you want an agent to use: <a href="/support/macos-vm-computer-use.html">computer use for macOS VMs</a> for host-side screenshots and clicks, or the <a href="/support/macos-vm-ax-agent.html">semantic AX agent</a> for by-identity control. The base you just built is what every session VM clones from.</p>
+    <p>From here, turn on what you want your agent to use: <a href="/support/macos-vm-computer-use.html">computer use for macOS VMs</a> for host-side screenshots and clicks, or the <a href="/support/macos-vm-ax-agent.html">semantic AX agent</a> for by-identity control. Every session VM clones from the base you just built.</p>
   </section>
 
 </div>

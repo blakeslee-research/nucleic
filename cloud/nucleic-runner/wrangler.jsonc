@@ -1,0 +1,60 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "nucleic-runner",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-06-01",
+	"observability": {
+		"enabled": true
+	},
+	// One Durable Object per runner pool (placement, caps, fencing) and one per container slot.
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "RUNNER_POOLS",
+				"class_name": "RunnerPool"
+			},
+			{
+				"name": "RUNNER_CONTAINERS",
+				"class_name": "RunnerContainer"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": [
+				"RunnerPool",
+				"RunnerContainer"
+			]
+		}
+	],
+	// The runner image: nucleic-sandbox + nucleicd (containers/nucleic-runner/Dockerfile).
+	// NOTE: requires the nucleicd Linux build (docs/ANTIMATTER_RUNNER.md §9 / CLOUD_RUNTIME
+	// Phase 2). Until that lands, deploys of this Worker go out without the containers block —
+	// keep it commented; `npm run check` stays green either way.
+	// "containers": [
+	// 	{
+	// 		"class_name": "RunnerContainer",
+	// 		"image": "../../containers/nucleic-runner/Dockerfile",
+	// 		"max_instances": 16,
+	// 		"instance_type": "standard"
+	// 	}
+	// ],
+	// Enroll challenges, pool credential hashes, revocations.
+	// Create with `wrangler kv namespace create NUCLEIC_RUNNER_TOKENS` and paste the id.
+	"kv_namespaces": [
+		{
+			"binding": "NUCLEIC_RUNNER_TOKENS",
+			"id": "00000000000000000000000000000000"
+		}
+	],
+	"routes": [
+		{
+			"pattern": "runner.nucleic.blakeslee.xyz",
+			"custom_domain": true
+		}
+	]
+	// Secrets (wrangler secret put):
+	//   RUNNER_TOKEN_SECRET   HMAC key for instance tokens (32+ random bytes)
+	//   RUNNER_ADMIN_SECRET   operator override bearer (inspection/revocation)
+}

@@ -93,6 +93,59 @@ struct RemoteAccessSection: View {
         ConnectionTransportSection()
 
         PushRelaySection()
+
+        RunnerSection()
+    }
+}
+
+/// Settings ▸ Antimatter ▸ Runner (docs/ANTIMATTER_RUNNER.md §7): the Antimatter runner is a
+/// headless cloud (or self-hosted) host you dispatch agents onto through the same mesh as a
+/// sibling Mac. This section configures the runner *pool* — the **max containers** cap and the
+/// **load balancer** policy — which the app pushes to the runner control plane (and which the
+/// pool re-clamps server-side). The cap mirrors the macOS-VM ceiling pattern
+/// (`nucleic.macvm.maxConcurrent`): a fan-out of sessions past it runs in-place in the host
+/// container rather than failing.
+private struct RunnerSection: View {
+    @AppStorage(RunnerSettings.serviceEnabledKey) private var runnerEnabled = false
+    @AppStorage(RunnerSettings.maxContainersKey) private var maxContainers = RunnerSettings
+        .defaultMaxContainers
+    @AppStorage(RunnerSettings.balancerPolicyKey) private var balancerPolicy = RunnerBalancerPolicy
+        .leastSessions.rawValue
+    // Dev/self-host override; empty ⇒ the production control plane.
+    @AppStorage(RunnerSettings.controlURLKey) private var controlURL = ""
+
+    private var isDevBuild: Bool { BuildInfo.current.channel == .local }
+
+    var body: some View {
+        Section("Runner") {
+            Toggle("Enable runner", isOn: $runnerEnabled)
+
+            if runnerEnabled {
+                Stepper(
+                    "Maximum containers: \(maxContainers)",
+                    value: $maxContainers,
+                    in: RunnerSettings.maxContainersRange)
+                Text(
+                    "The most sandbox containers the runner may run at once, host included. "
+                    + "At 1, every session shares the host container; past the cap, new sessions "
+                    + "run in place instead of failing.")
+                    .font(.caption).foregroundStyle(.secondary)
+
+                Picker("Load balancer", selection: $balancerPolicy) {
+                    Text(RunnerBalancerPolicy.leastSessions.displayName)
+                        .tag(RunnerBalancerPolicy.leastSessions.rawValue)
+                    Text(RunnerBalancerPolicy.roundRobin.displayName)
+                        .tag(RunnerBalancerPolicy.roundRobin.rawValue)
+                }
+
+                if isDevBuild {
+                    TextField(
+                        "Control URL (dev)", text: $controlURL,
+                        prompt: Text("https://runner.nucleic.blakeslee.xyz"))
+                        .autocorrectionDisabled()
+                }
+            }
+        }
     }
 }
 

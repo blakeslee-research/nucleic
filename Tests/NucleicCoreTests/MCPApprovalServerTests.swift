@@ -332,14 +332,18 @@ import Testing
         await server.registerOrchestraSubagent(token: "orchestra") { call in
             #expect(call.task == "scan")
             #expect(call.prompt == "check it")
-            return .completed(
-                sessionID: childID, title: "scan", model: "claude-sonnet-5", output: "done")
+            return .spawned(workerID: childID, title: "scan", model: "claude-sonnet-5")
         }
         let orchestraList = try await post(
             ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "orchestra")
-        let orchestraNames = (orchestraList.body?["result"]?["tools"]?.arrayValue ?? [])
-            .compactMap { $0["name"]?.stringValue }
+        let orchestraTools = orchestraList.body?["result"]?["tools"]?.arrayValue ?? []
+        let orchestraNames = orchestraTools.compactMap { $0["name"]?.stringValue }
         #expect(orchestraNames.contains("nucleic_subagent"))
+        // The concurrency contract: Claude Code parallelizes an MCP tool's calls only when the
+        // tool advertises `readOnlyHint`. Without it, several nucleic_subagent calls in one
+        // assistant block execute one-at-a-time and the Orchestra fan-out serializes.
+        let subagentTool = orchestraTools.first { $0["name"]?.stringValue == "nucleic_subagent" }
+        #expect(subagentTool?["annotations"]?["readOnlyHint"] == .bool(true))
 
         let call = try await post(
             [
@@ -348,7 +352,7 @@ import Testing
             ], port: port, token: "orchestra")
         #expect(call.status == 200)
         #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
-            == #"{"model":"claude-sonnet-5","ok":true,"output":"done","session_id":"child-1","title":"scan"}"#)
+            == #"{"model":"claude-sonnet-5","ok":true,"status":"running","title":"scan","worker_id":"child-1"}"#)
     }
 
     @Test func advertisesAndServesHostExecOnlyWhenRegistered() async throws {
@@ -771,8 +775,7 @@ import Testing
             await started.trip()
             do {
                 try await Task.sleep(for: .seconds(60))
-                return .failed(
-                    sessionID: nil, title: nil, model: nil, message: "handler was never cancelled")
+                return .denied(message: "handler was never cancelled")
             } catch {
                 await cancelled.trip()
                 return .denied(message: "spawn cancelled")
@@ -941,5 +944,112 @@ import Testing
         #expect(ports.count == 8)  // every start resolved (none threw)
         #expect(!ports.contains(0))  // none got the racy port 0
         #expect(Set(ports).count == 1)  // and they all agree on the single bound port
+    }
+
+    // MARK: - SSE keepalive for long-running tool calls
+
+    /// A gated `tools/call` can block for minutes (a `nucleic_subagent` spawn awaiting a whole
+    /// worker session, a human answering `approve`). For an SSE-capable client the server must NOT
+    /// go byte-silent that whole time — the spawned CLI's HTTP client aborts a response that stalls
+    /// past its ~300s headers/body timeout, which is what made `nucleic_subagent` "disconnect
+    /// mid-session." Instead it flushes the head at once, streams `: keepalive` comments while the
+    /// handler runs, then delivers the JSON-RPC result as a terminal `data:` event.
+    @Test func streamingToolCallEmitsKeepalivesThenResult() async throws {
+        let socket = "/tmp/nuc-sse-\(UUID().uuidString.prefix(8)).sock"
+        // Short cadence so many keepalives land inside the test window.
+        let server = MCPApprovalServer(sseKeepaliveInterval: .milliseconds(40))
+        _ = try await server.start(unixSocketPath: socket)
+        defer { Task { await server.stop() } }
+
+        let started = HandlerProbe()
+        let release = HandlerProbe()
+        await server.registerOrchestraSubagent(token: "orch") { _ in
+            await started.trip()
+            _ = await release.tripped(withinMs: 5000)  // park until the test releases us
+            return .spawned(workerID: SessionID(rawValue: "worker-1"), title: "scan", model: "m")
+        }
+
+        let request: JSONValue = [
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": [
+                "name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"],
+            ],
+        ]
+        let bodyData = try request.encodedData()
+        var head = "POST /mcp HTTP/1.1\r\nHost: nucleic\r\nContent-Type: application/json\r\n"
+        head += "Accept: text/event-stream\r\nAuthorization: Bearer orch\r\n"
+        head += "Content-Length: \(bodyData.count)\r\n\r\n"
+
+        let fd = unixConnect(socketPath: socket)
+        #expect(fd >= 0)
+        defer { close(fd) }
+        (Data(head.utf8) + bodyData).withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var off = 0
+            while off < raw.count {
+                let n = write(fd, base + off, raw.count - off)
+                if n > 0 { off += n } else { break }
+            }
+        }
+        #expect(await started.tripped())
+
+        // While the handler is parked: the head is flushed immediately and keepalives stream — but
+        // no result yet.
+        let opening = await readAvailable(fd: fd, forMs: 300)
+        #expect(opening.contains("HTTP/1.1 200"))
+        #expect(opening.lowercased().contains("content-type: text/event-stream"))
+        #expect(opening.contains(": keepalive"))
+        #expect(!opening.contains("data: "))
+
+        // Release the handler: the JSON-RPC result arrives as the terminal `data:` event (matching id).
+        await release.trip()
+        let tail = await readAvailable(fd: fd, forMs: 2000)
+        #expect(tail.contains("data: "))
+        #expect(tail.contains(#""id":7"#))
+        // The spawn ack JSON rides as an MCP text block, so its quotes are backslash-escaped on the
+        // wire: `\"worker_id\":\"worker-1\"`.
+        #expect(tail.contains(#"\"worker_id\":\"worker-1\""#))
+    }
+
+    /// A client that does NOT accept `text/event-stream` keeps the buffered single-response path:
+    /// a plain `application/json` body with `Content-Length`, no SSE framing. (URLSession sends
+    /// `Accept: */*`, so `post(...)` already exercises this — assert the shape explicitly here.)
+    @Test func nonSSEClientKeepsBufferedResponse() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+        await server.registerConflict(token: "t") { _ in
+            MCPApprovalServer.ConflictReply(resolution: .noConflict)
+        }
+
+        let response = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": ["name": "check_conflict", "arguments": ["task": "t"]],
+            ], port: port, token: "t")
+        #expect(response.status == 200)
+        #expect(response.body?["result"]?["content"]?[0]?["text"]?.stringValue != nil)
+    }
+
+    /// Read whatever the server streams on `fd` for up to `forMs`, off the test task so the blocking
+    /// reads never stall it. A short `SO_RCVTIMEO` lets the loop poll to its deadline and stop early
+    /// on EOF once the server closes the stream.
+    private func readAvailable(fd: Int32, forMs: Int) async -> String {
+        await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var tv = timeval(tv_sec: 0, tv_usec: 100_000)  // 100ms poll granularity
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                var out = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                var elapsed = 0
+                while elapsed < forMs {
+                    let n = read(fd, &buf, buf.count)
+                    if n > 0 { out.append(contentsOf: buf[0..<n]) }
+                    else if n == 0 { break }  // EOF — server closed the stream after the result
+                    elapsed += 100
+                }
+                cont.resume(returning: String(decoding: out, as: UTF8.self))
+            }
+        }
     }
 }

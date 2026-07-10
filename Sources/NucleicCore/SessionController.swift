@@ -29,6 +29,15 @@ public actor SessionController {
     /// Optional Nucleic-managed worker spawner for Orchestra. The app supplies this so the
     /// backend's MCP tool can create ordinary observed Nucleic sessions for subagents.
     private let orchestraSubagentSpawner: OrchestraSubagentSpawner?
+    /// Supervisor-side Orchestra drive/reply handlers — exposed as `nucleic_supervise` /
+    /// `nucleic_reply_to_worker` while this session is an active supervisor. Supplied for every
+    /// session; gated by `orchestraActive` like `orchestraSubagentSpawner`.
+    private let orchestraSuperviseHandler: OrchestraSuperviseHandler?
+    private let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
+    /// Worker-side Orchestra handler — exposed as `nucleic_ask_supervisor`. Supplied ONLY for a
+    /// machine-spawned worker session, so its presence is what marks this run as a worker (it drives
+    /// both the worker briefing and the tool). See `orchestraRole`.
+    private let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
@@ -55,6 +64,9 @@ public actor SessionController {
         metadataStore: (any SessionMetadataStore)? = nil,
         conversational: Bool = false,
         orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
+        orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
+        orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         initialHistory: [AgentEvent] = [],
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -67,6 +79,9 @@ public actor SessionController {
         self.metadataStore = metadataStore
         self.conversational = conversational
         self.orchestraSubagentSpawner = orchestraSubagentSpawner
+        self.orchestraSuperviseHandler = orchestraSuperviseHandler
+        self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
+        self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.history = initialHistory  // replayed transcript for a resumed session
         self.now = now
     }
@@ -122,10 +137,13 @@ public actor SessionController {
     /// autoship has any branch to land.
     public var hasWorktree: Bool { worktree != nil }
 
-    /// Host build/run opt-in (HOST_EXEC): only when the project is effectively sandboxed AND
-    /// host execution is allowed. Drives whether the `host_exec` tool is exposed for the run.
+    /// Host build/run opt-in (HOST_EXEC): only when the app-wide `host_exec` kill switch is on, the
+    /// project is effectively sandboxed, AND host execution is allowed for the project. Drives whether
+    /// the `host_exec` tool is exposed for the run — off means the tool is never advertised and the
+    /// system prompt never mentions it exists. `hostExecEnabled` already implies the container service
+    /// is on, so it subsumes the old `serviceEnabled` guard.
     private var allowsHostExec: Bool {
-        guard ContainerServiceSettings.serviceEnabled else { return false }
+        guard ContainerServiceSettings.hostExecEnabled else { return false }
         guard let sandbox = project?.effectiveSandbox, sandbox.enabled else { return false }
         return sandbox.allowHostExec
     }
@@ -217,6 +235,22 @@ public actor SessionController {
         OrchestrationMode.isOrchestra(session.effort) && project?.isNucleicControlled == true
     }
 
+    /// Whether this run is a machine-spawned Orchestra *worker*. The worker-side ask handler is
+    /// injected only for a spawned worker (`AppStore.createSession` supplies it iff `spawnedBy !=
+    /// nil`), so its presence is the discriminator — no persisted flag needed. A worker runs at
+    /// `xhigh`, not the `orchestra` sentinel, so `orchestraActive` is false for it; the two never
+    /// overlap.
+    private var isOrchestraWorker: Bool { orchestraAskSupervisorHandler != nil }
+
+    /// Which side of an Orchestra session this run is, driving the appended standing prompt and which
+    /// channel tools the backend exposes: `.worker` for a spawned worker, `.supervisor` for an active
+    /// Orchestra chat, `nil` otherwise. Worker takes precedence so the two are mutually exclusive.
+    private var orchestraRole: OrchestrationMode.Role? {
+        if isOrchestraWorker { return .worker }
+        if orchestraActive { return .supervisor }
+        return nil
+    }
+
     /// The subagent spawner to hand the backend this turn: the injected `orchestraSubagentSpawner`
     /// only while Orchestra is active (selected, on a Control project), otherwise `nil` so the
     /// backend exposes no `nucleic_subagent` tool. Gated by `orchestraActive` for the same reason.
@@ -224,21 +258,30 @@ public actor SessionController {
         orchestraActive ? orchestraSubagentSpawner : nil
     }
 
+    /// The supervisor-side drive/reply handlers to hand the backend this turn — exposed only while
+    /// Orchestra is active, alongside the subagent spawner.
+    private var activeOrchestraSuperviseHandler: OrchestraSuperviseHandler? {
+        orchestraActive ? orchestraSuperviseHandler : nil
+    }
+    private var activeOrchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? {
+        orchestraActive ? orchestraReplyToWorkerHandler : nil
+    }
+
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
-    /// nvrsion version-control guidance (when this chat edits the shared trunk), and — when
-    /// Orchestra is active (selected, on a Control project) — the orchestration standing-consent
-    /// text. Re-applied on every start / resume because the CLI doesn't persist
+    /// nvrsion version-control guidance (when this chat edits the shared trunk), and — for an
+    /// Orchestra run — the standing prompt for its role (the supervisor's consent or the worker's
+    /// briefing). Re-applied on every start / resume because the CLI doesn't persist
     /// `--append-system-prompt`, which keeps these in effect as the per-turn reminders.
     private var appendedSystemPrompt: String? {
         // Build + version-control guidance both describe this run's environment; join them as the
-        // `environment` paragraph(s) the orchestration combiner appends the consent after.
+        // `environment` paragraph(s) the orchestration combiner appends the role prompt after.
         let environment = [environmentSystemPrompt, nvrsionSystemPrompt]
             .compactMap { $0 }
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n")
         return OrchestrationMode.combinedSystemPrompt(
             environment: environment.isEmpty ? nil : environment,
-            effort: orchestraActive ? session.effort : nil)
+            role: orchestraRole)
     }
 
     /// Whether this chat edits the project's shared **nvrsion** trunk (NVRSION) rather than a
@@ -905,6 +948,9 @@ public actor SessionController {
             allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
             orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
+            orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+            orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
@@ -928,6 +974,9 @@ public actor SessionController {
             allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
             orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
+            orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+            orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
@@ -1073,6 +1122,9 @@ public actor SessionController {
                 allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
                 orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
+                orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
+                orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+                orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
         } else {
@@ -1089,6 +1141,9 @@ public actor SessionController {
                 allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
                 orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
+                orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
+                orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+                orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }

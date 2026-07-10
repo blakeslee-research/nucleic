@@ -251,6 +251,10 @@ struct ProjectSettingsSheet: View {
     /// service is enabled in Settings → Sandbox.
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
 
+    /// App-wide kill switch (Settings → Sandbox): when off, `host_exec` is never offered to any
+    /// agent, so the per-project "Allow host build/run" toggle below has no effect and is disabled.
+    @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
+
     /// Nucleic Control projects are sandboxed project-wide by default (in Nucleic's shared
     /// primary container), so the sandbox toggle is forced on and locked.
     private var controlled: Bool { project.isNucleicControlled }
@@ -372,9 +376,15 @@ struct ProjectSettingsSheet: View {
                                 + "and running a macOS binary. Every host command needs your "
                                 + "explicit approval and is never auto-approved.")
                                 .font(.caption).foregroundStyle(.secondary)
+                            if !hostExecEnabled {
+                                Text("The host_exec tool is turned off app-wide in "
+                                    + "Settings → Sandbox, so this has no effect until you re-enable it.")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
                         }
                         .fixedSize(horizontal: false, vertical: true)
                     }
+                    .disabled(!hostExecEnabled)
 
                     Divider()
                     VStack(alignment: .leading, spacing: 2) {

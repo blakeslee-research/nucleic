@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Computer use: the two kinds — Nucleic Support</title>
-<meta name="description" content="The two kinds of computer use in Nucleic virtual machines — kernel-level use and semantic understanding — what each does, when to use them, and how they compare." />
+<meta name="description" content="Learn about the two kinds of computer use in Nucleic virtual machines — kernel-level use and semantic understanding — what each does and when to use it." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -173,7 +173,7 @@
   <div class="wrap">
     <div class="kicker">Virtual Machines</div>
     <h1>Computer use: the <span class="em">two kinds</span></h1>
-    <p class="lede">Beyond running commands, an agent can see and operate a virtual machine's screen. Nucleic offers this in two forms — <strong>kernel-level use</strong> and <strong>semantic understanding</strong> — that stack: the second builds on the first. This guide explains what each does and when to reach for it.</p>
+    <p class="lede">An agent can do more than run commands. It can see and use a virtual machine's screen. Nucleic offers two kinds of computer use — <strong>kernel-level use</strong> and <strong>semantic understanding</strong> — and they stack: the second builds on the first. Here's what each one does, and when to use it.</p>
   </div>
 </section>
 
@@ -195,37 +195,37 @@
 
   <section id="what">
     <h2><span class="n">01</span>What computer use is</h2>
-    <p class="lede">Computer use lets an agent <strong>see</strong> and drive a virtual machine's screen — clicking, typing, and scrolling through its interface — rather than only running commands.</p>
-    <p>It's the visual counterpart to running commands in the VM. Where commands are for scripting and builds, computer use is for anything with a screen. Reach for it when the agent needs to:</p>
+    <p class="lede">Computer use lets an agent <strong>see</strong> a virtual machine's screen and work it — clicking, typing, and scrolling through the interface — not just run commands.</p>
+    <p>Think of it as the visual side of the VM. Commands are for scripting and builds. Computer use is for anything with a screen. Use it when the agent needs to:</p>
     <ul>
-      <li>Look at or click through an app it just built, to confirm the interface actually behaves.</li>
+      <li>Click through an app it just built and confirm the interface really works.</li>
       <li>Drive a tool's window — the parts you can't reach from the command line.</li>
-      <li>Check how something renders — a layout, a web page, a window — by taking an actual screenshot.</li>
+      <li>Check how something looks — a layout, a web page, a window — with a real screenshot.</li>
     </ul>
-    <p>Nucleic offers computer use in two forms. They <strong>stack</strong>: semantic understanding is an add-on to kernel-level use, not a replacement for it. Both are available for macOS and Linux virtual machines alike.</p>
+    <p>Nucleic offers computer use in two forms, and they <strong>stack</strong>: semantic understanding builds on kernel-level use — it doesn't replace it. Both work with macOS and Linux virtual machines.</p>
   </section>
 
   <section id="kernel">
     <h2><span class="n">02</span>Kernel-level use</h2>
-    <p>Kernel-level use is the foundation. The agent works the machine <strong>from the outside</strong>, the way a person at the keyboard would: it takes a screenshot of the screen, then moves the pointer, clicks, scrolls, and types.</p>
-    <p>Through it, an agent can:</p>
+    <p>Kernel-level use is the foundation. The agent works the machine <strong>from the outside</strong>, just as you would at the keyboard: it takes a screenshot, then moves the pointer, clicks, scrolls, and types.</p>
+    <p>With it, an agent can:</p>
     <ul>
       <li><strong>Take a screenshot</strong> of the screen.</li>
       <li><strong>Move and click the pointer</strong>, including press-and-drag.</li>
       <li><strong>Scroll</strong> and <strong>type text</strong>, with modifier keys for shortcuts.</li>
       <li><strong>Launch apps</strong> in the machine.</li>
     </ul>
-    <p>These compose into a simple <strong>screenshot → decide → act</strong> loop: capture the screen, choose an action, perform it, then capture again to see what changed. It works quietly in the background — no window opens on your Mac, and it never captures your own mouse or keyboard. There's nothing to set up: it's ready as soon as a base image is built.</p>
+    <p>Together, these form a simple <strong>screenshot → decide → act</strong> loop: capture the screen, choose an action, perform it, then capture again to see what changed. It all happens quietly in the background — no window opens on your Mac, and your own mouse and keyboard are never captured. And there's nothing to set up. It's ready as soon as a base image is built.</p>
   </section>
 
   <section id="semantic">
     <h2><span class="n">03</span>Semantic understanding</h2>
-    <p>Semantic understanding layers on top of kernel-level use to give the agent a <strong>structured view of the interface</strong> — the on-screen controls as named elements rather than just pixels. With it, the agent can:</p>
+    <p>Semantic understanding builds on kernel-level use. It gives the agent a <strong>structured view of the interface</strong> — the on-screen controls as named elements, not just pixels. With it, the agent can:</p>
     <ul>
-      <li><strong>Act on a control by identity</strong> — press a specific button by its name — instead of guessing and clicking coordinates.</li>
-      <li><strong>Read the interface's structure</strong> — the controls present, their values, and what's focused — when it needs to understand a screen precisely.</li>
+      <li><strong>Act on a control by identity</strong> — press a specific button by its name — instead of guessing at coordinates.</li>
+      <li><strong>Read the interface's structure</strong> — which controls are present, their values, and what's focused — when it needs a precise picture of the screen.</li>
     </ul>
-    <p>This makes GUI automation far more reliable, since the agent targets controls by what they are rather than where they happen to sit. The trade-off is that reading and reasoning over the interface's structure <strong>increases token usage</strong>, so it's worth turning on when you specifically want robust, by-identity control.</p>
+    <p>This makes GUI automation far more reliable: the agent targets controls by what they are, not where they happen to sit. The trade-off? Reading and reasoning over the interface's structure <strong>increases token usage</strong>. Turn it on when you specifically want robust, by-identity control.</p>
   </section>
 
   <section id="compare">
@@ -235,21 +235,21 @@
       <tbody>
         <tr>
           <td>Kernel-level use</td>
-          <td><strong>See and drive the screen</strong> with screenshots, clicks, and typing. Works in the background with no setup. The right default for most GUI work.</td>
+          <td><strong>See and drive the screen</strong> with screenshots, clicks, and typing. Runs in the background, with no setup. The right default for most GUI work.</td>
         </tr>
         <tr>
           <td>Semantic understanding</td>
-          <td>Adds a <strong>structured, by-identity</strong> view of the interface for more robust automation — at the cost of higher token usage. An add-on to kernel-level use, not a replacement.</td>
+          <td>Adds a <strong>structured, by-identity</strong> view of the interface for more reliable automation — at the cost of higher token usage. Builds on kernel-level use; it doesn't replace it.</td>
         </tr>
       </tbody>
     </table>
-    <div class="callout tip"><span class="lbl">Rule of thumb</span>Start with kernel-level use. Turn on semantic understanding when you want the agent to act on controls by identity or to read an interface precisely.</div>
+    <div class="callout tip"><span class="lbl">Rule of thumb</span>Start with kernel-level use. Add semantic understanding when you want the agent to act on controls by identity, or to read an interface precisely.</div>
   </section>
 
   <section id="enable">
     <h2><span class="n">05</span>Turning them on</h2>
-    <p>In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Computer use</span>, turn on <span class="ui">Kernel-level use</span>. Once it's on, <span class="ui">Semantic understanding</span> appears beneath it — turn that on too if you want the structured view. Both apply to whichever virtual machines you've enabled.</p>
-    <p>Computer use runs against a built virtual machine, so you'll need a base image first — see <a href="/support/virtual-machines.html">Virtual machines: overview</a>.</p>
+    <p>Go to <span class="ui">Settings ▸ Virtual Machines</span>. Under <span class="ui">Computer use</span>, turn on <span class="ui">Kernel-level use</span>. Once it's on, <span class="ui">Semantic understanding</span> appears beneath it — turn that on too if you want the structured view. Both settings apply to whichever virtual machines you've enabled.</p>
+    <p>Computer use needs a built virtual machine, so you'll need a base image first. See <a href="/support/virtual-machines.html">Virtual machines: overview</a>.</p>
   </section>
 
 </div>

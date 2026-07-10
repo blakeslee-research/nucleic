@@ -1,0 +1,243 @@
+import Foundation
+
+// Wire types for the Antimatter runner (docs/ANTIMATTER_RUNNER.md §5–6): intelligence
+// delegation (a cloud host asking an Apple-Intelligence-capable device to run one
+// `IntelligenceProviding` call) and the credential mesh (devices sealing agent/platform
+// credentials directly to a runner, mirroring the set across the group, and electing one
+// refresher per credential kind). All additive and capability-gated per MESH_TRANSFER's
+// locked invariants.
+
+// MARK: - Intelligence delegation
+
+/// What kind of intelligence work a host is delegating (mirrors `IntelligenceProviding`'s
+/// methods). Raw-string-backed for forward compatibility — a future kind decodes to its raw
+/// value rather than throwing, and an executor that doesn't recognize one answers with an
+/// error result rather than crashing the stream.
+public struct IntelligenceRequestKind: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    public static let classifyTurn = IntelligenceRequestKind(rawValue: "classifyTurn")
+    public static let sessionName = IntelligenceRequestKind(rawValue: "sessionName")
+    public static let summarizeSession = IntelligenceRequestKind(rawValue: "summarizeSession")
+    public static let summarizeTodos = IntelligenceRequestKind(rawValue: "summarizeTodos")
+    public static let summarizeTodo = IntelligenceRequestKind(rawValue: "summarizeTodo")
+    public static let triageTodos = IntelligenceRequestKind(rawValue: "triageTodos")
+    public static let summarizeBashCommand = IntelligenceRequestKind(rawValue: "summarizeBashCommand")
+    public static let mergeBashSummaries = IntelligenceRequestKind(rawValue: "mergeBashSummaries")
+    public static let summarizeToolFamily = IntelligenceRequestKind(rawValue: "summarizeToolFamily")
+    public static let updateTrunkSummary = IntelligenceRequestKind(rawValue: "updateTrunkSummary")
+    public static let auditHostExecReason = IntelligenceRequestKind(rawValue: "auditHostExecReason")
+}
+
+/// One delegated intelligence call (`HostMsg.intelligenceRequest`), pushed by a host that
+/// advertised `WireCapabilities.canDelegateIntelligence` to a client that advertised
+/// `WireClientCapabilities.canProvideIntelligence`. Inputs are plain strings (the provider
+/// methods are string-in/string-out at heart); the executor maps `kind` onto its local
+/// `IntelligenceProviding` (the AFM queue on a Mac/iPhone) and answers with
+/// `ClientMsg.intelligenceResult` carrying the same `id`. Content-minimal by design: the host
+/// sends exactly the text the provider method needs, never whole transcripts.
+public struct WireIntelligenceRequest: Sendable, Codable, Equatable {
+    public let id: String
+    public let kind: IntelligenceRequestKind
+    /// Positional inputs for the kind (e.g. `[lastReply]` for `classifyTurn`, the command list
+    /// for `mergeBashSummaries`).
+    public let inputs: [String]
+    /// Optional secondary context (e.g. the digest for `sessionName(fromFirstMessage:context:)`).
+    public let context: String?
+    /// How long the host will wait before falling back to heuristics. Advisory.
+    public let deadlineSeconds: Double?
+
+    public init(
+        id: String, kind: IntelligenceRequestKind, inputs: [String],
+        context: String? = nil, deadlineSeconds: Double? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.inputs = inputs
+        self.context = context
+        self.deadlineSeconds = deadlineSeconds
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, kind, inputs, context, deadlineSeconds }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.kind = try c.decode(IntelligenceRequestKind.self, forKey: .kind)
+        self.inputs = try c.decodeIfPresent([String].self, forKey: .inputs) ?? []
+        self.context = try c.decodeIfPresent(String.self, forKey: .context)
+        self.deadlineSeconds = try c.decodeIfPresent(Double.self, forKey: .deadlineSeconds)
+    }
+}
+
+/// The executor's answer (`ClientMsg.intelligenceResult`), keyed by the request `id`. `outputs`
+/// is positional like `inputs` (one line for most kinds; per-item lines for the batch kinds).
+/// A device that can't serve the kind (model off, unknown kind, timeout) answers with `error`
+/// set so the host falls back to heuristics immediately instead of waiting out the deadline.
+public struct WireIntelligenceResult: Sendable, Codable, Equatable {
+    public let id: String
+    public let outputs: [String]
+    public let error: String?
+
+    public init(id: String, outputs: [String] = [], error: String? = nil) {
+        self.id = id
+        self.outputs = outputs
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, outputs, error }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.outputs = try c.decodeIfPresent([String].self, forKey: .outputs) ?? []
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+// MARK: - Credential mesh
+
+/// What a mirrored credential record is (docs/ANTIMATTER_RUNNER.md §6). Raw-string-backed so
+/// new kinds ride through old devices' manifests untouched. The payload each kind carries is
+/// exactly what the local sandbox seeding uses today (SessionController's per-turn seeding):
+/// the Claude OAuth keychain JSON, `~/.codex/auth.json`, agent home files, API keys, the
+/// GitHub token.
+public struct CredentialKind: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    public static let claudeOAuth = CredentialKind(rawValue: "claude-oauth")
+    public static let anthropicAPIKey = CredentialKind(rawValue: "anthropic-api-key")
+    public static let codexAuth = CredentialKind(rawValue: "codex-auth")
+    public static let openAIAPIKey = CredentialKind(rawValue: "openai-api-key")
+    public static let grokConfig = CredentialKind(rawValue: "grok-config")
+    public static let xaiAPIKey = CredentialKind(rawValue: "xai-api-key")
+    public static let githubToken = CredentialKind(rawValue: "github-token")
+}
+
+/// One manifest entry: which credential a device holds, how fresh it is, and where it came
+/// from — never the secret bytes. Mirroring converges on `updatedAt` (latest wins per kind),
+/// the same monotonic-merge discipline as mesh roster gossip.
+public struct CredentialRecordDescriptor: Sendable, Codable, Equatable {
+    public let kind: CredentialKind
+    public let updatedAt: Date
+    /// The device that produced this revision (initial capture or a refresh).
+    public let provenanceDeviceID: String
+
+    public init(kind: CredentialKind, updatedAt: Date, provenanceDeviceID: String) {
+        self.kind = kind
+        self.updatedAt = updatedAt
+        self.provenanceDeviceID = provenanceDeviceID
+    }
+}
+
+/// The refresh lease: which mesh member runs token refreshes for one credential kind, so a
+/// rotating refresh token is only ever advanced by ONE writer (concurrent refreshers revoke
+/// each other — the exact race the Codex api-key mode exists to dodge). Gossiped inside the
+/// manifest; `merged` below is the group-wide arbitration rule.
+public struct CredentialRefreshLease: Sendable, Codable, Equatable {
+    public let kind: CredentialKind
+    public let holderDeviceID: String
+    public let acquiredAt: Date
+    public let expiresAt: Date
+
+    public init(kind: CredentialKind, holderDeviceID: String, acquiredAt: Date, expiresAt: Date) {
+        self.kind = kind
+        self.holderDeviceID = holderDeviceID
+        self.acquiredAt = acquiredAt
+        self.expiresAt = expiresAt
+    }
+
+    /// Whether this lease still binds at `now`.
+    public func isLive(at now: Date) -> Bool { now < expiresAt }
+
+    /// Deterministic arbitration between two claims on the same kind: a live lease beats a dead
+    /// one; between two live leases the *earlier* claim wins (first writer keeps the lease —
+    /// stability over freshness, so a flapping device can't steal it), with the lower device ID
+    /// breaking exact ties. Everyone applying this rule converges on one holder.
+    public static func merged(
+        _ a: CredentialRefreshLease?, _ b: CredentialRefreshLease?, at now: Date
+    ) -> CredentialRefreshLease? {
+        switch (a, b) {
+        case (nil, nil): return nil
+        case (let one?, nil): return one.isLive(at: now) ? one : nil
+        case (nil, let one?): return one.isLive(at: now) ? one : nil
+        case (let x?, let y?):
+            switch (x.isLive(at: now), y.isLive(at: now)) {
+            case (true, false): return x
+            case (false, true): return y
+            case (false, false): return nil
+            case (true, true):
+                if x.acquiredAt != y.acquiredAt { return x.acquiredAt < y.acquiredAt ? x : y }
+                return x.holderDeviceID <= y.holderDeviceID ? x : y
+            }
+        }
+    }
+}
+
+/// A device's view of the mirrored credential set: descriptors (no secrets) plus the refresh
+/// leases it knows. Pushed via `ClientMsg.credentialManifest` (gated on
+/// `WireCapabilities.canReceiveSealedCredentials`) so a runner knows what it can ask for and
+/// who refreshes what. Merging is per-kind `updatedAt`-monotonic and idempotent.
+public struct CredentialManifest: Sendable, Codable, Equatable {
+    public let records: [CredentialRecordDescriptor]
+    public let leases: [CredentialRefreshLease]
+
+    public init(records: [CredentialRecordDescriptor] = [], leases: [CredentialRefreshLease] = []) {
+        self.records = records
+        self.leases = leases
+    }
+
+    private enum CodingKeys: String, CodingKey { case records, leases }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.records = try c.decodeIfPresent([CredentialRecordDescriptor].self, forKey: .records) ?? []
+        self.leases = try c.decodeIfPresent([CredentialRefreshLease].self, forKey: .leases) ?? []
+    }
+}
+
+/// A host asking connected devices for credentials it lacks (`HostMsg.credentialNeeded`):
+/// which kinds, and the X25519 public key to seal them to. The sealing key is generated inside
+/// the runner at provisioning (distinct from its Noise identity, so credentials can be
+/// re-sealed across identity rotation) and every ciphertext binds to it — the relay and the
+/// runner control plane only ever carry sealed boxes (docs/ANTIMATTER_RUNNER.md §6).
+public struct WireCredentialNeed: Sendable, Codable, Equatable {
+    public let kinds: [CredentialKind]
+    /// The host's credential-sealing X25519 public key (32 bytes).
+    public let sealingPublicKey: Data
+
+    public init(kinds: [CredentialKind], sealingPublicKey: Data) {
+        self.kinds = kinds
+        self.sealingPublicKey = sealingPublicKey
+    }
+}
+
+/// One sealed credential revision in flight: the kind + freshness ride in the clear (they're
+/// manifest metadata already) and are cryptographically bound to the ciphertext as AAD, so a
+/// box can't be replayed as a different kind or re-dated.
+public struct SealedCredentialRecord: Sendable, Codable, Equatable {
+    public let kind: CredentialKind
+    public let updatedAt: Date
+    public let box: SealedCredentialBox
+
+    public init(kind: CredentialKind, updatedAt: Date, box: SealedCredentialBox) {
+        self.kind = kind
+        self.updatedAt = updatedAt
+        self.box = box
+    }
+
+    /// The AAD both sides bind: the kind string. (The recipient key is already bound inside
+    /// `SealedCredentialBox`'s KDF; the kind is what distinguishes records in one envelope.)
+    public var additionalData: Data { Data(kind.rawValue.utf8) }
+}
+
+/// A batch of sealed records — `ClientMsg.credentialProvision` (device → host, answering a
+/// `credentialNeeded` or proactively after a refresh) and `HostMsg.credentialUpdate` (host →
+/// device, mirroring a rotation the runner itself performed, sealed to that device's own
+/// sealing key from its last manifest).
+public struct SealedCredentialEnvelope: Sendable, Codable, Equatable {
+    public let records: [SealedCredentialRecord]
+
+    public init(records: [SealedCredentialRecord]) {
+        self.records = records
+    }
+}
