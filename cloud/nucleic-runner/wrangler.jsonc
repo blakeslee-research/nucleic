@@ -10,11 +10,11 @@
 	"durable_objects": {
 		"bindings": [
 			{
-				"name": "RUNNER_POOLS",
+				"name": "NUCLEIC_RUNNER_POOLS",
 				"class_name": "RunnerPool"
 			},
 			{
-				"name": "RUNNER_CONTAINERS",
+				"name": "NUCLEIC_RUNNER_CONTAINERS",
 				"class_name": "RunnerContainer"
 			}
 		]
@@ -34,7 +34,7 @@
 	// keep it commented; `npm run check` stays green either way.
 	// "containers": [
 	// 	{
-	// 		"class_name": "RunnerContainer",
+	// 		"class_name": "Runn:erContainer",
 	// 		"image": "../../containers/nucleic-runner/Dockerfile",
 	// 		"max_instances": 16,
 	// 		"instance_type": "standard"
@@ -45,7 +45,7 @@
 	"kv_namespaces": [
 		{
 			"binding": "NUCLEIC_RUNNER_TOKENS",
-			"id": "00000000000000000000000000000000"
+			"id": "70ea23d5c582444587d560ffc785dd7b"
 		}
 	],
 	"routes": [
