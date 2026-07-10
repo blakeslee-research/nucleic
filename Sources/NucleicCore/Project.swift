@@ -387,8 +387,19 @@ public enum ContainerServiceSettings {
     }
 
     /// Whether the container service is enabled app-wide.
+    ///
+    /// Always false on Linux: the Apple-containerization service exists only on macOS, and on a
+    /// runner the surrounding container IS the sandbox (docs/ANTIMATTER_RUNNER.md §4 tier 0) —
+    /// sessions run in place (`RunSpec.container == nil`) and tier-1 isolation arrives through
+    /// the RunnerPool acquire seam, not this switch. Without this gate, a controlled project
+    /// (the runner's default project shape) would pin the service on via
+    /// `reconcileContainerService` and every dispatch would die in the `ContainerManager` stub.
     public static var serviceEnabled: Bool {
-        defaults.bool(forKey: serviceEnabledKey)
+        #if os(Linux)
+        return false
+        #else
+        return defaults.bool(forKey: serviceEnabledKey)
+        #endif
     }
 
     /// Set once the app has finished its first-launch bootstrap, so the one-time remnant scan

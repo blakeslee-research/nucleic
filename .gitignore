@@ -23,3 +23,7 @@ third_party/TailscaleKit/TailscaleKit.xcframework
 
 # Apple AuthKeys
 AuthKey*
+
+# nucleic-smoke scratch (runner smoke tests stage transient state — incl. credentials — here;
+# never tracked).
+.smoke-scratch/
