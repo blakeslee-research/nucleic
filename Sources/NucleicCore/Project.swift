@@ -589,6 +589,14 @@ public enum MacVMSettings {
     /// OFF by default. Only meaningful while a guest service (macOS or Linux) is on.
     public static let autoOpenVMMonitorsKey = "nucleic.macvm.autoOpenVMMonitors"
 
+    /// When on, the open chat's VM screen is shown in a small **Picture-in-Picture** window that floats
+    /// above every other window — even other apps — while that chat has a VM running, following the
+    /// conversation the same way ``autoOpenVMMonitorsKey`` follows the right column. Like every VM
+    /// interface surface it is look-only (the read-only monitor, no `VZVirtualMachineView`), so it never
+    /// captures the host's mouse or keyboard. ON by default. Only meaningful while a guest service
+    /// (macOS or Linux) is on.
+    public static let pictureInPictureVMMonitorsKey = "nucleic.macvm.pipVMMonitors"
+
     /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
     /// and present, the engine clones it directly and skips the install+provision path entirely. Empty
     /// → the engine builds its own golden base under the storage root (install from the restore image,
@@ -672,6 +680,14 @@ public enum MacVMSettings {
     /// meaningful while a guest service (macOS or Linux) is on.
     public static var autoOpenVMMonitors: Bool {
         (serviceEnabled || linuxServiceEnabled) && defaults.bool(forKey: autoOpenVMMonitorsKey)
+    }
+
+    /// Whether the open chat's VM screen should float over everything as a Picture-in-Picture window
+    /// while that chat has a VM up (see ``pictureInPictureVMMonitorsKey``). Defaults to `true` when
+    /// unset; an explicit stored `false` still wins. Only meaningful while a guest service is on.
+    public static var pictureInPictureVMMonitors: Bool {
+        (serviceEnabled || linuxServiceEnabled)
+            && (defaults.object(forKey: pictureInPictureVMMonitorsKey) as? Bool ?? true)
     }
 
     /// Configured prebuilt-base path, or `nil`/empty when unset.
