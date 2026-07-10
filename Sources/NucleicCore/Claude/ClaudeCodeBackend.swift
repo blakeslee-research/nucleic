@@ -1127,6 +1127,15 @@ public actor ClaudeCodeBackend: AgentBackend {
             nativeType: nil)
     }
 
+    /// Narrate a `mac_vm_control` / `linux_vm_control` power-state transition into the transcript, so a
+    /// suspend / shutdown / restart / kill shows up in chat the way the "Booting the … VM …" note does
+    /// for a cold start. Progress-style (trailing "…") and emitted just before the (possibly slow)
+    /// engine op runs; the tool reply still carries the settled-state message the agent reads. Callers
+    /// gate this on the VM actually being in a state the op will change, so a no-op isn't narrated.
+    private func announceVMTransition(_ text: String, icon: String) {
+        emit(.note(NoteEvent(text: text, icon: icon)), nativeType: nil)
+    }
+
     /// Format an error thrown while booting/reusing a session VM into an agent-facing message. When the
     /// boot was refused because the configured **maximum number of VMs is already running**
     /// (``MacVMError/concurrencyLimit``), surface that error's own clear, VM-type-neutral text so the
@@ -1580,12 +1589,21 @@ public actor ClaudeCodeBackend: AgentBackend {
                     : "No \(label) VM exists yet for this session.")
 
         case "stop":
+            // Narrate an actual shutdown; stopping an already-down VM changes nothing.
+            if await manager.isRunning(name: vmName) {
+                announceVMTransition("Shutting down the \(label) VM…", icon: "power")
+            }
             await manager.stop(name: vmName)
             return .ok(
                 state: "stopped",
                 message: "Stopped the \(label) VM (freed its RAM; the next command reboots it).")
 
         case "suspend":
+            // Narrate only when there's a live, un-paused VM to freeze (a suspended VM still reads as
+            // running, so exclude the already-paused case).
+            if await manager.isRunning(name: vmName), await !manager.isPaused(name: vmName) {
+                announceVMTransition("Suspending the \(label) VM…", icon: "pause.circle")
+            }
             let paused = await manager.suspend(name: vmName)
             return paused
                 ? .ok(
@@ -1595,6 +1613,10 @@ public actor ClaudeCodeBackend: AgentBackend {
                 : .denied(message: "The \(label) VM isn't running, so there's nothing to suspend.")
 
         case "resume":
+            // Narrate only when there's a suspended VM to thaw.
+            if await manager.isPaused(name: vmName) {
+                announceVMTransition("Resuming the \(label) VM…", icon: "play.circle")
+            }
             let resumed = await manager.resume(name: vmName)
             // An explicit thaw re-opens the guest's live screen — surface the monitor link, same as the
             // transparent resume a reusing exec/computer call triggers.
@@ -1608,10 +1630,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return .denied(
                     message: "No \(label) VM exists yet to restart — run a command to boot one first.")
             }
+            announceVMTransition("Restarting the \(label) VM…", icon: "arrow.clockwise")
             await manager.restart(name: vmName)
             return .ok(state: "running", message: "Restarted the \(label) VM.")
 
         case "kill", "remove":
+            // Narrate only when there's a clone to delete.
+            if await manager.exists(name: vmName) {
+                announceVMTransition("Killing the \(label) VM…", icon: "trash")
+            }
             let removed = await manager.remove(name: vmName)
             return .ok(
                 state: "removed",
