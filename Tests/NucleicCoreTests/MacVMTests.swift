@@ -442,6 +442,17 @@ import Testing
         #expect(on.contains("mac_vm_computer"))
     }
 
+    @Test func clearNotificationsGuidanceRidesOnComputerUse() {
+        // The clear-notifications tool only matters while looking at the VM's screen, so its guidance
+        // is scoped to computer-use — absent for exec-only exposure, present once computer-use is on.
+        let execOnly = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: false)
+        let computer = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: true)
+        #expect(!execOnly.contains("mac_vm_clear_notifications"))
+        #expect(computer.contains("mac_vm_clear_notifications"))
+    }
+
     @Test func vmLifecycleGuidanceTracksVMExposure() {
         // Distinctive per-block phrases — the Linux block name-drops `mac_vm_control` as "the
         // sibling of…", so a bare `contains("mac_vm_control")` would cross-match.
