@@ -633,41 +633,26 @@ struct NewChatComposerSheet: View {
     @State private var draft = ""
 
     var body: some View {
-        let panel = NewChatComposer(
+        NewChatComposer(
             draft: $draft, floating: true,
             background: store.newChatComposerStartsInBackground,
             initialEphemeral: store.newChatComposerStartsEphemeral)
             // The panel keeps its own rounded card chrome; the sheet's own background is
             // cleared below so the window shows through the empty space around it.
             .background(.regularMaterial, in: .rect(cornerRadius: 16))
-
-        GeometryReader { geo in
-            // Anchor the panel a fixed fraction down from the top and let it grow
-            // *downward* into the spacer below. Previously it was vertically centered
-            // (`.frame(maxHeight: .infinity)` with the default center alignment), so every
-            // time the text field gained a line — e.g. pressing Return for a newline — the
-            // card re-centered: the whole panel visibly shoved down and the layout reflowed
-            // ("moves down / proportions break"). A fixed top anchor keeps the header put so
-            // only the field below it extends. The presentation background is cleared, so the
-            // gap above the card is transparent (the window shows through), not a dimmed band.
-            VStack(spacing: 0) {
-                panel
-                Spacer(minLength: 0)
-            }
-            .padding(.top, geo.size.height * 0.16)
             // Fill the window so a click in the empty space around the panel lands on the dismiss
             // backdrop below — the click-outside-to-close feel of a popover, which a plain modal
             // sheet doesn't offer. The panel's own material intercepts its clicks, so only the
-            // surrounding space dismisses.
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            // surrounding space dismisses. Center it (no top padding) — an added top inset renders
+            // as a blank "forehead" band above the header once the sheet dims the window behind it.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 Rectangle().fill(.black.opacity(0.001))
                     .contentShape(Rectangle())
                     .onTapGesture { dismiss() }
             }
-        }
-        // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
-        // around the floating panel instead of a full-window sheet fill.
-        .presentationBackground(.clear)
+            // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
+            // around the floating panel instead of a full-window sheet fill.
+            .presentationBackground(.clear)
     }
 }
