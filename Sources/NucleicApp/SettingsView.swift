@@ -2055,6 +2055,7 @@ private struct AgentsSettingsTab: View {
             pushDefaults()
         }
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }
+        .onChange(of: defaultSupervisorModel) { _, _ in pushDefaults() }
         .onChange(of: defaultOrchestraWorkerModel) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
         .onChange(of: defaultAutoShip) { _, _ in
