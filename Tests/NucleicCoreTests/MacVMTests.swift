@@ -174,6 +174,22 @@ import Testing
         #expect(s.contains("'/Volumes/My Shared Files/data' '/opt/data'"))
     }
 
+    @Test func workdirPrefixPrefersIdenticalPathThenFallsBack() {
+        let prefix = MacVMSpec.workdirPrefix(["/Users/me/proj", "/Volumes/My Shared Files/workspace"])
+        // Tries the identical host path first, then the (space-containing, so quoted) share path, and
+        // never fails the command if neither exists.
+        #expect(prefix
+            == "cd '/Users/me/proj' 2>/dev/null || cd '/Volumes/My Shared Files/workspace' 2>/dev/null || true; ")
+    }
+
+    @Test func workdirPrefixDropsEmptyCandidatesAndReturnsEmptyForNone() {
+        #expect(MacVMSpec.workdirPrefix([]) == "")
+        #expect(MacVMSpec.workdirPrefix(["", ""]) == "")
+        // A single usable candidate still terminates with the `|| true` guard.
+        #expect(MacVMSpec.workdirPrefix(["", "/mnt/nucleic/workspace"])
+            == "cd '/mnt/nucleic/workspace' 2>/dev/null || true; ")
+    }
+
     // MARK: - vsock exec framing (the SSH exec path was retired for the in-guest agent)
 
     @Test func execRequestLineCarriesOpAndCommand() throws {
