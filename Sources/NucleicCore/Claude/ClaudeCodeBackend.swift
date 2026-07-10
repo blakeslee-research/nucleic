@@ -1483,7 +1483,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let result = try await manager.run(name: name, command: wrapped, workdir: nil)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
-            return .denied(message: "Linux VM error: \(String(describing: error))")
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "Linux"))
         }
     }
 
@@ -1526,7 +1526,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 durationMs: call.durationMs)
             return .ok(text: summary, imageBase64: image)
         } catch {
-            return .denied(message: "Linux VM error: \(String(describing: error))")
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "Linux"))
         }
     }
 
