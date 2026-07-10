@@ -1995,15 +1995,25 @@ private struct AgentsSettingsTab: View {
                 Picker("Default \(ModelCatalog.effortNoun(for: defaultModel).lowercased())", selection: $defaultEffort) {
                     ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
                 }
-                Picker("Orchestra worker model", selection: $defaultOrchestraWorkerModel) {
+                Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
+                Toggle("Autoship new chats", isOn: $defaultAutoShip)
+            }
+
+            Section("Orchestra") {
+                Picker("Supervisor model", selection: $defaultSupervisorModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
                         (Text(ModelCatalog.displayName(sku))
                             + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
                         ).tag(sku)
                     }
                 }
-                Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
-                Toggle("Autoship new chats", isOn: $defaultAutoShip)
+                Picker("Worker model", selection: $defaultOrchestraWorkerModel) {
+                    ForEach(ModelCatalog.models, id: \.self) { sku in
+                        (Text(ModelCatalog.displayName(sku))
+                            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
+                        ).tag(sku)
+                    }
+                }
             }
 
             Section("Backend") {
