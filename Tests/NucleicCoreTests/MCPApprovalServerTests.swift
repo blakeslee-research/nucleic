@@ -337,9 +337,14 @@ import Testing
         }
         let orchestraList = try await post(
             ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "orchestra")
-        let orchestraNames = (orchestraList.body?["result"]?["tools"]?.arrayValue ?? [])
-            .compactMap { $0["name"]?.stringValue }
+        let orchestraTools = orchestraList.body?["result"]?["tools"]?.arrayValue ?? []
+        let orchestraNames = orchestraTools.compactMap { $0["name"]?.stringValue }
         #expect(orchestraNames.contains("nucleic_subagent"))
+        // The concurrency contract: Claude Code parallelizes an MCP tool's calls only when the
+        // tool advertises `readOnlyHint`. Without it, several nucleic_subagent calls in one
+        // assistant block execute one-at-a-time and the Orchestra fan-out serializes.
+        let subagentTool = orchestraTools.first { $0["name"]?.stringValue == "nucleic_subagent" }
+        #expect(subagentTool?["annotations"]?["readOnlyHint"] == .bool(true))
 
         let call = try await post(
             [

@@ -1740,9 +1740,21 @@ public actor MCPApprovalServer {
                                 + "and approvals, waits for it to finish, then returns its final output. "
                                 + "Pass `task`: a short label for the worker session, and `prompt`: the "
                                 + "complete self-contained instructions the worker should execute. "
-                                + "Use multiple calls for independent subtasks when parallel worker "
-                                + "sessions are useful. Returns {ok, session_id, title, model, output} "
-                                + "or {ok:false, message}."),
+                                + "For independent subtasks, issue multiple calls in a single message — "
+                                + "they run as concurrent worker sessions (bounded by the user's "
+                                + "configured worker cap). Returns {ok, session_id, title, model, "
+                                + "output} or {ok:false, message}."),
+                        // Claude Code executes an MCP tool call concurrently with its siblings only
+                        // when the tool advertises `readOnlyHint` (its MCP adapter maps
+                        // isConcurrencySafe directly to that annotation; there is no separate
+                        // concurrency hint). Without it, several nucleic_subagent calls in one
+                        // assistant block run strictly one-at-a-time — serializing the whole
+                        // fan-out. Spawning is not literally read-only, but the hint is safe here:
+                        // the tool is pre-allowed (--allowedTools), so it never rides the
+                        // permission path this hint could otherwise relax, and real concurrency
+                        // is bounded app-side by the Settings > Agents worker cap
+                        // (`defaultOrchestraMaxConcurrentWorkers`).
+                        "annotations": .object(["readOnlyHint": .bool(true)]),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
