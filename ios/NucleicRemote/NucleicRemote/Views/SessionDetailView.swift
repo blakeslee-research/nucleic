@@ -424,7 +424,7 @@ struct SessionDetailView: View {
                                     draft = ""
                                     scrollToBottomRequest += 1
                                 } label: {
-                                    Image(systemName: running ? "clock.arrow.circlepath" : "arrow.up.circle.fill")
+                                    Image(systemName: "arrow.up.circle.fill")
                                         .font(.title2)
                                 }
                                 .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.connectivity.isLive)
