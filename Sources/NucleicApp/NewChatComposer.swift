@@ -101,18 +101,9 @@ struct NewChatComposer: View {
     private var composerCore: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                // Chat-mode toggle: flip the composer between a project chat and an ephemeral,
-                // out-of-project (Scratch) chat. In chat mode the project/branch/worktree/ship/attach
-                // affordances below are hidden and the chat opens in its own popup window.
-                Toggle(isOn: $ephemeralMode) {
-                    Label("Ephemeral", systemImage: "bolt")
-                }
-                .toggleStyle(.button)
-                .tint(ephemeralMode ? composerPalette.accent : nil)
-                .fixedSize()
-                .help(ephemeralMode
-                    ? "Chat mode: starts a throwaway, out-of-project chat in a scratch workspace (its own window). Click to return to a project chat."
-                    : "Start a throwaway, out-of-project chat in a scratch workspace instead of a project.")
+                // In the floating presentation the Ephemeral toggle lives in the header next to
+                // Cancel; inline (non-floating) it leads this controls row.
+                if !floating { ephemeralToggle }
                 if !ephemeralMode {
                     Menu {
                         // One picker across the mesh (mesh session sync): local and peer-Mac
