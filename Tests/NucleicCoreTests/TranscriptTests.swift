@@ -241,6 +241,42 @@ import Testing
         #expect(calls.count == 2)
     }
 
+    @Test func emptyThinkingIsDroppedRatherThanTrailingTheGroup() {
+        // A long tool run interleaved with redacted (empty) thinking: each empty block is a
+        // distinct message, so each used to survive as its own item, held aside by the
+        // coalescer and re-emitted *after* the group. Those rows draw nothing, but each still
+        // claimed one 6pt gap in the transcript's spaced VStack — a long Bash run stacked them
+        // into a large band of blank space below the card. They must not reach the view at all.
+        var events: [AgentEvent] = []
+        for i in 0..<10 {
+            events.append(toolEvent(UInt64(i * 2), "t\(i)", "Bash", "swift build"))
+            events.append(makeEvent(seq: UInt64(i * 2 + 1),
+                                    kind: .thinking(TextChunk(messageID: "m\(i)", text: "", isPartial: false))))
+        }
+        let items = TranscriptProjection.items(events)
+        #expect(!items.contains { $0.isEmptyThinking })
+        // The ten calls still read as exactly one card, and nothing trails it.
+        #expect(items.count == 1)
+        guard case .toolGroup(_, _, let calls) = items[0] else {
+            Issue.record("ten adjacent Bash calls must coalesce into one group"); return
+        }
+        #expect(calls.count == 10)
+    }
+
+    @Test func streamingThinkingSurvivesItsEmptyFirstDelta() {
+        // The drop is judged on accumulated text, not the first (empty) delta — otherwise a
+        // thinking block would vanish for a frame and pop back in as its text streams.
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .thinking(TextChunk(messageID: "m1", text: "", isPartial: true))),
+            makeEvent(seq: 1, kind: .thinking(TextChunk(messageID: "m1", text: "pondering", isPartial: true))),
+        ])
+        #expect(items.count == 1)
+        guard case .thinking(_, let text, _) = items[0] else {
+            Issue.record("a thinking block that streamed real text must survive"); return
+        }
+        #expect(text == "pondering")
+    }
+
     @Test func nonEmptyThinkingStillBreaksTheRun() {
         // A thinking block with real text is a visible row, so it should split the run.
         let items = TranscriptProjection.items([
