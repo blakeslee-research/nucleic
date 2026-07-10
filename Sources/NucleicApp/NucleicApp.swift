@@ -29,6 +29,13 @@ struct NucleicApp: App {
         if SessionController.isBlankAPIKey(ProcessInfo.processInfo.environment["XAI_API_KEY"]) {
             unsetenv("XAI_API_KEY")
         }
+        // Same for the other ACP wrapper agents that prefer an API-key env var over their CLI
+        // login (OpenCode/Cursor); purge any blank inherited key so a login isn't shadowed.
+        for key in ["OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY"] {
+            if SessionController.isBlankAPIKey(ProcessInfo.processInfo.environment[key]) {
+                unsetenv(key)
+            }
+        }
 
         // Show a Dock icon + foreground window when launched from the terminal.
         NSApplication.shared.setActivationPolicy(.regular)
@@ -96,13 +103,18 @@ struct NucleicApp: App {
                         macVMManager: macVMManager,
                         conflictCoordinator: conflictCoordinator,
                         approvalServerRegistry: approvalServerRegistry)
-                case .grok:
-                    // Grok over ACP (`grok agent stdio`): standards JSON-RPC over stdio with a
-                    // native `session/request_permission` approval request, suspending on the same
-                    // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4). The conflict
-                    // coordinator joins grok sessions to the lock system + autoship; on the vsock
-                    // control-plane path it execs in its control container with the interceptor wired.
-                    return GrokACPBackend(
+                case .grok, .opencode, .hermes, .cursorAgent:
+                    // ACP agents (`grok agent stdio`, `opencode acp`, `hermes acp`,
+                    // `cursor-agent acp`): standards JSON-RPC over stdio with a native
+                    // `session/request_permission` approval request, suspending on the same
+                    // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4, ADAPTERS §5). One
+                    // generic `ACPBackend` drives them all — only the per-agent profile differs.
+                    // The conflict coordinator joins these sessions to the lock system + autoship;
+                    // on the vsock control-plane path they exec in their control container with the
+                    // interceptor wired. A non-ACP backend here is unreachable (compiler-checked).
+                    let agent = ACPAgent.forBackend(session.backend) ?? .grok
+                    return ACPBackend(
+                        configuration: .init(agent: agent),
                         conflictCoordinator: conflictCoordinator,
                         containerManager: containerManager,
                         approvalServerRegistry: approvalServerRegistry)

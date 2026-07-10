@@ -105,18 +105,23 @@ public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
         case .claudeCode: return .claude
         case .codex, .codexExec: return .openai
         case .grok: return .xai
+        // The ACP wrapper agents (OpenCode/Hermes/Cursor) are model-agnostic and have no single
+        // public status page, so they drive no status-based failover.
+        case .opencode, .hermes, .cursorAgent: return nil
         case nil: return nil
         }
     }
 
     /// The provider that serves a backend family: Claude Code → `.claude`, Codex → `.openai`,
-    /// Grok → `.xai`. Total (unlike `forModel`, which is nil for an unknown SKU), so an agent error
-    /// can refresh exactly its provider's status feed even when the run carried no explicit model.
-    public static func forBackend(_ backend: BackendID) -> StatusProvider {
+    /// Grok → `.xai`. Nil for the ACP wrapper agents, which have no dedicated status feed (so an
+    /// error can't refresh "their" provider). Lets an agent error refresh exactly its provider's
+    /// status feed even when the run carried no explicit model.
+    public static func forBackend(_ backend: BackendID) -> StatusProvider? {
         switch backend {
         case .claudeCode: return .claude
         case .codex, .codexExec: return .openai
         case .grok: return .xai
+        case .opencode, .hermes, .cursorAgent: return nil
         }
     }
 }

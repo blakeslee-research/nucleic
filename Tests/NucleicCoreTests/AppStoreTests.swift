@@ -782,6 +782,153 @@ struct AppStoreTests {
         #expect(FileManager.default.fileExists(atPath: wtPath))  // nothing reclaimed
     }
 
+    // MARK: - Orchestra worker lifecycle (cascade + orphan sweep)
+
+    @Test func deleteSupervisorCascadesToItsWorkers() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        let supervisor = try await store.createSession(in: project, title: "boss", prompt: "go")
+        let worker = try await store.createSession(
+            in: project, title: "minion", prompt: "go", spawnedBy: supervisor)
+        await waitFor { store.summaries.first { $0.id == worker }?.status == .awaitingInput }
+        #expect(store.subagentSummaries(for: supervisor).map(\.id) == [worker])
+        let workerWorktree = (repo.root as NSString)
+            .appendingPathComponent(".nucleic/worktrees/minion")
+        #expect(FileManager.default.fileExists(atPath: workerWorktree))
+
+        await store.deleteSession(supervisor)
+
+        // The worker went with its supervisor: row, summary, and worktree all gone.
+        #expect(!store.summaries.contains { $0.id == supervisor })
+        #expect(!store.summaries.contains { $0.id == worker })
+        #expect(!FileManager.default.fileExists(atPath: workerWorktree))
+    }
+
+    @Test func archiveSupervisorArchivesItsWorkersButUnarchiveLeavesThemPutAway() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        let supervisor = try await store.createSession(in: project, title: "boss", prompt: "go")
+        let worker = try await store.createSession(
+            in: project, title: "minion", prompt: "go", spawnedBy: supervisor)
+        await waitFor { store.summaries.first { $0.id == worker }?.status == .awaitingInput }
+
+        await store.setSessionArchived(supervisor, true)
+        #expect(store.summaries.first { $0.id == worker }?.archived == true)
+        // Still listed by the parent's Subagents panel (it doesn't filter archived).
+        #expect(store.subagentSummaries(for: supervisor).map(\.id) == [worker])
+
+        // Unarchiving the supervisor deliberately leaves the finished worker put away.
+        await store.setSessionArchived(supervisor, false)
+        #expect(store.summaries.first { $0.id == supervisor }?.archived == false)
+        #expect(store.summaries.first { $0.id == worker }?.archived == true)
+    }
+
+    @Test func spawnOrchestraSubagentArchivesTheFinishedWorker() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        let supervisor = try await store.createSession(in: project, title: "boss", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == supervisor }?.status == .awaitingInput }
+        let parent = try #require(await store.liveSnapshot(supervisor)).session
+
+        let result = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(task: "scan", prompt: "check it"),
+            parent: parent, project: project)
+
+        guard case .completed(let workerID, _, _, _) = result else {
+            Issue.record("expected .completed, got \(result)")
+            return
+        }
+        let workerSummary = try #require(store.summaries.first { $0.id == workerID })
+        #expect(workerSummary.spawnedBySessionID == supervisor)
+        // The supervisor consumed the worker's reply — the finished worker is put away
+        // immediately, so it never lingers as an "active" chat.
+        #expect(workerSummary.archived == true)
+    }
+
+    @Test func loadSessionsSweepsWorkersOrphanedByAMissingSupervisor() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+        let worktrees = GitWorktreeManager(now: now)
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        // First launch: two supervisors, one worker each. Supervisor one's DB row is then
+        // deleted OUT FROM UNDER its worker (straight through the metadata store, the way a
+        // pre-cascade delete or a bypassing path left orphans behind).
+        let orphaned: SessionID
+        let kept: SessionID
+        let liveSupervisor: SessionID
+        do {
+            let db = try GRDBMetadataStore(path: dbPath)
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: now, backendFactory: makeBackend)
+            let project = try #require(await store.addProject(
+                name: "demo", rootPath: repo.root, defaultBranch: "main"))
+            let deadSupervisor = try await store.createSession(
+                in: project, title: "boss-one", prompt: "go")
+            liveSupervisor = try await store.createSession(
+                in: project, title: "boss-two", prompt: "go")
+            orphaned = try await store.createSession(
+                in: project, title: "orphan", prompt: "go", spawnedBy: deadSupervisor)
+            kept = try await store.createSession(
+                in: project, title: "kept", prompt: "go", spawnedBy: liveSupervisor)
+            await waitFor {
+                [deadSupervisor, liveSupervisor, orphaned, kept].allSatisfy { id in
+                    store.summaries.first { $0.id == id }?.status == .awaitingInput
+                }
+            }
+            try await db.deleteSession(id: deadSupervisor)
+        }
+
+        let orphanWorktree = (repo.root as NSString)
+            .appendingPathComponent(".nucleic/worktrees/orphan")
+        let keptWorktree = (repo.root as NSString)
+            .appendingPathComponent(".nucleic/worktrees/kept")
+        #expect(FileManager.default.fileExists(atPath: orphanWorktree))
+
+        // Second launch over the same DB: the sweep deletes the unreachable worker — row,
+        // summary, and worktree — while the live supervisor's worker is untouched.
+        let db2 = try GRDBMetadataStore(path: dbPath)
+        let store2 = AppStore(
+            database: db2, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: now, backendFactory: makeBackend)
+        await store2.loadProjects()
+        await store2.loadSessions()
+
+        #expect(!store2.summaries.contains { $0.id == orphaned })
+        #expect(store2.summaries.contains { $0.id == kept })
+        #expect(store2.summaries.contains { $0.id == liveSupervisor })
+        let rows = try await db2.loadAllSessions()
+        #expect(!rows.contains { $0.id == orphaned })
+        #expect(rows.contains { $0.id == kept })
+        #expect(!FileManager.default.fileExists(atPath: orphanWorktree))
+        #expect(FileManager.default.fileExists(atPath: keptWorktree))
+    }
+
     /// Builds a store whose scripted agent emits one finished tool call per `(id, name,
     /// input)`, all in a row, so they coalesce into a single group.
     private func storeEmitting(

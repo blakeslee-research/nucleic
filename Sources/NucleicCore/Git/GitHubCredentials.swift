@@ -43,7 +43,8 @@ public enum GitHubAuthMode: String, Sendable, Codable, CaseIterable, Identifiabl
 public enum GitHubCredentialSettings {
     /// Selected `GitHubAuthMode` (raw value). Absent/invalid → `.none`.
     public static let authModeKey = "nucleic.github.authMode"
-    /// Whether to SSH-sign commits with the configured SSH key. Only meaningful in `.ssh` mode.
+    /// Whether to SSH-sign commits with the configured SSH key. Only meaningful in `.ssh` mode — a
+    /// `.managed` key is Nucleic's own identity and always signs (see `GitHubCredentialConfig.signsCommits`).
     public static let signCommitsKey = "nucleic.github.signCommitsSSH"
     /// Force the `gh` CLI to use SSH for git operations (`gh config set git_protocol ssh`). Only
     /// meaningful in `.ssh` mode (it needs the injected key). Off by default.
@@ -305,6 +306,20 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
         case .ssh, .managed: return !(sshPrivateKey ?? "").isEmpty
         }
     }
+
+    /// Whether Nucleic SSH-signs the commits it creates with the configured key. A Nucleic-managed
+    /// key is Nucleic's *own* git identity — the one it authenticates and signs as — so once one is
+    /// set it always signs, regardless of the "Sign commits with this SSH key" toggle (which the user
+    /// controls only for a *user-supplied* `.ssh` key, where signing is their choice). Token/none
+    /// never sign. Used by every commit-creating host path and the sandbox provisioner, so a managed
+    /// key signs uniformly — auto-commit, promote, integrate, on host and in container alike.
+    public var signsCommits: Bool {
+        switch mode {
+        case .managed: return !(sshPrivateKey ?? "").isEmpty
+        case .ssh: return signCommits && !(sshPrivateKey ?? "").isEmpty
+        case .none, .token: return false
+        }
+    }
 }
 
 /// Writes the configured GitHub secret into a sandbox's bind-mounted home and returns the
@@ -432,7 +447,7 @@ public enum GitHubCredentialProvisioner {
                 // Some OpenSSH builds still gate askpass on a non-empty DISPLAY; harmless to set.
                 env["DISPLAY"] = ":0"
             }
-            if config.signCommits {
+            if config.signsCommits {
                 // SSH commit signing: ssh-keygen signs with the private key at `user.signingkey`.
                 // Pin the signer to OpenSSH's ssh-keygen at its standard path. In the container this
                 // just makes the default explicit (the image's `openssh-client` installs it there); the
@@ -514,8 +529,9 @@ public enum GitHubCredentialProvisioner {
         return (env, cleanup)
     }
 
-    /// Host-side **commit signing**. When the user enabled "Sign commits with this SSH key" and an
-    /// SSH/managed key is configured, write that key into a private 0700 temp dir and return the
+    /// Host-side **commit signing**. When signing is in effect for the configured key — always for a
+    /// Nucleic-managed key (Nucleic's own git identity), or for a user `.ssh` key when they enabled
+    /// "Sign commits with this SSH key" — write that key into a private 0700 temp dir and return the
     /// `git -c …` flags that make a host-side `git commit`/`git merge`/`git rebase` SSH-sign with it
     /// (`gpg.format=ssh`, `user.signingkey=<that key>`, `commit.gpgsign=true`, `tag.gpgsign=true`),
     /// plus any env needed to unlock a passphrase-protected `.ssh` key non-interactively. Returns
@@ -534,8 +550,7 @@ public enum GitHubCredentialProvisioner {
     public static func commitSigning(
         _ config: GitHubCredentialConfig = .current()
     ) -> (flags: [String], env: [String: String], cleanup: @Sendable () -> Void) {
-        guard config.signCommits,
-              config.mode == .ssh || config.mode == .managed,
+        guard config.signsCommits,
               let key = config.sshPrivateKey, !key.isEmpty
         else { return ([], [:], {}) }
 

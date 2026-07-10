@@ -558,8 +558,15 @@ public actor SessionController {
                 let hostAuth = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
                 CodexAuthFile.copyIfNewer(from: hostAuth, to: containerAuth)
             }
-        case .grok:
-            Self.seedAgentHome(hostDir: ".grok", skipping: [], into: writableHost)
+        case .grok, .opencode, .hermes, .cursorAgent:
+            // ACP wrapper agents store auth as plain files under `$HOME` (like Codex/Grok). Seed
+            // each of the agent's known home dirs so a sandboxed run authenticates as the user.
+            // Host-only in v1, so this path is exercised only if containers are enabled for them.
+            if let agent = ACPAgent.forBackend(session.backend) {
+                for dir in agent.containerHomeDirs {
+                    Self.seedAgentHome(hostDir: dir, skipping: [], into: writableHost)
+                }
+            }
         }
 
         let stagingPath = "/nucleic/host-claude"
@@ -573,10 +580,14 @@ public actor SessionController {
         if let key = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"], !Self.isBlankAPIKey(key) {
             env["ANTHROPIC_API_KEY"] = key
         }
-        // The Codex/Grok headless-auth path is an env key too; forward each non-blank one (harmless
-        // for a Claude container). Codex reads OPENAI_API_KEY (CODEX_API_KEY is `codex exec`-only);
-        // Grok reads XAI_API_KEY / GROK_CODE_XAI_API_KEY.
-        for key in ["OPENAI_API_KEY", "CODEX_API_KEY", "XAI_API_KEY", "GROK_CODE_XAI_API_KEY"] {
+        // The Codex/Grok/ACP headless-auth path is an env key too; forward each non-blank one
+        // (harmless for a Claude container). Codex reads OPENAI_API_KEY (CODEX_API_KEY is `codex
+        // exec`-only); Grok reads XAI_API_KEY / GROK_CODE_XAI_API_KEY; the ACP wrapper agents read
+        // their own keys (OpenCode/Cursor/Hermes) plus, being model-agnostic, provider keys above.
+        for key in [
+            "OPENAI_API_KEY", "CODEX_API_KEY", "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
+            "OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "NOUS_API_KEY",
+        ] {
             if let value = ProcessInfo.processInfo.environment[key], !Self.isBlankAPIKey(value) {
                 env[key] = value
             }
@@ -677,13 +688,15 @@ public actor SessionController {
             ) { _, new in new }
         }
 
-        // The shared control container can run its control plane over a vsock-relayed unix socket
-        // (no IP listener → no macOS prompts) when enabled — it's the long-lived, token-multiplexed
-        // box the per-container socket + in-guest bridge are designed for. Per-session containers
-        // stay on the gateway-TCP path. `nil` → legacy TCP (the default).
-        let controlSocketHostPath: String? =
-            (shared && ContainerServiceSettings.vsockControlPlaneEnabled)
-            ? ApprovalServerRegistry.controlSocketPath(for: name) : nil
+        // Control plane: EVERY containerized run rides the vsock-relayed unix socket (no IP
+        // listener → no macOS local-network prompts). The vsock control plane is mandatory — the
+        // legacy gateway-TCP path is retired, for per-session containers too. A shared control
+        // container meets the long-lived registry server at its container-stable path; a
+        // per-session container gets its own socket (same app-owned runtime dir, keyed by its
+        // unique name), served by its backend's own server. Requires the in-guest bridge —
+        // sandbox image ≥ v4; a custom image must carry `node` + the bridge script, enforced by
+        // the engine's fresh-clone preflight so a bridge-less image fails loudly at start.
+        let controlSocketHostPath = ApprovalServerRegistry.controlSocketPath(for: name)
 
         return ContainerSpec(
             name: name,

@@ -53,15 +53,29 @@ public enum BackendID: String, Sendable, Codable {
     /// stdio, baked into the binary. A sibling of `codex`: interactive approvals arrive as native
     /// `session/request_permission` requests (GROK_ADAPTER §3–4). Host-only in v1.
     case grok
+    /// SST's **OpenCode** over ACP (`opencode acp`). A model-agnostic coding agent that speaks
+    /// standards JSON-RPC 2.0 over stdio — a sibling of `grok`, driven by the same generic
+    /// `ACPBackend` (ADAPTERS §5). Host-only in v1.
+    case opencode
+    /// Nous Research's **Hermes Agent** over ACP (`hermes acp`). Another ACP sibling on the shared
+    /// `ACPBackend`; model-agnostic (it drives Claude/Codex under the hood). Host-only in v1.
+    case hermes
+    /// **Cursor CLI agent** over ACP (`cursor-agent acp`). ACP sibling on the shared `ACPBackend`;
+    /// authenticates with `CURSOR_API_KEY` / `cursor-agent login`. Host-only in v1.
+    case cursorAgent
 
     /// Infer the backend from a model SKU so the model picker doubles as the backend
     /// selector: Claude SKUs → `claudeCode`, OpenAI/Codex SKUs (`gpt-*`, `o3*`, `o4*`, or
-    /// anything containing `codex`) → `codex`, xAI SKUs (`grok-*`) → `grok`. `nil` when
-    /// unrecognized, so callers fall back to the project/app default.
+    /// anything containing `codex`) → `codex`, xAI SKUs (`grok-*`) → `grok`, and each ACP wrapper
+    /// agent by its own SKU (`opencode`/`hermes`/`cursor-agent`). `nil` when unrecognized, so
+    /// callers fall back to the project/app default.
     public static func forModel(_ model: String?) -> BackendID? {
         guard let model = model?.lowercased() else { return nil }
         if model.hasPrefix("claude") { return .claudeCode }
         if model.hasPrefix("grok") { return .grok }
+        if model.hasPrefix("opencode") { return .opencode }
+        if model.hasPrefix("hermes") { return .hermes }
+        if model.hasPrefix("cursor") { return .cursorAgent }
         if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
             || model.contains("codex")
         {
@@ -71,13 +85,14 @@ public enum BackendID: String, Sendable, Codable {
     }
 
     /// True for the OpenAI/Codex backends (`codex`, `codexExec`) — the GPT-family agents,
-    /// as opposed to `claudeCode`/`grok`. Used to bucket sessions when keeping Claude and GPT
-    /// agents in separate sandboxes (the two can otherwise compete and kill each other's
-    /// processes). Grok is not part of this family (it runs host-only in v1).
+    /// as opposed to `claudeCode`/`grok`/the ACP wrapper agents. Used to bucket sessions when
+    /// keeping Claude and GPT agents in separate sandboxes (the two can otherwise compete and kill
+    /// each other's processes). The ACP wrappers are not part of this family (they run host-only
+    /// in v1).
     public var isCodexFamily: Bool {
         switch self {
         case .codex, .codexExec: return true
-        case .claudeCode, .grok: return false
+        case .claudeCode, .grok, .opencode, .hermes, .cursorAgent: return false
         }
     }
 }

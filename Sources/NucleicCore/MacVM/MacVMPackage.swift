@@ -57,7 +57,7 @@ extension MacVMPackage {
     public static let chrome = MacVMPackage(
         id: "chrome",
         name: "Google Chrome",
-        summary: "Latest stable release, installed into /Applications.",
+        summary: "",
         available: true,
         unavailableNote: nil,
         installScript: """

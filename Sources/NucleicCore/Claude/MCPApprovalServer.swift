@@ -555,6 +555,11 @@ public actor MCPApprovalServer {
     /// unreachable `:0` endpoint — stalling that session's first gated tool. Cleared when the bind
     /// settles (success or failure), so a failed bind can be retried.
     private var tcpStartTask: Task<UInt16, Error>?
+    /// The interface the live TCP listener was bound to (`"127.0.0.1"` / `"0.0.0.0"`), nil when no
+    /// TCP listener is bound. Lets ``start(host:)`` detect a run that needs a *wider* bind than the
+    /// cached one (a loopback bind can't serve a containerized child over the VM gateway) and rebind
+    /// instead of returning a port the child can never reach. Internal (not private) for tests.
+    private(set) var boundTCPHost: String?
     private var handlers: [String: Handler] = [:]
     private var conflictHandlers: [String: ConflictHandler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
@@ -573,6 +578,15 @@ public actor MCPApprovalServer {
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
     private var connectionTasks: [Int: Task<Void, Never>] = [:]
     private var nextConnectionID = 0
+    /// In-flight `handle(_:)` tasks — one per request being served — indexed by id and by the
+    /// request's bearer token. Handlers can suspend for a long time (an `approve` awaiting a human,
+    /// a `nucleic_subagent` spawn awaiting a whole worker session), so when their session's run ends
+    /// — the connection closes or the token unregisters — the task must be CANCELLED, not merely
+    /// awaited: nobody can receive the response anymore, and a parked subagent spawn would otherwise
+    /// go on to create and run a full worker for a dead supervisor. Entries remove themselves when
+    /// the task finishes.
+    private var handlerTasks: [UUID: Task<Void, Never>] = [:]
+    private var handlerTaskIDsByToken: [String: Set<UUID>] = [:]
     public private(set) var port: UInt16 = 0
     /// The bound unix-socket path when started via ``start(unixSocketPath:)`` (nil for a TCP
     /// bind). Recorded so ``stop()`` can unlink the socket file it created.
@@ -593,12 +607,40 @@ public actor MCPApprovalServer {
     /// `claude` can reach the approval server over the VM gateway (bearer-token gated).
     @discardableResult
     public func start(host: String = "127.0.0.1") async throws -> UInt16 {
-        if listener != nil { return port }  // already bound → real port is published
+        // Self-heal (the TCP mirror of `start(unixSocketPath:)`). The shared control-container
+        // server is long-lived — on the default (non-vsock) transport it serves EVERY session in
+        // the container over this one TCP bind — so it must not trust its first bind forever.
+        // Keep the cached listener only while it is still `.ready` AND already serves the
+        // requested interface (a wildcard bind serves loopback too; the reverse does not — a
+        // loopback bind is unreachable from a containerized child over the VM gateway). A
+        // listener that died post-`.ready` (network-stack transition, external cancel) would
+        // otherwise keep publishing its stale port, which every new session baked into an
+        // unreachable MCP config — surfacing as the CLI's opaque "Available MCP tools: none" and
+        // poisoning ALL new sessions sharing the server until an app restart.
+        if let existing = listener {
+            let servesHost = boundTCPHost == host || boundTCPHost == "0.0.0.0"
+            if existing.state == .ready, port != 0, servesHost { return port }
+            invalidateTCPListener(existing)  // dead or too-narrow bind — rebind below
+        }
         if let task = tcpStartTask { return try await task.value }  // bind in flight → join it
         let task = Task { [self] in try await bind(host: host) }
         tcpStartTask = task
         defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
         return try await task.value
+    }
+
+    /// Drop the cached TCP bind because its listener is no longer usable — it died after `.ready`
+    /// (`.failed` on a network-stack transition, an out-from-under cancel) or it's bound to a
+    /// narrower interface than the run needs. Clears `listener`/`port`/`boundTCPHost` so the next
+    /// ``start(host:)`` rebinds fresh instead of returning the stale port. Identity-checked so a
+    /// listener that was already replaced (``stop()``, an earlier self-heal) can't clobber its
+    /// successor's live bind. Established connections are independent of the listener and unaffected.
+    private func invalidateTCPListener(_ dead: NWListener) {
+        guard listener === dead else { return }
+        listener = nil
+        port = 0
+        boundTCPHost = nil
+        dead.cancel()
     }
 
     /// Bind the server to a **unix domain socket** instead of a TCP port — the transport for a
@@ -769,22 +811,48 @@ public actor MCPApprovalServer {
         }
 
         let resumeOnce = OnceBox()
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if resumeOnce.claim() { cont.resume() }
-                case .failed(let error), .waiting(let error):
-                    if resumeOnce.claim() { cont.resume(throwing: error) }
-                default:
-                    break
+        // The handler stays installed for the listener's whole life: first it settles the bind
+        // (resuming the continuation exactly once), then it keeps watching so a post-`.ready`
+        // death — `.failed` on a network-stack transition, an out-from-under `.cancelled` —
+        // invalidates the cached bind and the next `start(host:)` rebinds, instead of the dead
+        // listener's stale port poisoning every new session that shares this server.
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                listener.stateUpdateHandler = { [weak self, weak listener] state in
+                    switch state {
+                    case .ready:
+                        if resumeOnce.claim() { cont.resume() }
+                    case .waiting(let error):
+                        // Only a bind-time failure; post-`.ready` waiting may recover — leave it.
+                        if resumeOnce.claim() { cont.resume(throwing: error) }
+                    case .failed(let error):
+                        if resumeOnce.claim() {
+                            cont.resume(throwing: error)
+                        } else if let self, let listener {
+                            Task { await self.invalidateTCPListener(listener) }
+                        }
+                    case .cancelled:
+                        if resumeOnce.claim() {
+                            cont.resume(throwing: CancellationError())
+                        } else if let self, let listener {
+                            Task { await self.invalidateTCPListener(listener) }
+                        }
+                    default:
+                        break
+                    }
                 }
+                listener.start(queue: .global(qos: .userInitiated))
             }
-            listener.start(queue: .global(qos: .userInitiated))
+        } catch {
+            // A `.waiting` bind failure leaves the listener alive and able to become ready later —
+            // cancel it so an unpublished listener can't linger holding a socket nobody knows about.
+            listener.cancel()
+            throw error
         }
         // Ready and bound: publish atomically (no suspension between these and the return).
         self.listener = listener
         self.port = listener.port?.rawValue ?? 0
+        self.boundTCPHost = host
         return self.port
     }
 
@@ -793,6 +861,7 @@ public actor MCPApprovalServer {
         tcpStartTask = nil
         listener?.cancel()
         listener = nil
+        boundTCPHost = nil
         unixAcceptSource?.cancel()  // its cancel handler closes the listening fd
         unixAcceptSource = nil
         unixListenFD = nil
@@ -803,6 +872,9 @@ public actor MCPApprovalServer {
         }
         for task in connectionTasks.values { task.cancel() }
         connectionTasks.removeAll()
+        for task in handlerTasks.values { task.cancel() }
+        handlerTasks.removeAll()
+        handlerTaskIDsByToken.removeAll()
         handlers.removeAll()
         conflictHandlers.removeAll()
         hostExecHandlers.removeAll()
@@ -813,6 +885,15 @@ public actor MCPApprovalServer {
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
+    }
+
+    /// TEST-ONLY seam: cancel the live TCP listener *out from under* the cached bind — simulating
+    /// the post-`.ready` death (a network-stack `.failed`, an external cancel) that the state
+    /// watcher and ``start(host:)``'s re-validation exist to heal. Does NOT clear the cached
+    /// `listener`/`port`, so tests can observe the watcher doing that itself. Internal for
+    /// `@testable` access; never called from production code.
+    func debugCancelTCPListenerOutFromUnder() {
+        listener?.cancel()
     }
 
     public func register(token: String, handler: @escaping Handler) {
@@ -947,6 +1028,11 @@ public actor MCPApprovalServer {
     }
 
     public func unregister(token: String) {
+        // The token's run is over: unwind its suspended calls first (a parked `nucleic_subagent`
+        // spawn, a dangling `approve`) so nothing keeps working on behalf of the dead run. The
+        // connection may well stay open — on a shared control-container server it carries other
+        // sessions' traffic — so token unregistration, not connection close, is this signal.
+        cancelHandlerTasks(token: token)
         handlers.removeValue(forKey: token)
         conflictHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
@@ -1009,19 +1095,63 @@ public actor MCPApprovalServer {
         // request order (HTTP/1.1 has no response IDs), so each handler awaits the previous one's
         // send before writing its own; `previous` retains the in-flight chain for draining on close.
         var previous: Task<Void, Never>? = nil
+        // Ids of every handler task spawned on this connection. Finished tasks removed themselves
+        // from `handlerTasks`, so cancelling by id at teardown only reaches the still-running ones.
+        var spawned: [UUID] = []
         while !Task.isCancelled {
             guard let request = await nextRequest(on: conn, buffer: &buffer) else { break }
             let close = request.headers["connection"]?.lowercased() == "close"
             let prior = previous
-            previous = Task {
+            let taskID = UUID()
+            let token = Self.bearerToken(of: request)
+            let task = Task {
                 let response = await self.handle(request)
                 await prior?.value
                 try? await self.sendResponse(response, on: conn)
+                await self.handlerTaskFinished(taskID, token: token)
             }
+            previous = task
+            spawned.append(taskID)
+            // No suspension since the Task was created (this actor still holds `serve`), so the
+            // task can't have reached `handlerTaskFinished` yet — registration never races removal.
+            registerHandlerTask(task, id: taskID, token: token)
             if close { break }
         }
-        // Let outstanding handlers finish and flush (in order) before `defer` closes the socket.
+        // The connection is dead (client hung up, `Connection: close`, or the server is stopping):
+        // no response can be delivered anymore, so CANCEL the still-running handlers instead of
+        // letting them keep working for a peer that's gone — this is what unwinds an in-flight
+        // `nucleic_subagent` spawn when its supervisor is killed. Cancellation is cooperative;
+        // handlers that finish anyway just flush into the closed socket harmlessly.
+        for id in spawned { handlerTasks[id]?.cancel() }
+        // Let outstanding handlers unwind and flush (in order) before `defer` closes the socket.
         await previous?.value
+    }
+
+    /// The request's bearer token (empty when absent/malformed) — the key handler tasks are
+    /// indexed under so `unregister(token:)` can cancel a dead session's in-flight calls.
+    private static func bearerToken(of request: HTTPRequest) -> String {
+        let authorization = request.headers["authorization"] ?? ""
+        return authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+    }
+
+    private func registerHandlerTask(_ task: Task<Void, Never>, id: UUID, token: String) {
+        handlerTasks[id] = task
+        if !token.isEmpty { handlerTaskIDsByToken[token, default: []].insert(id) }
+    }
+
+    private func handlerTaskFinished(_ id: UUID, token: String) {
+        handlerTasks.removeValue(forKey: id)
+        if !token.isEmpty, var ids = handlerTaskIDsByToken[token] {
+            ids.remove(id)
+            handlerTaskIDsByToken[token] = ids.isEmpty ? nil : ids
+        }
+    }
+
+    /// Cancel every in-flight handler task authenticated by `token` — the session's run has ended
+    /// (teardown/shutdown unregisters its token), so its suspended calls must unwind now rather
+    /// than survive their supervisor. Entries clean themselves up as the cancelled tasks finish.
+    private func cancelHandlerTasks(token: String) {
+        for id in handlerTaskIDsByToken[token] ?? [] { handlerTasks[id]?.cancel() }
     }
 
     private struct HTTPRequest {
@@ -2070,7 +2200,14 @@ private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
     private var closed = false
-    init(fd: Int32) { self.fd = fd }
+    init(fd: Int32) {
+        self.fd = fd
+        // A client that dies mid-call (a killed supervisor's CLI) closes its end while a response
+        // may still be in flight; without this, that write raises SIGPIPE and kills the WHOLE app
+        // rather than surfacing as a plain EPIPE from `write` (handled in `send`).
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    }
 
     func receive(maxLength: Int) async throws -> Data? {
         let fd = self.fd

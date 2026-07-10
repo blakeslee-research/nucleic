@@ -2,13 +2,41 @@ import SwiftUI
 import AppKit
 import ObjectiveC
 
-/// An `NSSplitView` that installs no divider cursor rects, so hovering the sidebar edge shows the
-/// normal arrow rather than the "move divider" resize cursor. The settings sidebar is a fixed width
-/// (see `SidebarColumnController`), so the resize affordance is misleading — the divider can't move.
-/// Applied to SwiftUI's live split view via `object_setClass` in `SidebarColumnConfigurator`.
-final class FixedDividerSplitView: NSSplitView {
-    override func resetCursorRects() {
-        // Intentionally empty: skip NSSplitView's default divider resize-cursor rects.
+/// Suppresses `NSSplitView`'s divider resize-cursor rects on flagged instances, so hovering the
+/// sidebar edge shows the normal arrow rather than the "move divider" cursor. Our sidebars are a
+/// fixed width (see `SidebarColumnController`), so the resize affordance is misleading — the
+/// divider can't move.
+///
+/// This must NOT be done by reclassing the live split view (`object_setClass` to a subclass with
+/// an empty `resetCursorRects`): AppKit's window sidebar tracking KVO-observes the split view
+/// (`NSThemeFrame` observes `splitView._peeking` via `_NSSplitViewPartitionAdapter`), and KVO
+/// works by isa-swizzling. Stomping the `NSKVONotifying_` class corrupts the observation
+/// bookkeeping, and the deferred `removeObserver:forKeyPath:` during `-[NSWindow dealloc]` then
+/// throws mid-dealloc and aborts the app — seconds after the window closed, when the autorelease
+/// pool finally drained. Instead, `-[NSSplitView resetCursorRects]` is replaced once, class-wide,
+/// with a version that no-ops only for instances carrying our associated-object flag. The object's
+/// class chain is never touched, so KVO is safe in either registration order.
+@MainActor
+private enum FixedDividerCursorSuppressor {
+    private nonisolated(unsafe) static var flagKey: UInt8 = 0
+
+    private static let installSwizzle: Void = {
+        let selector = #selector(NSView.resetCursorRects)
+        guard let method = class_getInstanceMethod(NSSplitView.self, selector) else { return }
+        typealias ResetCursorRects = @convention(c) (NSSplitView, Selector) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: ResetCursorRects.self)
+        let replacement: @convention(block) (NSSplitView) -> Void = { splitView in
+            guard objc_getAssociatedObject(splitView, &flagKey) == nil else { return }
+            original(splitView, selector)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(replacement))
+    }()
+
+    static func suppressDividerCursor(of splitView: NSSplitView) {
+        _ = installSwizzle
+        guard objc_getAssociatedObject(splitView, &flagKey) == nil else { return }
+        objc_setAssociatedObject(splitView, &flagKey, true, .OBJC_ASSOCIATION_RETAIN)
+        splitView.window?.invalidateCursorRects(for: splitView)
     }
 }
 
@@ -93,12 +121,7 @@ struct SidebarColumnConfigurator: NSViewRepresentable {
               let splitController = splitView.delegate as? NSSplitViewController,
               let sidebar = splitController.splitViewItems.first
         else { return }
-        // Swap in a subclass that draws no divider resize cursor. Idempotent: only reclass once,
-        // then refresh so the (now absent) cursor rects take effect immediately.
-        if !(splitView is FixedDividerSplitView) {
-            object_setClass(splitView, FixedDividerSplitView.self)
-            splitView.window?.invalidateCursorRects(for: splitView)
-        }
+        FixedDividerCursorSuppressor.suppressDividerCursor(of: splitView)
         controller.adopt(sidebar, in: view.window)
     }
 
