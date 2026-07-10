@@ -848,8 +848,11 @@ private struct MacVMSettingsTab: View {
         ) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(pkg.name).font(.callout)
-                Text(pkg.available ? pkg.summary : (pkg.unavailableNote ?? pkg.summary))
-                    .font(.caption2).foregroundStyle(.secondary)
+                let subtext = pkg.available ? pkg.summary : (pkg.unavailableNote ?? pkg.summary)
+                if !subtext.isEmpty {
+                    Text(subtext)
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
             }
         }
         .toggleStyle(.checkbox)
