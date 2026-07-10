@@ -717,6 +717,10 @@ public actor ACPBackend: AgentBackend {
                 blocks.append(.object(["type": .string("text"), "text": .string(text)]))
             case .context(let label, let body):
                 blocks.append(.object(["type": .string("text"), "text": .string("[\(label)]\n\(body)")]))
+            case .attachment(let attachment):
+                // Defensive: attachments are materialized + folded into text before reaching a
+                // backend (`AppStore.materializeRemoteAttachments`); reference by name if one leaks.
+                blocks.append(.object(["type": .string("text"), "text": .string("[Attached file: \(attachment.filename)]")]))
             }
         }
         return .array(blocks)

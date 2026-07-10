@@ -195,10 +195,14 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     public let baseBranch: String?
     public let useWorktree: Bool
     public let auto: Bool?
+    /// Files/images attached to the opening message, carried as bytes for the host to materialize
+    /// into the new session's working tree (see `AttachmentMaterializer`). Empty for a plain chat.
+    public let attachments: [WireAttachment]
 
     public init(
         projectID: ProjectID, message: String, model: String? = nil, effort: String? = nil,
-        baseBranch: String? = nil, useWorktree: Bool = true, auto: Bool? = nil
+        baseBranch: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
+        attachments: [WireAttachment] = []
     ) {
         self.projectID = projectID
         self.message = message
@@ -207,6 +211,38 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.baseBranch = baseBranch
         self.useWorktree = useWorktree
         self.auto = auto
+        self.attachments = attachments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        projectID = try c.decode(ProjectID.self, forKey: .projectID)
+        message = try c.decode(String.self, forKey: .message)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        baseBranch = try c.decodeIfPresent(String.self, forKey: .baseBranch)
+        useWorktree = try c.decode(Bool.self, forKey: .useWorktree)
+        auto = try c.decodeIfPresent(Bool.self, forKey: .auto)
+        // Older senders omit `attachments` — default to none rather than failing to decode.
+        attachments = try c.decodeIfPresent([WireAttachment].self, forKey: .attachments) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(projectID, forKey: .projectID)
+        try c.encode(message, forKey: .message)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(effort, forKey: .effort)
+        try c.encodeIfPresent(baseBranch, forKey: .baseBranch)
+        try c.encode(useWorktree, forKey: .useWorktree)
+        try c.encodeIfPresent(auto, forKey: .auto)
+        // Only emit the key when there's something to send, so a plain chat stays byte-identical
+        // to the pre-attachment wire form.
+        if !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
     }
 }
 
