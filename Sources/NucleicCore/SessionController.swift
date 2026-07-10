@@ -376,8 +376,11 @@ public actor SessionController {
         let linuxVMControl = (allowLinuxVMExec || allowLinuxVMComputer) ? "\n\n" + """
             You can manage that Linux VM's lifecycle with `linux_vm_control` — the sibling of \
             `mac_vm_control`, same ops (`status`, `stop`, `suspend`, `resume`, `restart`, `kill`) \
-            acting on your own disposable Linux VM, no approval needed. It's torn down for you at \
-            session end; use this only to free resources or reset it mid-session.
+            acting on your own disposable Linux VM, no approval needed. The same scarcity rule \
+            applies: at most \(maxConcurrentVMs) VMs run concurrently across all agents, so `suspend` \
+            it (if you'll need it again soon) or `stop` it (if you're done for a while) the moment \
+            you finish with it — don't leave it running idle and blocking other agents. It's torn \
+            down for you at session end; `restart`/`kill` reset it mid-session.
             """ : ""
         // The escalation ladder — a short policy that ties the rungs together, naming only the tools
         // actually exposed this run so it never points the agent at an unavailable tool.
