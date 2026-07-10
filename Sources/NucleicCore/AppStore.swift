@@ -5720,9 +5720,10 @@ public final class AppStore: ConflictArbiter {
     /// "needs attention". A no-op unless the chat is idle at `.awaitingInput` — the only state the
     /// disposition refines (`setDisposition` enforces this) — so it can never override a running,
     /// blocked, or terminal chat. Deliberately does *not* autoship or release the chat's locks:
-    /// it only corrects the displayed state.
+    /// beyond correcting the displayed state, it only applies the normal Done VM suspension policy.
     public func markSessionDone(_ id: SessionID) async {
         await mutateSession(id) { await $0.setDisposition(.completed) }
+        await suspendVMIfCompleted(id)
     }
 
     public func setSessionArchived(_ id: SessionID, _ archived: Bool) async {
@@ -6911,6 +6912,12 @@ public final class AppStore: ConflictArbiter {
             // The turn was just classified done/awaiting — refresh the unread dot, which
             // for conversational chats is driven by this disposition rather than `.finished`.
             await self.reconcileUnseenCompletion(sessionID, snapshot)
+            // Suspension is reversible and belongs to the displayed Done transition itself. Keep it
+            // outside the clean-outcome gate below: an interrupted/max-turn run can still settle as
+            // Done, and a follow-up will transparently thaw its VM.
+            if disposition == .completed {
+                await self.suspendVMIfCompleted(sessionID)
+            }
             // Finalize the chat (autoship + free its sandbox/locks) only when the agent both
             // classified the turn done *and* the run actually completed cleanly. A run that
             // errored, was interrupted, or hit the turn cap can still leave done-looking prose
@@ -6976,6 +6983,19 @@ public final class AppStore: ConflictArbiter {
         if let name = await containerManager.teardown(sessionID, waitForActive: true) {
             reportSandboxCleanupFailures([name])
         }
+    }
+
+    /// A completed chat no longer needs guest CPU, so freeze either per-session macOS/Linux VM now.
+    /// The VM manager deliberately leaves its already-running idle TTL intact: a follow-up thaws the
+    /// guest transparently, while an untouched Done chat still reaches the existing stop path on time.
+    /// Re-check the live controller because classification and a new user turn can race.
+    private func suspendVMIfCompleted(_ sessionID: SessionID) async {
+        guard let macVMManager, let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard session.lastTurnDisposition == .completed, session.status == .awaitingInput else {
+            return
+        }
+        await macVMManager.suspendIfIdle(sessionID)
     }
 
     /// On a session's first user message, derive a concise title and rename. Runs at
