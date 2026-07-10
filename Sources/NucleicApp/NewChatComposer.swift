@@ -96,6 +96,21 @@ struct NewChatComposer: View {
         }
     }
 
+    /// Chat-mode toggle: flip the composer between a project chat and an ephemeral,
+    /// out-of-project (Scratch) chat. In chat mode the project/branch/worktree/ship/attach
+    /// affordances below are hidden and the chat opens in its own popup window.
+    private var ephemeralToggle: some View {
+        Toggle(isOn: $ephemeralMode) {
+            Label("Ephemeral", systemImage: "bolt")
+        }
+        .toggleStyle(.button)
+        .tint(ephemeralMode ? composerPalette.accent : nil)
+        .fixedSize()
+        .help(ephemeralMode
+            ? "Chat mode: starts a throwaway, out-of-project chat in a scratch workspace (its own window). Click to return to a project chat."
+            : "Start a throwaway, out-of-project chat in a scratch workspace instead of a project.")
+    }
+
     /// The composer proper — the project/branch row, the text field with its send button,
     /// and the mode/model/effort row. Identical in both presentations.
     private var composerCore: some View {
