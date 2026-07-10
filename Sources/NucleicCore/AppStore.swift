@@ -1348,6 +1348,11 @@ public final class AppStore: ConflictArbiter {
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
         // Same on-disk GC for macOS-VM clones (daemonless — no live guest survives the process).
         await macVMManager?.reconcile(activeSessions: Array(controllers.keys))
+        // Teach the VM engine which chats' VMs are reclaimable when the concurrent-VM ceiling is hit,
+        // so a fan-out of agents evicts a stalest *done* chat's VM (or queues) instead of failing a boot.
+        await macVMManager?.setEvictionPolicy { [weak self] occupying in
+            await self?.evictableVMsRanked(among: occupying) ?? []
+        }
         // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
         await reconstructLocks()
         // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
@@ -1751,6 +1756,41 @@ public final class AppStore: ConflictArbiter {
     /// Whether the host can run macOS guests at all (Apple silicon). Drives the settings panel's
     /// availability note.
     public nonisolated var macVMSupported: Bool { MacVMManager.isSupported }
+
+    /// Admission policy for the concurrent-VM ceiling (injected into ``MacVMManager`` at launch). Given
+    /// the names of the VMs currently holding slots, return the subset whose owning chat is *done* — no
+    /// turn in flight, i.e. sitting in the brief idle-hold window a chat keeps its VM after completing —
+    /// ordered **stalest-interaction first**. When a session's VM boot would exceed the ceiling, the
+    /// engine reclaims the first name returned here (shutting down the least-recently-used done chat's
+    /// VM and keeping the more recent), granting the freed slot to the requester; an empty result tells
+    /// it to queue instead (every occupied slot is an actively-working chat). VMs owned by busy chats are
+    /// never returned, so live work is never evicted out from under a running command. Runs on the main
+    /// actor off `summaries`, the same session state the sidebar shows. See ``MacVMEngine/ensureRunning(_:)``.
+    func evictableVMsRanked(among occupying: [String]) -> [String] {
+        Self.rankEvictableVMs(among: occupying, summaries: summaries)
+    }
+
+    /// Pure ranking behind ``evictableVMsRanked(among:)`` — factored out so the admission policy can be
+    /// unit-tested without standing up a full `AppStore`. Keeps only VMs owned by a local, non-archived,
+    /// *done* chat (no turn in flight) and orders them stalest-interaction first. See that method.
+    nonisolated static func rankEvictableVMs(
+        among occupying: [String], summaries: [SessionSummary]
+    ) -> [String] {
+        // Invert the deterministic per-session VM names back to their chats. Only local, non-archived
+        // sessions can own a VM running on this host (a peer/mirrored session's VM lives on its own Mac).
+        var summaryByVM: [String: SessionSummary] = [:]
+        for summary in summaries where summary.hostID == nil && !summary.archived {
+            summaryByVM[MacVMManager.vmName(for: summary.id)] = summary
+            summaryByVM[MacVMManager.linuxVMName(for: summary.id)] = summary
+        }
+        let candidates: [(name: String, lastUsed: Date)] = occupying.compactMap { name in
+            guard let summary = summaryByVM[name], !summary.status.hasTurnInFlight else { return nil }
+            // Rank by last *user* interaction; fall back to `updatedAt` for a chat that never received a
+            // user message (or predates the field), so a candidate always has a comparable timestamp.
+            return (name, summary.lastUserMessageAt ?? summary.updatedAt)
+        }
+        return candidates.sorted { $0.lastUsed < $1.lastUsed }.map(\.name)
+    }
 
     /// The one-time base-image build progress (download / install / provision), for the panel's bar.
     /// `nil` when nothing is building. No-op → `nil` when no manager is wired.

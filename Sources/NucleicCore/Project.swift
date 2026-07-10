@@ -630,6 +630,12 @@ public enum MacVMSettings {
     /// macOS-guest VMs (2 on recent releases); the manager enforces this so a fan-out of agents
     /// queues rather than failing an over-limit `VZVirtualMachine.start`. Adjust if a future OS lifts it.
     public static let maxConcurrentVMsKey = "nucleic.macvm.maxConcurrent"
+    /// How long (seconds) a session's VM boot waits in the admission queue for a slot to free when the
+    /// concurrent-VM ceiling is hit and no *done* chat's VM can be reclaimed, before giving up with the
+    /// concurrency-limit error. Bounds the wait so a tool call can't hang indefinitely behind actively
+    /// working peers. Only reached when every occupied slot is a busy chat (a done chat's VM is evicted
+    /// first, never queued behind). See ``MacVMEngine/ensureRunning(_:)``.
+    public static let vmQueueTimeoutSecondsKey = "nucleic.macvm.queueTimeoutSeconds"
     /// The in-guest account Nucleic SSHes in as (baked into the base by provisioning).
     public static let sshUserKey = "nucleic.macvm.sshUser"
 
@@ -639,6 +645,10 @@ public enum MacVMSettings {
     public static let defaultBaseDiskGiB = 96
     public static let defaultIdleTimeoutSeconds = 900
     public static let defaultMaxConcurrentVMs = 2
+    /// Default admission-queue wait (see ``vmQueueTimeoutSecondsKey``): three minutes — long enough to
+    /// ride out a peer's turn wrapping up, short enough that a full house surfaces the ceiling error
+    /// rather than stalling the tool call indefinitely.
+    public static let defaultVMQueueTimeoutSeconds = 180
     public static let defaultSSHUser = "agent"
 
     /// Whether the macOS-VM service is enabled app-wide.
@@ -765,6 +775,9 @@ public enum MacVMSettings {
     public static var baseDiskGiB: Int { resource(baseDiskGiBKey, default: defaultBaseDiskGiB) }
     public static var maxConcurrentVMs: Int {
         resource(maxConcurrentVMsKey, default: defaultMaxConcurrentVMs)
+    }
+    public static var vmQueueTimeoutSeconds: Int {
+        resource(vmQueueTimeoutSecondsKey, default: defaultVMQueueTimeoutSeconds)
     }
 
     // MARK: - Linux guests
