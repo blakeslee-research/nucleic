@@ -22,23 +22,34 @@ enum ModelCatalog {
         "gpt-5.4",
         "gpt-5.4-mini",
         "grok-build",
+        "opencode",
+        "hermes",
+        "cursor-agent",
     ]
     /// All effort levels, ordered lowest → highest. A given model supports a *prefix* of
     /// these (see `efforts(for:)`); the picker should only ever offer the supported ones.
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
 
-    /// Grok's reasoning levels. Grok Build exposes a single **"Auto"** reasoning mode (xAI picks
-    /// the thinking depth itself), so the only API-level choice is `auto` — presented under the
-    /// "Reasoning" noun (see `effortNoun`) and rendered "Auto" (`effortDisplayName`). The backend
-    /// never passes a reasoning flag for Grok; the selection is cosmetic. (Orchestra is still
-    /// offered below it in the menu — it's an orchestration mode, not a Grok reasoning level.)
-    static let grokEfforts: [String] = ["auto"]
+    /// The single **"Auto"** reasoning mode used by the ACP wrapper agents (Grok/OpenCode/Hermes/
+    /// Cursor): the agent picks the thinking depth itself, so the only API-level choice is `auto` —
+    /// presented under the "Reasoning" noun (see `effortNoun`) and rendered "Auto"
+    /// (`effortDisplayName`). The backend never passes a reasoning flag; the selection is cosmetic.
+    /// (Orchestra is still offered below it in the menu — an orchestration mode, not a reasoning
+    /// level.)
+    static let autoEfforts: [String] = ["auto"]
 
-    /// The effort levels `sku` actually supports. Grok exposes only its single "Auto" reasoning
-    /// (`grokEfforts`); Codex models top out at "xhigh" (confirmed from `codex model/list`:
-    /// gpt-5.x supports low/medium/high/xhigh); Claude models support the full range incl. "max".
+    /// The backends whose agents expose only the single "Auto" reasoning (`autoEfforts`) — the ACP
+    /// wrapper agents, which don't take a `reasoning_effort`-style flag.
+    static let autoReasoningBackends: Set<BackendID> = [.grok, .opencode, .hermes, .cursorAgent]
+
+    /// The effort levels `sku` actually supports. The ACP wrapper agents expose only their single
+    /// "Auto" reasoning (`autoEfforts`); Codex models top out at "xhigh" (confirmed from `codex
+    /// model/list`: gpt-5.x supports low/medium/high/xhigh); Claude models support the full range
+    /// incl. "max".
     static func efforts(for sku: String) -> [String] {
-        if BackendID.forModel(sku) == .grok { return grokEfforts }
+        if let backend = BackendID.forModel(sku), autoReasoningBackends.contains(backend) {
+            return autoEfforts
+        }
         guard let cap = effortCap(for: sku), let idx = efforts.firstIndex(of: cap) else {
             return efforts
         }
@@ -64,7 +75,7 @@ enum ModelCatalog {
     /// expose a `reasoning_effort`-style thinking level), Claude "Effort".
     static func effortNoun(for sku: String) -> String {
         switch BackendID.forModel(sku) {
-        case .codex, .grok: return "Reasoning"
+        case .codex, .grok, .opencode, .hermes, .cursorAgent: return "Reasoning"
         default: return "Effort"
         }
     }
@@ -100,6 +111,9 @@ enum ModelCatalog {
             case .claudeCode: return modelBackend == .claudeCode
             case .codex, .codexExec: return modelBackend == .codex
             case .grok: return modelBackend == .grok
+            case .opencode: return modelBackend == .opencode
+            case .hermes: return modelBackend == .hermes
+            case .cursorAgent: return modelBackend == .cursorAgent
             }
         }
     }
@@ -168,6 +182,9 @@ enum ModelCatalog {
         case "gpt-5.4": return "GPT-5.4"
         case "gpt-5.4-mini": return "GPT-5.4 Mini"
         case "grok-build": return "Grok Build"
+        case "opencode": return "OpenCode"
+        case "hermes": return "Hermes"
+        case "cursor-agent": return "Cursor Agent"
         default: return prettify(sku)
         }
     }
@@ -207,6 +224,9 @@ enum ModelCatalog {
         (.claudeCode, "claude-opus-4-8[1m]", "high"),
         (.codex, "gpt-5.5", "medium"),
         (.grok, "grok-build", "auto"),
+        (.opencode, "opencode", "auto"),
+        (.hermes, "hermes", "auto"),
+        (.cursorAgent, "cursor-agent", "auto"),
     ]
 
     /// A comparable model on the *other* provider, for status-driven failover: each SKU pairs
@@ -236,6 +256,11 @@ enum ModelCatalog {
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
         if sku.hasPrefix("grok") { return 256_000 }  // grok-build window (inferred)
+        // ACP wrapper agents are model-agnostic; use a conservative default window for the
+        // composer's usage indicator until a live capture pins each one.
+        if sku.hasPrefix("opencode") || sku.hasPrefix("hermes") || sku.hasPrefix("cursor") {
+            return 200_000
+        }
         return 200_000
     }
 

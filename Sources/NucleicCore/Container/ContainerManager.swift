@@ -106,13 +106,17 @@ public actor ContainerManager {
     public static let claudeControlContainerName = "nucleic-control-claude" + channelSuffix
     public static let codexControlContainerName = "nucleic-control-codex" + channelSuffix
     public static let xaiControlContainerName = "nucleic-control-xai" + channelSuffix
+    public static let opencodeControlContainerName = "nucleic-control-opencode" + channelSuffix
+    public static let hermesControlContainerName = "nucleic-control-hermes" + channelSuffix
+    public static let cursorControlContainerName = "nucleic-control-cursor" + channelSuffix
 
     /// Every shared control container name that can exist. Lifecycle sweeps (reconcile, teardown,
     /// status, recreate) iterate this so they stay correct no matter how the split setting is
     /// currently configured — e.g. turning splitting back off still reaps the per-family containers.
     public static let allSharedControlContainerNames =
         [sharedControlContainerName, claudeControlContainerName,
-         codexControlContainerName, xaiControlContainerName]
+         codexControlContainerName, xaiControlContainerName,
+         opencodeControlContainerName, hermesControlContainerName, cursorControlContainerName]
 
     /// The shared control container a session should use, given its backend and whether
     /// backend-splitting is on. With splitting off, every backend shares `nucleic-control`; with it
@@ -126,6 +130,9 @@ public actor ContainerManager {
         case .claudeCode: return claudeControlContainerName
         case .codex, .codexExec: return codexControlContainerName
         case .grok: return xaiControlContainerName
+        case .opencode: return opencodeControlContainerName
+        case .hermes: return hermesControlContainerName
+        case .cursorAgent: return cursorControlContainerName
         }
     }
 
@@ -135,7 +142,8 @@ public actor ContainerManager {
     /// per-agent-family containers. The primary `sharedControlContainerName` is excluded — when
     /// splitting is off it's the lone control sandbox, so there's no sibling for an agent to target.
     public nonisolated static let randomizedControlNames: Set<String> =
-        [claudeControlContainerName, codexControlContainerName, xaiControlContainerName]
+        [claudeControlContainerName, codexControlContainerName, xaiControlContainerName,
+         opencodeControlContainerName, hermesControlContainerName, cursorControlContainerName]
 
     /// Friendly type label for a shared control container's *logical* name (Control panel heading).
     public nonisolated static func controlTypeLabel(forLogical logical: String) -> String {
@@ -143,6 +151,9 @@ public actor ContainerManager {
         case claudeControlContainerName: return "Claude"
         case codexControlContainerName: return "Codex"
         case xaiControlContainerName: return "xAI"
+        case opencodeControlContainerName: return "OpenCode"
+        case hermesControlContainerName: return "Hermes"
+        case cursorControlContainerName: return "Cursor"
         default: return "Shared"
         }
     }

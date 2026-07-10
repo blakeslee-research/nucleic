@@ -592,6 +592,16 @@ struct WorktreeManagerTests {
         defer { repo.cleanup() }
         let manager = manager()
         let project = repo.project()
+        // Probe: this asserts the *no-signing* path, so skip on a host that signs commits regardless
+        // — a global `commit.gpgsign=true` with a working signer, or an ambient Managed Git key that
+        // now always signs — where the premise doesn't hold. Mirrors the signing-tooling skips in
+        // `integrateFiresOnSignedWhenCommitIsSigned`. On CI / an unconfigured host nothing signs, so
+        // the probe commit is unsigned and the assertion below runs.
+        try repo.write("probe.txt", "p\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "probe"])
+        guard !(await Self.hasSignatureHeader(repo, "HEAD")) else { return }  // host signs — skip
+
         let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "unsigned")
         try repo.write("u.txt", "u\n", in: wt.path)
         try await manager.finalize(wt, commit: .auto(message: "u"))
