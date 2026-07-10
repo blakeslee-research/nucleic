@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "es2022",
+    "moduleResolution": "bundler",
+    // Intra-src value imports carry a `.ts` extension so Node's strip-types test runner can
+    // resolve them (same convention as cloud/nucleic-edge); allow that under bundler resolution.
+    "allowImportingTsExtensions": true,
+    "lib": ["es2022"],
+    "types": ["@cloudflare/workers-types"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  // Typecheck the Worker source against the Workers runtime types. Tests are plain
+  // JS-with-type-annotations run by Node's own runner (node:test), so they're excluded here.
+  "include": ["src/**/*.ts"]
+}

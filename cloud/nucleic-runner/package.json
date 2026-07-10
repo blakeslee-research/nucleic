@@ -1,0 +1,19 @@
+{
+  "name": "nucleic-runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Nucleic runner control plane: provisions, scales, caps, and load-balances the Cloudflare Containers an Antimatter runner (headless nucleicd host) runs in. See docs/ANTIMATTER_RUNNER.md.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "check": "wrangler deploy --dry-run --outdir dist"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "4.20260626.1",
+    "typescript": "5.9.3",
+    "wrangler": "4.105.0"
+  }
+}

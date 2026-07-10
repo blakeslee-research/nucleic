@@ -10,6 +10,10 @@ import NucleicProtocol
 public protocol SyncHostBridge: Sendable {
     var hostInfo: HostInfo { get async }
     var capabilities: WireCapabilities { get async }
+    /// What kind of host this is (`PeerKind`), stamped into `Welcome.hostKind` so a device
+    /// pairing directly with it pins the right kind. Defaulted `.mac`; a runner's bridge returns
+    /// `.cloud` (docs/ANTIMATTER_RUNNER.md §3).
+    var hostKind: PeerKind { get async }
     /// The model/effort catalog the phone's pickers mirror (SYNC §5.2), sent in `Welcome`.
     var modelCatalog: WireModelCatalog { get async }
     /// This host's build channel. `ConnectionHandler` rejects a `hello` whose channel is
@@ -144,9 +148,27 @@ public protocol SyncHostBridge: Sendable {
     func receiveTransferCommit(_ transferID: String) async -> [HostMsg]
     /// The source abandoned the transfer; discard any staged data.
     func receiveTransferCancel(_ transferID: String) async
+
+    // MARK: Antimatter runner — intelligence delegation + credential mesh
+    // (docs/ANTIMATTER_RUNNER.md §5–6.) All defaulted no-op: a Mac host today neither delegates
+    // intelligence nor ingests mesh credentials — it just doesn't advertise
+    // `canDelegateIntelligence` / `canReceiveSealedCredentials`. A runner host's bridge overrides
+    // these.
+
+    /// The answer to a delegated intelligence call this host pushed
+    /// (`HostMsg.intelligenceRequest`). Correlate by `result.id`; drop stale/unknown ids.
+    func receiveIntelligenceResult(_ result: WireIntelligenceResult, from deviceID: String) async
+    /// A device's credential manifest — descriptors + refresh leases, never secret bytes. Merge
+    /// per kind on `updatedAt`; arbitrate leases with `CredentialRefreshLease.merged`.
+    func receiveCredentialManifest(_ manifest: CredentialManifest, from deviceID: String) async
+    /// Credential records sealed to this host's sealing key (answering
+    /// `HostMsg.credentialNeeded`, or a proactive push after a device-side refresh).
+    func receiveCredentialProvision(_ envelope: SealedCredentialEnvelope, from deviceID: String) async
 }
 
 extension SyncHostBridge {
+    /// Default host kind: a Mac. A runner host overrides this to `.cloud`.
+    public var hostKind: PeerKind { get async { .mac } }
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, events: [AgentEvent])? { nil }
@@ -172,6 +194,16 @@ extension SyncHostBridge {
         [.transferReject(TransferReject(transferID: transferID, reason: .internalError))]
     }
     public func receiveTransferCancel(_ transferID: String) async {}
+
+    public func receiveIntelligenceResult(
+        _ result: WireIntelligenceResult, from deviceID: String
+    ) async {}
+    public func receiveCredentialManifest(
+        _ manifest: CredentialManifest, from deviceID: String
+    ) async {}
+    public func receiveCredentialProvision(
+        _ envelope: SealedCredentialEnvelope, from deviceID: String
+    ) async {}
 }
 
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's

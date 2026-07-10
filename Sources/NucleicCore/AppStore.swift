@@ -896,6 +896,12 @@ public final class AppStore: ConflictArbiter {
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac"
 
+    /// This host's mesh kind (docs/ANTIMATTER_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
+    /// when running headless as an Antimatter runner (`nucleicd` sets this before starting the
+    /// sync server). Advertised in `Welcome.hostKind` (direct pairings) and the outbound
+    /// `Hello.deviceKind` the peer dialer sends, so peers pin this device with the right kind.
+    public var meshSelfKind: PeerKind = .mac
+
     /// The running sync server (nil when remote access is off).
     private var syncHost: SyncHost?
     private var syncListener: (any SyncListener)?
@@ -7193,7 +7199,10 @@ public final class AppStore: ConflictArbiter {
             identity: identity, store: store, dialer: MacPeerDialer(),
             config: PeerClient.Config(
                 deviceID: identity.hostID, deviceLabel: syncHostName,
-                releaseChannel: releaseChannel),
+                releaseChannel: releaseChannel,
+                // Advertise this device's mesh kind on outbound dials — `.cloud` for a runner
+                // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/ANTIMATTER_RUNNER.md §3).
+                selfKind: meshSelfKind),
             discovery: discovery)
         // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
         await client.setMeshRosterHandler { [weak self] push, deviceID in
@@ -7586,6 +7595,11 @@ extension AppStore: SyncHostBridge {
         HostInfo(hostID: syncHostID ?? syncHostName, hostName: syncHostName)
     }
 
+    /// This host's mesh kind, stamped into `Welcome.hostKind` so a device pairing directly with
+    /// it pins the right kind (docs/ANTIMATTER_RUNNER.md §3). `.mac` for the cockpit; nucleicd
+    /// sets `meshSelfKind = .cloud`.
+    public var hostKind: PeerKind { meshSelfKind }
+
     public var capabilities: WireCapabilities {
         // Mirrors ClaudeCodeBackend (BACKEND_PROTOCOL §2.1): modify-and-allow + the
         // always-rule scopes the Mac offers. `canFetchDiff` advertises the on-demand
@@ -7880,10 +7894,12 @@ extension AppStore: SyncHostBridge {
 
     // MARK: Session transfer — source side (mesh P5)
 
-    /// Peer Macs this session could be moved to right now: connected mac peers that advertised the
-    /// transfer capability. Feeds the "Move to <Mac>…" picker.
+    /// Peers this session could be moved to right now: connected session-owning peers (a sibling
+    /// Mac or a cloud runner) that advertised the transfer capability. Feeds the "Move to …"
+    /// picker. `canOwnSessions` (not `== .mac`) so a runner is a valid destination
+    /// (docs/ANTIMATTER_RUNNER.md §3).
     public func transferDestinations() -> [PeerClient.PeerPresence] {
-        meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind == .mac }
+        meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind.canOwnSessions }
     }
 
     /// Move an idle session to a paired peer Mac (mesh P5). Classifies transferability, quiesces

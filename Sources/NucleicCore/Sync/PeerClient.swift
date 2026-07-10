@@ -73,6 +73,11 @@ public actor PeerClient {
         public var deviceID: String
         public var deviceLabel: String
         public var releaseChannel: ReleaseChannel?
+        /// This device's own mesh kind, advertised in the `Hello.deviceKind` it sends when
+        /// dialing sibling peers — `.mac` for a Mac, `.cloud` for a runner
+        /// (docs/ANTIMATTER_RUNNER.md §3). Defaults to `.mac` so every existing caller is
+        /// unchanged; a peer pins this device with the kind it claims here.
+        public var selfKind: PeerKind
         /// Reconnect backoff cap. Attempts grow 1.5 s per consecutive failure up to this.
         public var maxReconnectDelay: Duration
         /// How long a peer with no known addresses waits before re-checking the store.
@@ -80,12 +85,14 @@ public actor PeerClient {
 
         public init(
             deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
+            selfKind: PeerKind = .mac,
             maxReconnectDelay: Duration = .seconds(30),
             idleRecheckDelay: Duration = .seconds(30)
         ) {
             self.deviceID = deviceID
             self.deviceLabel = deviceLabel
             self.releaseChannel = releaseChannel
+            self.selfKind = selfKind
             self.maxReconnectDelay = maxReconnectDelay
             self.idleRecheckDelay = idleRecheckDelay
         }
@@ -495,7 +502,7 @@ public actor PeerClient {
                 deviceID: config.deviceID, deviceLabel: config.deviceLabel,
                 scopeClaim: .control,
                 releaseChannel: config.releaseChannel,
-                deviceKind: PeerKind.mac.rawValue,
+                deviceKind: config.selfKind.rawValue,
                 clientCaps: WireClientCapabilities(
                     mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true),
                 addresses: localAddresses)
@@ -568,7 +575,9 @@ public actor PeerClient {
         let record = PairedDevice(
             deviceID: deviceID, label: welcome.host.hostName, staticPublicKey: pinnedKey,
             scope: .control, pairedAt: now, lastSeenAt: now,
-            kind: .mac, capabilities: .hostAndAgents, addresses: addresses)
+            // Pin the kind the host declared (`.cloud` for a runner); an older host that omits
+            // `hostKind` decodes as `.mac`, preserving today's behavior.
+            kind: welcome.kind, capabilities: .hostAndAgents, addresses: addresses)
         await store.upsert(record)
         peerCapabilities[deviceID] = welcome.capabilities
         var current = presence[deviceID] ?? PeerPresence(deviceID: deviceID, label: record.label)
@@ -627,7 +636,7 @@ public actor PeerClient {
                     deviceID: config.deviceID, deviceLabel: config.deviceLabel,
                     scopeClaim: .control,
                     releaseChannel: config.releaseChannel,
-                    deviceKind: PeerKind.mac.rawValue,
+                    deviceKind: config.selfKind.rawValue,
                     clientCaps: WireClientCapabilities(
                     mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true),
                     addresses: localAddresses)
