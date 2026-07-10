@@ -235,6 +235,13 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(sql: "ALTER TABLE session ADD COLUMN arrived_from_device_id TEXT;")
             try db.execute(sql: "ALTER TABLE session ADD COLUMN arrived_at DATETIME;")
         }
+        migrator.registerMigration("v25-subagent-parent") { db in
+            // The spawning session's id when this session is a machine-spawned subagent (Orchestra's
+            // `nucleic_subagent` tool). Nullable — nil for a user-started chat — so existing rows
+            // migrate untouched. Drives hiding the worker from the sidebar and listing it under its
+            // parent's Subagents panel. See `Session.spawnedBySessionID`.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN spawned_by_session_id TEXT;")
+        }
         return migrator
     }
 
@@ -550,6 +557,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var parent_ref: String?
     var root_ref: String?
     var parent_session_id: String?
+    var spawned_by_session_id: String?
     var model: String?
     var effort: String?
     var last_seq: Int64
@@ -593,6 +601,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         parent_ref = s.parentRef
         root_ref = s.rootRef
         parent_session_id = s.parentSessionID?.rawValue
+        spawned_by_session_id = s.spawnedBySessionID?.rawValue
         model = s.model
         effort = s.effort
         last_seq = Int64(s.lastSeq)
@@ -641,6 +650,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             parentRef: parent_ref,
             rootRef: root_ref,
             parentSessionID: parent_session_id.map { SessionID(rawValue: $0) },
+            spawnedBySessionID: spawned_by_session_id.map { SessionID(rawValue: $0) },
             model: model,
             effort: effort,
             lastSeq: UInt64(max(0, last_seq)),

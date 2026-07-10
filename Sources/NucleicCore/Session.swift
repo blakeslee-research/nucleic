@@ -66,6 +66,12 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// Set when `parentRef` is another session's branch — the parent session's id. Drives the
     /// dependency tree and cascade (LOCKING §5). nil when the parent is a project branch.
     public var parentSessionID: SessionID?
+    /// Set when this session was spawned as a *subagent* by another session's MCP `nucleic_subagent`
+    /// tool (Orchestra) — the value is the spawning (parent) session's id. Distinct from
+    /// `parentSessionID`, which also marks ordinary nested forks and is `nil` for nvrsion sessions:
+    /// this field means *only* "machine-spawned worker of session X". Drives hiding the worker from
+    /// the sidebar and listing it under its parent's Subagents panel. `nil` for a user-started chat.
+    public var spawnedBySessionID: SessionID?
     /// Model alias or full id passed via `--model` (nil = CLI default).
     public var model: String?
     /// Reasoning effort passed via `--effort` (low/medium/high/xhigh/max; nil = default).
@@ -177,6 +183,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         parentRef: String? = nil,
         rootRef: String? = nil,
         parentSessionID: SessionID? = nil,
+        spawnedBySessionID: SessionID? = nil,
         model: String? = nil,
         effort: String? = nil,
         lastSeq: UInt64 = 0,
@@ -219,6 +226,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.parentRef = parentRef
         self.rootRef = rootRef
         self.parentSessionID = parentSessionID
+        self.spawnedBySessionID = spawnedBySessionID
         self.model = model
         self.effort = effort
         self.lastSeq = lastSeq

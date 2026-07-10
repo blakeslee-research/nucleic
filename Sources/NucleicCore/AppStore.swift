@@ -121,6 +121,11 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// identically; the UI differentiates only by a globe. Remote summaries are built from the
     /// peer's mirrored `WireSessionSummary` (see `init(wire:hostID:)`).
     public var hostID: String?
+    /// Set when this session is a machine-spawned subagent (Orchestra's `nucleic_subagent` tool) —
+    /// the spawning parent session's id. Drives `isSubagent`: hidden from the sidebar, listed under
+    /// its parent's Subagents panel. `nil` for a user-started chat. Not carried on the wire, so a
+    /// remote summary always reads `nil` (see the Mesh caveat).
+    public var spawnedBySessionID: SessionID?
 
     public init(
         _ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil,
@@ -148,6 +153,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.movedTo = movedTo
         self.arrivedFromDeviceID = session.arrivedFromDeviceID
         self.hostID = nil
+        self.spawnedBySessionID = session.spawnedBySessionID
     }
 
     /// Build a summary for a session that lives on a peer Mac (mesh session sync), from the
@@ -184,6 +190,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.movedTo = wire.movedTo
         self.arrivedFromDeviceID = wire.arrivedFrom?.deviceID
         self.hostID = hostID
+        self.spawnedBySessionID = nil
     }
 
     /// List-row identity for the sidebar's per-project session rows. Origin-qualified because
@@ -211,6 +218,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         else { return nil }
         return questions.count
     }
+
+    /// Whether this chat is a machine-spawned subagent (Orchestra worker) — the marker the sidebar
+    /// filters on and the Subagents panel lists by. See `spawnedBySessionID`.
+    public var isSubagent: Bool { spawnedBySessionID != nil }
 
     /// Whether the user has selected orchestra (orchestration) mode for this chat — the *raw*
     /// per-session effort, not control-gated. This stays true for a stray "orchestra" effort on a
@@ -4640,7 +4651,8 @@ public final class AppStore: ConflictArbiter {
     /// message (newest first) so the chats you're actively talking to rise to the top.
     /// Chats that have never received a user message fall back to their creation time.
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
-        Self.sidebarOrder(summaries.filter { $0.projectID == projectID && !$0.archived })
+        Self.sidebarOrder(
+            summaries.filter { $0.projectID == projectID && !$0.archived && !$0.isSubagent })
     }
 
     /// The origin-aware variant the unified sidebar renders through (mesh session sync): a
@@ -4649,7 +4661,7 @@ public final class AppStore: ConflictArbiter {
     /// Macs holding the same id (a migrated app database) can't cross their session lists.
     /// Same shape, same comparator, either origin.
     public func summaries(for project: ProjectSummary) -> [SessionSummary] {
-        Self.sidebarOrder(sessionPool(of: project).filter { !$0.archived })
+        Self.sidebarOrder(sessionPool(of: project).filter { !$0.archived && !$0.isSubagent })
     }
 
     /// Favorites pinned on top, then newest user message (falling back to creation) first.
@@ -4689,14 +4701,14 @@ public final class AppStore: ConflictArbiter {
 
     public func archivedSummaries(for projectID: ProjectID) -> [SessionSummary] {
         summaries
-            .filter { $0.projectID == projectID && $0.archived }
+            .filter { $0.projectID == projectID && $0.archived && !$0.isSubagent }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     /// Origin-aware variant for the unified sidebar — see `summaries(for project:)`.
     public func archivedSummaries(for project: ProjectSummary) -> [SessionSummary] {
         sessionPool(of: project)
-            .filter { $0.archived }
+            .filter { $0.archived && !$0.isSubagent }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
@@ -4706,7 +4718,7 @@ public final class AppStore: ConflictArbiter {
     /// section, which shows the session title with its project name as subtext.
     public func recentSummaries(limit: Int = 8) -> [SessionSummary] {
         (summaries + remoteSummaries())
-            .filter { !$0.archived }
+            .filter { !$0.archived && !$0.isSubagent }
             .sorted { $0.updatedAt > $1.updatedAt }
             .prefix(limit)
             .map { $0 }
@@ -4737,7 +4749,17 @@ public final class AppStore: ConflictArbiter {
     /// reflects the true count of the day's chats rather than just the rows on screen.
     public func recentCount(within window: TimeInterval = 24 * 3600, now: Date = Date()) -> Int {
         (summaries + remoteSummaries())
-            .filter { !$0.archived && now.timeIntervalSince($0.updatedAt) < window }.count
+            .filter { !$0.archived && !$0.isSubagent && now.timeIntervalSince($0.updatedAt) < window }
+            .count
+    }
+
+    /// The subagents spawned by `sessionID` (Orchestra workers), oldest first — the list behind a
+    /// chat's Subagents panel. These are hidden from the sidebar (`isSubagent`) but stay in
+    /// `summaries`, so this reads straight off it and updates live as workers spawn and finish.
+    public func subagentSummaries(for sessionID: SessionID) -> [SessionSummary] {
+        summaries
+            .filter { $0.spawnedBySessionID == sessionID }
+            .sorted { $0.createdAt < $1.createdAt }
     }
 
     // MARK: - Session lifecycle
@@ -4775,7 +4797,8 @@ public final class AppStore: ConflictArbiter {
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
-        autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false
+        autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
+        spawnedBy: SessionID? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
@@ -4859,6 +4882,7 @@ public final class AppStore: ConflictArbiter {
             parentRef: nvrsionBranch ?? resolvedBase.value,
             rootRef: nvrsionBranch ?? parentSession?.rootRef ?? resolvedBase.value,
             parentSessionID: nvrsionBranch != nil ? nil : parentSession?.id,
+            spawnedBySessionID: spawnedBy,
             model: resolvedModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
@@ -4917,7 +4941,8 @@ public final class AppStore: ConflictArbiter {
             let id = try await createSession(
                 in: project, title: title, prompt: prompt,
                 model: workerModel, effort: OrchestrationMode.resolvedOrchestraEffort,
-                useWorktree: !project.nvrsionActive, auto: true, autoShip: false)
+                useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
+                spawnedBy: parent.id)
             guard let controller = controllers[id] else {
                 return .failed(
                     sessionID: id, title: title, model: workerModel,

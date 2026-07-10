@@ -26,6 +26,8 @@ struct PanelHost: View {
             TerminalPanel(workingDirectory: session?.worktreePath)
         case .vmMonitor:
             VMMonitorPanel(session: session)
+        case .subagents:
+            SubagentsPanel(session: session)
         }
     }
 

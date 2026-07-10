@@ -43,6 +43,19 @@ struct PaneledChatView: View {
             worktreeName
         case .editor:
             fileSelection.selected.map { ($0.path as NSString).lastPathComponent } ?? "No file open"
+        case .subagents:
+            subagentsSubtitle
+        }
+    }
+
+    /// The Subagents header's status line: a live count of the workers this chat has spawned.
+    private var subagentsSubtitle: String {
+        guard let id = session?.id else { return "No chat open" }
+        let count = store.subagentSummaries(for: id).count
+        switch count {
+        case 0: return "No subagents"
+        case 1: return "1 subagent"
+        default: return "\(count) subagents"
         }
     }
 
@@ -51,7 +64,7 @@ struct PaneledChatView: View {
     private func headerAccessory(for kind: PanelKind) -> AnyView {
         switch kind {
         case .editor: AnyView(EditorHeaderControls())
-        case .fileExplorer, .terminal, .vmMonitor: AnyView(EmptyView())
+        case .fileExplorer, .terminal, .vmMonitor, .subagents: AnyView(EmptyView())
         }
     }
 
