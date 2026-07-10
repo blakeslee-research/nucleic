@@ -52,10 +52,14 @@ struct OrchestrationModeTests {
         #expect(merged == environment + "\n\n" + OrchestrationMode.consentPrompt)
     }
 
-    @Test func consentMentionsStandingFanOut() {
-        // The contract that makes orchestra work: standing consent to fan out to subagents.
+    @Test func consentMentionsNucleicManagedFanOut() {
+        // The contract that makes orchestra work: standing consent to fan out through Nucleic.
         let consent = OrchestrationMode.consentPrompt.lowercased()
         #expect(consent.contains("standing consent"))
         #expect(consent.contains("subagent"))
+        #expect(consent.contains("nucleic_subagent"))
+        // Orchestra routes fan-out through Nucleic's managed workers, not the provider's native
+        // Task/Agent spawn — the consent must steer the model off those blocked tools.
+        #expect(consent.contains("do not use native task/agent"))
     }
 }
