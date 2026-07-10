@@ -67,8 +67,11 @@ public struct MacVMSpec: Sendable, Equatable {
     public let memoryGiB: Int
     /// Shared host directories surfaced to the guest over virtiofs (the repo/worktree).
     public let mounts: [Mount]
-    /// Default working directory for `exec` **inside the guest**. Typically the guest mount path of
-    /// the session's repo (`/Volumes/My Shared Files/<name>`); `nil` → the agent account's home.
+    /// Default working directory for `exec` **inside the guest**. Now the **re-created identical host
+    /// path** of the session's repo (see ``workdirPrefix(_:)`` and `MacVMEngine+HostPaths`), so exec runs
+    /// from the same absolute path as the host; callers wrap the command with a resilient `cd` that falls
+    /// back to the guest share path (`/Volumes/My Shared Files/<name>`), so this is advisory. `nil` → the
+    /// agent account's home.
     public let workdir: String?
     /// Extra environment exported into every `exec`'d command inside the guest.
     public let env: [String: String]
@@ -108,6 +111,27 @@ public struct MacVMSpec: Sendable, Equatable {
         self.computerUse = computerUse
     }
 
+    /// A resilient shell `cd` prefix for a guest exec: try each candidate working directory in order,
+    /// falling through to the next if it doesn't exist, and never failing (`|| true`). Used so an exec
+    /// runs from the **re-created identical host path** (`/Users/…/proj`) when available — the point of
+    /// the host-path re-creation system, so relative paths and `$PWD`-derived artifacts match the host —
+    /// but degrades to the guest share path (`/Volumes/My Shared Files/<name>` or `/mnt/nucleic/<name>`)
+    /// because that re-creation is best-effort. Each candidate is POSIX-quoted, so a share path with a
+    /// space (`/Volumes/My Shared Files/…`) is handled. Returns `""` for no candidates (no `cd` emitted).
+    public static func workdirPrefix(_ candidates: [String]) -> String {
+        let usable = candidates.filter { !$0.isEmpty }
+        guard !usable.isEmpty else { return "" }
+        let cds = usable.map { "cd \(shellQuote($0)) 2>/dev/null" }
+        return (cds + ["true"]).joined(separator: " || ") + "; "
+    }
+
+    /// POSIX single-quote a string for safe interpolation into a guest shell command. (A local copy of
+    /// ``MacVMEngine/shQuote(_:)``, which lives in the Apple-silicon-only engine and so can't be called
+    /// from the arch-neutral policy layer.)
+    static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     /// A copy of this spec under a different VM `name` — mirrors ``ContainerSpec/renamed(_:)`` so the
     /// policy layer can run a VM under a distinct physical clone name while keeping a stable key.
     public func renamed(_ newName: String) -> MacVMSpec {
@@ -137,7 +161,8 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
     /// The in-guest vsock agent never became reachable within the boot deadline (the control plane is
     /// vsock-only now — there is no network fallback).
     case agentUnavailable(String)
-    /// Too many macOS guests are already running (host-resource / configured ceiling).
+    /// The configured maximum number of VMs is already running (host-resource / configured ceiling),
+    /// so a new boot would exceed it. Carries the limit. Transient — retry once a VM frees up.
     case concurrencyLimit(Int)
     /// The golden base is exclusively in use (a build/provisioning pass or a Recovery session has it
     /// booted writable), so a new session clone can't be cut from it right now. Transient — retry.
@@ -158,7 +183,9 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
         case let .cloneFailed(msg): return "Failed to clone the base macOS VM: \(msg)"
         case let .startFailed(msg): return "Failed to start the macOS VM: \(msg)"
         case let .agentUnavailable(msg): return "The macOS guest agent never became reachable: \(msg)"
-        case let .concurrencyLimit(n): return "The macOS VM limit (\(n)) is already in use."
+        case let .concurrencyLimit(n):
+            return "The maximum number of VMs (\(n)) is already running. Stop one or wait for a "
+                + "running VM to free up before starting another."
         case let .baseBusy(why): return "The base macOS image is busy: \(why)"
         case let .appInstallFailed(msg): return "Failed to copy apps into the macOS VM: \(msg)"
         case let .kernelMissing(why): return "No Linux boot artifacts available: \(why)"

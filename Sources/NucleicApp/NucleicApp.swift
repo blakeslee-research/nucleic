@@ -123,6 +123,7 @@ struct NucleicApp: App {
             store.chatDockBounceHook = { DockBounce.shared.setPending($0) }
             store.defaultModel = ModelCatalog.storedDefaultModel
             store.defaultEffort = ModelCatalog.storedDefaultEffort
+            store.defaultSupervisorModel = ModelCatalog.storedDefaultSupervisorModel
             store.defaultOrchestraWorkerModel = ModelCatalog.storedDefaultOrchestraWorkerModel
             store.defaultAuto = ModelCatalog.storedDefaultAuto
             store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
@@ -165,7 +166,15 @@ struct NucleicApp: App {
             RootView()
                 .environment(store)
                 .environmentObject(updater)
-                .frame(minWidth: 900, minHeight: 560)
+                // Keep this floor low enough that the window can always satisfy its layout on a
+                // narrow or transiently low-res display (e.g. a macOS VM that presents a ~1024×768
+                // fallback framebuffer before negotiating its full mode). Above ~900 the split
+                // view can't fit sidebar + detail at their minimums, so it overlaps them and the
+                // composer's text wraps a character per line — the garbled render seen in VMs.
+                // Below this floor the existing responsive machinery (the sidebar collapses; the
+                // home dashboard stacks its cards past its 600pt threshold) reflows cleanly, so a
+                // squeezed window degrades gracefully instead of breaking.
+                .frame(minWidth: 720, minHeight: 480)
                 .task {
                     // Re-arm the sleep-blocking assertion if the user last left "Block sleep" on
                     // (Settings ▸ General ▸ Power). The assertion is in-memory only, so a relaunch

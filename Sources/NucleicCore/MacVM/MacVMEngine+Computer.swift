@@ -13,8 +13,9 @@ import Foundation
 /// <abs-path>`, and it needs Screen Recording + Accessibility TCC — which is why the surface/agent
 /// paths above are preferred (they avoid those permission prompts entirely).
 ///
-/// Coordinates: the VZ display is 1920×1200 @ 80 PPI (1×, non-Retina), so screenshot pixels map 1:1 to
-/// click coordinates — the agent targets exactly what it sees, no scaling.
+/// Coordinates: the VZ display renders 1920×1200 logical points (a 3840×2400 @ 2× Retina panel), and
+/// the surface normalizes captures to that space, so screenshot pixels map 1:1 to click coordinates —
+/// the agent targets exactly what it sees, no scaling.
 extension MacVMEngine {
     // Absolute paths: `launchctl asuser` provides no PATH.
     static let screencapturePath = "/usr/sbin/screencapture"

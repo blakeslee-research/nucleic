@@ -197,7 +197,8 @@ public actor SessionController {
             allowMacVMComputer: allowsMacVMComputer,
             allowLinuxVMExec: allowsLinuxVMExec, allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
-            defaultComputerUseVMType: MacVMSettings.defaultComputerUseVMType)
+            defaultComputerUseVMType: MacVMSettings.defaultComputerUseVMType,
+            maxConcurrentVMs: MacVMSettings.maxConcurrentVMs)
     }
 
     /// The effort actually sent to the backend. `orchestra` is a Nucleic-only orchestration
@@ -272,7 +273,8 @@ public actor SessionController {
         allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false,
         allowLinuxVMExec: Bool = false, allowLinuxVMComputer: Bool = false,
         allowAgentContainers: Bool = false,
-        defaultComputerUseVMType: ComputerUseVMType = .linux
+        defaultComputerUseVMType: ComputerUseVMType = .linux,
+        maxConcurrentVMs: Int = MacVMSettings.defaultMaxConcurrentVMs
     ) -> String {
         let base = """
             Build environment: you are running inside a Linux container sandbox, not on the macOS \
@@ -288,10 +290,12 @@ public actor SessionController {
             PREFER it over host_exec for Mac-only work — Xcode builds, `xcrun simctl` simulator runs, \
             running a built .app, codesign, or any true end-to-end test of a Mac/iOS build — because \
             each agent gets its own VM with its own Mac toolchain, so parallel Mac builds don't thrash \
-            the one shared host the way host_exec does. Your repo is shared into the VM at \
-            `/Volumes/My Shared Files/workspace`. Like host_exec, calling the tool IS how you request \
-            approval; pass a `reason` explaining why the task needs the macOS toolchain. The first \
-            call boots the VM (a minute or two); later calls reuse it.
+            the one shared host the way host_exec does. Your repo is available in the VM at its \
+            **original host path** (the same absolute path as on the host, so build artifacts that \
+            hardcode it resolve) and is also shared under `/Volumes/My Shared Files/workspace`; \
+            `mac_vm_exec` runs from the original host path by default. Like host_exec, calling the tool \
+            IS how you request approval; pass a `reason` explaining why the task needs the macOS \
+            toolchain. The first call boots the VM (a minute or two); later calls reuse it.
             """ : ""
         let computer = allowMacVMComputer ? "\n\n" + """
             You can also SEE and OPERATE the macOS VM's screen with the `mac_vm_computer` tool — use \
@@ -318,16 +322,23 @@ public actor SessionController {
             re-screenshot to confirm the state before continuing.
             """ : ""
         // macOS-VM lifecycle: exposed whenever the macOS VM is usable (exec or computer-use), so the
-        // agent can free resources or reset the VM it booted without ending the session.
+        // agent can free resources or reset the VM it booted without ending the session. VMs are a
+        // hard-capped resource (`maxConcurrentVMs`), so the guidance tells the agent to free its own
+        // VM the moment it's done rather than leaving it idle and blocking other agents.
         let macVMControl = (allowMacVMExec || allowMacVMComputer) ? "\n\n" + """
             You can manage that macOS VM's lifecycle with the `mac_vm_control` tool (one `op`): \
             `status` reports whether it's running / suspended / stopped; `stop` powers it off and \
             frees its RAM (the next VM command reboots it); `suspend`/`resume` freeze it in RAM and \
             thaw it (the next VM command auto-resumes too); `restart` reboots it in place to reclaim \
             RAM; `kill` deletes its disk clone so the next VM command boots a fresh one. These act \
-            only on your own disposable VM, so they need NO approval. You don't have to stop it at \
-            session end — it's torn down for you; reach for this only to free host resources or reset \
-            a wedged VM mid-session.
+            only on your own disposable VM, so they need NO approval. IMPORTANT — VMs are a scarce, \
+            hard-capped resource: at most \(maxConcurrentVMs) can run concurrently across ALL agents, \
+            so a VM you leave running idle blocks other agents (and your own later work) from booting \
+            one, and a fresh boot fails outright once the cap is hit. So the moment you're done with \
+            the Mac for this stretch of work, free the slot yourself: `suspend` it if you'll likely \
+            need it again soon (fast thaw, keeps state) or `stop` it if you're done for a while (frees \
+            RAM; a later command reboots it). Don't hold a VM you're not actively using. It's also \
+            torn down for you at session end, and `restart`/`kill` reset a wedged VM mid-session.
             """ : ""
         // Agent-created containers: the lightest isolation, cheaper than any VM. Introduced before the
         // Linux-VM block so the ladder reads container → Linux VM → macOS VM.
@@ -366,8 +377,11 @@ public actor SessionController {
         let linuxVMControl = (allowLinuxVMExec || allowLinuxVMComputer) ? "\n\n" + """
             You can manage that Linux VM's lifecycle with `linux_vm_control` — the sibling of \
             `mac_vm_control`, same ops (`status`, `stop`, `suspend`, `resume`, `restart`, `kill`) \
-            acting on your own disposable Linux VM, no approval needed. It's torn down for you at \
-            session end; use this only to free resources or reset it mid-session.
+            acting on your own disposable Linux VM, no approval needed. The same scarcity rule \
+            applies: at most \(maxConcurrentVMs) VMs run concurrently across all agents, so `suspend` \
+            it (if you'll need it again soon) or `stop` it (if you're done for a while) the moment \
+            you finish with it — don't leave it running idle and blocking other agents. It's torn \
+            down for you at session end; `restart`/`kill` reset it mid-session.
             """ : ""
         // The escalation ladder — a short policy that ties the rungs together, naming only the tools
         // actually exposed this run so it never points the agent at an unavailable tool.
@@ -1257,14 +1271,20 @@ public actor SessionController {
 
     /// Set the reasoning effort (low/medium/high/xhigh/max; nil = default) for the next turn.
     ///
-    /// Orchestra is a one-way latch: once orchestration mode is active for a chat (an orchestra
-    /// effort on a Control project — see `orchestraActive`), it can't be turned off. A request to
-    /// switch such a session to any non-orchestra level is ignored, so the standing fan-out consent
-    /// can't be silently dropped mid-chat. Switching *into* Orchestra, or between ordinary levels,
-    /// is unaffected. Enforced here — the one chokepoint both the local UI and the remote funnel
-    /// through — so neither surface can bypass it.
+    /// Orchestra is fixed at creation: it can't be flipped on *or* off mid-chat. Its supervisor
+    /// model is chosen when the chat is born (see `AppStore.createSession`), so a running chat can
+    /// neither adopt Orchestra late (the supervisor model can't be applied retroactively) nor drop
+    /// it (the standing fan-out consent can't be silently dropped). So a request that would change
+    /// the session's orchestra-ness is ignored; switching between ordinary levels is unaffected:
+    ///   • turning *off* — blocked only when Orchestra is actually active (an orchestra effort on a
+    ///     Control project, `orchestraActive`); a demoted off-control session can still leave it.
+    ///   • turning *on* — always blocked once the chat exists (only the composer selects Orchestra).
+    /// Enforced here — the one chokepoint both the local UI and the remote funnel through — so
+    /// neither surface can bypass it.
     public func setEffort(_ effort: String?) async {
-        guard !(orchestraActive && !OrchestrationMode.isOrchestra(effort)) else { return }
+        let turningOff = orchestraActive && !OrchestrationMode.isOrchestra(effort)
+        let turningOn = OrchestrationMode.isOrchestra(effort) && !OrchestrationMode.isOrchestra(session.effort)
+        guard !turningOff, !turningOn else { return }
         session.effort = effort
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)

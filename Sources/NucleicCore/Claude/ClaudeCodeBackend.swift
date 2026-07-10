@@ -1127,6 +1127,18 @@ public actor ClaudeCodeBackend: AgentBackend {
             nativeType: nil)
     }
 
+    /// Format an error thrown while booting/reusing a session VM into an agent-facing message. When the
+    /// boot was refused because the configured **maximum number of VMs is already running**
+    /// (``MacVMError/concurrencyLimit``), surface that error's own clear, VM-type-neutral text so the
+    /// agent is told the cap is reached (and to wait or free a VM) rather than reading it as an opaque
+    /// failure. Any other error keeps the `<kind> VM error:` prefix so its origin stays obvious.
+    private static func vmBootErrorMessage(_ error: Error, kind: String) -> String {
+        if case MacVMError.concurrencyLimit = error {
+            return String(describing: error)
+        }
+        return "\(kind) VM error: \(String(describing: error))"
+    }
+
     /// Gate + run a `mac_vm_exec` call: it boots or reuses **this session's own** isolated macOS VM and
     /// runs the command inside it over SSH. `hostWorktree` is shared into the VM so the build sees the
     /// repo (guest path `/Volumes/My Shared Files/workspace`). Because each session gets a distinct VM,
@@ -1183,7 +1195,14 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
         let vmName = MacVMManager.vmName(for: sid)
         let shareName = "workspace"
-        let guestWorkdir = "/Volumes/My Shared Files/\(shareName)"
+        let sharePath = "/Volumes/My Shared Files/\(shareName)"
+        // Run from the re-created **identical host path** (so build artifacts that hardcode it resolve),
+        // falling back to the share path since host-path re-creation is best-effort — see
+        // MacVMEngine+HostPaths. The command is wrapped with a resilient `cd`, so the spec/run `workdir`
+        // is left nil (remoteScript's strict `cd || exit 1` would abort if the identical path were
+        // absent). The identical path is what we advertise as the guest working directory.
+        let guestWorkdir = hostWorktree
+        let cdPrefix = MacVMSpec.workdirPrefix([guestWorkdir, sharePath])
         // Honor the user's configured per-session VM resources + SSH account (Settings ▸ Virtual
         // Machines), not the bare `MacVMSpec` defaults.
         let spec = MacVMSpec(
@@ -1221,10 +1240,10 @@ public actor ClaudeCodeBackend: AgentBackend {
                     icon: "play.fill")),
                 nativeType: nil)
             let result = try await manager.run(
-                name: name, command: call.command, workdir: guestWorkdir)
+                name: name, command: cdPrefix + call.command, workdir: nil)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
-            return .denied(message: "macOS VM error: \(String(describing: error))")
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
         }
     }
 
@@ -1249,7 +1268,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
-            workdir: "/Volumes/My Shared Files/\(shareName)",
+            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         do {
@@ -1268,7 +1287,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 durationMs: call.durationMs)
             return .ok(text: summary, imageBase64: image)
         } catch {
-            return .denied(message: "macOS VM error: \(String(describing: error))")
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
         }
     }
 
@@ -1310,7 +1329,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
-            workdir: "/Volumes/My Shared Files/\(shareName)",
+            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         let runningName: String
@@ -1324,7 +1343,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             activeMacVMName = name
             announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
         } catch {
-            return .denied(message: "macOS VM error: \(String(describing: error))")
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
         }
         defer { Task { await manager.finished(name: runningName) } }
 
@@ -1420,7 +1439,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         // guest/linux-base/bootstrap/init), so mount the session share on demand and run from it.
         // `nucleicshare` is the fixed virtiofs tag both sides agree on (MacVMEngine+LinuxConfig).
         let guestMountRoot = "/mnt/nucleic"
-        let guestWorkdir = "\(guestMountRoot)/\(shareName)"
+        let sharePath = "\(guestMountRoot)/\(shareName)"
+        // Run from the re-created **identical host path** — host-path re-creation bind-mounts the share
+        // there at boot (see MacVMEngine+HostPaths), so artifacts that hardcode it resolve — falling
+        // back to the share path then the mount root, since that re-creation is best-effort.
+        let guestWorkdir = hostWorktree
         let spec = MacVMSpec(
             name: vmName,
             os: .linux,
@@ -1455,12 +1478,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                 "mkdir -p \(guestMountRoot); mountpoint -q \(guestMountRoot) 2>/dev/null || "
                 + "mount -t virtiofs nucleicshare \(guestMountRoot) 2>/dev/null || true; "
             let wrapped = mountPrep
-                + "cd \(guestWorkdir) 2>/dev/null || cd \(guestMountRoot) 2>/dev/null || true; "
+                + MacVMSpec.workdirPrefix([guestWorkdir, sharePath, guestMountRoot])
                 + call.command
             let result = try await manager.run(name: name, command: wrapped, workdir: nil)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
-            return .denied(message: "Linux VM error: \(String(describing: error))")
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "Linux"))
         }
     }
 
@@ -1484,7 +1507,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
-            workdir: "/mnt/nucleic/\(shareName)",
+            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
         do {
@@ -1503,7 +1526,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 durationMs: call.durationMs)
             return .ok(text: summary, imageBase64: image)
         } catch {
-            return .denied(message: "Linux VM error: \(String(describing: error))")
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "Linux"))
         }
     }
 

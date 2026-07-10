@@ -15,8 +15,9 @@ import Virtualization
 /// on the main actor, as `VZVirtualMachineView` requires.
 @MainActor
 final class MacVMComputerSurface: MacVMSurfaceHost {
-    /// Guest framebuffer size (matches `MacVMEngine.makeGraphics` — 1920×1200 @ 1×). Screenshots are
-    /// normalized to this so image pixels == input coordinates == guest pixels, all 1:1.
+    /// Guest logical display size in points (matches `MacVMEngine.makeGraphics` — a 3840×2400 @ 2×
+    /// Retina panel that renders "looks like 1920×1200"). Screenshots are normalized to this so
+    /// image pixels == input coordinates == guest points, all 1:1 regardless of the panel's density.
     static let fbWidth = 1920
     static let fbHeight = 1200
 
