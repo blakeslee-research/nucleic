@@ -10,6 +10,7 @@ private func makeController(
     worktreeManager: (any WorktreeManaging)? = nil,
     project: Project? = nil,
     worktree: Worktree? = nil,
+    effort: String? = nil,
     conversational: Bool = false
 ) throws -> (controller: SessionController, transcriptURL: URL, cleanup: @Sendable () -> Void) {
     let dir = (NSTemporaryDirectory() as NSString)
@@ -24,7 +25,7 @@ private func makeController(
         id: sessionID, projectID: project?.id ?? .generate(), backend: .claudeCode,
         title: "test session", status: .idle,
         worktreePath: worktree?.path, branch: worktree?.branch, baseSHA: worktree?.baseSHA,
-        transcriptPath: url.path, createdAt: fixedNow, updatedAt: fixedNow)
+        effort: effort, transcriptPath: url.path, createdAt: fixedNow, updatedAt: fixedNow)
     let controller = SessionController(
         session: session, backend: backend, transcript: writer,
         worktreeManager: worktreeManager, project: project, worktree: worktree,
@@ -106,9 +107,11 @@ struct SessionControllerTests {
             -> (effort: String?, prompt: String?, orchestraActive: Bool)
         {
             let backend = ScriptedBackend { e, _ in simpleTurn(e) }
-            let (controller, _, cleanup) = try makeController(backend: backend, project: project)
+            // Orchestra is a start-of-chat-only mode, so the session is born with the sentinel
+            // (as `AppStore.createSession` does) rather than switched into it via `setEffort`.
+            let (controller, _, cleanup) = try makeController(
+                backend: backend, project: project, effort: OrchestrationMode.effortSentinel)
             defer { cleanup() }
-            await controller.setEffort(OrchestrationMode.effortSentinel)
             await controller.start(prompt: AgentInput(text: "hi"))
             await controller.join()
             return (backend.lastRun?.effort, backend.lastRun?.appendSystemPrompt,
@@ -164,16 +167,19 @@ struct SessionControllerTests {
         #expect(offTrunk?.contains("uses nvrsion") != true)
     }
 
-    @Test func orchestraIsAOneWayLatchOnceActive() async throws {
-        // On a Control project, Orchestra is active once selected — and can't be turned off.
+    @Test func orchestraIsFixedAtCreation() async throws {
+        // Orchestra is decided when the chat is born and can't be flipped in either direction
+        // mid-chat: the supervisor model is chosen at creation, so a running chat can neither
+        // adopt Orchestra late nor drop the standing fan-out consent.
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
-        let (controller, _, cleanup) = try makeController(backend: backend, project: controlledProject())
+
+        // Born with Orchestra on a Control project → every attempt to leave is ignored —
+        // a named level, and clearing to default.
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, project: controlledProject(),
+            effort: OrchestrationMode.effortSentinel)
         defer { cleanup() }
-
-        await controller.setEffort(OrchestrationMode.effortSentinel)
         #expect(await controller.snapshot.session.effort == OrchestrationMode.effortSentinel)
-
-        // Every attempt to leave Orchestra is ignored — a named level, and clearing to default.
         for attempt in ["high", "max", "low"] {
             await controller.setEffort(attempt)
             #expect(await controller.snapshot.session.effort == OrchestrationMode.effortSentinel)
@@ -184,12 +190,20 @@ struct SessionControllerTests {
         // Re-selecting Orchestra is fine (idempotent); the legacy token normalizes to the current one.
         await controller.setEffort(OrchestrationMode.legacyEffortSentinel)
         #expect(OrchestrationMode.isOrchestra(await controller.snapshot.session.effort))
+
+        // Born without Orchestra → can't adopt it mid-chat, even on a Control project; the
+        // rejected request doesn't clobber the ordinary level either.
+        let (lateCtl, _, cleanLate) = try makeController(
+            backend: backend, project: controlledProject(), effort: "high")
+        defer { cleanLate() }
+        await lateCtl.setEffort(OrchestrationMode.effortSentinel)
+        #expect(await lateCtl.snapshot.session.effort == "high")
     }
 
     @Test func ordinaryEffortStaysFreelyChangeable() async throws {
-        // The latch is Orchestra-only: ordinary levels switch in both directions as before, and a
-        // stray Orchestra selection on a non-Control project (where it never took effect) isn't
-        // latched either.
+        // The creation-time freeze is Orchestra-only: ordinary levels switch in both directions
+        // as before, and a session born with a stray Orchestra effort on a non-Control project
+        // (where it never took effect — e.g. the project left control) isn't latched either.
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
 
         let (onCtl, _, cleanCtl) = try makeController(backend: backend, project: controlledProject())
@@ -198,9 +212,10 @@ struct SessionControllerTests {
         await onCtl.setEffort("low")
         #expect(await onCtl.snapshot.session.effort == "low")
 
-        let (offCtl, _, cleanOff) = try makeController(backend: backend, project: uncontrolledProject())
+        let (offCtl, _, cleanOff) = try makeController(
+            backend: backend, project: uncontrolledProject(),
+            effort: OrchestrationMode.effortSentinel)
         defer { cleanOff() }
-        await offCtl.setEffort(OrchestrationMode.effortSentinel)
         await offCtl.setEffort("high")  // not active here, so not latched
         #expect(await offCtl.snapshot.session.effort == "high")
     }
