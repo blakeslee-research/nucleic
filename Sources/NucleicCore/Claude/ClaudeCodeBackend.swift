@@ -1228,7 +1228,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     icon: "play.fill")),
                 nativeType: nil)
             let result = try await manager.run(
-                name: name, command: call.command, workdir: guestWorkdir)
+                name: name, command: cdPrefix + call.command, workdir: nil)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: "macOS VM error: \(String(describing: error))")
