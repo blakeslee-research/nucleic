@@ -15,6 +15,7 @@ import { authedPool, enrollChallenge, enrollComplete, POOL_AUTH_TTL, sha256Hex }
 import { INSTANCE_TTL, mintClaims, signToken, verifyToken } from "./runnerToken.ts";
 import { RunnerPoolCore, type ContainerDriver, type PoolStateLike } from "./pool.ts";
 import { buildContainerEnv, RunnerContainer } from "./container.ts";
+import { handleWakeHook, registerRoomMapping } from "./wake.ts";
 
 export { RunnerContainer };
 
@@ -90,6 +91,19 @@ export default {
       return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
     }
 
+    // --- Relay presence → wake hook (docs/ANTIMATTER_RUNNER.md §3, item 3e) ---
+    // The relay's Room DO calls this when a client connects to a room with no host present;
+    // the room→pool mapping below is registered by host heartbeats (wake.ts).
+    if (request.method === "POST" && pathname === "/v1/hook/wake") {
+      return handleWakeHook({
+        kv: env.NUCLEIC_RUNNER_TOKENS,
+        secret: env.RUNNER_WAKE_SECRET,
+        token: bearer(request),
+        body: await readJson(request),
+        forward: (poolId) => forwardToPool(env, poolId, "/wake", { method: "POST", auth: "pool" }),
+      });
+    }
+
     // --- Instance-token routes (containers phoning home) ---
     if (
       request.method === "POST" &&
@@ -106,11 +120,24 @@ export default {
       if (await env.NUCLEIC_RUNNER_TOKENS.get(`revoked:${verdict.claims.poolId}`)) {
         return new Response("unauthorized: revoked", { status: 401 });
       }
+      const bodyText = await request.text();
+      if (pathname === "/v1/pool/heartbeat") {
+        // A host heartbeat carries the runner's relay roomId — refresh the room→pool record
+        // the wake hook resolves. Tolerant of a missing/malformed body (older nucleicd).
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          parsed = JSON.parse(bodyText) as Record<string, unknown>;
+        } catch {
+          parsed = null;
+        }
+        await registerRoomMapping(
+          env.NUCLEIC_RUNNER_TOKENS, verdict.claims.poolId, verdict.claims.instanceId, parsed);
+      }
       const subPath = pathname.replace("/v1/pool", "");
       return forwardToPool(env, verdict.claims.poolId, subPath, {
         method: "POST",
         auth: `instance:${verdict.claims.instanceId}`,
-        body: await request.text(),
+        body: bodyText,
       });
     }
 

@@ -33,6 +33,10 @@ import FoundationNetworking
 ///   NUCLEIC_RUNNER_POOL_ID         owning pool
 ///   NUCLEIC_RUNNER_EPOCH           fencing epoch stamped at boot (heartbeats carry it; a 409
 ///                                  means this instance is a zombie and must exit)
+///   NUCLEIC_RUNNER_CONTROL_PORT    loopback control endpoint port (default 9200). The endpoint
+///                                  (GET /pairing one-shot + GET /health) starts automatically
+///                                  in pool/container mode; setting this env starts it on a
+///                                  bare self-hosted runner too
 ///
 /// Flags: `--print-pairing` mints a one-time join code on stdout after the sync server is up —
 /// the provisioning channel for a self-hosted runner (the container path serves the same
@@ -117,6 +121,26 @@ struct Nucleicd {
             }
         }
 
+        // Loopback control endpoint (ANTIMATTER_RUNNER §0.2 item 3d): GET /pairing serves the
+        // one-shot provisioning payload the pool's `GET /v1/pool/pairing` proxy expects (the
+        // container path's `--print-pairing`); GET /health is local liveness. On automatically
+        // in pool/container mode; a self-hosted runner opts in with NUCLEIC_RUNNER_CONTROL_PORT.
+        var controlEndpoint: ControlEndpoint?
+        if env["NUCLEIC_RUNNER_CONTROL_URL"] != nil || env["NUCLEIC_RUNNER_CONTROL_PORT"] != nil {
+            let port = env["NUCLEIC_RUNNER_CONTROL_PORT"].flatMap(UInt16.init) ?? 9200
+            let endpoint = ControlEndpoint(port: port) { [weak store] in
+                await store?.mintPairingCode()
+            }
+            do {
+                try endpoint.start()
+                controlEndpoint = endpoint
+                log("control endpoint on 127.0.0.1:\(port)")
+            } catch {
+                // Non-fatal: the runner still serves the mesh; only proxied provisioning is lost.
+                log("warning: control endpoint failed to start: \(error)")
+            }
+        }
+
         // Pool integration (container mode): heartbeat liveness + session counts so the pool's
         // load balancer can place work, carrying the fencing epoch — a 409 means a newer boot
         // of this slot exists and this process must exit, never write.
@@ -125,7 +149,10 @@ struct Nucleicd {
             Task { [weak store] in
                 while !Task.isCancelled {
                     let sessions = await store?.sessionSummaries().count ?? 0
-                    switch await client.heartbeat(sessions: sessions) {
+                    // The host's relay roomId rides every heartbeat so the pool can register the
+                    // room → pool mapping the relay's presence→wake hook resolves (§0.2 item 3e).
+                    let roomID = store?.syncHostID
+                    switch await client.heartbeat(sessions: sessions, roomID: roomID) {
                     case .ok: break
                     case .fenced:
                         log("fenced by the pool (stale epoch) — exiting")
@@ -152,6 +179,7 @@ struct Nucleicd {
 
         log("shutting down")
         heartbeats?.cancel()
+        controlEndpoint?.stop()
         await store.stopSyncServer()
         exit(0)
     }
@@ -280,14 +308,16 @@ private struct RunnerControlClient: Sendable {
         case unreachable(String)
     }
 
-    func heartbeat(sessions: Int) async -> Outcome {
+    func heartbeat(sessions: Int, roomID: String? = nil) async -> Outcome {
         var request = URLRequest(url: baseURL.appendingPathComponent("v1/pool/heartbeat"))
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "epoch": epoch, "sessions": sessions,
-        ])
+        var body: [String: Any] = ["epoch": epoch, "sessions": sessions]
+        // The relay roomId (= this host's HostID) — the Worker registers room→pool from it so
+        // relay presence can wake this pool after the container sleeps (§0.2 item 3e).
+        if let roomID { body["roomId"] = roomID }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
             let (_, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else { return .unreachable("no response") }
