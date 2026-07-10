@@ -197,7 +197,8 @@ public actor SessionController {
             allowMacVMComputer: allowsMacVMComputer,
             allowLinuxVMExec: allowsLinuxVMExec, allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
-            defaultComputerUseVMType: MacVMSettings.defaultComputerUseVMType)
+            defaultComputerUseVMType: MacVMSettings.defaultComputerUseVMType,
+            maxConcurrentVMs: MacVMSettings.maxConcurrentVMs)
     }
 
     /// The effort actually sent to the backend. `orchestra` is a Nucleic-only orchestration
