@@ -1344,6 +1344,26 @@ public final class AppStore: ConflictArbiter {
             summaries.removeAll { gone.contains($0.id) }
         }
 
+        // Orchestra orphan sweep: a worker whose supervisor no longer exists — deleted before
+        // deletion cascaded to workers, or through a path that bypassed the cascade — is
+        // unreachable from every surface (`isSubagent` hides it from the sidebar, and the
+        // Subagents panel that listed it died with the supervisor), yet it still costs a
+        // reconstructed controller + transcript read here every launch, counts toward
+        // active-chat rollups, and holds a worktree. Finish the interrupted cascade: delete it
+        // (recursively taking any workers of its own). Scoped to sessions we just built a
+        // controller for, so the delete reclaims the worktree and branch; a supervisor moved to
+        // another Mac still has a tombstone row here, so its workers are correctly spared.
+        let knownIDs = Set(allSessions.map(\.id))
+        let orphanedWorkerIDs = allSessions
+            .filter { session in
+                guard let supervisorID = session.spawnedBySessionID else { return false }
+                return !knownIDs.contains(supervisorID) && controllers[session.id] != nil
+            }
+            .map(\.id)
+        for orphanID in orphanedWorkerIDs {
+            await deleteSession(orphanID)
+        }
+
         // Clean up any sandbox containers orphaned by a previous run/crash.
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
         // Same on-disk GC for macOS-VM clones (daemonless — no live guest survives the process).
@@ -5004,7 +5024,7 @@ public final class AppStore: ConflictArbiter {
     /// Concurrency: the supervisor may issue several `nucleic_subagent` calls in one turn; each runs
     /// here on its own task and blocks on `controller.join()`, so the workers execute in parallel,
     /// bounded by `defaultOrchestraMaxConcurrentWorkers` — excess calls park in `acquireOrchestraWorkerSlot`.
-    private func spawnOrchestraSubagent(
+    func spawnOrchestraSubagent(
         _ request: OrchestraSubagentRequest, parent: Session, project: Project
     ) async -> OrchestraSubagentResult {
         let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5030,6 +5050,13 @@ public final class AppStore: ConflictArbiter {
             await controller.join()
             let snapshot = await controller.snapshot
             let events = await controller.transcriptSoFar()
+            // The worker's product is the final reply handed back below — nothing ever resumes
+            // this session (each `nucleic_subagent` call spawns a fresh one), so archive it now,
+            // success or failure: a finished worker otherwise rests at `.awaitingInput` and
+            // counts as an active chat forever, holding its sandbox container with it. Spared
+            // only when it's the chat the user has open (peeking mid-run via the Subagents
+            // panel, which lists archived workers all the same).
+            if id != openSessionID { await setSessionArchived(id, true) }
             let lastError = events.reversed().compactMap { event -> AgentError? in
                 if case .error(let error) = event.kind { return error }
                 return nil
@@ -5374,6 +5401,16 @@ public final class AppStore: ConflictArbiter {
                 reportVMCleanupFailure(vmName)
             }
             await reapSharedControlContainerIfUnused()
+            // Orchestra cascade: putting a supervisor away puts its (still-active) workers away
+            // too — they're reachable only through its Subagents panel, so left active they'd
+            // keep counting toward active-chat rollups and holding containers. Recursive for a
+            // worker that itself supervised. Deliberately not mirrored on unarchive: workers
+            // are one-shot and done; restoring the supervisor shouldn't resurrect their
+            // containers (the Subagents panel lists archived workers regardless).
+            let workerIDs = summaries.filter { $0.spawnedBySessionID == id && !$0.archived }.map(\.id)
+            for workerID in workerIDs {
+                await setSessionArchived(workerID, true)
+            }
         } else {
             // Unarchiving: if the cleanup sweep reclaimed this chat's worktree while it was
             // archived, re-create it from the preserved branch so the chat is workable again.
@@ -5434,6 +5471,14 @@ public final class AppStore: ConflictArbiter {
         if (try? await database.activeTransfer(sessionID: id)) != nil {
             lastError = "This session is being moved to another Mac — try again once that finishes."
             return
+        }
+        // Orchestra cascade: a supervisor's workers are reachable only through its Subagents
+        // panel (the sidebar hides them — `isSubagent`), so they'd be stranded invisible if the
+        // supervisor went away alone. Delete them with it, recursively covering a worker that
+        // itself supervised. Ids are snapshotted first because each delete mutates `summaries`.
+        let workerIDs = summaries.filter { $0.spawnedBySessionID == id }.map(\.id)
+        for workerID in workerIDs {
+            await deleteSession(workerID)
         }
         await cascadeChildren(of: id)  // re-target nested children before this parent goes away
         if let controller = controllers[id] {
