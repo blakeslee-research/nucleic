@@ -72,6 +72,10 @@ public actor ClaudeCodeBackend: AgentBackend {
     ///   if they step away. The CLI's default would abandon the suspended call and let the model
     ///   proceed *without* an answer (observed as questions/approvals "timing out"), so this stays
     ///   pinned to Node's max delay (~24.8 days, the largest `setTimeout` accepts before it wraps).
+    ///   The unbounded per-call wait does NOT strand server-side work when the run dies first:
+    ///   `teardownRun()`'s token unregister (and any connection close) cancels the approval
+    ///   server's in-flight handler tasks — most importantly parked/running `nucleic_subagent`
+    ///   spawns, which would otherwise hold Orchestra worker slots for a dead supervisor.
     ///
     /// * `MCP_TIMEOUT` — the initial server *connection/handshake*, which involves no human. Pinning
     ///   it as high as the tool timeout meant an unreachable approval server would wedge startup for
