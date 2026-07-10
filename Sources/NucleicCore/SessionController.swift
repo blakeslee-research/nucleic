@@ -321,16 +321,23 @@ public actor SessionController {
             re-screenshot to confirm the state before continuing.
             """ : ""
         // macOS-VM lifecycle: exposed whenever the macOS VM is usable (exec or computer-use), so the
-        // agent can free resources or reset the VM it booted without ending the session.
+        // agent can free resources or reset the VM it booted without ending the session. VMs are a
+        // hard-capped resource (`maxConcurrentVMs`), so the guidance tells the agent to free its own
+        // VM the moment it's done rather than leaving it idle and blocking other agents.
         let macVMControl = (allowMacVMExec || allowMacVMComputer) ? "\n\n" + """
             You can manage that macOS VM's lifecycle with the `mac_vm_control` tool (one `op`): \
             `status` reports whether it's running / suspended / stopped; `stop` powers it off and \
             frees its RAM (the next VM command reboots it); `suspend`/`resume` freeze it in RAM and \
             thaw it (the next VM command auto-resumes too); `restart` reboots it in place to reclaim \
             RAM; `kill` deletes its disk clone so the next VM command boots a fresh one. These act \
-            only on your own disposable VM, so they need NO approval. You don't have to stop it at \
-            session end — it's torn down for you; reach for this only to free host resources or reset \
-            a wedged VM mid-session.
+            only on your own disposable VM, so they need NO approval. IMPORTANT — VMs are a scarce, \
+            hard-capped resource: at most \(maxConcurrentVMs) can run concurrently across ALL agents, \
+            so a VM you leave running idle blocks other agents (and your own later work) from booting \
+            one, and a fresh boot fails outright once the cap is hit. So the moment you're done with \
+            the Mac for this stretch of work, free the slot yourself: `suspend` it if you'll likely \
+            need it again soon (fast thaw, keeps state) or `stop` it if you're done for a while (frees \
+            RAM; a later command reboots it). Don't hold a VM you're not actively using. It's also \
+            torn down for you at session end, and `restart`/`kill` reset a wedged VM mid-session.
             """ : ""
         // Agent-created containers: the lightest isolation, cheaper than any VM. Introduced before the
         // Linux-VM block so the ladder reads container → Linux VM → macOS VM.
