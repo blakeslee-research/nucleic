@@ -54,6 +54,21 @@ public actor MacVMManager {
     private var idleTimeouts: [String: TimeInterval] = [:]
     private var idleTimers: [String: Task<Void, Never>] = [:]
 
+    // Fine-grained activity, by VM name, that lets the live monitor tell *headless* work from
+    // *screen-driving* work — the two `mac_vm_exec`/`mac_vm_computer` (and Linux siblings) paths.
+    // `mac_vm_exec` runs a command over SSH: the guest is busy but its screen doesn't change, so an
+    // onlooker sees a frozen desktop that reads as a hang. `mac_vm_computer` moves the cursor/types, so
+    // the screen visibly changes and needs no such hint. `isWorkingInBackground(name:)` combines these
+    // to drive the monitor's "Working in the background…" overlay.
+    private var execInFlight: [String: Int] = [:]        // concurrent `run` (exec) calls, by VM name
+    private var computerInFlight: [String: Int] = [:]    // concurrent computer-use actions, by VM name
+    private var lastExecActiveAt: [String: Date] = [:]   // when a `run` last started/ended, by VM name
+
+    /// How long the "working in the background" signal lingers past the last `mac_vm_exec` command, so
+    /// the brief gap between back-to-back commands (while the agent thinks) doesn't flicker the overlay
+    /// off and on. Comfortably longer than the monitor's ~1.2 s poll so a single missed poll can't drop it.
+    private static let backgroundExecLinger: TimeInterval = 2.5
+
     public init(engine: MacVMEngine = MacVMEngine()) {
         self.engine = engine
     }
@@ -107,7 +122,15 @@ public actor MacVMManager {
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:]
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
-        try await engine.run(name: name, command: command, workdir: workdir, env: env)
+        // Track this as headless (screen-idle) work for the monitor's background overlay: mark it busy
+        // for the whole command and stamp the end time so the overlay lingers briefly after it returns.
+        execInFlight[name, default: 0] += 1
+        lastExecActiveAt[name] = Date()
+        defer {
+            execInFlight[name] = max(0, (execInFlight[name] ?? 0) - 1)
+            lastExecActiveAt[name] = Date()
+        }
+        return try await engine.run(name: name, command: command, workdir: workdir, env: env)
     }
 
     /// Perform one computer-use action (screenshot / click / type / ax_dump / ax_press / …) in the
@@ -119,7 +142,11 @@ public actor MacVMManager {
         ref: String? = nil, value: String? = nil,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
-        try await engine.performComputerAction(
+        // A computer-use action drives the screen directly, so suppress the background overlay while one
+        // is in flight — the user is watching the guest change, not waiting on invisible work.
+        computerInFlight[name, default: 0] += 1
+        defer { computerInFlight[name] = max(0, (computerInFlight[name] ?? 0) - 1) }
+        return try await engine.performComputerAction(
             name: name, action: action, x: x, y: y, text: text, ref: ref, value: value,
             scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
     }
@@ -253,6 +280,19 @@ public actor MacVMManager {
     /// quick reuse before calling ``ensureRunning(_:)``, e.g. to narrate the wait into the transcript.
     public func isRunning(name: String) async -> Bool {
         await engine.isRunning(name)
+    }
+
+    /// Whether the named VM is doing headless `mac_vm_exec` work right now (a command over SSH) with no
+    /// computer-use action in flight — i.e. the guest is busy but its screen isn't changing. The live
+    /// monitor uses this to lay a translucent "Working in the background…" overlay over the frozen-looking
+    /// frame so an idle screen doesn't read as a hang. A computer-use action in flight suppresses it (the
+    /// screen is visibly changing), and the signal lingers briefly past the last command so back-to-back
+    /// commands don't flicker it. No lifecycle effect.
+    public func isWorkingInBackground(name: String) -> Bool {
+        guard (computerInFlight[name] ?? 0) == 0 else { return false }
+        if (execInFlight[name] ?? 0) > 0 { return true }
+        guard let last = lastExecActiveAt[name] else { return false }
+        return Date().timeIntervalSince(last) < Self.backgroundExecLinger
     }
 
     /// The macOS VMs currently running this process, for the settings panel.
