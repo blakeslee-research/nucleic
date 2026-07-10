@@ -192,7 +192,7 @@ enum ModelCatalog {
     /// "auto" (its only reasoning mode). Consulted by `resolvedDefault` when the stored default's
     /// backend isn't connected — so the default is never a model on a provider the user lacks.
     static let providerDefaults: [(backend: BackendID, model: String, effort: String)] = [
-        (.claudeCode, "claude-fable-5", "high"),
+        (.claudeCode, "claude-opus-4-8[1m]", "high"),
         (.codex, "gpt-5.5", "medium"),
         (.grok, "grok-build", "auto"),
     ]
