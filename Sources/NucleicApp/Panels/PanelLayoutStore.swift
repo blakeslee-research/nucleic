@@ -118,6 +118,33 @@ final class PanelLayoutStore {
         add(.vmMonitor, to: .right)
     }
 
+    /// Instance id of the VM Monitor this store opened for the "Automatically open VM monitors" setting,
+    /// so ``autoCloseVMMonitor()`` can retract exactly that panel without disturbing a monitor the user
+    /// docked by hand. `nil` when no auto-opened monitor is live.
+    private var autoVMMonitorID: UUID?
+
+    /// Ensure a VM Monitor is visible in the right column for the auto-open-monitors setting. If any
+    /// monitor is already placed — auto-opened earlier or added by the user — nothing changes (it
+    /// re-roots onto the open chat's VM on its own). Otherwise a fresh one is docked in the right column
+    /// and remembered as auto-opened.
+    func autoRevealVMMonitor() {
+        let hasMonitor = PanelSlot.allCases.contains {
+            working.instances(in: $0).contains { $0.kind == .vmMonitor }
+        }
+        guard !hasMonitor else { return }
+        let instance = PanelInstance(kind: .vmMonitor)
+        modify(.right) { $0.append(instance) }
+        autoVMMonitorID = instance.id
+    }
+
+    /// Retract the monitor this store auto-opened (see ``autoRevealVMMonitor()``). A monitor the user
+    /// placed or moved is left untouched — only the tracked auto-opened instance is removed.
+    func autoCloseVMMonitor() {
+        guard let id = autoVMMonitorID else { return }
+        remove(id)
+        autoVMMonitorID = nil
+    }
+
     func remove(_ instanceID: UUID) {
         for slot in PanelSlot.allCases {
             modify(slot) { $0.removeAll { $0.id == instanceID } }

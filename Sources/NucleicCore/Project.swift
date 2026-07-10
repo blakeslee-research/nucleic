@@ -591,12 +591,11 @@ public enum MacVMSettings {
     /// virtual IO, which needs neither the agent nor those grants. Only meaningful while the service is on.
     public static let axAgentEnabledKey = "nucleic.macvm.axAgentEnabled"
 
-    /// Advanced/diagnostic: when on, the guest-screen **monitor** is opened automatically for every
-    /// per-session macOS VM the instant it boots — no matter what launched it (`mac_vm_exec`,
-    /// `mac_vm_computer`, or provisioning). Normally the monitor is opened on demand (the Control
-    /// panel's "Observe"); this forces it always-on, which is handy for Nucleic developers or anyone
-    /// diagnosing a VM that won't behave. OFF by default. Only meaningful while the service is on.
-    public static let alwaysOpenGuestDisplayKey = "nucleic.macvm.alwaysOpenGuestDisplay"
+    /// When on, the in-chat **VM Monitor** panel is opened automatically in the right column whenever
+    /// the open chat has a VM running, and retracted again the moment the user switches to a chat that
+    /// has no VM — so the guest screen follows the conversation without manually adding the panel.
+    /// OFF by default. Only meaningful while a guest service (macOS or Linux) is on.
+    public static let autoOpenVMMonitorsKey = "nucleic.macvm.autoOpenVMMonitors"
 
     /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
     /// and present, the engine clones it directly and skips the install+provision path entirely. Empty
@@ -666,10 +665,11 @@ public enum MacVMSettings {
         computerUseByDefault && defaults.bool(forKey: axAgentEnabledKey)
     }
 
-    /// Whether the guest-screen monitor should auto-open for every session VM as it boots (see
-    /// ``alwaysOpenGuestDisplayKey``). Only meaningful while the service is on.
-    public static var alwaysOpenGuestDisplay: Bool {
-        serviceEnabled && defaults.bool(forKey: alwaysOpenGuestDisplayKey)
+    /// Whether the in-chat VM Monitor should follow the open chat — auto-opening in the right column
+    /// while that chat has a VM up and closing when it doesn't (see ``autoOpenVMMonitorsKey``). Only
+    /// meaningful while a guest service (macOS or Linux) is on.
+    public static var autoOpenVMMonitors: Bool {
+        (serviceEnabled || linuxServiceEnabled) && defaults.bool(forKey: autoOpenVMMonitorsKey)
     }
 
     /// Configured prebuilt-base path, or `nil`/empty when unset.
