@@ -158,7 +158,8 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
     /// The in-guest vsock agent never became reachable within the boot deadline (the control plane is
     /// vsock-only now — there is no network fallback).
     case agentUnavailable(String)
-    /// Too many macOS guests are already running (host-resource / configured ceiling).
+    /// The configured maximum number of VMs is already running (host-resource / configured ceiling),
+    /// so a new boot would exceed it. Carries the limit. Transient — retry once a VM frees up.
     case concurrencyLimit(Int)
     /// The golden base is exclusively in use (a build/provisioning pass or a Recovery session has it
     /// booted writable), so a new session clone can't be cut from it right now. Transient — retry.
