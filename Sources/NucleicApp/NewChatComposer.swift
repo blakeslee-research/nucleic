@@ -643,9 +643,12 @@ struct NewChatComposerSheet: View {
             // Fill the window so a click in the empty space around the panel lands on the dismiss
             // backdrop below — the click-outside-to-close feel of a popover, which a plain modal
             // sheet doesn't offer. The panel's own material intercepts its clicks, so only the
-            // surrounding space dismisses. Center it (no top padding) — an added top inset renders
-            // as a blank "forehead" band above the header once the sheet dims the window behind it.
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // surrounding space dismisses. Anchor it to the top (flush, no inset — an added top
+            // inset renders as a blank "forehead" band above the header once the sheet dims the
+            // window behind it): the panel grows *downward* as the text field gains lines. Centering
+            // it (the previous default alignment) re-centered the whole card on every height change,
+            // so pressing Return for a newline visibly shoved the panel down and reflowed it.
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background {
                 Rectangle().fill(.black.opacity(0.001))
                     .contentShape(Rectangle())
