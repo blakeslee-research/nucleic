@@ -122,10 +122,13 @@ public actor SessionController {
     /// autoship has any branch to land.
     public var hasWorktree: Bool { worktree != nil }
 
-    /// Host build/run opt-in (HOST_EXEC): only when the project is effectively sandboxed AND
-    /// host execution is allowed. Drives whether the `host_exec` tool is exposed for the run.
+    /// Host build/run opt-in (HOST_EXEC): only when the app-wide `host_exec` kill switch is on, the
+    /// project is effectively sandboxed, AND host execution is allowed for the project. Drives whether
+    /// the `host_exec` tool is exposed for the run — off means the tool is never advertised and the
+    /// system prompt never mentions it exists. `hostExecEnabled` already implies the container service
+    /// is on, so it subsumes the old `serviceEnabled` guard.
     private var allowsHostExec: Bool {
-        guard ContainerServiceSettings.serviceEnabled else { return false }
+        guard ContainerServiceSettings.hostExecEnabled else { return false }
         guard let sandbox = project?.effectiveSandbox, sandbox.enabled else { return false }
         return sandbox.allowHostExec
     }

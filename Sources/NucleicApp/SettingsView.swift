@@ -393,6 +393,7 @@ private struct SandboxSettingsTab: View {
     @Environment(AppStore.self) private var store
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
+    @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
@@ -435,6 +436,23 @@ private struct SandboxSettingsTab: View {
             Section("New projects") {
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
                     .disabled(!containerServiceEnabled)
+            }
+
+            Section("Host access") {
+                Toggle(isOn: $hostExecEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Allow the host_exec tool")
+                        Text("Lets sandboxed agents request to run commands on the host machine "
+                             + "(outside the container) — e.g. building or running a macOS binary. "
+                             + "Each call still needs your explicit approval. Turn this off to remove "
+                             + "the escape hatch entirely: the tool is never offered and the agent is "
+                             + "never told it exists, regardless of a project's \"Allow host build/run\" "
+                             + "setting.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .disabled(!containerServiceEnabled)
             }
 
             // Per-session sandbox resource controls aren't wired up yet; show them disabled and

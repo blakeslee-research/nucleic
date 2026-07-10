@@ -528,6 +528,19 @@ public enum ContainerServiceSettings {
     public static var agentContainersEnabled: Bool {
         serviceEnabled && (defaults.object(forKey: agentContainersEnabledKey) as? Bool ?? true)
     }
+
+    /// App-wide master switch for the `host_exec` tool — the agent's escape hatch to run commands on
+    /// the macOS host, OUTSIDE the sandbox container. ON by default whenever the container service is
+    /// on; turning it off hides the tool entirely — it is never advertised to the agent, and the
+    /// system prompt never mentions it exists — regardless of any per-project "Allow host build/run"
+    /// opt-in. A hard kill switch that sits above the per-project setting.
+    public static let hostExecEnabledKey = "nucleic.container.hostExecEnabled"
+
+    /// Whether sandboxed agents may be offered the `host_exec` tool at all (defaults to `true` when
+    /// unset; an explicit stored `false` still wins). Only meaningful while the container service is on.
+    public static var hostExecEnabled: Bool {
+        serviceEnabled && (defaults.object(forKey: hostExecEnabledKey) as? Bool ?? true)
+    }
 }
 
 /// Which guest a *general* (OS-agnostic) computer-use task should default to when both the Linux and
