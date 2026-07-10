@@ -1271,14 +1271,20 @@ public actor SessionController {
 
     /// Set the reasoning effort (low/medium/high/xhigh/max; nil = default) for the next turn.
     ///
-    /// Orchestra is a one-way latch: once orchestration mode is active for a chat (an orchestra
-    /// effort on a Control project — see `orchestraActive`), it can't be turned off. A request to
-    /// switch such a session to any non-orchestra level is ignored, so the standing fan-out consent
-    /// can't be silently dropped mid-chat. Switching *into* Orchestra, or between ordinary levels,
-    /// is unaffected. Enforced here — the one chokepoint both the local UI and the remote funnel
-    /// through — so neither surface can bypass it.
+    /// Orchestra is fixed at creation: it can't be flipped on *or* off mid-chat. Its supervisor
+    /// model is chosen when the chat is born (see `AppStore.createSession`), so a running chat can
+    /// neither adopt Orchestra late (the supervisor model can't be applied retroactively) nor drop
+    /// it (the standing fan-out consent can't be silently dropped). So a request that would change
+    /// the session's orchestra-ness is ignored; switching between ordinary levels is unaffected:
+    ///   • turning *off* — blocked only when Orchestra is actually active (an orchestra effort on a
+    ///     Control project, `orchestraActive`); a demoted off-control session can still leave it.
+    ///   • turning *on* — always blocked once the chat exists (only the composer selects Orchestra).
+    /// Enforced here — the one chokepoint both the local UI and the remote funnel through — so
+    /// neither surface can bypass it.
     public func setEffort(_ effort: String?) async {
-        guard !(orchestraActive && !OrchestrationMode.isOrchestra(effort)) else { return }
+        let turningOff = orchestraActive && !OrchestrationMode.isOrchestra(effort)
+        let turningOn = OrchestrationMode.isOrchestra(effort) && !OrchestrationMode.isOrchestra(session.effort)
+        guard !turningOff, !turningOn else { return }
         session.effort = effort
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
