@@ -353,7 +353,12 @@ struct NewChatComposer: View {
         }
         .menuStyle(.button)
         .fixedSize()
-        .help("Model for the new chat")
+        // Orchestra fixes the parent to the supervisor model, so the pick is inert then — disable
+        // it and say why, rather than letting a change silently do nothing.
+        .disabled(orchestraSelected)
+        .help(orchestraSelected
+            ? "Orchestra runs the supervisor model set in Settings › Agents."
+            : "Model for the new chat")
     }
 
     /// Whether the chat about to start runs in orchestra (orchestration) mode.
