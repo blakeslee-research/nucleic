@@ -288,10 +288,12 @@ public actor SessionController {
             PREFER it over host_exec for Mac-only work — Xcode builds, `xcrun simctl` simulator runs, \
             running a built .app, codesign, or any true end-to-end test of a Mac/iOS build — because \
             each agent gets its own VM with its own Mac toolchain, so parallel Mac builds don't thrash \
-            the one shared host the way host_exec does. Your repo is shared into the VM at \
-            `/Volumes/My Shared Files/workspace`. Like host_exec, calling the tool IS how you request \
-            approval; pass a `reason` explaining why the task needs the macOS toolchain. The first \
-            call boots the VM (a minute or two); later calls reuse it.
+            the one shared host the way host_exec does. Your repo is available in the VM at its \
+            **original host path** (the same absolute path as on the host, so build artifacts that \
+            hardcode it resolve) and is also shared under `/Volumes/My Shared Files/workspace`; \
+            `mac_vm_exec` runs from the original host path by default. Like host_exec, calling the tool \
+            IS how you request approval; pass a `reason` explaining why the task needs the macOS \
+            toolchain. The first call boots the VM (a minute or two); later calls reuse it.
             """ : ""
         let computer = allowMacVMComputer ? "\n\n" + """
             You can also SEE and OPERATE the macOS VM's screen with the `mac_vm_computer` tool — use \
