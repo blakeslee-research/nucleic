@@ -2142,6 +2142,12 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
+    @AppStorage(ExternalAgentIntegration.mcp.defaultsKey)
+    private var externalMCPModels = ExternalAgentIntegration.mcp.defaultModelSelection
+    @AppStorage(ExternalAgentIntegration.skills.defaultsKey)
+    private var externalSkillsModels = ExternalAgentIntegration.skills.defaultModelSelection
+    @AppStorage(ExternalAgentIntegration.plugins.defaultsKey)
+    private var externalPluginModels = ExternalAgentIntegration.plugins.defaultModelSelection
     @AppStorage(ACPAgent.genericExecutableDefaultsKey) private var genericACPExecutable = ""
     @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
 
@@ -2187,6 +2193,18 @@ private struct AgentsSettingsTab: View {
                     }
                 }
                 .help("How many worker subagents the supervisor may run at once. Extra spawns wait for a free slot. The fan-out multiplies token usage, so raise this deliberately.")
+            }
+
+            Section("External integrations") {
+                integrationModelsRow("MCP servers", selection: $externalMCPModels)
+                integrationModelsRow("Skills", selection: $externalSkillsModels)
+                integrationModelsRow("Plugins", selection: $externalPluginModels)
+                Text(
+                    "Use provider-configured integrations from your agent homes. Choose one or "
+                        + "more models for each category. Skills retain their existing all-model "
+                        + "behavior; MCP servers and plugins are explicit opt-ins.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Custom ACP agent") {
@@ -2248,6 +2266,60 @@ private struct AgentsSettingsTab: View {
             if defaultAutoShip { defaultAuto = true }  // shipping implies autonomous
             pushDefaults()
         }
+    }
+
+    @ViewBuilder
+    private func integrationModelsRow(_ title: String, selection: Binding<String>) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Menu(scopeLabel(selection.wrappedValue)) {
+                Button("All models") { selection.wrappedValue = "*" }
+                Button("No models") {
+                    selection.wrappedValue = ExternalAgentIntegrationSettings.encodedModels([])
+                }
+                Divider()
+                ForEach(ModelCatalog.models, id: \.self) { model in
+                    Button {
+                        toggleIntegrationModel(model, selection: selection)
+                    } label: {
+                        if scopeContains(model, raw: selection.wrappedValue) {
+                            Label(ModelCatalog.displayName(model), systemImage: "checkmark")
+                        } else {
+                            Text(ModelCatalog.displayName(model))
+                        }
+                    }
+                }
+            }
+            .fixedSize()
+        }
+    }
+
+    private func scopeContains(_ model: String, raw: String) -> Bool {
+        let models = ExternalAgentIntegrationSettings.models(from: raw)
+        return models.contains("*") || models.contains(model)
+    }
+
+    private func scopeLabel(_ raw: String) -> String {
+        let models = ExternalAgentIntegrationSettings.models(from: raw)
+        if models.contains("*") { return "All models" }
+        if models.isEmpty { return "No models" }
+        if models.count == 1, let model = models.first {
+            return ModelCatalog.displayName(model)
+        }
+        return "\(models.count) models"
+    }
+
+    private func toggleIntegrationModel(_ model: String, selection: Binding<String>) {
+        var models = ExternalAgentIntegrationSettings.models(from: selection.wrappedValue)
+        if models.contains("*") { models = Set(ModelCatalog.models) }
+        if models.contains(model) {
+            models.remove(model)
+        } else {
+            models.insert(model)
+        }
+        selection.wrappedValue = models == Set(ModelCatalog.models)
+            ? "*" : ExternalAgentIntegrationSettings.encodedModels(models)
     }
 
     private func pushDefaults() {

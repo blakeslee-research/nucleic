@@ -211,6 +211,9 @@ public actor CodexAppServerBackend: AgentBackend {
                 let (name, _) = try await containerManager.ensureRunning(cspec)
                 activeContainerName = name
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
+                let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+                    ? []
+                    : ["-c", "mcp_servers={}"]
                 // Extra `codex` args (before the `app-server` subcommand) that wire it to our MCP
                 // endpoint when the per-container control server is up.
                 var mcpArgs: [String] = []
@@ -262,12 +265,14 @@ public actor CodexAppServerBackend: AgentBackend {
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
-                    argv: [configuration.executable] + mcpArgs + ["app-server"],
+                    argv: [configuration.executable] + externalMCPArgs + mcpArgs + ["app-server"],
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
+                let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+                    ? [] : ["-c", "mcp_servers={}"]
                 let spec = ProcessSpec(
                     executable: configuration.executable,
-                    args: ["app-server"],
+                    args: externalMCPArgs + ["app-server"],
                     cwd: run.worktree,
                     env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new },
                     stdinMode: .pipe)

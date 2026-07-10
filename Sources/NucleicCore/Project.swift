@@ -1,5 +1,55 @@
 import Foundation
 
+/// User-configured provider resources that may be made available to an agent. The settings are
+/// model-scoped rather than backend-scoped: two models served by the same CLI can deliberately have
+/// different tool surfaces. Skills default to all models to preserve historical agent-home seeding;
+/// external MCP servers and plugins remain opt-in because Claude has historically
+/// launched with strict MCP configuration.
+public enum ExternalAgentIntegration: String, CaseIterable, Sendable, Codable, Hashable {
+    case mcp
+    case skills
+    case plugins
+
+    public var defaultsKey: String { "nucleic.agents.external.\(rawValue).models" }
+    public var defaultModelSelection: String { self == .skills ? "*" : "" }
+}
+
+/// App-wide, model-scoped external-agent integration policy. Values are stored as either `*` (all
+/// models) or a JSON array of model SKUs. Keeping the parser in Core makes launch decisions and the
+/// Settings UI share one tolerant representation.
+public enum ExternalAgentIntegrationSettings {
+    public static func models(from raw: String) -> Set<String> {
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines) == "*" { return ["*"] }
+        guard let data = raw.data(using: .utf8),
+            let values = try? JSONDecoder().decode([String].self, from: data)
+        else { return [] }
+        return Set(values.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+    }
+
+    public static func encodedModels(_ models: Set<String>) -> String {
+        if models.contains("*") { return "*" }
+        return (try? String(data: JSONEncoder().encode(models.sorted()), encoding: .utf8)) ?? "[]"
+    }
+
+    public static func allows(
+        _ integration: ExternalAgentIntegration,
+        model: String?,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        guard let model, !model.isEmpty else { return false }
+        let raw = defaults.string(forKey: integration.defaultsKey)
+            ?? integration.defaultModelSelection
+        let selected = models(from: raw)
+        return selected.contains("*") || selected.contains(model)
+    }
+
+    public static func enabledIntegrations(
+        for model: String?, defaults: UserDefaults = .standard
+    ) -> Set<ExternalAgentIntegration> {
+        Set(ExternalAgentIntegration.allCases.filter { allows($0, model: model, defaults: defaults) })
+    }
+}
+
 // MARK: - Project domain model (RUNTIME §4, PLAN "Core domain model")
 // ProjectID moved to NucleicProtocol/CoreIdentifiers.swift (shared with the iOS client).
 

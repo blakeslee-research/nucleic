@@ -572,7 +572,10 @@ public actor ClaudeCodeBackend: AgentBackend {
             args += ["--mcp-config", mcpConfig]
             // Hermetic child: only our approval server, none of the host's global
             // MCP servers/plugins (M0 finding 7).
-            if configuration.strictMCPConfig {
+            // Only an explicit MCP opt-in lifts that isolation. Skills and plugins are discovered
+            // from the selectively copied config home and do not broaden the global MCP surface.
+            let allowsExternalMCP = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+            if configuration.strictMCPConfig && !allowsExternalMCP {
                 args.append("--strict-mcp-config")
             }
             if let settings = configuration.settings {

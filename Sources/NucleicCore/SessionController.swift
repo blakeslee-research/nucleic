@@ -595,21 +595,26 @@ public actor SessionController {
         // escape hatch forwards a static `OPENAI_API_KEY` (below) and deliberately keeps that shared
         // token OUT of the container so host and container can't revoke each other's rotation.
         let codexAPIKey: String? = Self.codexControlUsesAPIKey ? CodexControlAPIKeyStore.load() : nil
+        let external = ExternalAgentIntegrationSettings.enabledIntegrations(for: session.model)
         switch session.backend {
         case .claudeCode:
-            if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost) }
+            if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost, external: external) }
             Self.exportLoginCredentials(into: writableHost)
             Self.ensureClaudeConfigFile(into: writableHost)
         case .codex, .codexExec:
             let containerAuth = (writableHost as NSString).appendingPathComponent(".codex/auth.json")
+            var skipped: Set<String> = ["sessions", "log", "logs"]
+            if external.contains(.skills) == false { skipped.insert("skills") }
+            if external.contains(.plugins) == false { skipped.insert("plugins") }
             if codexAPIKey != nil {
                 // API-key auth: seed the rest of `~/.codex` (config, skills…) but never the OAuth
                 // login, and drop any `auth.json` a prior OAuth turn left behind — else `codex` would
                 // prefer the (rotating, revocable) ChatGPT token over the static key.
-                Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs", "auth.json"], into: writableHost)
+                skipped.insert("auth.json")
+                Self.seedAgentHome(hostDir: ".codex", skipping: skipped, into: writableHost)
                 try? FileManager.default.removeItem(atPath: containerAuth)
             } else {
-                Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs"], into: writableHost)
+                Self.seedAgentHome(hostDir: ".codex", skipping: skipped, into: writableHost)
                 // Push the freshest host login into the container before it runs — the host may have
                 // rotated the refresh token since this session was first seeded; the post-turn
                 // `syncCodexLoginBack()` writes any in-container rotation back. (LOGIN SYNC.)
@@ -622,7 +627,10 @@ public actor SessionController {
             // Host-only in v1, so this path is exercised only if containers are enabled for them.
             if let agent = ACPAgent.forBackend(session.backend) {
                 for dir in agent.containerHomeDirs {
-                    Self.seedAgentHome(hostDir: dir, skipping: [], into: writableHost)
+                    var skipped: Set<String> = []
+                    if external.contains(.skills) == false { skipped.insert("skills") }
+                    if external.contains(.plugins) == false { skipped.insert("plugins") }
+                    Self.seedAgentHome(hostDir: dir, skipping: skipped, into: writableHost)
                 }
             }
         }
@@ -849,11 +857,15 @@ public actor SessionController {
     /// (later turns skip it, preserving the container's accumulated session state). The
     /// per-session subdirs (`projects/`, `todos/`, `statsig/`) are skipped to keep the copy
     /// small and avoid leaking other projects' transcripts into the sandbox.
-    private static func seedClaudeHomeTemplate(into claudeHome: String) {
+    private static func seedClaudeHomeTemplate(
+        into claudeHome: String, external: Set<ExternalAgentIntegration>
+    ) {
         let fm = FileManager.default
         let source = (NSHomeDirectory() as NSString).appendingPathComponent(".claude")
         guard let entries = try? fm.contentsOfDirectory(atPath: source) else { return }
-        let skip: Set<String> = ["projects", "todos", "statsig", "shell-snapshots", ".credentials.json"]
+        var skip: Set<String> = ["projects", "todos", "statsig", "shell-snapshots", ".credentials.json"]
+        if external.contains(.skills) == false { skip.insert("skills") }
+        if external.contains(.plugins) == false { skip.insert("plugins") }
         for entry in entries where !skip.contains(entry) {
             let from = (source as NSString).appendingPathComponent(entry)
             let to = (claudeHome as NSString).appendingPathComponent(entry)
