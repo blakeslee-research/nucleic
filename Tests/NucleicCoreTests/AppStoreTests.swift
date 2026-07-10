@@ -342,6 +342,58 @@ struct AppStoreTests {
         #expect(await arbitration.value.resolution == .proceed)
     }
 
+    // MARK: - Host-command concurrency (HOST_EXEC §concurrency) — own-worktree exemption
+
+    @Test func hostCommandGateExemptsSessionsInTheirOwnWorktree() async throws {
+        // Classic (per-session-worktree) sessions each build in their own checkout, so two similar
+        // host commands must NOT flag each other: the gate is skipped up front and nothing is
+        // registered, leaving each invisible to the other (HOST_EXEC §concurrency, own-worktree
+        // exemption). This is the case the user asked us to stop warning about.
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let created = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        // Empty prompt → no agent run, so the worktrees/controllers exist without racing a turn.
+        let a = try await store.createSession(in: created, title: "alpha", prompt: "")
+        let b = try await store.createSession(in: created, title: "bravo", prompt: "")
+
+        // A "starts" a build: cleared, and — being in its own worktree — registers no slot.
+        #expect(await store.beginHostCommand(sessionID: a, command: "swift build", override: false) == .clear)
+        #expect(store.runningHostCommands.isEmpty)
+        // B starts a similar build: still cleared (A is invisible, and B is itself exempt).
+        #expect(
+            await store.beginHostCommand(
+                sessionID: b, command: "swift build && swift test", override: false) == .clear)
+        #expect(store.runningHostCommands.isEmpty)
+    }
+
+    @Test func hostCommandGateStillFlagsSharedTrunkSessions() async throws {
+        // nvrsion sessions share the one trunk build directory, so two builds there DO contend —
+        // the gate still fires and names the other session (HOST_EXEC §concurrency). Proves the
+        // exemption is scoped to *own*-worktree sessions, not a blanket disable.
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let created = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+        #expect(project.nvrsionActive)
+
+        let a = try await store.createSession(in: project, title: "alpha", prompt: "")
+        let b = try await store.createSession(in: project, title: "bravo", prompt: "")
+
+        // A claims a slot for its build; being on the shared trunk it IS registered.
+        #expect(await store.beginHostCommand(sessionID: a, command: "swift build", override: false) == .clear)
+        #expect(store.runningHostCommands[a] != nil)
+        // B's different-toolchain build on the same trunk conflicts, naming A.
+        guard case .conflict(let conflicts) = await store.beginHostCommand(
+            sessionID: b, command: "cargo build", override: false)
+        else { Issue.record("expected a conflict on the shared trunk"); return }
+        #expect(conflicts.contains { $0.sessionID == a })
+    }
+
     @Test func nvrsionKeepWarmSweepReleasesAnIdleHeldLock() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }

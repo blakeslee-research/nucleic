@@ -3514,6 +3514,22 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Host-command concurrency (HOST_EXEC §concurrency)
 
+    /// Whether `sessionID` runs in its **own** dedicated worktree — a build directory shared with no
+    /// other session — and is therefore exempt from the host-command conflict gate (HOST_EXEC
+    /// §concurrency). Contention there comes entirely from a *shared* build directory: nvrsion
+    /// sessions all editing the one trunk (`resolvedTrunkPath`), or a worktree-less session editing
+    /// the project root (`rootPath`). Anything else is a per-session checkout that can't collide, so
+    /// its host commands never conflict and are never registered. Resolved from the live controller
+    /// snapshot; if the session or its project can't be resolved we answer `false` (apply the gate),
+    /// failing toward the pre-existing behavior. Mirrors `isNvrsionSession`'s trunk comparison.
+    private func hostCommandSessionHasOwnWorktree(_ sessionID: SessionID) async -> Bool {
+        guard let session = await controllers[sessionID]?.snapshot.session,
+            let worktree = session.worktreePath,
+            let project = resolvedProject(session.projectID)
+        else { return false }
+        return worktree != project.resolvedTrunkPath && worktree != project.rootPath
+    }
+
     /// `ConflictArbiter`: claim a host-run slot for `sessionID` before its `host_exec` command runs
     /// on the shared host. Registers the command and returns `.clear` when no *similar* command is
     /// already running in another session (the fuzzy `HostCommandConflictDetector`); otherwise
@@ -3527,6 +3543,15 @@ public final class AppStore: ConflictArbiter {
     public func beginHostCommand(sessionID: SessionID, command: String, override: Bool) async -> HostCommandClearance {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .clear }  // nothing to coordinate
+        // A session running in its **own** worktree has a build directory shared with no one, so a
+        // "similar command" elsewhere can't collide with it — skip the conflict gate entirely
+        // (HOST_EXEC §concurrency). It also registers nothing, so it never appears in another
+        // session's conflict check either; it can only ever reach here via `.clear`, so the whole
+        // wait-queue machinery downstream is unreachable for it. Only the shared-build-directory
+        // cases (nvrsion sessions on the one trunk, or worktree-less sessions on the project root)
+        // actually contend and stay gated. The `await` is before the atomic prune→check→register
+        // window below, so it doesn't break that section's MainActor serialization.
+        if await hostCommandSessionHasOwnWorktree(sessionID) { return .clear }
         // Contention is per-project (collisions come from shared build state — most sharply a shared
         // trunk's build directory). Without a known project we can't scope it, so fail open.
         guard let summary = summaries.first(where: { $0.id == sessionID }) else { return .clear }
