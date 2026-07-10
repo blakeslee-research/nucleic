@@ -1,12 +1,19 @@
 # Nucleic — Antimatter Runner
 
-> **Status (2026-07-10): design + first implementation slice.** The Antimatter Runner is a
-> headless Nucleic host a user can dispatch agents onto *as if it were a macOS host*. It joins
-> the user's Antimatter mesh as `PeerKind.cloud`, speaks the existing Noise/CBOR sync protocol
-> through the deployed relay, and provides the same backend functionality the macOS app's
-> backend provides. First deployment target is the Cloudflare developer platform (Workers +
-> Durable Objects + Containers); self-hosting (plain container, or a spare Mac running
-> `nucleicd` directly) is a stated goal and shapes every seam below.
+> **Status (2026-07-10): designed; foundation implemented and verified end to end** — a Linux
+> `nucleicd` (both arches, incl. Cloudflare's required linux/amd64) boots, enrolls with the
+> **deployed production relay**, listens on it, and mints working pairing codes; the Cloudflare
+> control plane is written and unit-tested; the wire-protocol extensions are landed and
+> capability-gated. **Not yet possible: dispatching real work onto a fresh runner** — see §0.2
+> item 1 (`createProject`), the single biggest remaining gap. §11 is the handoff brief for
+> whoever picks this up.
+>
+> The Antimatter Runner is a headless Nucleic host a user can dispatch agents onto *as if it
+> were a macOS host*. It joins the user's Antimatter mesh as `PeerKind.cloud`, speaks the
+> existing Noise/CBOR sync protocol through the deployed relay, and provides the same backend
+> functionality the macOS app's backend provides. First deployment target is the Cloudflare
+> developer platform (Workers + Durable Objects + Containers); self-hosting (plain container,
+> or a spare Mac running `nucleicd` directly) is a stated goal and shapes every seam below.
 >
 > Builds on [CLOUD_RUNTIME.md](CLOUD_RUNTIME.md) (the `nucleicd` port thesis) and
 > [MESH_TRANSFER.md](MESH_TRANSFER.md) (the mesh the runner joins). Where CLOUD_RUNTIME is the
@@ -14,16 +21,56 @@
 > membership, virtualization tiers, intelligence delegation, the credential mesh, and the
 > load balancer + Settings surface.
 
-## 0. What ships in this slice
+## 0. Status
+
+### 0.1 Done (implemented + verified)
 
 | Piece | Where | State |
 |---|---|---|
-| Runner control plane (Worker + `RunnerPool` DO + container binding) | `cloud/nucleic-runner/` | Implemented + unit-tested (node:test, same conventions as `nucleic-edge`) |
-| Wire protocol: intelligence delegation + sealed credential mesh | `Sources/NucleicProtocol/Sync/RunnerMessages.swift` (+ envelope/capability plumbing) | Implemented + tested; additive, capability-gated |
-| Sealed-credential crypto (`SealedCredentialBox`) | `Sources/NucleicProtocol/Sync/SealedCredential.swift` | Implemented + tested (X25519 + HKDF + ChaChaPoly) |
-| `nucleicd` headless host daemon | `Sources/nucleicd/` | Implemented for macOS AND Linux — the CLOUD_RUNTIME Phase-2 port landed: the full protocol suite (Noise vectors, enrollment PoP, sealed boxes) passes on Linux under swift-crypto; GRDB green; approval server on BSD sockets; 0600-file secret store; relay WebSocket on SwiftNIO. A booted Linux `nucleicd` enrolls with the deployed relay, listens on it, and mints pairing codes — verified on aarch64 (glibc) AND **x86_64** (fully-static musl cross-build via `scripts/build-nucleicd-linux.sh`, booted under qemu), since **Cloudflare Containers run linux/amd64 only** |
-| Runner container image | `containers/nucleic-runner/` | Dockerfile extending `nucleic-sandbox`; ships the static amd64 `nucleicd` (see its README). Gates: the `nucleic-sandbox` base image needs its linux/amd64 CI variant (CLOUD_RUNTIME §3.2), then registry push + wrangler `containers` block enablement |
-| Settings ▸ Antimatter ▸ Runner (max containers, balancer policy) | `Sources/NucleicApp/RemoteAccessView.swift` + `RunnerSettings` in NucleicCore | Implemented |
+| Runner control plane (Worker + `RunnerPool`/`RunnerContainer` DOs) | `cloud/nucleic-runner/` | Implemented + unit-tested (32 node:test tests; typecheck + wrangler dry-run clean; `make runner-{test,build,deploy}`). KV namespace provisioned; NOT yet `wrangler deploy`ed (needs the two secrets, §8) |
+| Wire protocol: intelligence delegation + sealed credential mesh | `Sources/NucleicProtocol/Sync/RunnerMessages.swift` + envelope/capability plumbing in `MessageEnvelope`/`WireMessages`/`PeerTypes`/`SyncClient` | Implemented + tested; additive, capability-gated; every exhaustive switch handled (ConnectionHandler, iOS RemoteStore ×2, HostConnection) |
+| Sealed-credential crypto (`SealedCredentialBox`) | `Sources/NucleicProtocol/Sync/SealedCredential.swift` | Implemented + tested (X25519 + HKDF + ChaChaPoly; AAD binds the credential kind); passes on Darwin AND Linux |
+| `Welcome.hostKind` + `AppStore.meshSelfKind` + `PeerClient.Config.selfKind` | protocol + core | A runner truthfully pins as `.cloud` on peers; transfer destinations filter on `canOwnSessions` (not `== .mac`) |
+| `nucleicd` headless host daemon | `Sources/nucleicd/` | Runs on **macOS** (self-host rung) and **Linux** — the CLOUD_RUNTIME Phase-2 port landed (§9). Boot-verified on aarch64-glibc and on **x86_64** (fully-static musl cross-build via `scripts/build-nucleicd-linux.sh`, run under qemu): enrolls with the production relay via PoP, `listening on: relay`, mints working pairing codes, clean SIGTERM shutdown, pool heartbeats with epoch fencing (409 → exit 75) |
+| Linux protocol conformance | `swift test --filter NucleicProtocolTests` on Linux | All 162 tests green under swift-crypto — Noise handshake vectors, relay-enrollment PoP (byte-pinned against the Worker), sealed boxes. The CLOUD_RUNTIME go/no-go, answered **go** |
+| Runner container image | `containers/nucleic-runner/` | Dockerfile ships the static amd64 `nucleicd`; proven build recipe scripted (`scripts/build-nucleicd-linux.sh`) |
+| Settings ▸ Antimatter ▸ Runner UI | `RunnerSection` in `Sources/NucleicApp/RemoteAccessView.swift` + `RunnerSettings` in `Sources/NucleicCore/Project.swift` | Stepper + policy picker implemented; values persist locally (**not yet pushed to the pool** — §0.2 item 4) |
+| Darwin regression | host + xcodebuild | NucleicApp/nucleicd/NucleicCore build; 162 protocol + 100+ core sync/transfer tests pass; iOS app builds — all re-verified after every port wave |
+
+### 0.2 Remaining (ordered — this is the work queue)
+
+1. **`createProject` — the dispatch gap (do this first).** A fresh runner has an empty store:
+   `startChat` needs an existing project, and a session transfer **rejects** unknown projects
+   (`resolveTransferProject`). So today a runner can *pair* but cannot *receive work*. Two
+   layers: (a) interim — a `NUCLEIC_RUNNER_PROJECTS` env (git URLs) that `nucleicd` clones +
+   registers at boot; (b) real — the capability-gated `createProject(repoURL, branch)` wire
+   verb from CLOUD_RUNTIME §4.3 (remember: `ClientMsg` decode throws on unknown tags → new
+   `WireCapabilities` flag, same recipe as §11.4).
+2. **First real agent turn on a Linux runner.** CLIs + an API key on the box, run a Claude
+   session through the new BSD-socket approval server, approve from the iPhone via relay.
+   Credentials today = env keys or copied files (until item 5).
+3. **Cloudflare container enablement.** (a) `nucleic-sandbox` base image is **arm64-only** —
+   needs its linux/amd64 CI variant (exactly CLOUD_RUNTIME §3.2); (b) build + push the runner
+   image; (c) uncomment the `containers` block in `wrangler.jsonc`; (d) implement `nucleicd`'s
+   loopback `:9200` pairing endpoint — the Worker's `GET /v1/pool/pairing` proxy expects it
+   (today pairing comes only from `--print-pairing` on stdout); (e) the relay-presence → pool
+   wake hook (§3) is designed, not built.
+4. **Wire Settings → pool.** A small `RunnerPoolClient` in NucleicCore: PoP enroll (mirror
+   `RelayAccess`), `POST /provision`, `PATCH /settings` on knob changes, `GET /status` for a
+   runner list in the UI. The pool credential should then ride the mesh to other devices like
+   relay memberships do.
+5. **Credential mesh, device side.** The wire types + crypto are done; build the vault, the
+   `credentialNeeded`/`credentialProvision`/`credentialUpdate` handlers (Mac first), the
+   refresh-lease loop (`CredentialRefreshLease.merged` is implemented + tested), and the
+   runner-side landing of records into files/env (§6).
+6. **Intelligence executor, device side** (AFM behind `canProvideIntelligence`) + the runner's
+   `AgentIntelligenceProvider` and `nucleic.runner.intelligenceMode` plumbing (§5).
+7. **Tier-1 sandboxes in nucleicd** — a `RunnerSandboxProvider` seam calling
+   `/v1/pool/sandbox/acquire`/`release` (pool side is done + tested; `at_capacity` must fall
+   back to tier-0 in-place, never fail a dispatch).
+8. **Hardening tail:** NucleicCoreTests on Linux (only the protocol suite runs there today —
+   the fakes need `FileHandle.bytes` alternatives); checkpoint/restore to R2 (CLOUD_RUNTIME
+   §3.5); golden-transcript conformance; weekly image-rebuild CI.
 
 ## 1. Thesis
 
@@ -103,6 +150,8 @@ Pairing and dispatch reuse mesh mechanics verbatim:
   `.cloud`).
 - **Presence/wake.** A device connecting to the runner's room signals the RunnerPool DO to wake
   the container if asleep (relay presence → pool wake hook), mirroring CLOUD_RUNTIME §3.3.
+  *(Designed, not yet built — §0.2 item 3e. Today: `--print-pairing` on stdout is the
+  provisioning channel, and the pool's `/wake` route exists but nothing calls it.)*
 
 ## 4. Virtualization tiers (mirroring the macOS desktop's concept)
 
@@ -200,9 +249,11 @@ containers per turn, and refreshed tokens are synced *back* (`syncClaudeLoginBac
   (`nucleic.runner.maxContainers`, default 4, clamp 1…16 — mirroring
   `nucleic.macvm.maxConcurrent`'s pattern) plus a balancer-policy picker
   (`nucleic.runner.balancerPolicy`). The Mac pushes these to
-  `PATCH /v1/pool/settings` with the pool credential; the DO clamps server-side too and
-  enforces at acquire time (`pool_at_capacity` → nucleicd falls back to tier-0 in-place
-  execution, never a failed dispatch).
+  `PATCH /v1/pool/settings` with the pool credential *(the push client is §0.2 item 4 — today
+  the knobs persist locally only)*; the DO clamps server-side too (`clampSettings`, the same
+  1…16 bounds — keep `RunnerSettings.maxContainersRange` and pool.ts `MAX_CONTAINERS_RANGE`
+  in lockstep) and enforces at acquire time (`at_capacity` → nucleicd falls back to tier-0
+  in-place execution, never a failed dispatch).
 - **Scale-to-zero.** DO alarms reap idle sandboxes (idle-timeout parity with
   `ContainerManager`'s idle timers) and sleep the host container per CLOUD_RUNTIME §3.6
   lifecycle economics; relay presence wakes it.
@@ -226,9 +277,11 @@ constant-time compares, HMAC `payload.signature` tokens).
   - `POST /v1/pool/sandbox/acquire` / `POST /v1/pool/sandbox/release` (instance token) —
     nucleicd's tier-1 sandbox seam
   - `POST /v1/pool/heartbeat` (instance token) — liveness + session counts for placement
-- **Bindings.** `RUNNER_POOLS` DO namespace (`RunnerPool`), `RUNNER_CONTAINER` Containers
-  binding (`RunnerContainer`, image `containers/nucleic-runner`), KV `NUCLEIC_RUNNER_TOKENS`,
-  secrets `RUNNER_TOKEN_SECRET` / `RUNNER_ADMIN_SECRET`. Domain: `runner.nucleic.blakeslee.xyz`.
+- **Bindings.** `NUCLEIC_RUNNER_POOLS` DO namespace (`RunnerPool`), `NUCLEIC_RUNNER_CONTAINERS`
+  DO namespace (`RunnerContainer`, wrapping the Containers runtime; image
+  `containers/nucleic-runner`), KV `NUCLEIC_RUNNER_TOKENS` (provisioned), secrets
+  `RUNNER_TOKEN_SECRET` / `RUNNER_ADMIN_SECRET` (set via `wrangler secret put` before the first
+  deploy). Domain: `runner.nucleic.blakeslee.xyz`.
 - **Self-hosting.** The Worker surface is deliberately plain HTTP + one DO; a self-host bundle
   is the same `nucleicd` image plus a small compose file where the "pool" is a local supervisor
   speaking the same routes (docker/podman). Nothing in `nucleicd` knows it's on Cloudflare.
@@ -269,3 +322,102 @@ SwiftNIO (corelibs' URLSession WS rides libcurl's experimental WS, absent from d
   fallback first-class (`controlAuthMode == .apiKey` already exists end-to-end).
 - **SE overclaim hazard:** the SE wraps the vault at rest; sealing keys are Curve25519 in the
   Keychain. Copy must not blur this (see §6).
+
+## 11. Handoff — field notes for the next agent
+
+Everything below was learned the hard way in the implementation passes; read it before
+touching this subsystem.
+
+### 11.1 How to build & verify each piece
+
+| What | Where it runs | Command |
+|---|---|---|
+| Control-plane worker | any Linux/macOS with node | `make runner-test` · `make runner-build` (typecheck + wrangler dry-run) · `make runner-deploy` |
+| Darwin Swift | macOS host | `swift build --target NucleicApp` / `--target nucleicd`; `swift test --filter NucleicProtocolTests` (+ `SyncHostTests`, `WireMessageTests`, `PeerClientTests`, `SessionTransferTests`) |
+| iOS | macOS host, **xcodebuild only** | `xcodebuild -project ios/NucleicRemote/NucleicRemote.xcodeproj -scheme NucleicRemote -destination 'generic/platform=iOS' build` — `swift build` never compiles this target, and protocol changes have silently broken it before (MESH_TRANSFER's own warning; it bit again here) |
+| Linux (glibc, native arch) | `swift:6.3-bookworm` container, repo mounted | `apt-get install -y unzip libsqlite3-dev` (unzip: SwiftPM validates the Sparkle **binary artifact** at resolution even on Linux!), then `swift build --scratch-path /build --product nucleicd` and `swift test --scratch-path /build --filter NucleicProtocolTests` — **always use a container-local `--scratch-path`**, never the shared worktree's `.build` (it would poison the macOS build) |
+| Linux amd64 static (the Cloudflare artifact) | same container, any arch | `scripts/build-nucleicd-linux.sh` (installs the Static Linux SDK 0.1.0 for Swift 6.3.3 with pinned checksum, compiles the SQLite amalgamation into its sysroot for GRDB, `swift build --swift-sdk x86_64-swift-linux-musl -c release`) |
+| Boot smoke test | any of the above | `NUCLEIC_RUNNER_DATA_DIR=/tmp/rd NUCLEIC_RUNNER_NAME=Test timeout --signal=TERM 25 <nucleicd> --print-pairing` → expect `listening on: relay`, a `nucleic://pair?d=…` line on stdout, `shutting down`. On a non-native arch: prefix `qemu-x86_64-static` (static binaries need no binfmt setup). Note: this enrolls a throwaway room on the **production** relay — harmless (hash-derived roomIds can't squat; credentials age out) |
+
+### 11.2 Port gotchas (why the code looks the way it does)
+
+- **`ClientMsg` decode THROWS on unknown tags; `HostMsg` falls back to `.unknown`.** Every new
+  client→host verb must be gated on a `WireCapabilities` flag the host advertises (the
+  `relayMembership` / `canFetchDiff` recipe). And every new `ClientMsg`/`SyncClient.Event`
+  case breaks **four exhaustive switches**: `ConnectionHandler.messageLoop` (host),
+  `SyncClient.messageLoop` (protocol), iOS `RemoteStore` (owner-routing + demo switches), and
+  iOS `HostConnection` (event switch). The compiler only tells you about the iOS ones under
+  xcodebuild.
+- **swift-crypto ≠ CryptoKit in one visible way:** `Curve25519.*.PrivateKey` isn't `Sendable`
+  on Linux — hence `DeviceIdentity`'s conditional `@unchecked Sendable` (SecureChannel.swift).
+  Everything else was drop-in; the interop is *proven* by the vectors, not assumed.
+- **corelibs-foundation's `URLSessionWebSocketTask` does not work on distro Linux** (it rides
+  libcurl's experimental WS protocol, compiled out of Debian's libcurl). Symptom:
+  `NSURLErrorDomain -1005` instantly at connect. Plain HTTPS via URLSession works fine (the
+  PoP enrollment used it successfully). Hence the NIO-backed `RelayWebSocket` (`#else` leg of
+  RelayTransport.swift): NIOSSL TLS → HTTP/1.1 upgrade → RFC 6455 **client** framing — client
+  frames must be masked (`maskKey: .random()`), fragments reassembled, pings answered.
+  `WireFraming.maxFrameSize` (16 MiB) equals NIO's decoder cap exactly; don't add headroom.
+- **On Linux, `URLSession` lives in `FoundationNetworking`, `XMLParser` in `FoundationXML`** —
+  every file touching them needs the `#if canImport(...)` import.
+- **Three libcs, not two:** Darwin / Glibc / **Musl** (the static SDK). Gates that say
+  `#if canImport(Glibc)` break under musl. Type spellings differ: `SOCK_STREAM` is `Int32`
+  (Darwin), `__socket_type` (glibc — needs `.rawValue`), plain int (musl); `SHUT_RDWR` needs
+  `Int32(...)`; there's no `SO_NOSIGPIPE` on Linux → `MSG_NOSIGNAL` per send
+  (`writeNoSigpipe` in MCPApprovalServer.swift).
+- **SwiftPM cross-platform manifest tricks that worked:** keep every package *dependency*
+  declared on all platforms (identical `Package.resolved` everywhere — the Linux resolve never
+  dirtied it) and condition the *products* with `.when(platforms:)`; compute the NucleicCore
+  `exclude:` list per-platform for Apple-framework files; `#if os(Linux)` runs at
+  manifest-evaluation time. Declare helper arrays **before** `let package` (top-level code
+  executes in order). Node's strip-types runner (worker tests) rejects constructor parameter
+  properties — that's why `RunnerPoolCore` declares fields explicitly.
+- **The Linux stubs** (`Sources/NucleicCore/LinuxSupport.swift`) mirror the FULL externally
+  referenced surfaces of `ContainerManager`/`MacVMManager` plus the value types from excluded
+  files (`MacVMEntry`, `MacVMMaintenanceInfo`, `ContainerResourceSample`,
+  `ContainerKillDiagnosis`, `UncheckedSendableBox`). The container **naming statics are
+  duplicated** there (channel suffix, shared/control names) — flagged "keep in lockstep" in
+  both files; if you touch naming in `Container/ContainerManager.swift`, touch the stub.
+  Portable files that stayed compiled on Linux: `MacVMSpec/MacVMSurface/MacVMPackage`,
+  `CommandInterceptor` (its only Apple import was `os`).
+- **GRDB on Linux: works.** Glibc: `libsqlite3-dev`. Musl static: no sqlite in the sysroot —
+  the build script compiles the amalgamation with Debian-equivalent flags
+  (COLUMN_METADATA/FTS5/RTREE/SNAPSHOT/DBSTAT) and installs it into the SDK sysroot.
+- **Static Linux SDK practicals:** version is per-toolchain (6.3.3 → bundle `0.1.0`; checksum
+  from `https://www.swift.org/api/v1/install/releases.json`, platform `static-sdk`). The
+  bundle carries BOTH arch sysroots (~2 GB unpacked) — extract selectively when disk-tight.
+  `swift sdk install` of a local file needs no checksum flag; a URL does.
+- **`Host.current()`, `Observation`, DispatchSource/DispatchIO, signal handling** all work on
+  Linux as used. iCloud APIs (`startDownloadingUbiquitousItem`, `NSFileVersion`) don't exist —
+  ProjectRelocator's iCloud passes are `#if canImport(Darwin)`-gated to no-ops.
+- **AppStore runs headless** — the CLOUD_RUNTIME open question is answered: no AppKit in its
+  transitive graph; `nucleicd` drives the same object graph as `NucleicApp.init` minus UI
+  hooks and minus `ModelCatalog` (App-layer; a runner takes model/effort per-dispatch, and an
+  empty `Welcome.modelCatalog` is the designed fallback).
+
+### 11.3 Trip-wires for the next tasks
+
+- **`createProject` (§0.2 item 1):** transfer import rejects unknown projects
+  (`resolveTransferProject` — by UUID / root commit / normalized remote), so seeding projects
+  is a prerequisite for BOTH dispatch paths, not just `startChat`.
+- **Pairing proxy (§0.2 item 3d):** `RunnerContainer` DO proxies `GET /pairing` to loopback
+  `:9200` (`NUCLEICD_CONTROL_PORT` in `cloud/nucleic-runner/src/container.ts`); nucleicd must
+  serve the payload there **once** (mint → serve → burn), mirroring `--print-pairing`.
+- **Pool auth handshake:** `poolId = sha256(provisioning device's static key)` — the same
+  string as that device's `HostID`/relay roomId, PoP context `nucleic-runner-enroll-v1:`
+  (proofs can't replay across services). Re-enrolling rotates the pool secret.
+- **Epoch fencing contract:** heartbeat 409 means "a newer boot of this slot exists" —
+  nucleicd exits 75 (EX_TEMPFAIL) and the supervisor must NOT restart that epoch.
+- **`swift test` on Linux builds the whole package graph** — a compile break in any target
+  blocks the protocol suite; the Darwin-only test fixtures (`fake-claude`/`fake-grok`, which
+  use `FileHandle.bytes`) are excluded from the Linux manifest for exactly this reason.
+
+### 11.4 The additive-wire-change recipe (used for all runner verbs; reuse it)
+
+1. New payload struct in `RunnerMessages.swift` (Sendable/Codable/Equatable, decode-defaulted
+   optionals). 2. New `WireCapabilities` flag (decode-default false) if a client will *send* a
+   new tag. 3. `ClientMsg`/`HostMsg` cases + `EnvelopeKey` + both codec switches in
+   `MessageEnvelope.swift`. 4. `SyncClient.Event` + `messageLoop`. 5. Handle in
+   `ConnectionHandler` (host) with a defaulted `SyncHostBridge` hook. 6. Handle-or-inert in
+   iOS `RemoteStore` (×2) + `HostConnection`. 7. Round-trip + legacy-tolerance tests in
+   `RunnerMessagesTests.swift`. 8. Build macOS AND iOS (xcodebuild) AND Linux.
