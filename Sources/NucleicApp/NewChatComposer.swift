@@ -359,6 +359,14 @@ struct NewChatComposer: View {
     /// Whether the chat about to start runs in orchestra (orchestration) mode.
     private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
 
+    /// Whether Orchestra is the selected mode, computed *without* going through `effectiveModel`
+    /// (which swaps in the supervisor model for Orchestra) so the two don't recurse. Orchestra is
+    /// control-gated, so off-control it's never active — mirrors `effectiveEffort`'s demotion.
+    private var orchestraSelected: Bool {
+        isControlProject
+            && ModelCatalog.isOrchestra(effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort)
+    }
+
     /// Whether the selected project is under Nucleic Control — the gate for Orchestra and the
     /// cue for the composer's lavender accent. Resolved from the summary so a Control project
     /// on a peer Mac themes and gates identically to a local one (its owner applies the same
