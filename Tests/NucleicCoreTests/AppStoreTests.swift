@@ -857,6 +857,45 @@ struct AppStoreTests {
         #expect(workerSummary.archived == true)
     }
 
+    @Test func nestedSubagentsRollUpUnderTheRootSupervisor() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        // Root → worker A → worker B: B is spawned by a session that is itself a subagent, so the
+        // whole tree must roll up under the root, not stop at A.
+        let root = try await store.createSession(in: project, title: "boss", prompt: "go")
+        let workerA = try await store.createSession(
+            in: project, title: "minion-a", prompt: "go", spawnedBy: root)
+        await waitFor { store.summaries.first { $0.id == workerA }?.status == .awaitingInput }
+        let workerB = try await store.createSession(
+            in: project, title: "minion-b", prompt: "go", spawnedBy: workerA)
+        await waitFor { store.summaries.first { $0.id == workerB }?.status == .awaitingInput }
+
+        // Tag: the direct spawner is preserved, and the root is propagated down the chain.
+        let a = try #require(store.summaries.first { $0.id == workerA })
+        let b = try #require(store.summaries.first { $0.id == workerB })
+        #expect(a.spawnedBySessionID == root)
+        #expect(a.rootSpawnedBySessionID == root)  // a direct worker's root is its supervisor
+        #expect(b.spawnedBySessionID == workerA)    // direct spawner unchanged
+        #expect(b.rootSpawnedBySessionID == root)   // …but it still rolls up under the root
+
+        // List: the root's Subagents panel shows the entire tree; an intermediate worker shows
+        // only its own direct children.
+        // (Set-compared: under the fixed test clock A and B share a `createdAt`, so their sort
+        // order isn't meaningful — only membership is.)
+        #expect(Set(store.subagentSummaries(for: root).map(\.id)) == [workerA, workerB])
+        #expect(store.subagentSummaries(for: workerA).map(\.id) == [workerB])
+
+        // Cascade still reaps the whole tree when the root goes away (recurses via the direct tag).
+        await store.deleteSession(root)
+        #expect(!store.summaries.contains { $0.id == root })
+        #expect(!store.summaries.contains { $0.id == workerA })
+        #expect(!store.summaries.contains { $0.id == workerB })
+    }
+
     @Test func loadSessionsSweepsWorkersOrphanedByAMissingSupervisor() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

@@ -126,6 +126,11 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// its parent's Subagents panel. `nil` for a user-started chat. Not carried on the wire, so a
     /// remote summary always reads `nil` (see the Mesh caveat).
     public var spawnedBySessionID: SessionID?
+    /// The root of this subagent's spawn lineage — the top-level chat every worker in the tree
+    /// descends from (a subagent may itself spawn subagents). Lets a root chat's Subagents panel
+    /// roll up its *entire* descendant tree, not just its direct workers. `nil` for a user-started
+    /// chat; like `spawnedBySessionID`, not carried on the wire. See `Session.rootSpawnedBySessionID`.
+    public var rootSpawnedBySessionID: SessionID?
 
     public init(
         _ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil,
@@ -154,6 +159,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.arrivedFromDeviceID = session.arrivedFromDeviceID
         self.hostID = nil
         self.spawnedBySessionID = session.spawnedBySessionID
+        self.rootSpawnedBySessionID = session.rootSpawnedBySessionID
     }
 
     /// Build a summary for a session that lives on a peer Mac (mesh session sync), from the
@@ -191,6 +197,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.arrivedFromDeviceID = wire.arrivedFrom?.deviceID
         self.hostID = hostID
         self.spawnedBySessionID = nil
+        self.rootSpawnedBySessionID = nil
     }
 
     /// List-row identity for the sidebar's per-project session rows. Origin-qualified because
@@ -4819,12 +4826,18 @@ public final class AppStore: ConflictArbiter {
             .count
     }
 
-    /// The subagents spawned by `sessionID` (Orchestra workers), oldest first — the list behind a
-    /// chat's Subagents panel. These are hidden from the sidebar (`isSubagent`) but stay in
-    /// `summaries`, so this reads straight off it and updates live as workers spawn and finish.
+    /// The subagents under `sessionID` (Orchestra workers), oldest first — the list behind a chat's
+    /// Subagents panel. These are hidden from the sidebar (`isSubagent`) but stay in `summaries`, so
+    /// this reads straight off it and updates live as workers spawn and finish.
+    ///
+    /// Rolls the whole spawn tree up under its root: a worker spawned by another worker carries the
+    /// root chat's id in `rootSpawnedBySessionID`, so querying the root returns the *entire*
+    /// descendant tree — not just its direct workers. Querying an intermediate worker still returns
+    /// its own direct children (via `spawnedBySessionID`), so each node's panel stays meaningful.
+    /// The two clauses coincide for a root's direct workers; `filter` yields each match once.
     public func subagentSummaries(for sessionID: SessionID) -> [SessionSummary] {
         summaries
-            .filter { $0.spawnedBySessionID == sessionID }
+            .filter { $0.rootSpawnedBySessionID == sessionID || $0.spawnedBySessionID == sessionID }
             .sorted { $0.createdAt < $1.createdAt }
     }
 
@@ -4940,6 +4953,14 @@ public final class AppStore: ConflictArbiter {
         // nvrsion sessions all live on the shared trunk branch (their lock domain, NVRSION §10);
         // they have no fork point (`baseSHA`) and no nesting — the trunk is the one shared base.
         let nvrsionBranch = nvrsionTrunkPath != nil ? project.nvrsion?.trunkBranch : nil
+        // Root of the spawn lineage (Orchestra nesting): a subagent inherits its spawner's root, so
+        // a worker spawned by another worker still rolls up under the one top-level chat. When the
+        // spawner is itself a top-level chat it has no root of its own, so it *is* the root. Read off
+        // the spawner's live summary; a direct caller that names a `spawnedBy` we don't know falls
+        // back to that spawner. `nil` when this isn't a spawned worker.
+        let spawnedByRoot = spawnedBy.map { spawner in
+            summaries.first { $0.id == spawner }?.rootSpawnedBySessionID ?? spawner
+        }
         let session = Session(
             id: sessionID, projectID: project.id, backend: backendID,
             title: title, status: trimmedPrompt.isEmpty ? .awaitingInput : .running,
@@ -4949,6 +4970,7 @@ public final class AppStore: ConflictArbiter {
             rootRef: nvrsionBranch ?? parentSession?.rootRef ?? resolvedBase.value,
             parentSessionID: nvrsionBranch != nil ? nil : parentSession?.id,
             spawnedBySessionID: spawnedBy,
+            rootSpawnedBySessionID: spawnedByRoot,
             model: resolvedModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,

@@ -155,6 +155,7 @@ struct GRDBMetadataStoreTests {
         #expect(loaded?.lastTurnDisposition == nil)  // v8 migration column, default null
         #expect(loaded?.archivedAt == nil)  // v16 migration column, default null
         #expect(loaded?.spawnedBySessionID == nil)  // v25 migration column, default null
+        #expect(loaded?.rootSpawnedBySessionID == nil)  // v26 migration column, default null
 
         // Upsert: change status + lastSeq + diffstat + disposition + archive stamp.
         session.status = .finished
@@ -164,6 +165,7 @@ struct GRDBMetadataStoreTests {
         session.archived = true
         session.archivedAt = now.addingTimeInterval(3600)
         session.spawnedBySessionID = SessionID(rawValue: "supervisor-1")
+        session.rootSpawnedBySessionID = SessionID(rawValue: "root-1")
         try await store.saveSession(session)
 
         let reloaded = try await store.loadSession(id: session.id)
@@ -173,6 +175,7 @@ struct GRDBMetadataStoreTests {
         #expect(reloaded?.lastTurnDisposition == .completed)  // v8 round-trip
         #expect(reloaded?.archivedAt == now.addingTimeInterval(3600))  // v16 round-trip
         #expect(reloaded?.spawnedBySessionID == SessionID(rawValue: "supervisor-1"))  // v25 round-trip
+        #expect(reloaded?.rootSpawnedBySessionID == SessionID(rawValue: "root-1"))  // v26 round-trip
         // Still a single row.
         #expect(try await store.loadSessions(projectID: project.id).count == 1)
     }
