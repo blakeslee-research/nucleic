@@ -614,7 +614,17 @@ private struct MacVMSettingsTab: View {
             if let baseOSVersion {
                 LabeledContent("Base image", value: "macOS \(baseOSVersion)")
             }
-            if let baseProgress, !linuxBuilding {
+            if building, baseProgress == nil, !linuxBuilding {
+                // `building` flips true synchronously on click, but the engine's first progress
+                // phase can be up to ~a minute out — it loads/validates the cached (~14 GB) restore
+                // image, or stages the provisioning share and boots the guest, before publishing a
+                // phase. Without this the panel just shows the greyed-out "…" menu and the action
+                // feels dead; a spinner bridges the gap until the real phase checklist takes over.
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Starting base image build…").settingsCaption()
+                }
+            } else if let baseProgress, !linuxBuilding {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(seenBuildPhases, id: \.self) { phase in
                         buildStageRow(
