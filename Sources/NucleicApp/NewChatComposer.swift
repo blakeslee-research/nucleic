@@ -633,35 +633,23 @@ struct NewChatComposerSheet: View {
     @State private var draft = ""
 
     var body: some View {
-        ZStack(alignment: .top) {
-            // Dismiss backdrop: a click in the empty space around the panel closes the sheet —
-            // the click-outside-to-close feel of a popover, which a plain modal sheet doesn't
-            // offer. It fills the whole sheet (see the fill frame below); the panel's own
-            // material intercepts its own clicks, so only the surrounding space dismisses.
-            Rectangle().fill(.black.opacity(0.001))
-                .contentShape(Rectangle())
-                .onTapGesture { dismiss() }
-            NewChatComposer(
-                draft: $draft, floating: true,
-                background: store.newChatComposerStartsInBackground,
-                initialEphemeral: store.newChatComposerStartsEphemeral)
-                // The panel keeps its own rounded card chrome; the sheet's own background is
-                // cleared below so the window shows through the empty space around it.
-                .background(.regularMaterial, in: .rect(cornerRadius: 16))
-                // Sit a little below the top of the window rather than flush under the toolbar.
-                .padding(.top, 28)
-        }
-        // Force the sheet to fill the presenting window instead of shrink-wrapping the panel.
-        // A content-sized sheet re-centers itself every time the panel's height changes, so
-        // pressing Return for a newline (which grows the text field) shoved the whole panel and
-        // reflowed it. Filling the window and top-anchoring the panel (ZStack alignment above)
-        // makes the field grow *downward* from a fixed top, and gives the dismiss backdrop the
-        // full window to catch clicks. The huge ideal makes the sheet want the whole window;
-        // macOS clamps it to the presenting view's bounds.
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .frame(idealWidth: 100_000, idealHeight: 100_000)
-        // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
-        // around the floating panel instead of a full-window sheet fill.
-        .presentationBackground(.clear)
+        NewChatComposer(
+            draft: $draft, floating: true,
+            background: store.newChatComposerStartsInBackground,
+            initialEphemeral: store.newChatComposerStartsEphemeral)
+            // The panel keeps its own rounded card chrome; the sheet shrink-wraps it into a
+            // compact popover bar (it is not meant to fill the window).
+            .background(.regularMaterial, in: .rect(cornerRadius: 16))
+            // A click in the empty space around the panel dismisses it — the click-outside-to-close
+            // feel of a popover. The panel's own material intercepts its clicks, so only the
+            // surrounding space dismisses.
+            .background {
+                Rectangle().fill(.black.opacity(0.001))
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismiss() }
+            }
+            // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
+            // around the floating panel instead of a full-window sheet fill.
+            .presentationBackground(.clear)
     }
 }
