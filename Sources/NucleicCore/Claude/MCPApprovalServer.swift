@@ -587,6 +587,15 @@ public actor MCPApprovalServer {
     /// the task finishes.
     private var handlerTasks: [UUID: Task<Void, Never>] = [:]
     private var handlerTaskIDsByToken: [String: Set<UUID>] = [:]
+    /// How often an SSE-streamed `tools/call` response emits a keepalive comment while its handler
+    /// is still running. A gated tool call can block for many minutes (a human answering `approve`,
+    /// a `nucleic_subagent` spawn awaiting a whole worker session); the spawned CLI's HTTP client
+    /// (Node/undici) aborts a request whose response stays byte-silent past its ~300s
+    /// headers/body timeout — a layer *below* the MCP SDK, so the pinned `MCP_TOOL_TIMEOUT` never
+    /// governs it. Emitting a keepalive well under that ceiling keeps the client's timeout (and
+    /// every relay's idle clock) from ever firing on a legitimately long call. Set via ``init`` so a
+    /// test can shorten it. See ``respondStreamingToolCall(_:on:)``.
+    private let sseKeepaliveInterval: Duration
     public private(set) var port: UInt16 = 0
     /// The bound unix-socket path when started via ``start(unixSocketPath:)`` (nil for a TCP
     /// bind). Recorded so ``stop()`` can unlink the socket file it created.
@@ -600,7 +609,11 @@ public actor MCPApprovalServer {
     /// permanently brick a shared control server. Nil when no unix socket is bound.
     private var boundUnixSocketInode: (dev: dev_t, ino: ino_t)?
 
-    public init() {}
+    /// `sseKeepaliveInterval` defaults to the production cadence; a test passes a short value to see
+    /// several keepalive frames within its window (see ``sseKeepaliveInterval``).
+    public init(sseKeepaliveInterval: Duration = .seconds(20)) {
+        self.sseKeepaliveInterval = sseKeepaliveInterval
+    }
 
     /// Returns the bound ephemeral port. `host` is the local interface to bind to;
     /// default loopback for host runs, `0.0.0.0` for sandbox runs so the containerized
@@ -1104,10 +1117,22 @@ public actor MCPApprovalServer {
             let prior = previous
             let taskID = UUID()
             let token = Self.bearerToken(of: request)
+            // A gated `tools/call` from an SSE-capable client is answered as a keepalive'd event
+            // stream (``respondStreamingToolCall``) so a handler that blocks for minutes never goes
+            // byte-silent long enough for the client to abort the request. Everything else keeps the
+            // buffered single-response path. Decided here on the actor (cheap: header-gated before any
+            // parse) so the streaming branch inherits the same per-request task registration, ordering
+            // (`await prior?.value`), and cancellation as the buffered one.
+            let streaming = streamableToolCall(from: request)
             let task = Task {
-                let response = await self.handle(request)
-                await prior?.value
-                try? await self.sendResponse(response, on: conn)
+                if streaming {
+                    await prior?.value
+                    await self.respondStreamingToolCall(request, on: conn)
+                } else {
+                    let response = await self.handle(request)
+                    await prior?.value
+                    try? await self.sendResponse(response, on: conn)
+                }
                 await self.handlerTaskFinished(taskID, token: token)
             }
             previous = task
@@ -1154,14 +1179,14 @@ public actor MCPApprovalServer {
         for id in handlerTaskIDsByToken[token] ?? [] { handlerTasks[id]?.cancel() }
     }
 
-    private struct HTTPRequest {
+    private struct HTTPRequest: Sendable {
         let method: String
         let path: String
         let headers: [String: String]  // lowercased keys
         let body: Data
     }
 
-    private struct HTTPResponse {
+    private struct HTTPResponse: Sendable {
         let status: Int
         let statusText: String
         let contentType: String?
@@ -1227,6 +1252,81 @@ public actor MCPApprovalServer {
         var payload = Data(head.utf8)
         payload.append(response.body)
         try await conn.send(payload)
+    }
+
+    // MARK: - SSE streaming for long-running tool calls
+
+    /// Response head for an SSE-streamed `tools/call` (see ``respondStreamingToolCall(_:on:)``).
+    /// No `Content-Length` — the body streams — and `Connection: close`, since the stream carries a
+    /// single JSON-RPC result and ends the connection right after it.
+    private static let sseResponseHead = Data(
+        ("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            + "Cache-Control: no-cache\r\nConnection: close\r\n\r\n").utf8)
+    /// One SSE keepalive frame — a `:`-prefixed comment the client ignores as an MCP message but
+    /// which still puts bytes on the wire, resetting the client's body timeout and every relay's
+    /// idle clock between here and the CLI.
+    private static let sseKeepaliveFrame = Data(": keepalive\n\n".utf8)
+
+    private enum StreamOutcome: Sendable {
+        case handled(HTTPResponse)
+        case keepaliveEnded
+    }
+
+    /// Whether `request` is a gated `tools/call` from an SSE-capable client — the calls that can
+    /// block for minutes and so must be answered as a keepalive'd stream rather than a byte-silent
+    /// buffered response. Cheap-gates on method + `Accept` before parsing the body, and requires a
+    /// registered tool for the token so an unauthorized request falls to the buffered path (which
+    /// returns the proper 401) instead of a 200 stream. A body that doesn't parse also falls back —
+    /// the buffered path emits the correct `-32700`.
+    private func streamableToolCall(from request: HTTPRequest) -> Bool {
+        guard request.method == "POST" else { return false }
+        guard (request.headers["accept"] ?? "").contains("text/event-stream") else { return false }
+        guard hasRegisteredMCPTool(Self.bearerToken(of: request)) else { return false }
+        guard let message = try? JSONValue(parsing: request.body) else { return false }
+        return message["method"]?.stringValue == "tools/call"
+    }
+
+    /// Answer a `tools/call` as an MCP Streamable-HTTP SSE response: flush the head immediately (so
+    /// the client's headers timeout is satisfied at once), emit a keepalive comment every
+    /// ``sseKeepaliveInterval`` while the handler runs, then deliver the JSON-RPC result as a single
+    /// `data:` event and close. Runs inside the caller's registered per-request task; the handler is
+    /// awaited through a structured task group so cancellation (token unregister / connection close)
+    /// still unwinds a parked spawn, and the keepalive child is cancelled and fully drained before
+    /// the result is written so the two never interleave on the socket.
+    private func respondStreamingToolCall(_ request: HTTPRequest, on conn: any ByteConn) async {
+        try? await conn.send(Self.sseResponseHead)
+        try? await conn.send(Self.sseKeepaliveFrame)
+
+        let interval = sseKeepaliveInterval
+        let response: HTTPResponse = await withTaskGroup(of: StreamOutcome.self) { group in
+            group.addTask { .handled(await self.handle(request)) }
+            group.addTask {
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: interval) } catch { break }  // cancelled → stop
+                    if Task.isCancelled { break }
+                    try? await conn.send(Self.sseKeepaliveFrame)
+                }
+                return .keepaliveEnded
+            }
+            var result: HTTPResponse?
+            for await outcome in group {
+                if case .handled(let r) = outcome {
+                    result = r
+                    group.cancelAll()  // stop keepalives; keep draining so the child fully returns
+                }
+            }
+            // Unreachable in practice (`handle` always returns), but keep the stream well-formed.
+            return result
+                ?? HTTPResponse(
+                    status: 200, statusText: "OK", contentType: "application/json",
+                    body: Data("{}".utf8))
+        }
+
+        var event = Data("data: ".utf8)
+        event.append(response.body)  // compact single-line JSON-RPC — one `data:` line is valid SSE
+        event.append(Data("\n\n".utf8))
+        try? await conn.send(event)
+        conn.close()  // single-response stream: close so the connection/thread frees immediately
     }
 
     // MARK: - MCP / JSON-RPC dispatch
