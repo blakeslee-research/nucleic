@@ -677,13 +677,15 @@ public actor SessionController {
             ) { _, new in new }
         }
 
-        // The shared control container can run its control plane over a vsock-relayed unix socket
-        // (no IP listener → no macOS prompts) when enabled — it's the long-lived, token-multiplexed
-        // box the per-container socket + in-guest bridge are designed for. Per-session containers
-        // stay on the gateway-TCP path. `nil` → legacy TCP (the default).
-        let controlSocketHostPath: String? =
-            (shared && ContainerServiceSettings.vsockControlPlaneEnabled)
-            ? ApprovalServerRegistry.controlSocketPath(for: name) : nil
+        // Control plane: EVERY containerized run rides the vsock-relayed unix socket (no IP
+        // listener → no macOS local-network prompts). The vsock control plane is mandatory — the
+        // legacy gateway-TCP path is retired, for per-session containers too. A shared control
+        // container meets the long-lived registry server at its container-stable path; a
+        // per-session container gets its own socket (same app-owned runtime dir, keyed by its
+        // unique name), served by its backend's own server. Requires the in-guest bridge —
+        // sandbox image ≥ v4; a custom image must carry `node` + the bridge script, enforced by
+        // the engine's fresh-clone preflight so a bridge-less image fails loudly at start.
+        let controlSocketHostPath = ApprovalServerRegistry.controlSocketPath(for: name)
 
         return ContainerSpec(
             name: name,

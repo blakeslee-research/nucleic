@@ -106,9 +106,12 @@ public struct ContainerSpec: Sendable, Equatable {
     /// interceptor endpoint. When set, ``ContainerEngine`` relays it into the guest over vsock (the
     /// framework's `UnixSocketConfiguration(.into)`), where it appears at ``controlSocketGuestPath``,
     /// so the agent's MCP bridge and the git/gh/command shims reach the host with **no IP listener**
-    /// (hence no macOS incoming-connection / local-network prompts). `nil` → no relay (the legacy
-    /// TCP-over-vmnet-gateway path). MUST be short: AF_UNIX `sun_path` caps at ~104 bytes, so it
-    /// lives under a short dir (e.g. `/tmp`), never the long Application-Support session path.
+    /// (hence no macOS incoming-connection / local-network prompts). The vsock control plane is
+    /// MANDATORY for session containers — `SessionController` sets this on every session spec
+    /// (shared and per-session), and backends refuse a containerized run without it. `nil` only for
+    /// agent-created throwaway containers (`linux_container`), which run no control plane. MUST be
+    /// short: AF_UNIX `sun_path` caps at ~104 bytes, so it lives under a short dir, never the long
+    /// Application-Support session path.
     public let controlSocketHostPath: String?
 
     /// Fixed in-guest path the relayed control socket appears at; the in-container control bridge

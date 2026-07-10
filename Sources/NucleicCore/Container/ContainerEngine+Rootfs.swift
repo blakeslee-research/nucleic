@@ -122,6 +122,21 @@ extension ContainerEngine {
         _ = try? await runToCompletion(container, ["sh", "-c", script])
     }
 
+    /// Preflight for the mandatory vsock control plane: the guest must be able to run the
+    /// in-container control bridge — `node` on PATH plus the bridge script the init already tried
+    /// to launch at start. Both ship in sandbox images ≥ `v4`; a custom image lacking either would
+    /// leave the agent with no route to the host control endpoint, surfacing only as the CLI's
+    /// opaque "Available MCP tools: none". Run once per fresh clone; throws an actionable error.
+    func verifyControlBridge(_ spec: ContainerSpec, in container: LinuxContainer) async throws {
+        let probe = "command -v node >/dev/null 2>&1 && test -f \(Self.controlBridgeGuestPath)"
+        let exitCode = (try? await runToCompletion(container, ["sh", "-c", probe])) ?? -1
+        guard exitCode != 0 else { return }
+        throw ContainerError.startFailed(
+            "image \(spec.image) can't run the mandatory vsock control plane: it must provide "
+                + "`node` and \(Self.controlBridgeGuestPath). Base custom images on "
+                + "\(ProjectSandbox.defaultImage) (v4 or later).")
+    }
+
     // MARK: - Disk GC (the daemonless replacement for orphan reaping)
 
     /// On launch / after teardown: delete per-container rootfs clones whose name isn't in

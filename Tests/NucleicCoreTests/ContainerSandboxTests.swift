@@ -40,14 +40,16 @@ struct ContainerSandboxTests {
 
     // MARK: - ContainerSpec control-socket relay plumbing (no VM required)
 
-    /// The optional control-socket relay defaults off, survives the `renamed` copy the engine
-    /// boundary makes for shared control containers, and exposes the agreed fixed guest mount point
-    /// the in-guest bridge/shims connect to.
+    /// The optional control-socket relay defaults off at the STRUCT level (agent-created throwaway
+    /// containers run no control plane; session specs always set it — the vsock control plane is
+    /// mandatory), survives the `renamed` copy the engine boundary makes for shared control
+    /// containers, and exposes the agreed fixed guest mount point the in-guest bridge/shims
+    /// connect to.
     @Test func controlSocketRelayPlumbing() {
         let base = ContainerSpec(
             name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
             idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h")
-        #expect(base.controlSocketHostPath == nil)  // default: no relay (legacy TCP path)
+        #expect(base.controlSocketHostPath == nil)  // struct default: no relay (no control plane)
 
         let wired = ContainerSpec(
             name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
