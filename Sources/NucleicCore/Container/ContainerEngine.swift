@@ -600,6 +600,14 @@ public actor ContainerEngine {
 
         if freshlyCloned {
             await seed(spec, in: container)
+            // The vsock control plane is mandatory for agent containers, and its in-guest half —
+            // `node` + the control bridge — rides in the image (sandbox image ≥ v4). A custom
+            // image missing either would otherwise surface only as the agent CLI's opaque
+            // "Available MCP tools: none" once the agent can't reach the host; probe once per
+            // fresh clone and fail the start loudly and actionably instead.
+            if spec.controlSocketHostPath != nil {
+                try await verifyControlBridge(spec, in: container)
+            }
         }
         return (spec.name, gateway)
     }

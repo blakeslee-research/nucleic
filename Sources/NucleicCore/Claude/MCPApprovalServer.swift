@@ -555,6 +555,11 @@ public actor MCPApprovalServer {
     /// unreachable `:0` endpoint — stalling that session's first gated tool. Cleared when the bind
     /// settles (success or failure), so a failed bind can be retried.
     private var tcpStartTask: Task<UInt16, Error>?
+    /// The interface the live TCP listener was bound to (`"127.0.0.1"` / `"0.0.0.0"`), nil when no
+    /// TCP listener is bound. Lets ``start(host:)`` detect a run that needs a *wider* bind than the
+    /// cached one (a loopback bind can't serve a containerized child over the VM gateway) and rebind
+    /// instead of returning a port the child can never reach. Internal (not private) for tests.
+    private(set) var boundTCPHost: String?
     private var handlers: [String: Handler] = [:]
     private var conflictHandlers: [String: ConflictHandler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
@@ -593,12 +598,40 @@ public actor MCPApprovalServer {
     /// `claude` can reach the approval server over the VM gateway (bearer-token gated).
     @discardableResult
     public func start(host: String = "127.0.0.1") async throws -> UInt16 {
-        if listener != nil { return port }  // already bound → real port is published
+        // Self-heal (the TCP mirror of `start(unixSocketPath:)`). The shared control-container
+        // server is long-lived — on the default (non-vsock) transport it serves EVERY session in
+        // the container over this one TCP bind — so it must not trust its first bind forever.
+        // Keep the cached listener only while it is still `.ready` AND already serves the
+        // requested interface (a wildcard bind serves loopback too; the reverse does not — a
+        // loopback bind is unreachable from a containerized child over the VM gateway). A
+        // listener that died post-`.ready` (network-stack transition, external cancel) would
+        // otherwise keep publishing its stale port, which every new session baked into an
+        // unreachable MCP config — surfacing as the CLI's opaque "Available MCP tools: none" and
+        // poisoning ALL new sessions sharing the server until an app restart.
+        if let existing = listener {
+            let servesHost = boundTCPHost == host || boundTCPHost == "0.0.0.0"
+            if existing.state == .ready, port != 0, servesHost { return port }
+            invalidateTCPListener(existing)  // dead or too-narrow bind — rebind below
+        }
         if let task = tcpStartTask { return try await task.value }  // bind in flight → join it
         let task = Task { [self] in try await bind(host: host) }
         tcpStartTask = task
         defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
         return try await task.value
+    }
+
+    /// Drop the cached TCP bind because its listener is no longer usable — it died after `.ready`
+    /// (`.failed` on a network-stack transition, an out-from-under cancel) or it's bound to a
+    /// narrower interface than the run needs. Clears `listener`/`port`/`boundTCPHost` so the next
+    /// ``start(host:)`` rebinds fresh instead of returning the stale port. Identity-checked so a
+    /// listener that was already replaced (``stop()``, an earlier self-heal) can't clobber its
+    /// successor's live bind. Established connections are independent of the listener and unaffected.
+    private func invalidateTCPListener(_ dead: NWListener) {
+        guard listener === dead else { return }
+        listener = nil
+        port = 0
+        boundTCPHost = nil
+        dead.cancel()
     }
 
     /// Bind the server to a **unix domain socket** instead of a TCP port — the transport for a
@@ -769,22 +802,48 @@ public actor MCPApprovalServer {
         }
 
         let resumeOnce = OnceBox()
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if resumeOnce.claim() { cont.resume() }
-                case .failed(let error), .waiting(let error):
-                    if resumeOnce.claim() { cont.resume(throwing: error) }
-                default:
-                    break
+        // The handler stays installed for the listener's whole life: first it settles the bind
+        // (resuming the continuation exactly once), then it keeps watching so a post-`.ready`
+        // death — `.failed` on a network-stack transition, an out-from-under `.cancelled` —
+        // invalidates the cached bind and the next `start(host:)` rebinds, instead of the dead
+        // listener's stale port poisoning every new session that shares this server.
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                listener.stateUpdateHandler = { [weak self, weak listener] state in
+                    switch state {
+                    case .ready:
+                        if resumeOnce.claim() { cont.resume() }
+                    case .waiting(let error):
+                        // Only a bind-time failure; post-`.ready` waiting may recover — leave it.
+                        if resumeOnce.claim() { cont.resume(throwing: error) }
+                    case .failed(let error):
+                        if resumeOnce.claim() {
+                            cont.resume(throwing: error)
+                        } else if let self, let listener {
+                            Task { await self.invalidateTCPListener(listener) }
+                        }
+                    case .cancelled:
+                        if resumeOnce.claim() {
+                            cont.resume(throwing: CancellationError())
+                        } else if let self, let listener {
+                            Task { await self.invalidateTCPListener(listener) }
+                        }
+                    default:
+                        break
+                    }
                 }
+                listener.start(queue: .global(qos: .userInitiated))
             }
-            listener.start(queue: .global(qos: .userInitiated))
+        } catch {
+            // A `.waiting` bind failure leaves the listener alive and able to become ready later —
+            // cancel it so an unpublished listener can't linger holding a socket nobody knows about.
+            listener.cancel()
+            throw error
         }
         // Ready and bound: publish atomically (no suspension between these and the return).
         self.listener = listener
         self.port = listener.port?.rawValue ?? 0
+        self.boundTCPHost = host
         return self.port
     }
 
@@ -793,6 +852,7 @@ public actor MCPApprovalServer {
         tcpStartTask = nil
         listener?.cancel()
         listener = nil
+        boundTCPHost = nil
         unixAcceptSource?.cancel()  // its cancel handler closes the listening fd
         unixAcceptSource = nil
         unixListenFD = nil
@@ -813,6 +873,15 @@ public actor MCPApprovalServer {
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
+    }
+
+    /// TEST-ONLY seam: cancel the live TCP listener *out from under* the cached bind — simulating
+    /// the post-`.ready` death (a network-stack `.failed`, an external cancel) that the state
+    /// watcher and ``start(host:)``'s re-validation exist to heal. Does NOT clear the cached
+    /// `listener`/`port`, so tests can observe the watcher doing that itself. Internal for
+    /// `@testable` access; never called from production code.
+    func debugCancelTCPListenerOutFromUnder() {
+        listener?.cancel()
     }
 
     public func register(token: String, handler: @escaping Handler) {

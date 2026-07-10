@@ -53,8 +53,8 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// changes — the new tag has no cache yet, so the next session pulls it fresh and launch-time
     /// reconcile prunes the superseded cache. (`v2` added the cross-language build tools:
     /// build-essential/make, python3/pip. `v3` added the GitHub CLI `gh` plus `curl`. `v4` added the
-    /// Codex + Grok CLIs and `control-bridge.js` — the latter is REQUIRED by the now-default vsock
-    /// control plane, so `v4` must ship before `vsockControlPlaneEnabled` defaults on. `v5` added
+    /// Codex + Grok CLIs and `control-bridge.js` — the latter is REQUIRED by the now-mandatory vsock
+    /// control plane, so every image from `v4` on must keep shipping it. `v5` added
     /// `openssh-client` for `ssh-keygen`, so the agent can sign commits with `gpg.format=ssh`.)
     /// Keep in lockstep with `.github/workflows/sandbox-image.yml`'s `IMAGE_TAG`.
     public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v5"
@@ -473,20 +473,12 @@ public enum ContainerServiceSettings {
         defaults.bool(forKey: splitControlContainersByBackendKey)
     }
 
-    /// When on, a shared Nucleic Control container's control plane (the approval MCP server + the
-    /// git/gh/command interceptor endpoint) runs over a **vsock-relayed unix socket** instead of
-    /// TCP/HTTP on the VM gateway — so macOS raises no incoming-connection / local-network prompts.
-    /// The agent and the interceptor shims reach the host through an in-container loopback bridge
-    /// that forwards to the relayed socket (see `docs/VSOCK_CONTROL_PLANE.md`). **On by default** as
-    /// of sandbox image `v4` (which ships `control-bridge.js`); set the key to `false` to fall back to
-    /// the legacy gateway-TCP path. Because it requires the bridge in the image, the default must move
-    /// in lockstep with `ProjectSandbox.defaultImage` being a bridge-bearing tag (≥ `v4`).
-    public static let vsockControlPlaneEnabledKey = "nucleic.container.vsockControlPlane"
-
-    /// **Always on.** The vsock control plane is mandatory — there is no longer a user-facing toggle
-    /// to disable it, and any previously stored preference is ignored. The legacy gateway-TCP fallback
-    /// path has been retired now that every shipping sandbox image (≥ `v4`) carries `control-bridge.js`.
-    public static var vsockControlPlaneEnabled: Bool { true }
+    // The vsock control plane (the approval MCP server + interceptor endpoint over a
+    // vsock-relayed unix socket, `docs/VSOCK_CONTROL_PLANE.md`) is MANDATORY — always on for
+    // every containerized run, shared and per-session alike. The old
+    // `nucleic.container.vsockControlPlane` toggle and the legacy gateway-TCP fallback are
+    // retired: every shipping sandbox image (≥ `v4`) carries `control-bridge.js`, and a custom
+    // image without it fails loudly at container start (the engine's fresh-clone preflight).
 
     /// Whether the in-container **bash command tracer** is active. The tracer installs a `DEBUG`/
     /// `EXIT` trap (sourced via `BASH_ENV`) that records EVERY command the agent runs inside a Bash

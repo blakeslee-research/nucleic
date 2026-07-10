@@ -274,6 +274,12 @@ public actor ClaudeCodeBackend: AgentBackend {
     public func shutdown() async {
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")
+        // Release this backend's OWN approval server — its loopback TCP listener (host runs) or
+        // its per-session control socket (per-session containers), which would otherwise linger
+        // on disk after the session ends. Never the registry's shared server (`runServer` on a
+        // control-container run): other sessions in that container are still using it, and a
+        // future run of this backend re-`start()`s idempotently either way.
+        await approvalServer.stop()
         guard let handle else { return }
         handle.closeStdin()
         await handle.terminate()
@@ -327,26 +333,23 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             runServer = server
 
-            // 0b. Sandbox: if this run is containerized, bring the container up first so we know the
-            // host-gateway address the child must use to reach us.
+            // 0b. Sandbox: if this run is containerized, bring the container up first (its init
+            // also launches the in-guest control bridge the child reaches us through).
             let sandbox = (run.container != nil) ? containerManager : nil
-            var mcpHost = "127.0.0.1"
             if let sandbox, let cspec = run.container {
-                let (name, gateway) = try await sandbox.ensureRunning(cspec)
+                let (name, _) = try await sandbox.ensureRunning(cspec)
                 activeContainerName = name
-                mcpHost = gateway
             }
 
-            // 1. Approval bridge: per-session bearer token → handler. For a containerized
-            // child we bind on all interfaces (gated by the bearer token) so it can reach
-            // us over the VM gateway; otherwise loopback as before.
+            // 1. Approval bridge: per-session bearer token → handler.
             let token = UUID().uuidString
             serverToken = token
-            // Transport: with a relayed control socket, serve ONLY on the unix socket — no IP
-            // listener at all, so macOS raises no incoming-connection / local-network prompts. The
-            // agent + interceptor shims reach us via the in-guest loopback bridge (which forwards to
-            // the relayed socket), so the control endpoint is `127.0.0.1:<bridge port>` inside the
-            // VM. Otherwise the legacy path: bind the gateway (containerized) or loopback (host).
+            // Transport: a containerized child ALWAYS rides the vsock control plane — we serve
+            // ONLY on the relayed unix socket, no IP listener at all, so macOS raises no
+            // incoming-connection / local-network prompts. The agent + interceptor shims reach us
+            // via the in-guest loopback bridge (which forwards to the relayed socket), so the
+            // control endpoint is `127.0.0.1:<bridge port>` inside the VM. A host (non-container)
+            // run keeps the loopback TCP listener; the gateway-TCP path for containers is retired.
             let port: UInt16
             let controlHost: String
             if let controlSock = run.container?.controlSocketHostPath {
@@ -362,9 +365,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                         "approval control socket \(controlSock) is not listening "
                             + "(control endpoint unreachable)")
                 }
+            } else if run.container != nil {
+                // Every containerized spec carries a control socket (SessionController sets it
+                // unconditionally). A spec without one would silently fall back to a TCP endpoint
+                // the guest can't reach — enforce the invariant loudly instead.
+                throw BackendError.spawnFailed(
+                    "containerized run has no control socket — the vsock control plane is mandatory")
             } else {
-                port = try await server.start(host: sandbox != nil ? "0.0.0.0" : "127.0.0.1")
-                controlHost = mcpHost
+                port = try await server.start(host: "127.0.0.1")
+                controlHost = "127.0.0.1"
                 // A bound listener always reports a non-zero ephemeral port; a 0 here means the
                 // approval server didn't actually bind, so the agent could never reach us and would
                 // silently stall on its first gated tool. Fail the run loudly instead.
@@ -628,11 +637,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                     .merging(cspec.env) { _, new in new }
                     .merging(run.extraEnv) { _, new in new }
                 // Tell the in-container `git` shim where to report (the host approval server,
-                // reached over the VM gateway) and under which per-session bearer token. The
-                // env is inherited by every git subprocess the agent spawns.
+                // reached over the in-guest control bridge) and under which per-session bearer
+                // token. The env is inherited by every git subprocess the agent spawns.
                 if cspec.installGitInterceptor {
                     // Point the in-container git/gh/command interceptor at the host control endpoint
-                    // (gateway+TCP, or the loopback control bridge on the vsock path). Shared helper
+                    // (the loopback control bridge, forwarding to the relayed socket). Shared helper
                     // so every containerized backend wires the interceptor identically.
                     env.merge(
                         CommandInterceptor.hookEnv(

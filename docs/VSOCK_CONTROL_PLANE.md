@@ -21,7 +21,7 @@ Egress (the agent's outbound internet — Anthropic API, `git`, `npm`, `gh`) sta
 | | Transport | Carries | Status |
 |---|---|---|---|
 | stdio | virtio-vsock | `stream-json` / NDJSON prompt | already vsock — untouched |
-| control plane | unix socket relayed over vsock (via in-guest loopback bridge) | approvals (MCP), git/gh/command interceptor events | **default** as of sandbox image `v4`; legacy gateway-TCP kept behind the off switch |
+| control plane | unix socket relayed over vsock (via in-guest loopback bridge) | approvals (MCP), git/gh/command interceptor events | **mandatory** (2026-07-09) for every containerized run — shared AND per-session; the toggle and the legacy gateway-TCP path are retired |
 | egress | vmnet NAT (gateway) | agent's outbound internet — Anthropic API, `git`, `npm`, `gh` + DNS | stays on NAT by design (§7) — can't ride vsock |
 
 ## Current state of Channel 2 (before this work)
@@ -133,21 +133,24 @@ init child, so it reaches the **root-owned** relayed socket, while the non-root 
 interceptor shims only ever touch **loopback TCP** — no socket-permission juggling, and (crucially)
 **the git/gh/command shims need no change**: they keep POSTing HTTP, now to the loopback bridge.
 
-Host side (`ClaudeCodeBackend`): when the run's container carries a `controlSocketHostPath`, the
-(shared) server is started on the **UDS only — no IP listener at all** — and the control endpoint
-handed to the agent + shims becomes `127.0.0.1:<bridge port>` (`mcpConfig` + the `NUCLEIC_*_HOOK_URL`
-env). Otherwise the legacy gateway-TCP path is used unchanged.
+Host side (`ClaudeCodeBackend`): the run's container always carries a `controlSocketHostPath`, so the
+server is started on the **UDS only — no IP listener at all** — and the control endpoint handed to
+the agent + shims becomes `127.0.0.1:<bridge port>` (`mcpConfig` + the `NUCLEIC_*_HOOK_URL` env). A
+containerized spec without a control socket fails the run loudly (the invariant is enforced, not
+silently degraded).
 
-### 4. Wiring + the gate — DONE; default ON as of image `v4`
+### 4. Wiring — DONE; MANDATORY as of 2026-07-09 (was: gated, then default-on with image `v4`)
 
-One flag gates the whole vertical: `ContainerServiceSettings.vsockControlPlaneEnabled` (now **default
-on** — `true` when unset, an explicit stored `false` still wins; Settings → "Control plane over
-vsock"). `SessionController.containerSpec()` sets
-`controlSocketHostPath = ApprovalServerRegistry.controlSocketPath(for: name)` only for a shared
-control container when the flag is on; everything downstream keys off that one field (relay attach,
-init bridge, UDS-only server, loopback endpoint). Flag off → byte-for-byte the legacy path. The
-default was moved in lockstep with `ProjectSandbox.defaultImage` reaching a bridge-bearing tag (`v4`),
-since the path requires `control-bridge.js` in the image.
+The gate is gone: `ContainerServiceSettings.vsockControlPlaneEnabled` and its defaults key were
+retired (the Settings toggle had already been removed). `SessionController.containerSpec()` sets
+`controlSocketHostPath = ApprovalServerRegistry.controlSocketPath(for: name)` for **every**
+containerized spec — shared control containers AND per-session sandbox containers; everything
+downstream keys off that one field (relay attach, init bridge, UDS-only server, loopback endpoint).
+A shared control container meets the long-lived registry server; a per-session container's socket is
+served by its backend's own per-backend server (stopped — and the socket unlinked — at backend
+shutdown). Because the path requires `control-bridge.js` + `node` in the image (sandbox image ≥
+`v4`), `ContainerEngine` probes for both once per fresh clone and fails the start with an actionable
+error when a custom image lacks them.
 
 ### 5. Auth — unchanged
 
@@ -155,13 +158,14 @@ The per-session bearer token is unchanged: it still rides the HTTP `Authorizatio
 loopback → bridge → UDS), validated host-side exactly as before, and still disambiguates sessions on
 the shared per-container socket.
 
-### 6. Remove the IP listener — DONE on the flag path
+### 6. Remove the IP listener — DONE
 
-On the flag-on (now default) path the server never binds TCP (`start(unixSocketPath:)` only), so there
-is no control-plane `NWListener` and `mcpConfig` carries no gateway host/port — the macOS
-incoming-connection / local-network prompts have nothing to fire on. The legacy TCP path is retained
-behind an explicit `vsockControlPlane = false` for fallback; it can be deleted once the vsock path has
-soaked on real hardware.
+For every containerized run the server never binds TCP (`start(unixSocketPath:)` only), so there is
+no control-plane `NWListener` and `mcpConfig` carries no gateway host/port — the macOS
+incoming-connection / local-network prompts have nothing to fire on. The legacy gateway-TCP fallback
+is deleted; `ClaudeCodeBackend` refuses a containerized run whose spec somehow lacks a control socket
+(fail-loud, never silently degrade to an endpoint the guest can't reach). TCP survives only as the
+host (non-container) runs' loopback listener.
 
 ### 6b. Grok & Codex control containers — PARTIAL (behind the flag)
 
@@ -171,7 +175,7 @@ The container infra is backend-agnostic (registry keyed by name, the `nucleic-co
 gap. Done this pass:
 
 - **`GrokACPBackend` / `CodexAppServerBackend`** gained a container-exec path: when a run carries a
-  vsock control socket (so: flag on + shared control container) and a `ContainerManager` is present,
+  vsock control socket (now: every containerized run) and a `ContainerManager` is present,
   the agent execs **inside the shared control container** (stdio over vsock) instead of on the host —
   i.e. each agent family runs isolated in its own box ("agenticide" separation). Gated on that one
   signal, so default behavior is unchanged. Both backends' approvals are native over their own stdio
@@ -225,7 +229,7 @@ re-trigger them). **Only if** a Local Network prompt persists, tunnel egress ove
 `HTTPS_PROXY` → vsock → host forward proxy) and drop the IP interface — larger effort (DNS, non-HTTP
 protocols); do not start unless needed.
 
-## Now the default (image `v4`)
+## Now mandatory (2026-07-09; default since image `v4`)
 
 Promoted to default once the bridge-bearing image existed:
 
@@ -235,12 +239,10 @@ Promoted to default once the bridge-bearing image existed:
 2. `ProjectSandbox.defaultImage` bumped to `:v4`; the launch-time rootfs prune
    (`reconcileDisk`/`pruneObsoleteRootfs`) drops the stale `v3` cache and pulls `v4` fresh — no manual
    re-pull needed.
-3. `vsockControlPlaneEnabled` defaults on, so **Settings → Container → "Control plane over vsock"** is
-   on. Turn it off (or `defaults write … nucleic.container.vsockControlPlane -bool NO`) to fall back to
-   the legacy gateway-TCP path — no rebuild needed.
-
-The first Nucleic Control session on real hardware is the validation: run the checklist below. Once it
-has soaked, the legacy TCP path (§6) can be deleted.
+3. Then made **mandatory**: the Settings toggle, the `nucleic.container.vsockControlPlane` defaults
+   key, and the legacy gateway-TCP fallback are all retired. Every containerized run — the shared
+   control containers and per-session sandbox containers alike — rides the relayed socket; custom
+   images must provide `node` + `control-bridge.js` (enforced by the engine's fresh-clone preflight).
 
 ### Manual verification checklist (first real-hardware run)
 
