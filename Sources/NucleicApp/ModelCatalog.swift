@@ -252,6 +252,9 @@ enum ModelCatalog {
     static var storedDefaultEffort: String {
         UserDefaults.standard.string(forKey: defaultEffortKey) ?? fallbackEffort
     }
+    static var storedDefaultSupervisorModel: String {
+        UserDefaults.standard.string(forKey: defaultSupervisorModelKey) ?? fallbackSupervisorModel
+    }
     static var storedDefaultOrchestraWorkerModel: String {
         UserDefaults.standard.string(forKey: defaultOrchestraWorkerModelKey) ?? fallbackOrchestraWorkerModel
     }
