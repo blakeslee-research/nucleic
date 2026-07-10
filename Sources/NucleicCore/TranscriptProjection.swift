@@ -158,7 +158,8 @@ public enum TranscriptProjection {
         -> (items: [TranscriptItem], lockLines: [String: [NoteLock]])
     {
         let (topLevel, byParent) = partition(events)
-        let (folded, lockLines) = foldLockNotes(flatItems(topLevel), worktreeRoot: worktreeRoot)
+        let flat = dropNarratedToolCards(flatItems(topLevel))
+        let (folded, lockLines) = foldLockNotes(flat, worktreeRoot: worktreeRoot)
         let items = coalesceToolRuns(folded).map { attachSubagentChildren($0, byParent: byParent, depth: 0) }
         return (items, lockLines)
     }
@@ -247,12 +248,49 @@ public enum TranscriptProjection {
         return ConflictDetector.normalize(p)
     }
 
+    /// The tools whose calls the backend also narrates as a pretty inline note (a
+    /// `NoteEvent.narratesTool` line — e.g. `mac_vm_control` → "Shutting down the macOS VM…"). Their
+    /// generic tool card just repeats the call, so `dropNarratedToolCards` removes it in favor of the
+    /// friendly line. Names are fully qualified, matching the `ToolCall.name` the MCP tools carry.
+    private static let narratedToolNames: Set<String> = [
+        MCPApprovalServer.qualifiedMacVMControlToolName,
+        MCPApprovalServer.qualifiedLinuxVMControlToolName,
+    ]
+
+    /// Drop the generic tool card for a VM-control call the backend also narrated as a pretty inline
+    /// note, so the transcript shows the friendly line ("Shutting down the macOS VM…") instead of a
+    /// redundant `mcp__nucleic__mac_vm_control` card. Each narration note (`NoteEvent.narratesTool`)
+    /// is matched to the nearest *preceding* narrated-tool card — the op that emitted it, since the
+    /// note is dropped mid-handler right after the call's card anchors — skipping rows that draw
+    /// nothing; that card is removed and the note keeps rendering as the standalone row it already
+    /// is. A narration note with no matching card in view (a replayed transcript missing the call, or
+    /// the nearest card being some other tool) is left untouched — the line still shows, exactly as
+    /// before, and no unrelated card is ever removed. Runs on the flat items, before coalescing, so a
+    /// dropped card can't first be folded into a `.toolGroup`.
+    private static func dropNarratedToolCards(_ flat: [TranscriptItem]) -> [TranscriptItem] {
+        var drop = Set<Int>()
+        for (i, item) in flat.enumerated() {
+            guard case .event(let event) = item, case .note(let note) = event.kind,
+                  note.narratesTool else { continue }
+            for j in stride(from: i - 1, through: 0, by: -1) {
+                if flat[j].rendersNothing { continue }
+                if case .tool(_, let call, _, _, _) = flat[j],
+                   narratedToolNames.contains(call.name), !drop.contains(j) {
+                    drop.insert(j)
+                }
+                break  // only the nearest rendered row can be this note's card
+            }
+        }
+        guard !drop.isEmpty else { return flat }
+        return flat.enumerated().filter { !drop.contains($0.offset) }.map(\.element)
+    }
+
     /// Projects one scope's events into items, then nests each subagent spawn's own activity
     /// (drawn from `byParent`) as its `children`, recursing for subagents-within-subagents.
     private static func project(
         _ events: [AgentEvent], byParent: [String: [AgentEvent]], depth: Int
     ) -> [TranscriptItem] {
-        let items = coalesceToolRuns(flatItems(events))
+        let items = coalesceToolRuns(dropNarratedToolCards(flatItems(events)))
         guard depth < maxSubagentDepth else { return items }
         return items.map { attachSubagentChildren($0, byParent: byParent, depth: depth) }
     }

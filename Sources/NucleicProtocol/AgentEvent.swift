@@ -348,11 +348,17 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     /// guest. Lets the transcript render it with an "Open VM Monitor" button (which surfaces the
     /// monitor panel for the chat) instead of a plain log line. `false` for every other note.
     public let vmMonitor: Bool
+    /// Whether this note *is* the pretty inline narration of a tool call — the friendly line the
+    /// backend drops for a `mac_vm_control` / `linux_vm_control` op ("Shutting down the macOS VM…").
+    /// Its own generic tool card would just repeat the call, so the display projection drops that
+    /// card and keeps this line (see `TranscriptProjection.dropNarratedToolCards`). `false` for
+    /// every note that isn't standing in for a tool card.
+    public let narratesTool: Bool
 
     public init(
         text: String, icon: String? = nil, autoshipShipped: Bool = false,
         lockEvent: Bool = false, lock: NoteLock? = nil, toolCallID: String? = nil,
-        vmMonitor: Bool = false
+        vmMonitor: Bool = false, narratesTool: Bool = false
     ) {
         self.text = text
         self.icon = icon
@@ -361,10 +367,11 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.lock = lock
         self.toolCallID = toolCallID
         self.vmMonitor = vmMonitor
+        self.narratesTool = narratesTool
     }
 
     private enum CodingKeys: String, CodingKey {
-        case text, icon, autoshipShipped, lockEvent, lock, toolCallID, vmMonitor
+        case text, icon, autoshipShipped, lockEvent, lock, toolCallID, vmMonitor, narratesTool
     }
 
     public init(from decoder: Decoder) throws {
@@ -382,6 +389,8 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.toolCallID = try c.decodeIfPresent(String.self, forKey: .toolCallID)
         // Notes predating the VM-monitor marker default to "not a VM-opened note".
         self.vmMonitor = try c.decodeIfPresent(Bool.self, forKey: .vmMonitor) ?? false
+        // Notes predating the tool-narration marker default to "not a tool narration".
+        self.narratesTool = try c.decodeIfPresent(Bool.self, forKey: .narratesTool) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -394,6 +403,7 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         try c.encodeIfPresent(lock, forKey: .lock)
         try c.encodeIfPresent(toolCallID, forKey: .toolCallID)
         if vmMonitor { try c.encode(vmMonitor, forKey: .vmMonitor) }
+        if narratesTool { try c.encode(narratesTool, forKey: .narratesTool) }
     }
 
     /// Prefix shared by every autoship transcript note (merging/merged/conflict/failed).

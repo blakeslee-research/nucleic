@@ -1156,7 +1156,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// engine op runs; the tool reply still carries the settled-state message the agent reads. Callers
     /// gate this on the VM actually being in a state the op will change, so a no-op isn't narrated.
     private func announceVMTransition(_ text: String, icon: String) {
-        emit(.note(NoteEvent(text: text, icon: icon)), nativeType: nil)
+        // `narratesTool` marks this as the pretty stand-in for the `*_vm_control` tool card, so the
+        // transcript drops that redundant card and shows only this line (TranscriptProjection).
+        emit(.note(NoteEvent(text: text, icon: icon, narratesTool: true)), nativeType: nil)
     }
 
     /// Format an error thrown while booting/reusing a session VM into an agent-facing message. When the
