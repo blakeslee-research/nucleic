@@ -26,10 +26,6 @@ struct VMMonitorPanel: View {
     /// the guest screen does nothing — the pop at the cursor tells the user their input isn't reaching the
     /// VM. Each ripple self-removes when its animation finishes.
     @State private var clickPops: [ClickPop] = []
-    /// The OS of the guest currently being tracked, so placeholder copy reads correctly for macOS vs.
-    /// Linux. `nil` until an entry is matched (no VM running yet).
-    @State private var guestOS: GuestOS?
-
     /// What the monitor is currently showing / waiting on. Drives the placeholder when there's no frame.
     private enum Status: Equatable {
         case idle          // no chat open, or the host can't run macOS guests at all
@@ -94,7 +90,7 @@ struct VMMonitorPanel: View {
                 .font(.callout).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            if status == .booting || status == .noSignal {
+            if status == .booting {
                 ProgressView().controlSize(.small)
             }
         }
@@ -139,7 +135,6 @@ struct VMMonitorPanel: View {
             // Match whichever of the session's guests (macOS or Linux) is actually up, and capture it
             // by its real name — the two never run at once for one session.
             if let entry = running.first(where: { candidates.contains($0.name) }) {
-                guestOS = entry.os
                 if let base64 = await store.captureMacVMScreen(name: entry.name),
                     let image = Self.decode(base64) {
                     frame = image
@@ -155,7 +150,6 @@ struct VMMonitorPanel: View {
                     : false
             } else {
                 frame = nil
-                guestOS = nil
                 status = .notRunning
                 workingInBackground = false
             }
@@ -171,31 +165,18 @@ struct VMMonitorPanel: View {
 
     private var placeholderIcon: String {
         switch status {
-        case .idle: "display.trianglebadge.exclamationmark"
-        case .notRunning: "power"
+        case .idle, .notRunning, .noSignal: "power"
         case .booting: "hourglass"
-        case .noSignal: "display.trianglebadge.exclamationmark"
         case .live: "display"
         }
     }
 
     private var placeholderMessage: String {
         switch status {
-        case .idle:
-            session == nil
-                ? "Open a chat to monitor its VM."
-                : "Running a VM needs Apple silicon."
-        case .notRunning:
+        case .idle, .notRunning, .noSignal:
             "No VM is running for this chat. It appears here once the agent uses one."
         case .booting:
             "The VM is starting up…"
-        case .noSignal:
-            // Only macOS guests need the Screen Recording provisioning; Linux capture just needs the
-            // guest's desktop to come up.
-            guestOS == .linux
-                ? "The VM is running, but its screen isn't capturable yet."
-                : "The VM is running, but its screen isn't capturable. Showing the GUI needs a base "
-                    + "image provisioned for computer use (Screen Recording permission)."
         case .live:
             ""
         }
