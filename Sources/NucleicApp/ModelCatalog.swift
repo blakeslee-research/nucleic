@@ -181,8 +181,9 @@ enum ModelCatalog {
         return version.isEmpty ? "\(familyName)\(suffix)" : "\(familyName) \(version)\(suffix)"
     }
 
-    static let fallbackModel = "claude-fable-5"
+    static let fallbackModel = "claude-opus-4-8[1m]"
     static let fallbackEffort = "high"
+    static let fallbackSupervisorModel = "claude-fable-5"
     static let fallbackOrchestraWorkerModel = "claude-sonnet-5"
 
     /// Per-provider default model + effort, **highest priority first**, used to pick a new-chat
