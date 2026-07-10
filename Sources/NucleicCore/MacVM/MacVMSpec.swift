@@ -67,8 +67,11 @@ public struct MacVMSpec: Sendable, Equatable {
     public let memoryGiB: Int
     /// Shared host directories surfaced to the guest over virtiofs (the repo/worktree).
     public let mounts: [Mount]
-    /// Default working directory for `exec` **inside the guest**. Typically the guest mount path of
-    /// the session's repo (`/Volumes/My Shared Files/<name>`); `nil` → the agent account's home.
+    /// Default working directory for `exec` **inside the guest**. Now the **re-created identical host
+    /// path** of the session's repo (see ``workdirPrefix(_:)`` and `MacVMEngine+HostPaths`), so exec runs
+    /// from the same absolute path as the host; callers wrap the command with a resilient `cd` that falls
+    /// back to the guest share path (`/Volumes/My Shared Files/<name>`), so this is advisory. `nil` → the
+    /// agent account's home.
     public let workdir: String?
     /// Extra environment exported into every `exec`'d command inside the guest.
     public let env: [String: String]
