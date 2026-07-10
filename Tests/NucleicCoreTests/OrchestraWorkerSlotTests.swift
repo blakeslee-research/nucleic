@@ -170,12 +170,13 @@ struct OrchestraWorkerSlotTests {
         }
     }
 
-    // MARK: - The spawn path
+    // MARK: - The spawn path (non-blocking)
 
-    /// The end-to-end guarantee for a queued spawn: a `nucleic_subagent` call parked on the cap
-    /// whose supervisor dies is denied and never creates a worker session — no tokens, no
-    /// worktree, no orphaned run for a dead parent.
-    @Test func queuedSpawnCancelledBeforeSlotIsDeniedAndCreatesNothing() async throws {
+    /// A spawn is non-blocking: it returns a `worker_id` immediately (creating the worker session),
+    /// and the worker's run parks on the cap *inside its own task* — never blocking the spawn call.
+    /// When the supervisor's turn ends before a slot frees, teardown cancels that queued run, so the
+    /// worker never starts and is archived rather than left as an active chat.
+    @Test func queuedWorkerParksThenTeardownCancelsItBeforeItRuns() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
@@ -186,31 +187,36 @@ struct OrchestraWorkerSlotTests {
         // An idle parent (empty prompt starts no run) to hang the spawn off.
         let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
         let parent = try #require(await store.liveSnapshot(parentID)).session
-        let sessionsBefore = store.summaries.count
 
         #expect(await store.acquireOrchestraWorkerSlot())  // occupy the only slot
-        let spawn = Task { @MainActor in
-            await store.spawnOrchestraSubagent(
-                OrchestraSubagentRequest(task: "scan", prompt: "check it"),
-                parent: parent, project: project)
-        }
-        await waitFor { store.orchestraWorkerWaiterCount == 1 }
-        #expect(store.orchestraWorkerWaiterCount == 1)  // the spawn is parked on the cap
 
-        spawn.cancel()  // the supervisor's run ended (Stop/kill → its handler task is cancelled)
-        guard case .denied(let message) = await spawn.value else {
-            Issue.record("expected .denied for a spawn cancelled while queued")
+        // The spawn returns at once with a worker_id, even though no slot is free.
+        let result = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(task: "scan", prompt: "check it"),
+            parent: parent, project: project)
+        guard case .spawned(let workerID, _, _) = result else {
+            Issue.record("expected .spawned, got \(result)")
             return
         }
-        #expect(message.contains("cancelled"))
-        #expect(store.summaries.count == sessionsBefore)  // no worker session was ever created
-        #expect(store.orchestraWorkersRunning == 1)  // only the manual hold; nothing leaked
+        #expect(store.summaries.contains { $0.id == workerID })  // the worker session exists
+        // Its run task parks on the cap (the manual hold owns the only slot).
+        await waitFor { store.orchestraWorkerWaiterCount == 1 }
+        #expect(store.orchestraWorkerWaiterCount == 1)
+
+        // The supervisor's turn ends: teardown cancels the queued worker's run task, so it leaves the
+        // queue without ever starting, and is archived.
+        await store.teardownOrchestra(supervisor: parentID)
+        await waitFor { store.orchestraWorkerWaiterCount == 0 }
+        #expect(store.orchestraWorkerWaiterCount == 0)
+        #expect(store.orchestraWorkersRunning == 1)  // only the manual hold; the worker took no slot
+        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        #expect(store.summaries.first { $0.id == workerID }?.archived == true)
         store.releaseOrchestraWorkerSlot()
     }
 
-    /// A spawn cancelled mid-`join()` interrupts its in-flight worker (the result has nowhere to
-    /// go), reports `.failed`, and releases the concurrency slot.
-    @Test func spawnCancelledMidJoinInterruptsWorkerAndFreesSlot() async throws {
+    /// Teardown interrupts a worker that is mid-turn (its result now has nowhere to go), so it is
+    /// stopped rather than left running, and its concurrency slot comes back.
+    @Test func teardownInterruptsRunningWorkerAndFreesSlot() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let backends = LockedBox([InterruptParkingBackend]())
@@ -225,25 +231,24 @@ struct OrchestraWorkerSlotTests {
         let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
         let parent = try #require(await store.liveSnapshot(parentID)).session
 
-        let spawn = Task { @MainActor in
-            await store.spawnOrchestraSubagent(
-                OrchestraSubagentRequest(task: "long job", prompt: "work forever"),
-                parent: parent, project: project)
+        let result = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(task: "long job", prompt: "work forever"),
+            parent: parent, project: project)
+        guard case .spawned = result else {
+            Issue.record("expected .spawned, got \(result)")
+            return
         }
-        // Wait until the worker session exists and is mid-turn (its backend is parked).
+        // Wait until the worker is mid-turn (its backend is parked, holding a slot).
         await waitFor { store.orchestraWorkersRunning == 1 && store.summaries.count == 2 }
         #expect(store.orchestraWorkersRunning == 1)
         let worker = try #require(backends.get().last)
         #expect(!worker.interrupted.get())
 
-        spawn.cancel()  // the supervisor's run ended while the worker was mid-turn
-        guard case .failed(let sessionID, _, _, let message) = await spawn.value else {
-            Issue.record("expected .failed for a spawn cancelled mid-join")
-            return
-        }
-        #expect(sessionID != nil)
-        #expect(message.contains("interrupted"))
+        // The supervisor's turn ends while the worker runs → teardown interrupts it.
+        await store.teardownOrchestra(supervisor: parentID)
+        await waitFor { worker.interrupted.get() }
         #expect(worker.interrupted.get())  // the worker was actively stopped, not abandoned
+        await waitFor { store.orchestraWorkersRunning == 0 }
         #expect(store.orchestraWorkersRunning == 0)  // the slot came back
     }
 }

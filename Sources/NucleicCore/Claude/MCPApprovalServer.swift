@@ -319,6 +319,26 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A supervisor's `nucleic_reply_to_worker` call: the answer to a worker waiting in
+    /// `nucleic_ask_supervisor`, addressed by the `worker_id` from the spawn ack.
+    public struct OrchestraReplyToWorkerCall: Sendable {
+        public let workerID: String
+        public let reply: String
+        public init(workerID: String, reply: String) {
+            self.workerID = workerID
+            self.reply = reply
+        }
+    }
+
+    /// A worker's `nucleic_ask_supervisor` call. The worker's own identity is known from the run's
+    /// token, so the tool carries only the question text.
+    public struct OrchestraAskSupervisorCall: Sendable {
+        public let question: String
+        public init(question: String) {
+            self.question = question
+        }
+    }
+
     public enum ContainerToolReply: Sendable {
         case denied(message: String)
         /// A `create`/`stop`/`remove`/`list` op succeeded. `name` echoes the affected container (empty
@@ -478,6 +498,12 @@ public actor MCPApprovalServer {
     public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
     public typealias ContainerToolHandler = @Sendable (ContainerToolCall) async -> ContainerToolReply
     public typealias OrchestraSubagentHandler = @Sendable (OrchestraSubagentCall) async -> OrchestraSubagentResult
+    /// Supervisor-side: `nucleic_supervise` — blocks until worker events arrive, then drains them.
+    public typealias OrchestraSuperviseServerHandler = @Sendable () async -> OrchestraSuperviseResult
+    /// Supervisor-side: `nucleic_reply_to_worker` — answers a worker's pending question.
+    public typealias OrchestraReplyToWorkerServerHandler = @Sendable (OrchestraReplyToWorkerCall) async -> OrchestraReplyResult
+    /// Worker-side: `nucleic_ask_supervisor` — routes a question to the supervisor and blocks for the reply.
+    public typealias OrchestraAskSupervisorServerHandler = @Sendable (OrchestraAskSupervisorCall) async -> OrchestraAskSupervisorResult
     public typealias VMControlHandler = @Sendable (VMControlCall) async -> VMControlReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
@@ -546,6 +572,15 @@ public actor MCPApprovalServer {
     public static let orchestraSubagentToolName = "nucleic_subagent"
     /// Fully-qualified name — pre-allowed in Orchestra so spawning goes through Nucleic's handler.
     public static let qualifiedOrchestraSubagentToolName = "mcp__nucleic__nucleic_subagent"
+    /// Supervisor drive loop: block until worker events arrive, then drain them.
+    public static let orchestraSuperviseToolName = "nucleic_supervise"
+    public static let qualifiedOrchestraSuperviseToolName = "mcp__nucleic__nucleic_supervise"
+    /// Supervisor answers a worker's `nucleic_ask_supervisor`.
+    public static let orchestraReplyToWorkerToolName = "nucleic_reply_to_worker"
+    public static let qualifiedOrchestraReplyToWorkerToolName = "mcp__nucleic__nucleic_reply_to_worker"
+    /// Worker asks its supervisor and blocks for the reply.
+    public static let orchestraAskSupervisorToolName = "nucleic_ask_supervisor"
+    public static let qualifiedOrchestraAskSupervisorToolName = "mcp__nucleic__nucleic_ask_supervisor"
 
     private var listener: NWListener?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
@@ -571,6 +606,9 @@ public actor MCPApprovalServer {
     private var linuxVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var linuxContainerHandlers: [String: ContainerToolHandler] = [:]
     private var orchestraSubagentHandlers: [String: OrchestraSubagentHandler] = [:]
+    private var orchestraSuperviseHandlers: [String: OrchestraSuperviseServerHandler] = [:]
+    private var orchestraReplyToWorkerHandlers: [String: OrchestraReplyToWorkerServerHandler] = [:]
+    private var orchestraAskSupervisorHandlers: [String: OrchestraAskSupervisorServerHandler] = [:]
     private var macVMControlHandlers: [String: VMControlHandler] = [:]
     private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
@@ -974,6 +1012,31 @@ public actor MCPApprovalServer {
         orchestraSubagentHandlers[token] = handler
     }
 
+    /// Register the supervisor-side `nucleic_supervise` handler — advertises the tool and, on call,
+    /// blocks until the supervisor's workers report events, then returns the drained batch.
+    public func registerOrchestraSupervise(
+        token: String, handler: @escaping OrchestraSuperviseServerHandler
+    ) {
+        orchestraSuperviseHandlers[token] = handler
+    }
+
+    /// Register the supervisor-side `nucleic_reply_to_worker` handler — advertises the tool and routes
+    /// the supervisor's answer to a worker waiting in `nucleic_ask_supervisor`.
+    public func registerOrchestraReplyToWorker(
+        token: String, handler: @escaping OrchestraReplyToWorkerServerHandler
+    ) {
+        orchestraReplyToWorkerHandlers[token] = handler
+    }
+
+    /// Register the worker-side `nucleic_ask_supervisor` handler — advertises the tool and, on call,
+    /// routes the worker's question to its supervisor and blocks until the supervisor replies (or the
+    /// supervisor's run ends). Registered only for machine-spawned worker sessions.
+    public func registerOrchestraAskSupervisor(
+        token: String, handler: @escaping OrchestraAskSupervisorServerHandler
+    ) {
+        orchestraAskSupervisorHandlers[token] = handler
+    }
+
     /// Register the per-session `mac_vm_control` handler — advertises the tool and routes the agent's
     /// macOS-VM lifecycle ops (status/stop/suspend/resume/restart/kill) to the VM manager.
     public func registerMacVMControl(token: String, handler: @escaping VMControlHandler) {
@@ -1057,6 +1120,9 @@ public actor MCPApprovalServer {
         linuxVMComputerHandlers.removeValue(forKey: token)
         linuxContainerHandlers.removeValue(forKey: token)
         orchestraSubagentHandlers.removeValue(forKey: token)
+        orchestraSuperviseHandlers.removeValue(forKey: token)
+        orchestraReplyToWorkerHandlers.removeValue(forKey: token)
+        orchestraAskSupervisorHandlers.removeValue(forKey: token)
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
@@ -1342,7 +1408,11 @@ public actor MCPApprovalServer {
             || macVMClearNotificationsHandlers[token] != nil
             || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
             || linuxVMComputerHandlers[token] != nil || linuxContainerHandlers[token] != nil
-            || orchestraSubagentHandlers[token] != nil || macVMControlHandlers[token] != nil
+            || orchestraSubagentHandlers[token] != nil
+            || orchestraSuperviseHandlers[token] != nil
+            || orchestraReplyToWorkerHandlers[token] != nil
+            || orchestraAskSupervisorHandlers[token] != nil
+            || macVMControlHandlers[token] != nil
             || linuxVMControlHandlers[token] != nil
     }
 
@@ -1836,14 +1906,17 @@ public actor MCPApprovalServer {
                             "Spawn a Nucleic-managed worker subagent for Orchestra. Use this instead "
                                 + "of native Task/Agent tools: Nucleic creates an ordinary observed "
                                 + "session for the worker, applies the user's configured worker model, "
-                                + "routes it through Nucleic Control/sandboxing, tracks its transcript "
-                                + "and approvals, waits for it to finish, then returns its final output. "
-                                + "Pass `task`: a short label for the worker session, and `prompt`: the "
-                                + "complete self-contained instructions the worker should execute. "
-                                + "For independent subtasks, issue multiple calls in a single message — "
-                                + "they run as concurrent worker sessions (bounded by the user's "
-                                + "configured worker cap). Returns {ok, session_id, title, model, "
-                                + "output} or {ok:false, message}."),
+                                + "and routes it through Nucleic Control/sandboxing, tracking its "
+                                + "transcript and approvals. NON-BLOCKING: it returns as soon as the "
+                                + "worker starts, with a `worker_id` to track it — it does NOT wait "
+                                + "for the worker to finish. Pass `task`: a short label, and `prompt`: "
+                                + "the complete self-contained instructions the worker should execute. "
+                                + "For independent subtasks, issue multiple calls in one message to fan "
+                                + "out (bounded by the user's worker cap). After dispatching, call "
+                                + "`nucleic_supervise` to receive worker questions and results, and "
+                                + "`nucleic_reply_to_worker` to answer questions. Returns "
+                                + "{ok, worker_id, status:\"running\", title, model} or "
+                                + "{denied:true, message}."),
                         // Claude Code executes an MCP tool call concurrently with its siblings only
                         // when the tool advertises `readOnlyHint` (its MCP adapter maps
                         // isConcurrencySafe directly to that annotation; there is no separate
@@ -1869,6 +1942,83 @@ public actor MCPApprovalServer {
                                 ]),
                             ]),
                             "required": .array([.string("task"), .string("prompt")]),
+                        ]),
+                    ]))
+            }
+            // Supervisor drive loop — advertised alongside nucleic_subagent. No readOnlyHint: this is
+            // the single serializing wait the supervisor blocks on, not a concurrent sibling call.
+            if orchestraSuperviseHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraSuperviseToolName),
+                        "description": .string(
+                            "Drive your dispatched Orchestra workers. BLOCKS until at least one worker "
+                                + "reports an event, then returns the batch: {events:[…], "
+                                + "remaining_running}. Each event has a `kind`: \"question\" "
+                                + "({worker_id, task, question}) — a worker is paused awaiting your "
+                                + "answer, reply with `nucleic_reply_to_worker`; \"completed\" "
+                                + "({worker_id, task, model, output}) — the worker's final result; "
+                                + "\"failed\" ({worker_id, task, message}). Call this in a loop after "
+                                + "dispatching workers, handling events until `remaining_running` is 0 "
+                                + "and every worker has reported completed/failed. Takes no arguments."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([:]),
+                        ]),
+                    ]))
+            }
+            // Supervisor answers a worker's nucleic_ask_supervisor. No readOnlyHint (mutates channel state).
+            if orchestraReplyToWorkerHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraReplyToWorkerToolName),
+                        "description": .string(
+                            "Answer a worker that is paused in `nucleic_ask_supervisor` (surfaced as a "
+                                + "\"question\" event from `nucleic_supervise`). Pass `worker_id` (from "
+                                + "the question event) and `reply` (your answer/decision — relay the "
+                                + "user's choice here if you escalated via AskUserQuestion). The worker "
+                                + "resumes with your reply. Returns {ok:true} or {ok:false, message} if "
+                                + "no worker with that id is currently waiting."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "worker_id": .object([
+                                    "type": .string("string"),
+                                    "description": .string("The waiting worker's id."),
+                                ]),
+                                "reply": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Your answer to the worker's question."),
+                                ]),
+                            ]),
+                            "required": .array([.string("worker_id"), .string("reply")]),
+                        ]),
+                    ]))
+            }
+            // Worker-only: ask the supervisor. Advertised only for machine-spawned worker sessions.
+            if orchestraAskSupervisorHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraAskSupervisorToolName),
+                        "description": .string(
+                            "Ask your supervisor for a decision, missing context, or clarification, or "
+                                + "flag a blocker or a discovery that may change the plan. BLOCKS until "
+                                + "the supervisor replies (they may relay to the human), then returns "
+                                + "{ok:true, answer}. Use this instead of guessing on anything that "
+                                + "would meaningfully change your output; do NOT use AskUserQuestion — "
+                                + "you cannot reach the user directly. If the supervisor's run has "
+                                + "ended, returns {ok:false, supervisor_unavailable:true, answer} — "
+                                + "proceed autonomously on your best judgment. Pass `question`."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "question": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "What you need from the supervisor."),
+                                ]),
+                            ]),
+                            "required": .array([.string("question")]),
                         ]),
                     ]))
             }
@@ -2072,6 +2222,47 @@ public actor MCPApprovalServer {
                             .wireJSON())
                 }
                 let reply = await orchestraSubagentHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.orchestraSuperviseToolName:
+                guard let superviseHandler = orchestraSuperviseHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraSuperviseResult(events: [], remainingRunning: 0).wireJSON())
+                }
+                // Suspends (like `approve`) until the supervisor's workers report events; the
+                // handler task is cancelled by `unregister` if the supervisor's run ends first.
+                let reply = await superviseHandler()
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.orchestraReplyToWorkerToolName:
+                let call = OrchestraReplyToWorkerCall(
+                    workerID: arguments?["worker_id"]?.stringValue ?? "",
+                    reply: arguments?["reply"]?.stringValue ?? "")
+                guard let replyHandler = orchestraReplyToWorkerHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraReplyResult.unknown(
+                            message: "Orchestra supervision is not enabled for this session.")
+                            .wireJSON())
+                }
+                let reply = await replyHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.orchestraAskSupervisorToolName:
+                let call = OrchestraAskSupervisorCall(
+                    question: arguments?["question"]?.stringValue ?? "")
+                guard let askHandler = orchestraAskSupervisorHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraAskSupervisorResult.unavailable(
+                            message: "No supervisor is available; proceed autonomously.")
+                            .wireJSON())
+                }
+                // Suspends until the supervisor replies via `nucleic_reply_to_worker`, or this
+                // worker's own run ends (its token is unregistered → this handler task cancelled →
+                // the AppStore side resumes it with an `.unavailable` answer).
+                let reply = await askHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.macVMControlToolName:

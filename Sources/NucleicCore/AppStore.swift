@@ -4908,7 +4908,7 @@ public final class AppStore: ConflictArbiter {
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
         autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
-        spawnedBy: SessionID? = nil
+        spawnedBy: SessionID? = nil, startRun: Bool = true
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
@@ -5007,17 +5007,48 @@ public final class AppStore: ConflictArbiter {
             autoShip: resolvedAutoShip,
             createdAt: now(), updatedAt: now())
 
+        // Supervisor-side Orchestra channel: spawn workers, then drive them with supervise/reply.
+        // Injected into every session's controller, but only exposed as tools while the session is
+        // an active Orchestra supervisor (`SessionController.orchestraActive`).
         let subagentSpawner: OrchestraSubagentSpawner = { [weak self] request in
             guard let self else {
                 return .denied(message: "Nucleic is no longer available to spawn a worker.")
             }
             return await self.spawnOrchestraSubagent(request, parent: session, project: project)
         }
+        let superviseHandler: OrchestraSuperviseHandler = { [weak self] in
+            guard let self else { return OrchestraSuperviseResult(events: [], remainingRunning: 0) }
+            return await self.superviseOrchestra(supervisor: sessionID)
+        }
+        let replyToWorkerHandler: OrchestraReplyToWorkerHandler = { [weak self] request in
+            guard let self else {
+                return .unknown(message: "Nucleic is no longer available.")
+            }
+            return await self.replyToOrchestraWorker(supervisor: sessionID, request: request)
+        }
+        // Worker-side Orchestra channel: reach back up to the supervisor. Injected ONLY for a
+        // machine-spawned worker (`spawnedBy != nil`); its presence is what marks this run as a
+        // worker (drives the worker briefing + the `nucleic_ask_supervisor` tool).
+        let askSupervisorHandler: OrchestraAskSupervisorHandler?
+        if let supervisorID = spawnedBy {
+            askSupervisorHandler = { [weak self] question in
+                guard let self else {
+                    return .unavailable(message: "No supervisor is available; proceed autonomously.")
+                }
+                return await self.askOrchestraSupervisor(
+                    worker: sessionID, supervisor: supervisorID, question: question)
+            }
+        } else {
+            askSupervisorHandler = nil
+        }
         let controller = SessionController(
             session: session, backend: backendFactory(session), transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
-            orchestraSubagentSpawner: subagentSpawner, now: now)
+            orchestraSubagentSpawner: subagentSpawner,
+            orchestraSuperviseHandler: superviseHandler,
+            orchestraReplyToWorkerHandler: replyToWorkerHandler,
+            orchestraAskSupervisorHandler: askSupervisorHandler, now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try? await database.saveSession(session)
@@ -5036,7 +5067,11 @@ public final class AppStore: ConflictArbiter {
         }
 
         observe(controller, sessionID)
-        if !trimmedPrompt.isEmpty {
+        // `startRun: false` creates the session and its controller but leaves the opening turn
+        // unstarted — the caller drives `controller.start` itself later. Orchestra worker spawns use
+        // this so `nucleic_subagent` can return a `worker_id` immediately while the worker's run is
+        // deferred until it acquires a concurrency slot (see `spawnOrchestraSubagent`).
+        if startRun, !trimmedPrompt.isEmpty {
             await controller.start(prompt: AgentInput(text: trimmedPrompt))
             maybeNameSession(sessionID, firstMessage: trimmedPrompt)
         }
@@ -5049,6 +5084,16 @@ public final class AppStore: ConflictArbiter {
     /// mutations never race. See `defaultOrchestraMaxConcurrentWorkers`. Internal (not private)
     /// only so tests can observe the gate.
     private(set) var orchestraWorkersRunning = 0
+    /// Per-supervisor live worker channel: the actor that bridges `nucleic_subagent` /
+    /// `nucleic_supervise` / `nucleic_reply_to_worker` (supervisor side) and `nucleic_ask_supervisor`
+    /// (worker side). Keyed by SUPERVISOR session id, created lazily on the supervisor's first spawn,
+    /// and torn down when the supervisor's turn ends (`teardownOrchestra`). Only supervisors that have
+    /// actually spawned a worker appear here.
+    private var orchestraCoordinators: [SessionID: OrchestraWorkerCoordinator] = [:]
+    /// The detached run task for each live worker, keyed by WORKER session id. Cancelling one unwinds
+    /// its worker — unparking a still-queued slot acquire, or interrupting a running turn (see
+    /// `runOrchestraWorker`). Removed when the worker's run task finishes.
+    private var orchestraWorkerRunTasks: [SessionID: Task<Void, Never>] = [:]
     /// One parked `nucleic_subagent` spawn. Identified so a cancelled supervisor can pull ITS
     /// waiter back out of the queue — a queued spawn must die with its supervisor, not go on to
     /// create and run a worker whose result nobody will read.
@@ -5115,13 +5160,27 @@ public final class AppStore: ConflictArbiter {
         wakeNextOrchestraWorkerWaiter()
     }
 
-    /// Spawn one Orchestra worker as a first-class Nucleic session and wait for its turn to finish.
-    /// The parent receives the worker's final assistant text, while the app retains the full child
-    /// lifecycle: sidebar row, transcript, approvals, sandbox/container command observation, and model.
+    /// The live worker channel for `supervisor`, created on first use. One coordinator per supervisor
+    /// session bridges that supervisor's `nucleic_subagent` / `nucleic_supervise` /
+    /// `nucleic_reply_to_worker` tools and its workers' `nucleic_ask_supervisor` calls.
+    private func orchestraCoordinator(for supervisor: SessionID) -> OrchestraWorkerCoordinator {
+        if let existing = orchestraCoordinators[supervisor] { return existing }
+        let created = OrchestraWorkerCoordinator()
+        orchestraCoordinators[supervisor] = created
+        return created
+    }
+
+    /// Spawn one Orchestra worker as a first-class Nucleic session — **non-blocking**. It creates the
+    /// worker session (so the supervisor gets a `worker_id` to track immediately), registers it with
+    /// the supervisor's coordinator, and hands the actual run to a detached task; it does NOT wait for
+    /// the worker to finish. The worker's questions and its terminal result reach the supervisor later
+    /// as `nucleic_supervise` events. The app retains the full child lifecycle: sidebar row,
+    /// transcript, approvals, sandbox/container command observation, and model.
     ///
-    /// Concurrency: the supervisor may issue several `nucleic_subagent` calls in one turn; each runs
-    /// here on its own task and blocks on `controller.join()`, so the workers execute in parallel,
-    /// bounded by `defaultOrchestraMaxConcurrentWorkers` — excess calls park in `acquireOrchestraWorkerSlot`.
+    /// Concurrency: the supervisor may fan out several `nucleic_subagent` calls in one turn; each
+    /// returns at once, and its worker parks on `acquireOrchestraWorkerSlot` *inside* its detached run
+    /// task — so the cap (`defaultOrchestraMaxConcurrentWorkers`) bounds how many run at once without
+    /// ever blocking the spawn call itself (blocking it would deadlock a fan-out wider than the cap).
     func spawnOrchestraSubagent(
         _ request: OrchestraSubagentRequest, parent: Session, project: Project
     ) async -> OrchestraSubagentResult {
@@ -5129,65 +5188,137 @@ public final class AppStore: ConflictArbiter {
         guard !prompt.isEmpty else {
             return .denied(message: "Worker prompt is required.")
         }
-        // Bound concurrent workers to the user's cap; parks here until a slot frees. A spawn whose
-        // supervisor dies while queued (Stop/kill → its MCP handler task is cancelled) is refused
-        // instead of acquiring: no worker session is ever created for a dead supervisor.
-        guard await acquireOrchestraWorkerSlot() else {
-            return .denied(
-                message: "Worker spawn cancelled: the supervisor's run ended before a slot freed.")
-        }
-        defer { releaseOrchestraWorkerSlot() }
         let workerModel = defaultOrchestraWorkerModel ?? parent.model
         let title = Self.orchestraWorkerTitle(for: request.task)
+        let coordinator = orchestraCoordinator(for: parent.id)
+        let workerID: SessionID
         do {
-            let id = try await createSession(
+            // Create the worker session but DON'T start its run yet — its turn begins in the detached
+            // task below, only once it holds a concurrency slot. This is what lets the spawn return
+            // immediately with a real `worker_id`.
+            workerID = try await createSession(
                 in: project, title: title, prompt: prompt,
                 model: workerModel, effort: OrchestrationMode.resolvedOrchestraEffort,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
-                spawnedBy: parent.id)
-            guard let controller = controllers[id] else {
-                return .failed(
-                    sessionID: id, title: title, model: workerModel,
-                    message: "Worker session was created but its controller is unavailable.")
-            }
-            // If the supervisor's run ends while the worker is mid-turn, interrupt the worker:
-            // its result has nowhere to go, so running on only burns tokens and a concurrency
-            // slot. The worker session itself survives (interrupted, visible in the sidebar) for
-            // the user to inspect or resume.
-            await withTaskCancellationHandler {
-                await controller.join()
-            } onCancel: {
-                Task { await controller.interrupt() }
-            }
-            if Task.isCancelled {
-                return .failed(
-                    sessionID: id, title: title, model: workerModel,
-                    message: "The supervisor's run ended; the worker was interrupted.")
-            }
-            let snapshot = await controller.snapshot
-            let events = await controller.transcriptSoFar()
-            // The worker's product is the final reply handed back below — nothing ever resumes
-            // this session (each `nucleic_subagent` call spawns a fresh one), so archive it now,
-            // success or failure: a finished worker otherwise rests at `.awaitingInput` and
-            // counts as an active chat forever, holding its sandbox container with it. Spared
-            // only when it's the chat the user has open (peeking mid-run via the Subagents
-            // panel, which lists archived workers all the same).
-            if id != openSessionID { await setSessionArchived(id, true) }
-            let lastError = events.reversed().compactMap { event -> AgentError? in
-                if case .error(let error) = event.kind { return error }
-                return nil
-            }.first
-            if let lastError {
-                return .failed(
-                    sessionID: id, title: snapshot.session.title, model: snapshot.session.model,
-                    message: lastError.message)
-            }
-            let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .completed(
-                sessionID: id, title: snapshot.session.title, model: snapshot.session.model,
-                output: output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+                spawnedBy: parent.id, startRun: false)
         } catch {
-            return .failed(sessionID: nil, title: title, model: workerModel, message: "\(error)")
+            return .denied(message: "Worker session could not be created: \(error)")
+        }
+        guard let controller = controllers[workerID] else {
+            return .denied(message: "Worker session was created but its controller is unavailable.")
+        }
+        await coordinator.register(workerID: workerID, task: request.task)
+        // Drive the worker on its own task so this spawn call returns now. Cancelling this task (at
+        // supervisor teardown) unparks a still-queued slot acquire or interrupts a running worker.
+        let runTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runOrchestraWorker(
+                workerID: workerID, controller: controller, coordinator: coordinator,
+                task: request.task, prompt: prompt)
+        }
+        orchestraWorkerRunTasks[workerID] = runTask
+        return .spawned(workerID: workerID, title: title, model: workerModel)
+    }
+
+    /// Run a spawned Orchestra worker to completion and report its outcome to `coordinator`. Owns the
+    /// worker's concurrency slot for the lifetime of its run: it parks on `acquireOrchestraWorkerSlot`
+    /// (so a fan-out wider than the cap queues here, not in the spawn call), starts the turn, then
+    /// waits — interrupting the worker if this task is cancelled because the supervisor's turn ended.
+    private func runOrchestraWorker(
+        workerID: SessionID, controller: SessionController,
+        coordinator: OrchestraWorkerCoordinator, task: String, prompt: String
+    ) async {
+        defer { orchestraWorkerRunTasks[workerID] = nil }
+        // Park for a slot. Cancelled while queued (supervisor's run ended) → never start the worker.
+        guard await acquireOrchestraWorkerSlot() else {
+            await coordinator.fail(
+                workerID: workerID,
+                message: "Worker cancelled: the supervisor's run ended before a slot freed.")
+            if workerID != openSessionID { await setSessionArchived(workerID, true) }
+            return
+        }
+        defer { releaseOrchestraWorkerSlot() }
+        // Now that we hold a slot, begin the worker's turn (createSession left it unstarted).
+        await controller.start(prompt: AgentInput(text: prompt))
+        // If the supervisor's run ends mid-turn, interrupt the worker: its result has nowhere to go,
+        // so running on only burns tokens and the slot. The worker session survives (interrupted,
+        // visible in the sidebar) for the user to inspect or resume.
+        await withTaskCancellationHandler {
+            await controller.join()
+        } onCancel: {
+            Task { await controller.interrupt() }
+        }
+        let snapshot = await controller.snapshot
+        let events = await controller.transcriptSoFar()
+        // Nothing ever resumes a worker session (each spawn is fresh), so archive it now — a finished
+        // worker otherwise rests at `.awaitingInput` and counts as an active chat forever, holding its
+        // sandbox container. Spared only when it's the chat the user has open (peeking via the
+        // Subagents panel, which lists archived workers all the same).
+        if workerID != openSessionID { await setSessionArchived(workerID, true) }
+        if Task.isCancelled {
+            await coordinator.fail(
+                workerID: workerID,
+                message: "The supervisor's run ended; the worker was interrupted.")
+            return
+        }
+        let lastError = events.reversed().compactMap { event -> AgentError? in
+            if case .error(let error) = event.kind { return error }
+            return nil
+        }.first
+        if let lastError {
+            await coordinator.fail(workerID: workerID, message: lastError.message)
+            return
+        }
+        let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        await coordinator.complete(
+            workerID: workerID, model: snapshot.session.model,
+            output: output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+    }
+
+    /// Supervisor side (`nucleic_supervise`): block until this supervisor's workers report events,
+    /// then drain them. No coordinator (no worker spawned yet) → nothing to wait on.
+    func superviseOrchestra(supervisor: SessionID) async -> OrchestraSuperviseResult {
+        guard let coordinator = orchestraCoordinators[supervisor] else {
+            return OrchestraSuperviseResult(events: [], remainingRunning: 0)
+        }
+        return await coordinator.supervise()
+    }
+
+    /// Supervisor side (`nucleic_reply_to_worker`): deliver an answer to a worker waiting in
+    /// `nucleic_ask_supervisor`.
+    func replyToOrchestraWorker(
+        supervisor: SessionID, request: OrchestraReplyRequest
+    ) async -> OrchestraReplyResult {
+        guard let coordinator = orchestraCoordinators[supervisor] else {
+            return .unknown(message: "No active supervision for this session.")
+        }
+        return await coordinator.reply(workerID: request.workerID, reply: request.reply)
+    }
+
+    /// Worker side (`nucleic_ask_supervisor`): route a worker's question to its supervisor's
+    /// coordinator and block until the supervisor replies (or its run ends).
+    func askOrchestraSupervisor(
+        worker: SessionID, supervisor: SessionID, question: String
+    ) async -> OrchestraAskSupervisorResult {
+        guard let coordinator = orchestraCoordinators[supervisor] else {
+            return .unavailable(
+                message: "No supervisor is available; proceed autonomously on your best judgment.")
+        }
+        return await coordinator.ask(workerID: worker, question: question)
+    }
+
+    /// Dissolve a supervisor's live worker channel at the end of its turn. Force-drains the
+    /// coordinator (answers any parked `nucleic_ask_supervisor` with "supervisor unavailable", wakes
+    /// any `nucleic_supervise` waiter), then cancels every still-live worker's run task — which
+    /// interrupts a running worker or unparks a queued slot acquire. Deterministic: no worker is left
+    /// running for, or blocked on, a supervisor whose turn is over, whether or not the model finished
+    /// its supervise loop. Internal (not private) so tests can drive teardown without running a full
+    /// supervisor turn to `.runFinished`.
+    func teardownOrchestra(supervisor: SessionID) async {
+        guard let coordinator = orchestraCoordinators.removeValue(forKey: supervisor) else { return }
+        let liveWorkers = await coordinator.teardown()
+        for workerID in liveWorkers {
+            orchestraWorkerRunTasks[workerID]?.cancel()
         }
     }
 
@@ -5998,6 +6129,18 @@ public final class AppStore: ConflictArbiter {
         // A finished turn is the first point where the agent's actions can sharpen a
         // weak first-message title; attempt the one-time post-run rename.
         if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
+        // Orchestra supervisor turn ended: dissolve this turn's live worker channel. A supervisor's
+        // `nucleic_supervise`/`nucleic_reply_to_worker` tools live only for the turn (the CLI
+        // re-applies `--allowedTools` each turn), so the coordinator that backs them must end with
+        // the turn too. `teardownOrchestra` force-drains — it answers any worker still parked in
+        // `nucleic_ask_supervisor` with "supervisor unavailable" and interrupts any worker still
+        // running — so no worker outlives, or hangs waiting on, a supervisor whose turn is over,
+        // regardless of whether the model finished its supervise loop. A clean completion (workers
+        // already done) is a cheap no-op. Only supervisors own a coordinator, so this is inert for
+        // ordinary sessions and for workers. A follow-up supervisor turn builds a fresh coordinator.
+        if case .runFinished = event.kind, orchestraCoordinators[sessionID] != nil {
+            await teardownOrchestra(supervisor: sessionID)
+        }
         let snapshot = await controller.snapshot
         // An agent error is often the first sign of a provider-side incident (an api_retry/overload
         // storm during an Anthropic outage, a failed run) and can beat the 30s status poll. Pull

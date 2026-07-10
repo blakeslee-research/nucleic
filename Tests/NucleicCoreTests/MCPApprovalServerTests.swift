@@ -332,8 +332,7 @@ import Testing
         await server.registerOrchestraSubagent(token: "orchestra") { call in
             #expect(call.task == "scan")
             #expect(call.prompt == "check it")
-            return .completed(
-                sessionID: childID, title: "scan", model: "claude-sonnet-5", output: "done")
+            return .spawned(workerID: childID, title: "scan", model: "claude-sonnet-5")
         }
         let orchestraList = try await post(
             ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "orchestra")
@@ -353,7 +352,7 @@ import Testing
             ], port: port, token: "orchestra")
         #expect(call.status == 200)
         #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
-            == #"{"model":"claude-sonnet-5","ok":true,"output":"done","session_id":"child-1","title":"scan"}"#)
+            == #"{"model":"claude-sonnet-5","ok":true,"status":"running","title":"scan","worker_id":"child-1"}"#)
     }
 
     @Test func advertisesAndServesHostExecOnlyWhenRegistered() async throws {
@@ -776,8 +775,7 @@ import Testing
             await started.trip()
             do {
                 try await Task.sleep(for: .seconds(60))
-                return .failed(
-                    sessionID: nil, title: nil, model: nil, message: "handler was never cancelled")
+                return .denied(message: "handler was never cancelled")
             } catch {
                 await cancelled.trip()
                 return .denied(message: "spawn cancelled")
@@ -968,9 +966,7 @@ import Testing
         await server.registerOrchestraSubagent(token: "orch") { _ in
             await started.trip()
             _ = await release.tripped(withinMs: 5000)  // park until the test releases us
-            return .completed(
-                sessionID: SessionID(rawValue: "worker-1"), title: "scan", model: "m",
-                output: "done")
+            return .spawned(workerID: SessionID(rawValue: "worker-1"), title: "scan", model: "m")
         }
 
         let request: JSONValue = [
@@ -1010,9 +1006,9 @@ import Testing
         let tail = await readAvailable(fd: fd, forMs: 2000)
         #expect(tail.contains("data: "))
         #expect(tail.contains(#""id":7"#))
-        // The worker's result JSON rides as an MCP text block, so its quotes are backslash-escaped
-        // on the wire: `\"output\":\"done\"`.
-        #expect(tail.contains(#"\"output\":\"done\""#))
+        // The spawn ack JSON rides as an MCP text block, so its quotes are backslash-escaped on the
+        // wire: `\"worker_id\":\"worker-1\"`.
+        #expect(tail.contains(#"\"worker_id\":\"worker-1\""#))
     }
 
     /// A client that does NOT accept `text/event-stream` keeps the buffered single-response path:

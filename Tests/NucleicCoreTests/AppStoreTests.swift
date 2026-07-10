@@ -894,19 +894,23 @@ struct AppStoreTests {
         await waitFor { store.summaries.first { $0.id == supervisor }?.status == .awaitingInput }
         let parent = try #require(await store.liveSnapshot(supervisor)).session
 
+        // The spawn is non-blocking: it returns a worker_id right away while the worker runs.
         let result = await store.spawnOrchestraSubagent(
             OrchestraSubagentRequest(task: "scan", prompt: "check it"),
             parent: parent, project: project)
 
-        guard case .completed(let workerID, _, _, _) = result else {
-            Issue.record("expected .completed, got \(result)")
+        guard case .spawned(let workerID, _, _) = result else {
+            Issue.record("expected .spawned, got \(result)")
             return
         }
         let workerSummary = try #require(store.summaries.first { $0.id == workerID })
         #expect(workerSummary.spawnedBySessionID == supervisor)
-        // The supervisor consumed the worker's reply — the finished worker is put away
-        // immediately, so it never lingers as an "active" chat.
-        #expect(workerSummary.archived == true)
+
+        // The worker runs on its own task; once it finishes, it is put away immediately so it never
+        // lingers as an "active" chat. (The supervise/complete event flow is covered deterministically
+        // by OrchestraWorkerCoordinatorTests.)
+        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        #expect(store.summaries.first { $0.id == workerID }?.archived == true)
     }
 
     @Test func nestedSubagentsRollUpUnderTheRootSupervisor() async throws {
