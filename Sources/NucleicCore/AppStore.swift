@@ -5588,7 +5588,7 @@ public final class AppStore: ConflictArbiter {
         await mutateOpenSession { await $0.setEffort(effort) }
     }
 
-    /// Toggle Claude's auto-approval mode for the open session's next turn.
+    /// Toggle the selected backend's auto-approval mode for the open session's next turn.
     public func setOpenSessionAuto(_ auto: Bool) async {
         if await sendToOpenSessionOwner({ .setSessionAuto($0, auto) },
             onSent: { if var s = openSession { s.auto = auto; openSession = s } }) { return }

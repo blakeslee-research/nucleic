@@ -371,8 +371,8 @@ public struct RunSpec: Sendable {
     public let prompt: AgentInput
     public let model: String?
     public let effort: String?
-    /// Run with Claude's auto permission mode (its classifier auto-approves safe
-    /// actions; the rest still route to our approval tool).
+    /// Run with the backend's auto-approval mode. Claude and Codex use their native
+    /// classifiers; backends without one may implement equivalent local policy.
     public let autoApprove: Bool
     public let approvalPolicy: ApprovalPolicy
     public let sandbox: SandboxMode?

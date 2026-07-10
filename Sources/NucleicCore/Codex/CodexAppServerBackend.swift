@@ -130,6 +130,14 @@ public actor CodexAppServerBackend: AgentBackend {
         return makeStream(run: run, resumeThreadID: resume.backendSessionID)
     }
 
+    /// Codex keeps the approval trigger policy (`on-request`) separate from who reviews
+    /// those requests. `auto_review` invokes Codex's native risk-review subagent; `user`
+    /// preserves Nucleic's interactive approval flow. Kept as a small pure mapping so the
+    /// wire value is covered independently of the process-backed app-server loop.
+    nonisolated static func approvalsReviewer(autoApprove: Bool) -> String {
+        autoApprove ? "auto_review" : "user"
+    }
+
     public func send(_ input: AgentInput) async throws {
         // Conversational follow-ups arrive via resume() (single-shot turn model); there is
         // no mid-stream send in v0. Non-conversational streaming would use turn/steer.
@@ -300,7 +308,13 @@ public actor CodexAppServerBackend: AgentBackend {
             //    the preferred resume path; codex loads the thread from its on-disk rollout).
             let threadResult: JSONValue
             if let resumeThreadID {
-                var resumeParams: [String: JSONValue] = ["threadId": .string(resumeThreadID)]
+                var resumeParams: [String: JSONValue] = [
+                    "threadId": .string(resumeThreadID),
+                    // Override on every resume so changing Auto in the chat header takes effect
+                    // on the very next turn (the app-server persists this for subsequent turns).
+                    "approvalsReviewer": .string(Self.approvalsReviewer(
+                        autoApprove: run.autoApprove)),
+                ]
                 if let prompt = run.appendSystemPrompt {
                     resumeParams["developerInstructions"] = .string(prompt)
                 }
@@ -309,6 +323,8 @@ public actor CodexAppServerBackend: AgentBackend {
                 var startParams: [String: JSONValue] = [
                     "cwd": .string(run.worktree),
                     "approvalPolicy": .string(configuration.approvalPolicy),
+                    "approvalsReviewer": .string(Self.approvalsReviewer(
+                        autoApprove: run.autoApprove)),
                     "sandbox": .string((run.sandbox ?? .workspaceWrite).rawValue),
                 ]
                 if let model = run.model { startParams["model"] = .string(model) }
