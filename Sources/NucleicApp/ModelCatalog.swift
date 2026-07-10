@@ -241,6 +241,7 @@ enum ModelCatalog {
 
     static let defaultModelKey = "nucleic.defaultModel"
     static let defaultEffortKey = "nucleic.defaultEffort"
+    static let defaultSupervisorModelKey = "nucleic.defaultSupervisorModel"
     static let defaultOrchestraWorkerModelKey = "nucleic.defaultOrchestraWorkerModel"
     static let defaultAutoKey = "nucleic.defaultAuto"
     static let defaultAutoShipKey = "nucleic.defaultAutoShip"
