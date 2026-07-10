@@ -1243,7 +1243,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 name: name, command: cdPrefix + call.command, workdir: nil)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
-            return .denied(message: "macOS VM error: \(String(describing: error))")
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
         }
     }
 
@@ -1287,7 +1287,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 durationMs: call.durationMs)
             return .ok(text: summary, imageBase64: image)
         } catch {
-            return .denied(message: "macOS VM error: \(String(describing: error))")
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
         }
     }
 
@@ -1343,7 +1343,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             activeMacVMName = name
             announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
         } catch {
-            return .denied(message: "macOS VM error: \(String(describing: error))")
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
         }
         defer { Task { await manager.finished(name: runningName) } }
 
