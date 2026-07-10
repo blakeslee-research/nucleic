@@ -1973,6 +1973,7 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
     @AppStorage(ModelCatalog.defaultSupervisorModelKey) private var defaultSupervisorModel = ModelCatalog.fallbackSupervisorModel
     @AppStorage(ModelCatalog.defaultOrchestraWorkerModelKey) private var defaultOrchestraWorkerModel = ModelCatalog.fallbackOrchestraWorkerModel
+    @AppStorage(ModelCatalog.defaultOrchestraMaxWorkersKey) private var defaultOrchestraMaxWorkers = ModelCatalog.fallbackOrchestraMaxWorkers
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
@@ -2014,6 +2015,12 @@ private struct AgentsSettingsTab: View {
                         ).tag(sku)
                     }
                 }
+                Picker("Max concurrent workers", selection: $defaultOrchestraMaxWorkers) {
+                    ForEach(ModelCatalog.orchestraMaxWorkerChoices, id: \.self) { count in
+                        Text(count <= 0 ? "Unlimited" : "\(count)").tag(count)
+                    }
+                }
+                .help("How many worker subagents the supervisor may run at once. Extra spawns wait for a free slot. The fan-out multiplies token usage, so raise this deliberately.")
             }
 
             Section("Backend") {
@@ -2057,6 +2064,7 @@ private struct AgentsSettingsTab: View {
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }
         .onChange(of: defaultSupervisorModel) { _, _ in pushDefaults() }
         .onChange(of: defaultOrchestraWorkerModel) { _, _ in pushDefaults() }
+        .onChange(of: defaultOrchestraMaxWorkers) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
         .onChange(of: defaultAutoShip) { _, _ in
             if defaultAutoShip { defaultAuto = true }  // shipping implies autonomous
@@ -2069,6 +2077,7 @@ private struct AgentsSettingsTab: View {
         store.defaultEffort = defaultEffort
         store.defaultSupervisorModel = defaultSupervisorModel
         store.defaultOrchestraWorkerModel = defaultOrchestraWorkerModel
+        store.defaultOrchestraMaxConcurrentWorkers = defaultOrchestraMaxWorkers
         store.defaultAuto = defaultAuto
         store.defaultAutoShip = defaultAutoShip
     }

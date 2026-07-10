@@ -642,6 +642,12 @@ public final class AppStore: ConflictArbiter {
     public var defaultEffort: String?
     public var defaultSupervisorModel: String?
     public var defaultOrchestraWorkerModel: String?
+    /// Cap on how many Orchestra workers one supervisor may run concurrently (set by the app from
+    /// Settings). `<= 0` means unlimited. Enforced by `spawnOrchestraSubagent`, which parks a
+    /// worker's `nucleic_subagent` call until a slot frees, so an over-eager fan-out queues rather
+    /// than launching an unbounded wave. Defaults to a modest cap so a headless/test store that's
+    /// never configured still bounds concurrency.
+    public var defaultOrchestraMaxConcurrentWorkers: Int = 4
     public var defaultAuto: Bool = false
     public var defaultAutoShip: Bool = false
 
@@ -4925,9 +4931,39 @@ public final class AppStore: ConflictArbiter {
     }
 
 
+    /// Live count of Orchestra workers currently occupying a concurrency slot, and the FIFO queue
+    /// of `nucleic_subagent` calls parked waiting for one. Both are `@MainActor`-isolated, so their
+    /// mutations never race. See `defaultOrchestraMaxConcurrentWorkers`.
+    private var orchestraWorkersRunning = 0
+    private var orchestraWorkerWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Park until a worker slot is free, honoring the configured cap. `<= 0` means unlimited, so it
+    /// returns immediately. Waiters wake in FIFO order as slots are released. Always pair with
+    /// `releaseOrchestraWorkerSlot()` (via `defer`) so a thrown/early-returning spawn frees its slot.
+    private func acquireOrchestraWorkerSlot() async {
+        let limit = defaultOrchestraMaxConcurrentWorkers
+        if limit > 0 {
+            while orchestraWorkersRunning >= limit {
+                await withCheckedContinuation { orchestraWorkerWaiters.append($0) }
+            }
+        }
+        orchestraWorkersRunning += 1
+    }
+
+    private func releaseOrchestraWorkerSlot() {
+        orchestraWorkersRunning -= 1
+        if !orchestraWorkerWaiters.isEmpty {
+            orchestraWorkerWaiters.removeFirst().resume()
+        }
+    }
+
     /// Spawn one Orchestra worker as a first-class Nucleic session and wait for its turn to finish.
     /// The parent receives the worker's final assistant text, while the app retains the full child
     /// lifecycle: sidebar row, transcript, approvals, sandbox/container command observation, and model.
+    ///
+    /// Concurrency: the supervisor may issue several `nucleic_subagent` calls in one turn; each runs
+    /// here on its own task and blocks on `controller.join()`, so the workers execute in parallel,
+    /// bounded by `defaultOrchestraMaxConcurrentWorkers` — excess calls park in `acquireOrchestraWorkerSlot`.
     private func spawnOrchestraSubagent(
         _ request: OrchestraSubagentRequest, parent: Session, project: Project
     ) async -> OrchestraSubagentResult {
@@ -4935,6 +4971,9 @@ public final class AppStore: ConflictArbiter {
         guard !prompt.isEmpty else {
             return .denied(message: "Worker prompt is required.")
         }
+        // Bound concurrent workers to the user's cap; parks here until a slot frees.
+        await acquireOrchestraWorkerSlot()
+        defer { releaseOrchestraWorkerSlot() }
         let workerModel = defaultOrchestraWorkerModel ?? parent.model
         let title = Self.orchestraWorkerTitle(for: request.task)
         do {

@@ -973,16 +973,27 @@ public actor MCPApprovalServer {
     private func serve(_ conn: any ByteConn) async {
         defer { conn.close() }
         var buffer = Data()
+        // Requests are read serially (HTTP framing on one socket is inherently ordered), but each is
+        // *handled* on its own task so a long-running call — most importantly a `nucleic_subagent`
+        // spawn that blocks until its worker finishes — doesn't stall later requests pipelined on the
+        // same keep-alive connection. That is what lets an Orchestra supervisor's parallel subagent
+        // calls actually run in parallel instead of one-at-a-time. Responses must still leave in
+        // request order (HTTP/1.1 has no response IDs), so each handler awaits the previous one's
+        // send before writing its own; `previous` retains the in-flight chain for draining on close.
+        var previous: Task<Void, Never>? = nil
         while !Task.isCancelled {
-            guard let request = await nextRequest(on: conn, buffer: &buffer) else { return }
-            let response = await handle(request)
-            do {
-                try await sendResponse(response, on: conn)
-            } catch {
-                return
+            guard let request = await nextRequest(on: conn, buffer: &buffer) else { break }
+            let close = request.headers["connection"]?.lowercased() == "close"
+            let prior = previous
+            previous = Task {
+                let response = await self.handle(request)
+                await prior?.value
+                try? await self.sendResponse(response, on: conn)
             }
-            if request.headers["connection"]?.lowercased() == "close" { return }
+            if close { break }
         }
+        // Let outstanding handlers finish and flush (in order) before `defer` closes the socket.
+        await previous?.value
     }
 
     private struct HTTPRequest {
