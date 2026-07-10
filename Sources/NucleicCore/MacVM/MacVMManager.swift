@@ -274,12 +274,14 @@ public actor MacVMManager {
     // and, for stop/remove, clears the busy bookkeeping so the explicit action isn't second-guessed.
 
     /// Stop the named VM now (frees its host RAM), keeping the on-disk clone so the next exec reboots
-    /// it. Disarms the idle timer and clears the busy count — the agent explicitly took it down.
+    /// it. Disarms the idle timer and clears the busy count — the agent explicitly took it down. The
+    /// clone is rebooted later, so the guest is asked to halt itself before its power is cut.
     public func stop(name: String) async {
         cancelIdleTimer(name)
         suspendWhenIdle.remove(name)
         active[name] = nil
-        await engine.stop(name: name)
+        await engine.shutdown(
+            name: name, timeout: TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds))
     }
 
     /// Suspend (freeze) the named VM in place: keeps its RAM but pauses CPU; ``resume(name:)`` thaws it
@@ -504,7 +506,11 @@ public actor MacVMManager {
     private func stopIfIdle(_ name: String) async {
         idleTimers[name] = nil
         guard (active[name] ?? 0) == 0 else { return }
-        await engine.stop(name: name)  // keep the clone on disk — idle-restart reuses it
+        // Keep the clone on disk — idle-restart reuses it — so let the guest halt itself rather than
+        // cutting power out from under the filesystem the next boot will mount. For a Done chat the
+        // guest is suspended by now; `shutdown` thaws it to deliver the request.
+        await engine.shutdown(
+            name: name, timeout: TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds))
     }
 
     private func waitUntilIdle(_ name: String) async {

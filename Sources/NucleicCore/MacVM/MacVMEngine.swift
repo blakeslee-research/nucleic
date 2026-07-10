@@ -258,9 +258,13 @@ public actor MacVMEngine {
             }
             if let inFlight = boots[spec.name] { return try await inFlight.value }
             // Reclaim the stalest done chat's VM if the policy offers one; its clone stays on disk, so the
-            // evicted chat reboots transparently on its next call (exactly like an idle-timer stop).
+            // evicted chat reboots transparently on its next call (exactly like an idle-timer stop) — and
+            // so, like that stop, this one is graceful. The victim is a *done* chat, hence typically
+            // suspended and quick to halt; the grace period is bounded well inside `vmQueueTimeoutSeconds`,
+            // so a wedged victim can't stall the boot we're queued behind past its own ceiling error.
             if let victim = await pickEvictable(excluding: spec.name) {
-                await stop(name: victim)
+                await shutdown(
+                    name: victim, timeout: TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds))
                 continue
             }
             // Nothing reclaimable — every occupied slot is an actively-working chat. Queue until one
@@ -488,8 +492,13 @@ public actor MacVMEngine {
         return (lines.joined(separator: "\n"), truncated)
     }
 
-    /// Stop the guest (freeing its host RAM) but keep the on-disk clone bundle so the next
+    /// Force-stop the guest (freeing its host RAM) but keep the on-disk clone bundle so the next
     /// `ensureRunning` reboots it without re-installing. Drops the registry entry; best-effort.
+    ///
+    /// Cuts virtual power without letting the guest quiesce, so call it directly only when the clone is
+    /// about to be deleted (``remove(name:)``) or the boot already failed. When the clone will be booted
+    /// again, go through ``shutdown(name:timeout:)``, which asks the guest to halt first and falls back
+    /// to this.
     public func stop(name: String) async {
         guard let entry = live[name] else { return }
         if entry.computerUse { await surfaceHost?.detach(name: name) }
@@ -500,6 +509,32 @@ public actor MacVMEngine {
         live[name] = nil
         syncBackgroundActivity()
         signalSlotFreed()  // a slot just freed — wake a boot parked on the admission queue
+    }
+
+    /// Shut the guest down the way a real machine powers off: ask it to halt itself, give it a bounded
+    /// grace period, and cut power only if it refuses or overruns. Use this — not ``stop(name:)`` —
+    /// wherever the on-disk clone **survives and is rebooted later**, because ``stop(name:)`` yanks
+    /// virtual power from a mounted, writable root filesystem, and the next `ensureRunning` then boots
+    /// that unclean filesystem. (``remove(name:)``/teardown may still stop forcefully: the clone is
+    /// about to be deleted, so there is nothing left to corrupt and no reason to wait.)
+    ///
+    /// A *suspended* guest is thawed first: VZ reports `canRequestStop == false` while paused, so the
+    /// request would otherwise be refused and we'd silently fall back to cutting power — precisely the
+    /// state a Done chat's VM sits in when its idle timer fires.
+    public func shutdown(name: String, timeout: TimeInterval) async {
+        #if arch(arm64)
+        if let entry = live[name] {
+            if entry.paused { _ = await resume(name: name) }
+            if await entry.instance.requestStop() {
+                _ = await entry.instance.waitUntilStopped(timeout: timeout)
+            }
+        }
+        #endif
+        // Either the guest halted itself (VZ then reports `canStop == false`, so the forceful stop
+        // inside `stop(name:)` no-ops) or it refused/overran and we cut power here. Either way this
+        // performs the registry cleanup — idempotently with the `handleGuestStopped` hook a clean
+        // power-off fires, since both guard on `live[name]` and only one can win.
+        await stop(name: name)
     }
 
     /// Suspend (pause/freeze) the named running guest in place: it keeps its host RAM but stops
@@ -536,10 +571,12 @@ public actor MacVMEngine {
     public func isPaused(_ name: String) async -> Bool { live[name]?.paused ?? false }
 
     /// Stop then re-boot the guest in place (reuses the clone; reclaims the host RAM a long-running VM
-    /// holds). No-op if the engine never saw this VM.
+    /// holds). No-op if the engine never saw this VM. Shuts down gracefully — the clone this reboots is
+    /// the very filesystem a forceful stop would leave unclean.
     public func restart(name: String) async {
-        guard let spec = lastSpec[name] else { await stop(name: name); return }
-        await stop(name: name)
+        let grace = TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds)
+        guard let spec = lastSpec[name] else { await shutdown(name: name, timeout: grace); return }
+        await shutdown(name: name, timeout: grace)
         _ = try? await ensureRunning(spec)
     }
 
@@ -961,6 +998,37 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
                 vm.stop { _ in cont.resume() }
             }
         }
+    }
+
+    /// Ask the guest to shut *itself* down (VZ delivers a power-button / ACPI request, which systemd on
+    /// Linux and macOS both honor) instead of cutting its virtual power. Returns `false` when the guest
+    /// won't accept the request — notably **while paused**, where VZ reports `canRequestStop == false`,
+    /// so thaw a suspended guest before calling this. Pair with ``waitUntilStopped(timeout:)``: the
+    /// request only *initiates* the shutdown, it doesn't wait for it.
+    @discardableResult
+    func requestStop() async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            queue.async { [self] in
+                guard vm.canRequestStop else { cont.resume(returning: false); return }
+                do { try vm.requestStop(); cont.resume(returning: true) }
+                catch { cont.resume(returning: false) }
+            }
+        }
+    }
+
+    /// Poll (bounded) until the guest reaches `.stopped`, returning whether it got there in time. Polls
+    /// rather than hooking `setOnStop`, because a *live* VM's one-shot stop hook already belongs to the
+    /// engine's ``MacVMEngine/handleGuestStopped(_:)`` registry cleanup and must not be stolen.
+    func waitUntilStopped(timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let stopped = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                queue.async { [self] in cont.resume(returning: vm.state == .stopped) }
+            }
+            if stopped { return true }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return false
     }
 
     /// Pause (freeze) the running guest in place: it stays resident in host RAM but consumes no CPU,

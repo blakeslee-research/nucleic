@@ -670,6 +670,11 @@ public enum MacVMSettings {
     /// working peers. Only reached when every occupied slot is a busy chat (a done chat's VM is evicted
     /// first, never queued behind). See ``MacVMEngine/ensureRunning(_:)``.
     public static let vmQueueTimeoutSecondsKey = "nucleic.macvm.queueTimeoutSeconds"
+    /// How long (seconds) a guest gets to power itself off after Nucleic asks it to, before its virtual
+    /// power is cut. Applies wherever the on-disk clone *survives* the stop and is rebooted later — the
+    /// idle timer, the agent's explicit `stop`, a `restart`, and eviction under the concurrent-VM
+    /// ceiling. See ``MacVMEngine/shutdown(name:timeout:)``.
+    public static let gracefulShutdownTimeoutSecondsKey = "nucleic.macvm.gracefulShutdownTimeoutSeconds"
     /// The in-guest account Nucleic SSHes in as (baked into the base by provisioning).
     public static let sshUserKey = "nucleic.macvm.sshUser"
 
@@ -683,6 +688,11 @@ public enum MacVMSettings {
     /// ride out a peer's turn wrapping up, short enough that a full house surfaces the ceiling error
     /// rather than stalling the tool call indefinitely.
     public static let defaultVMQueueTimeoutSeconds = 180
+    /// Default shutdown grace (see ``gracefulShutdownTimeoutSecondsKey``): 20 seconds. An idle guest
+    /// unmounts and halts well inside this; overrunning it means the guest is wedged, and cutting power
+    /// is then no worse than the hard stop this replaced. Comfortably inside
+    /// ``defaultVMQueueTimeoutSeconds`` so an eviction can't stall a queued boot into its ceiling error.
+    public static let defaultGracefulShutdownTimeoutSeconds = 20
     public static let defaultSSHUser = "agent"
 
     /// Whether the macOS-VM service is enabled app-wide.
@@ -820,6 +830,9 @@ public enum MacVMSettings {
     }
     public static var vmQueueTimeoutSeconds: Int {
         resource(vmQueueTimeoutSecondsKey, default: defaultVMQueueTimeoutSeconds)
+    }
+    public static var gracefulShutdownTimeoutSeconds: Int {
+        resource(gracefulShutdownTimeoutSecondsKey, default: defaultGracefulShutdownTimeoutSeconds)
     }
 
     // MARK: - Linux guests

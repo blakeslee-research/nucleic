@@ -64,7 +64,7 @@ final class SidebarColumnController {
     private weak var item: NSSplitViewItem?
     private var resizeObserver: NSObjectProtocol?
 
-    init(fixedWidth: CGFloat = Self.defaultFixedWidth) {
+    init(fixedWidth: CGFloat = SidebarColumnController.defaultFixedWidth) {
         self.fixedWidth = fixedWidth
     }
 
