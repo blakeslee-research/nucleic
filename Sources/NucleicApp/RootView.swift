@@ -102,23 +102,16 @@ struct RootView: View {
                         .onChange(of: proxy.size.width) { _, new in sidebarWidth = new }
                 }
             }
-            // Back the column with Safari's sidebar material (see `SidebarGlassBackground`).
-            // NavigationSplitView's built-in Liquid Glass pane mirrors the *detail pane's*
-            // content behind the sidebar, so the BuildBanner's saturated stripe refracted a
-            // smeared tint across the sidebar's top. This explicit backdrop sits between that
-            // mirror layer and the sidebar content: it blurs only what's behind the window
-            // (the desktop — the window is non-opaque, see `WindowTranslucencyConfigurator`),
-            // never in-window content, which is exactly how Safari's sidebar stays neutral
-            // beside vividly-colored page content. Extends through the safe area so the
-            // title-bar region above the list is shielded too.
+            // Back the column with Safari's sidebar material (see `WindowGlassBackground`).
+            // Extends through the safe area so the title-bar region above the list is
+            // shielded too.
             //
-
             // The raw material read as a detached slab of desktop blur, so a wash of the
             // theme's sidebar color layers over it, densifying the glass a step to match
             // the weight of the rest of the chrome.
             .background {
                 ZStack {
-                    SidebarGlassBackground()
+                    WindowGlassBackground()
                     AppTheme.sidebar.opacity(0.55)
                 }
                 .ignoresSafeArea()
@@ -194,7 +187,7 @@ struct RootView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(AppTheme.background)
+            .background(DetailSurface())
             // Transient error bubble (e.g. "Autoship failed: …"). Scoped to the detail
             // pane so it centers over the chat interface, not the full window width.
             .overlay(alignment: .bottom) {
@@ -1353,31 +1346,11 @@ extension SessionStatus {
     }
 }
 
-/// The sidebar's explicit backdrop — the same glass Safari uses for its sidebar and top
-/// bar: the system `.sidebar` material with *behind-window* blending, which samples only
-/// what's behind the window (the desktop). The split view's own Liquid Glass sidebar pane
-/// samples in-window content too — it mirrors and blurs the detail pane's leading edge
-/// under the column — so the BuildBanner's bright channel stripe smeared a distorted tint
-/// across the sidebar (canary yellow at the top of a canary build). Layered as the column's
-/// background, this material draws over that mirror layer and replaces it with the neutral
-/// desktop blur, while staying visually identical to the built-in sidebar glass everywhere
-/// the detail content is calm.
-private struct SidebarGlassBackground: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .sidebar
-        view.blendingMode = .behindWindow
-        view.state = .followsWindowActiveState
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
-}
-
-/// Clears the host window's opaque backing so the sidebar's behind-window glass material
-/// blurs the desktop instead of the window's own content. The detail pane keeps its own
-/// opaque `AppTheme.background` fill, so only the material-backed sidebar region turns
-/// translucent — matching the Settings window, which is non-opaque for the same reason.
+/// Clears the host window's opaque backing so the behind-window glass materials blur the
+/// desktop instead of the window's own content. The sidebar is always material-backed; the
+/// detail pane joins it only in Ultra-glassy mode (see `DetailSurface`), and otherwise keeps
+/// an opaque `AppTheme.background` fill of its own. Matches the Settings window, which is
+/// non-opaque for the same reason.
 private struct WindowTranslucencyConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { NSView() }
 

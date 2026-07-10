@@ -215,6 +215,7 @@ private struct AppearanceSettingsTab: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
+    @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
 
     var body: some View {
         Form {
@@ -229,6 +230,13 @@ private struct AppearanceSettingsTab: View {
                 Picker("Color vision", selection: $colorVisionRaw) {
                     ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
                 }
+            }
+
+            Section("Materials") {
+                Toggle("Ultra-glassy mode", isOn: $ultraGlass)
+                Text("Backs the main pane with the sidebar's glass instead of a flat fill, "
+                     + "tinted nearly opaque in the current theme color.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

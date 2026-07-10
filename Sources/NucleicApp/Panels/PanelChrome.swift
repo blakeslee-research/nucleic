@@ -76,7 +76,7 @@ struct PanelContainer: View {
     private var content: some View {
         PanelHost(instance: instance, session: session)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(AppTheme.background)
+            .background(DetailSurface(layer: .inner))
     }
 
     /// A flat title strip, flush to the pane edges (no rounded card), mirroring the
@@ -114,7 +114,7 @@ struct PanelContainer: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity)
-        .background(AppTheme.background)
+        .background(DetailSurface(layer: .inner))
         .asDragSource(instance: instance)
     }
 

@@ -156,7 +156,7 @@ struct PaneledChatView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AppTheme.background)
+        .background(DetailSurface(layer: .inner))
         .dropDestination(for: PanelDrag.self) { drags, _ in
             guard let drag = drags.first else { return false }
             panels.drop(drag, into: slot)
