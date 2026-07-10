@@ -32,24 +32,60 @@ extension ContainerEngine {
         instancesDir.appendingPathComponent(name + ".ext4")
     }
 
+    /// Host-side sidecar recording the ``seedRecipe`` a reused clone was last seeded under, so a
+    /// relaunch after an app update that changed the seed instrumentation (the `git`/`gh` interceptor
+    /// shims, the command interceptor) can re-seed the clone in place — the container analogue of the
+    /// VM base recipe check. Kept next to the clone; cleaned up with it in ``reconcileDisk``.
+    private func instanceSeedRecipeURL(for name: String) -> URL {
+        instancesDir.appendingPathComponent(name + ".seed")
+    }
+
+    /// The **seed-recipe version** the app currently installs into a fresh container. Bump this
+    /// whenever the seed instrumentation changes in a way an already-cloned container must pick up: the
+    /// `git`/`gh` interceptor shim sources (``gitInterceptorSource`` / ``ghInterceptorSource``) or the
+    /// command interceptor (``CommandInterceptor/installScript()``). A relaunch then re-seeds reused
+    /// clones so they get the new shims instead of keeping the old ones. (The image toolchain itself is
+    /// versioned separately by the image tag — see `ProjectSandbox.defaultImage`.)
+    static let seedRecipe = 1
+
+    /// Read the recipe a reused clone was seeded under, or `nil` if never recorded (pre-tracking or
+    /// never seeded).
+    private func recordedSeedRecipe(for name: String) -> Int? {
+        guard let text = try? String(contentsOf: instanceSeedRecipeURL(for: name), encoding: .utf8)
+        else { return nil }
+        return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Record the current ``seedRecipe`` for `name` after a (re)seed. Best-effort.
+    func recordSeedRecipe(for name: String) {
+        try? String(Self.seedRecipe).write(
+            to: instanceSeedRecipeURL(for: name), atomically: true, encoding: .utf8)
+    }
+
     // MARK: - Per-container rootfs (clone of the cached image)
 
     /// Produce the writable rootfs `Mount` for a container: ensure the image's rootfs is built and
-    /// cached, then return a per-container clone of it. `freshlyCloned` is false when an existing
-    /// clone is reused (idle-restart / relaunch — its instrumentation is already installed, so
-    /// seeding is skipped).
+    /// cached, then return a per-container clone of it. `needsSeed` is true for a fresh clone and also
+    /// when a reused clone was seeded under an older ``seedRecipe`` (an app update changed the
+    /// interceptor shims) — so the caller re-installs the instrumentation in place either way.
+    /// `freshlyCloned` distinguishes the two: a reused clone keeps the agent's working files, so
+    /// heavier one-time checks (`verifyControlBridge`) that only depend on the unchanged image stay
+    /// gated to a genuine fresh clone.
     func instanceRootfs(for spec: ContainerSpec) async throws
-        -> (rootfs: Containerization.Mount, freshlyCloned: Bool)
+        -> (rootfs: Containerization.Mount, freshlyCloned: Bool, needsSeed: Bool)
     {
         try FileManager.default.createDirectory(at: instancesDir, withIntermediateDirectories: true)
         let instanceURL = instanceRootfsURL(for: spec.name)
         if FileManager.default.fileExists(atPath: instanceURL.path) {
-            return (Containerization.Mount.block(format: "ext4", source: instanceURL.path, destination: "/"), false)
+            let staleSeed = recordedSeedRecipe(for: spec.name) != Self.seedRecipe
+            return (
+                Containerization.Mount.block(format: "ext4", source: instanceURL.path, destination: "/"),
+                false, staleSeed)
         }
         let cacheURL = try await ensureCachedRootfs(imageRef: spec.image)
         let base = Containerization.Mount.block(format: "ext4", source: cacheURL.path, destination: "/")
         let cloned = try base.clone(to: instanceURL.path)
-        return (cloned, true)
+        return (cloned, true, true)
     }
 
     // MARK: - Cached image rootfs
@@ -156,6 +192,7 @@ extension ContainerEngine {
                 guard ContainerManager.ownsContainer(named: name) else { continue }  // not our channel
                 if !keepNames.contains(name) {
                     try? FileManager.default.removeItem(at: clone)
+                    try? FileManager.default.removeItem(at: instanceSeedRecipeURL(for: name))
                 }
             }
         }

@@ -286,6 +286,16 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     /// the key) read back correctly.
     public var os: GuestOS
 
+    /// The **provisioning-recipe version** this base was last provisioned under
+    /// (``MacVMEngine/provisioningRecipe(for:)``) — a monotonic integer the app bumps whenever the
+    /// bundled provisioning assets (the provision script, the in-guest agent, default packages) change
+    /// in a way that requires re-provisioning an already-built base. Persisted so a later app launch
+    /// can tell a base built under an older recipe apart from a current one and force a re-provision
+    /// (the VM analogue of bumping the container image tag). `nil` on a base built before recipe
+    /// tracking existed — grandfathered to the current recipe on first launch, never reprovisioned for
+    /// the mere absence of the key.
+    public var provisioningRecipe: Int?
+
     /// Computer use (screenshot + click/type/scroll) works host-side on ANY installed base — no
     /// provisioning, no SIP. So "computer-use-ready" is simply "installed".
     public var computerUseReady: Bool { installed }
@@ -293,7 +303,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     public init(
         installed: Bool = false, accountProvisioned: Bool = false, provisioned: Bool = false,
         agentInstalled: Bool = false, sipDisabled: Bool = false, axAgentReady: Bool = false,
-        osVersion: String? = nil, buildVersion: String? = nil, os: GuestOS = .macOS
+        osVersion: String? = nil, buildVersion: String? = nil, os: GuestOS = .macOS,
+        provisioningRecipe: Int? = nil
     ) {
         self.installed = installed
         self.accountProvisioned = accountProvisioned
@@ -304,6 +315,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         self.osVersion = osVersion
         self.buildVersion = buildVersion
         self.os = os
+        self.provisioningRecipe = provisioningRecipe
     }
 
     /// Parse from a decoded `bundle.json` dictionary, defaulting any keys an older base predates.
@@ -318,7 +330,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             axAgentReady: (json["axAgentReady"] as? Bool) ?? (json["computerUseReady"] as? Bool) ?? false,
             osVersion: json["osVersion"] as? String,
             buildVersion: json["buildVersion"] as? String,
-            os: (json["os"] as? String).flatMap(GuestOS.init(rawValue:)) ?? .macOS)
+            os: (json["os"] as? String).flatMap(GuestOS.init(rawValue:)) ?? .macOS,
+            provisioningRecipe: json["provisioningRecipe"] as? Int)
     }
 
     /// Serialize back to the `bundle.json` dictionary shape (JSON-safe values only).
@@ -331,6 +344,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         ]
         if let osVersion { d["osVersion"] = osVersion }
         if let buildVersion { d["buildVersion"] = buildVersion }
+        if let provisioningRecipe { d["provisioningRecipe"] = provisioningRecipe }
         return d
     }
 

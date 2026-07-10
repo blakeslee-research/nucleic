@@ -224,6 +224,12 @@ struct NucleicApp: App {
                     Task { await store.resumeRemoteAccessIfEnabled() }
                     // Anonymous, opt-out, once-a-day DAI heartbeat (docs/CLOUD_INFRA.md §4).
                     Task { await HeartbeatReporter.reportIfDue() }
+                    // If an app update changed a VM base's baked-in recipe (provisioning script,
+                    // in-guest agent, default packages), the on-disk base is stale — force a
+                    // re-provision so the updated recipe takes effect. Off the launch path (it re-runs
+                    // provisioning when it fires) and after the surface host is wired at line above, so
+                    // the macOS re-provision can drive the guest. No-op when every base is current.
+                    Task { await store.reprovisionStaleMacVMBasesIfNeeded() }
                 }
         }
         .windowToolbarStyle(.unified)

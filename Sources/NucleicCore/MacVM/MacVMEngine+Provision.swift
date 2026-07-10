@@ -143,6 +143,9 @@ extension MacVMEngine {
             status.agentInstalled = result.agentInstalled
             status.sipDisabled = result.sipDisabled
             status.axAgentReady = result.axAgentReady
+            // Stamp the recipe this pass provisioned under, so a later app update that bumps the recipe
+            // can detect this base as stale and force a re-provision (MacVMEngine+Reprovision).
+            status.provisioningRecipe = Self.macOSProvisioningRecipe
             writeBaseStatus(bundle, status)
             baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
         } catch {

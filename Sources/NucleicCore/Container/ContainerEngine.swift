@@ -528,7 +528,7 @@ public actor ContainerEngine {
         }
 
         let vmm = try await sharedVMM()
-        let (rootfs, freshlyCloned) = try await instanceRootfs(for: spec)
+        let (rootfs, freshlyCloned, needsSeed) = try await instanceRootfs(for: spec)
         let (iface, gateway) = try makeInterface(for: spec.name)
 
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
@@ -598,8 +598,15 @@ public actor ContainerEngine {
         syncBackgroundActivity()
         if balloon != nil { startBalloonLoopIfNeeded() }
 
-        if freshlyCloned {
+        // Seed a fresh clone, and also re-seed a reused clone whose interceptor shims an app update has
+        // superseded (`needsSeed` — see `instanceRootfs`). Seeding is idempotent (it reinstalls the
+        // shims + git safe.directory), so re-running it in place safely refreshes the instrumentation
+        // without discarding the container's accumulated working files.
+        if needsSeed {
             await seed(spec, in: container)
+            recordSeedRecipe(for: spec.name)
+        }
+        if freshlyCloned {
             // The vsock control plane is mandatory for agent containers, and its in-guest half —
             // `node` + the control bridge — rides in the image (sandbox image ≥ v4). A custom
             // image missing either would otherwise surface only as the agent CLI's opaque

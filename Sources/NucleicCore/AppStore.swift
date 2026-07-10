@@ -2016,6 +2016,15 @@ public final class AppStore: ConflictArbiter {
         try await macVMManager.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
     }
 
+    /// Force a re-provision of any engine-built VM base (macOS + Linux) whose provisioning recipe is
+    /// older than the one this app version ships — the case where an app update changed the base's
+    /// baked-in toolchain/agent. Long-running when it fires, so it's launched off the startup path (a
+    /// background Task in the app's launch sequence). A no-op when the VM service isn't wired, no base
+    /// is built, or every base is already current.
+    public func reprovisionStaleMacVMBasesIfNeeded() async {
+        await macVMManager?.reprovisionStaleBaseImagesIfNeeded()
+    }
+
     /// Delete the built base image so the next ``buildMacVMBaseImage(localRestoreImagePath:)`` reinstalls
     /// macOS **from scratch** (the full install, not the reentrant re-provision). When
     /// `includingRestoreImages` is set, the cached `.ipsw` is cleared too, so the restore image is
