@@ -252,6 +252,29 @@ $END_MARKER
 EOF
 echo "  ✓ PATH written to $ZSHENV (prefix: $BREW_PREFIX)."
 
+# ── Phase 5½: disable sleep / display-blanking (the guest must never nod off) ─────────────────────
+# A session clone is a headless, auto-login worker that the host drives and SCREENSHOTS over vsock.
+# With Apple's default energy-saver timers, after ~10 idle minutes macOS blanks the (virtual) display
+# and can idle-sleep the whole guest — so the host's captures come back BLACK and computer-use no-ops,
+# exactly the "monitors go black / VM seems asleep" symptom. The Linux base already pins this off via
+# dconf (idle-delay=0, sleep-inactive-*-type='nothing', screensaver off); this is the macOS parallel,
+# baked into the golden base so every clone is born awake.
+#
+# pmset writes /Library/Preferences/SystemConfiguration/com.apple.PowerManagement.plist (persists into
+# the base image, hence into every clone). `-a` = all power sources; a VM has no real battery, but -a
+# covers whatever source VZ reports. Some keys (e.g. powernap) may be rejected on a VM — tolerated.
+echo "▸ [5½/8] Disabling display/system sleep so headless captures never go black …"
+sudo pmset -a displaysleep 0 sleep 0 disksleep 0 2>/dev/null || \
+  echo "  ⚠ 'pmset -a displaysleep 0 sleep 0 disksleep 0' reported an error (continuing)." >&2
+# powernap is best-effort — not all VM builds accept it; never fail provisioning over it.
+sudo pmset -a powernap 0 2>/dev/null || true
+# The SCREENSAVER blanks the screen independently of display-sleep, so pin its idle timer to 0 (off)
+# for the auto-login `agent` (ByHost pref). This script runs AS agent, so no sudo — target agent's db.
+defaults -currentHost write com.apple.screensaver idleTime 0 2>/dev/null || \
+  echo "  ⚠ could not disable the screensaver idle timer for $AGENT_USER (continuing)." >&2
+echo "  ✓ sleep disabled. Current pmset:"
+pmset -g custom 2>/dev/null | grep -Ei 'displaysleep|[^k] sleep|disksleep|powernap' | sed 's/^/      /' || true
+
 # ── Phase 6: warm the simulator + shut down clean ────────────────────────────────────────────────
 # Pre-accept / warm the iOS simulator first-launch so the first real agent turn isn't slowed by it.
 # Harmless (and skipped) if only the CLT are installed and no runtimes exist yet.
