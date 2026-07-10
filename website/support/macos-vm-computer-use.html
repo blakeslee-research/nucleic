@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Computer use for macOS VMs — Nucleic Support</title>
-<meta name="description" content="Let a Nucleic agent see and drive a macOS VM's screen — clicks, keys, and scrolling — through the mac_vm_computer tool. The default path runs host-side with no in-guest setup." />
+<meta name="description" content="Let a Nucleic agent see and drive a macOS VM's screen — clicks, keys, and scrolling — through the mac_vm_computer tool. The default path runs host-side, with no in-guest setup." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -173,7 +173,7 @@
   <div class="wrap">
     <div class="kicker">Virtual Machines</div>
     <h1>Computer use for <span class="em">macOS VMs</span></h1>
-    <p class="lede">Beyond running shell commands, an agent can see and operate a macOS VM's screen — clicking, typing, and scrolling through its GUI. The default path needs no setup at all.</p>
+    <p class="lede">An agent can do more than run shell commands. It can see and operate a macOS VM's screen — clicking, typing, and scrolling through its GUI. And the default path needs no setup at all.</p>
   </div>
 </section>
 
@@ -195,31 +195,31 @@
 
   <section id="what">
     <h2><span class="n">01</span>What computer use is</h2>
-    <p class="lede">Computer use lets an agent <strong>see</strong> and drive a macOS VM's GUI through the <code>mac_vm_computer</code> tool — think of the VM as a Mac dev simulator the agent can look at and operate.</p>
-    <p>It's the visual counterpart to <code>mac_vm_exec</code>, which runs headless shell commands inside the VM. Where <code>mac_vm_exec</code> is for scripting and builds, computer use is for anything with a screen. Reach for it when the agent needs to:</p>
+    <p class="lede">Computer use lets an agent <strong>see</strong> and drive a macOS VM's GUI through the <code>mac_vm_computer</code> tool. Think of the VM as a Mac dev simulator the agent can look at and operate.</p>
+    <p>It's the visual counterpart to <code>mac_vm_exec</code>, which runs headless shell commands inside the VM. Where <code>mac_vm_exec</code> is for scripting and builds, computer use is for anything with a screen. Use it when the agent needs to:</p>
     <ul>
-      <li>Look at or click through an app it just built, to confirm the UI actually behaves.</li>
+      <li>Look at — or click through — an app it just built, to confirm the UI behaves as it should.</li>
       <li>Drive <strong>Xcode</strong> or the <strong>Simulator</strong> UI — the parts you can't reach from the command line.</li>
-      <li>Check how something renders — a layout, a web page, a window — by taking an actual screenshot of the VM's display.</li>
+      <li>Check how something renders — a layout, a web page, a window — with a real screenshot of the VM's display.</li>
     </ul>
   </section>
 
   <section id="no-setup">
     <h2><span class="n">02</span>Why it needs no setup</h2>
-    <p>In the default path, screen capture and input both happen <strong>host-side</strong>, inside Apple's Virtualization framework. Screenshots come from the VM's virtual display, and clicks and keystrokes are injected into its virtual keyboard and mouse. The agent never reaches into the guest to do any of this — it works the display and input devices from the outside.</p>
-    <p>That design is why there's nothing to install and nothing to configure inside the VM:</p>
+    <p>In the default path, screen capture and input both happen <strong>host-side</strong>, inside Apple's Virtualization framework. Screenshots come from the VM's virtual display. Clicks and keystrokes are injected into its virtual keyboard and mouse. The agent never reaches into the guest — it works the display and input devices from the outside.</p>
+    <p>That design means there's nothing to install and nothing to configure inside the VM:</p>
     <ul>
       <li><strong>Nothing runs inside the guest.</strong> No helper app, no login agent — capture and input live in the framework on your Mac.</li>
       <li><strong>The guest grants no permissions.</strong> No <span class="ui">Accessibility</span>, no <span class="ui">Screen Recording</span> — because no in-guest software is asking for them.</li>
-      <li><strong>The guest's security posture stays untouched.</strong> No in-guest changes are made to capture the screen or inject input.</li>
+      <li><strong>The guest's security posture stays untouched.</strong> Nothing inside the guest changes to capture the screen or inject input.</li>
     </ul>
-    <p>Because it depends only on the virtual display and input devices, the default path works on <strong>any installed base image</strong> — there's no special build variant to produce first.</p>
+    <p>Because it relies only on the virtual display and input devices, the default path works with <strong>any installed base image</strong> — there's no special build variant to create first.</p>
   </section>
 
   <section id="enable">
     <h2><span class="n">03</span>Turning it on</h2>
     <p>In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Computer use</span>, turn on <span class="ui">Kernel-level use</span>. Sessions then expose the <code>mac_vm_computer</code> tool to the agent.</p>
-    <p>The first call to the tool boots that session's VM, which takes a minute or two; later calls reuse the already-running VM, so they're fast. You don't launch anything by hand — the agent invokes the tool and the session's VM spins up on demand.</p>
+    <p>The first call to the tool boots that session's VM — that takes a minute or two. Later calls reuse the running VM, so they're fast. You never launch anything by hand: the agent invokes the tool, and the session's VM spins up on demand.</p>
     <p>Two things need to be in place first:</p>
     <ul>
       <li><strong>The macOS VM service is on.</strong> See <a href="/support/virtual-machines.html">macOS virtual machines: overview</a> for requirements and how to enable it.</li>
@@ -237,31 +237,31 @@
       <li><strong>Type text</strong>, with modifier keys for shortcuts.</li>
       <li><strong>Launch apps</strong> in the guest.</li>
     </ul>
-    <p>These compose into a simple <strong>screenshot → decide → act</strong> loop: the agent captures the screen, chooses an action, performs it, then captures the screen again to see what changed — the same way a person watches a display and reacts to it.</p>
+    <p>These add up to a simple <strong>screenshot → decide → act</strong> loop: the agent captures the screen, chooses an action, performs it, then captures the screen again to see what changed — just as a person watches a display and reacts.</p>
   </section>
 
   <section id="semantic">
     <h2><span class="n">05</span>When to add the semantic agent</h2>
-    <p>The default pixel path is enough for most GUI work. There's also an optional in-guest <strong>semantic AX agent</strong> you can layer on top. Add it when you want to:</p>
+    <p>The default pixel path handles most GUI work. But you can layer an optional in-guest <strong>semantic AX agent</strong> on top. Add it when you want to:</p>
     <ul>
-      <li><strong>Act on a UI element by identity</strong> — press a specific button by its role and title — rather than guessing and clicking pixel coordinates.</li>
+      <li><strong>Act on a UI element by identity</strong> — press a specific button by its role and title — instead of guessing and clicking pixel coordinates.</li>
       <li><strong>Inspect an app's accessibility tree</strong> — roles, values, and focus state — when debugging a Mac or iOS app's UI.</li>
     </ul>
-    <p>The two paths differ mainly in setup versus capability:</p>
+    <p>The trade-off between the two paths is setup versus capability:</p>
     <table class="ftable">
       <thead><tr><th>Path</th><th>Trade-off</th></tr></thead>
       <tbody>
         <tr>
           <td>Host-side pixel<br>(default)</td>
-          <td><strong>Zero setup.</strong> Screenshot-and-click through the virtual display and input devices — no in-guest software and no permissions.</td>
+          <td><strong>Zero setup.</strong> Screenshot-and-click through the virtual display and input devices — no in-guest software, no permissions.</td>
         </tr>
         <tr>
           <td>Semantic AX<br>(optional)</td>
-          <td>Adds <strong>by-identity control</strong> and lets an agent inspect the guest's accessibility tree — at the cost of an <strong>in-guest agent</strong> baked into the base image, provisioned automatically on macOS&nbsp;27.</td>
+          <td>Adds <strong>by-identity control</strong> and lets an agent inspect the guest's accessibility tree. The cost: an <strong>in-guest agent</strong> baked into the base image, provisioned automatically on macOS&nbsp;27.</td>
         </tr>
       </tbody>
     </table>
-    <div class="callout tip"><span class="lbl">If you want by-identity control</span>The semantic path is an add-on to the default, not a replacement — the ordinary screenshot-and-click actions still work. See <a href="/support/macos-vm-ax-agent.html">Setting up AX-based computer use</a> for what gets installed.</div>
+    <div class="callout tip"><span class="lbl">If you want by-identity control</span>The semantic path adds to the default — it doesn't replace it. The ordinary screenshot-and-click actions still work. See <a href="/support/macos-vm-ax-agent.html">Setting up AX-based computer use</a> for what gets installed.</div>
   </section>
 
 </div>

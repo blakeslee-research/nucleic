@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>What is Nucleic Control? — Nucleic Support</title>
-<meta name="description" content="What Nucleic Control is: the hardened path where Nucleic clones, sandboxes, and observes a project directly — unlocking unattended work, Autoship, and Orchestra." />
+<meta name="description" content="Learn how Nucleic Control clones, sandboxes, and observes your projects — and unlocks unattended work, Autoship, and Orchestra." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -172,7 +172,7 @@
   <div class="wrap">
     <div class="kicker">Nucleic Control</div>
     <h1>What is <span class="em">Nucleic Control</span>?</h1>
-    <p class="lede">Nucleic Control is the hardened path where Nucleic itself clones, sandboxes, and observes a project — the secure, watched counterpart to running an agent from an arbitrary folder, and the foundation for unattended work.</p>
+    <p class="lede">With Nucleic Control, Nucleic clones, sandboxes, and observes a project itself. It's the secure, watched alternative to pointing an agent at any folder — and the foundation for unattended work.</p>
   </div>
 </section>
 
@@ -194,64 +194,64 @@
 
   <section id="what">
     <h2><span class="n">01</span>What Control is</h2>
-    <p class="lede">When you let Nucleic clone and manage a project — it lives under a Nucleic-managed location instead of a folder you picked — that project runs in <em>Control</em> mode. Control is what makes an agent's work on that project observable and contained rather than best-effort.</p>
+    <p class="lede">When you let Nucleic clone and manage a project, it lives in a Nucleic-managed location instead of a folder you picked — and it runs in <em>Control</em> mode. Control makes an agent's work on that project observable and contained, not best-effort.</p>
     <p>Three things define a Control project:</p>
     <ul>
-      <li><strong>Every session runs inside an isolated Linux sandbox.</strong> The agent's tools execute in a per-session container, not loose on your Mac. See <a href="/support/sandboxes.html">how agent sandboxing works</a> for the details.</li>
-      <li><strong>Git is observed with certainty.</strong> A git interceptor sits ahead of the real <code>git</code> and <code>gh</code> tools and reports each mutating operation — commits, merges, conflicts — back to Nucleic as structured <em>events</em>, not guesses parsed from command output. Nucleic knows what happened because the operation told it, not because it scraped a terminal.</li>
-      <li><strong>The control plane runs over a private <code>vsock</code> channel</strong> instead of a TCP port. There are no macOS firewall prompts and no exposed ports — the approval and interceptor traffic never touches the network.</li>
+      <li><strong>Every session runs inside an isolated Linux sandbox.</strong> The agent's tools run in a per-session container — not loose on your Mac. See <a href="/support/sandboxes.html">how agent sandboxing works</a> for details.</li>
+      <li><strong>Git is observed with certainty.</strong> A git interceptor sits in front of the real <code>git</code> and <code>gh</code> tools and reports every mutating operation — commits, merges, conflicts — to Nucleic as structured <em>events</em>, not guesses parsed from command output. Nucleic knows what happened because the operation said so, not because it scraped a terminal.</li>
+      <li><strong>The control plane runs over a private <code>vsock</code> channel</strong> instead of a TCP port. No macOS firewall prompts, no exposed ports — approval and interceptor traffic never touches the network.</li>
     </ul>
-    <p>Running an agent from an arbitrary directory has none of these guarantees: no sandbox, no certain git observation, no private control channel. Control is the counterpart that adds all three.</p>
-    <div class="callout note"><span class="lbl">The distinction</span>A project is either <strong>Control</strong> (Nucleic clones and manages it, and the guarantees above apply) or an ordinary folder you point an agent at. The features below only exist for Control projects — that's the whole reason to use one.</div>
+    <p>Run an agent from an arbitrary folder and you get none of these guarantees: no sandbox, no certain git observation, no private control channel. Control adds all three.</p>
+    <div class="callout note"><span class="lbl">The distinction</span>A project is either <strong>Control</strong> — Nucleic clones and manages it, and the guarantees above apply — or an ordinary folder you point an agent at. The features below exist only for Control projects. That's the whole reason to use one.</div>
   </section>
 
   <section id="unlocks">
     <h2><span class="n">02</span>What Control unlocks</h2>
-    <p>Because a Control project is sandboxed and its git activity is observed with certainty, Nucleic can safely automate work that would be risky otherwise. Only Control projects can turn these on:</p>
+    <p>Because a Control project is sandboxed and its git activity is observed with certainty, Nucleic can safely automate work that would otherwise be risky. Only Control projects can turn these on:</p>
     <ul>
-      <li><strong>Autoship</strong> — a finished agent merges its own branch automatically. Merges are safely queued, conflict-aware, and never happen mid-task, so a completed piece of work lands on its own without you babysitting the merge.</li>
-      <li><strong>Orchestra</strong> — a standing-consent instruction that lets one agent spin up parallel subagents using pre-allowed spawn tools, so a single request can fan out into coordinated parallel work.</li>
-      <li><strong>nvrsion</strong> (Beta) — shared-trunk versioning where agents edit one trunk checkout and each edit lands instantly as its own path-scoped commit, instead of juggling branches.</li>
+      <li><strong>Autoship</strong> — a finished agent merges its own branch automatically. Merges are safely queued, conflict-aware, and never happen mid-task, so completed work lands on its own. No babysitting the merge.</li>
+      <li><strong>Orchestra</strong> — a standing-consent instruction that lets one agent spin up parallel subagents using pre-allowed spawn tools. A single request fans out into coordinated parallel work.</li>
+      <li><strong>nvrsion</strong> (Beta) — shared-trunk versioning. Agents edit one trunk checkout, and each edit lands instantly as its own path-scoped commit — no juggling branches.</li>
     </ul>
-    <div class="callout tip"><span class="lbl">Why these need Control</span>Autoship and Orchestra hinge on Nucleic knowing exactly what an agent did and being able to contain it. The sandbox and certain git observation of Control are what make unattended merging and parallel spawning safe — which is why they aren't offered for arbitrary folders.</div>
+    <div class="callout tip"><span class="lbl">Why these need Control</span>Autoship and Orchestra depend on Nucleic knowing exactly what an agent did — and being able to contain it. Control's sandbox and certain git observation are what make unattended merging and parallel spawning safe, which is why they aren't offered for arbitrary folders.</div>
   </section>
 
   <section id="enable">
     <h2><span class="n">03</span>Turning it on</h2>
-    <p>Control is built on the container service, so it comes on in two moves — enable the container service first, then turn Control on.</p>
+    <p>Control is built on the container service, so setup takes two moves: turn on the container service first, then turn on Control.</p>
     <ol class="steps">
       <li>
         <h3>Enable the container service</h3>
-        <p>In <span class="ui">Settings ▸ Sandbox</span>, turn on <span class="ui">Enable container service</span>. This is the sandbox that Control sessions run inside — see the <a href="/support/sandboxes.html">Sandboxes guide</a> for what it does and how it works.</p>
+        <p>In <span class="ui">Settings ▸ Sandbox</span>, turn on <span class="ui">Enable container service</span>. This is the sandbox Control sessions run inside — see the <a href="/support/sandboxes.html">Sandboxes guide</a> to learn what it does and how it works.</p>
       </li>
       <li>
         <h3>Turn on Nucleic Control</h3>
-        <p>In <span class="ui">Settings ▸ Control</span>, turn on <span class="ui">Enable Nucleic Control on all projects</span> — or enable Control per project as you clone it, if you'd rather opt in one at a time.</p>
+        <p>In <span class="ui">Settings ▸ Control</span>, turn on <span class="ui">Enable Nucleic Control on all projects</span>. Or, if you'd rather opt in one project at a time, turn on Control for each project as you clone it.</p>
       </li>
       <li>
         <h3>Optionally use nvrsion for new projects</h3>
-        <p>If you want shared-trunk versioning, also turn on <span class="ui">Use nvrsion for new Control projects</span> (Beta). New Control projects will then be set up on nvrsion.</p>
+        <p>If you want shared-trunk versioning, also turn on <span class="ui">Use nvrsion for new Control projects</span> (Beta). New Control projects are then set up on nvrsion.</p>
       </li>
     </ol>
-    <div class="callout note"><span class="lbl">If the toggles are greyed out</span>The Control toggles depend on the container service. If it's off, they're disabled and prompt you to turn it on first — enable <span class="ui">Settings ▸ Sandbox ▸ Enable container service</span>, then come back.</div>
+    <div class="callout note"><span class="lbl">If the toggles are greyed out</span>The Control toggles depend on the container service. If it's off, they're disabled and ask you to turn it on first. Turn on <span class="ui">Settings ▸ Sandbox ▸ Enable container service</span>, then come back.</div>
   </section>
 
   <section id="requirements">
     <h2><span class="n">04</span>Requirements</h2>
-    <p>Control has the same platform floor as the sandbox it runs on:</p>
+    <p>Control needs the same platform as the sandbox it runs on:</p>
     <ul>
       <li><strong>macOS&nbsp;27 or later on Apple silicon.</strong> Required to run the sandbox that Control is built on.</li>
-      <li><strong>A one-time download on first use.</strong> The first time you use Control, Nucleic downloads and caches a small Linux kernel and the sandbox root image (about&nbsp;14&nbsp;GB). This happens once; later sessions reuse the cached image.</li>
+      <li><strong>A one-time download on first use.</strong> The first time you use Control, Nucleic downloads and caches a small Linux kernel and the sandbox root image (about&nbsp;14&nbsp;GB). This happens once — later sessions reuse the cached image.</li>
     </ul>
-    <p>For a full picture of what the sandbox is and how the agent's tools run inside it, see <a href="/support/sandboxes.html">how agent sandboxing works</a>. If you also run macOS VMs alongside Control projects, the <a href="/support/virtual-machines.html">macOS virtual machines overview</a> covers that separate service.</p>
+    <p>To learn what the sandbox is and how the agent's tools run inside it, see <a href="/support/sandboxes.html">how agent sandboxing works</a>. If you also run macOS VMs alongside Control projects, the <a href="/support/virtual-machines.html">macOS virtual machines overview</a> covers that separate service.</p>
   </section>
 
   <section id="advanced">
     <h2><span class="n">05</span>Advanced Control options</h2>
-    <p>A few extra toggles live under <span class="ui">Settings ▸ Control</span> for people who go looking. Leave the defaults unless you have a reason to change them:</p>
+    <p>A few additional toggles live under <span class="ui">Settings ▸ Control</span>. Leave the defaults unless you have a reason to change them:</p>
     <ul>
-      <li><strong>Agent Lifecycle Protection</strong> — guards a running agent's container from being torn down out from under it.</li>
-      <li><strong>Control plane over vsock</strong> — routes the approval and interceptor traffic over <code>vsock</code> rather than a gateway TCP port. This is the default.</li>
+      <li><strong>Agent Lifecycle Protection</strong> — keeps a running agent's container from being torn down out from under it.</li>
+      <li><strong>Control plane over vsock</strong> — routes approval and interceptor traffic over <code>vsock</code> instead of a gateway TCP port. This is the default.</li>
       <li><strong>Trace shell commands</strong> — records the shell commands agents run, for observability.</li>
     </ul>
   </section>

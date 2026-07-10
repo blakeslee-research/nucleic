@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>AX-based computer use for macOS VMs — Nucleic Support</title>
-<meta name="description" content="Set up the optional in-guest Accessibility agent for Nucleic's macOS VMs: semantic control by UI element, fully automated on macOS 27." />
+<meta name="description" content="Set up the optional in-guest Accessibility agent for macOS VMs in Nucleic. Semantic, element-level control — fully automated on macOS 27." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -173,7 +173,7 @@
   <div class="wrap">
     <div class="kicker">Virtual Machines · Advanced</div>
     <h1>Setting up <span class="em">AX-based computer use</span></h1>
-    <p class="lede">By default, an agent drives a macOS VM host-side — screenshots and clicks with no setup. The optional in-guest agent adds <strong>semantic</strong> control: act on a button by identity instead of by pixel, and inspect an app's full accessibility tree. On macOS&nbsp;27 it's fully automated. This guide sets it up.</p>
+    <p class="lede">By default, an agent drives a macOS VM from the host — screenshots and clicks, no setup required. The optional in-guest agent adds <strong>semantic</strong> control: act on a button by identity, not by pixel, and inspect an app's full accessibility tree. On macOS&nbsp;27, setup is fully automated. Here's how to turn it on.</p>
   </div>
 </section>
 
@@ -182,7 +182,7 @@
     <h2>On this page</h2>
     <ol>
       <li><a href="#two-paths">Two ways to drive a VM</a></li>
-      <li><a href="#when">When you actually need this</a></li>
+      <li><a href="#when">When to use it</a></li>
       <li><a href="#what">What gets installed</a></li>
       <li><a href="#before">Before you start</a></li>
       <li><a href="#enable">Turn it on and build the base</a></li>
@@ -197,53 +197,53 @@
 
   <section id="two-paths">
     <h2><span class="n">01</span>Two ways to drive a VM</h2>
-    <p class="lede">Nucleic can let an agent see and operate a macOS VM's screen through the <code>mac_vm_computer</code> tool. There are two paths, and they stack — the semantic path is an add-on to the default, not a replacement.</p>
+    <p class="lede">In Nucleic, an agent sees and operates a macOS VM's screen through the <code>mac_vm_computer</code> tool. There are two paths, and they stack — the semantic path adds to the default. It doesn't replace it.</p>
     <table class="ftable">
       <thead><tr><th>Path</th><th>What it is</th></tr></thead>
       <tbody>
         <tr>
           <td>Host-side<br>(default)</td>
-          <td>Screenshots are captured from the VM's virtual display and input is injected into its virtual keyboard and mouse — all <strong>host-side</strong>, in the Virtualization framework. No software runs inside the guest and no permissions are granted. This is <a href="/support/macos-vm-computer-use.html">computer use for macOS VMs</a>, and it needs no setup.</td>
+          <td>Screenshots come from the VM's virtual display, and input is injected into its virtual keyboard and mouse — all <strong>host-side</strong>, in the Virtualization framework. Nothing runs inside the guest, and the guest grants no permissions. This is <a href="/support/macos-vm-computer-use.html">computer use for macOS VMs</a>, and it works with no setup.</td>
         </tr>
         <tr>
           <td>Semantic AX<br>(this guide)</td>
-          <td>An in-guest agent (<code>NucleicVMAgent</code>) exposes the guest's <strong>accessibility tree</strong> — every control's role, title, value, and frame — so an agent can act on an element <em>by identity</em>. It also captures screenshots from inside the guest. This is the only path that needs the guest to grant permissions, which provisioning handles automatically on macOS&nbsp;27.</td>
+          <td>An in-guest agent (<code>NucleicVMAgent</code>) exposes the guest's <strong>accessibility tree</strong> — every control's role, title, value, and frame — so an agent can act on an element <em>by identity</em>. It also captures screenshots from inside the guest. This is the only path where the guest grants permissions, and on macOS&nbsp;27, provisioning handles that for you.</td>
         </tr>
       </tbody>
     </table>
-    <div class="callout note"><span class="lbl">Good to know</span>Turning on the semantic agent doesn't take anything away. The agent still advertises the ordinary screenshot-and-click actions; it just <em>adds</em> the semantic ones on top.</div>
+    <div class="callout note"><span class="lbl">Good to know</span>Turning on the semantic agent takes nothing away. The agent still advertises the ordinary screenshot-and-click actions — it simply <em>adds</em> the semantic ones on top.</div>
   </section>
 
   <section id="when">
-    <h2><span class="n">02</span>When you actually need this</h2>
-    <p>The default host-side path is enough for most GUI work. Reach for the semantic agent when one of these applies:</p>
+    <h2><span class="n">02</span>When to use it</h2>
+    <p>The default host-side path handles most GUI work. Turn to the semantic agent when either of these applies:</p>
     <ul>
       <li><strong>You want robust, semantic control.</strong> Instead of guessing pixel coordinates and clicking blind, the agent reads the accessibility tree and acts on a control by its identity — the way professional macOS UI automation works. It's far less fragile than pixel targeting.</li>
       <li><strong>You're debugging a Mac or iOS app's UI</strong> and want the full accessibility tree — roles, values, focus state — the way a developer expects to inspect it.</li>
     </ul>
-    <div class="callout tip"><span class="lbl">Rule of thumb</span>The default path is simpler and needs no setup, so it's the right default for most GUI work. Enable the semantic agent when you specifically want robust, by-identity control or you're inspecting an app's accessibility tree.</div>
+    <div class="callout tip"><span class="lbl">Rule of thumb</span>The default path is simpler and needs no setup, so start there for most GUI work. Enable the semantic agent when you specifically want robust, by-identity control — or you're inspecting an app's accessibility tree.</div>
   </section>
 
   <section id="what">
     <h2><span class="n">03</span>What gets installed</h2>
-    <p>Enabling the semantic agent adds one component to the golden base image: a small, signed app bundle called <strong><code>NucleicVMAgent</code></strong>. Inside each VM it runs as a per-user login agent in the guest's desktop session and listens on a private <code>vsock</code> channel for commands from your Mac. It drives the guest through three native macOS APIs:</p>
+    <p>Enabling the semantic agent adds one component to the golden base image: a small, signed app bundle called <strong><code>NucleicVMAgent</code></strong>. In each VM, it runs as a per-user login agent in the guest's desktop session, listening on a private <code>vsock</code> channel for commands from your Mac. It drives the guest through three native macOS APIs:</p>
     <ul>
       <li><strong>Accessibility API</strong> — reads the accessibility tree and performs actions on elements (press a button, set a field's value, move focus).</li>
       <li><strong>ScreenCaptureKit</strong> — captures screenshots from inside the guest.</li>
       <li><strong>CGEvent</strong> — synthesizes raw mouse, keyboard, and scroll input.</li>
     </ul>
-    <p>Because those APIs are privacy-sensitive, the guest account must grant the agent three permissions — <strong>Accessibility</strong>, <strong>Screen&nbsp;Recording</strong>, and input (post-event) rights. On macOS&nbsp;27, Nucleic writes these grants for you automatically during the one-click base build — there's nothing to do by hand.</p>
+    <p>Because those APIs are privacy-sensitive, the guest account must grant the agent three permissions — <strong>Accessibility</strong>, <strong>Screen&nbsp;Recording</strong>, and input (post-event) rights. On macOS&nbsp;27, Nucleic writes these grants automatically during the one-click base build. There's nothing to do by hand.</p>
   </section>
 
   <section id="before">
     <h2><span class="n">04</span>Before you start</h2>
-    <p>Make sure the basics are in place first:</p>
+    <p>First, make sure the basics are in place:</p>
     <ul>
-      <li><strong>Apple silicon Mac running macOS&nbsp;27 or later.</strong> Running macOS guests requires Apple silicon.</li>
+      <li><strong>An Apple silicon Mac running macOS&nbsp;27 or later.</strong> Running macOS guests requires Apple silicon.</li>
       <li><strong>The macOS engine is on.</strong> In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Virtualization engine</span>, turn on <span class="ui">macOS</span>. See <a href="/support/virtual-machines.html">the overview</a> for requirements and disk space.</li>
       <li><strong>Kernel-level use is on.</strong> Under <span class="ui">Computer use</span>, turn on <span class="ui">Kernel-level use</span>. The <span class="ui">Semantic understanding</span> toggle only appears once kernel-level use is enabled.</li>
     </ul>
-    <div class="callout warn"><span class="lbl">Heads up</span>The semantic agent is baked into the base image at build time. If you already built a base <em>without</em> it, you'll rebuild the base once after enabling the toggle — that's covered below.</div>
+    <div class="callout warn"><span class="lbl">Heads up</span>The semantic agent is baked into the base image at build time. If you already built a base <em>without</em> it, you'll need to rebuild once after turning on the toggle — that's covered below.</div>
   </section>
 
   <section id="enable">
@@ -255,45 +255,45 @@
       </li>
       <li>
         <h3>Build (or rebuild) the base image</h3>
-        <p>Click <span class="ui">Build base image</span> — or <span class="ui">Rebuild / re-provision base image</span> if you already have one. This installs macOS into the golden base, provisions the dev toolchain, and — because the agent is now enabled — installs <code>NucleicVMAgent</code> and attempts to write its permission grants. See <a href="/support/macos-vm-base-image.html">Building the base image</a> for the full walkthrough.</p>
+        <p>Click <span class="ui">Build base image</span> — or <span class="ui">Rebuild / re-provision base image</span> if you already have one. This installs macOS into the golden base, provisions the dev toolchain, and — now that the agent is enabled — installs <code>NucleicVMAgent</code> and attempts to write its permission grants. See <a href="/support/macos-vm-base-image.html">Building the base image</a> for the full walkthrough.</p>
       </li>
       <li>
         <h3>Check readiness</h3>
-        <p>When the build finishes, the base-image status reads <span class="ui">Ready — builds + computer use + semantic AX.</span> and you're done — the permission grants landed automatically during the build. Head to <a href="#verify">Verify</a>.</p>
+        <p>When the build finishes, the base-image status reads <span class="ui">Ready — builds + computer use + semantic AX.</span> That's it — the permission grants landed automatically during the build. Head to <a href="#verify">Verify</a>.</p>
       </li>
     </ol>
-    <div class="callout note"><span class="lbl">Fully automated on macOS 27</span>On macOS&nbsp;27, provisioning is fully automated — the agent's permission grants land during the one-click base build. There's nothing to configure by hand.</div>
+    <div class="callout note"><span class="lbl">Fully automated on macOS 27</span>On macOS&nbsp;27, provisioning is fully automated — the agent's permission grants land during the one-click base build. Nothing to configure by hand.</div>
   </section>
 
   <section id="verify">
     <h2><span class="n">06</span>Verify it's working</h2>
-    <p>The base-image status line is the quickest signal:</p>
+    <p>The base-image status line tells you at a glance:</p>
     <ul>
       <li><span class="ui">Ready — builds + computer use + semantic AX.</span> — the agent is installed and fully granted. You're set.</li>
       <li><span class="ui">Ready — builds + computer use.</span> — builds and host-side computer use work, but the semantic agent isn't ready yet. Rebuild the base with the semantic agent toggle on.</li>
     </ul>
-    <p>If an agent gets blank screenshots or clicks that don't register once it's running, the usual causes are:</p>
+    <p>If screenshots come back blank or clicks don't register once it's running, check two things:</p>
     <ul>
-      <li><strong>Grants didn't land.</strong> Rebuild the base with the semantic agent enabled so provisioning can write them.</li>
-      <li><strong>The guest isn't logged in.</strong> The agent runs in the desktop session, so the guest account must be logged in (not sitting at the login window). The base is configured to auto-log-in, so this normally just works.</li>
+      <li><strong>The grants didn't land.</strong> Rebuild the base with the semantic agent enabled so provisioning can write them.</li>
+      <li><strong>The guest isn't logged in.</strong> The agent runs in the desktop session, so the guest account must be logged in — not sitting at the login window. The base is configured to log in automatically, so this normally just works.</li>
     </ul>
   </section>
 
   <section id="model">
     <h2><span class="n">07</span>How an agent uses it</h2>
-    <p>Once the semantic agent is present, the <code>mac_vm_computer</code> tool advertises both pixel actions (screenshot, click, type, key, scroll) and semantic ones. The typical loop is <strong>dump the tree, then act by identity</strong>:</p>
+    <p>With the semantic agent in place, the <code>mac_vm_computer</code> tool advertises both pixel actions (screenshot, click, type, key, scroll) and semantic ones. The typical loop: <strong>dump the tree, then act by identity</strong>.</p>
     <pre><code><span class="c"># read the frontmost app's accessibility tree</span>
 ax_dump  → { role:"AXButton", title:"Build", ref:"e17", … }
 
 <span class="c"># act on that element directly — no pixel guessing</span>
 ax_press  ref=e17</code></pre>
-    <p>Guidance the agent follows:</p>
+    <p>The agent follows this guidance:</p>
     <ul>
       <li><strong>Prefer <code>ax_dump</code> + act-by-ref for robust control</strong> — acting on an element by identity is far less fragile than targeting pixels.</li>
       <li><strong>Fall back to screenshot + pixel click</strong> when a control has no accessibility action or isn't in the tree.</li>
       <li><strong>Either path works</strong> — semantic is more robust, screenshot-first is simpler.</li>
     </ul>
-    <p>You don't drive any of this by hand — this is what the agent does through the tool. Enabling the semantic path just makes the reliable, by-identity actions available to it.</p>
+    <p>You never drive any of this by hand — the agent does it through the tool. Enabling the semantic path simply puts the reliable, by-identity actions at its disposal.</p>
   </section>
 
 </div>

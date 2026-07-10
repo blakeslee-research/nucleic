@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Virtual machines: overview — Nucleic Support</title>
-<meta name="description" content="Nucleic virtual machines give each agent session its own isolated macOS or Linux machine — for building, testing, and computer use — so parallel work never collides on your host." />
+<title>Virtual machines overview — Nucleic Support</title>
+<meta name="description" content="Every agent session gets its own isolated macOS or Linux virtual machine for building, testing, and computer use — so parallel work never collides on your host." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -172,7 +172,7 @@
   <div class="wrap">
     <div class="kicker">Virtual Machines</div>
     <h1>Virtual <span class="em">machines</span></h1>
-    <p class="lede">Give an agent a whole machine of its own — a per-session macOS or Linux VM for building, testing, and computer use, so parallel work never collides on your host.</p>
+    <p class="lede">Give every agent a machine of its own. Each session gets an isolated macOS or Linux VM for building, testing, and computer use — so parallel work never collides on your host.</p>
   </div>
 </section>
 
@@ -180,9 +180,9 @@
   <nav class="toc" aria-label="On this page">
     <h2>On this page</h2>
     <ol>
-      <li><a href="#what">What they are &amp; why</a></li>
-      <li><a href="#requirements">Requirements</a></li>
-      <li><a href="#turn-on">Turning it on</a></li>
+      <li><a href="#what">About virtual machines</a></li>
+      <li><a href="#requirements">What you need</a></li>
+      <li><a href="#turn-on">Turn on virtual machines</a></li>
       <li><a href="#lifecycle">How a per-session VM works</a></li>
       <li><a href="#concurrency">Concurrency &amp; resources</a></li>
       <li><a href="#next">What's next</a></li>
@@ -194,74 +194,74 @@
 <div class="wrap prose">
 
   <section id="what">
-    <h2><span class="n">01</span>What they are &amp; why</h2>
-    <p class="lede">Each macOS VM is a per-session, isolated Mac running on Apple's Virtualization framework — a real, disposable macOS instance where <code>xcodebuild</code>, the simulators (<code>xcrun simctl</code>), and <code>codesign</code> run end-to-end without ever touching your host.</p>
-    <p>They exist to remove shared-host toolchain thrash. Two agents building on the same host collide and corrupt each other's derived-data build output — one clobbers the other's intermediate files mid-compile, and both builds fail in confusing ways. When each agent gets its own isolated Mac, concurrent builds never collide: every session compiles, simulates, and signs in its own clean environment.</p>
-    <p>This is exposed to agents as the <code>mac_vm_exec</code> tool — the per-agent alternative to the shared-host <code>host_exec</code>. Where <code>host_exec</code> runs commands directly on your Mac (shared by every session), <code>mac_vm_exec</code> runs them inside that session's own VM.</p>
-    <p>Nucleic offers the same idea in two flavors, each enabled independently in <span class="ui">Settings ▸ Virtual Machines</span>:</p>
+    <h2><span class="n">01</span>About virtual machines</h2>
+    <p class="lede">Each macOS VM is a real, disposable Mac. It's an isolated per-session instance built on Apple's Virtualization framework, where <code>xcodebuild</code>, the simulators (<code>xcrun simctl</code>), and <code>codesign</code> run end to end without ever touching your host.</p>
+    <p>Why? Because two agents building on the same host get in each other's way. They corrupt each other's derived-data build output — one clobbers the other's intermediate files mid-compile, and both builds fail in confusing ways. Give each agent its own isolated Mac, and concurrent builds never collide. Every session compiles, simulates, and signs in its own clean environment.</p>
+    <p>Agents use this through the <code>mac_vm_exec</code> tool — the per-agent alternative to the shared-host <code>host_exec</code>. Where <code>host_exec</code> runs commands directly on your Mac (shared by every session), <code>mac_vm_exec</code> runs them inside that session's own VM.</p>
+    <p>Nucleic offers two kinds of VM, each with its own switch in <span class="ui">Settings ▸ Virtual Machines</span>:</p>
     <ul>
       <li><strong>macOS virtual machines</strong> — a per-session Mac for Xcode, the simulators, and codesign.</li>
-      <li><strong>Linux virtual machines</strong> — a per-session Linux desktop, lighter and faster to start, for general build, test, and GUI work that doesn't need a Mac.</li>
+      <li><strong>Linux virtual machines</strong> — a per-session Linux desktop that's lighter and starts faster, for general build, test, and GUI work that doesn't need a Mac.</li>
     </ul>
-    <p>Both build once into a reusable base image that every session is cloned from, and both support <a href="/support/computer-use.html">computer use</a> so an agent can see and drive the screen. The rest of this page uses macOS as the running example; the Linux flow mirrors it.</p>
+    <p>Both build once into a reusable base image that every session is cloned from, and both support <a href="/support/computer-use.html">computer use</a>, so an agent can see and drive the screen. This page uses macOS as the running example; the Linux flow works the same way.</p>
   </section>
 
   <section id="requirements">
-    <h2><span class="n">02</span>Requirements</h2>
-    <p>Before you turn this on, make sure the machine can carry it:</p>
+    <h2><span class="n">02</span>What you need</h2>
+    <p>Before you turn on virtual machines, make sure your Mac is up to it:</p>
     <ul>
-      <li><strong>Apple silicon Mac.</strong> Running macOS guests requires Apple silicon — Intel Macs can't host a macOS VM.</li>
-      <li><strong>Plenty of RAM.</strong> It's heavy: expect several GB of RAM per running VM, on top of a one-time base-image install.</li>
+      <li><strong>An Apple silicon Mac.</strong> macOS guests require Apple silicon — an Intel Mac can't host a macOS VM.</li>
+      <li><strong>Plenty of memory.</strong> VMs are heavy: expect several GB of RAM for each running VM, on top of a one-time base-image install.</li>
       <li><strong>Free disk space.</strong> The golden base image, its downloaded restore image, and each per-session VM disk add up fast.</li>
       <li><strong>macOS&nbsp;27 or later on host and guest.</strong> macOS&nbsp;27 is the supported host and guest version for macOS VMs.</li>
     </ul>
-    <div class="callout warn"><span class="lbl">Disk space</span>Keep at least <strong>64&nbsp;GB free</strong> before enabling macOS VMs. Between the golden base image, its restore image, and every per-session VM disk, space disappears quickly — and running low can stall builds or corrupt a VM mid-run.</div>
+    <div class="callout warn"><span class="lbl">Disk space</span>Keep at least <strong>64&nbsp;GB free</strong> before you turn on macOS VMs. Between the golden base image, its restore image, and every per-session VM disk, space goes fast — and running low can stall builds or corrupt a VM mid-run.</div>
   </section>
 
   <section id="turn-on">
-    <h2><span class="n">03</span>Turning it on</h2>
+    <h2><span class="n">03</span>Turn on virtual machines</h2>
     <ol class="steps">
       <li>
-        <h3>Enable the engine</h3>
-        <p>In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Virtualization engine</span>, turn on <span class="ui">macOS</span> (or <span class="ui">Linux</span>). Sandboxed sessions then get their own VM automatically — the exec tool is exposed without any per-session opt-in.</p>
+        <h3>Turn on the engine</h3>
+        <p>In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Virtualization engine</span>, turn on <span class="ui">macOS</span> (or <span class="ui">Linux</span>). Sandboxed sessions then get their own VM automatically — the exec tool appears with no per-session opt-in.</p>
       </li>
       <li>
         <h3>Build the one-time base image</h3>
-        <p>Before any VM can boot, you must build the golden base image once — this installs macOS and provisions the dev toolchain. See <a href="/support/macos-vm-base-image.html">Building the base image</a> for the full walkthrough.</p>
+        <p>Before any VM can boot, you build the golden base image once. This installs macOS and provisions the dev toolchain. See <a href="/support/macos-vm-base-image.html">Building the base image</a> for the full walkthrough.</p>
       </li>
     </ol>
-    <div class="callout note"><span class="lbl">Good to know</span>The base image is a one-time build. Every per-session VM is cloned from it, so you only pay the macOS install cost once — not on every session.</div>
+    <div class="callout note"><span class="lbl">Good to know</span>The base image is a one-time build. Every per-session VM is cloned from it, so you pay the macOS install cost once — not on every session.</div>
   </section>
 
   <section id="lifecycle">
     <h2><span class="n">04</span>How a per-session VM works</h2>
     <p>The first time a session calls <code>mac_vm_exec</code>, Nucleic spins up a VM just for that session:</p>
     <ul>
-      <li><strong>Clone the golden base.</strong> Nucleic makes a copy-on-write clone of the base image — fast and space-efficient, since unchanged blocks are shared with the base rather than copied.</li>
-      <li><strong>Boot and connect.</strong> It boots the clone and connects to it over SSH.</li>
-      <li><strong>Share the repo.</strong> That session's repository is shared into the VM over virtiofs at <code>/Volumes/My Shared Files/workspace</code>, so the agent builds the exact working tree it's editing.</li>
+      <li><strong>Clone the golden base.</strong> Nucleic makes a copy-on-write clone of the base image. It's fast and space-efficient — unchanged blocks are shared with the base, not copied.</li>
+      <li><strong>Boot and connect.</strong> Nucleic boots the clone and connects to it over SSH.</li>
+      <li><strong>Share the repo.</strong> The session's repository is shared into the VM over virtiofs at <code>/Volumes/My Shared Files/workspace</code>, so the agent builds the exact working tree it's editing.</li>
     </ul>
-    <p>When the VM goes idle (default <strong>15 minutes</strong>), it stops to free RAM — but its disk persists, so the next turn reboots quickly instead of re-cloning from scratch. When the session ends or is interrupted, the clone is deleted. Any orphaned clones left behind by a crash are cleaned up on the next app launch.</p>
+    <p>When the VM sits idle (<strong>15 minutes</strong> by default), it stops to free RAM — but its disk persists, so the next turn reboots quickly instead of re-cloning from scratch. When the session ends or is interrupted, the clone is deleted. And if a crash leaves orphaned clones behind, they're cleaned up the next time the app launches.</p>
   </section>
 
   <section id="concurrency">
     <h2><span class="n">05</span>Concurrency &amp; resources</h2>
     <p>macOS caps how many macOS guests can run at once — about <strong>2</strong> on recent releases. Nucleic works within that limit rather than fighting it:</p>
     <ul>
-      <li><strong>Max concurrent VMs.</strong> When the cap is reached, extra agents <em>queue</em> for a VM rather than failing — a session waits its turn for a slot instead of erroring out.</li>
+      <li><strong>Max concurrent VMs.</strong> When the cap is reached, additional agents <em>queue</em> for a VM rather than failing — each session waits its turn for a slot instead of erroring out.</li>
       <li><strong>CPUs.</strong> A per-session ceiling on virtual CPUs (default <strong>4</strong>).</li>
       <li><strong>Memory.</strong> A per-session memory ceiling (default <strong>8&nbsp;GB</strong>).</li>
     </ul>
-    <div class="callout tip"><span class="lbl">Tuning</span>Raise <span class="ui">CPUs</span> and <span class="ui">Memory</span> for heavier builds, but remember each running VM holds that memory for as long as it's booted — balance the per-VM ceilings against how many run at once.</div>
+    <div class="callout tip"><span class="lbl">Tuning</span>Raise <span class="ui">CPUs</span> and <span class="ui">Memory</span> for heavier builds — but remember, each running VM holds that memory for as long as it's booted. Balance the per-VM ceilings against how many VMs run at once.</div>
   </section>
 
   <section id="next">
     <h2><span class="n">06</span>What's next</h2>
-    <p>Now that you know what macOS VMs are, these guides take you the rest of the way:</p>
+    <p>Now that you know how macOS VMs work, these guides take you the rest of the way:</p>
     <ul>
       <li><strong><a href="/support/macos-vm-base-image.html">Building the base image</a></strong> — the required one-time build that every per-session VM is cloned from.</li>
-      <li><strong><a href="/support/macos-vm-computer-use.html">Computer use for macOS VMs</a></strong> — letting an agent see and drive the VM's screen with screenshots, clicks, and typing.</li>
-      <li><strong><a href="/support/macos-vm-ax-agent.html">Setting up AX-based computer use</a></strong> — the advanced, semantic accessibility agent for by-identity control of the guest.</li>
+      <li><strong><a href="/support/macos-vm-computer-use.html">Computer use for macOS VMs</a></strong> — let an agent see and drive the VM's screen with screenshots, clicks, and typing.</li>
+      <li><strong><a href="/support/macos-vm-ax-agent.html">Setting up AX-based computer use</a></strong> — the advanced, semantic accessibility agent that controls the guest by identity.</li>
     </ul>
   </section>
 
