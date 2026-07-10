@@ -465,16 +465,17 @@ struct SessionDetailView: View {
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
             // canonical efforts (xhigh + standing consent to fan out to parallel subagents). It's
-            // a Nucleic Control capability, so it's only selectable for a Control project — shown
-            // but disabled (with the reason) otherwise so the requirement is discoverable.
+            // fixed at creation (its supervisor model is chosen when the chat is born), so it can't
+            // be switched on mid-chat: the row is disabled unless the chat is already in Orchestra,
+            // where it shows the locked-on state. Also gated to Control projects (with the reason).
             Divider()
             Button { Task { await store.setOpenSessionEffort(ModelCatalog.orchestraEffort) } } label: {
                 orchestraMenuItem(available: isControlProject)
             }
-            .disabled(!isControlProject)
-            .help(isControlProject
-                ? (isOrchestra ? ModelCatalog.orchestraLockedHelp : ModelCatalog.orchestraBlurb)
-                : ModelCatalog.orchestraRequiresControlHelp)
+            .disabled(!isControlProject || !isOrchestra)
+            .help(!isControlProject
+                ? ModelCatalog.orchestraRequiresControlHelp
+                : (isOrchestra ? ModelCatalog.orchestraLockedHelp : ModelCatalog.orchestraStartOnlyHelp))
         } label: {
             Group {
                 if isOrchestra {
