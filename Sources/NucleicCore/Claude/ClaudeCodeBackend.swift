@@ -1427,7 +1427,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         // guest/linux-base/bootstrap/init), so mount the session share on demand and run from it.
         // `nucleicshare` is the fixed virtiofs tag both sides agree on (MacVMEngine+LinuxConfig).
         let guestMountRoot = "/mnt/nucleic"
-        let guestWorkdir = "\(guestMountRoot)/\(shareName)"
+        let sharePath = "\(guestMountRoot)/\(shareName)"
+        // Run from the re-created **identical host path** — host-path re-creation bind-mounts the share
+        // there at boot (see MacVMEngine+HostPaths), so artifacts that hardcode it resolve — falling
+        // back to the share path then the mount root, since that re-creation is best-effort.
+        let guestWorkdir = hostWorktree
         let spec = MacVMSpec(
             name: vmName,
             os: .linux,
