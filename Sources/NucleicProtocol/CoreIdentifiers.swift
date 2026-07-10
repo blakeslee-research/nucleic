@@ -63,6 +63,10 @@ public enum BackendID: String, Sendable, Codable {
     /// **Cursor CLI agent** over ACP (`cursor-agent acp`). ACP sibling on the shared `ACPBackend`;
     /// authenticates with `CURSOR_API_KEY` / `cursor-agent login`. Host-only in v1.
     case cursorAgent
+    /// A user-configured ACP-compatible agent. Its executable and ACP-mode arguments live in
+    /// Nucleic's agent settings; the stable backend id survives persistence and mesh sync without
+    /// requiring a new protocol enum case for every ACP implementation.
+    case acp
 
     /// Infer the backend from a model SKU so the model picker doubles as the backend
     /// selector: Claude SKUs → `claudeCode`, OpenAI/Codex SKUs (`gpt-*`, `o3*`, `o4*`, or
@@ -76,6 +80,7 @@ public enum BackendID: String, Sendable, Codable {
         if model.hasPrefix("opencode") { return .opencode }
         if model.hasPrefix("hermes") { return .hermes }
         if model.hasPrefix("cursor") { return .cursorAgent }
+        if model == "acp-agent" { return .acp }
         if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
             || model.contains("codex")
         {
@@ -92,7 +97,7 @@ public enum BackendID: String, Sendable, Codable {
     public var isCodexFamily: Bool {
         switch self {
         case .codex, .codexExec: return true
-        case .claudeCode, .grok, .opencode, .hermes, .cursorAgent: return false
+        case .claudeCode, .grok, .opencode, .hermes, .cursorAgent, .acp: return false
         }
     }
 }

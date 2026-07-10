@@ -2133,6 +2133,8 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
+    @AppStorage(ACPAgent.genericExecutableDefaultsKey) private var genericACPExecutable = ""
+    @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -2178,6 +2180,16 @@ private struct AgentsSettingsTab: View {
                 .help("How many worker subagents the supervisor may run at once. Extra spawns wait for a free slot. The fan-out multiplies token usage, so raise this deliberately.")
             }
 
+            Section("Custom ACP agent") {
+                TextField("Executable", text: $genericACPExecutable, prompt: Text("acp-agent"))
+                    .textFieldStyle(.roundedBorder)
+                TextField("Arguments", text: $genericACPArguments, prompt: Text("acp"))
+                    .textFieldStyle(.roundedBorder)
+                Text("Configure any command that speaks Agent Client Protocol over stdio. Arguments are split without invoking a shell; quotes and backslash escaping are supported.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Backend") {
                 ForEach(providers) { provider in
                     HStack(spacing: 8) {
@@ -2192,7 +2204,9 @@ private struct AgentsSettingsTab: View {
                     .help(provider.detail)
                 }
             }
-            .task { providers = await ProviderAvailability.probeAll() }
+            .task(id: genericACPExecutable + "|" + genericACPArguments) {
+                providers = await ProviderAvailability.probeAll()
+            }
 
             Section("Service status") {
                 Picker("Show status indicator", selection: $statusVisibilityRaw) {

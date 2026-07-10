@@ -133,6 +133,7 @@ public actor ContainerManager {
         case .opencode: return opencodeControlContainerName
         case .hermes: return hermesControlContainerName
         case .cursorAgent: return cursorControlContainerName
+        case .acp: return sharedControlContainerName
         }
     }
 

@@ -103,7 +103,7 @@ struct NucleicApp: App {
                         macVMManager: macVMManager,
                         conflictCoordinator: conflictCoordinator,
                         approvalServerRegistry: approvalServerRegistry)
-                case .grok, .opencode, .hermes, .cursorAgent:
+                case .grok, .opencode, .hermes, .cursorAgent, .acp:
                     // ACP agents (`grok agent stdio`, `opencode acp`, `hermes acp`,
                     // `cursor-agent acp`): standards JSON-RPC over stdio with a native
                     // `session/request_permission` approval request, suspending on the same

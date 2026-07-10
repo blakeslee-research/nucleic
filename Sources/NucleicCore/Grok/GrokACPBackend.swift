@@ -145,7 +145,7 @@ public actor ACPBackend: AgentBackend {
     public func send(_ input: AgentInput) async throws {
         // ACP turns are single-shot per process in v1; conversational follow-ups arrive via
         // resume() (which session/loads the same session), as for the Codex backends.
-        throw BackendError.unsupported("Grok ACP follow-ups resume a new turn; send() is unused in v1")
+        throw BackendError.unsupported("\(configuration.agent.displayName) follow-ups resume a new ACP turn; send() is unused in v1")
     }
 
     public func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {
@@ -209,7 +209,8 @@ public actor ACPBackend: AgentBackend {
             // Host-run (unsandboxed) agent: pin its git (every remote) to the Managed Git key for the
             // run's lifetime (shredded when this `do` block exits — after the agent process ends). A
             // containerized run gets the key via `provision` (cspec.env). No-op when unset.
-            let isHostRun = !(containerManager != nil && run.container?.controlSocketHostPath != nil)
+            let isHostRun = !(configuration.agent.supportsContainerizedRuns
+                && containerManager != nil && run.container?.controlSocketHostPath != nil)
             var hostManagedGitEnv: [String: String] = [:]
             let hostManagedGitCleanup: @Sendable () -> Void
             if isHostRun {
@@ -223,7 +224,9 @@ public actor ACPBackend: AgentBackend {
             defer { hostManagedGitCleanup() }
 
             let handle: any ProcessHandle
-            if let containerManager, let cspec = run.container, let controlSock = cspec.controlSocketHostPath {
+            if configuration.agent.supportsContainerizedRuns, let containerManager,
+                let cspec = run.container, let controlSock = cspec.controlSocketHostPath
+            {
                 let (name, _) = try await containerManager.ensureRunning(cspec)
                 activeContainerName = name
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }

@@ -107,7 +107,7 @@ public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
         case .grok: return .xai
         // The ACP wrapper agents (OpenCode/Hermes/Cursor) are model-agnostic and have no single
         // public status page, so they drive no status-based failover.
-        case .opencode, .hermes, .cursorAgent: return nil
+        case .opencode, .hermes, .cursorAgent, .acp: return nil
         case nil: return nil
         }
     }
@@ -121,7 +121,7 @@ public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
         case .claudeCode: return .claude
         case .codex, .codexExec: return .openai
         case .grok: return .xai
-        case .opencode, .hermes, .cursorAgent: return nil
+        case .opencode, .hermes, .cursorAgent, .acp: return nil
         }
     }
 }

@@ -170,4 +170,41 @@ import Testing
         }
         #expect(sawApprovalRequest, "a native delete must surface for approval even under auto-approve")
     }
+
+    @Test(.timeLimit(.minutes(1))) func genericProfileRunsThroughSharedACPBackend() async throws {
+        let fakeGrok = productsDirectory.appendingPathComponent("fake-grok").path
+        let sandbox = try makeSandbox(fixture: """
+            {
+              "sessionId": "generic-acp-session",
+              "stopReason": "end_turn",
+              "turn": [
+                {"notify": {"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"Hello from ACP"}}}
+              ]
+            }
+            """)
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let profile = ACPAgent(
+            backend: .acp, displayName: "Fixture ACP", executable: "fixture-acp",
+            launchArgs: [], sku: "acp-agent", containerHomeDirs: [], authEnvVars: [],
+            credentialFile: nil, authenticationIsManagedByAgent: true)
+        let backend = ACPBackend(
+            configuration: .init(agent: profile, executable: fakeGrok))
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "generic-acp-contract"),
+            worktree: sandbox.worktree.path,
+            prompt: AgentInput(text: "Say hello"),
+            extraEnv: ["FAKE_GROK_FIXTURE": sandbox.fixture.path])
+
+        var events: [AgentEvent] = []
+        for try await event in backend.start(run) { events.append(event) }
+
+        #expect(!events.isEmpty)
+        #expect(events.allSatisfy { $0.backend == .acp })
+        #expect(events.contains {
+            if case .assistantText(let chunk) = $0.kind { return chunk.text == "Hello from ACP" }
+            return false
+        })
+        #expect(events.last?.kind.tag == "runFinished")
+    }
 }

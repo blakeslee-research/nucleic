@@ -87,6 +87,7 @@ public struct WireModelCatalog: Sendable, Codable, Equatable {
             case .opencode: return model.backend == .opencode
             case .hermes: return model.backend == .hermes
             case .cursorAgent: return model.backend == .cursorAgent
+            case .acp: return model.backend == .acp
             }
         }
     }

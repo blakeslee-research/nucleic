@@ -27,4 +27,10 @@ import Testing
         #expect(!SessionStatus.running.isTerminal)
         #expect(SessionStatus.awaitingApproval.displayName == "Awaiting approval")
     }
+
+    @Test func genericACPBackendIdentityRoundTrips() throws {
+        let data = try JSONEncoder().encode(BackendID.acp)
+        #expect(String(data: data, encoding: .utf8) == "\"acp\"")
+        #expect(try JSONDecoder().decode(BackendID.self, from: data) == .acp)
+    }
 }

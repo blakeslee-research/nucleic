@@ -200,6 +200,9 @@ public actor SessionController {
     private var isSandboxed: Bool {
         guard ContainerServiceSettings.serviceEnabled else { return false }
         guard let sandbox = project?.effectiveSandbox, sandbox.enabled else { return false }
+        if let agent = ACPAgent.forBackend(session.backend), !agent.supportsContainerizedRuns {
+            return false
+        }
         return true
     }
 
@@ -553,6 +556,9 @@ public actor SessionController {
         // with it off, sessions run on the host regardless of the project's sandbox state.
         guard ContainerServiceSettings.serviceEnabled else { return nil }
         guard let project, let sandbox = project.effectiveSandbox, sandbox.enabled else { return nil }
+        if let agent = ACPAgent.forBackend(session.backend), !agent.supportsContainerizedRuns {
+            return nil
+        }
 
         let canon = GitWorktreeManager.canonical
         let shared = project.usesSharedControlContainer
@@ -601,7 +607,7 @@ public actor SessionController {
                 let hostAuth = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
                 CodexAuthFile.copyIfNewer(from: hostAuth, to: containerAuth)
             }
-        case .grok, .opencode, .hermes, .cursorAgent:
+        case .grok, .opencode, .hermes, .cursorAgent, .acp:
             // ACP wrapper agents store auth as plain files under `$HOME` (like Codex/Grok). Seed
             // each of the agent's known home dirs so a sandboxed run authenticates as the user.
             // Host-only in v1, so this path is exercised only if containers are enabled for them.

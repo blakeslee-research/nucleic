@@ -33,10 +33,16 @@ public struct ACPAgent: Sendable, Equatable {
     /// `$HOME`-relative credential file whose existence indicates a completed CLI login. 🔴 path
     /// inferred for the wrapper agents.
     public let credentialFile: String?
+    /// True when authentication is negotiated by the agent itself rather than inferred from a
+    /// vendor-specific credential.
+    public let authenticationIsManagedByAgent: Bool
+    /// Whether this executable is present in Nucleic's bundled Linux sandbox image.
+    public let supportsContainerizedRuns: Bool
 
     public init(
         backend: BackendID, displayName: String, executable: String, launchArgs: [String],
-        sku: String, containerHomeDirs: [String], authEnvVars: [String], credentialFile: String?
+        sku: String, containerHomeDirs: [String], authEnvVars: [String], credentialFile: String?,
+        authenticationIsManagedByAgent: Bool = false, supportsContainerizedRuns: Bool = false
     ) {
         self.backend = backend
         self.displayName = displayName
@@ -46,7 +52,14 @@ public struct ACPAgent: Sendable, Equatable {
         self.containerHomeDirs = containerHomeDirs
         self.authEnvVars = authEnvVars
         self.credentialFile = credentialFile
+        self.authenticationIsManagedByAgent = authenticationIsManagedByAgent
+        self.supportsContainerizedRuns = supportsContainerizedRuns
     }
+
+    public static let genericExecutableDefaultsKey = "agents.acp.executable"
+    public static let genericArgumentsDefaultsKey = "agents.acp.arguments"
+    public static let genericExecutableEnvironmentKey = "NUCLEIC_ACP_EXECUTABLE"
+    public static let genericArgumentsEnvironmentKey = "NUCLEIC_ACP_ARGUMENTS"
 
     /// xAI Grok Build — `grok agent stdio` (validated; GROK_ADAPTER).
     public static let grok = ACPAgent(
@@ -54,7 +67,7 @@ public struct ACPAgent: Sendable, Equatable {
         launchArgs: ["agent", "stdio"], sku: "grok-build",
         containerHomeDirs: [".grok"],
         authEnvVars: ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
-        credentialFile: ".grok/config.toml")
+        credentialFile: ".grok/config.toml", supportsContainerizedRuns: true)
 
     /// SST OpenCode — `opencode acp` (opencode.ai/docs/acp). Stores auth under
     /// `~/.local/share/opencode`; also honors provider keys (already forwarded).
@@ -83,13 +96,82 @@ public struct ACPAgent: Sendable, Equatable {
         authEnvVars: ["CURSOR_API_KEY"],
         credentialFile: ".cursor/cli-config.json")
 
-    /// Every ACP agent profile, in display order (Grok first — the original — then the wrapper
-    /// agents). The single source of truth `ACPBackend`, `ProviderAvailability`, and
-    /// `SessionController` all consult so adding an agent is one entry here plus the enum case.
+    /// Built-in ACP profiles, in display order.
     public static let all: [ACPAgent] = [grok, opencode, hermes, cursorAgent]
+
+    /// The user's catch-all ACP profile. Environment variables take precedence so the headless
+    /// runner can be configured without macOS defaults. Arguments use ordinary shell-style
+    /// whitespace, quotes, and backslash escaping, but are passed directly to the process.
+    public static func generic(
+        defaults: UserDefaults = .standard,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ACPAgent {
+        let configuredExecutable = environment[genericExecutableEnvironmentKey]
+            ?? defaults.string(forKey: genericExecutableDefaultsKey)
+        let executable = configuredExecutable?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let configuredArguments = environment[genericArgumentsEnvironmentKey]
+            ?? defaults.string(forKey: genericArgumentsDefaultsKey)
+            ?? ""
+        return ACPAgent(
+            backend: .acp,
+            displayName: "Custom ACP",
+            executable: executable.flatMap { $0.isEmpty ? nil : $0 } ?? "acp-agent",
+            launchArgs: splitArguments(configuredArguments),
+            sku: "acp-agent",
+            containerHomeDirs: [],
+            authEnvVars: [],
+            credentialFile: nil,
+            authenticationIsManagedByAgent: true)
+    }
+
+    /// All currently configured profiles, including the user-defined catch-all profile.
+    public static var configured: [ACPAgent] { all + [generic()] }
 
     /// The profile for a backend id, or nil if that backend isn't ACP-based.
     public static func forBackend(_ backend: BackendID) -> ACPAgent? {
-        all.first { $0.backend == backend }
+        if backend == .acp { return generic() }
+        return all.first { $0.backend == backend }
+    }
+
+    /// Split an argument field without invoking a shell. Supports single/double quotes and
+    /// backslash escaping, including empty quoted arguments.
+    public static func splitArguments(_ source: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var quote: Character?
+        var escaping = false
+        var hasToken = false
+
+        func finishToken() {
+            guard hasToken else { return }
+            result.append(current)
+            current = ""
+            hasToken = false
+        }
+
+        for character in source {
+            if escaping {
+                current.append(character)
+                escaping = false
+                hasToken = true
+            } else if character == "\\" {
+                escaping = true
+                hasToken = true
+            } else if let activeQuote = quote {
+                if character == activeQuote { quote = nil } else { current.append(character) }
+                hasToken = true
+            } else if character == "\"" || character == "'" {
+                quote = character
+                hasToken = true
+            } else if character.isWhitespace {
+                finishToken()
+            } else {
+                current.append(character)
+                hasToken = true
+            }
+        }
+        if escaping { current.append("\\") }
+        finishToken()
+        return result
     }
 }

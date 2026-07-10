@@ -194,6 +194,7 @@ extension LiveActivitySnapshot {
         case .opencode: return "opencode"
         case .hermes: return "hermes"
         case .cursorAgent: return "cursor"
+        case .acp: return "acp"
         }
     }
 

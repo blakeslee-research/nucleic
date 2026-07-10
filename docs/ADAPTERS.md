@@ -427,7 +427,15 @@ fixtures/codex-exec/<version>/        01-turn.jsonl    02-file-change.jsonl   # 
 
 ---
 
-## 5. Summary of cross-adapter symmetry
+## 5. Generic ACP agents
+
+The Grok transport is shared by `ACPBackend`: any command that implements Agent Client Protocol over newline-delimited JSON-RPC stdio can use the same session, streaming, cancellation, resume, and permission bridge. Built-in profiles cover Grok, OpenCode, Hermes, and Cursor Agent. Settings → Agents → Custom ACP agent adds a catch-all profile with an executable and shell-style argument field; arguments are split by Nucleic and passed directly, never evaluated by a shell.
+
+Headless runners configure the same profile with `NUCLEIC_ACP_EXECUTABLE` and `NUCLEIC_ACP_ARGUMENTS`. Generic executables run on the host unless a compiled profile explicitly declares that the binary is included in Nucleic’s sandbox image. The stable wire identity is `BackendID.acp`, and the model selector SKU is `acp-agent`.
+
+---
+
+## 6. Summary of cross-adapter symmetry
 
 Despite wildly different wire formats, everything converges by design:
 
