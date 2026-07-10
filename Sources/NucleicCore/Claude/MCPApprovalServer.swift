@@ -1069,9 +1069,10 @@ public actor MCPApprovalServer {
                     + "boots a fresh one — you lose any state you built up inside it). These ops act only "
                     + "on your own disposable VM, so they need NO approval. Returns {ok, state, message}. "
                     + "Concurrent VMs are hard-capped across ALL agents, so free your slot the moment "
-                    + "you're done: `suspend` if you'll need it again soon, `stop` if you're done for a "
-                    + "while — don't leave a VM running idle and blocking other agents. It's also torn "
-                    + "down for you at session end."),
+                    + "the VM goes idle — even mid-turn, between two steps of the same task: `suspend` "
+                    + "if you'll need it again soon (it keeps state and thaws in seconds), `stop` if "
+                    + "you're done for a while — don't leave a VM running idle and blocking other "
+                    + "agents. It's also torn down for you at session end."),
             "inputSchema": .object([
                 "type": .string("object"),
                 "properties": .object([

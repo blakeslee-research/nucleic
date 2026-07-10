@@ -560,14 +560,18 @@ import Testing
     }
 
     @Test func vmLifecycleGuidanceInstructsProactiveFreeingUnderTheCap() {
-        // Both control blocks must push the agent to free its own VM when done — VMs are hard-capped
-        // across agents, so an idle VM starves the pool. The cap number is threaded in, not hardcoded,
-        // so the prose stays truthful when the user overrides `maxConcurrentVMs`.
+        // Both control blocks must push the agent to free its own VM the moment it goes idle — VMs
+        // are hard-capped across agents, so an idle VM starves the pool. "Idle" includes mid-turn
+        // gaps (reading files, container work), not just the end of a stretch of VM work, so both
+        // blocks say so explicitly. The cap number is threaded in, not hardcoded, so the prose stays
+        // truthful when the user overrides `maxConcurrentVMs`.
         let mac = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowMacVMExec: true, maxConcurrentVMs: 2)
         #expect(mac.contains("at most 2 can run concurrently"))
-        #expect(mac.contains("suspend"))
-        #expect(mac.contains("free the slot"))
+        #expect(mac.contains("NEVER leave a VM running that you are not actively using"))
+        #expect(mac.contains("`suspend` it the moment it goes idle"))
+        #expect(mac.contains("even if that is in the middle of the very turn you booted it in"))
+        #expect(mac.contains("free the slot before them and resume after"))
         // A non-default cap flows through verbatim.
         let macFour = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowMacVMExec: true, maxConcurrentVMs: 4)
@@ -575,7 +579,9 @@ import Testing
         let linux = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowLinuxVMExec: true, maxConcurrentVMs: 2)
         #expect(linux.contains("at most 2 VMs run concurrently"))
-        #expect(linux.contains("don't leave it running idle"))
+        #expect(linux.contains("NEVER leave one running that you aren't actively using"))
+        #expect(linux.contains("`suspend` it the moment it goes idle"))
+        #expect(linux.contains("even mid-turn, between two steps of the same task"))
     }
 
     // MARK: - Computer-use command builders
