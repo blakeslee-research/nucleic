@@ -652,8 +652,10 @@ private struct FileLockCard: View {
                     onRelease: { onRelease(holder.sessionID) })
             }
             ForEach(lock.waiters) { waiter in
+                // The file name is already shown on the holder row above, so waiting rows
+                // just carry the session that's queued for it.
                 LockEntryRow(
-                    title: filename, subtitle: waiter.title, fullPath: lock.path,
+                    title: waiter.title, subtitle: nil, fullPath: lock.path,
                     icon: "hourglass", tint: palette.attention,
                     indent: 16,
                     onOpen: { onOpen(waiter.sessionID) },
