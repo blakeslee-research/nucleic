@@ -108,6 +108,27 @@ public struct MacVMSpec: Sendable, Equatable {
         self.computerUse = computerUse
     }
 
+    /// A resilient shell `cd` prefix for a guest exec: try each candidate working directory in order,
+    /// falling through to the next if it doesn't exist, and never failing (`|| true`). Used so an exec
+    /// runs from the **re-created identical host path** (`/Users/…/proj`) when available — the point of
+    /// the host-path re-creation system, so relative paths and `$PWD`-derived artifacts match the host —
+    /// but degrades to the guest share path (`/Volumes/My Shared Files/<name>` or `/mnt/nucleic/<name>`)
+    /// because that re-creation is best-effort. Each candidate is POSIX-quoted, so a share path with a
+    /// space (`/Volumes/My Shared Files/…`) is handled. Returns `""` for no candidates (no `cd` emitted).
+    public static func workdirPrefix(_ candidates: [String]) -> String {
+        let usable = candidates.filter { !$0.isEmpty }
+        guard !usable.isEmpty else { return "" }
+        let cds = usable.map { "cd \(shellQuote($0)) 2>/dev/null" }
+        return (cds + ["true"]).joined(separator: " || ") + "; "
+    }
+
+    /// POSIX single-quote a string for safe interpolation into a guest shell command. (A local copy of
+    /// ``MacVMEngine/shQuote(_:)``, which lives in the Apple-silicon-only engine and so can't be called
+    /// from the arch-neutral policy layer.)
+    static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     /// A copy of this spec under a different VM `name` — mirrors ``ContainerSpec/renamed(_:)`` so the
     /// policy layer can run a VM under a distinct physical clone name while keeping a stable key.
     public func renamed(_ newName: String) -> MacVMSpec {
