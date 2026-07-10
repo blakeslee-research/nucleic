@@ -22,10 +22,10 @@ struct VMMonitorPanel: View {
     /// screen is static but it's busy. Drives the translucent "Working in the background…" overlay so a
     /// frozen-looking frame doesn't read as a hang. Only meaningful while a live frame is showing.
     @State private var workingInBackground = false
-    /// In-flight white "pop" ripples, one per click. This monitor is read-only, so a click that lands on
-    /// the guest screen does nothing — the pop at the cursor tells the user their input isn't reaching the
-    /// VM. Each ripple self-removes when its animation finishes.
-    @State private var clickPops: [ClickPop] = []
+    /// In-flight white flashes, one per click. This monitor is read-only, so a click that lands on the
+    /// guest screen does nothing — flashing the whole screen tells the user they're tapping on glass and
+    /// their input isn't reaching the VM. Each flash self-removes when its animation finishes.
+    @State private var clickFlashes: [ClickFlash] = []
     /// What the monitor is currently showing / waiting on. Drives the placeholder when there's no frame.
     private enum Status: Equatable {
         case idle          // no chat open, or the host can't run macOS guests at all
@@ -58,28 +58,29 @@ struct VMMonitorPanel: View {
             } else {
                 placeholder
             }
-            // White pops at each click, layered above the frame. Purely visual (hit-testing off) so they
-            // never swallow a subsequent click.
-            ForEach(clickPops) { pop in
-                ClickPopView(location: pop.location) { removeClickPop(pop.id) }
+            // White flash over the whole monitor on each click, layered above the frame. Purely visual
+            // (hit-testing off) so they never swallow a subsequent click.
+            ForEach(clickFlashes) { flash in
+                ClickFlashView { removeClickFlash(flash.id) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(.easeInOut(duration: 0.25), value: workingInBackground)
         // The monitor is look-only: a click never reaches the guest. Register taps ourselves purely to
-        // flash a white pop at the cursor, telling the user their input isn't landing. Only while a live
-        // frame is up — a placeholder ("no VM running") has nothing to mistake for an interactive screen.
+        // flash the screen white, telling the user they're tapping on glass and their input isn't landing.
+        // Only while a live frame is up — a placeholder ("no VM running") has nothing to mistake for an
+        // interactive screen.
         .contentShape(Rectangle())
-        .onTapGesture(coordinateSpace: .local) { location in
+        .onTapGesture {
             guard frame != nil else { return }
-            clickPops.append(ClickPop(location: location))
+            clickFlashes.append(ClickFlash())
         }
         // Restart polling when the open chat changes (a different chat means a different VM).
         .task(id: session?.id) { await poll() }
     }
 
-    private func removeClickPop(_ id: UUID) {
-        clickPops.removeAll { $0.id == id }
+    private func removeClickFlash(_ id: UUID) {
+        clickFlashes.removeAll { $0.id == id }
     }
 
     private var placeholder: some View {
@@ -183,34 +184,27 @@ struct VMMonitorPanel: View {
     }
 }
 
-/// One click's worth of white-pop feedback on the read-only monitor, positioned in the panel's local
-/// space. Identifiable so several rapid clicks each get their own independent pop.
-private struct ClickPop: Identifiable {
+/// One click's worth of white-flash feedback on the read-only monitor. Identifiable so several rapid
+/// clicks each get their own independent flash.
+private struct ClickFlash: Identifiable {
     let id = UUID()
-    let location: CGPoint
 }
 
-/// A single white "pop" that blooms outward from a click and fades — the feedback that tells the user
-/// the monitor is look-only (their click didn't reach the guest). Self-drives its animation on appear
-/// and calls `onFinished` once it's faded so the panel can drop it from the list.
-private struct ClickPopView: View {
-    let location: CGPoint
+/// A white flash across the whole monitor — the feedback that tells the user the monitor is look-only
+/// (their click landed on glass, not on the guest). Self-drives its animation on appear and calls
+/// `onFinished` once it's faded so the panel can drop it from the list.
+private struct ClickFlashView: View {
     let onFinished: () -> Void
-    @State private var bloomed = false
+    @State private var faded = false
 
     var body: some View {
-        Circle()
-            .fill(.white)
-            .frame(width: 76, height: 76)
-            .scaleEffect(bloomed ? 1.5 : 0.35)
-            .opacity(bloomed ? 0 : 0.75)
-            .blur(radius: 1.5)
-            .position(location)
+        Color.white
+            .opacity(faded ? 0 : 0.3)
             .allowsHitTesting(false)  // pure feedback — never intercept the next click
-            .onAppear { withAnimation(.easeOut(duration: 0.45)) { bloomed = true } }
+            .onAppear { withAnimation(.easeOut(duration: 0.35)) { faded = true } }
             .task {
-                // Outlive the 0.45 s animation, then ask the panel to remove this pop.
-                try? await Task.sleep(for: .milliseconds(500))
+                // Outlive the 0.35 s animation, then ask the panel to remove this flash.
+                try? await Task.sleep(for: .milliseconds(400))
                 onFinished()
             }
     }
