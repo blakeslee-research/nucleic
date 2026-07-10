@@ -204,7 +204,10 @@ enum SubagentRunState {
 
     init(group: ToolGroup) {
         if !group.finished { self = .running }
-        else if group.isError { self = .failed }
+        // A `Task` subagent surfaces failure as an error result. A `nucleic_subagent` worker
+        // instead returns a *non-error* result whose JSON envelope carries `{"ok": false}` (or
+        // `{"denied": true}`) in-band, so read that too — otherwise a failed worker reads "Done".
+        else if group.isError || Subagent.workerFailed(group) { self = .failed }
         else { self = .done }
     }
 
@@ -234,9 +237,14 @@ enum Subagent {
         return (raw?.isEmpty == false) ? raw : nil
     }
 
-    /// The one-line task the parent handed the subagent (`description`), falling back to the
-    /// full `prompt`, then a generic label.
+    /// The one-line task the parent handed the subagent: a `nucleic_subagent` worker's `task`
+    /// label, or a `Task` subagent's `description`, falling back to the full `prompt`, then a
+    /// generic label.
     static func taskLabel(_ group: ToolGroup) -> String {
+        if let task = group.input["task"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !task.isEmpty {
+            return task
+        }
         if let description = group.input["description"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines), !description.isEmpty {
             return description
@@ -258,8 +266,47 @@ enum Subagent {
     /// The subagent's returned report, or nil while it's still working / reported nothing.
     static func report(_ group: ToolGroup) -> String? {
         guard let result = group.result else { return nil }
+        // A `nucleic_subagent` worker returns a JSON envelope — surface its actual `output` (or
+        // failure `message`) rather than a one-line gist of the raw `{ok,session_id,…}` object. A
+        // `Task` subagent returns prose, which falls through to the gist unchanged.
+        if let worker = workerText(result.resultText), !worker.isEmpty { return worker }
         let text = result.compactSummary
         return text.isEmpty ? nil : text
+    }
+
+    /// Whether a `nucleic_subagent` worker result reports failure — a `{"ok": false}` completion
+    /// or a `{"denied": true}` refusal, both delivered as non-error tool results. False for any
+    /// other tool (a `Task` subagent, whose failure is an error result handled separately).
+    static func workerFailed(_ group: ToolGroup) -> Bool {
+        guard let result = group.result,
+              let envelope = workerEnvelope(result.resultText) else { return false }
+        if let denied = envelope["denied"] as? Bool, denied { return true }
+        if let ok = envelope["ok"] as? Bool { return !ok }
+        return false
+    }
+
+    /// The human-facing text of a `nucleic_subagent` worker envelope — the worker's `output` on
+    /// success, or its `message` on failure/denial — or nil when `text` isn't such an envelope
+    /// (so a `Task` subagent's prose report falls through unchanged).
+    private static func workerText(_ text: String) -> String? {
+        guard let envelope = workerEnvelope(text) else { return nil }
+        if let denied = envelope["denied"] as? Bool, denied {
+            return envelope["message"] as? String ?? ""
+        }
+        guard let ok = envelope["ok"] as? Bool else { return nil }
+        return ok ? (envelope["output"] as? String ?? "")
+                  : (envelope["message"] as? String ?? "")
+    }
+
+    /// Parses a `nucleic_subagent` result string into its JSON envelope, gated on the envelope's
+    /// signature keys (`ok` / `denied`) so an arbitrary JSON-shaped tool result isn't mistaken for
+    /// one. Nil for anything that isn't a worker envelope.
+    private static func workerEnvelope(_ text: String) -> [String: Any]? {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["ok"] != nil || object["denied"] != nil
+        else { return nil }
+        return object
     }
 }
 
@@ -531,7 +578,7 @@ enum ToolGlyph {
         case "Edit", "Write", "MultiEdit", "NotebookEdit": return "pencil"
         case "Grep", "Glob", "Search": return "magnifyingglass"
         case "WebFetch", "WebSearch": return "globe"
-        case "Task", "Agent": return "person.2"
+        case "Task", "Agent", ToolGroup.orchestraSubagentToolName: return "person.2"
         case "TodoWrite": return "checklist"
         case "AskUserQuestion": return "questionmark.bubble"
         case HostCommandSummary.hostExecToolName: return "desktopcomputer"

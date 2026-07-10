@@ -222,10 +222,14 @@ struct TranscriptRow: View, Equatable {
         }
     }
 
-    /// Whether `call` spawns a subagent — Claude Code's `Task` tool (and the `Agent` alias).
-    /// These get the dedicated subagent / orchestration cards instead of a generic tool row.
+    /// Whether `call` spawns a subagent — Claude Code's `Task` tool (and the `Agent` alias), or
+    /// Nucleic's own `nucleic_subagent` Orchestra worker spawn. These all get the dedicated
+    /// subagent / orchestration cards instead of a generic tool row. A `nucleic_subagent` worker
+    /// runs as its own observed session (surfaced in the Subagents panel), so unlike a `Task` it
+    /// carries no nested `children` here — its card shows the final output it returned instead.
     static func isSubagentCall(_ call: ToolCall) -> Bool {
         call.name == "Task" || call.name == "Agent"
+            || call.name == MCPApprovalServer.qualifiedOrchestraSubagentToolName
     }
 
     /// A git commit pipeline renders as the same structured card the approval shows — subject,
@@ -367,7 +371,7 @@ struct TranscriptRow: View, Equatable {
         case "Read": "doc.text"
         case "Edit", "MultiEdit", "Write", "NotebookEdit": "pencil"
         case "Grep", "Glob": "magnifyingglass"
-        case "Task", "Agent": "person.2"
+        case "Task", "Agent", MCPApprovalServer.qualifiedOrchestraSubagentToolName: "person.2"
         case "WebFetch", "WebSearch": "globe"
         case "TodoWrite", "TaskCreate", "TaskUpdate": "checklist"
         // A host_exec run on the macOS host, outside the sandbox — the desktop glyph the
@@ -389,6 +393,9 @@ struct TranscriptRow: View, Equatable {
         case "WebFetch": arg("url")
         case "WebSearch": arg("query")
         case "Task", "Agent": arg("description")
+        // A `nucleic_subagent` worker's short label, so a per-call worker row in a mixed group
+        // reads as its task rather than the raw `{"task": …, "prompt": …}` JSON fallback.
+        case MCPApprovalServer.qualifiedOrchestraSubagentToolName: arg("task")
         // The host command itself, so a per-call host_exec row (e.g. inside an expanded group)
         // shows "$ command" rather than the raw `{"command": …}` JSON the fallback would print.
         case MCPApprovalServer.qualifiedHostExecToolName: arg("command")
@@ -1662,7 +1669,11 @@ private enum SubagentRunState {
 
     init(result: ToolResult?) {
         guard let result else { self = .running; return }
-        self = result.isError ? .failed : .done
+        // A `Task` subagent surfaces failure as an error result. A `nucleic_subagent` worker
+        // instead returns a *non-error* result whose JSON envelope carries `{"ok": false}` (or
+        // `{"denied": true}`) in-band, so read that too — otherwise a failed worker would read
+        // as "Done".
+        self = (result.isError || Subagent.workerFailed(result)) ? .failed : .done
     }
 
     var label: String {
@@ -1694,9 +1705,14 @@ private enum Subagent {
         return (raw?.isEmpty == false) ? raw : nil
     }
 
-    /// The one-line task the parent handed the subagent (`description`), falling back to the
-    /// full `prompt`, then a generic label.
+    /// The one-line task the parent handed the subagent: a `nucleic_subagent` worker's `task`
+    /// label, or a `Task` subagent's `description`, falling back to the full `prompt`, then a
+    /// generic label.
     static func taskLabel(_ call: ToolCall) -> String {
+        if let task = call.input["task"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !task.isEmpty {
+            return task
+        }
         if let description = call.input["description"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines), !description.isEmpty {
             return description
@@ -1721,6 +1737,11 @@ private enum Subagent {
     static func report(_ result: ToolResult?) -> String? {
         guard let result else { return nil }
         let text = TranscriptRow.resultText(result.content)
+        // A `nucleic_subagent` worker returns a JSON envelope, not prose — surface the worker's
+        // actual `output` (or its failure `message`) rather than the raw `{ok,session_id,…}`
+        // blob. A `Task` subagent returns prose, which stays untouched. Both keep the
+        // `hasReport ⇔ report != nil` invariant: whenever the result has text, this is non-nil.
+        if let worker = workerText(text), !worker.isEmpty { return worker }
         return text.isEmpty ? nil : text
     }
 
@@ -1730,6 +1751,42 @@ private enum Subagent {
     static func hasReport(_ result: ToolResult?) -> Bool {
         guard let result else { return false }
         return TranscriptRow.resultHasText(result.content)
+    }
+
+    /// Whether a `nucleic_subagent` worker result reports failure — a `{"ok": false}` completion
+    /// or a `{"denied": true}` refusal, both delivered as non-error tool results. False for any
+    /// other tool (a `Task` subagent, whose failure is an error result handled separately).
+    static func workerFailed(_ result: ToolResult) -> Bool {
+        guard let envelope = workerEnvelope(TranscriptRow.resultText(result.content)) else {
+            return false
+        }
+        if let denied = envelope["denied"] as? Bool, denied { return true }
+        if let ok = envelope["ok"] as? Bool { return !ok }
+        return false
+    }
+
+    /// The human-facing text of a `nucleic_subagent` worker envelope — the worker's `output` on
+    /// success, or its `message` on failure/denial — or nil when `text` isn't such an envelope
+    /// (so a `Task` subagent's prose report falls through unchanged).
+    private static func workerText(_ text: String) -> String? {
+        guard let envelope = workerEnvelope(text) else { return nil }
+        if let denied = envelope["denied"] as? Bool, denied {
+            return envelope["message"] as? String ?? ""
+        }
+        guard let ok = envelope["ok"] as? Bool else { return nil }
+        return ok ? (envelope["output"] as? String ?? "")
+                  : (envelope["message"] as? String ?? "")
+    }
+
+    /// Parses a `nucleic_subagent` result string into its JSON envelope, gated on the envelope's
+    /// signature keys (`ok` / `denied`) so an arbitrary JSON-shaped tool result isn't mistaken
+    /// for one. Nil for anything that isn't a worker envelope.
+    private static func workerEnvelope(_ text: String) -> [String: Any]? {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["ok"] != nil || object["denied"] != nil
+        else { return nil }
+        return object
     }
 }
 
