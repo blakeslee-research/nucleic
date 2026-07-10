@@ -26,6 +26,9 @@ public actor SessionController {
     /// Optional metadata sink (RUNTIME §2 step 3). Persistence is best-effort: a
     /// store failure never corrupts the canonical transcript or the live fan-out.
     private let metadataStore: (any SessionMetadataStore)?
+    /// Optional Nucleic-managed worker spawner for Orchestra. The app supplies this so the
+    /// backend's MCP tool can create ordinary observed Nucleic sessions for subagents.
+    private let orchestraSubagentSpawner: OrchestraSubagentSpawner?
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
@@ -51,6 +54,7 @@ public actor SessionController {
         worktree: Worktree? = nil,
         metadataStore: (any SessionMetadataStore)? = nil,
         conversational: Bool = false,
+        orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
         initialHistory: [AgentEvent] = [],
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -62,6 +66,7 @@ public actor SessionController {
         self.worktree = worktree
         self.metadataStore = metadataStore
         self.conversational = conversational
+        self.orchestraSubagentSpawner = orchestraSubagentSpawner
         self.history = initialHistory  // replayed transcript for a resumed session
         self.now = now
     }
@@ -209,6 +214,13 @@ public actor SessionController {
     /// consent is withheld.)
     private var orchestraActive: Bool {
         OrchestrationMode.isOrchestra(session.effort) && project?.isNucleicControlled == true
+    }
+
+    /// The subagent spawner to hand the backend this turn: the injected `orchestraSubagentSpawner`
+    /// only while Orchestra is active (selected, on a Control project), otherwise `nil` so the
+    /// backend exposes no `nucleic_subagent` tool. Gated by `orchestraActive` for the same reason.
+    private var activeOrchestraSubagentSpawner: OrchestraSubagentSpawner? {
+        orchestraActive ? orchestraSubagentSpawner : nil
     }
 
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
@@ -861,6 +873,7 @@ public actor SessionController {
             allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
+            orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
@@ -883,6 +896,7 @@ public actor SessionController {
             allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
+            orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
@@ -1027,6 +1041,7 @@ public actor SessionController {
                 allowLinuxVMComputer: allowsLinuxVMComputer,
                 allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
+                orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
         } else {
@@ -1042,6 +1057,7 @@ public actor SessionController {
                 allowLinuxVMComputer: allowsLinuxVMComputer,
                 allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
+                orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }
