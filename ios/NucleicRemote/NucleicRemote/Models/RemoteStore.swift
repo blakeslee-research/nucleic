@@ -120,6 +120,22 @@ final class RemoteStore: ObservableObject {
     /// its pairing window.
     private var pairingMintHostID: String?
 
+    /// "Add a project" (Projects tab): the phone asks a connected host advertising
+    /// `canCreateProjects` to clone a git URL and register it (CLOUD_RUNTIME §4.3) — how a
+    /// fresh Antimatter runner gets its first project. The outcome arrives asynchronously as
+    /// `HostMsg.projectCreated`, correlated by the request id below; the project row itself
+    /// rides the dashboard push.
+    enum AddProjectState: Equatable {
+        case idle
+        case creating            // waiting on the host's `projectCreated` reply
+        case created(String)     // success — the new project's display name
+        case failed(String)      // the host's human-readable failure (clone error, bad URL, …)
+    }
+    @Published private(set) var addProject: AddProjectState = .idle
+    /// The in-flight request's id — replies are matched on it, so a late/stale `projectCreated`
+    /// (the user dismissed the sheet and started another) can't settle the wrong request.
+    private var createProjectRequestID: String?
+
     /// A Mac trying to join via a code this phone shared, awaiting the user's allow/deny — the Mac
     /// forwarded its pairing confirm here (`HostMsg.macPairRequested`) so it can be approved from
     /// the phone. The "add a device" sheet renders an allow/deny dialog for it.
@@ -887,6 +903,18 @@ final class RemoteStore: ObservableObject {
             self.pendingMacPairRequest = nil
             self.pendingMacPairHostID = nil
         }
+        cb.projectCreated = { [weak self] outcome in
+            guard let self else { return }
+            // Only the reply to the request in flight settles the sheet — a stale one (the user
+            // dismissed and retried, or another device's create) is dropped.
+            guard let pending = self.createProjectRequestID, outcome.requestID == pending else { return }
+            self.createProjectRequestID = nil
+            if let error = outcome.error {
+                self.addProject = .failed(error)
+            } else {
+                self.addProject = .created(outcome.name ?? "Project")
+            }
+        }
         return cb
     }
 
@@ -1399,6 +1427,49 @@ final class RemoteStore: ObservableObject {
 
     /// A stand-in join code for the offline demo so the QR/copy sheet renders without a Mac.
     private static let demoPairingCode = "nucleic://pair?d=demo"
+
+    // MARK: - Add a project (CLOUD_RUNTIME §4.3)
+
+    /// Hosts that can register a project right now (live + advertising `canCreateProjects`) —
+    /// the Add Project sheet's destination picker. Name-sorted for a stable picker.
+    var projectCreationHosts: [(hostID: String, name: String)] {
+        connections.values
+            .filter { $0.connectivity.isLive && $0.capabilities.canCreateProjects }
+            .map { ($0.hostID, $0.hostName) }
+            .sorted { $0.name < $1.name }
+    }
+
+    /// Whether the Add Project affordance should appear: a capable host is reachable (or demo).
+    var canCreateProject: Bool { demoMode || !projectCreationHosts.isEmpty }
+
+    /// Ask `hostID` (or the first capable host) to clone `gitURL` and register it as a project.
+    /// The outcome arrives asynchronously as `.created`/`.failed` via the host connection; the
+    /// new project row follows on the dashboard push.
+    func createProject(gitURL: String, name: String?, branch: String?, onHost hostID: String?) {
+        if demoMode {
+            addProject = .created(name?.isEmpty == false ? name! : "Project")
+            return
+        }
+        let conn = hostID.flatMap { connections[$0] }
+            ?? connections.values.first { $0.connectivity.isLive && $0.capabilities.canCreateProjects }
+        guard let conn, conn.connectivity.isLive, conn.capabilities.canCreateProjects else {
+            addProject = .failed("No connected host can add projects right now.")
+            return
+        }
+        let requestID = UUID().uuidString
+        createProjectRequestID = requestID
+        addProject = .creating
+        conn.send(.createProject(WireCreateProjectRequest(
+            gitURL: gitURL, branch: branch?.isEmpty == false ? branch : nil,
+            name: name?.isEmpty == false ? name : nil, requestID: requestID)))
+    }
+
+    /// The Add Project sheet closed — drop any in-flight correlation (a late reply is ignored)
+    /// and reset the state for the next open.
+    func resetAddProject() {
+        createProjectRequestID = nil
+        addProject = .idle
+    }
 
     /// Record that the user looked at this session now (clears its unseen-completion wash).
     func markOpened(_ sessionID: SessionID) {

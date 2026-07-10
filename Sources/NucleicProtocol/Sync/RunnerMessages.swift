@@ -110,19 +110,55 @@ public struct WireCreateProjectRequest: Sendable, Codable, Equatable {
     public let branch: String?
     /// Display name for the project; nil/empty ⇒ derived from the URL's repo folder name.
     public let name: String?
+    /// Client-chosen correlation id, echoed back in `HostMsg.projectCreated` so the requesting
+    /// UI can match the outcome to its in-flight sheet. Optional — a fire-and-forget caller
+    /// (boot tooling, scripts) can omit it and rely on the dashboard broadcast alone.
+    public let requestID: String?
 
-    public init(gitURL: String, branch: String? = nil, name: String? = nil) {
+    public init(gitURL: String, branch: String? = nil, name: String? = nil, requestID: String? = nil) {
         self.gitURL = gitURL
         self.branch = branch
         self.name = name
+        self.requestID = requestID
     }
 
-    private enum CodingKeys: String, CodingKey { case gitURL, branch, name }
+    private enum CodingKeys: String, CodingKey { case gitURL, branch, name, requestID }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.gitURL = try c.decode(String.self, forKey: .gitURL)
         self.branch = try c.decodeIfPresent(String.self, forKey: .branch)
         self.name = try c.decodeIfPresent(String.self, forKey: .name)
+        self.requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
+    }
+}
+
+/// The outcome of a `ClientMsg.createProject` (`HostMsg.projectCreated`), correlated by the
+/// request's `requestID`. Success carries the registered project's id + display name (the full
+/// row arrives via the dashboard broadcast); failure carries `error` and no project. Sent only
+/// to the requesting connection — other devices learn the project from the dashboard push.
+public struct WireProjectCreated: Sendable, Codable, Equatable {
+    public let requestID: String?
+    public let projectID: ProjectID?
+    public let name: String?
+    /// Human-readable failure (clone failed, bad URL, …); nil on success.
+    public let error: String?
+
+    public init(
+        requestID: String?, projectID: ProjectID? = nil, name: String? = nil, error: String? = nil
+    ) {
+        self.requestID = requestID
+        self.projectID = projectID
+        self.name = name
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey { case requestID, projectID, name, error }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
+        self.projectID = try c.decodeIfPresent(ProjectID.self, forKey: .projectID)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 }
 
