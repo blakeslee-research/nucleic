@@ -473,10 +473,16 @@ actor ConnectionHandler {
         case .createProject(let request):
             // Clone-and-register (CLOUD_RUNTIME §4.3) — how a device seeds work onto a fresh
             // runner. Gated client-side on `WireCapabilities.canCreateProjects`; a control action
-            // like `startChat`. Failure surfaces as `HostMsg.error`; the new project reaches
-            // clients through the dashboard broadcast.
+            // like `startChat`. The outcome — success or failure — answers as `projectCreated`
+            // correlated by the request's id, so the asking UI can settle its sheet; the project
+            // row itself reaches every client through the dashboard broadcast.
             guard requireControl() else { return }
-            await guardedCall { try await self.bridge.createProject(request) }
+            do {
+                send(.projectCreated(try await bridge.createProject(request)))
+            } catch {
+                let message = (error as? WireError)?.message ?? "\(error)"
+                send(.projectCreated(WireProjectCreated(requestID: request.requestID, error: message)))
+            }
         }
     }
 

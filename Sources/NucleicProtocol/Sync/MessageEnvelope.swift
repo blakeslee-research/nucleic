@@ -228,6 +228,13 @@ public enum HostMsg: Sendable, Equatable {
     /// `credentialNeeded`.
     case credentialUpdate(SealedCredentialEnvelope)
 
+    /// The outcome of this connection's `ClientMsg.createProject` (CLOUD_RUNTIME §4.3), keyed by
+    /// the request's `requestID` — success (project id + name) or a human-readable failure. Sent
+    /// only to the requester; everyone else sees the project via the dashboard broadcast. Safe as
+    /// a new tag (`.unknown` fallback), but a client that acts on it ALSO needs a
+    /// `SyncClient.Event.projectCreated` case + `messageLoop` branch.
+    case projectCreated(WireProjectCreated)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -258,6 +265,8 @@ private enum EnvelopeKey: String, CodingKey {
     case macPairRequest, deviceID, approved
     // Antimatter runner: intelligence delegation + credential mesh (docs/ANTIMATTER_RUNNER.md).
     case intelligence, intelligenceResult, credentialNeed, credentials, manifest
+    // Remote project creation (CLOUD_RUNTIME §4.3).
+    case projectCreated
 }
 
 extension ClientMsg: Codable {
@@ -569,6 +578,8 @@ extension HostMsg: Codable {
         case "credentialUpdate":
             self = .credentialUpdate(
                 try c.decode(SealedCredentialEnvelope.self, forKey: .credentials))
+        case "projectCreated":
+            self = .projectCreated(try c.decode(WireProjectCreated.self, forKey: .projectCreated))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -641,6 +652,9 @@ extension HostMsg: Codable {
         case .credentialUpdate(let envelope):
             try c.encode("credentialUpdate", forKey: .t)
             try c.encode(envelope, forKey: .credentials)
+        case .projectCreated(let outcome):
+            try c.encode("projectCreated", forKey: .t)
+            try c.encode(outcome, forKey: .projectCreated)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

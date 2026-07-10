@@ -8669,24 +8669,27 @@ extension AppStore: SyncHostBridge {
     /// Remote project creation (`ClientMsg.createProject`, CLOUD_RUNTIME §4.3): clone the URL
     /// as a Nucleic-controlled repo and register it — the verb that seeds work onto a fresh
     /// runner. Idempotent for a retrying device: a project whose `origin` already matches the
-    /// URL is success, not a second clone.
-    public func createProject(_ request: WireCreateProjectRequest) async throws {
+    /// URL is success (answered with the existing project), not a second clone.
+    public func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
         let url = request.gitURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty else {
             throw WireError(code: .malformed, message: "createProject: empty git URL")
         }
-        if await projectMatching(remote: url) != nil {
+        if let existing = await projectMatching(remote: url) {
             await pushDashboard()  // the retrying client still gets the project it asked for
-            return
+            return WireProjectCreated(
+                requestID: request.requestID, projectID: existing.id, name: existing.name)
         }
-        let created = await addClonedProject(
+        guard let created = await addClonedProject(
             name: request.name ?? "", gitURL: url, nucleicControl: true,
             destinationParent: nil, branch: request.branch.map { GitRef($0) })
-        guard created != nil else {
+        else {
             throw WireError(
                 code: .backpressure, message: lastError ?? "createProject: clone failed")
         }
         await pushDashboard()
+        return WireProjectCreated(
+            requestID: request.requestID, projectID: created.id, name: created.name)
     }
 
     /// The registered project whose `origin` remote matches `gitURL` (normalized, so the

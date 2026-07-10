@@ -143,13 +143,28 @@ import Crypto
     }
 
     @Test func createProjectRequestWithoutOptionalsDecodes() throws {
-        // A minimal request (URL only) from a build that never sets branch/name must decode,
-        // not throw — the decode-defaulted-optionals discipline.
+        // A minimal request (URL only) from a build that never sets branch/name/requestID must
+        // decode, not throw — the decode-defaulted-optionals discipline.
         let minimal = Data(#"{"gitURL":"https://github.com/me/proj"}"#.utf8)
         let request = try JSONDecoder().decode(WireCreateProjectRequest.self, from: minimal)
         #expect(request.gitURL == "https://github.com/me/proj")
         #expect(request.branch == nil)
         #expect(request.name == nil)
+        #expect(request.requestID == nil)
+    }
+
+    @Test func projectCreatedRoundTripsThroughEnvelope() throws {
+        let success = WireProjectCreated(
+            requestID: "req-1", projectID: ProjectID(rawValue: UUID().uuidString), name: "Proj")
+        #expect(try roundTrip(HostMsg.projectCreated(success)) == .projectCreated(success))
+
+        let failure = WireProjectCreated(requestID: "req-2", error: "clone failed: no such repo")
+        let back = try roundTrip(HostMsg.projectCreated(failure))
+        #expect(back == .projectCreated(failure))
+        if case .projectCreated(let outcome) = back {
+            #expect(outcome.projectID == nil)
+            #expect(outcome.error == "clone failed: no such repo")
+        }
     }
 
     @Test func manifestWithoutLeasesDecodes() throws {

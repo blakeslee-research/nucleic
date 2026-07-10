@@ -65,6 +65,9 @@ public actor SyncClient {
         /// The host rotated a credential (it holds the refresh lease) and mirrors the new
         /// revision, sealed to this device's sealing key — merge into the local vault.
         case credentialUpdate(SealedCredentialEnvelope)
+        /// The outcome of this client's `createProject` (CLOUD_RUNTIME §4.3), keyed by its
+        /// requestID — success (project id + name) or a human-readable failure.
+        case projectCreated(WireProjectCreated)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -304,6 +307,7 @@ public actor SyncClient {
             case .intelligenceRequest(let req): emit?.yield(.intelligenceRequest(req))
             case .credentialNeeded(let need): emit?.yield(.credentialNeeded(need))
             case .credentialUpdate(let envelope): emit?.yield(.credentialUpdate(envelope))
+            case .projectCreated(let outcome): emit?.yield(.projectCreated(outcome))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

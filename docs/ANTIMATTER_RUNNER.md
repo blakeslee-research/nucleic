@@ -4,12 +4,15 @@
 > `nucleicd` (both arches, incl. Cloudflare's required linux/amd64) boots, enrolls with the
 > **deployed production relay**, listens on it, and mints working pairing codes; the Cloudflare
 > control plane is written and unit-tested; the wire-protocol extensions are landed and
-> capability-gated. **The dispatch gap is closed at the protocol layer**: a fresh runner can now
-> be seeded with projects at boot (`NUCLEIC_RUNNER_PROJECTS`) and any device can create one over
-> the wire (`ClientMsg.createProject`, gated on `WireCapabilities.canCreateProjects`) — verified
-> by a Linux boot smoke test (clone on first boot, idempotent skip on reboot). **Not yet done:
-> a real agent turn on a Linux runner** — §0.2 item 2 is now the front of the queue. §11 is the
-> handoff brief for whoever picks this up.
+> capability-gated. **The dispatch gap is closed and the first real agent turns have run on a
+> Linux runner**: a fresh runner seeds projects at boot (`NUCLEIC_RUNNER_PROJECTS`) or over the
+> wire (`ClientMsg.createProject` → `HostMsg.projectCreated`, gated on
+> `WireCapabilities.canCreateProjects`, with the iOS Add Project sheet driving it), and real
+> `claude` sessions — dispatched via `startChat` through the **deployed production relay**,
+> streaming events back, with a destructive Bash call surfacing an approval that a remote
+> client answered over the wire — completed end to end on Linux (`nucleic-smoke`, §11.1).
+> **Next up: §0.2 item 3 (Cloudflare container enablement)**, then Settings→pool (item 4). §11
+> is the handoff brief for whoever picks this up.
 >
 > The Antimatter Runner is a headless Nucleic host a user can dispatch agents onto *as if it
 > were a macOS host*. It joins the user's Antimatter mesh as `PeerKind.cloud`, speaks the
@@ -38,7 +41,9 @@
 | Linux protocol conformance | `swift test --filter NucleicProtocolTests` on Linux | All 162 tests green under swift-crypto — Noise handshake vectors, relay-enrollment PoP (byte-pinned against the Worker), sealed boxes. The CLOUD_RUNTIME go/no-go, answered **go** |
 | Runner container image | `containers/nucleic-runner/` | Dockerfile ships the static amd64 `nucleicd`; proven build recipe scripted (`scripts/build-nucleicd-linux.sh`) |
 | Settings ▸ Antimatter ▸ Runner UI | `RunnerSection` in `Sources/NucleicApp/RemoteAccessView.swift` + `RunnerSettings` in `Sources/NucleicCore/Project.swift` | Stepper + policy picker implemented; values persist locally (**not yet pushed to the pool** — §0.2 item 4) |
-| Project seeding — both layers of the former dispatch gap | `NUCLEIC_RUNNER_PROJECTS` boot seeding in `Sources/nucleicd/Nucleicd.swift`; `ClientMsg.createProject` (`WireCreateProjectRequest` in `RunnerMessages.swift`, gated on `WireCapabilities.canCreateProjects`) → `SyncHostBridge.createProject` → `AppStore.addClonedProject` (controlled clone; `branch` supported) | Implemented + tested (wire round-trip/legacy tests; iOS switches handled). Idempotent by normalized origin remote (`AppStore.projectMatching(remote:)`) — a reboot or client retry never stacks `repo-2` clones. Boot-smoke-verified on Linux |
+| Project seeding — both layers of the former dispatch gap | `NUCLEIC_RUNNER_PROJECTS` boot seeding in `Sources/nucleicd/Nucleicd.swift`; `ClientMsg.createProject` (`WireCreateProjectRequest` in `RunnerMessages.swift`, gated on `WireCapabilities.canCreateProjects`) → `SyncHostBridge.createProject` → `AppStore.addClonedProject` (controlled clone; `branch` supported), answered by `HostMsg.projectCreated` correlated on `requestID` | Implemented + tested (wire round-trip/legacy tests; iOS switches handled). Idempotent by normalized origin remote (`AppStore.projectMatching(remote:)`) — a reboot or client retry never stacks `repo-2` clones. Boot-smoke-verified on Linux |
+| Phone-initiated project creation (CLOUD_RUNTIME §6) | iOS `ProjectsView` Add Project sheet → `RemoteStore.createProject` (host picker over live hosts advertising `canCreateProjects`; `addProject` state settled by the correlated `projectCreated` reply) | Implemented; iOS builds. The project row itself arrives via the dashboard push |
+| **First real agent turns on a Linux runner** (was §0.2 item 2) | `nucleic-smoke` (`Sources/nucleic-smoke/`, NucleicProtocol-only executable) plays the iPhone programmatically: pair from the `--print-pairing` code, dial the **deployed production relay**, `startChat`, stream events, answer approvals | Verified end to end on Linux (glibc container): real `claude` turns ran Bash/Write/Read in a fresh worktree of the seeded controlled project and completed (`awaitingInput`); a destructive `rm` surfaced an approval even under Control-project auto mode (RiskClassifier) and the client's allow over the relay resumed the turn. Required fix: `ContainerServiceSettings.serviceEnabled` is hard-false on Linux (tier-0 in-place; the stub `ContainerManager` otherwise killed every dispatch because controlled projects pin the service on) |
 | Darwin regression | host + xcodebuild | NucleicApp/nucleicd/NucleicCore build; 162 protocol + 100+ core sync/transfer tests pass; iOS app builds — all re-verified after every port wave |
 
 ### 0.2 Remaining (ordered — this is the work queue)
@@ -49,10 +54,14 @@
    remains of it is *client UI*: nothing sends `createProject` yet — the phone/Mac affordance
    ships with CLOUD_RUNTIME §6's phone-initiated project creation (the iOS `RemoteStore`
    switches already handle the case inertly).
-2. **First real agent turn on a Linux runner (do this first).** CLIs + an API key on the box,
-   run a Claude session through the new BSD-socket approval server, approve from the iPhone via
-   relay. Credentials today = env keys or copied files (until item 5). Projects are no longer
-   the blocker: seed via `NUCLEIC_RUNNER_PROJECTS` and `startChat` into the result.
+2. ~~**First real agent turn on a Linux runner.**~~ **Done** (details in §0.1; numbering kept).
+   Real `claude` turns ran on a Linux `nucleicd` — dispatched, streamed, and approved over the
+   deployed relay via `nucleic-smoke` (§11.1 has the recipe). Credentials were copied files
+   (`~/.claude/.credentials.json`), exactly the interim posture item 5 replaces. Two behaviors
+   learned the hard way: Control projects force `auto` on (`createSession`'s `resolvedAuto`),
+   so only **destructive** calls surface approvals on a runner's default project shape; and
+   `ContainerServiceSettings.serviceEnabled` is now hard-false on Linux (tier-0 in-place) —
+   see §11.3.
 3. **Cloudflare container enablement.** (a) `nucleic-sandbox` base image is **arm64-only** —
    needs its linux/amd64 CI variant (exactly CLOUD_RUNTIME §3.2); (b) build + push the runner
    image; (c) uncomment the `containers` block in `wrangler.jsonc`; (d) implement `nucleicd`'s
@@ -347,6 +356,7 @@ touching this subsystem.
 | Linux (glibc, native arch) | `swift:6.3-bookworm` container, repo mounted | `apt-get install -y unzip libsqlite3-dev` (unzip: SwiftPM validates the Sparkle **binary artifact** at resolution even on Linux!), then `swift build --scratch-path /build --product nucleicd` and `swift test --scratch-path /build --filter NucleicProtocolTests` — **always use a container-local `--scratch-path`**, never the shared worktree's `.build` (it would poison the macOS build) |
 | Linux amd64 static (the Cloudflare artifact) | same container, any arch | `scripts/build-nucleicd-linux.sh` (installs the Static Linux SDK 0.1.0 for Swift 6.3.3 with pinned checksum, compiles the SQLite amalgamation into its sysroot for GRDB, `swift build --swift-sdk x86_64-swift-linux-musl -c release`) |
 | Boot smoke test | any of the above | `NUCLEIC_RUNNER_DATA_DIR=/tmp/rd NUCLEIC_RUNNER_NAME=Test timeout --signal=TERM 25 <nucleicd> --print-pairing` → expect `listening on: relay`, a `nucleic://pair?d=…` line on stdout, `shutting down`. On a non-native arch: prefix `qemu-x86_64-static` (static binaries need no binfmt setup). Note: this enrolls a throwaway room on the **production** relay — harmless (hash-derived roomIds can't squat; credentials age out) |
+| **Agent-turn smoke test** (`nucleic-smoke`) | Linux box/container with `claude` + credentials (`~/.claude/.credentials.json`) | Boot nucleicd with a seeded project and `--print-pairing` (pipe through `stdbuf -oL` when redirecting — the pairing line is otherwise stuck in stdio buffering), then `nucleic-smoke '<pairing-code>' --prompt '…' --model haiku --timeout 200` → pairs over the relay, starts a chat in the first project, streams events, answers approvals, exits 0 on turn completion. Gotchas: the pairing secret is **one-time** (restart nucleicd for a fresh code per run); make sure exactly ONE nucleicd is up — N daemons supersede each other's relay room socket and the room silently swallows client frames (and slim images lack `pkill`: kill by `/proc/*/comm` scan); a prompt needs a **destructive** call (e.g. `rm`) to surface an approval, because Control projects run auto |
 
 ### 11.2 Port gotchas (why the code looks the way it does)
 
@@ -420,6 +430,17 @@ touching this subsystem.
 - **`swift test` on Linux builds the whole package graph** — a compile break in any target
   blocks the protocol suite; the Darwin-only test fixtures (`fake-claude`/`fake-grok`, which
   use `FileHandle.bytes`) are excluded from the Linux manifest for exactly this reason.
+- **`ContainerServiceSettings.serviceEnabled` is hard-false on Linux.** Controlled projects —
+  the runner's default project shape — pin the container service on via
+  `reconcileContainerService`, and with it on, `SessionController.isSandboxed` routes every
+  dispatch into the stub `ContainerManager`, which throws ("the Apple-containerization sandbox
+  service does not exist on Linux"). The `#if os(Linux)` gate in `Project.swift` makes tier-0
+  in-place execution (`RunSpec.container == nil`) the only path, per §4. Don't "fix" a dead
+  dispatch by enabling the service on Linux — wire the RunnerPool sandbox provider (item 7)
+  instead.
+- **`swift build` takes ONE `--product`** — repeated flags silently keep only the last one
+  (this shipped a stale `nucleicd` mid-verification once). Build products in separate
+  invocations.
 
 ### 11.4 The additive-wire-change recipe (used for all runner verbs; reuse it)
 

@@ -165,6 +165,10 @@ let package = Package(
         // NucleicCore runtime as the app, no UI. Runs on a spare Mac (self-host v0) AND on
         // Linux — the runner-container daemon.
         .executable(name: "nucleicd", targets: ["nucleicd"]),
+        // Headless mesh client for runner smoke tests (docs/ANTIMATTER_RUNNER.md §0.2 item 2):
+        // pairs from a pairing code, dials the relay, starts a chat, answers approvals over the
+        // wire. NucleicProtocol-only, so it builds everywhere — incl. the static musl target.
+        .executable(name: "nucleic-smoke", targets: ["nucleic-smoke"]),
     ] + (onLinux ? [] : [
         // Product (binary / process) name varies by channel — see `appProductName`.
         .executable(name: appProductName, targets: ["NucleicApp"]),
@@ -298,6 +302,7 @@ let package = Package(
             // container store (ContainerEngine.defaultStorageRoot). Same define NucleicApp's banner uses.
             swiftSettings: [.define(channelDefine)]),
         .executableTarget(name: "nucleicd", dependencies: ["NucleicCore"]),
+        .executableTarget(name: "nucleic-smoke", dependencies: ["NucleicProtocol"]),
         .testTarget(
             name: "NucleicProtocolTests",
             dependencies: ["NucleicProtocol"]
