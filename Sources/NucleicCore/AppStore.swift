@@ -4775,7 +4775,7 @@ public final class AppStore: ConflictArbiter {
         // start-of-chat-only mode: the supervisor model can't be applied to a chat already under
         // way on a different model. Gated to Control projects, where Orchestra actually runs
         // (`orchestraActive`); the supervisor default falls back to the ordinary model if unset.
-        let resolvedModel: String
+        let resolvedModel: String?
         if OrchestrationMode.isOrchestra(effort ?? defaultEffort), project.isNucleicControlled {
             resolvedModel = defaultSupervisorModel ?? model ?? defaultModel
         } else {
