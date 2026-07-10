@@ -72,6 +72,14 @@ export class Room implements DurableObject {
     const role = req.headers.get("x-nucleic-role") === "host" ? "host" : "client";
     const deviceId = req.headers.get("x-nucleic-device") ?? "unknown";
 
+    // Relay presence → runner wake (docs/ANTIMATTER_RUNNER.md §3): a client arriving in a room
+    // with no host may mean the host is an Antimatter runner whose container is asleep — nudge
+    // the runner control plane, which wakes the pool that registered this room (or 404s an
+    // ordinary Mac's room, which is fine). Fire-and-forget so the connect never waits on it.
+    if (role === "client" && this.state.getWebSockets("host").length === 0) {
+      void this.maybeWakeRunner(req.headers.get("x-nucleic-room"));
+    }
+
     // One host per room: a new host connection replaces any prior one (a stale socket the old
     // host never cleanly closed would otherwise shadow the live one in `getWebSockets("host")`).
     // Likewise a client reconnecting under the same deviceId supersedes its own stale socket.
@@ -168,6 +176,41 @@ export class Room implements DurableObject {
 
   webSocketError(): void {
     this.broadcastPresence();
+  }
+
+  // MARK: - Runner wake (relay presence → pool wake, docs/ANTIMATTER_RUNNER.md §3)
+
+  /** Last runner-wake attempt (ms) — a reconnect storm from several devices must not hammer
+   * the hook; the pool's `/wake` is idempotent anyway, this just saves the round-trips. Plain
+   * instance state: a hibernated room simply starts a fresh window, which is fine. −∞ so the
+   * FIRST nudge always fires regardless of the clock's origin. */
+  private lastRunnerWakeAt = Number.NEGATIVE_INFINITY;
+  static readonly RUNNER_WAKE_THROTTLE_MS = 30_000;
+
+  /** Nudge the runner control plane that a client wants this (hostless) room's host. No-op
+   * unless both `RUNNER_WAKE_URL` + `RUNNER_WAKE_SECRET` are configured and `roomId` came
+   * through; throttled; errors are swallowed (the client keeps its normal retry loop either
+   * way, and the next retry re-nudges). Returns whether a nudge was actually sent — the
+   * seam the unit tests drive (with `fetcher` stubbed). */
+  async maybeWakeRunner(
+    roomId: string | null,
+    now: number = Date.now(),
+    fetcher: typeof fetch = fetch,
+  ): Promise<boolean> {
+    const { RUNNER_WAKE_URL: url, RUNNER_WAKE_SECRET: secret } = this.env;
+    if (!url || !secret || !roomId) return false;
+    if (now - this.lastRunnerWakeAt < Room.RUNNER_WAKE_THROTTLE_MS) return false;
+    this.lastRunnerWakeAt = now;
+    try {
+      await fetcher(url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+        body: JSON.stringify({ roomId }),
+      });
+    } catch {
+      /* unreachable control plane — the client's reconnect loop re-nudges */
+    }
+    return true;
   }
 
   // MARK: - Control plane (text JSON)
