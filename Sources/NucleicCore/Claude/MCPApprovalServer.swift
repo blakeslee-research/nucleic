@@ -573,6 +573,15 @@ public actor MCPApprovalServer {
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
     private var connectionTasks: [Int: Task<Void, Never>] = [:]
     private var nextConnectionID = 0
+    /// In-flight `handle(_:)` tasks — one per request being served — indexed by id and by the
+    /// request's bearer token. Handlers can suspend for a long time (an `approve` awaiting a human,
+    /// a `nucleic_subagent` spawn awaiting a whole worker session), so when their session's run ends
+    /// — the connection closes or the token unregisters — the task must be CANCELLED, not merely
+    /// awaited: nobody can receive the response anymore, and a parked subagent spawn would otherwise
+    /// go on to create and run a full worker for a dead supervisor. Entries remove themselves when
+    /// the task finishes.
+    private var handlerTasks: [UUID: Task<Void, Never>] = [:]
+    private var handlerTaskIDsByToken: [String: Set<UUID>] = [:]
     public private(set) var port: UInt16 = 0
     /// The bound unix-socket path when started via ``start(unixSocketPath:)`` (nil for a TCP
     /// bind). Recorded so ``stop()`` can unlink the socket file it created.
@@ -803,6 +812,9 @@ public actor MCPApprovalServer {
         }
         for task in connectionTasks.values { task.cancel() }
         connectionTasks.removeAll()
+        for task in handlerTasks.values { task.cancel() }
+        handlerTasks.removeAll()
+        handlerTaskIDsByToken.removeAll()
         handlers.removeAll()
         conflictHandlers.removeAll()
         hostExecHandlers.removeAll()
@@ -947,6 +959,11 @@ public actor MCPApprovalServer {
     }
 
     public func unregister(token: String) {
+        // The token's run is over: unwind its suspended calls first (a parked `nucleic_subagent`
+        // spawn, a dangling `approve`) so nothing keeps working on behalf of the dead run. The
+        // connection may well stay open — on a shared control-container server it carries other
+        // sessions' traffic — so token unregistration, not connection close, is this signal.
+        cancelHandlerTasks(token: token)
         handlers.removeValue(forKey: token)
         conflictHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
@@ -1009,19 +1026,63 @@ public actor MCPApprovalServer {
         // request order (HTTP/1.1 has no response IDs), so each handler awaits the previous one's
         // send before writing its own; `previous` retains the in-flight chain for draining on close.
         var previous: Task<Void, Never>? = nil
+        // Ids of every handler task spawned on this connection. Finished tasks removed themselves
+        // from `handlerTasks`, so cancelling by id at teardown only reaches the still-running ones.
+        var spawned: [UUID] = []
         while !Task.isCancelled {
             guard let request = await nextRequest(on: conn, buffer: &buffer) else { break }
             let close = request.headers["connection"]?.lowercased() == "close"
             let prior = previous
-            previous = Task {
+            let taskID = UUID()
+            let token = Self.bearerToken(of: request)
+            let task = Task {
                 let response = await self.handle(request)
                 await prior?.value
                 try? await self.sendResponse(response, on: conn)
+                await self.handlerTaskFinished(taskID, token: token)
             }
+            previous = task
+            spawned.append(taskID)
+            // No suspension since the Task was created (this actor still holds `serve`), so the
+            // task can't have reached `handlerTaskFinished` yet — registration never races removal.
+            registerHandlerTask(task, id: taskID, token: token)
             if close { break }
         }
-        // Let outstanding handlers finish and flush (in order) before `defer` closes the socket.
+        // The connection is dead (client hung up, `Connection: close`, or the server is stopping):
+        // no response can be delivered anymore, so CANCEL the still-running handlers instead of
+        // letting them keep working for a peer that's gone — this is what unwinds an in-flight
+        // `nucleic_subagent` spawn when its supervisor is killed. Cancellation is cooperative;
+        // handlers that finish anyway just flush into the closed socket harmlessly.
+        for id in spawned { handlerTasks[id]?.cancel() }
+        // Let outstanding handlers unwind and flush (in order) before `defer` closes the socket.
         await previous?.value
+    }
+
+    /// The request's bearer token (empty when absent/malformed) — the key handler tasks are
+    /// indexed under so `unregister(token:)` can cancel a dead session's in-flight calls.
+    private static func bearerToken(of request: HTTPRequest) -> String {
+        let authorization = request.headers["authorization"] ?? ""
+        return authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+    }
+
+    private func registerHandlerTask(_ task: Task<Void, Never>, id: UUID, token: String) {
+        handlerTasks[id] = task
+        if !token.isEmpty { handlerTaskIDsByToken[token, default: []].insert(id) }
+    }
+
+    private func handlerTaskFinished(_ id: UUID, token: String) {
+        handlerTasks.removeValue(forKey: id)
+        if !token.isEmpty, var ids = handlerTaskIDsByToken[token] {
+            ids.remove(id)
+            handlerTaskIDsByToken[token] = ids.isEmpty ? nil : ids
+        }
+    }
+
+    /// Cancel every in-flight handler task authenticated by `token` — the session's run has ended
+    /// (teardown/shutdown unregisters its token), so its suspended calls must unwind now rather
+    /// than survive their supervisor. Entries clean themselves up as the cancelled tasks finish.
+    private func cancelHandlerTasks(token: String) {
+        for id in handlerTaskIDsByToken[token] ?? [] { handlerTasks[id]?.cancel() }
     }
 
     private struct HTTPRequest {
@@ -2070,7 +2131,14 @@ private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
     private var closed = false
-    init(fd: Int32) { self.fd = fd }
+    init(fd: Int32) {
+        self.fd = fd
+        // A client that dies mid-call (a killed supervisor's CLI) closes its end while a response
+        // may still be in flight; without this, that write raises SIGPIPE and kills the WHOLE app
+        // rather than surfacing as a plain EPIPE from `write` (handled in `send`).
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    }
 
     func receive(maxLength: Int) async throws -> Data? {
         let fd = self.fd

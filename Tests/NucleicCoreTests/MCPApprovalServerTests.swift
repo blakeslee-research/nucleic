@@ -687,6 +687,185 @@ import Testing
         #expect(path == ApprovalServerRegistry.controlSocketPath(for: "nucleic-control-claude"))
     }
 
+    // MARK: - Cancellation propagation into in-flight handler tasks
+
+    /// A latch the suspended-handler tests poll: `trip()` marks the event, `tripped(within:)`
+    /// waits (bounded) for it.
+    private actor HandlerProbe {
+        private var isTripped = false
+        func trip() { isTripped = true }
+        func tripped(withinMs timeout: Int = 5000) async -> Bool {
+            var elapsed = 0
+            while !isTripped && elapsed < timeout {
+                try? await Task.sleep(for: .milliseconds(10))
+                elapsed += 10
+            }
+            return isTripped
+        }
+    }
+
+    /// Register a `nucleic_subagent` handler that parks for far longer than any test timeout and
+    /// reports (via the probes) when it starts and when task cancellation reaches it — the stand-in
+    /// for a real spawn blocked on a whole worker session.
+    private func registerParkingSubagentHandler(
+        on server: MCPApprovalServer, token: String, started: HandlerProbe, cancelled: HandlerProbe
+    ) async {
+        await server.registerOrchestraSubagent(token: token) { _ in
+            await started.trip()
+            do {
+                try await Task.sleep(for: .seconds(60))
+                return .failed(
+                    sessionID: nil, title: nil, model: nil, message: "handler was never cancelled")
+            } catch {
+                await cancelled.trip()
+                return .denied(message: "spawn cancelled")
+            }
+        }
+    }
+
+    /// A run's teardown unregisters its bearer token; that must CANCEL the token's in-flight
+    /// handler tasks — a `nucleic_subagent` spawn parked inside the server must not keep working
+    /// for a supervisor whose run has ended. (The connection itself stays open: on a shared
+    /// control-container server it carries other sessions' traffic.)
+    @Test func unregisterCancelsThatTokensInFlightHandlerTask() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let started = HandlerProbe()
+        let cancelled = HandlerProbe()
+        await registerParkingSubagentHandler(
+            on: server, token: "orch", started: started, cancelled: cancelled)
+
+        let call = Task {
+            try await self.post(
+                [
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": [
+                        "name": "nucleic_subagent",
+                        "arguments": ["task": "scan", "prompt": "check it"],
+                    ],
+                ], port: port, token: "orch")
+        }
+        #expect(await started.tripped())
+
+        await server.unregister(token: "orch")  // the supervisor's run ended (teardownRun)
+        // Cancellation reaches the parked handler promptly — nowhere near its 60s park.
+        #expect(await cancelled.tripped())
+        // The unwound handler's reply still flushes to the still-open connection.
+        let response = try await call.value
+        #expect(response.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"denied":true,"message":"spawn cancelled"}"#)
+    }
+
+    /// Unregistering one token must not disturb ANOTHER token's in-flight call on the same shared
+    /// server — per-session teardown, not collective punishment.
+    @Test func unregisterLeavesOtherTokensHandlersRunning() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let victimStarted = HandlerProbe()
+        let victimCancelled = HandlerProbe()
+        await registerParkingSubagentHandler(
+            on: server, token: "dying", started: victimStarted, cancelled: victimCancelled)
+        let survivorStarted = HandlerProbe()
+        let survivorCancelled = HandlerProbe()
+        await registerParkingSubagentHandler(
+            on: server, token: "living", started: survivorStarted, cancelled: survivorCancelled)
+
+        let body: JSONValue = [
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": [
+                "name": "nucleic_subagent", "arguments": ["task": "t", "prompt": "p"],
+            ],
+        ]
+        let dyingCall = Task { try await self.post(body, port: port, token: "dying") }
+        let livingCall = Task { try await self.post(body, port: port, token: "living") }
+        #expect(await victimStarted.tripped())
+        #expect(await survivorStarted.tripped())
+
+        await server.unregister(token: "dying")
+        #expect(await victimCancelled.tripped())
+        _ = try await dyingCall.value
+        // The other session's parked call is untouched by its neighbor's teardown.
+        #expect(!(await survivorCancelled.tripped(withinMs: 250)))
+
+        // Cleanup: unwind the survivor so nothing outlives the test.
+        await server.unregister(token: "living")
+        _ = try await livingCall.value
+    }
+
+    /// Connect a raw `AF_UNIX` client to the server's socket. Returns the connected fd (< 0 on
+    /// failure); the caller owns closing it — which is the point: these tests hang up mid-call.
+    private func unixConnect(socketPath: String) -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return -1 }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8)
+        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { raw in
+            raw.withMemoryRebound(to: CChar.self, capacity: capacity) { dst in
+                for (i, b) in pathBytes.enumerated() { dst[i] = CChar(bitPattern: b) }
+                dst[pathBytes.count] = 0
+            }
+        }
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else {
+            close(fd)
+            return -1
+        }
+        return fd
+    }
+
+    /// When the CLIENT vanishes mid-call — a killed supervisor's `claude` process taking its
+    /// connection with it — the dropped connection must cancel the in-flight handler task: the
+    /// response is undeliverable and a parked `nucleic_subagent` spawn must die with its caller.
+    @Test func connectionCloseCancelsInFlightHandlerTask() async throws {
+        let socket = "/tmp/nuc-cxl-\(UUID().uuidString.prefix(8)).sock"
+        let server = MCPApprovalServer()
+        _ = try await server.start(unixSocketPath: socket)
+        defer { Task { await server.stop() } }
+
+        let started = HandlerProbe()
+        let cancelled = HandlerProbe()
+        await registerParkingSubagentHandler(
+            on: server, token: "orch", started: started, cancelled: cancelled)
+
+        // Raw client: send the tools/call, but NEVER read the response — then hang up.
+        let request: JSONValue = [
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": [
+                "name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"],
+            ],
+        ]
+        let bodyData = try request.encodedData()
+        var head = "POST /mcp HTTP/1.1\r\nHost: nucleic\r\nContent-Type: application/json\r\n"
+        head += "Authorization: Bearer orch\r\n"
+        head += "Content-Length: \(bodyData.count)\r\n\r\n"
+        let payload = Data(head.utf8) + bodyData
+
+        let fd = unixConnect(socketPath: socket)
+        #expect(fd >= 0)
+        payload.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var off = 0
+            while off < raw.count {
+                let n = write(fd, base + off, raw.count - off)
+                if n > 0 { off += n } else { break }
+            }
+        }
+        #expect(await started.tripped())  // the call is suspended inside the handler
+
+        close(fd)  // the supervisor died; its connection drops mid-call
+        #expect(await cancelled.tripped())  // …and cancellation reached the parked handler
+    }
+
     /// Concurrent `start(host:)` calls on the SAME shared server (the default once sessions share a
     /// control-container server) must all observe the real bound port — never the half-initialized
     /// `0` that the pre-fix reentrancy race could return, which baked an unreachable `:0` endpoint

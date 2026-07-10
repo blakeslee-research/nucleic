@@ -4973,28 +4973,73 @@ public final class AppStore: ConflictArbiter {
 
     /// Live count of Orchestra workers currently occupying a concurrency slot, and the FIFO queue
     /// of `nucleic_subagent` calls parked waiting for one. Both are `@MainActor`-isolated, so their
-    /// mutations never race. See `defaultOrchestraMaxConcurrentWorkers`.
-    private var orchestraWorkersRunning = 0
-    private var orchestraWorkerWaiters: [CheckedContinuation<Void, Never>] = []
+    /// mutations never race. See `defaultOrchestraMaxConcurrentWorkers`. Internal (not private)
+    /// only so tests can observe the gate.
+    private(set) var orchestraWorkersRunning = 0
+    /// One parked `nucleic_subagent` spawn. Identified so a cancelled supervisor can pull ITS
+    /// waiter back out of the queue — a queued spawn must die with its supervisor, not go on to
+    /// create and run a worker whose result nobody will read.
+    private struct OrchestraWorkerWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Never>
+    }
+    private var orchestraWorkerWaiters: [OrchestraWorkerWaiter] = []
+    /// Test-only visibility into the parked-spawn queue.
+    var orchestraWorkerWaiterCount: Int { orchestraWorkerWaiters.count }
 
     /// Park until a worker slot is free, honoring the configured cap. `<= 0` means unlimited, so it
-    /// returns immediately. Waiters wake in FIFO order as slots are released. Always pair with
-    /// `releaseOrchestraWorkerSlot()` (via `defer`) so a thrown/early-returning spawn frees its slot.
-    private func acquireOrchestraWorkerSlot() async {
+    /// returns immediately. Waiters wake in FIFO order as slots are released. Returns `false` —
+    /// WITHOUT acquiring — when the calling task is cancelled (its supervisor's run ended while the
+    /// spawn was queued); the waiter is removed so it can't be woken into a dead spawn later. On
+    /// `true`, always pair with `releaseOrchestraWorkerSlot()` (via `defer`) so a thrown/early-
+    /// returning spawn frees its slot. Internal (not private) only for tests.
+    func acquireOrchestraWorkerSlot() async -> Bool {
         let limit = defaultOrchestraMaxConcurrentWorkers
         if limit > 0 {
             while orchestraWorkersRunning >= limit {
-                await withCheckedContinuation { orchestraWorkerWaiters.append($0) }
+                if Task.isCancelled { return false }
+                let id = UUID()
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        // Runs synchronously on the main actor before this task suspends, so even a
+                        // cancellation that fired before the append (the handler's hop below queues
+                        // behind this) finds the waiter and resumes it — never a stranded park.
+                        orchestraWorkerWaiters.append(
+                            OrchestraWorkerWaiter(id: id, continuation: continuation))
+                    }
+                } onCancel: {
+                    Task { @MainActor [weak self] in self?.cancelOrchestraWorkerWaiter(id) }
+                }
             }
         }
+        if Task.isCancelled {
+            // The wake-up that got us here may have been release() offering a freed slot; we
+            // can't use it, so pass it along instead of stranding the remaining waiters.
+            wakeNextOrchestraWorkerWaiter()
+            return false
+        }
         orchestraWorkersRunning += 1
+        return true
     }
 
-    private func releaseOrchestraWorkerSlot() {
-        orchestraWorkersRunning -= 1
+    /// Remove + resume a cancelled spawn's waiter; the woken task sees its cancellation at the
+    /// top of the acquire loop and bails out. A waiter already woken by `release()` (and so no
+    /// longer queued) is left alone — the post-loop cancellation check declines the slot instead.
+    private func cancelOrchestraWorkerWaiter(_ id: UUID) {
+        guard let index = orchestraWorkerWaiters.firstIndex(where: { $0.id == id }) else { return }
+        orchestraWorkerWaiters.remove(at: index).continuation.resume()
+    }
+
+    private func wakeNextOrchestraWorkerWaiter() {
         if !orchestraWorkerWaiters.isEmpty {
-            orchestraWorkerWaiters.removeFirst().resume()
+            orchestraWorkerWaiters.removeFirst().continuation.resume()
         }
+    }
+
+    /// Internal (not private) only for tests.
+    func releaseOrchestraWorkerSlot() {
+        orchestraWorkersRunning -= 1
+        wakeNextOrchestraWorkerWaiter()
     }
 
     /// Spawn one Orchestra worker as a first-class Nucleic session and wait for its turn to finish.
@@ -5004,15 +5049,20 @@ public final class AppStore: ConflictArbiter {
     /// Concurrency: the supervisor may issue several `nucleic_subagent` calls in one turn; each runs
     /// here on its own task and blocks on `controller.join()`, so the workers execute in parallel,
     /// bounded by `defaultOrchestraMaxConcurrentWorkers` — excess calls park in `acquireOrchestraWorkerSlot`.
-    private func spawnOrchestraSubagent(
+    func spawnOrchestraSubagent(
         _ request: OrchestraSubagentRequest, parent: Session, project: Project
     ) async -> OrchestraSubagentResult {
         let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else {
             return .denied(message: "Worker prompt is required.")
         }
-        // Bound concurrent workers to the user's cap; parks here until a slot frees.
-        await acquireOrchestraWorkerSlot()
+        // Bound concurrent workers to the user's cap; parks here until a slot frees. A spawn whose
+        // supervisor dies while queued (Stop/kill → its MCP handler task is cancelled) is refused
+        // instead of acquiring: no worker session is ever created for a dead supervisor.
+        guard await acquireOrchestraWorkerSlot() else {
+            return .denied(
+                message: "Worker spawn cancelled: the supervisor's run ended before a slot freed.")
+        }
         defer { releaseOrchestraWorkerSlot() }
         let workerModel = defaultOrchestraWorkerModel ?? parent.model
         let title = Self.orchestraWorkerTitle(for: request.task)
@@ -5027,7 +5077,20 @@ public final class AppStore: ConflictArbiter {
                     sessionID: id, title: title, model: workerModel,
                     message: "Worker session was created but its controller is unavailable.")
             }
-            await controller.join()
+            // If the supervisor's run ends while the worker is mid-turn, interrupt the worker:
+            // its result has nowhere to go, so running on only burns tokens and a concurrency
+            // slot. The worker session itself survives (interrupted, visible in the sidebar) for
+            // the user to inspect or resume.
+            await withTaskCancellationHandler {
+                await controller.join()
+            } onCancel: {
+                Task { await controller.interrupt() }
+            }
+            if Task.isCancelled {
+                return .failed(
+                    sessionID: id, title: title, model: workerModel,
+                    message: "The supervisor's run ended; the worker was interrupted.")
+            }
             let snapshot = await controller.snapshot
             let events = await controller.transcriptSoFar()
             let lastError = events.reversed().compactMap { event -> AgentError? in
