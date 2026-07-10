@@ -4769,7 +4769,18 @@ public final class AppStore: ConflictArbiter {
         autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
-        let resolvedModel = model ?? defaultModel
+        // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
+        // model rather than the composer's pick (its workers run the worker model — see
+        // `spawnOrchestraSubagent`). Both are fixed here, at creation, which is why Orchestra is a
+        // start-of-chat-only mode: the supervisor model can't be applied to a chat already under
+        // way on a different model. Gated to Control projects, where Orchestra actually runs
+        // (`orchestraActive`); the supervisor default falls back to the ordinary model if unset.
+        let resolvedModel: String
+        if OrchestrationMode.isOrchestra(effort ?? defaultEffort), project.isNucleicControlled {
+            resolvedModel = defaultSupervisorModel ?? model ?? defaultModel
+        } else {
+            resolvedModel = model ?? defaultModel
+        }
         // The chosen model drives the backend (the picker doubles as the backend selector);
         // an unrecognized SKU falls back to the project default, then Claude.
         let backendID = BackendID.forModel(resolvedModel) ?? project.defaultBackend ?? .claudeCode
