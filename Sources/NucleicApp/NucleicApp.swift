@@ -123,6 +123,7 @@ struct NucleicApp: App {
             store.chatDockBounceHook = { DockBounce.shared.setPending($0) }
             store.defaultModel = ModelCatalog.storedDefaultModel
             store.defaultEffort = ModelCatalog.storedDefaultEffort
+            store.defaultSupervisorModel = ModelCatalog.storedDefaultSupervisorModel
             store.defaultOrchestraWorkerModel = ModelCatalog.storedDefaultOrchestraWorkerModel
             store.defaultAuto = ModelCatalog.storedDefaultAuto
             store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
