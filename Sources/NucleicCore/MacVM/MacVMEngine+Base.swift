@@ -305,8 +305,17 @@ extension MacVMEngine {
 
     static func makeGraphics() -> VZMacGraphicsDeviceConfiguration {
         let g = VZMacGraphicsDeviceConfiguration()
+        // A 3840×2400 panel at ~220 PPI (real-Retina density) so the guest renders "looks like
+        // 1920×1200" @ 2×, matching a live Retina Mac rather than the coarse 1× a low-PPI panel
+        // forces. The *logical* desktop stays 1920×1200 pts — the same workspace the 1×/80-PPI
+        // panel gave — so window layouts are unaffected. Deliberately not a smaller panel at high
+        // PPI: that would keep 2× but halve the logical desktop to 960×600, too small for the main
+        // window's minimum, reintroducing the squeezed/overlapping layout. The host-side
+        // computer-use surface is decoupled from this (its VZVirtualMachineView is a fixed
+        // 1920×1200-pt view whose captures normalize to `MacVMComputerSurface.fbWidth/Height`), so
+        // agent screenshots and click mapping stay 1:1 at 1920×1200 regardless of this density.
         g.displays = [
-            VZMacGraphicsDisplayConfiguration(widthInPixels: 1920, heightInPixels: 1200, pixelsPerInch: 80)
+            VZMacGraphicsDisplayConfiguration(widthInPixels: 3840, heightInPixels: 2400, pixelsPerInch: 220)
         ]
         return g
     }

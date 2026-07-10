@@ -1971,6 +1971,7 @@ private struct AgentsSettingsTab: View {
 
     @AppStorage(ModelCatalog.defaultModelKey) private var defaultModel = ModelCatalog.fallbackModel
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
+    @AppStorage(ModelCatalog.defaultSupervisorModelKey) private var defaultSupervisorModel = ModelCatalog.fallbackSupervisorModel
     @AppStorage(ModelCatalog.defaultOrchestraWorkerModelKey) private var defaultOrchestraWorkerModel = ModelCatalog.fallbackOrchestraWorkerModel
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
@@ -1994,15 +1995,25 @@ private struct AgentsSettingsTab: View {
                 Picker("Default \(ModelCatalog.effortNoun(for: defaultModel).lowercased())", selection: $defaultEffort) {
                     ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
                 }
-                Picker("Orchestra worker model", selection: $defaultOrchestraWorkerModel) {
+                Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
+                Toggle("Autoship new chats", isOn: $defaultAutoShip)
+            }
+
+            Section("Orchestra") {
+                Picker("Supervisor model", selection: $defaultSupervisorModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
                         (Text(ModelCatalog.displayName(sku))
                             + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
                         ).tag(sku)
                     }
                 }
-                Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
-                Toggle("Autoship new chats", isOn: $defaultAutoShip)
+                Picker("Worker model", selection: $defaultOrchestraWorkerModel) {
+                    ForEach(ModelCatalog.models, id: \.self) { sku in
+                        (Text(ModelCatalog.displayName(sku))
+                            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
+                        ).tag(sku)
+                    }
+                }
             }
 
             Section("Backend") {
@@ -2044,6 +2055,7 @@ private struct AgentsSettingsTab: View {
             pushDefaults()
         }
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }
+        .onChange(of: defaultSupervisorModel) { _, _ in pushDefaults() }
         .onChange(of: defaultOrchestraWorkerModel) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
         .onChange(of: defaultAutoShip) { _, _ in
@@ -2055,6 +2067,7 @@ private struct AgentsSettingsTab: View {
     private func pushDefaults() {
         store.defaultModel = defaultModel
         store.defaultEffort = defaultEffort
+        store.defaultSupervisorModel = defaultSupervisorModel
         store.defaultOrchestraWorkerModel = defaultOrchestraWorkerModel
         store.defaultAuto = defaultAuto
         store.defaultAutoShip = defaultAutoShip

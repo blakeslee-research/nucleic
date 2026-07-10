@@ -133,6 +133,12 @@ enum ModelCatalog {
         "Orchestra is on for this chat and can't be turned off — start a new chat to use a "
         + "different effort level."
 
+    /// Tooltip shown on the Orchestra row for a chat that isn't already in Orchestra: the mode is
+    /// fixed when a chat is created (that's when the supervisor model is chosen), so it can't be
+    /// switched on partway through — you pick it in the new-chat composer instead.
+    static let orchestraStartOnlyHelp =
+        "Orchestra can only be turned on when you start a chat — pick it in the new-chat composer."
+
     /// Why Orchestra may be unavailable: it's a Nucleic Control capability (the hardened,
     /// sandboxed path), so it's only offered for projects under Nucleic Control. Shown as the
     /// grayed annotation on the disabled menu item and as its tooltip.
@@ -181,8 +187,9 @@ enum ModelCatalog {
         return version.isEmpty ? "\(familyName)\(suffix)" : "\(familyName) \(version)\(suffix)"
     }
 
-    static let fallbackModel = "claude-fable-5"
+    static let fallbackModel = "claude-opus-4-8[1m]"
     static let fallbackEffort = "high"
+    static let fallbackSupervisorModel = "claude-fable-5"
     static let fallbackOrchestraWorkerModel = "claude-sonnet-5"
 
     /// Per-provider default model + effort, **highest priority first**, used to pick a new-chat
@@ -191,7 +198,7 @@ enum ModelCatalog {
     /// "auto" (its only reasoning mode). Consulted by `resolvedDefault` when the stored default's
     /// backend isn't connected — so the default is never a model on a provider the user lacks.
     static let providerDefaults: [(backend: BackendID, model: String, effort: String)] = [
-        (.claudeCode, "claude-fable-5", "high"),
+        (.claudeCode, "claude-opus-4-8[1m]", "high"),
         (.codex, "gpt-5.5", "medium"),
         (.grok, "grok-build", "auto"),
     ]
@@ -240,6 +247,7 @@ enum ModelCatalog {
 
     static let defaultModelKey = "nucleic.defaultModel"
     static let defaultEffortKey = "nucleic.defaultEffort"
+    static let defaultSupervisorModelKey = "nucleic.defaultSupervisorModel"
     static let defaultOrchestraWorkerModelKey = "nucleic.defaultOrchestraWorkerModel"
     static let defaultAutoKey = "nucleic.defaultAuto"
     static let defaultAutoShipKey = "nucleic.defaultAutoShip"
@@ -249,6 +257,9 @@ enum ModelCatalog {
     }
     static var storedDefaultEffort: String {
         UserDefaults.standard.string(forKey: defaultEffortKey) ?? fallbackEffort
+    }
+    static var storedDefaultSupervisorModel: String {
+        UserDefaults.standard.string(forKey: defaultSupervisorModelKey) ?? fallbackSupervisorModel
     }
     static var storedDefaultOrchestraWorkerModel: String {
         UserDefaults.standard.string(forKey: defaultOrchestraWorkerModelKey) ?? fallbackOrchestraWorkerModel

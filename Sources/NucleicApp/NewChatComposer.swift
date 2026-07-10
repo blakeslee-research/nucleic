@@ -82,8 +82,7 @@ struct NewChatComposer: View {
                 HStack {
                     Text("New chat").font(.headline)
                     Spacer()
-                    Text("\(startHint) to start & open · \(backgroundHint) in background")
-                        .font(.caption2).foregroundStyle(.tertiary)
+                    ephemeralToggle
                     Button("Cancel", role: .cancel) { dismiss() }
                         .keyboardShortcut(.cancelAction)
                         .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
@@ -97,23 +96,29 @@ struct NewChatComposer: View {
         }
     }
 
+    /// Chat-mode toggle: flip the composer between a project chat and an ephemeral,
+    /// out-of-project (Scratch) chat. In chat mode the project/branch/worktree/ship/attach
+    /// affordances below are hidden and the chat opens in its own popup window.
+    private var ephemeralToggle: some View {
+        Toggle(isOn: $ephemeralMode) {
+            Label("Ephemeral", systemImage: "bolt")
+        }
+        .toggleStyle(.button)
+        .tint(ephemeralMode ? composerPalette.accent : nil)
+        .fixedSize()
+        .help(ephemeralMode
+            ? "Chat mode: starts a throwaway, out-of-project chat in a scratch workspace (its own window). Click to return to a project chat."
+            : "Start a throwaway, out-of-project chat in a scratch workspace instead of a project.")
+    }
+
     /// The composer proper — the project/branch row, the text field with its send button,
     /// and the mode/model/effort row. Identical in both presentations.
     private var composerCore: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                // Chat-mode toggle: flip the composer between a project chat and an ephemeral,
-                // out-of-project (Scratch) chat. In chat mode the project/branch/worktree/ship/attach
-                // affordances below are hidden and the chat opens in its own popup window.
-                Toggle(isOn: $ephemeralMode) {
-                    Label("Ephemeral", systemImage: "bolt")
-                }
-                .toggleStyle(.button)
-                .tint(ephemeralMode ? composerPalette.accent : nil)
-                .fixedSize()
-                .help(ephemeralMode
-                    ? "Chat mode: starts a throwaway, out-of-project chat in a scratch workspace (its own window). Click to return to a project chat."
-                    : "Start a throwaway, out-of-project chat in a scratch workspace instead of a project.")
+                // In the floating presentation the Ephemeral toggle lives in the header next to
+                // Cancel; inline (non-floating) it leads this controls row.
+                if !floating { ephemeralToggle }
                 if !ephemeralMode {
                     Menu {
                         // One picker across the mesh (mesh session sync): local and peer-Mac
@@ -251,18 +256,6 @@ struct NewChatComposer: View {
         }
     }
 
-    /// The keystroke that starts the chat and follows into it, mirrored in the floating header hint.
-    private var startHint: String {
-        switch submitMode {
-        case .returnSends: "↵"
-        case .modifierSends: "⌘↵"
-        }
-    }
-
-    /// The keystroke that starts the chat but stays put (fires it off in the background). Always
-    /// the ⌘⇧Return variant regardless of submit mode.
-    private var backgroundHint: String { "⌘⇧↵" }
-
     private func loadBranches() async {
         guard let project = selectedProject else { branches = []; return }
         branches = await store.branches(in: project)
@@ -301,7 +294,16 @@ struct NewChatComposer: View {
 
     // Effective concrete values for the chat about to be started: the user's
     // override, or the app default (never shows "Default").
-    private var effectiveModel: String { modelOverride ?? store.defaultModel ?? ModelCatalog.fallbackModel }
+    private var effectiveModel: String {
+        // In Orchestra the parent chat is the supervisor, so it runs the configured supervisor
+        // model rather than the composer's pick (workers run the worker model). Kept in step with
+        // the parent-model resolution in `AppStore.createSession`. Uses `orchestraSelected`, not
+        // `isOrchestra`, to avoid recursing through this property.
+        if orchestraSelected {
+            return store.defaultSupervisorModel ?? ModelCatalog.fallbackSupervisorModel
+        }
+        return modelOverride ?? store.defaultModel ?? ModelCatalog.fallbackModel
+    }
     // Clamp to what the chosen model supports, so a stored "max" can't survive onto a Codex model.
     private var effectiveEffort: String {
         let raw = ModelCatalog.clampedEffort(
@@ -351,11 +353,24 @@ struct NewChatComposer: View {
         }
         .menuStyle(.button)
         .fixedSize()
-        .help("Model for the new chat")
+        // Orchestra fixes the parent to the supervisor model, so the pick is inert then — disable
+        // it and say why, rather than letting a change silently do nothing.
+        .disabled(orchestraSelected)
+        .help(orchestraSelected
+            ? "Orchestra runs the supervisor model set in Settings › Agents."
+            : "Model for the new chat")
     }
 
     /// Whether the chat about to start runs in orchestra (orchestration) mode.
     private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
+
+    /// Whether Orchestra is the selected mode, computed *without* going through `effectiveModel`
+    /// (which swaps in the supervisor model for Orchestra) so the two don't recurse. Orchestra is
+    /// control-gated, so off-control it's never active — mirrors `effectiveEffort`'s demotion.
+    private var orchestraSelected: Bool {
+        isControlProject
+            && ModelCatalog.isOrchestra(effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort)
+    }
 
     /// Whether the selected project is under Nucleic Control — the gate for Orchestra and the
     /// cue for the composer's lavender accent. Resolved from the summary so a Control project
@@ -622,15 +637,12 @@ struct NewChatComposerSheet: View {
             draft: $draft, floating: true,
             background: store.newChatComposerStartsInBackground,
             initialEphemeral: store.newChatComposerStartsEphemeral)
-            // The panel keeps its own rounded card chrome; the sheet's own background is
-            // cleared below so the window shows through the empty space around it.
+            // The panel keeps its own rounded card chrome; the sheet shrink-wraps it into a
+            // compact popover bar (it is not meant to fill the window).
             .background(.regularMaterial, in: .rect(cornerRadius: 16))
-            // Fill the window so a click in the empty space around the panel lands on the dismiss
-            // backdrop below — the click-outside-to-close feel of a popover, which a plain modal
-            // sheet doesn't offer. The panel's own material intercepts its clicks, so only the
-            // surrounding space dismisses. Center it (no top padding) — an added top inset renders
-            // as a blank "forehead" band above the header once the sheet dims the window behind it.
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // A click in the empty space around the panel dismisses it — the click-outside-to-close
+            // feel of a popover. The panel's own material intercepts its clicks, so only the
+            // surrounding space dismisses.
             .background {
                 Rectangle().fill(.black.opacity(0.001))
                     .contentShape(Rectangle())

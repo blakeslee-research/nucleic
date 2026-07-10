@@ -884,7 +884,10 @@ public actor MCPApprovalServer {
                     + "VM holds); `kill` powers it off AND deletes its disk clone (the next command "
                     + "boots a fresh one — you lose any state you built up inside it). These ops act only "
                     + "on your own disposable VM, so they need NO approval. Returns {ok, state, message}. "
-                    + "You don't need to stop the VM at session end — it's torn down for you."),
+                    + "Concurrent VMs are hard-capped across ALL agents, so free your slot the moment "
+                    + "you're done: `suspend` if you'll need it again soon, `stop` if you're done for a "
+                    + "while — don't leave a VM running idle and blocking other agents. It's also torn "
+                    + "down for you at session end."),
             "inputSchema": .object([
                 "type": .string("object"),
                 "properties": .object([
