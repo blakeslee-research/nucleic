@@ -455,7 +455,16 @@ public actor GitWorktreeManager: WorktreeManaging {
             try await git.checked(["add", "-A"], in: worktree.path)
             let staged = try await git.run(["diff", "--cached", "--quiet"], in: worktree.path)
             if staged.status != 0 {  // 1 ⇒ there are staged changes to commit
-                try await git.checked(["commit", "-m", message], in: worktree.path)
+                // Sign the auto-commit with the configured Managed Git key — always for a
+                // Nucleic-managed key (Nucleic's own git identity), or a user `.ssh` key when they
+                // opted in. Without this env the `git commit` falls back to the host's ambient
+                // gitconfig, signing with the user's *personal* key (or not at all) rather than the
+                // Managed Git key — the same gap `integrate`/`promote` close. Empty flags + env when
+                // signing isn't in effect, so the commit runs exactly as before.
+                let (signFlags, signEnv, signCleanup) = GitHubCredentialProvisioner.commitSigning()
+                defer { signCleanup() }
+                try await git.checked(
+                    signFlags + ["commit", "-m", message], in: worktree.path, env: signEnv)
                 await onCommit?()
             }
         case .manual:

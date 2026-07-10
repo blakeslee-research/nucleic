@@ -293,6 +293,22 @@ struct GitHubCredentialsTests {
         #expect(FileManager.default.fileExists(atPath: hostKey))
     }
 
+    @Test func managedModeSignsInSandboxRegardlessOfFlag() throws {
+        // In the sandbox provisioner too, a managed key signs whether or not the "Sign commits" flag
+        // is on — Nucleic Control's container git ops sign with the managed key uniformly.
+        let home = tempHome()
+        let env = GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey, signCommits: false),
+            hostHomeDir: home, containerHomeDir: home)
+        let count = try #require(env["GIT_CONFIG_COUNT"].flatMap { Int($0) })
+        var cfg: [String: String] = [:]
+        for i in 0..<count {
+            cfg[try #require(env["GIT_CONFIG_KEY_\(i)"])] = try #require(env["GIT_CONFIG_VALUE_\(i)"])
+        }
+        #expect(cfg["gpg.format"] == "ssh")
+        #expect(cfg["commit.gpgsign"] == "true")
+    }
+
     @Test func managedModeWithoutKeyIsInactive() {
         let home = tempHome()
         let cfg = GitHubCredentialConfig(mode: .managed, sshPrivateKey: nil)
@@ -396,17 +412,31 @@ struct GitHubCredentialsTests {
     // MARK: - Host-side commit signing (promote / integration commits)
 
     @Test func commitSigningOffReturnsNothing() {
-        // signCommits off, or a non-SSH mode, ⇒ no signing flags so the commit runs as before.
+        // A user `.ssh` key with signing off ⇒ no signing flags, so the commit runs as before.
         let (flags, env, cleanup) = GitHubCredentialProvisioner.commitSigning(
-            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey, signCommits: false))
+            GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey, signCommits: false))
         #expect(flags.isEmpty)
         #expect(env.isEmpty)
         cleanup()  // no-op; must not crash
 
+        // Token mode has no signing key, so even with the flag on it signs nothing.
         let (tokenFlags, _, tokenCleanup) = GitHubCredentialProvisioner.commitSigning(
             GitHubCredentialConfig(mode: .token, token: "t", signCommits: true))
-        #expect(tokenFlags.isEmpty)  // token mode has no signing key
+        #expect(tokenFlags.isEmpty)
         tokenCleanup()
+    }
+
+    @Test func commitSigningManagedKeySignsRegardlessOfFlag() throws {
+        // A Nucleic-managed key is Nucleic's own git identity: it signs the commits Nucleic creates
+        // whether or not the user turned on "Sign commits with this SSH key" — the flag governs only
+        // a user-supplied `.ssh` key. So `signCommits: false` must still yield the SSH signing flags.
+        let (flags, _, cleanup) = GitHubCredentialProvisioner.commitSigning(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey, signCommits: false))
+        defer { cleanup() }
+        #expect(flags.contains("gpg.format=ssh"))
+        #expect(flags.contains("commit.gpgsign=true"))
+        #expect(flags.contains("gpg.ssh.program=/usr/bin/ssh-keygen"))
+        #expect(flags.contains { $0.hasPrefix("user.signingkey=") })
     }
 
     @Test func commitSigningWritesKeyAndReturnsSSHSigningFlags() throws {
