@@ -56,6 +56,13 @@ final class PanelLayoutStore {
         PanelSlot.allCases.first { working.instances(in: $0).contains { $0.id == instanceID } }
     }
 
+    /// Whether a VM Monitor panel is placed in any slot right now.
+    var hasVMMonitor: Bool {
+        PanelSlot.allCases.contains {
+            working.instances(in: $0).contains { $0.kind == .vmMonitor }
+        }
+    }
+
     /// True when the working arrangement matches a saved layout's panel placement
     /// (sizes ignored) — used to show a checkmark in the layouts menu.
     func matchesWorking(_ layout: PanelLayout) -> Bool {
@@ -111,10 +118,8 @@ final class PanelLayoutStore {
     /// is (it re-roots onto the newly open chat's VM on its own); otherwise a fresh one is docked in the
     /// right column, where a display reads best.
     func revealVMMonitor() {
-        let hasMonitor = PanelSlot.allCases.contains {
-            working.instances(in: $0).contains { $0.kind == .vmMonitor }
-        }
-        guard !hasMonitor else { return }
+        vmMonitorDismissed = false
+        guard !hasVMMonitor else { return }
         add(.vmMonitor, to: .right)
     }
 
@@ -123,29 +128,44 @@ final class PanelLayoutStore {
     /// docked by hand. `nil` when no auto-opened monitor is live.
     private var autoVMMonitorID: UUID?
 
+    /// The user closed a VM Monitor by hand while the auto-open setting was on. Without this the
+    /// 2-second driver in `RootView.watchAutoVMMonitor` would re-dock the panel on its very next tick,
+    /// making the close button look broken. Cleared once the driver retracts on its own (the VM stopped,
+    /// or the setting was turned off), when the open chat changes, or on an explicit reveal.
+    private var vmMonitorDismissed = false
+
     /// Ensure a VM Monitor is visible in the right column for the auto-open-monitors setting. If any
     /// monitor is already placed — auto-opened earlier or added by the user — nothing changes (it
     /// re-roots onto the open chat's VM on its own). Otherwise a fresh one is docked in the right column
-    /// and remembered as auto-opened.
+    /// and remembered as auto-opened. A hand-closed monitor stays closed (see ``vmMonitorDismissed``).
     func autoRevealVMMonitor() {
-        let hasMonitor = PanelSlot.allCases.contains {
-            working.instances(in: $0).contains { $0.kind == .vmMonitor }
-        }
-        guard !hasMonitor else { return }
+        guard !vmMonitorDismissed, !hasVMMonitor else { return }
         let instance = PanelInstance(kind: .vmMonitor)
         modify(.right) { $0.append(instance) }
         autoVMMonitorID = instance.id
     }
 
     /// Retract the monitor this store auto-opened (see ``autoRevealVMMonitor()``). A monitor the user
-    /// placed or moved is left untouched — only the tracked auto-opened instance is removed.
+    /// placed or moved is left untouched — only the tracked auto-opened instance is removed. Reaching
+    /// here means the auto-open condition is false, so any manual dismissal has served its purpose.
     func autoCloseVMMonitor() {
+        vmMonitorDismissed = false
         guard let id = autoVMMonitorID else { return }
         remove(id)
-        autoVMMonitorID = nil
     }
 
+    /// Forget a manual VM Monitor close so the next chat gets the auto-opened monitor it's due.
+    func resetVMMonitorDismissal() { vmMonitorDismissed = false }
+
     func remove(_ instanceID: UUID) {
+        // Closing a monitor by hand suppresses the auto-open driver until the condition that opened it
+        // goes away — otherwise the panel reappears within two seconds.
+        if PanelSlot.allCases.contains(where: {
+            working.instances(in: $0).contains { $0.id == instanceID && $0.kind == .vmMonitor }
+        }) {
+            vmMonitorDismissed = true
+        }
+        if autoVMMonitorID == instanceID { autoVMMonitorID = nil }
         for slot in PanelSlot.allCases {
             modify(slot) { $0.removeAll { $0.id == instanceID } }
         }

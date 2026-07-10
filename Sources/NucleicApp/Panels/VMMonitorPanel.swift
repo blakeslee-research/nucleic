@@ -14,6 +14,10 @@ import NucleicCore
 /// it shows a status placeholder rather than a stale image.
 struct VMMonitorPanel: View {
     let session: Session?
+    /// True for the copy hosted inside ``VMMonitorPiPController``'s floating window. The docked copy
+    /// (false) idles its capture loop whenever that floating one is up, so the same guest is never
+    /// captured twice.
+    var isPictureInPicture = false
     @Environment(AppStore.self) private var store
 
     @State private var frame: NSImage?
@@ -33,6 +37,7 @@ struct VMMonitorPanel: View {
         case booting       // VM is up but has no IP / hasn't produced a frame yet
         case noSignal      // VM is running but capture came back empty (unprovisioned guest / VZ bug)
         case live          // showing a frame
+        case handedToPiP   // the floating PiP is showing this guest; this docked copy stopped capturing
     }
 
     /// The VM name(s) to track: the open chat's per-session guests — both the macOS (`nucleic-mac-<short>…`)
@@ -132,6 +137,15 @@ struct VMMonitorPanel: View {
             return
         }
         while !Task.isCancelled {
+            // The floating PiP is showing this same guest, and the two capture over the identical (and
+            // not-free) screenshot path. Drop the frame and stand down until it retracts.
+            if !isPictureInPicture, VMMonitorPiPState.shared.isVisible {
+                frame = nil
+                workingInBackground = false
+                status = .handedToPiP
+                try? await Task.sleep(for: .milliseconds(500))
+                continue
+            }
             let running = await store.runningMacVMs()
             // Match whichever of the session's guests (macOS or Linux) is actually up, and capture it
             // by its real name — the two never run at once for one session.
@@ -169,6 +183,7 @@ struct VMMonitorPanel: View {
         case .idle, .notRunning, .noSignal: "power"
         case .booting: "hourglass"
         case .live: "display"
+        case .handedToPiP: "pip"
         }
     }
 
@@ -180,6 +195,8 @@ struct VMMonitorPanel: View {
             "The VM is starting up…"
         case .live:
             ""
+        case .handedToPiP:
+            "This VM is showing in the floating Picture in Picture window."
         }
     }
 }
