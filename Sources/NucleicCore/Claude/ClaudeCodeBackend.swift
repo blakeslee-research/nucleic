@@ -1466,7 +1466,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 "mkdir -p \(guestMountRoot); mountpoint -q \(guestMountRoot) 2>/dev/null || "
                 + "mount -t virtiofs nucleicshare \(guestMountRoot) 2>/dev/null || true; "
             let wrapped = mountPrep
-                + "cd \(guestWorkdir) 2>/dev/null || cd \(guestMountRoot) 2>/dev/null || true; "
+                + MacVMSpec.workdirPrefix([guestWorkdir, sharePath, guestMountRoot])
                 + call.command
             let result = try await manager.run(name: name, command: wrapped, workdir: nil)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
