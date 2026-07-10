@@ -112,6 +112,24 @@ private struct LockLineRow: View {
     }
 }
 
+/// The tail line under a capped output body (see `TranscriptRow.cappedOutput`): says how
+/// much of a huge result was elided from *rendering*, so the cut is honest rather than a
+/// silent truncation. The full text remains on the transcript item (and in the session log).
+struct TruncatedOutputNote: View {
+    /// UTF-8 bytes of output not rendered.
+    let elided: Int
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: "ellipsis.circle")
+                .font(.caption2)
+            Text("Long output — showing the first \(TranscriptRow.outputDisplayCap.formatted()) characters (\(Int64(elided).formatted(.byteCount(style: .file))) more not rendered)")
+                .font(.caption2)
+        }
+        .foregroundStyle(.tertiary)
+    }
+}
+
 /// One transcript item rendered. Collapses tool calls/results to a compact line;
 /// assistant text reads as prose; thinking shows muted/italic (UX_MACOS "Session detail").
 struct TranscriptRow: View, Equatable {
@@ -393,6 +411,47 @@ struct TranscriptRow: View, Equatable {
         }
         let canonical = value.canonicalString()
         return canonical == "null" ? "" : canonical
+    }
+
+    /// Whether `resultText(value)` would be non-empty, WITHOUT materializing it. `resultText`
+    /// allocates the full joined string (or runs a whole JSONEncoder pass for structured
+    /// content) — a real cost for a multi-megabyte tool result. Collapsed rows only need
+    /// existence (does the chevron show? is the row expandable?), and every row in an
+    /// expanded group/subagent stream evaluates that on every render, so this must stay O(1)
+    /// in the result's size. Answers exactly like `resultText(...).isEmpty` for any value
+    /// decodable from the wire — the rows use it to promise output that `resultText` then
+    /// delivers. (Sole divergence: a hand-built NaN/Infinity number, whose encode failure
+    /// `canonicalString()` collapses to "null"; JSON can't carry one, and the expanded
+    /// branches re-check `resultText` anyway, so a false promise degrades to an empty body.)
+    static func resultHasText(_ value: JSONValue) -> Bool {
+        if let string = value.stringValue { return !string.isEmpty }
+        if let array = value.arrayValue {
+            let texts = array.compactMap { $0["text"]?.stringValue }
+            // joined("\n") is empty only for a single empty text; ≥2 parts always
+            // contain at least the separator. No texts falls through to canonical
+            // JSON, which for an array ("[…]") is never "null" — so non-empty.
+            if !texts.isEmpty { return texts.count > 1 || !texts[0].isEmpty }
+        }
+        // Everything else prints as canonical JSON: only `null` canonicalizes to "null"
+        // (a bare string was already handled above), which `resultText` maps to "".
+        return !value.isNull
+    }
+
+    /// The most characters of a tool result / subagent report a card lays out when revealed.
+    /// The transcript's VStack is deliberately eager (see SessionDetailView), so a revealed
+    /// `Text` of a multi-megabyte result is laid out synchronously on the main thread — at
+    /// that size, a freeze. 100k characters keeps every ordinary output intact (the full
+    /// text is still on the item; only the rendering is capped).
+    static let outputDisplayCap = 100_000
+
+    /// `text` bounded to `outputDisplayCap` characters for rendering, plus how many were
+    /// elided (0 when it fit — the common case, which returns the original string untouched).
+    /// The size probe uses `utf8.count` (O(1) on native strings) so an un-capped result
+    /// costs nothing; only an actually-huge string pays the bounded prefix copy.
+    static func cappedOutput(_ text: String) -> (text: String, elided: Int) {
+        guard text.utf8.count > outputDisplayCap else { return (text, 0) }
+        let shown = String(text.prefix(outputDisplayCap))
+        return (shown, text.utf8.count - shown.utf8.count)
     }
 
     @ViewBuilder
@@ -944,9 +1003,20 @@ private struct ToolCallRow: View {
             .first.map(HeuristicSummary.terminated)
     }
 
+    /// Whether there's output worth revealing (a non-empty result, or any error) — the
+    /// row's expandability, and the chevron's visibility. Deliberately does NOT build the
+    /// output string: this runs for every row on every render (including the hundreds of
+    /// collapsed rows a group expansion reveals), so it must stay O(1) in the result's
+    /// size — `outputText` is only materialized once this row itself is expanded.
+    private var hasOutput: Bool {
+        guard let result else { return false }
+        return result.isError || TranscriptRow.resultHasText(result.content)
+    }
+
     /// The output text to reveal, or `nil` when there's nothing worth showing
     /// (no result yet, or an empty non-error result) — in which case the row
-    /// isn't expandable and shows no disclosure chevron.
+    /// isn't expandable and shows no disclosure chevron. Materializes the full
+    /// result string; only call on the expanded path (`hasOutput` gates cheaply).
     private var outputText: String? {
         guard let result else { return nil }
         let text = TranscriptRow.resultText(result.content)
@@ -962,13 +1032,13 @@ private struct ToolCallRow: View {
     }
 
     var body: some View {
-        let output = outputText
+        let expandable = hasOutput
         let locks = lockLines
         let content = VStack(alignment: .leading, spacing: 0) {
-            header(hasOutput: output != nil)
+            header(hasOutput: expandable)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    guard output != nil else { return }
+                    guard expandable else { return }
                     withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
                 }
             if !locks.isEmpty {
@@ -980,7 +1050,8 @@ private struct ToolCallRow: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 6)
             }
-            if expanded, let output {
+            // The full result string is built only here, for the one row actually opened.
+            if expanded, let output = outputText {
                 Divider().overlay(palette.accent.opacity(0.14))
                 resultBody(output)
             }
@@ -1062,20 +1133,27 @@ private struct ToolCallRow: View {
     @ViewBuilder
     private func resultBody(_ output: String) -> some View {
         let isError = result?.isError == true
+        // A huge output is laid out bounded (`outputDisplayCap`) — the eager transcript
+        // stack lays this Text out synchronously, so an uncapped multi-MB result freezes
+        // the app. The Markdown sniff also runs on the capped text, not the whole string.
+        let (shown, elided) = TranscriptRow.cappedOutput(output)
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
                 .font(.caption2)
                 .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.tertiary))
                 .frame(width: 15)
-            if !isError, output.contains("```") {
-                // Tool output that comes back as Markdown (fenced code blocks, tables)
-                // renders formatted rather than as one flat monospaced blob.
-                MarkdownText(markdown: output, bodySize: 12)
-            } else {
-                Text(output)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
-                    .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 6) {
+                if !isError, shown.contains("```") {
+                    // Tool output that comes back as Markdown (fenced code blocks, tables)
+                    // renders formatted rather than as one flat monospaced blob.
+                    MarkdownText(markdown: shown, bodySize: 12)
+                } else {
+                    Text(shown)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+                        .textSelection(.enabled)
+                }
+                if elided > 0 { TruncatedOutputNote(elided: elided) }
             }
             Spacer(minLength: 0)
         }
@@ -1194,6 +1272,15 @@ private struct ToolGroupRow: View {
     let calls: [(call: ToolCall, result: ToolResult?, finished: Bool)]
     @State private var blockExpanded = false
 
+    /// Expanded per-call rows reveal in bounded batches, exactly like
+    /// `SubagentActivityStream.stepBatch`: the transcript lays out eagerly, and
+    /// `coalesceToolRuns` puts no upper bound on a run's length — a subagent's long tool
+    /// loop arrives here as ONE group (bypassing the stream's per-child batching), and a
+    /// single tap that laid out hundreds of rows at once stalled the main thread and froze
+    /// the app. First `rowBatch` on expand, then `rowBatch` more per tap.
+    private static let rowBatch = 40
+    @State private var shownRows = Self.rowBatch
+
     /// Which families the AI rewrites — mirrors the store's scope so the view knows which
     /// lines are summarized (and thus shown as a loading placeholder until their AI line
     /// lands) versus a plain deterministic merge shown straight away.
@@ -1264,11 +1351,13 @@ private struct ToolGroupRow: View {
         }
     }
 
-    /// Lines actually shown: all of them when expanded, else capped to the collapsed
-    /// limit, with the remainder reached via "See more".
+    /// Lines actually shown: capped to the collapsed limit either way. Collapsed, the
+    /// remainder is reached via "See more" (which expands the block); expanded, the
+    /// per-call rows below carry the full detail — so a giant run's headline never lays
+    /// out hundreds of summary lines on top of its (batched) call rows.
     private var displayedLines: [SummaryLine] {
         let lines = bodyLines
-        guard !blockExpanded, lines.count > Self.collapsedLineLimit else { return lines }
+        guard lines.count > Self.collapsedLineLimit else { return lines }
         return Array(lines.prefix(Self.collapsedLineLimit))
     }
 
@@ -1282,10 +1371,15 @@ private struct ToolGroupRow: View {
                     withAnimation(.easeInOut(duration: 0.15)) { blockExpanded.toggle() }
                 }
             if blockExpanded {
-                ForEach(Array(calls.enumerated()), id: \.element.call.toolCallID) { _, entry in
+                let visible = min(shownRows, calls.count)
+                ForEach(Array(calls.prefix(visible).enumerated()), id: \.element.call.toolCallID) { _, entry in
                     Divider().overlay(palette.accent.opacity(0.14))
                     ToolCallRow(call: entry.call, result: entry.result,
                                 finished: entry.finished, worktreeRoot: worktreeRoot, inGroup: true)
+                }
+                if visible < calls.count {
+                    Divider().overlay(palette.accent.opacity(0.14))
+                    revealMoreRows(remaining: calls.count - visible)
                 }
                 // A footer collapse control so a long, scrolled-through block can be folded
                 // back without hunting for the header at the top.
@@ -1436,6 +1530,28 @@ private struct ToolGroupRow: View {
         }
         .buttonStyle(.plain)
         .padding(.leading, 25)  // align with the text column, past the icon gutter
+    }
+
+    /// The "Show N more calls" reveal at the tail of a truncated expanded block — each tap
+    /// lays out one more bounded batch (mirrors `SubagentActivityStream.revealMore`), keeping
+    /// every call reachable without a single unbounded render.
+    private func revealMoreRows(remaining: Int) -> some View {
+        let next = min(Self.rowBatch, remaining)
+        return Button {
+            withAnimation(.easeInOut(duration: 0.15)) { shownRows += Self.rowBatch }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.down")
+                Text("Show \(next) more call\(next == 1 ? "" : "s")")
+                Text("· \(remaining) remaining").foregroundStyle(.secondary)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(palette.accent)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// A merged headline as styled text. For a file-family line (Read/Edited/Wrote …) the
@@ -1600,10 +1716,20 @@ private enum Subagent {
     }
 
     /// The subagent's returned report, or nil while it's still working / reported nothing.
+    /// Materializes the full report string — gate on `hasReport` and only call this on the
+    /// expanded path (the collapsed card just needs to know whether a report exists).
     static func report(_ result: ToolResult?) -> String? {
         guard let result else { return nil }
         let text = TranscriptRow.resultText(result.content)
         return text.isEmpty ? nil : text
+    }
+
+    /// Whether `report(result)` would be non-nil, without building the string — the
+    /// collapsed cards evaluate expandability on every render (every agent row of a
+    /// fan-out, on every streaming update), so it must stay O(1) in the report's size.
+    static func hasReport(_ result: ToolResult?) -> Bool {
+        guard let result else { return false }
+        return TranscriptRow.resultHasText(result.content)
     }
 }
 
@@ -1660,8 +1786,9 @@ private struct SubagentCard: View {
     private var state: SubagentRunState { SubagentRunState(result: result) }
     private var report: String? { Subagent.report(result) }
     /// Expandable once there's something to reveal: a captured activity stream, or (for a
-    /// replayed/legacy transcript with none) the subagent's returned report.
-    private var hasDetail: Bool { !children.isEmpty || report != nil }
+    /// replayed/legacy transcript with none) the subagent's returned report. Uses the O(1)
+    /// `hasReport` probe — this runs on every render, and `report` builds the whole string.
+    private var hasDetail: Bool { !children.isEmpty || Subagent.hasReport(result) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1744,12 +1871,18 @@ private struct SubagentActivityStream: View {
             .padding(.horizontal, 12).padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
         } else if let fallbackReport {
-            Text(fallbackReport)
-                .font(.callout)
-                .foregroundStyle(AppTheme.primaryText)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12).padding(.vertical, 10)
+            // Bounded like a tool result body: a subagent can return a huge report, and an
+            // uncapped Text of it would stall the eager transcript layout on reveal.
+            let (shown, elided) = TranscriptRow.cappedOutput(fallbackReport)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(shown)
+                    .font(.callout)
+                    .foregroundStyle(AppTheme.primaryText)
+                    .textSelection(.enabled)
+                if elided > 0 { TruncatedOutputNote(elided: elided) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12).padding(.vertical, 10)
         }
     }
 
@@ -1841,7 +1974,9 @@ private struct OrchestrationAgentRow: View {
     private let accent = AppTheme.orchestra
     private var state: SubagentRunState { SubagentRunState(result: entry.result) }
     private var report: String? { Subagent.report(entry.result) }
-    private var hasDetail: Bool { !entry.children.isEmpty || report != nil }
+    /// O(1) probe (see `SubagentCard.hasDetail`): every agent row of a fan-out evaluates
+    /// this on every streaming update, so it must not materialize the report string.
+    private var hasDetail: Bool { !entry.children.isEmpty || Subagent.hasReport(entry.result) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
