@@ -629,6 +629,7 @@ public final class AppStore: ConflictArbiter {
     /// Defaults applied to newly-created chats (set by the app from Settings).
     public var defaultModel: String?
     public var defaultEffort: String?
+    public var defaultSupervisorModel: String?
     public var defaultOrchestraWorkerModel: String?
     public var defaultAuto: Bool = false
     public var defaultAutoShip: Bool = false
