@@ -1755,6 +1755,8 @@ private struct ControlSettingsTab: View {
     private var memoryManagement = MemoryManagementLevel.conservative.rawValue
     @AppStorage(ContainerServiceSettings.commandTracingEnabledKey)
     private var commandTracing = false
+    @AppStorage(ContainerServiceSettings.autoCheckImageUpdatesKey)
+    private var autoCheckImageUpdates = true
     /// Draft for the API-key entry field (write-only — the stored key is never read back into UI).
     @State private var apiKeyDraft = ""
     /// Whether a key is currently in the Keychain, for the "Key saved" / Clear affordances.
@@ -1769,6 +1771,10 @@ private struct ControlSettingsTab: View {
     @State private var restarting = false
     /// True while an on-demand "Reclaim memory now" pass is in flight.
     @State private var reclaiming = false
+    /// True while an in-place "Check for updates" (agent-CLI refresh) is in flight.
+    @State private var checkingUpdates = false
+    /// Result of the last "Check for updates" run, presented in a confirmation alert. `nil` hides it.
+    @State private var updateResults: [AgentCLIUpdateResult]?
 
     /// Upper bound for the memory stepper: this Mac's total physical RAM. `--memory` is a ceiling
     /// the VM grows into, so allocating more than the host has would be meaningless.
@@ -1891,9 +1897,40 @@ private struct ControlSettingsTab: View {
 
                 Toggle("Trace shell commands", isOn: $commandTracing)
                     .disabled(!containerServiceEnabled)
+
+                Toggle("Automatically check for image updates", isOn: $autoCheckImageUpdates)
+                    .disabled(!containerServiceEnabled)
+                    .onChange(of: autoCheckImageUpdates) { store.startImageUpdateChecksIfNeeded() }
+                    .help("Periodically check the registry for a newer sandbox base image (a small "
+                        + "digest check, no download) and surface it in Maintenance so you can apply "
+                        + "it without waiting for an app update.")
             }
 
             Section("Maintenance") {
+                Button {
+                    checkingUpdates = true
+                    Task {
+                        // Check the registry for a newer base image (cheap digest HEAD) and refresh
+                        // the in-place CLIs together — one "check for updates" covers both assets.
+                        async let image = store.checkForImageUpdate(userInitiated: true)
+                        async let clis = store.updateControlAgentCLIs()
+                        let (_, results) = await (image, clis)
+                        checkingUpdates = false
+                        updateResults = results
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if checkingUpdates { ProgressView().controlSize(.small) }
+                        Text(checkingUpdates ? "Checking…" : "Check for updates")
+                    }
+                }
+                .disabled(!containerServiceEnabled || checkingUpdates)
+                .help("Check the registry for a newer sandbox base image and update the Codex and "
+                    + "Claude Code CLIs in the running container to their latest versions — instant "
+                    + "access to new models. Applying a base-image update uses Force re-creation.")
+
+                imageUpdateStatusRow
+
                 Button {
                     reclaiming = true
                     Task {
@@ -1938,6 +1975,82 @@ private struct ControlSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .task {
+            // Refresh the base-image update status when the tab opens (cheap digest check; no-op when
+            // the service is off), so the Maintenance surface reflects the registry without waiting
+            // for the periodic background loop.
+            await store.checkForImageUpdate()
+        }
+        .alert("Check for updates", isPresented: Binding(
+            get: { updateResults != nil },
+            set: { if !$0 { updateResults = nil } }
+        ), presenting: updateResults) { _ in
+            Button("OK", role: .cancel) { updateResults = nil }
+        } message: { results in
+            Text(Self.imageStatusLine(store.imageUpdateStatus) + Self.updateSummary(results))
+        }
+    }
+
+    /// One-line base-image verdict prepended to the "Check for updates" alert.
+    private static func imageStatusLine(_ status: ImageUpdateStatus) -> String {
+        switch status {
+        case .updateAvailable:
+            return "Base image: a newer version is available — apply it with Force re-creation.\n\n"
+        case .upToDate:
+            return "Base image: up to date.\n\n"
+        case .notInstalled:
+            return "Base image: not downloaded yet.\n\n"
+        case .unknown:
+            return "Base image: couldn't check (offline or registry unreachable).\n\n"
+        case .idle, .checking:
+            return ""
+        }
+    }
+
+    /// A row reflecting the sandbox base-image asset auto-update check (`store.imageUpdateStatus`).
+    /// Invites the user to apply an available update via Force re-creation; otherwise a subtle status
+    /// line (or nothing before the first check / when the registry couldn't be reached).
+    @ViewBuilder private var imageUpdateStatusRow: some View {
+        switch store.imageUpdateStatus {
+        case .updateAvailable:
+            HStack(spacing: 8) {
+                Label("A newer sandbox image is available", systemImage: "shippingbox")
+                    .foregroundStyle(.orange)
+                Spacer()
+                Button("Update now") {
+                    recreating = true
+                    Task {
+                        await store.applyImageUpdate()
+                        recreating = false
+                    }
+                }
+                .disabled(recreating || restarting)
+            }
+        case .checking:
+            Label("Checking for image updates…", systemImage: "arrow.triangle.2.circlepath")
+                .foregroundStyle(.secondary).font(.caption)
+        case .upToDate:
+            Label("Sandbox image is up to date", systemImage: "checkmark.circle")
+                .foregroundStyle(.secondary).font(.caption)
+        case .notInstalled:
+            Label("Sandbox image not downloaded yet", systemImage: "arrow.down.circle")
+                .foregroundStyle(.secondary).font(.caption)
+        case .idle, .unknown:
+            EmptyView()
+        }
+    }
+
+    /// Human-readable summary of a "Check for updates" run for the confirmation alert.
+    private static func updateSummary(_ results: [AgentCLIUpdateResult]) -> String {
+        guard !results.isEmpty else {
+            return "No running control container to update. Start a control chat (or use Force "
+                + "re-creation to rebuild the base image), then try again."
+        }
+        return results.map { r in
+            let head = r.success ? "✓ \(r.container)" : "✗ \(r.container)"
+            let detail = r.detail.isEmpty ? "" : "\n\(r.detail)"
+            return head + detail
+        }.joined(separator: "\n\n")
     }
 }
 

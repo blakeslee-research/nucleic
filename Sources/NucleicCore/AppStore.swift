@@ -321,6 +321,16 @@ public final class AppStore: ConflictArbiter {
     /// control project by turning the service off underneath it. Maintained by
     /// `reconcileContainerService()`; read by the Sandbox/Control settings tabs.
     public private(set) var containerServiceLockedOn: Bool = false
+
+    /// Latest result of the sandbox base-image asset auto-update check (registry manifest-digest
+    /// compare). Drives the Settings ▸ Control maintenance surface: `.updateAvailable` invites the
+    /// user to apply it via Force re-creation. Updated by `checkForImageUpdate()` (launch + periodic
+    /// background checks and the manual "Check for updates" button). `@ObservationIgnored`-free so the
+    /// settings row observes it.
+    public private(set) var imageUpdateStatus: ImageUpdateStatus = .idle
+    /// The periodic background image-update check loop; cancelled/restarted with the service.
+    @ObservationIgnored private var imageUpdateCheckTask: Task<Void, Never>?
+
     public private(set) var summaries: [SessionSummary] = []
     /// Captured ideas (the home "to-do" inbox), most-recently-updated first.
     public private(set) var todos: [Todo] = []
@@ -1253,6 +1263,9 @@ public final class AppStore: ConflictArbiter {
             ContainerServiceSettings.enableService()
         }
         containerServiceLockedOn = hasControlProject
+        // Start/stop the background image-update checker to match the (possibly just-changed)
+        // service state. Idempotent; a disabled service tears the loop down.
+        startImageUpdateChecksIfNeeded()
     }
 
     /// Reload persisted sessions into the sidebar on launch and rebuild a resumable
@@ -1379,6 +1392,9 @@ public final class AppStore: ConflictArbiter {
 
         // Clean up any sandbox containers orphaned by a previous run/crash.
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
+        // Begin the background base-image asset auto-update check (cheap digest HEADs; gated on the
+        // service + preference). Launch is the first check; the loop then re-checks periodically.
+        startImageUpdateChecksIfNeeded()
         // Same on-disk GC for macOS-VM clones (daemonless — no live guest survives the process).
         await macVMManager?.reconcile(activeSessions: Array(controllers.keys))
         // Teach the VM engine which chats' VMs are reclaimable when the concurrent-VM ceiling is hit,
@@ -1782,6 +1798,72 @@ public final class AppStore: ConflictArbiter {
     public func reclaimControlMemory() async {
         guard let containerManager else { return }
         await containerManager.reclaimMemoryNow()
+    }
+
+    /// Check for and apply agent-CLI updates in the running control container(s) (Settings → Control
+    /// → "Check for updates"): `npm install -g …@latest` for Codex + Claude Code in place, so a new
+    /// Codex release and the models it unlocks are usable immediately — no image re-pull or app
+    /// update. Returns a per-container summary (empty when the service is off / unwired or no shared
+    /// control container is currently running). Lighter than `recreateControlSandbox`, which re-pulls
+    /// the whole base image.
+    public func updateControlAgentCLIs() async -> [AgentCLIUpdateResult] {
+        guard let containerManager else { return [] }
+        return await containerManager.updateAgentCLIs()
+    }
+
+    // MARK: - Sandbox base-image asset auto-update
+
+    /// Check the registry for a newer sandbox **base image** than the one unpacked (a cheap
+    /// manifest-digest HEAD, no download) and publish the result to `imageUpdateStatus`. This is the
+    /// asset auto-update check — it lets a refreshed image reach the app without an app release; the
+    /// user applies an available update with `applyImageUpdate()`. No-op (leaves status untouched)
+    /// when the service is off / unwired. `userInitiated` flips the transient `.checking` state on so
+    /// the manual button can show progress; background checks pass `false` to stay silent until they
+    /// have a verdict.
+    @discardableResult
+    public func checkForImageUpdate(userInitiated: Bool = false) async -> ImageUpdateStatus {
+        guard let containerManager, ContainerServiceSettings.serviceEnabled else {
+            return imageUpdateStatus
+        }
+        if userInitiated { imageUpdateStatus = .checking }
+        let status = await containerManager.checkImageUpdate()
+        imageUpdateStatus = status
+        return status
+    }
+
+    /// Apply an available base-image update: re-pull the image and recreate the shared control
+    /// container (same path as Force re-creation, which evicts the rootfs + image-store caches so the
+    /// fresh digest is fetched), then mark the image up to date. A control session mid-turn loses its
+    /// container and must retry — a deliberate user action.
+    public func applyImageUpdate() async {
+        await recreateControlSandbox()
+        // The next session re-pulls the current digest, so we're up to date by construction.
+        imageUpdateStatus = .upToDate
+    }
+
+    /// Start (or restart) the background base-image update checker: one check shortly after launch,
+    /// then every 6 hours. Gated on the container service being on and the auto-check preference
+    /// (default on); a disabled preference or service tears the loop down. Idempotent — safe to call
+    /// after any service/preference change. The check only resolves a digest (no layer download), so
+    /// it's cheap to run periodically.
+    public func startImageUpdateChecksIfNeeded() {
+        imageUpdateCheckTask?.cancel()
+        guard containerManager != nil,
+            ContainerServiceSettings.serviceEnabled,
+            ContainerServiceSettings.autoCheckImageUpdates
+        else {
+            imageUpdateCheckTask = nil
+            return
+        }
+        imageUpdateCheckTask = Task { [weak self] in
+            // Small startup delay so launch-time pulls/reconcile settle before the first check.
+            try? await Task.sleep(nanoseconds: 20 * 1_000_000_000)
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.checkForImageUpdate()
+                try? await Task.sleep(nanoseconds: 6 * 3600 * 1_000_000_000)
+            }
+        }
     }
 
     // MARK: - macOS VMs (Virtual Machines panel)

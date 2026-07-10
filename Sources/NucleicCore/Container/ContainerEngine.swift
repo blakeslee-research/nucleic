@@ -651,6 +651,39 @@ public actor ContainerEngine {
             stdoutLines: outStream, stderrLines: errStream)
     }
 
+    /// Run `argv` to completion in the named **running** container (as `uid`/`gid`), draining and
+    /// returning its combined stdout+stderr (line-joined, tail-capped) plus the exit code. Returns
+    /// `nil` only when the container isn't live. Unlike ``exec`` — which streams a long-lived agent
+    /// process — this is for short one-shot maintenance commands (the in-place CLI updater). Both
+    /// streams are drained concurrently with the wait so neither back-pressures the guest.
+    public func runCapturing(
+        name: String, argv: [String], env: [String: String] = [:], uid: Int = 0, gid: Int = 0
+    ) async -> (exitCode: Int32, output: String)? {
+        guard live[name] != nil else { return nil }
+        let handle: any ProcessHandle
+        do {
+            handle = try await exec(name: name, workdir: "/", env: env, argv: argv, uid: uid, gid: gid)
+        } catch {
+            return (exitCode: -1, output: "\(error)")
+        }
+        func drain(_ stream: AsyncThrowingStream<Data, Error>) async -> [String] {
+            var acc: [String] = []
+            do {
+                for try await line in stream where acc.count < 500 {
+                    if let s = String(data: line, encoding: .utf8) { acc.append(s) }
+                }
+            } catch { /* stream error → return what we collected */ }
+            return acc
+        }
+        async let out = drain(handle.stdoutLines)
+        async let err = drain(handle.stderrLines)
+        let code = await handle.wait()
+        let lines = await (out + err)
+        // Cap the reported tail so a chatty install can't bloat the result surfaced in the UI.
+        let tail = lines.suffix(60).joined(separator: "\n")
+        return (exitCode: code, output: tail)
+    }
+
     /// Stop the container's VM (freeing its memory) but keep its on-disk rootfs clone, so the next
     /// `ensureRunning` recreates it fast and skips re-seeding. Drops the registry entry; best-effort.
     public func stop(name: String) async {

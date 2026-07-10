@@ -433,6 +433,63 @@ public actor ContainerManager {
         }
     }
 
+    /// Refresh the npm-based agent CLIs (Codex + Claude Code) **in place** inside every running
+    /// shared control container — the "Check for updates" action. Runs `npm install -g …@latest`
+    /// as root so a new Codex/Claude Code release (and the models it unlocks) is available
+    /// immediately, without a full image re-pull or an app update. Only touches containers that are
+    /// currently live — an in-place upgrade only makes sense against a running guest; a stopped one
+    /// gets the fresh CLI the next time its rootfs is (re-)created from a rebuilt image. Grok is
+    /// installed via its own curl installer into a root-only tree and isn't refreshed here; it rides
+    /// image re-creation. Best-effort per container; returns a per-container summary. The busy
+    /// ref-count is bumped for the duration so the idle timer can't stop a container mid-update.
+    public func updateAgentCLIs() async -> [AgentCLIUpdateResult] {
+        // Root env with a full PATH (npm lives at /usr/local/bin) and the update-notifier silenced.
+        let env = [
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/root",
+            "NO_UPDATE_NOTIFIER": "1",
+        ]
+        var results: [AgentCLIUpdateResult] = []
+        for name in Self.allSharedControlContainerNames {
+            let phys = physical(name)
+            guard await engine.isRunning(phys) else { continue }
+            let label = Self.controlTypeLabel(forLogical: name)
+
+            cancelIdleTimer(name)
+            active[name, default: 0] += 1
+            let install = await engine.runCapturing(
+                name: phys,
+                argv: ["npm", "install", "-g", "@openai/codex@latest", "@anthropic-ai/claude-code@latest"],
+                env: env, uid: 0)
+            if let install, install.exitCode == 0 {
+                // Report the resulting versions (best-effort — a missing `--version` doesn't fail it).
+                let ver = await engine.runCapturing(
+                    name: phys,
+                    argv: ["sh", "-c", "codex --version 2>/dev/null; claude --version 2>/dev/null"],
+                    env: env, uid: 0)
+                let detail = ver?.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                results.append(AgentCLIUpdateResult(
+                    container: label, success: true,
+                    detail: (detail?.isEmpty == false) ? detail! : "Updated"))
+            } else {
+                results.append(AgentCLIUpdateResult(
+                    container: label, success: false,
+                    detail: install?.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ?? "Container not running"))
+            }
+            finishBookkeeping(name)
+        }
+        return results
+    }
+
+    /// Whether the registry serves a newer sandbox base image than the one currently unpacked (the
+    /// asset auto-update check), compared cheaply by manifest digest. Forwards to the engine; no
+    /// lifecycle effect and never re-pulls — the caller applies an available update via
+    /// ``recreateShared``.
+    public func checkImageUpdate() async -> ImageUpdateStatus {
+        await engine.checkDefaultImageUpdate()
+    }
+
     /// Force an immediate memory-reclaim (balloon) pass across all live containers instead of
     /// waiting for the autoballoon loop's next tick. A no-op for any container whose policy is disabled.
     public func reclaimMemoryNow() async {

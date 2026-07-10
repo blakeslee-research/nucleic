@@ -55,9 +55,17 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// build-essential/make, python3/pip. `v3` added the GitHub CLI `gh` plus `curl`. `v4` added the
     /// Codex + Grok CLIs and `control-bridge.js` — the latter is REQUIRED by the now-mandatory vsock
     /// control plane, so every image from `v4` on must keep shipping it. `v5` added
-    /// `openssh-client` for `ssh-keygen`, so the agent can sign commits with `gpg.format=ssh`.)
+    /// `openssh-client` for `ssh-keygen`, so the agent can sign commits with `gpg.format=ssh`. `v6`
+    /// pins the Codex/Claude Code CLIs to `@latest` at build time so a rebuild refreshes them — the
+    /// image ships the current Codex, which unlocks its newest models.)
     /// Keep in lockstep with `.github/workflows/sandbox-image.yml`'s `IMAGE_TAG`.
-    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v5"
+    ///
+    /// Two runtime escape hatches avoid waiting for an app release when only the CLIs need refreshing:
+    /// **Force re-creation** (Settings ▸ Control) re-pulls this exact ref from the registry — evicting
+    /// the local rootfs *and* image-store caches — so a tag re-pushed with a newer Codex is fetched
+    /// fresh; **Check for updates** `npm install -g …@latest` upgrades Codex/Claude Code in place
+    /// inside the running container with no re-pull. See `ContainerManager.updateAgentCLIs`.
+    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v6"
 
     /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Published as a GHCR
     /// **package** — an OCI artifact carrying the single `vmlinux-arm64` blob, pushed by
@@ -492,6 +500,19 @@ public enum ContainerServiceSettings {
 
     public static var commandTracingEnabled: Bool {
         defaults.bool(forKey: commandTracingEnabledKey)
+    }
+
+    /// Whether the app periodically checks the registry for a newer sandbox **base image** than the
+    /// one it has unpacked (a cheap manifest-digest HEAD, `ContainerEngine.checkDefaultImageUpdate`),
+    /// so a refreshed image re-pushed to the pinned tag can be surfaced — and applied via Force
+    /// re-creation — without waiting for an app release. **Default on**; unset reads as `true`. The
+    /// check only resolves a digest (no download) and only runs while the container service is on.
+    public static let autoCheckImageUpdatesKey = "nucleic.container.autoCheckImageUpdates"
+
+    public static var autoCheckImageUpdates: Bool {
+        defaults.object(forKey: autoCheckImageUpdatesKey) == nil
+            ? true
+            : defaults.bool(forKey: autoCheckImageUpdatesKey)
     }
 
     /// How aggressively running container VMs reclaim unused memory to the host (via each VM's

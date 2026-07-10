@@ -30,11 +30,15 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @anthropic-ai/claude-code
+# Pin to @latest so every image rebuild (and every tag bump) ships the current CLI — new Claude
+# Code / Codex releases, and the models they unlock, arrive with a rebuilt image. The same packages
+# can also be refreshed in place in a running container via Settings ▸ Control ▸ "Check for updates"
+# (ContainerManager.updateAgentCLIs) without waiting for an image re-pull.
+RUN npm install -g @anthropic-ai/claude-code@latest
 
 # OpenAI Codex (npm resolves the arch binary; arm64 = codex-aarch64-unknown-linux-musl). It stores
 # its login as a plain ~/.codex/auth.json (no Keychain), seeded per session host-side.
-RUN npm install -g @openai/codex
+RUN npm install -g @openai/codex@latest
 
 # xAI Grok Build via its official installer. The installer drops the toolchain under /root/.grok and
 # points /usr/local/bin/grok at /root/.grok/bin/grok — but /root is 0700, so the non-root agent uid

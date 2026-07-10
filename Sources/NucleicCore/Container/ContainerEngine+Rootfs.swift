@@ -27,6 +27,23 @@ extension ContainerEngine {
         rootfsDir.appendingPathComponent(Self.sanitizeRef(imageRef) + ".ext4")
     }
 
+    /// Sidecar next to a cached rootfs recording the **manifest digest** of the image that produced
+    /// it. The asset auto-update check compares this against the registry's current digest to decide
+    /// whether a newer image is available — without a re-pull. Written on unpack; removed alongside
+    /// the cache it describes.
+    private func rootfsDigestURL(for imageRef: String) -> URL {
+        rootfsDir.appendingPathComponent(Self.sanitizeRef(imageRef) + ".ext4.digest")
+    }
+
+    /// The manifest digest recorded for the currently-cached rootfs of `imageRef`, or `nil` if the
+    /// rootfs isn't cached or predates digest tracking.
+    func recordedRootfsDigest(for imageRef: String) -> String? {
+        guard let text = try? String(contentsOf: rootfsDigestURL(for: imageRef), encoding: .utf8)
+        else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     /// Per-container writable rootfs clone.
     func instanceRootfsURL(for name: String) -> URL {
         instancesDir.appendingPathComponent(name + ".ext4")
@@ -127,6 +144,9 @@ extension ContainerEngine {
             _ = try await unpacker.unpack(image, for: .current, at: tmpURL)
             try? FileManager.default.removeItem(at: cacheURL)
             try FileManager.default.moveItem(at: tmpURL, to: cacheURL)
+            // Record the manifest digest this rootfs was unpacked from, so the asset auto-update
+            // check can tell whether the registry has moved on without a re-pull. Best-effort.
+            try? image.digest.write(to: rootfsDigestURL(for: imageRef), atomically: true, encoding: .utf8)
             return cacheURL
         } catch {
             try? FileManager.default.removeItem(at: tmpURL)
@@ -199,10 +219,19 @@ extension ContainerEngine {
         await pruneObsoleteRootfs()
     }
 
-    /// Force a re-pull of the default image: delete its cached rootfs so the next session pulls it
-    /// fresh. Mirrors the old `removeDefaultImage` used by "Force re-creation".
+    /// Force a genuinely fresh re-pull of the default image on the next session. Deletes the cached
+    /// ext4 rootfs **and** evicts the image from the content-addressed image store (with a blob GC),
+    /// so a tag re-pushed under the same name (e.g. a refreshed Codex CLI baked into a rebuilt image)
+    /// is re-resolved and re-imported from the registry rather than served from locally-cached blobs.
+    /// Without the store eviction the re-pull would still re-resolve the tag and download any *new*
+    /// layers, but the superseded blobs would linger on disk; evicting reclaims that space and makes
+    /// "fresh pull" unambiguous. Mirrors the old `removeDefaultImage` used by "Force re-creation".
     public func removeDefaultRootfs() async {
         try? FileManager.default.removeItem(at: rootfsCacheURL(for: ProjectSandbox.defaultImage))
+        try? FileManager.default.removeItem(at: rootfsDigestURL(for: ProjectSandbox.defaultImage))
+        if let store = try? sharedImageStore() {
+            try? await store.delete(reference: ProjectSandbox.defaultImage, performCleanup: true)
+        }
     }
 
     /// Remove cached rootfs files for superseded versions of the default image — the leftovers after
@@ -226,7 +255,47 @@ extension ContainerEngine {
             let base = file.lastPathComponent
             if base.hasPrefix(familyPrefix) && base != current {
                 try? FileManager.default.removeItem(at: file)
+                try? FileManager.default.removeItem(at: file.appendingPathExtension("digest"))
             }
+        }
+    }
+
+    // MARK: - Asset auto-update check (base image)
+
+    /// The current manifest digest the registry serves for `imageRef` — a cheap HEAD request (no
+    /// layer download), using the same reference parse + credentials as the pull. Throws on any
+    /// network/registry/auth error so the caller can distinguish "couldn't check" from "up to date".
+    private func remoteImageDigest(for imageRef: String) async throws -> String {
+        let ref = try Reference.parse(imageRef)
+        guard let tag = ref.tag ?? ref.digest else {
+            throw ContainerError.imagePullFailed("\(imageRef): missing tag/digest")
+        }
+        let client = try RegistryClient(reference: imageRef, auth: registryAuth(for: imageRef))
+        let descriptor = try await client.resolve(name: ref.path, tag: tag)
+        return descriptor.digest
+    }
+
+    /// Check whether the registry serves a newer sandbox base image than the one currently unpacked,
+    /// by comparing manifest digests (the recorded rootfs sidecar vs. a fresh registry HEAD). This is
+    /// the asset auto-update check: it lets a refreshed image re-pushed to the pinned tag reach the
+    /// app without an app release. Returns `.notInstalled` when nothing is cached yet (the first
+    /// session pulls the latest anyway), `.unknown` when the registry can't be reached, and never
+    /// re-pulls — applying an available update is the caller's explicit action (Force re-creation).
+    public func checkDefaultImageUpdate() async -> ImageUpdateStatus {
+        let imageRef = ProjectSandbox.defaultImage
+        guard FileManager.default.fileExists(atPath: rootfsCacheURL(for: imageRef).path) else {
+            return .notInstalled
+        }
+        // No recorded digest means this rootfs predates digest tracking; a fresh remote digest gives
+        // us nothing to compare against, so report unknown rather than a spurious "update available".
+        guard let localDigest = recordedRootfsDigest(for: imageRef) else {
+            return .unknown("no local digest recorded")
+        }
+        do {
+            let remoteDigest = try await remoteImageDigest(for: imageRef)
+            return remoteDigest == localDigest ? .upToDate : .updateAvailable
+        } catch {
+            return .unknown("\(error)")
         }
     }
 
