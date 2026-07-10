@@ -55,10 +55,18 @@ private enum FixedDividerCursorSuppressor {
 final class SidebarColumnController {
     /// Fixed sidebar width. Pinned as both the AppKit item's minimum and maximum thickness so
     /// the divider can't be dragged to resize the column.
-    static let fixedWidth: CGFloat = 306
+    static let defaultFixedWidth: CGFloat = 306
+
+    /// The width for this particular split view. Settings uses a narrower column than the main
+    /// application sidebar while retaining the same non-resizable behavior.
+    let fixedWidth: CGFloat
 
     private weak var item: NSSplitViewItem?
     private var resizeObserver: NSObjectProtocol?
+
+    init(fixedWidth: CGFloat = Self.defaultFixedWidth) {
+        self.fixedWidth = fixedWidth
+    }
 
     /// Adopt the sidebar item once SwiftUI has built the split view, and pin it
     /// open against window-driven collapsing. Re-asserted on every window resize
@@ -84,8 +92,8 @@ final class SidebarColumnController {
         // Pin the column to a single width. Equal minimum/maximum thickness makes AppKit refuse
         // to move the divider, so the sidebar can't be resized by dragging. A high holding
         // priority keeps the fixed width even as the window (and detail pane) resize.
-        if item.minimumThickness != Self.fixedWidth { item.minimumThickness = Self.fixedWidth }
-        if item.maximumThickness != Self.fixedWidth { item.maximumThickness = Self.fixedWidth }
+        if item.minimumThickness != fixedWidth { item.minimumThickness = fixedWidth }
+        if item.maximumThickness != fixedWidth { item.maximumThickness = fixedWidth }
         item.holdingPriority = .defaultHigh + 1
     }
 
