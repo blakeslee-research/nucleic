@@ -23,10 +23,14 @@ on:
         default: v6
 
 env:
-  # Sandbox runs are arm64 (Apple silicon hosts). Keep in sync with ProjectSandbox.defaultImage.
+  # Keep in sync with ProjectSandbox.defaultImage.
   # v4 adds control-bridge.js (required by the default-on vsock control plane) + the Codex/Grok CLIs.
   # v5 adds openssh-client (ssh-keygen) so the agent can sign commits with gpg.format=ssh.
   # v6 pins the Codex/Claude Code CLIs to @latest so a rebuild ships the current Codex + its models.
+  #    v6 is also the first multi-arch tag: arm64 (Apple-silicon sandbox runs) + amd64 (the
+  #    Antimatter runner base — Cloudflare Containers run amd64 only; CLOUD_RUNTIME §3.2 /
+  #    ANTIMATTER_RUNNER §0.2 item 3a). The macOS app keeps pulling the same tag and gets the
+  #    arm64 slice of the index.
   IMAGE_TAG: v6
 
 jobs:
@@ -56,12 +60,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push (linux/arm64)
+      - name: Build and push (linux/arm64 + linux/amd64)
         uses: docker/build-push-action@v6
         with:
           context: containers/nucleic-sandbox
           file: containers/nucleic-sandbox/Dockerfile
-          platforms: linux/arm64
+          # arm64: Apple-silicon sandbox runs (the macOS app's pull). amd64: the Antimatter
+          # runner base — Cloudflare Containers run amd64 only (ANTIMATTER_RUNNER §0.2 item 3a).
+          # Each CLI install in the Dockerfile resolves its own arch binary and the build fails
+          # loudly if one has no amd64 variant (the `--version` checks).
+          platforms: linux/arm64,linux/amd64
           push: true
           tags: |
             ${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}

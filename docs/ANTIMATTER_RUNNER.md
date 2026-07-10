@@ -11,8 +11,12 @@
 > `claude` sessions — dispatched via `startChat` through the **deployed production relay**,
 > streaming events back, with a destructive Bash call surfacing an approval that a remote
 > client answered over the wire — completed end to end on Linux (`nucleic-smoke`, §11.1).
-> **Next up: §0.2 item 3 (Cloudflare container enablement)**, then Settings→pool (item 4). §11
-> is the handoff brief for whoever picks this up.
+> **Cloudflare container enablement (item 3) is code-complete on the runner side**: the
+> loopback `:9200` pairing endpoint is live (curl-verified), the presence→wake hook's control
+> plane is built + tested, and both image-publish CI workflows are authored. What remains is
+> operational (run the CI, uncomment the `containers` block, deploy with the two secrets +
+> `RUNNER_WAKE_SECRET`) plus one small nucleic-edge edit (item 3e). Then Settings→pool
+> (item 4). §11 is the handoff brief for whoever picks this up.
 >
 > The Antimatter Runner is a headless Nucleic host a user can dispatch agents onto *as if it
 > were a macOS host*. It joins the user's Antimatter mesh as `PeerKind.cloud`, speaks the
@@ -43,6 +47,9 @@
 | Settings ▸ Antimatter ▸ Runner UI | `RunnerSection` in `Sources/NucleicApp/RemoteAccessView.swift` + `RunnerSettings` in `Sources/NucleicCore/Project.swift` | Stepper + policy picker implemented; values persist locally (**not yet pushed to the pool** — §0.2 item 4) |
 | Project seeding — both layers of the former dispatch gap | `NUCLEIC_RUNNER_PROJECTS` boot seeding in `Sources/nucleicd/Nucleicd.swift`; `ClientMsg.createProject` (`WireCreateProjectRequest` in `RunnerMessages.swift`, gated on `WireCapabilities.canCreateProjects`) → `SyncHostBridge.createProject` → `AppStore.addClonedProject` (controlled clone; `branch` supported), answered by `HostMsg.projectCreated` correlated on `requestID` | Implemented + tested (wire round-trip/legacy tests; iOS switches handled). Idempotent by normalized origin remote (`AppStore.projectMatching(remote:)`) — a reboot or client retry never stacks `repo-2` clones. Boot-smoke-verified on Linux |
 | Phone-initiated project creation (CLOUD_RUNTIME §6) | iOS `ProjectsView` Add Project sheet → `RemoteStore.createProject` (host picker over live hosts advertising `canCreateProjects`; `addProject` state settled by the correlated `projectCreated` reply) | Implemented; iOS builds. The project row itself arrives via the dashboard push |
+| Loopback control endpoint (item 3d) | `Sources/nucleicd/ControlEndpoint.swift`: `GET /pairing` (one-shot mint → serve → burn, then 410) + `GET /health` on `127.0.0.1:9200`; auto-on in pool mode, `NUCLEIC_RUNNER_CONTROL_PORT` opts a self-host in | Implemented; curl-verified on Linux (ok / payload / 410 / 404 / clean shutdown). This is what the Worker's `GET /v1/pool/pairing` proxy reaches |
+| Presence→wake control plane (item 3e, runner side) | `cloud/nucleic-runner/src/wake.ts` (+ index.ts route `POST /v1/hook/wake`, env `RUNNER_WAKE_SECRET`); nucleicd heartbeats carry `roomId`, the Worker refreshes `room:<roomId>` → poolId in KV | Implemented + unit-tested (8 tests; 40 total green, typecheck + dry-run clean). Edge-side nudge = one remaining edit, spelled out in §0.2 item 3e |
+| Image-publish CI (items 3a/3b) | `.github/workflows/sandbox-image.yml` (now multi-arch arm64+amd64) and new `.github/workflows/runner-image.yml` (static amd64 nucleicd → boot smoke vs the deployed relay → push `ghcr.io/abkslm/nucleic-runner`) | Authored; must run once on a CI branch before the wrangler `containers` block (now registry-image, uncomment-ready) goes live |
 | **First real agent turns on a Linux runner** (was §0.2 item 2) | `nucleic-smoke` (`Sources/nucleic-smoke/`, NucleicProtocol-only executable) plays the iPhone programmatically: pair from the `--print-pairing` code, dial the **deployed production relay**, `startChat`, stream events, answer approvals | Verified end to end on Linux (glibc container): real `claude` turns ran Bash/Write/Read in a fresh worktree of the seeded controlled project and completed (`awaitingInput`); a destructive `rm` surfaced an approval even under Control-project auto mode (RiskClassifier) and the client's allow over the relay resumed the turn. Required fix: `ContainerServiceSettings.serviceEnabled` is hard-false on Linux (tier-0 in-place; the stub `ContainerManager` otherwise killed every dispatch because controlled projects pin the service on) |
 | Darwin regression | host + xcodebuild | NucleicApp/nucleicd/NucleicCore build; 162 protocol + 100+ core sync/transfer tests pass; iOS app builds — all re-verified after every port wave |
 
@@ -62,12 +69,31 @@
    so only **destructive** calls surface approvals on a runner's default project shape; and
    `ContainerServiceSettings.serviceEnabled` is now hard-false on Linux (tier-0 in-place) —
    see §11.3.
-3. **Cloudflare container enablement.** (a) `nucleic-sandbox` base image is **arm64-only** —
-   needs its linux/amd64 CI variant (exactly CLOUD_RUNTIME §3.2); (b) build + push the runner
-   image; (c) uncomment the `containers` block in `wrangler.jsonc`; (d) implement `nucleicd`'s
-   loopback `:9200` pairing endpoint — the Worker's `GET /v1/pool/pairing` proxy expects it
-   (today pairing comes only from `--print-pairing` on stdout); (e) the relay-presence → pool
-   wake hook (§3) is designed, not built.
+3. **Cloudflare container enablement — mostly landed; two ops gates + one edge edit remain.**
+   - (a) ~~arm64-only base~~ **CI authored**: `sandbox-image.yml` now publishes the
+     `nucleic-sandbox` multi-arch index (arm64 + amd64, same `v6` tag). *Gate: the workflow
+     must actually run on a CI branch and the per-CLI `--version` checks pass on amd64.*
+   - (b) ~~build + push runner image~~ **CI authored**: new `runner-image.yml` cross-builds
+     the static amd64 `nucleicd`, boot-smokes it against the deployed relay, and pushes
+     `ghcr.io/abkslm/nucleic-runner:v1`. *Gate: same — must run once.*
+   - (c) `wrangler.jsonc` carries the uncomment-ready registry-image `containers` block (plus
+     `wrangler containers registries configure ghcr.io` if the package stays private).
+     Uncomment + `make runner-deploy` after (a)+(b) publish.
+   - (d) ~~loopback pairing endpoint~~ **Done**: `nucleicd` serves `GET /pairing` (one-shot:
+     mint → serve → burn, then 410) + `GET /health` on `127.0.0.1:9200`
+     (`Sources/nucleicd/ControlEndpoint.swift`), on automatically in pool mode and via
+     `NUCLEIC_RUNNER_CONTROL_PORT` on a self-host. Curl-verified on Linux end to end.
+   - (e) **Wake hook: runner side done, edge side one small edit away.** Host heartbeats now
+     carry the runner's relay `roomId`; the Worker registers `room:<roomId>` → poolId in KV
+     (wake.ts, refreshed per heartbeat) and `POST /v1/hook/wake` (bearer:
+     `RUNNER_WAKE_SECRET`) resolves it and forwards a pool-auth `/wake` — unit-tested (8
+     tests). The edge Worker's env fields landed (`RUNNER_WAKE_URL`/`RUNNER_WAKE_SECRET` in
+     nucleic-edge env.ts). **Remaining, in nucleic-edge** (edits were approval-blocked this
+     session): (1) `handleRelay` stamps `headers.set("x-nucleic-room", v.claims.roomId)` on
+     the Room fetch; (2) `Room.fetch`, when `role === "client"` and
+     `getWebSockets("host").length === 0`, fires (throttled ~30s, fire-and-forget)
+     `POST RUNNER_WAKE_URL` with the bearer and body `{roomId}` from that header; (3) a
+     room.test.ts case for the throttle + request shape.
 4. **Wire Settings → pool.** A small `RunnerPoolClient` in NucleicCore: PoP enroll (mirror
    `RelayAccess`), `POST /provision`, `PATCH /settings` on knob changes, `GET /status` for a
    runner list in the UI. The pool credential should then ride the mesh to other devices like
@@ -166,8 +192,11 @@ Pairing and dispatch reuse mesh mechanics verbatim:
   project reaches devices through the dashboard broadcast.
 - **Presence/wake.** A device connecting to the runner's room signals the RunnerPool DO to wake
   the container if asleep (relay presence → pool wake hook), mirroring CLOUD_RUNTIME §3.3.
-  *(Designed, not yet built — §0.2 item 3e. Today: `--print-pairing` on stdout is the
-  provisioning channel, and the pool's `/wake` route exists but nothing calls it.)*
+  *(Runner side built — §0.2 item 3e: host heartbeats register `room:<roomId>` → poolId and the
+  authenticated `POST /v1/hook/wake` forwards a pool `/wake`. The edge Room's nudge on
+  client-connect-without-host is the one remaining edit, spelled out in item 3e.)* Provisioning
+  now has both channels: `--print-pairing` on stdout (self-host) and the loopback `:9200`
+  one-shot `GET /pairing` behind the Worker's `GET /v1/pool/pairing` proxy (container path).
 
 ## 4. Virtualization tiers (mirroring the macOS desktop's concept)
 
@@ -419,9 +448,12 @@ touching this subsystem.
 - **`createProject` (§0.2 item 1):** transfer import rejects unknown projects
   (`resolveTransferProject` — by UUID / root commit / normalized remote), so seeding projects
   is a prerequisite for BOTH dispatch paths, not just `startChat`.
-- **Pairing proxy (§0.2 item 3d):** `RunnerContainer` DO proxies `GET /pairing` to loopback
-  `:9200` (`NUCLEICD_CONTROL_PORT` in `cloud/nucleic-runner/src/container.ts`); nucleicd must
-  serve the payload there **once** (mint → serve → burn), mirroring `--print-pairing`.
+- **Pairing proxy (§0.2 item 3d — done):** `RunnerContainer` DO proxies `GET /pairing` to
+  loopback `:9200` (`NUCLEICD_CONTROL_PORT` in `cloud/nucleic-runner/src/container.ts`);
+  nucleicd serves the payload there **once** (mint → serve → burn, then 410 — re-provisioning
+  means a container restart), mirroring `--print-pairing`. `ControlEndpoint.swift` in the
+  nucleicd target; the burn happens *before* the bytes go out, so a half-delivered payload
+  counts as served rather than risking a double-armed secret.
 - **Pool auth handshake:** `poolId = sha256(provisioning device's static key)` — the same
   string as that device's `HostID`/relay roomId, PoP context `nucleic-runner-enroll-v1:`
   (proofs can't replay across services). Re-enrolling rotates the pool secret.

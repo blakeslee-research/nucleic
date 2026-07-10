@@ -1,0 +1,97 @@
+name: Build runner image
+
+# Builds the Antimatter runner image (docs/ANTIMATTER_RUNNER.md §2, §9 — nucleic-sandbox +
+# nucleicd) and pushes it to GHCR: the image the `containers` block in
+# cloud/nucleic-runner/wrangler.jsonc references (§0.2 item 3b).
+#
+# Two stages, mirroring the documented local recipe (containers/nucleic-runner/README.md):
+#   1. Cross-compile the fully-static linux/amd64 `nucleicd` with Swift's Static Linux SDK
+#      inside the pinned swift toolchain container (scripts/build-nucleicd-linux.sh — installs
+#      the SDK with a pinned checksum and gives its sysroot the SQLite that GRDB links).
+#   2. Layer it onto the nucleic-sandbox base (which must have its linux/amd64 variant —
+#      sandbox-image.yml publishes the multi-arch index) and push.
+#
+# Cloudflare Containers run linux/amd64 ONLY, so this image is single-arch on purpose; a
+# self-hosted arm64 box runs `nucleicd` natively instead (no container needed).
+#
+# The GHCR package may stay private: wrangler authenticates the pull at deploy time with
+# registry credentials (`wrangler containers registries configure`), or make it public.
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - containers/nucleic-runner/**
+      - scripts/build-nucleicd-linux.sh
+      - .github/workflows/runner-image.yml
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag to push (keep in sync with the wrangler.jsonc containers block)"
+        required: false
+        default: v1
+
+env:
+  IMAGE_TAG: v1
+  # Must match SWIFT_VERSION in scripts/build-nucleicd-linux.sh (the Static Linux SDK is
+  # toolchain-locked; the script fails loudly on a mismatch).
+  SWIFT_IMAGE: swift:6.3-bookworm
+
+jobs:
+  build-push:
+    runs-on: ubuntu-latest  # amd64 — the static cross-build works from any arch, native here
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve image reference
+        id: ref
+        run: |
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          tag="${{ github.event.inputs.tag || env.IMAGE_TAG }}"
+          echo "image=ghcr.io/${owner}/nucleic-runner" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Build static linux/amd64 nucleicd
+        run: |
+          docker run --rm -v "$PWD":/src -w /src "$SWIFT_IMAGE" \
+            scripts/build-nucleicd-linux.sh
+          cp .build/x86_64-swift-linux-musl/release/nucleicd containers/nucleic-runner/nucleicd
+
+      - name: Boot smoke test
+        # The §11.1 recipe: the static binary must boot, enroll with the deployed relay, listen,
+        # and mint a pairing code before it ships. Native amd64 here — no qemu needed. (This
+        # enrolls a throwaway room on the production relay; harmless per ANTIMATTER_RUNNER
+        # §11.1 — hash-derived roomIds can't squat and credentials age out.)
+        run: |
+          chmod +x containers/nucleic-runner/nucleicd
+          file containers/nucleic-runner/nucleicd
+          NUCLEIC_RUNNER_DATA_DIR=/tmp/rd-smoke NUCLEIC_RUNNER_NAME=CI \
+            timeout --signal=TERM 25 containers/nucleic-runner/nucleicd --print-pairing \
+            > /tmp/smoke.log 2>&1 || test $? -eq 124
+          cat /tmp/smoke.log
+          grep -q 'listening on: relay' /tmp/smoke.log
+          grep -q 'nucleic://pair' /tmp/smoke.log
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: containers/nucleic-runner
+          file: containers/nucleic-runner/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}
+            ${{ steps.ref.outputs.image }}:latest
+          provenance: false

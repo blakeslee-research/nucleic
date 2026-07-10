@@ -33,11 +33,22 @@ export interface Env {
   /** From address for the owner notification (must be on a Cloudflare Email-enabled domain). */
   TESTER_FROM_ADDRESS?: string;
 
+  // --- Antimatter runner wake hook (docs/ANTIMATTER_RUNNER.md §3) ---
+  /** The runner control plane's wake endpoint (e.g.
+   * `https://runner.nucleic.blakeslee.xyz/v1/hook/wake`). When set (with the secret below), a
+   * client connecting to a room with **no host present** nudges the runner Worker, which wakes
+   * the pool whose runner owns that room — relay presence → pool wake. Unset ⇒ no hook fires
+   * (rooms for ordinary Macs lose nothing; the runner Worker 404s an unknown room). */
+  RUNNER_WAKE_URL?: string;
+
   // Secrets (wrangler secret put)
   /** HMAC key the Worker signs/verifies relay tokens with. */
   RELAY_TOKEN_SECRET?: string;
   /** Bearer the host presents to mint membership tokens, revoke, or trigger an out-of-band push. */
   RELAY_ADMIN_SECRET?: string;
+  /** Shared secret presented to the runner wake hook — same value as the runner Worker's
+   * RUNNER_WAKE_SECRET. */
+  RUNNER_WAKE_SECRET?: string;
 
   // --- Phase C: APNS ---
   /** PKCS#8 PEM of the APNS auth key (.p8). */
