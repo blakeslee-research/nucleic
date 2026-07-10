@@ -63,6 +63,11 @@ public enum BackendID: String, Sendable, Codable {
     /// **Cursor CLI agent** over ACP (`cursor-agent acp`). ACP sibling on the shared `ACPBackend`;
     /// authenticates with `CURSOR_API_KEY` / `cursor-agent login`. Host-only in v1.
     case cursorAgent
+    /// **OpenClaw** over ACP (`openclaw acp`). ACP sibling on the shared `ACPBackend`, but unlike
+    /// the other wrappers `openclaw acp` is a *bridge*, not a self-contained harness: it forwards
+    /// prompts over WebSocket to a running OpenClaw Gateway, so a reachable Gateway is a
+    /// prerequisite for a turn to succeed. Host-only in v1.
+    case openclaw
     /// A user-configured ACP-compatible agent. Its executable and ACP-mode arguments live in
     /// Nucleic's agent settings; the stable backend id survives persistence and mesh sync without
     /// requiring a new protocol enum case for every ACP implementation.
@@ -71,13 +76,14 @@ public enum BackendID: String, Sendable, Codable {
     /// Infer the backend from a model SKU so the model picker doubles as the backend
     /// selector: Claude SKUs → `claudeCode`, OpenAI/Codex SKUs (`gpt-*`, `o3*`, `o4*`, or
     /// anything containing `codex`) → `codex`, xAI SKUs (`grok-*`) → `grok`, and each ACP wrapper
-    /// agent by its own SKU (`opencode`/`hermes`/`cursor-agent`). `nil` when unrecognized, so
+    /// agent by its own SKU (`opencode`/`openclaw`/`hermes`/`cursor-agent`). `nil` when unrecognized, so
     /// callers fall back to the project/app default.
     public static func forModel(_ model: String?) -> BackendID? {
         guard let model = model?.lowercased() else { return nil }
         if model.hasPrefix("claude") { return .claudeCode }
         if model.hasPrefix("grok") { return .grok }
         if model.hasPrefix("opencode") { return .opencode }
+        if model.hasPrefix("openclaw") { return .openclaw }
         if model.hasPrefix("hermes") { return .hermes }
         if model.hasPrefix("cursor") { return .cursorAgent }
         if model == "acp-agent" { return .acp }
@@ -97,7 +103,7 @@ public enum BackendID: String, Sendable, Codable {
     public var isCodexFamily: Bool {
         switch self {
         case .codex, .codexExec: return true
-        case .claudeCode, .grok, .opencode, .hermes, .cursorAgent, .acp: return false
+        case .claudeCode, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp: return false
         }
     }
 }

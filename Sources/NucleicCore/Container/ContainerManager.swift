@@ -107,6 +107,7 @@ public actor ContainerManager {
     public static let codexControlContainerName = "nucleic-control-codex" + channelSuffix
     public static let xaiControlContainerName = "nucleic-control-xai" + channelSuffix
     public static let opencodeControlContainerName = "nucleic-control-opencode" + channelSuffix
+    public static let openclawControlContainerName = "nucleic-control-openclaw" + channelSuffix
     public static let hermesControlContainerName = "nucleic-control-hermes" + channelSuffix
     public static let cursorControlContainerName = "nucleic-control-cursor" + channelSuffix
 
@@ -116,7 +117,8 @@ public actor ContainerManager {
     public static let allSharedControlContainerNames =
         [sharedControlContainerName, claudeControlContainerName,
          codexControlContainerName, xaiControlContainerName,
-         opencodeControlContainerName, hermesControlContainerName, cursorControlContainerName]
+         opencodeControlContainerName, openclawControlContainerName,
+         hermesControlContainerName, cursorControlContainerName]
 
     /// The shared control container a session should use, given its backend and whether
     /// backend-splitting is on. With splitting off, every backend shares `nucleic-control`; with it
@@ -131,6 +133,7 @@ public actor ContainerManager {
         case .codex, .codexExec: return codexControlContainerName
         case .grok: return xaiControlContainerName
         case .opencode: return opencodeControlContainerName
+        case .openclaw: return openclawControlContainerName
         case .hermes: return hermesControlContainerName
         case .cursorAgent: return cursorControlContainerName
         case .acp: return sharedControlContainerName
@@ -144,7 +147,8 @@ public actor ContainerManager {
     /// splitting is off it's the lone control sandbox, so there's no sibling for an agent to target.
     public nonisolated static let randomizedControlNames: Set<String> =
         [claudeControlContainerName, codexControlContainerName, xaiControlContainerName,
-         opencodeControlContainerName, hermesControlContainerName, cursorControlContainerName]
+         opencodeControlContainerName, openclawControlContainerName,
+         hermesControlContainerName, cursorControlContainerName]
 
     /// Friendly type label for a shared control container's *logical* name (Control panel heading).
     public nonisolated static func controlTypeLabel(forLogical logical: String) -> String {
@@ -153,6 +157,7 @@ public actor ContainerManager {
         case codexControlContainerName: return "Codex"
         case xaiControlContainerName: return "xAI"
         case opencodeControlContainerName: return "OpenCode"
+        case openclawControlContainerName: return "OpenClaw"
         case hermesControlContainerName: return "Hermes"
         case cursorControlContainerName: return "Cursor"
         default: return "Shared"

@@ -30,6 +30,10 @@ import Testing
 
     @Test func acpWrapperModelsRouteToTheirBackends() {
         #expect(BackendID.forModel("opencode") == .opencode)
+        // `opencode` and `openclaw` share an `openc` stem — `forModel` matches by prefix, so guard
+        // that neither SKU is swallowed by the other's branch.
+        #expect(BackendID.forModel("openclaw") == .openclaw)
+        #expect(BackendID.forModel("OpenClaw") == .openclaw)  // case-insensitive
         #expect(BackendID.forModel("hermes") == .hermes)
         #expect(BackendID.forModel("cursor-agent") == .cursorAgent)
         #expect(BackendID.forModel("Cursor-Agent") == .cursorAgent)  // case-insensitive
@@ -46,7 +50,7 @@ import Testing
     }
 
     @Test func acpWrapperAgentsAreNotCodexFamily() {
-        for backend in [BackendID.grok, .opencode, .hermes, .cursorAgent, .acp] {
+        for backend in [BackendID.grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp] {
             #expect(backend.isCodexFamily == false)
         }
     }

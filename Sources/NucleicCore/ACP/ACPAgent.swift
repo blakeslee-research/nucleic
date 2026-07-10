@@ -6,8 +6,8 @@ import Foundation
 /// JSON-RPC 2.0 over stdio with native `session/request_permission` approvals, so above the
 /// process spawn they are identical (ADAPTERS §5); only these fields vary.
 ///
-/// **Confidence:** Grok is validated against the shipped `grok agent stdio`; the three wrapper
-/// agents (OpenCode/Hermes/Cursor) are pinned from each vendor's ACP docs (the `<bin> acp`
+/// **Confidence:** Grok is validated against the shipped `grok agent stdio`; the four wrapper
+/// agents (OpenCode/OpenClaw/Hermes/Cursor) are pinned from each vendor's ACP docs (the `<bin> acp`
 /// invocation is confirmed) but their auth env-var names / on-disk credential paths are
 /// best-effort and marked 🔴 — re-pin from a live capture, exactly as Grok was (GROK_ADAPTER §6).
 public struct ACPAgent: Sendable, Equatable {
@@ -96,8 +96,22 @@ public struct ACPAgent: Sendable, Equatable {
         authEnvVars: ["CURSOR_API_KEY"],
         credentialFile: ".cursor/cli-config.json")
 
+    /// OpenClaw — `openclaw acp` (docs.openclaw.ai/cli/acp). Unlike the other wrappers this is a
+    /// **bridge**, not a self-contained harness: it speaks ACP over stdio but forwards every prompt
+    /// over WebSocket to a running OpenClaw Gateway, which owns the actual model + tools. A
+    /// reachable Gateway is therefore a prerequisite — `openclaw` being on PATH is necessary but
+    /// not sufficient, and the availability probe below can't see the Gateway (see
+    /// `ProviderAvailability`). Auth is the Gateway token/password. 🔴 credential path best-effort:
+    /// pinned from the docs' `--token-file ~/.openclaw/gateway.token` example, not a live capture.
+    public static let openclaw = ACPAgent(
+        backend: .openclaw, displayName: "OpenClaw", executable: "openclaw",
+        launchArgs: ["acp"], sku: "openclaw",
+        containerHomeDirs: [".openclaw", ".config/openclaw"],
+        authEnvVars: ["OPENCLAW_GATEWAY_TOKEN", "OPENCLAW_GATEWAY_PASSWORD"],
+        credentialFile: ".openclaw/gateway.token")
+
     /// Built-in ACP profiles, in display order.
-    public static let all: [ACPAgent] = [grok, opencode, hermes, cursorAgent]
+    public static let all: [ACPAgent] = [grok, opencode, openclaw, hermes, cursorAgent]
 
     /// The user's catch-all ACP profile. Environment variables take precedence so the headless
     /// runner can be configured without macOS defaults. Arguments use ordinary shell-style

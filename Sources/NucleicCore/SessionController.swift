@@ -607,7 +607,7 @@ public actor SessionController {
                 let hostAuth = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
                 CodexAuthFile.copyIfNewer(from: hostAuth, to: containerAuth)
             }
-        case .grok, .opencode, .hermes, .cursorAgent, .acp:
+        case .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp:
             // ACP wrapper agents store auth as plain files under `$HOME` (like Codex/Grok). Seed
             // each of the agent's known home dirs so a sandboxed run authenticates as the user.
             // Host-only in v1, so this path is exercised only if containers are enabled for them.

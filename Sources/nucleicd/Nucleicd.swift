@@ -185,7 +185,7 @@ struct Nucleicd {
                     macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
                     approvalServerRegistry: approvalServerRegistry)
-            case .grok, .opencode, .hermes, .cursorAgent, .acp:
+            case .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp:
                 let agent = ACPAgent.forBackend(session.backend) ?? .grok
                 return ACPBackend(
                     configuration: .init(agent: agent),

@@ -429,7 +429,9 @@ fixtures/codex-exec/<version>/        01-turn.jsonl    02-file-change.jsonl   # 
 
 ## 5. Generic ACP agents
 
-The Grok transport is shared by `ACPBackend`: any command that implements Agent Client Protocol over newline-delimited JSON-RPC stdio can use the same session, streaming, cancellation, resume, and permission bridge. Built-in profiles cover Grok, OpenCode, Hermes, and Cursor Agent. Settings → Agents → Custom ACP agent adds a catch-all profile with an executable and shell-style argument field; arguments are split by Nucleic and passed directly, never evaluated by a shell.
+The Grok transport is shared by `ACPBackend`: any command that implements Agent Client Protocol over newline-delimited JSON-RPC stdio can use the same session, streaming, cancellation, resume, and permission bridge. Built-in profiles cover Grok, OpenCode, OpenClaw, Hermes, and Cursor Agent. Settings → Agents → Custom ACP agent adds a catch-all profile with an executable and shell-style argument field; arguments are split by Nucleic and passed directly, never evaluated by a shell.
+
+OpenClaw is the one built-in profile that is not a self-contained harness. `openclaw acp` is a *bridge*: it speaks ACP over stdio but forwards each prompt over WebSocket to a running OpenClaw Gateway, which owns the model and the tools. Two consequences. First, a reachable Gateway is a prerequisite, and the Settings connection dot cannot see it — the probe only checks that `openclaw` is on `PATH` and that a Gateway token is present, so a green dot with a down Gateway still fails on the first turn. Second, the bridge never calls the client-side `fs/read_text_file`, `fs/write_text_file`, or `terminal/*` methods, so OpenClaw touches the working tree through its own tools rather than through Nucleic.
 
 Headless runners configure the same profile with `NUCLEIC_ACP_EXECUTABLE` and `NUCLEIC_ACP_ARGUMENTS`. Generic executables run on the host unless a compiled profile explicitly declares that the binary is included in Nucleic’s sandbox image. The stable wire identity is `BackendID.acp`, and the model selector SKU is `acp-agent`.
 
