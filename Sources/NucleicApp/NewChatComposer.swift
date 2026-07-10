@@ -256,18 +256,6 @@ struct NewChatComposer: View {
         }
     }
 
-    /// The keystroke that starts the chat and follows into it, mirrored in the floating header hint.
-    private var startHint: String {
-        switch submitMode {
-        case .returnSends: "↵"
-        case .modifierSends: "⌘↵"
-        }
-    }
-
-    /// The keystroke that starts the chat but stays put (fires it off in the background). Always
-    /// the ⌘⇧Return variant regardless of submit mode.
-    private var backgroundHint: String { "⌘⇧↵" }
-
     private func loadBranches() async {
         guard let project = selectedProject else { branches = []; return }
         branches = await store.branches(in: project)
