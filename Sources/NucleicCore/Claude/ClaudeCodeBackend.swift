@@ -1256,7 +1256,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
-            workdir: "/Volumes/My Shared Files/\(shareName)",
+            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         do {
@@ -1317,7 +1317,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
-            workdir: "/Volumes/My Shared Files/\(shareName)",
+            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         let runningName: String
