@@ -21,7 +21,10 @@ import Foundation
 /// container (Nucleic Control, control plane enabled) it execs inside it — stdio over vsock, with the
 /// git/gh/command interceptor wired to the shared per-container server. (`sandboxModes = []` refers to
 /// Codex-style in-process sandbox levels, which ACP doesn't expose — distinct from the container.)
-public actor GrokACPBackend: AgentBackend {
+public actor ACPBackend: AgentBackend {
+    /// Nominal protocol id (never read externally — the live backend identity travels on each
+    /// emitted `AgentEvent.backend`, taken from `configuration.agent.backend`). Defaults to Grok,
+    /// the original ACP agent.
     public static let id = BackendID.grok
 
     public nonisolated let capabilities = BackendCapabilities(
@@ -36,20 +39,25 @@ public actor GrokACPBackend: AgentBackend {
         followUpWhileRunning: false)                      // single-shot per turn; resume next turn
 
     public struct Configuration: Sendable {
-        /// Executable name (resolved via PATH) or absolute path. Tests point this at the
-        /// fake-grok stub (OBSERVABILITY B.4).
+        /// Which ACP agent this backend drives (invocation, auth, seeding). Defaults to Grok, the
+        /// original ACP agent, so existing Grok call sites/tests are unchanged.
+        public var agent: ACPAgent
+        /// Executable name (resolved via PATH) or absolute path. Defaults to `agent.executable`;
+        /// tests override it to point at a fake stub (OBSERVABILITY B.4).
         public var executable: String
         public var clientName: String
         public var clientVersion: String
         public var now: @Sendable () -> Date
 
         public init(
-            executable: String = "grok",
+            agent: ACPAgent = .grok,
+            executable: String? = nil,
             clientName: String = "Nucleic",
             clientVersion: String = "0.1",
             now: @escaping @Sendable () -> Date = { Date() }
         ) {
-            self.executable = executable
+            self.agent = agent
+            self.executable = executable ?? agent.executable
             self.clientName = clientName
             self.clientVersion = clientVersion
             self.now = now
@@ -192,7 +200,7 @@ public actor GrokACPBackend: AgentBackend {
             return
         }
 
-        let stderrTail = GrokStderrTail()
+        let stderrTail = ACPStderrTail()
         do {
             // 1. Spawn `grok agent stdio` — inside the shared control container (stdio over vsock)
             // when this run carries a vsock control socket, else on the host. The container path is
@@ -259,12 +267,12 @@ public actor GrokACPBackend: AgentBackend {
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
-                    argv: [configuration.executable, "agent", "stdio"],
+                    argv: [configuration.executable] + configuration.agent.launchArgs,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
                 let spec = ProcessSpec(
                     executable: configuration.executable,
-                    args: ["agent", "stdio"],
+                    args: configuration.agent.launchArgs,
                     cwd: run.worktree,
                     env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new },
                     stdinMode: .pipe)
@@ -277,7 +285,8 @@ public actor GrokACPBackend: AgentBackend {
                     let text = String(decoding: line, as: UTF8.self)
                     stderrTail.append(text)
                     if ProcessInfo.processInfo.environment["NUCLEIC_DEBUG_STDERR"] != nil {
-                        FileHandle.standardError.write(Data(("grok-stderr: " + text + "\n").utf8))
+                        let tag = self.configuration.agent.executable
+                        FileHandle.standardError.write(Data(("\(tag)-stderr: " + text + "\n").utf8))
                     }
                 }
             }
@@ -370,7 +379,7 @@ public actor GrokACPBackend: AgentBackend {
                         AgentError(
                             recoverable: false,
                             message: BackendDiagnostics.abnormalExitMessage(
-                                tool: "grok", exitCode: exitCode,
+                                tool: configuration.agent.executable, exitCode: exitCode,
                                 stderrTail: stderrTail.joined(), containerized: false))),
                     nativeType: nil)
                 finishRun(outcome: .errored)
@@ -730,14 +739,18 @@ public actor GrokACPBackend: AgentBackend {
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"),
                 seq: provisionalSeq,
                 at: configuration.now(),
-                backend: .grok,
+                backend: configuration.agent.backend,
                 nativeType: nativeType,
                 kind: kind))
     }
 }
 
+/// Backward-compatible name for the generic ACP backend, kept so existing Grok call sites and
+/// tests (`GrokACPBackend(...)`) keep compiling; new agents construct `ACPBackend` with a profile.
+public typealias GrokACPBackend = ACPBackend
+
 /// Ring of recent stderr lines, kept for the synthesized error message on an abnormal exit.
-private final class GrokStderrTail: @unchecked Sendable {
+private final class ACPStderrTail: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
 

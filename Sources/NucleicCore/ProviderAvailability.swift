@@ -71,13 +71,17 @@ public enum ProviderAvailability {
                   // OPENAI_API_KEY, else the credentials `codex login` writes.
                   envKeyPresent("OPENAI_API_KEY") || credentialFileExists(".codex/auth.json")
               }),
-        Probe(backend: .grok, name: "Grok Build", executable: "grok",
-              isAuthenticated: {
-                  // XAI_API_KEY (Grok Build prefers it over login), else the config
-                  // `grok auth login` persists under ~/.grok (GROK_ADAPTER §1).
-                  envKeyPresent("XAI_API_KEY") || credentialFileExists(".grok/config.toml")
-              }),
     ]
+        // The ACP agents (Grok + the wrapper agents) share one probe shape driven by their profile:
+        // any auth env var present, else the CLI's on-disk credential file. Listed after the
+        // native providers, in `ACPAgent.all` order.
+        + ACPAgent.all.map { agent in
+            Probe(backend: agent.backend, name: agent.displayName, executable: agent.executable,
+                  isAuthenticated: {
+                      agent.authEnvVars.contains(where: envKeyPresent)
+                          || (agent.credentialFile.map(credentialFileExists) ?? false)
+                  })
+        }
 
     /// Probe every provider concurrently, returning their statuses in display order.
     public static func probeAll(processHost: ProcessHost = ProcessHost()) async -> [ProviderStatus] {

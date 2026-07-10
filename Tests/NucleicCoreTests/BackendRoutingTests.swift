@@ -22,6 +22,33 @@ import Testing
         #expect(BackendID.forModel("GPT-5.5") == .codex)  // case-insensitive
     }
 
+    @Test func grokModelsRouteToGrok() {
+        #expect(BackendID.forModel("grok-build") == .grok)
+        #expect(BackendID.forModel("GROK-BUILD") == .grok)  // case-insensitive
+    }
+
+    @Test func acpWrapperModelsRouteToTheirBackends() {
+        #expect(BackendID.forModel("opencode") == .opencode)
+        #expect(BackendID.forModel("hermes") == .hermes)
+        #expect(BackendID.forModel("cursor-agent") == .cursorAgent)
+        #expect(BackendID.forModel("Cursor-Agent") == .cursorAgent)  // case-insensitive
+    }
+
+    /// Every offered SKU must resolve to a backend, and each ACP wrapper SKU's `ACPAgent` profile
+    /// must round-trip back to the same backend — the two sources of truth agree.
+    @Test func everyACPAgentProfileRoundTrips() {
+        for agent in ACPAgent.all {
+            #expect(BackendID.forModel(agent.sku) == agent.backend)
+            #expect(ACPAgent.forBackend(agent.backend)?.sku == agent.sku)
+        }
+    }
+
+    @Test func acpWrapperAgentsAreNotCodexFamily() {
+        for backend in [BackendID.grok, .opencode, .hermes, .cursorAgent] {
+            #expect(backend.isCodexFamily == false)
+        }
+    }
+
     @Test func unknownModelIsUnclassified() {
         #expect(BackendID.forModel("mystery-model") == nil)
         #expect(BackendID.forModel(nil) == nil)

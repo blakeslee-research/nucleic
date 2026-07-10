@@ -191,6 +191,9 @@ extension LiveActivitySnapshot {
         case .claudeCode: return "claude"
         case .codex, .codexExec: return "codex"
         case .grok: return "grok"
+        case .opencode: return "opencode"
+        case .hermes: return "hermes"
+        case .cursorAgent: return "cursor"
         }
     }
 

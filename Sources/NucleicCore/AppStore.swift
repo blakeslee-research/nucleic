@@ -5842,8 +5842,7 @@ public final class AppStore: ConflictArbiter {
         // storm during an Anthropic outage, a failed run) and can beat the 30s status poll. Pull
         // that provider's status feed now so the incident indicator lights up promptly; the call
         // coalesces storms and no-ops when polling is off or the provider is disabled.
-        if case .error = event.kind {
-            let provider = StatusProvider.forBackend(snapshot.session.backend)
+        if case .error = event.kind, let provider = StatusProvider.forBackend(snapshot.session.backend) {
             Task { [weak self] in await self?.refreshStatusFeedOnError(for: provider) }
         }
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
