@@ -272,7 +272,8 @@ public actor SessionController {
         allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false,
         allowLinuxVMExec: Bool = false, allowLinuxVMComputer: Bool = false,
         allowAgentContainers: Bool = false,
-        defaultComputerUseVMType: ComputerUseVMType = .linux
+        defaultComputerUseVMType: ComputerUseVMType = .linux,
+        maxConcurrentVMs: Int = MacVMSettings.defaultMaxConcurrentVMs
     ) -> String {
         let base = """
             Build environment: you are running inside a Linux container sandbox, not on the macOS \
