@@ -460,7 +460,7 @@ private struct MacVMSettingsTab: View {
     @AppStorage(MacVMSettings.exposeByDefaultKey) private var exposeByDefault = true
     @AppStorage(MacVMSettings.computerUseByDefaultKey) private var computerUseByDefault = true
     @AppStorage(MacVMSettings.axAgentEnabledKey) private var axAgentEnabled = false
-    @AppStorage(MacVMSettings.alwaysOpenGuestDisplayKey) private var alwaysOpenGuestDisplay = false
+    @AppStorage(MacVMSettings.autoOpenVMMonitorsKey) private var autoOpenVMMonitors = false
     @AppStorage(MacVMSettings.restoreImageURLKey) private var restoreImageURL = ""
     @AppStorage(MacVMSettings.restoreImageChoiceKey) private var restoreImageChoice = "macos27-devbeta"
     @AppStorage(MacVMSettings.vmCPUsKey) private var vmCPUs = MacVMSettings.defaultVMCPUs
@@ -504,8 +504,6 @@ private struct MacVMSettingsTab: View {
     @State private var confirmingBaseDelete = false
     /// Whether the base-build diagnostic monitor window is currently shown.
     @State private var observingBaseVM = false
-    /// Whether the "Advanced" power-user toggles under the service section are expanded.
-    @State private var serviceAdvancedExpanded = false
     /// Whether the (design-only) Linux "Packages…" panel is presented.
     @State private var showingPackages = false
     /// Host paths of the user-picked `.app` bundles to bake into the base image's `/Applications`
@@ -691,10 +689,6 @@ private struct MacVMSettingsTab: View {
 
             commonPackagesControls
 
-            DisclosureGroup("Advanced", isExpanded: $serviceAdvancedExpanded) {
-                Toggle("Always open VM guest display", isOn: $alwaysOpenGuestDisplay)
-                    .disabled(!serviceEnabled || !supported)
-            }
         }
         .disabled(!serviceEnabled || !supported)
         .confirmationDialog(
@@ -983,6 +977,12 @@ private struct MacVMSettingsTab: View {
                 Toggle("Let agents create lightweight containers for simpler work",
                     isOn: $agentContainersEnabled)
                     .disabled(!containerServiceEnabled)
+
+                Toggle("Automatically open VM monitors", isOn: $autoOpenVMMonitors)
+                    .disabled(!anyServiceEnabled || !supported)
+                Text("Shows the open chat's VM screen in the right column while it has a VM running, "
+                    + "and closes it again when you switch to a chat without one.")
+                    .settingsCaption()
             }
     }
 
@@ -1973,6 +1973,7 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
     @AppStorage(ModelCatalog.defaultSupervisorModelKey) private var defaultSupervisorModel = ModelCatalog.fallbackSupervisorModel
     @AppStorage(ModelCatalog.defaultOrchestraWorkerModelKey) private var defaultOrchestraWorkerModel = ModelCatalog.fallbackOrchestraWorkerModel
+    @AppStorage(ModelCatalog.defaultOrchestraMaxWorkersKey) private var defaultOrchestraMaxWorkers = ModelCatalog.fallbackOrchestraMaxWorkers
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
@@ -2014,6 +2015,12 @@ private struct AgentsSettingsTab: View {
                         ).tag(sku)
                     }
                 }
+                Picker("Max concurrent workers", selection: $defaultOrchestraMaxWorkers) {
+                    ForEach(ModelCatalog.orchestraMaxWorkerChoices, id: \.self) { count in
+                        Text(count <= 0 ? "Unlimited" : "\(count)").tag(count)
+                    }
+                }
+                .help("How many worker subagents the supervisor may run at once. Extra spawns wait for a free slot. The fan-out multiplies token usage, so raise this deliberately.")
             }
 
             Section("Backend") {
@@ -2057,6 +2064,7 @@ private struct AgentsSettingsTab: View {
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }
         .onChange(of: defaultSupervisorModel) { _, _ in pushDefaults() }
         .onChange(of: defaultOrchestraWorkerModel) { _, _ in pushDefaults() }
+        .onChange(of: defaultOrchestraMaxWorkers) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
         .onChange(of: defaultAutoShip) { _, _ in
             if defaultAutoShip { defaultAuto = true }  // shipping implies autonomous
@@ -2069,6 +2077,7 @@ private struct AgentsSettingsTab: View {
         store.defaultEffort = defaultEffort
         store.defaultSupervisorModel = defaultSupervisorModel
         store.defaultOrchestraWorkerModel = defaultOrchestraWorkerModel
+        store.defaultOrchestraMaxConcurrentWorkers = defaultOrchestraMaxWorkers
         store.defaultAuto = defaultAuto
         store.defaultAutoShip = defaultAutoShip
     }

@@ -9,9 +9,9 @@ import NucleicCore
 /// still-pending approval, so the agent's `mac_vm_request_operator` call stays blocked until the user
 /// finishes ("I did it"), gives up ("Couldn't do it"), or closes the popup (treated as declining).
 ///
-/// App-level and single-shot (one hand-off at a time — the agent blocks on each call), modeled on
-/// `MacVMGuestDisplayController`. The interactive guest window itself is the real `VZVirtualMachineView`
-/// surface (`MacVMComputerSurface`), brought on-screen via `AppStore.presentMacVMOperatorViewer`.
+/// App-level and single-shot (one hand-off at a time — the agent blocks on each call). The interactive
+/// guest window itself is the real `VZVirtualMachineView` surface (`MacVMComputerSurface`), brought
+/// on-screen via `AppStore.presentMacVMOperatorViewer`.
 @MainActor
 final class MacVMOperatorAssistController: NSObject, NSWindowDelegate {
     static let shared = MacVMOperatorAssistController()

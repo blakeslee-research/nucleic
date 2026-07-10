@@ -121,6 +121,11 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// identically; the UI differentiates only by a globe. Remote summaries are built from the
     /// peer's mirrored `WireSessionSummary` (see `init(wire:hostID:)`).
     public var hostID: String?
+    /// Set when this session is a machine-spawned subagent (Orchestra's `nucleic_subagent` tool) —
+    /// the spawning parent session's id. Drives `isSubagent`: hidden from the sidebar, listed under
+    /// its parent's Subagents panel. `nil` for a user-started chat. Not carried on the wire, so a
+    /// remote summary always reads `nil` (see the Mesh caveat).
+    public var spawnedBySessionID: SessionID?
 
     public init(
         _ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil,
@@ -148,6 +153,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.movedTo = movedTo
         self.arrivedFromDeviceID = session.arrivedFromDeviceID
         self.hostID = nil
+        self.spawnedBySessionID = session.spawnedBySessionID
     }
 
     /// Build a summary for a session that lives on a peer Mac (mesh session sync), from the
@@ -184,6 +190,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.movedTo = wire.movedTo
         self.arrivedFromDeviceID = wire.arrivedFrom?.deviceID
         self.hostID = hostID
+        self.spawnedBySessionID = nil
     }
 
     /// List-row identity for the sidebar's per-project session rows. Origin-qualified because
@@ -211,6 +218,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         else { return nil }
         return questions.count
     }
+
+    /// Whether this chat is a machine-spawned subagent (Orchestra worker) — the marker the sidebar
+    /// filters on and the Subagents panel lists by. See `spawnedBySessionID`.
+    public var isSubagent: Bool { spawnedBySessionID != nil }
 
     /// Whether the user has selected orchestra (orchestration) mode for this chat — the *raw*
     /// per-session effort, not control-gated. This stays true for a stray "orchestra" effort on a
@@ -631,6 +642,12 @@ public final class AppStore: ConflictArbiter {
     public var defaultEffort: String?
     public var defaultSupervisorModel: String?
     public var defaultOrchestraWorkerModel: String?
+    /// Cap on how many Orchestra workers one supervisor may run concurrently (set by the app from
+    /// Settings). `<= 0` means unlimited. Enforced by `spawnOrchestraSubagent`, which parks a
+    /// worker's `nucleic_subagent` call until a slot frees, so an over-eager fan-out queues rather
+    /// than launching an unbounded wave. Defaults to a modest cap so a headless/test store that's
+    /// never configured still bounds concurrency.
+    public var defaultOrchestraMaxConcurrentWorkers: Int = 4
     public var defaultAuto: Bool = false
     public var defaultAutoShip: Bool = false
 
@@ -1331,6 +1348,11 @@ public final class AppStore: ConflictArbiter {
         await containerManager?.reconcile(activeSessions: Array(controllers.keys))
         // Same on-disk GC for macOS-VM clones (daemonless — no live guest survives the process).
         await macVMManager?.reconcile(activeSessions: Array(controllers.keys))
+        // Teach the VM engine which chats' VMs are reclaimable when the concurrent-VM ceiling is hit,
+        // so a fan-out of agents evicts a stalest *done* chat's VM (or queues) instead of failing a boot.
+        await macVMManager?.setEvictionPolicy { [weak self] occupying in
+            await self?.evictableVMsRanked(among: occupying) ?? []
+        }
         // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
         await reconstructLocks()
         // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
@@ -1735,6 +1757,41 @@ public final class AppStore: ConflictArbiter {
     /// availability note.
     public nonisolated var macVMSupported: Bool { MacVMManager.isSupported }
 
+    /// Admission policy for the concurrent-VM ceiling (injected into ``MacVMManager`` at launch). Given
+    /// the names of the VMs currently holding slots, return the subset whose owning chat is *done* — no
+    /// turn in flight, i.e. sitting in the brief idle-hold window a chat keeps its VM after completing —
+    /// ordered **stalest-interaction first**. When a session's VM boot would exceed the ceiling, the
+    /// engine reclaims the first name returned here (shutting down the least-recently-used done chat's
+    /// VM and keeping the more recent), granting the freed slot to the requester; an empty result tells
+    /// it to queue instead (every occupied slot is an actively-working chat). VMs owned by busy chats are
+    /// never returned, so live work is never evicted out from under a running command. Runs on the main
+    /// actor off `summaries`, the same session state the sidebar shows. See ``MacVMEngine/ensureRunning(_:)``.
+    func evictableVMsRanked(among occupying: [String]) -> [String] {
+        Self.rankEvictableVMs(among: occupying, summaries: summaries)
+    }
+
+    /// Pure ranking behind ``evictableVMsRanked(among:)`` — factored out so the admission policy can be
+    /// unit-tested without standing up a full `AppStore`. Keeps only VMs owned by a local, non-archived,
+    /// *done* chat (no turn in flight) and orders them stalest-interaction first. See that method.
+    nonisolated static func rankEvictableVMs(
+        among occupying: [String], summaries: [SessionSummary]
+    ) -> [String] {
+        // Invert the deterministic per-session VM names back to their chats. Only local, non-archived
+        // sessions can own a VM running on this host (a peer/mirrored session's VM lives on its own Mac).
+        var summaryByVM: [String: SessionSummary] = [:]
+        for summary in summaries where summary.hostID == nil && !summary.archived {
+            summaryByVM[MacVMManager.vmName(for: summary.id)] = summary
+            summaryByVM[MacVMManager.linuxVMName(for: summary.id)] = summary
+        }
+        let candidates: [(name: String, lastUsed: Date)] = occupying.compactMap { name in
+            guard let summary = summaryByVM[name], !summary.status.hasTurnInFlight else { return nil }
+            // Rank by last *user* interaction; fall back to `updatedAt` for a chat that never received a
+            // user message (or predates the field), so a candidate always has a comparable timestamp.
+            return (name, summary.lastUserMessageAt ?? summary.updatedAt)
+        }
+        return candidates.sorted { $0.lastUsed < $1.lastUsed }.map(\.name)
+    }
+
     /// The one-time base-image build progress (download / install / provision), for the panel's bar.
     /// `nil` when nothing is building. No-op → `nil` when no manager is wired.
     public func macVMBaseProgress() async -> MacVMBaseProgress? {
@@ -1895,6 +1952,15 @@ public final class AppStore: ConflictArbiter {
     public func captureMacVMScreen(name: String) async -> String? {
         guard let macVMManager else { return nil }
         return await macVMManager.captureScreen(name: name)
+    }
+
+    /// Whether the named per-session VM is running a headless `mac_vm_exec` command right now with no
+    /// screen-driving (`mac_vm_computer`) action in flight — the guest is working but its screen is
+    /// static. The live monitor polls this to overlay a "Working in the background…" hint so a frozen
+    /// frame doesn't read as a hang. `false` when the service isn't wired.
+    public func macVMWorkingInBackground(name: String) async -> Bool {
+        guard let macVMManager else { return false }
+        return await macVMManager.isWorkingInBackground(name: name)
     }
 
     /// Show or hide the **operator-assist viewer** for the named session VM — the live, interactive
@@ -4631,7 +4697,8 @@ public final class AppStore: ConflictArbiter {
     /// message (newest first) so the chats you're actively talking to rise to the top.
     /// Chats that have never received a user message fall back to their creation time.
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
-        Self.sidebarOrder(summaries.filter { $0.projectID == projectID && !$0.archived })
+        Self.sidebarOrder(
+            summaries.filter { $0.projectID == projectID && !$0.archived && !$0.isSubagent })
     }
 
     /// The origin-aware variant the unified sidebar renders through (mesh session sync): a
@@ -4640,7 +4707,7 @@ public final class AppStore: ConflictArbiter {
     /// Macs holding the same id (a migrated app database) can't cross their session lists.
     /// Same shape, same comparator, either origin.
     public func summaries(for project: ProjectSummary) -> [SessionSummary] {
-        Self.sidebarOrder(sessionPool(of: project).filter { !$0.archived })
+        Self.sidebarOrder(sessionPool(of: project).filter { !$0.archived && !$0.isSubagent })
     }
 
     /// Favorites pinned on top, then newest user message (falling back to creation) first.
@@ -4680,14 +4747,14 @@ public final class AppStore: ConflictArbiter {
 
     public func archivedSummaries(for projectID: ProjectID) -> [SessionSummary] {
         summaries
-            .filter { $0.projectID == projectID && $0.archived }
+            .filter { $0.projectID == projectID && $0.archived && !$0.isSubagent }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     /// Origin-aware variant for the unified sidebar — see `summaries(for project:)`.
     public func archivedSummaries(for project: ProjectSummary) -> [SessionSummary] {
         sessionPool(of: project)
-            .filter { $0.archived }
+            .filter { $0.archived && !$0.isSubagent }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
@@ -4697,7 +4764,7 @@ public final class AppStore: ConflictArbiter {
     /// section, which shows the session title with its project name as subtext.
     public func recentSummaries(limit: Int = 8) -> [SessionSummary] {
         (summaries + remoteSummaries())
-            .filter { !$0.archived }
+            .filter { !$0.archived && !$0.isSubagent }
             .sorted { $0.updatedAt > $1.updatedAt }
             .prefix(limit)
             .map { $0 }
@@ -4728,7 +4795,17 @@ public final class AppStore: ConflictArbiter {
     /// reflects the true count of the day's chats rather than just the rows on screen.
     public func recentCount(within window: TimeInterval = 24 * 3600, now: Date = Date()) -> Int {
         (summaries + remoteSummaries())
-            .filter { !$0.archived && now.timeIntervalSince($0.updatedAt) < window }.count
+            .filter { !$0.archived && !$0.isSubagent && now.timeIntervalSince($0.updatedAt) < window }
+            .count
+    }
+
+    /// The subagents spawned by `sessionID` (Orchestra workers), oldest first — the list behind a
+    /// chat's Subagents panel. These are hidden from the sidebar (`isSubagent`) but stay in
+    /// `summaries`, so this reads straight off it and updates live as workers spawn and finish.
+    public func subagentSummaries(for sessionID: SessionID) -> [SessionSummary] {
+        summaries
+            .filter { $0.spawnedBySessionID == sessionID }
+            .sorted { $0.createdAt < $1.createdAt }
     }
 
     // MARK: - Session lifecycle
@@ -4766,7 +4843,8 @@ public final class AppStore: ConflictArbiter {
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
-        autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false
+        autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
+        spawnedBy: SessionID? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
@@ -4850,6 +4928,7 @@ public final class AppStore: ConflictArbiter {
             parentRef: nvrsionBranch ?? resolvedBase.value,
             rootRef: nvrsionBranch ?? parentSession?.rootRef ?? resolvedBase.value,
             parentSessionID: nvrsionBranch != nil ? nil : parentSession?.id,
+            spawnedBySessionID: spawnedBy,
             model: resolvedModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
@@ -4892,9 +4971,39 @@ public final class AppStore: ConflictArbiter {
     }
 
 
+    /// Live count of Orchestra workers currently occupying a concurrency slot, and the FIFO queue
+    /// of `nucleic_subagent` calls parked waiting for one. Both are `@MainActor`-isolated, so their
+    /// mutations never race. See `defaultOrchestraMaxConcurrentWorkers`.
+    private var orchestraWorkersRunning = 0
+    private var orchestraWorkerWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Park until a worker slot is free, honoring the configured cap. `<= 0` means unlimited, so it
+    /// returns immediately. Waiters wake in FIFO order as slots are released. Always pair with
+    /// `releaseOrchestraWorkerSlot()` (via `defer`) so a thrown/early-returning spawn frees its slot.
+    private func acquireOrchestraWorkerSlot() async {
+        let limit = defaultOrchestraMaxConcurrentWorkers
+        if limit > 0 {
+            while orchestraWorkersRunning >= limit {
+                await withCheckedContinuation { orchestraWorkerWaiters.append($0) }
+            }
+        }
+        orchestraWorkersRunning += 1
+    }
+
+    private func releaseOrchestraWorkerSlot() {
+        orchestraWorkersRunning -= 1
+        if !orchestraWorkerWaiters.isEmpty {
+            orchestraWorkerWaiters.removeFirst().resume()
+        }
+    }
+
     /// Spawn one Orchestra worker as a first-class Nucleic session and wait for its turn to finish.
     /// The parent receives the worker's final assistant text, while the app retains the full child
     /// lifecycle: sidebar row, transcript, approvals, sandbox/container command observation, and model.
+    ///
+    /// Concurrency: the supervisor may issue several `nucleic_subagent` calls in one turn; each runs
+    /// here on its own task and blocks on `controller.join()`, so the workers execute in parallel,
+    /// bounded by `defaultOrchestraMaxConcurrentWorkers` — excess calls park in `acquireOrchestraWorkerSlot`.
     private func spawnOrchestraSubagent(
         _ request: OrchestraSubagentRequest, parent: Session, project: Project
     ) async -> OrchestraSubagentResult {
@@ -4902,13 +5011,17 @@ public final class AppStore: ConflictArbiter {
         guard !prompt.isEmpty else {
             return .denied(message: "Worker prompt is required.")
         }
+        // Bound concurrent workers to the user's cap; parks here until a slot frees.
+        await acquireOrchestraWorkerSlot()
+        defer { releaseOrchestraWorkerSlot() }
         let workerModel = defaultOrchestraWorkerModel ?? parent.model
         let title = Self.orchestraWorkerTitle(for: request.task)
         do {
             let id = try await createSession(
                 in: project, title: title, prompt: prompt,
                 model: workerModel, effort: OrchestrationMode.resolvedOrchestraEffort,
-                useWorktree: !project.nvrsionActive, auto: true, autoShip: false)
+                useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
+                spawnedBy: parent.id)
             guard let controller = controllers[id] else {
                 return .failed(
                     sessionID: id, title: title, model: workerModel,

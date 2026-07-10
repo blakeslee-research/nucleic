@@ -191,6 +191,12 @@ enum ModelCatalog {
     static let fallbackEffort = "high"
     static let fallbackSupervisorModel = "claude-fable-5"
     static let fallbackOrchestraWorkerModel = "claude-sonnet-5"
+    /// How many Orchestra workers the supervisor may run at once by default. The fan-out
+    /// multiplies token usage, so this bounds a single supervisor's concurrent workers rather
+    /// than letting an over-eager fan-out spawn an unlimited wave. `0` means "unlimited".
+    static let fallbackOrchestraMaxWorkers = 4
+    /// The discrete choices offered in Settings for the concurrent-worker cap; `0` = Unlimited.
+    static let orchestraMaxWorkerChoices = [0, 2, 3, 4, 6, 8, 12, 16]
 
     /// Per-provider default model + effort, **highest priority first**, used to pick a new-chat
     /// default the user can actually run. The first provider the user has connected wins: Claude
@@ -249,6 +255,7 @@ enum ModelCatalog {
     static let defaultEffortKey = "nucleic.defaultEffort"
     static let defaultSupervisorModelKey = "nucleic.defaultSupervisorModel"
     static let defaultOrchestraWorkerModelKey = "nucleic.defaultOrchestraWorkerModel"
+    static let defaultOrchestraMaxWorkersKey = "nucleic.defaultOrchestraMaxConcurrentWorkers"
     static let defaultAutoKey = "nucleic.defaultAuto"
     static let defaultAutoShipKey = "nucleic.defaultAutoShip"
 
@@ -263,6 +270,11 @@ enum ModelCatalog {
     }
     static var storedDefaultOrchestraWorkerModel: String {
         UserDefaults.standard.string(forKey: defaultOrchestraWorkerModelKey) ?? fallbackOrchestraWorkerModel
+    }
+    /// The stored concurrent-worker cap, or the fallback when unset. `object(forKey:)` (not
+    /// `integer(forKey:)`) so an explicit `0` (Unlimited) is preserved rather than read as unset.
+    static var storedDefaultOrchestraMaxWorkers: Int {
+        UserDefaults.standard.object(forKey: defaultOrchestraMaxWorkersKey) as? Int ?? fallbackOrchestraMaxWorkers
     }
     static var storedDefaultAuto: Bool {
         UserDefaults.standard.bool(forKey: defaultAutoKey)

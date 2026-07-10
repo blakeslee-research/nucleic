@@ -82,10 +82,10 @@ struct NewChatComposer: View {
                 HStack {
                     Text("New chat").font(.headline)
                     Spacer()
-                    ephemeralToggle
-                    Button("Cancel", role: .cancel) { dismiss() }
-                        .keyboardShortcut(.cancelAction)
-                        .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
+                    // Provider service status (Claude / OpenAI / xAI) — a glanceable health pill,
+                    // expanding to the current incidents on click/hover. Sits in the header, having
+                    // traded places with the Ephemeral/Cancel cluster now on the project row below.
+                    StatusFeedIndicator(palette: composerPalette)
                 }
                 composerCore
             }
@@ -116,8 +116,8 @@ struct NewChatComposer: View {
     private var composerCore: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                // In the floating presentation the Ephemeral toggle lives in the header next to
-                // Cancel; inline (non-floating) it leads this controls row.
+                // In the floating presentation the Ephemeral toggle lives on the project row's
+                // trailing edge next to Cancel; inline (non-floating) it leads this controls row.
                 if !floating { ephemeralToggle }
                 if !ephemeralMode {
                     Menu {
@@ -172,10 +172,20 @@ struct NewChatComposer: View {
                     }
                 }
                 Spacer()
-                // Provider service status (Claude / OpenAI / xAI) — a glanceable health pill,
-                // expanding to the current incidents on click/hover. Trailing-inset so its right
-                // edge lines up with the text field's trailing edge (matching the controls row).
-                StatusFeedIndicator(palette: composerPalette)
+                // Floating presentation only: the Ephemeral/Cancel cluster lives here on the
+                // project row (having traded places with the status pill, now up in the header).
+                // Inline (no header) the status pill stays put at the row's trailing edge.
+                if floating {
+                    ephemeralToggle
+                    Button("Cancel", role: .cancel) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
+                } else {
+                    // Provider service status (Claude / OpenAI / xAI) — a glanceable health pill,
+                    // expanding to the current incidents on click/hover. Trailing-inset so its right
+                    // edge lines up with the text field's trailing edge (matching the controls row).
+                    StatusFeedIndicator(palette: composerPalette)
+                }
             }
             .font(.callout)
             // Past the text field's trailing edge (sendButtonWidth + 8), plus an optical nudge

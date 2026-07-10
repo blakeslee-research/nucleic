@@ -70,6 +70,21 @@ public actor MacVMEngine {
     /// Last spec seen per name, so `restart` (which only has a name) can recreate from disk.
     var lastSpec: [String: MacVMSpec] = [:]
 
+    /// Admission/eviction policy for the concurrent-VM ceiling, injected by the app layer (`AppStore` —
+    /// the only layer that knows chat state). Given the names of the VMs currently occupying slots, it
+    /// returns those whose owning chat is *done* (no turn in flight — the brief idle-hold window a chat
+    /// keeps its VM after completing), ordered stalest-interaction first. When a boot would exceed the
+    /// ceiling the engine reclaims the first returned VM to grant the slot; an empty result means
+    /// "nothing safe to evict — queue instead". `nil` in headless/spike contexts, where the old
+    /// throw-on-full behavior stands (no eviction, no queueing). See ``ensureRunning(_:)``.
+    private var evictionRanker: (@Sendable ([String]) async -> [String])?
+
+    /// Boots parked on the admission queue because the ceiling is full and no done chat's VM could be
+    /// reclaimed. Each is resumed `true` the moment a slot frees (a guest stopped, was reclaimed, or a
+    /// boot failed), or `false` when its own wait deadline elapses. Keyed so a timeout resumes exactly
+    /// its own waiter and a normal wake can drain them all. See ``awaitSlotOrTimeout(_:)``.
+    private var slotWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+
     #if arch(arm64)
     /// Probe state of a live VM's native in-guest agent (the vsock channel). `unavailable` is
     /// sticky for the VM's lifetime — a base image without the agent will never grow one mid-boot,
@@ -125,6 +140,13 @@ public actor MacVMEngine {
 
     /// Wire the app-layer host-IO surface (called once at startup, like the manager injection).
     public func setSurfaceHost(_ host: any MacVMSurfaceHost) { surfaceHost = host }
+
+    /// Wire the admission/eviction policy (called once at startup, like ``setSurfaceHost(_:)``). Without
+    /// it the ceiling stays a hard throw; with it, a boot at the ceiling reclaims the stalest *done*
+    /// chat's VM, or queues when every slot is a busy chat. See ``evictionRanker`` and ``ensureRunning(_:)``.
+    public func setEvictionRanker(_ ranker: @escaping @Sendable ([String]) async -> [String]) {
+        evictionRanker = ranker
+    }
 
     public init(storageRoot: URL? = nil) {
         self.storageRoot = storageRoot ?? Self.defaultStorageRoot()
@@ -211,11 +233,41 @@ public actor MacVMEngine {
         guard Self.isSupported else {
             throw MacVMError.unavailable(Self.unsupportedReason ?? "unsupported")
         }
-        // Atomic ceiling check (running + in-flight boots), on the actor, before any await. macOS caps
-        // simultaneous macOS guests; overshooting would fail an opaque `VZVirtualMachine.start`.
+        // Admit the boot past the concurrent-guest ceiling. macOS caps simultaneous guests; overshooting
+        // would fail an opaque `VZVirtualMachine.start`, so a boot at the ceiling must free a slot first.
+        // Policy (injected via `evictionRanker`): reclaim the stalest *done* chat's VM — it's in its
+        // post-completion idle-hold window anyway — and only if none can be reclaimed park in the
+        // admission queue until a slot frees or the wait deadline elapses. The ceiling test below and the
+        // slot reservation that follows it straddle no `await`, so they stay atomic per call: two callers
+        // can't both read a free slot and both reserve it, and a parked waiter re-tests before reserving.
+        //
+        // With no admission policy wired (headless/spike embedders), keep the original behavior: a boot at
+        // the ceiling throws immediately rather than evicting or queueing — there is no chat state to rank
+        // by, and nothing to reclaim.
         let limit = MacVMSettings.maxConcurrentVMs
-        if live.count + boots.count >= limit {
+        if evictionRanker == nil, live.count + boots.count >= limit {
             throw MacVMError.concurrencyLimit(limit)
+        }
+        let deadline = Date().addingTimeInterval(TimeInterval(MacVMSettings.vmQueueTimeoutSeconds))
+        while live.count + boots.count >= limit {
+            // Another call may have booted or joined this exact VM while we were parked — re-honor the
+            // dedup/reuse fast paths before consuming a slot for a duplicate of a VM that now exists.
+            if let existing = live[spec.name], let ip = existing.ipAddress {
+                if existing.paused { _ = await resume(name: spec.name) }
+                return (spec.name, ip)
+            }
+            if let inFlight = boots[spec.name] { return try await inFlight.value }
+            // Reclaim the stalest done chat's VM if the policy offers one; its clone stays on disk, so the
+            // evicted chat reboots transparently on its next call (exactly like an idle-timer stop).
+            if let victim = await pickEvictable(excluding: spec.name) {
+                await stop(name: victim)
+                continue
+            }
+            // Nothing reclaimable — every occupied slot is an actively-working chat. Queue until one
+            // frees, giving up with the ceiling error once the bounded wait is exhausted so a tool call
+            // can't hang forever behind busy peers.
+            if Date() >= deadline { throw MacVMError.concurrencyLimit(limit) }
+            _ = await awaitSlotOrTimeout(deadline.timeIntervalSinceNow)
         }
         // Reserve the slot by publishing the boot task synchronously, then await it. The task inherits
         // this actor's isolation, so `performBoot` runs serialized on the actor.
@@ -306,6 +358,7 @@ public actor MacVMEngine {
             await instance.stop()
             live[spec.name] = nil
             syncBackgroundActivity()
+            signalSlotFreed()  // the reserved slot is freed by this failure — wake a queued boot
             throw error
         }
         #else
@@ -320,12 +373,58 @@ public actor MacVMEngine {
         guard let entry = live[name] else { return }
         live[name] = nil
         syncBackgroundActivity()
+        signalSlotFreed()
         if entry.computerUse { Task { await surfaceHost?.detach(name: name) } }
         #if arch(arm64)
         if case .available(let client) = entry.agent {
             Task { await client.close() }
         }
         #endif
+    }
+
+    // MARK: - Admission queue (concurrent-VM ceiling)
+
+    /// Resume every boot parked on the admission queue: a slot just freed (a guest stopped, was
+    /// reclaimed, or a boot failed), so each parked caller re-tests the ceiling and either reserves the
+    /// slot or re-parks. Waking all rather than one is harmless at the small VM ceiling and avoids a
+    /// lost wakeup when the freed slot is immediately re-taken — a needlessly-woken waiter just re-parks.
+    private func signalSlotFreed() {
+        guard !slotWaiters.isEmpty else { return }
+        let waiters = slotWaiters
+        slotWaiters.removeAll()
+        for cont in waiters.values { cont.resume(returning: true) }
+    }
+
+    /// Park the caller on the admission queue until a slot frees (resumed `true` by ``signalSlotFreed()``)
+    /// or `timeout` seconds elapse (resumed `false`). Actor-isolated: the continuation is stored and
+    /// later resumed on this actor. A detached timer resumes the still-parked waiter at the deadline; a
+    /// waiter already woken by a freed slot is a no-op for that timer (it was removed on wake).
+    private func awaitSlotOrTimeout(_ timeout: TimeInterval) async -> Bool {
+        let id = UUID()
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            slotWaiters[id] = cont
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
+                await self?.expireSlotWaiter(id)
+            }
+        }
+    }
+
+    /// Deadline hook for ``awaitSlotOrTimeout(_:)``: resume the still-parked waiter `id` with `false`.
+    /// A no-op if it was already woken (and removed) by a freed slot.
+    private func expireSlotWaiter(_ id: UUID) {
+        slotWaiters.removeValue(forKey: id)?.resume(returning: false)
+    }
+
+    /// Pick the stalest *done* chat's VM to reclaim for a boot that would otherwise exceed the ceiling,
+    /// excluding the requesting session's own VM. Delegates the chat-state ranking to the injected
+    /// ``evictionRanker`` (only the app layer knows which chats are done and how recently each was used);
+    /// returns `nil` when no policy is wired or nothing is safe to evict (so the caller queues instead).
+    private func pickEvictable(excluding requester: String) async -> String? {
+        guard let evictionRanker else { return nil }
+        let occupying = live.keys.filter { $0 != requester }
+        guard !occupying.isEmpty else { return nil }
+        return await evictionRanker(Array(occupying)).first
     }
 
     /// Run `argv` inside the named guest **over vsock** (the in-guest agent's streaming `exec` op),
@@ -400,6 +499,7 @@ public actor MacVMEngine {
         #endif
         live[name] = nil
         syncBackgroundActivity()
+        signalSlotFreed()  // a slot just freed — wake a boot parked on the admission queue
     }
 
     /// Suspend (pause/freeze) the named running guest in place: it keeps its host RAM but stops

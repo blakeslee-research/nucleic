@@ -591,12 +591,11 @@ public enum MacVMSettings {
     /// virtual IO, which needs neither the agent nor those grants. Only meaningful while the service is on.
     public static let axAgentEnabledKey = "nucleic.macvm.axAgentEnabled"
 
-    /// Advanced/diagnostic: when on, the guest-screen **monitor** is opened automatically for every
-    /// per-session macOS VM the instant it boots — no matter what launched it (`mac_vm_exec`,
-    /// `mac_vm_computer`, or provisioning). Normally the monitor is opened on demand (the Control
-    /// panel's "Observe"); this forces it always-on, which is handy for Nucleic developers or anyone
-    /// diagnosing a VM that won't behave. OFF by default. Only meaningful while the service is on.
-    public static let alwaysOpenGuestDisplayKey = "nucleic.macvm.alwaysOpenGuestDisplay"
+    /// When on, the in-chat **VM Monitor** panel is opened automatically in the right column whenever
+    /// the open chat has a VM running, and retracted again the moment the user switches to a chat that
+    /// has no VM — so the guest screen follows the conversation without manually adding the panel.
+    /// OFF by default. Only meaningful while a guest service (macOS or Linux) is on.
+    public static let autoOpenVMMonitorsKey = "nucleic.macvm.autoOpenVMMonitors"
 
     /// Optional path to a **prebuilt** golden base VM bundle the user produced out-of-band. When set
     /// and present, the engine clones it directly and skips the install+provision path entirely. Empty
@@ -631,6 +630,12 @@ public enum MacVMSettings {
     /// macOS-guest VMs (2 on recent releases); the manager enforces this so a fan-out of agents
     /// queues rather than failing an over-limit `VZVirtualMachine.start`. Adjust if a future OS lifts it.
     public static let maxConcurrentVMsKey = "nucleic.macvm.maxConcurrent"
+    /// How long (seconds) a session's VM boot waits in the admission queue for a slot to free when the
+    /// concurrent-VM ceiling is hit and no *done* chat's VM can be reclaimed, before giving up with the
+    /// concurrency-limit error. Bounds the wait so a tool call can't hang indefinitely behind actively
+    /// working peers. Only reached when every occupied slot is a busy chat (a done chat's VM is evicted
+    /// first, never queued behind). See ``MacVMEngine/ensureRunning(_:)``.
+    public static let vmQueueTimeoutSecondsKey = "nucleic.macvm.queueTimeoutSeconds"
     /// The in-guest account Nucleic SSHes in as (baked into the base by provisioning).
     public static let sshUserKey = "nucleic.macvm.sshUser"
 
@@ -640,6 +645,10 @@ public enum MacVMSettings {
     public static let defaultBaseDiskGiB = 96
     public static let defaultIdleTimeoutSeconds = 900
     public static let defaultMaxConcurrentVMs = 2
+    /// Default admission-queue wait (see ``vmQueueTimeoutSecondsKey``): three minutes — long enough to
+    /// ride out a peer's turn wrapping up, short enough that a full house surfaces the ceiling error
+    /// rather than stalling the tool call indefinitely.
+    public static let defaultVMQueueTimeoutSeconds = 180
     public static let defaultSSHUser = "agent"
 
     /// Whether the macOS-VM service is enabled app-wide.
@@ -666,10 +675,11 @@ public enum MacVMSettings {
         computerUseByDefault && defaults.bool(forKey: axAgentEnabledKey)
     }
 
-    /// Whether the guest-screen monitor should auto-open for every session VM as it boots (see
-    /// ``alwaysOpenGuestDisplayKey``). Only meaningful while the service is on.
-    public static var alwaysOpenGuestDisplay: Bool {
-        serviceEnabled && defaults.bool(forKey: alwaysOpenGuestDisplayKey)
+    /// Whether the in-chat VM Monitor should follow the open chat — auto-opening in the right column
+    /// while that chat has a VM up and closing when it doesn't (see ``autoOpenVMMonitorsKey``). Only
+    /// meaningful while a guest service (macOS or Linux) is on.
+    public static var autoOpenVMMonitors: Bool {
+        (serviceEnabled || linuxServiceEnabled) && defaults.bool(forKey: autoOpenVMMonitorsKey)
     }
 
     /// Configured prebuilt-base path, or `nil`/empty when unset.
@@ -765,6 +775,9 @@ public enum MacVMSettings {
     public static var baseDiskGiB: Int { resource(baseDiskGiBKey, default: defaultBaseDiskGiB) }
     public static var maxConcurrentVMs: Int {
         resource(maxConcurrentVMsKey, default: defaultMaxConcurrentVMs)
+    }
+    public static var vmQueueTimeoutSeconds: Int {
+        resource(vmQueueTimeoutSecondsKey, default: defaultVMQueueTimeoutSeconds)
     }
 
     // MARK: - Linux guests

@@ -319,7 +319,11 @@ public actor SessionController {
             what they should do in the VM) and a `reason` (why a human is required); Nucleic shows \
             them the request and, if they accept, hands them an interactive viewer of this VM. The \
             call blocks until they finish and returns {completed, note} — read both, then \
-            re-screenshot to confirm the state before continuing.
+            re-screenshot to confirm the state before continuing. If a notification banner or alert \
+            slides in and obstructs part of the screen — covering a control you need or hiding what \
+            you're reading — call `mac_vm_clear_notifications` to dismiss the on-screen notifications \
+            (it kills the guest's NotificationCenter, which relaunches clean); it takes no arguments \
+            and needs no approval, then re-screenshot.
             """ : ""
         // macOS-VM lifecycle: exposed whenever the macOS VM is usable (exec or computer-use), so the
         // agent can free resources or reset the VM it booted without ending the session. VMs are a

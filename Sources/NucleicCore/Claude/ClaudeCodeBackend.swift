@@ -428,6 +428,13 @@ public actor ClaudeCodeBackend: AgentBackend {
                     guard let self else { return .denied(message: "Session terminated") }
                     return await self.handleMacVMOperatorCall(call, hostWorktree: hostWorktree)
                 }
+                // macOS-VM notification-clearing bridge: rides on computer-use (only meaningful when the
+                // agent is looking at the VM's screen). Not gated — a fixed `killall NotificationCenter`
+                // against the agent's own disposable VM.
+                await server.registerMacVMClearNotifications(token: token) { [weak self] _ in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMClearNotificationsCall(hostWorktree: hostWorktree)
+                }
             }
             // macOS-VM lifecycle bridge: expose `mac_vm_control` whenever this session can use the
             // macOS VM at all (exec or computer-use), so the agent can stop/suspend/resume/restart/kill
@@ -557,6 +564,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 allowedTools.append(MCPApprovalServer.qualifiedMacVMComputerToolName)
                 // Pre-allow `mac_vm_request_operator` too (rides on computer-use); our handler gates it.
                 allowedTools.append(MCPApprovalServer.qualifiedMacVMOperatorToolName)
+                // Pre-allow `mac_vm_clear_notifications` (rides on computer-use; not gated — it only
+                // touches the agent's own disposable VM).
+                allowedTools.append(MCPApprovalServer.qualifiedMacVMClearNotificationsToolName)
             }
             // Pre-allow the Linux-VM tools for the same reason (our handler is the sole gate).
             if run.allowLinuxVMExec, macVMManager != nil {
@@ -1127,6 +1137,15 @@ public actor ClaudeCodeBackend: AgentBackend {
             nativeType: nil)
     }
 
+    /// Narrate a `mac_vm_control` / `linux_vm_control` power-state transition into the transcript, so a
+    /// suspend / shutdown / restart / kill shows up in chat the way the "Booting the … VM …" note does
+    /// for a cold start. Progress-style (trailing "…") and emitted just before the (possibly slow)
+    /// engine op runs; the tool reply still carries the settled-state message the agent reads. Callers
+    /// gate this on the VM actually being in a state the op will change, so a no-op isn't narrated.
+    private func announceVMTransition(_ text: String, icon: String) {
+        emit(.note(NoteEvent(text: text, icon: icon)), nativeType: nil)
+    }
+
     /// Format an error thrown while booting/reusing a session VM into an agent-facing message. When the
     /// boot was refused because the configured **maximum number of VMs is already running**
     /// (``MacVMError/concurrencyLimit``), surface that error's own clear, VM-type-neutral text so the
@@ -1286,6 +1305,52 @@ public actor ClaudeCodeBackend: AgentBackend {
                 scrollDirection: call.scrollDirection, scrollAmount: call.scrollAmount,
                 durationMs: call.durationMs)
             return .ok(text: summary, imageBase64: image)
+        } catch {
+            return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
+        }
+    }
+
+    /// Handle a `mac_vm_clear_notifications` call: dismiss the macOS VM's on-screen notifications by
+    /// killing the guest's NotificationCenter (which relaunches clean). Not approval-gated — like the
+    /// computer-use actions it only touches the agent's own disposable VM. Boots/reuses the SAME VM
+    /// `mac_vm_exec`/`mac_vm_computer` use, then runs the fixed command over the exec channel.
+    private func handleMacVMClearNotificationsCall(
+        hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMExecReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The macOS VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the macOS VM.")
+        }
+        let vmName = MacVMManager.vmName(for: sid)
+        let shareName = "workspace"
+        let spec = MacVMSpec(
+            name: vmName,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
+            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
+            sshUser: MacVMSettings.sshUser,
+            computerUse: macVMComputerAllowed)
+        do {
+            let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
+            let (name, _) = try await manager.ensureRunning(spec)
+            activeMacVMName = name
+            defer { Task { await manager.finished(name: name) } }
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
+            emit(
+                .note(NoteEvent(
+                    text: "Clearing notifications in the macOS VM…", icon: "bell.slash")),
+                nativeType: nil)
+            // `killall` exits non-zero when NotificationCenter isn't running (nothing to clear) — that's
+            // a success for our purposes, so swallow it and report exit 0 with an empty banner list.
+            let result = try await manager.run(
+                name: name, command: "killall NotificationCenter", workdir: nil)
+            return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
         }
@@ -1580,12 +1645,21 @@ public actor ClaudeCodeBackend: AgentBackend {
                     : "No \(label) VM exists yet for this session.")
 
         case "stop":
+            // Narrate an actual shutdown; stopping an already-down VM changes nothing.
+            if await manager.isRunning(name: vmName) {
+                announceVMTransition("Shutting down the \(label) VM…", icon: "power")
+            }
             await manager.stop(name: vmName)
             return .ok(
                 state: "stopped",
                 message: "Stopped the \(label) VM (freed its RAM; the next command reboots it).")
 
         case "suspend":
+            // Narrate only when there's a live, un-paused VM to freeze (a suspended VM still reads as
+            // running, so exclude the already-paused case).
+            if await manager.isRunning(name: vmName), await !manager.isPaused(name: vmName) {
+                announceVMTransition("Suspending the \(label) VM…", icon: "pause.circle")
+            }
             let paused = await manager.suspend(name: vmName)
             return paused
                 ? .ok(
@@ -1595,6 +1669,10 @@ public actor ClaudeCodeBackend: AgentBackend {
                 : .denied(message: "The \(label) VM isn't running, so there's nothing to suspend.")
 
         case "resume":
+            // Narrate only when there's a suspended VM to thaw.
+            if await manager.isPaused(name: vmName) {
+                announceVMTransition("Resuming the \(label) VM…", icon: "play.circle")
+            }
             let resumed = await manager.resume(name: vmName)
             // An explicit thaw re-opens the guest's live screen — surface the monitor link, same as the
             // transparent resume a reusing exec/computer call triggers.
@@ -1608,10 +1686,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return .denied(
                     message: "No \(label) VM exists yet to restart — run a command to boot one first.")
             }
+            announceVMTransition("Restarting the \(label) VM…", icon: "arrow.clockwise")
             await manager.restart(name: vmName)
             return .ok(state: "running", message: "Restarted the \(label) VM.")
 
         case "kill", "remove":
+            // Narrate only when there's a clone to delete.
+            if await manager.exists(name: vmName) {
+                announceVMTransition("Killing the \(label) VM…", icon: "trash")
+            }
             let removed = await manager.remove(name: vmName)
             return .ok(
                 state: "removed",

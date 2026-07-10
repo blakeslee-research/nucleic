@@ -125,6 +125,7 @@ struct NucleicApp: App {
             store.defaultEffort = ModelCatalog.storedDefaultEffort
             store.defaultSupervisorModel = ModelCatalog.storedDefaultSupervisorModel
             store.defaultOrchestraWorkerModel = ModelCatalog.storedDefaultOrchestraWorkerModel
+            store.defaultOrchestraMaxConcurrentWorkers = ModelCatalog.storedDefaultOrchestraMaxWorkers
             store.defaultAuto = ModelCatalog.storedDefaultAuto
             store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
             store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls

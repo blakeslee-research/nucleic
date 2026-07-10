@@ -405,6 +405,7 @@ import Testing
             #expect(MacVMSettings.vmCPUs == MacVMSettings.defaultVMCPUs)
             #expect(MacVMSettings.vmMemoryGiB == MacVMSettings.defaultVMMemoryGiB)
             #expect(MacVMSettings.maxConcurrentVMs == MacVMSettings.defaultMaxConcurrentVMs)
+            #expect(MacVMSettings.vmQueueTimeoutSeconds == MacVMSettings.defaultVMQueueTimeoutSeconds)
             #expect(MacVMSettings.sshUser == MacVMSettings.defaultSSHUser)
             #expect(MacVMSettings.basePrebuiltPath == nil)
             #expect(MacVMSettings.restoreImagePath == nil)
@@ -413,14 +414,80 @@ import Testing
             suite.set(true, forKey: MacVMSettings.serviceEnabledKey)
             suite.set(true, forKey: MacVMSettings.exposeByDefaultKey)
             suite.set(16, forKey: MacVMSettings.vmCPUsKey)
+            suite.set(45, forKey: MacVMSettings.vmQueueTimeoutSecondsKey)
             suite.set("   ", forKey: MacVMSettings.sshUserKey)  // blank falls back to default
             suite.set("/base/bundle", forKey: MacVMSettings.basePrebuiltPathKey)
             #expect(MacVMSettings.serviceEnabled == true)
             #expect(MacVMSettings.exposeByDefault == true)  // now that the service is on
             #expect(MacVMSettings.vmCPUs == 16)
+            #expect(MacVMSettings.vmQueueTimeoutSeconds == 45)
             #expect(MacVMSettings.sshUser == MacVMSettings.defaultSSHUser)
             #expect(MacVMSettings.basePrebuiltPath == "/base/bundle")
         }
+    }
+
+    // MARK: - Admission / eviction ranking
+
+    /// Build a local `SessionSummary` with just the fields the admission policy reads. Fully qualified
+    /// because `NucleicProtocol` also exports a `SessionSummary` (the wire type).
+    private func summary(
+        id: String, status: SessionStatus, lastUser: Date?, updated: Date,
+        archived: Bool = false, hostID: String? = nil
+    ) -> NucleicCore.SessionSummary {
+        let session = Session(
+            id: SessionID(rawValue: id), projectID: ProjectID(rawValue: "p"), backend: .claudeCode,
+            title: "t", status: status, transcriptPath: "/tmp/t", archived: archived,
+            lastUserMessageAt: lastUser, createdAt: updated, updatedAt: updated)
+        var s = NucleicCore.SessionSummary(session, pendingApprovalCount: 0)
+        s.hostID = hostID
+        return s
+    }
+
+    @Test func evictionRankingKeepsDoneChatsStalestFirstAndExcludesBusy() {
+        let old = Date(timeIntervalSince1970: 1_000)
+        let mid = Date(timeIntervalSince1970: 2_000)
+        let new = Date(timeIntervalSince1970: 3_000)
+        let doneOld = summary(id: "AAAAAAAA", status: .awaitingInput, lastUser: old, updated: old)
+        let doneNew = summary(id: "BBBBBBBB", status: .finished, lastUser: new, updated: new)
+        let busy = summary(id: "CCCCCCCC", status: .running, lastUser: mid, updated: mid)
+        let names = [doneNew, busy, doneOld].map { MacVMManager.vmName(for: $0.id) }
+
+        let ranked = AppStore.rankEvictableVMs(among: names, summaries: [doneNew, busy, doneOld])
+
+        // The actively-working chat's VM is never offered; done chats come back stalest-first, so the
+        // engine reclaims the least-recently-used one and keeps the more recent.
+        #expect(ranked == [MacVMManager.vmName(for: doneOld.id), MacVMManager.vmName(for: doneNew.id)])
+    }
+
+    @Test func evictionRankingMapsLinuxNamesAndFallsBackToUpdatedAt() {
+        let old = Date(timeIntervalSince1970: 1_000)
+        let new = Date(timeIntervalSince1970: 3_000)
+        // No user message ever — ranks on `updatedAt`. Owns a Linux VM (distinct name prefix).
+        let doneOld = summary(id: "AAAAAAAA", status: .idle, lastUser: nil, updated: old)
+        let doneNew = summary(id: "BBBBBBBB", status: .finished, lastUser: nil, updated: new)
+        let names = [MacVMManager.linuxVMName(for: doneOld.id), MacVMManager.vmName(for: doneNew.id)]
+
+        let ranked = AppStore.rankEvictableVMs(among: names, summaries: [doneNew, doneOld])
+
+        #expect(ranked == [MacVMManager.linuxVMName(for: doneOld.id), MacVMManager.vmName(for: doneNew.id)])
+    }
+
+    @Test func evictionRankingIgnoresArchivedRemoteAndUnownedVMs() {
+        let at = Date(timeIntervalSince1970: 5_000)
+        let done = summary(id: "AAAAAAAA", status: .finished, lastUser: at, updated: at)
+        let archived = summary(id: "BBBBBBBB", status: .finished, lastUser: at, updated: at, archived: true)
+        let remote = summary(id: "CCCCCCCC", status: .finished, lastUser: at, updated: at, hostID: "peer")
+        let names = [
+            MacVMManager.vmName(for: done.id),
+            MacVMManager.vmName(for: archived.id),
+            MacVMManager.vmName(for: remote.id),
+            "nucleic-mac-orphan",  // a running VM with no live chat (e.g. base maintenance)
+        ]
+
+        let ranked = AppStore.rankEvictableVMs(among: names, summaries: [done, archived, remote])
+
+        // Only the live, local, non-archived done chat's VM is reclaimable.
+        #expect(ranked == [MacVMManager.vmName(for: done.id)])
     }
 
     // MARK: - Guidance
@@ -440,6 +507,17 @@ import Testing
             allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: true)
         #expect(!off.contains("mac_vm_computer"))
         #expect(on.contains("mac_vm_computer"))
+    }
+
+    @Test func clearNotificationsGuidanceRidesOnComputerUse() {
+        // The clear-notifications tool only matters while looking at the VM's screen, so its guidance
+        // is scoped to computer-use — absent for exec-only exposure, present once computer-use is on.
+        let execOnly = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: false)
+        let computer = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: true)
+        #expect(!execOnly.contains("mac_vm_clear_notifications"))
+        #expect(computer.contains("mac_vm_clear_notifications"))
     }
 
     @Test func vmLifecycleGuidanceTracksVMExposure() {

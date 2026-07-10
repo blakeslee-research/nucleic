@@ -8,6 +8,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
     case editor
     case terminal
     case vmMonitor
+    case subagents
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .editor: "Editor"
         case .terminal: "Terminal"
         case .vmMonitor: "VM Monitor"
+        case .subagents: "Subagents"
         }
     }
 
@@ -26,6 +28,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .editor: "square.and.pencil"
         case .terminal: "terminal"
         case .vmMonitor: "display"
+        case .subagents: "person.2"
         }
     }
 }

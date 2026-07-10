@@ -223,6 +223,16 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `mac_vm_clear_notifications` tool call: while driving the session's macOS VM via
+    /// `mac_vm_computer`, a banner/alert has slid in and is obstructing part of the screen. This
+    /// dismisses the on-screen notifications by killing the guest's NotificationCenter (which relaunches
+    /// clean). No parameters — it always runs the same fixed `killall NotificationCenter`. Like the
+    /// computer-use / lifecycle tools it is NOT approval-gated: the blast radius is the agent's own
+    /// disposable VM. Replies with the same `{exit_code, stdout, stderr}` shape as `mac_vm_exec`.
+    public struct MacVMClearNotificationsCall: Sendable {
+        public init() {}
+    }
+
     /// A `mac_vm_request_operator` tool call: the agent — while driving the session's macOS VM via
     /// `mac_vm_computer` — hits a step only a human can clear (a CAPTCHA, a login / 2FA prompt, an
     /// interactive OS dialog) and asks the *user* to take the wheel. Modeled on `host_exec`: the agent
@@ -462,6 +472,9 @@ public actor MCPApprovalServer {
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
     public typealias MacVMExecHandler = @Sendable (MacVMExecCall) async -> MacVMExecReply
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
+    /// Clears the guest's on-screen notifications. Reuses ``MacVMExecReply`` — the fixed `killall
+    /// NotificationCenter` returns the same `{exit_code, stdout, stderr}` shape as `mac_vm_exec`.
+    public typealias MacVMClearNotificationsHandler = @Sendable (MacVMClearNotificationsCall) async -> MacVMExecReply
     public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
     public typealias ContainerToolHandler = @Sendable (ContainerToolCall) async -> ContainerToolReply
     public typealias OrchestraSubagentHandler = @Sendable (OrchestraSubagentCall) async -> OrchestraSubagentResult
@@ -501,6 +514,11 @@ public actor MCPApprovalServer {
     /// Fully-qualified name — pre-allowed so the computer-use action reaches our handler directly
     /// (no per-action prompt). Only advertised when a handler is registered.
     public static let qualifiedMacVMComputerToolName = "mcp__nucleic__mac_vm_computer"
+    public static let macVMClearNotificationsToolName = "mac_vm_clear_notifications"
+    /// Fully-qualified name — pre-allowed like `mac_vm_computer` so the call reaches our handler directly
+    /// (no per-call prompt; it only touches the agent's own disposable VM). Only advertised when a
+    /// handler is registered.
+    public static let qualifiedMacVMClearNotificationsToolName = "mcp__nucleic__mac_vm_clear_notifications"
     public static let macVMOperatorToolName = "mac_vm_request_operator"
     /// Fully-qualified name — pre-allowed like `host_exec` so the operator-help request reaches our
     /// handler directly (the handler is the sole gate). Only advertised when a handler is registered.
@@ -542,6 +560,7 @@ public actor MCPApprovalServer {
     private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var macVMComputerHandlers: [String: MacVMComputerHandler] = [:]
+    private var macVMClearNotificationsHandlers: [String: MacVMClearNotificationsHandler] = [:]
     private var macVMOperatorHandlers: [String: MacVMOperatorHandler] = [:]
     private var linuxVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var linuxVMComputerHandlers: [String: MacVMComputerHandler] = [:]
@@ -823,6 +842,14 @@ public actor MCPApprovalServer {
         macVMComputerHandlers[token] = handler
     }
 
+    /// Register the per-session `mac_vm_clear_notifications` handler — advertises the tool and routes the
+    /// "dismiss on-screen notifications" action (a fixed `killall NotificationCenter`) to the VM runner.
+    public func registerMacVMClearNotifications(
+        token: String, handler: @escaping MacVMClearNotificationsHandler
+    ) {
+        macVMClearNotificationsHandlers[token] = handler
+    }
+
     /// Register the per-session `mac_vm_request_operator` handler. Registering it both advertises the
     /// tool in `tools/list` for this token and routes operator-help requests to the assist coordinator.
     public func registerMacVMOperator(token: String, handler: @escaping MacVMOperatorHandler) {
@@ -925,6 +952,7 @@ public actor MCPApprovalServer {
         hostExecHandlers.removeValue(forKey: token)
         macVMExecHandlers.removeValue(forKey: token)
         macVMComputerHandlers.removeValue(forKey: token)
+        macVMClearNotificationsHandlers.removeValue(forKey: token)
         macVMOperatorHandlers.removeValue(forKey: token)
         linuxVMExecHandlers.removeValue(forKey: token)
         linuxVMComputerHandlers.removeValue(forKey: token)
@@ -973,16 +1001,27 @@ public actor MCPApprovalServer {
     private func serve(_ conn: any ByteConn) async {
         defer { conn.close() }
         var buffer = Data()
+        // Requests are read serially (HTTP framing on one socket is inherently ordered), but each is
+        // *handled* on its own task so a long-running call — most importantly a `nucleic_subagent`
+        // spawn that blocks until its worker finishes — doesn't stall later requests pipelined on the
+        // same keep-alive connection. That is what lets an Orchestra supervisor's parallel subagent
+        // calls actually run in parallel instead of one-at-a-time. Responses must still leave in
+        // request order (HTTP/1.1 has no response IDs), so each handler awaits the previous one's
+        // send before writing its own; `previous` retains the in-flight chain for draining on close.
+        var previous: Task<Void, Never>? = nil
         while !Task.isCancelled {
-            guard let request = await nextRequest(on: conn, buffer: &buffer) else { return }
-            let response = await handle(request)
-            do {
-                try await sendResponse(response, on: conn)
-            } catch {
-                return
+            guard let request = await nextRequest(on: conn, buffer: &buffer) else { break }
+            let close = request.headers["connection"]?.lowercased() == "close"
+            let prior = previous
+            previous = Task {
+                let response = await self.handle(request)
+                await prior?.value
+                try? await self.sendResponse(response, on: conn)
             }
-            if request.headers["connection"]?.lowercased() == "close" { return }
+            if close { break }
         }
+        // Let outstanding handlers finish and flush (in order) before `defer` closes the socket.
+        await previous?.value
     }
 
     private struct HTTPRequest {
@@ -1070,6 +1109,7 @@ public actor MCPApprovalServer {
     private func hasRegisteredMCPTool(_ token: String) -> Bool {
         handlers[token] != nil || conflictHandlers[token] != nil || hostExecHandlers[token] != nil
             || macVMExecHandlers[token] != nil || macVMComputerHandlers[token] != nil
+            || macVMClearNotificationsHandlers[token] != nil
             || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
             || linuxVMComputerHandlers[token] != nil || linuxContainerHandlers[token] != nil
             || orchestraSubagentHandlers[token] != nil || macVMControlHandlers[token] != nil
@@ -1263,6 +1303,26 @@ public actor MCPApprovalServer {
                                 ]),
                             ]),
                             "required": .array([.string("command"), .string("reason")]),
+                        ]),
+                    ]))
+            }
+            // Only advertise mac_vm_clear_notifications when this session opted into VM computer-use.
+            if macVMClearNotificationsHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.macVMClearNotificationsToolName),
+                        "description": .string(
+                            "Dismiss the macOS VM's on-screen notifications when a banner or alert is "
+                                + "obstructing part of the screen (e.g. it's covering a control you need to "
+                                + "click, or hiding what you're trying to read in a `mac_vm_computer` "
+                                + "screenshot). Kills the guest's NotificationCenter — the on-screen "
+                                + "notifications clear immediately and it relaunches clean. Takes no "
+                                + "arguments. Acts only on your own disposable VM, so it needs NO approval. "
+                                + "Returns {exit_code, stdout, stderr}. After calling it, take a fresh "
+                                + "`mac_vm_computer` screenshot to confirm the view is clear."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([:]),
                         ]),
                     ]))
             }
@@ -1646,6 +1706,16 @@ public actor MCPApprovalServer {
                 // Suspends until the user approves and the in-VM command finishes.
                 let reply = await macVMExecHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.macVMClearNotificationsToolName:
+                guard let macVMClearNotificationsHandler = macVMClearNotificationsHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMExecReply.denied(message: "The macOS VM is not enabled.")
+                            .wireJSON())
+                }
+                let clearReply = await macVMClearNotificationsHandler(MacVMClearNotificationsCall())
+                return toolResult(id: id, text: clearReply.wireJSON())
 
             case Self.macVMComputerToolName:
                 let call = MacVMComputerCall(

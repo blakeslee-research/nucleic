@@ -320,13 +320,28 @@ struct TranscriptRow: View, Equatable {
     /// falls back to the plain string. Same `.inlineOnlyPreservingWhitespace` path `MarkdownText`
     /// uses, so a backtick span reads identically in a summary line and in chat.
     static func inlineMarkdown(_ string: String) -> AttributedString {
+        let key = string as NSString
+        if let hit = inlineMarkdownCache.object(forKey: key) { return hit.value }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        if let attributed = try? AttributedString(markdown: string, options: options) {
-            return attributed
-        }
-        return AttributedString(string)
+        // Fall back to the plain string on parse failure — it renders identically.
+        let parsed = (try? AttributedString(markdown: string, options: options)) ?? AttributedString(string)
+        inlineMarkdownCache.setObject(InlineMarkdownBox(parsed), forKey: key)
+        return parsed
     }
+
+    /// Inline-Markdown cache for tool summary lines. `AttributedString(markdown:)` is a
+    /// synchronous parse run once per summary line, and the same lines recur across
+    /// re-renders and when a subagent card is (re)expanded — memoize so a large stream of
+    /// tool rows doesn't re-parse every line. Independent of font (callers apply it), so the
+    /// source string is a complete key. Mirrors `MarkdownText`'s inline cache; bounded, and
+    /// `NSCache` also evicts under memory pressure.
+    private final class InlineMarkdownBox { let value: AttributedString; init(_ v: AttributedString) { self.value = v } }
+    private static let inlineMarkdownCache: NSCache<NSString, InlineMarkdownBox> = {
+        let cache = NSCache<NSString, InlineMarkdownBox>()
+        cache.countLimit = 16384
+        return cache
+    }()
 
     static func toolIcon(_ name: String) -> String {
         switch name {
@@ -1706,11 +1721,23 @@ private struct SubagentActivityStream: View {
     /// that hasn't streamed anything yet) but the subagent returned a final report.
     var fallbackReport: String? = nil
 
+    /// Nested rows lay out eagerly (the transcript is deliberately non-lazy so its scroll
+    /// anchor lands at the true bottom), so revealing a subagent that produced hundreds of
+    /// steps all at once stalls the main thread and beachballs the app. Reveal them in bounded
+    /// batches instead: the first `stepBatch` when the card expands, then `stepBatch` more per
+    /// tap — so no single interaction ever lays out an unbounded tree.
+    private static let stepBatch = 40
+    @State private var shown = stepBatch
+
     var body: some View {
         if !children.isEmpty {
+            let visible = min(shown, children.count)
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(children) { child in
+                ForEach(children.prefix(visible)) { child in
                     TranscriptRow(item: child)
+                }
+                if visible < children.count {
+                    revealMore(remaining: children.count - visible)
                 }
             }
             .environment(\.transcriptInSubagent, true)
@@ -1724,6 +1751,26 @@ private struct SubagentActivityStream: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12).padding(.vertical, 10)
         }
+    }
+
+    /// The "Show N more steps" reveal at the tail of a truncated stream — each tap lays out one
+    /// more bounded batch, keeping every step reachable without a single unbounded render.
+    private func revealMore(remaining: Int) -> some View {
+        let next = min(Self.stepBatch, remaining)
+        return Button {
+            withAnimation(.easeInOut(duration: 0.15)) { shown += Self.stepBatch }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.down")
+                Text("Show \(next) more step\(next == 1 ? "" : "s")")
+                Text("· \(remaining) remaining").foregroundStyle(.secondary)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(AppTheme.orchestra)
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
