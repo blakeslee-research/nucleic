@@ -25,6 +25,10 @@ struct StartChatComposer: View {
     @State private var showOptions = false
     @State private var baseBranch = ""
     @State private var useWorktree = true
+    // Files/images attached to the opening message (see `ComposerAttachments`) — shipped as bytes
+    // and materialized into the new session's working tree host-side.
+    @State private var attachments: [StagedAttachment] = []
+    @State private var attachmentsOverflowed = false
 
     private var projects: [WireProject] { store.dashboard.projects }
     /// The picker defaults to "No project" (nil) rather than auto-selecting the first project, so a
@@ -106,7 +110,18 @@ struct StartChatComposer: View {
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
+            // Staged attachments ride above the field, matching the in-session composer.
+            if !attachments.isEmpty {
+                StagedAttachmentBar(attachments: $attachments)
+            }
+            if attachmentsOverflowed {
+                Text("Some files were too large to attach.")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             HStack(alignment: .bottom, spacing: 8) {
+                // Attach photos/files to the opening message.
+                AttachMenuButton(attachments: $attachments, overflowed: $attachmentsOverflowed)
                 // Plain, borderless field — matching the open session's chat bar rather than a
                 // boxed form control.
                 TextField("Describe a task…", text: $draft, axis: .vertical)
@@ -121,14 +136,18 @@ struct StartChatComposer: View {
                         store.startChat(
                             in: project.id, message: draft, model: model, effort: effort,
                             baseBranch: branch.isEmpty ? nil : branch,
-                            useWorktree: useWorktree, auto: effectiveAuto)
+                            useWorktree: useWorktree, auto: effectiveAuto,
+                            attachments: attachments.wireAttachments)
                         draft = ""
+                        attachments = []
+                        attachmentsOverflowed = false
                         onStart?()
                     }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.title)
                 }
-                .disabled(selected == nil || draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.canControl)
+                // An attachment-only opening message is allowed (a project must still be chosen).
+                .disabled(selected == nil || (draft.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty) || !store.canControl)
                 .keyboardShortcut(.return, modifiers: .command)
             }
             if !store.canControl {

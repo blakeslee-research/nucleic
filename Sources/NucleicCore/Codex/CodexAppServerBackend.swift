@@ -719,6 +719,10 @@ public actor CodexAppServerBackend: AgentBackend {
                 items.append(textInput(text))
             case .context(let label, let body):
                 items.append(textInput("[\(label)]\n\(body)"))
+            case .attachment(let attachment):
+                // Defensive: attachments are materialized + folded into text before reaching a
+                // backend (`AppStore.materializeRemoteAttachments`); reference by name if one leaks.
+                items.append(textInput("[Attached file: \(attachment.filename)]"))
             }
         }
         return .array(items)

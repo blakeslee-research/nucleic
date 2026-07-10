@@ -25,6 +25,21 @@ public actor SyncHost {
     /// so an in-flight reply on the old socket can still flush). Tests shrink it.
     private let dedupGrace: Duration
 
+    /// How long to wait after a device's *LAN* connection drops before nudging it (out-of-band, via
+    /// APNs) to reconnect over a non-local transport (tailnet/relay). The grace lets a device that
+    /// redials itself — a foreground phone, or one that hopped Wi-Fi→cellular and came back over
+    /// relay on its own — reconnect first, so it isn't woken redundantly (SYNC_PROTOCOL §3.2). Tests
+    /// shrink it.
+    private let reconnectNudgeGrace: Duration
+
+    /// How long an authenticated connection may go with *no* inbound frame before the host reaps it
+    /// as dead. The host-side counterpart to `SyncClient`'s keepalive: every live client sends at
+    /// least a ping every 20s, so a lapse past this means the peer is silently gone (a suspended
+    /// phone, a half-open tunnel that never EOFs). Generously above the 20s ping so a live-but-idle
+    /// link is never falsely dropped; slightly above the client's own 55s deadline so the client
+    /// reconnects first and this is the backstop. Tests shrink it.
+    private let connectionLivenessDeadline: Duration
+
     /// Phones we push Live Activity updates to (UX_IOS §5.3): device id → its activity's APNS
     /// update token. Kept across disconnects on purpose — the whole point is to refresh the
     /// lock-screen glance while the phone is away, so the token outlives the socket. Cleared on
@@ -100,7 +115,9 @@ public actor SyncHost {
         store: any PairedDeviceStore = InMemoryPairedDeviceStore(),
         pushRelay: PushRelayClient? = nil,
         relayMembership: (@Sendable (_ deviceID: String) async -> WireRelayMembership?)? = nil,
-        dedupGrace: Duration = .seconds(2)
+        dedupGrace: Duration = .seconds(2),
+        reconnectNudgeGrace: Duration = .seconds(3),
+        connectionLivenessDeadline: Duration = .seconds(60)
     ) {
         self.identity = identity
         self.bridge = bridge
@@ -108,6 +125,8 @@ public actor SyncHost {
         self.pushRelay = pushRelay
         self.relayMembership = relayMembership
         self.dedupGrace = dedupGrace
+        self.reconnectNudgeGrace = reconnectNudgeGrace
+        self.connectionLivenessDeadline = connectionLivenessDeadline
     }
 
     // MARK: - Lifecycle
@@ -142,7 +161,8 @@ public actor SyncHost {
     private func accept(_ connection: any FrameChannel) {
         let handler = ConnectionHandler(
             connection: connection, bridge: bridge,
-            identity: identity, store: store, host: self)
+            identity: identity, store: store, host: self,
+            livenessDeadline: connectionLivenessDeadline)
         Task { await handler.run() }
     }
 
@@ -175,13 +195,49 @@ public actor SyncHost {
 
     func unregister(_ handler: ConnectionHandler, deviceID: String) {
         handlers.remove(handler)
+        // Whether this device still has a *current* live handler: a reconnect may have already
+        // superseded this one (mesh P4 dedup keeps the newest in the map), in which case the drop
+        // isn't a real disconnect and must not trigger a reconnect nudge.
+        let stillConnected = !deviceID.isEmpty && handlersByDevice[deviceID] != nil
+            && handlersByDevice[deviceID] != handler
         if !deviceID.isEmpty, handlersByDevice[deviceID] == handler {
             handlersByDevice[deviceID] = nil
             // Drop the reported foreground flag so a stale value can't mark a now-disconnected phone
             // as self-creating; the push-to-start gate then falls back to raw connectivity for it.
             deviceForeground[deviceID] = nil
         }
+        // A *LAN* link just dropped and nothing newer replaced it — the device may have walked out
+        // of Wi-Fi range. Nudge it (out-of-band) onto a non-local transport so it doesn't silently
+        // go dark until the user reopens the app. Only LAN drops qualify: a tailnet/relay drop is
+        // already non-local, and the device's own dial loop handles it.
+        if handler.transport == .lan, !stillConnected {
+            nudgeReconnectAfterLANDrop(deviceID: deviceID)
+        }
         Task { [bridge] in await bridge.meshPeersChanged() }
+    }
+
+    /// A device's LAN connection dropped. After a short grace (so a self-redialing device isn't
+    /// woken redundantly), if it still hasn't re-established over *any* transport, send an
+    /// out-of-band APNs nudge asking it to reconnect over a non-local path (tailnet/relay). This is
+    /// the only way to reach a phone whose LAN link is gone — the Mac can't dial it (SYNC_PROTOCOL
+    /// §3.2). No-op when the relay/push path isn't configured.
+    private func nudgeReconnectAfterLANDrop(deviceID: String) {
+        guard let pushRelay, !deviceID.isEmpty else { return }
+        let grace = reconnectNudgeGrace
+        Task { [weak self] in
+            try? await Task.sleep(for: grace)
+            await self?.sendReconnectNudgeIfStillGone(deviceID: deviceID, pushRelay: pushRelay)
+        }
+    }
+
+    private func sendReconnectNudgeIfStillGone(deviceID: String, pushRelay: PushRelayClient) async {
+        // Reconnected over any transport during the grace? Nothing to nudge.
+        guard handlersByDevice[deviceID] == nil else { return }
+        // Only a push-registered device (a phone) can be woken out-of-band; a Mac peer carries no
+        // APNs token and redials itself through its own candidate chain, so it's naturally skipped.
+        guard let device = await store.device(deviceID),
+              let token = device.pushToken, !token.isEmpty else { return }
+        await pushRelay.reconnect(deviceID: deviceID)
     }
 
     /// Device IDs with a live connection right now (mesh P4 presence — the `online` flag on

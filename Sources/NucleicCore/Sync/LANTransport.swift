@@ -66,7 +66,18 @@ public final class LANListener: SyncListener, @unchecked Sendable {
     /// still holds) retry with an OS-assigned port. Only a `.any` failure is a true "can't listen".
     private static func bind(_ preferred: NWEndpoint.Port) throws -> NWListener {
         func make(_ port: NWEndpoint.Port) throws -> NWListener {
-            let params = NWParameters.tcp
+            // Enable TCP keepalive on accepted connections (the inbound mirror of `LANDialChannel`):
+            // a phone that suspends or drops off Wi-Fi without a FIN/RST otherwise leaves the socket
+            // half-open, and `LANChannel` never sees an EOF — so the OS-level probe is what fails the
+            // dead connection and ends the frame stream. The app-level liveness watchdog in
+            // `ConnectionHandler` is the transport-agnostic backstop; this makes the common LAN case
+            // tear down promptly and cleanly.
+            let tcp = NWProtocolTCP.Options()
+            tcp.enableKeepalive = true
+            tcp.keepaliveIdle = 15
+            tcp.keepaliveInterval = 15
+            tcp.keepaliveCount = 3
+            let params = NWParameters(tls: nil, tcp: tcp)
             params.includePeerToPeer = true
             return try NWListener(using: params, on: port)
         }
@@ -85,6 +96,7 @@ public final class LANListener: SyncListener, @unchecked Sendable {
 /// inbound bytes are missed before `frames()` is consumed.
 public final class LANChannel: FrameChannel, @unchecked Sendable {
     public let peerDescription: String
+    public let transport: SyncTransportHint? = .lan
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let accumulator = FrameAccumulator()

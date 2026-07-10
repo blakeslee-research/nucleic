@@ -8,6 +8,10 @@ import NucleicProtocol
 actor ConnectionHandler {
     let id = UUID()
     private let connection: any FrameChannel
+    /// Which transport this connection arrived on, when the channel self-identifies (LAN/tailnet/
+    /// relay). `nonisolated` + immutable so `SyncHost` can read it on unregister without hopping the
+    /// actor — it drives the "a LAN link just dropped, nudge the device onto a non-local path" push.
+    nonisolated let transport: SyncTransportHint?
     private let bridge: any SyncHostBridge
     private let identity: DeviceIdentity
     private let store: any PairedDeviceStore
@@ -26,6 +30,18 @@ actor ConnectionHandler {
     private var subscriptions: [SessionID: Verbosity] = [:]
     private var closed = false
 
+    // Inbound liveness (the host-side mirror of `SyncClient`'s keepalive). No transport reliably
+    // signals a *silently* dead peer: the host's accepted LAN socket has no app-visible EOF when a
+    // phone is suspended mid-flight, and the tailnet fd is a raw socketpair a half-open WireGuard
+    // tunnel never EOFs — so `messageLoop` would block forever and the handler would linger,
+    // reporting a gone device as still connected (suppressing its approval wakes + the LAN-drop
+    // reconnect nudge). A live peer always sends *something* well within the deadline — every
+    // `SyncClient` pings every 20s — so a lapse means the peer is gone: tear the zombie down. Any
+    // inbound frame (a ping, a real message, a handshake step) refreshes `lastInboundAt`.
+    private let livenessDeadline: Duration
+    private var lastInboundAt: ContinuousClock.Instant?
+    private var livenessTask: Task<Void, Never>?
+
     // A minimal single-consumer async FIFO. A detached pump task owns the (non-Sendable)
     // stream iterator and feeds frames in; `nextFrame()` is the actor-isolated consumer.
     // This keeps iteration out of the actor's isolation region (which Swift 6 forbids for a
@@ -35,6 +51,7 @@ actor ConnectionHandler {
     private var inboundFinished = false
 
     private func feed(_ frame: Data) {
+        lastInboundAt = ContinuousClock.now  // any inbound frame proves the peer is still alive
         if let w = waiter { waiter = nil; w.resume(returning: frame) }
         else { pending.append(frame) }
     }
@@ -57,13 +74,16 @@ actor ConnectionHandler {
 
     init(
         connection: any FrameChannel, bridge: any SyncHostBridge,
-        identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost
+        identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost,
+        livenessDeadline: Duration = .seconds(60)
     ) {
         self.connection = connection
+        self.transport = connection.transport
         self.bridge = bridge
         self.identity = identity
         self.store = store
         self.host = host
+        self.livenessDeadline = livenessDeadline
     }
 
     var peerDescription: String { connection.peerDescription }
@@ -86,6 +106,9 @@ actor ConnectionHandler {
 
     func run() async {
         startPump()
+        // Watch liveness across the whole lifetime — a peer that opens a socket and then goes silent
+        // (a stalled handshake, or a suspended phone mid-session) is reaped rather than lingering.
+        startLivenessWatch()
         do {
             let secure = try await handshake()
             self.session = secure
@@ -103,8 +126,39 @@ actor ConnectionHandler {
     func close() async {
         guard !closed else { return }
         closed = true
+        livenessTask?.cancel(); livenessTask = nil
         await host?.unregister(self, deviceID: deviceID)
         connection.close()
+    }
+
+    // MARK: - Inbound liveness watchdog
+
+    /// Begin watching for a silently-dead peer: if no inbound frame arrives within `livenessDeadline`
+    /// the connection is torn down (→ `unregister`), so the host stops treating a gone device as
+    /// connected. Ticks on a fraction of the deadline so detection lands within ~1.5× it.
+    private func startLivenessWatch() {
+        lastInboundAt = ContinuousClock.now
+        let interval = min(livenessDeadline, .seconds(20))
+        livenessTask?.cancel()
+        livenessTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled else { break }
+                let dead = await self?.reapIfStale() ?? true
+                if dead { break }
+            }
+        }
+    }
+
+    /// One liveness tick: tear the connection down if nothing has arrived within the deadline.
+    /// Returns whether it was reaped (ends the watch loop).
+    private func reapIfStale() async -> Bool {
+        guard !closed else { return true }
+        if let last = lastInboundAt, last.duration(to: ContinuousClock.now) > livenessDeadline {
+            await close()
+            return true
+        }
+        return false
     }
 
     // MARK: - Handshake routing (SYNC §4.2/§4.3)

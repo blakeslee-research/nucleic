@@ -5502,6 +5502,23 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Materialize the attachment parts a remote (phone) turn carried into `id`'s working tree and
+    /// fold their paths into the message, returning the rewritten turn (text-only, ready for the
+    /// backend) and a `QueuedMessage` for display should the turn end up queued mid-flight. A turn
+    /// with no attachment parts comes back unchanged with a `nil` display (the controller then
+    /// derives its own from the plain text), so the ordinary text-only path is untouched.
+    private func materializeRemoteAttachments(
+        _ input: AgentInput, forSession id: SessionID
+    ) async -> (AgentInput, QueuedMessage?) {
+        let wireAttachments = input.attachments
+        guard !wireAttachments.isEmpty else { return (input, nil) }
+        let text = input.plainText ?? ""
+        let worktree = await controllers[id]?.snapshot.session.worktreePath
+        let pending = wireAttachments.map { PendingAttachment(filename: $0.filename, data: $0.data) }
+        let (augmented, refs) = await augmentWithAttachments(text, pending, worktree: worktree)
+        return (AgentInput(text: augmented), QueuedMessage(text: text, attachments: refs))
+    }
+
     /// Cancel one of the open chat's queued (not-yet-sent) follow-ups by id, returning the
     /// removed message so the composer can refill its text and restore its attachment chips.
     /// Returns `nil` if nothing matched.
@@ -8597,10 +8614,15 @@ extension AppStore: SyncHostBridge {
         // reveal: false — a chat started from another device (phone composer, a peer Mac's
         // unified sidebar) must not yank THIS Mac's open view over to it; the initiator sees
         // the new row through the creation broadcast instead.
+        // Attachment bytes the phone shipped along become host-side `PendingAttachment`s, which
+        // `createSession` materializes into the new working tree and folds into the first prompt.
+        let attachments = request.attachments.map {
+            PendingAttachment(filename: $0.filename, data: $0.data)
+        }
         _ = await startChat(
             in: project, message: request.message, model: request.model, effort: request.effort,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
-            auto: request.auto, reveal: false)
+            auto: request.auto, attachments: attachments, reveal: false)
         await pushDashboard()
     }
 
@@ -8737,7 +8759,13 @@ extension AppStore: SyncHostBridge {
         guard let controller = controllers[id] else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
-        try await controller.sendInput(input)
+        // A remote (phone) turn may carry attachment bytes it couldn't materialize itself — it can't
+        // reach this Mac's working tree. Drop them into the session's tree here and fold their paths
+        // into the message (exactly as the Mac composer does in `sendToOpenSession`), so the agent's
+        // `Read` tool can open them. A turn with no attachments passes through untouched, so the
+        // ordinary text-only path is unaffected.
+        let (materialized, display) = await materializeRemoteAttachments(input, forSession: id)
+        try await controller.sendInput(materialized, display: display)
         // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
         // (carrying `queuedMessage`) so the phone's composer reflects the queued state.
         let snapshot = await controller.snapshot

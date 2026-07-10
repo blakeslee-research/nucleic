@@ -194,6 +194,7 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
 /// socket is shared and stays up.
 final class RelayRoomChannel: FrameChannel, @unchecked Sendable {
     let peerDescription: String
+    let transport: SyncTransportHint? = .relay
     private let tag: Data
     private weak var listener: RelayListener?
     private let accumulator = FrameAccumulator()

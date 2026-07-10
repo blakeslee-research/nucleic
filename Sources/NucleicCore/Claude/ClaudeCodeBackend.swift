@@ -2238,6 +2238,13 @@ public actor ClaudeCodeBackend: AgentBackend {
             case .context(let label, let body):
                 blocks.append(
                     .object(["type": .string("text"), "text": .string("[\(label)]\n\(body)")]))
+            case .attachment(let attachment):
+                // Attachments are normally materialized to disk and folded into the text before a
+                // turn reaches any backend (`AppStore.materializeRemoteAttachments`), so this is a
+                // defensive fallback: reference the file by name rather than drop it silently.
+                blocks.append(.object([
+                    "type": .string("text"),
+                    "text": .string("[Attached file: \(attachment.filename)]")]))
             }
         }
         let line = JSONValue.object([
