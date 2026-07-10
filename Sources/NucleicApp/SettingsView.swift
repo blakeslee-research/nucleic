@@ -2067,6 +2067,7 @@ private struct AgentsSettingsTab: View {
     private func pushDefaults() {
         store.defaultModel = defaultModel
         store.defaultEffort = defaultEffort
+        store.defaultSupervisorModel = defaultSupervisorModel
         store.defaultOrchestraWorkerModel = defaultOrchestraWorkerModel
         store.defaultAuto = defaultAuto
         store.defaultAutoShip = defaultAutoShip
