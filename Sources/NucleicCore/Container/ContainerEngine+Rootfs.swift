@@ -27,29 +27,82 @@ extension ContainerEngine {
         rootfsDir.appendingPathComponent(Self.sanitizeRef(imageRef) + ".ext4")
     }
 
+    /// Sidecar next to a cached rootfs recording the **manifest digest** of the image that produced
+    /// it. The asset auto-update check compares this against the registry's current digest to decide
+    /// whether a newer image is available — without a re-pull. Written on unpack; removed alongside
+    /// the cache it describes.
+    private func rootfsDigestURL(for imageRef: String) -> URL {
+        rootfsDir.appendingPathComponent(Self.sanitizeRef(imageRef) + ".ext4.digest")
+    }
+
+    /// The manifest digest recorded for the currently-cached rootfs of `imageRef`, or `nil` if the
+    /// rootfs isn't cached or predates digest tracking.
+    func recordedRootfsDigest(for imageRef: String) -> String? {
+        guard let text = try? String(contentsOf: rootfsDigestURL(for: imageRef), encoding: .utf8)
+        else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     /// Per-container writable rootfs clone.
     func instanceRootfsURL(for name: String) -> URL {
         instancesDir.appendingPathComponent(name + ".ext4")
     }
 
+    /// Host-side sidecar recording the ``seedRecipe`` a reused clone was last seeded under, so a
+    /// relaunch after an app update that changed the seed instrumentation (the `git`/`gh` interceptor
+    /// shims, the command interceptor) can re-seed the clone in place — the container analogue of the
+    /// VM base recipe check. Kept next to the clone; cleaned up with it in ``reconcileDisk``.
+    private func instanceSeedRecipeURL(for name: String) -> URL {
+        instancesDir.appendingPathComponent(name + ".seed")
+    }
+
+    /// The **seed-recipe version** the app currently installs into a fresh container. Bump this
+    /// whenever the seed instrumentation changes in a way an already-cloned container must pick up: the
+    /// `git`/`gh` interceptor shim sources (``gitInterceptorSource`` / ``ghInterceptorSource``) or the
+    /// command interceptor (``CommandInterceptor/installScript()``). A relaunch then re-seeds reused
+    /// clones so they get the new shims instead of keeping the old ones. (The image toolchain itself is
+    /// versioned separately by the image tag — see `ProjectSandbox.defaultImage`.)
+    static let seedRecipe = 1
+
+    /// Read the recipe a reused clone was seeded under, or `nil` if never recorded (pre-tracking or
+    /// never seeded).
+    private func recordedSeedRecipe(for name: String) -> Int? {
+        guard let text = try? String(contentsOf: instanceSeedRecipeURL(for: name), encoding: .utf8)
+        else { return nil }
+        return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Record the current ``seedRecipe`` for `name` after a (re)seed. Best-effort.
+    func recordSeedRecipe(for name: String) {
+        try? String(Self.seedRecipe).write(
+            to: instanceSeedRecipeURL(for: name), atomically: true, encoding: .utf8)
+    }
+
     // MARK: - Per-container rootfs (clone of the cached image)
 
     /// Produce the writable rootfs `Mount` for a container: ensure the image's rootfs is built and
-    /// cached, then return a per-container clone of it. `freshlyCloned` is false when an existing
-    /// clone is reused (idle-restart / relaunch — its instrumentation is already installed, so
-    /// seeding is skipped).
+    /// cached, then return a per-container clone of it. `needsSeed` is true for a fresh clone and also
+    /// when a reused clone was seeded under an older ``seedRecipe`` (an app update changed the
+    /// interceptor shims) — so the caller re-installs the instrumentation in place either way.
+    /// `freshlyCloned` distinguishes the two: a reused clone keeps the agent's working files, so
+    /// heavier one-time checks (`verifyControlBridge`) that only depend on the unchanged image stay
+    /// gated to a genuine fresh clone.
     func instanceRootfs(for spec: ContainerSpec) async throws
-        -> (rootfs: Containerization.Mount, freshlyCloned: Bool)
+        -> (rootfs: Containerization.Mount, freshlyCloned: Bool, needsSeed: Bool)
     {
         try FileManager.default.createDirectory(at: instancesDir, withIntermediateDirectories: true)
         let instanceURL = instanceRootfsURL(for: spec.name)
         if FileManager.default.fileExists(atPath: instanceURL.path) {
-            return (Containerization.Mount.block(format: "ext4", source: instanceURL.path, destination: "/"), false)
+            let staleSeed = recordedSeedRecipe(for: spec.name) != Self.seedRecipe
+            return (
+                Containerization.Mount.block(format: "ext4", source: instanceURL.path, destination: "/"),
+                false, staleSeed)
         }
         let cacheURL = try await ensureCachedRootfs(imageRef: spec.image)
         let base = Containerization.Mount.block(format: "ext4", source: cacheURL.path, destination: "/")
         let cloned = try base.clone(to: instanceURL.path)
-        return (cloned, true)
+        return (cloned, true, true)
     }
 
     // MARK: - Cached image rootfs
@@ -91,6 +144,9 @@ extension ContainerEngine {
             _ = try await unpacker.unpack(image, for: .current, at: tmpURL)
             try? FileManager.default.removeItem(at: cacheURL)
             try FileManager.default.moveItem(at: tmpURL, to: cacheURL)
+            // Record the manifest digest this rootfs was unpacked from, so the asset auto-update
+            // check can tell whether the registry has moved on without a re-pull. Best-effort.
+            try? image.digest.write(to: rootfsDigestURL(for: imageRef), atomically: true, encoding: .utf8)
             return cacheURL
         } catch {
             try? FileManager.default.removeItem(at: tmpURL)
@@ -156,16 +212,26 @@ extension ContainerEngine {
                 guard ContainerManager.ownsContainer(named: name) else { continue }  // not our channel
                 if !keepNames.contains(name) {
                     try? FileManager.default.removeItem(at: clone)
+                    try? FileManager.default.removeItem(at: instanceSeedRecipeURL(for: name))
                 }
             }
         }
         await pruneObsoleteRootfs()
     }
 
-    /// Force a re-pull of the default image: delete its cached rootfs so the next session pulls it
-    /// fresh. Mirrors the old `removeDefaultImage` used by "Force re-creation".
+    /// Force a genuinely fresh re-pull of the default image on the next session. Deletes the cached
+    /// ext4 rootfs **and** evicts the image from the content-addressed image store (with a blob GC),
+    /// so a tag re-pushed under the same name (e.g. a refreshed Codex CLI baked into a rebuilt image)
+    /// is re-resolved and re-imported from the registry rather than served from locally-cached blobs.
+    /// Without the store eviction the re-pull would still re-resolve the tag and download any *new*
+    /// layers, but the superseded blobs would linger on disk; evicting reclaims that space and makes
+    /// "fresh pull" unambiguous. Mirrors the old `removeDefaultImage` used by "Force re-creation".
     public func removeDefaultRootfs() async {
         try? FileManager.default.removeItem(at: rootfsCacheURL(for: ProjectSandbox.defaultImage))
+        try? FileManager.default.removeItem(at: rootfsDigestURL(for: ProjectSandbox.defaultImage))
+        if let store = try? sharedImageStore() {
+            try? await store.delete(reference: ProjectSandbox.defaultImage, performCleanup: true)
+        }
     }
 
     /// Remove cached rootfs files for superseded versions of the default image — the leftovers after
@@ -189,7 +255,47 @@ extension ContainerEngine {
             let base = file.lastPathComponent
             if base.hasPrefix(familyPrefix) && base != current {
                 try? FileManager.default.removeItem(at: file)
+                try? FileManager.default.removeItem(at: file.appendingPathExtension("digest"))
             }
+        }
+    }
+
+    // MARK: - Asset auto-update check (base image)
+
+    /// The current manifest digest the registry serves for `imageRef` — a cheap HEAD request (no
+    /// layer download), using the same reference parse + credentials as the pull. Throws on any
+    /// network/registry/auth error so the caller can distinguish "couldn't check" from "up to date".
+    private func remoteImageDigest(for imageRef: String) async throws -> String {
+        let ref = try Reference.parse(imageRef)
+        guard let tag = ref.tag ?? ref.digest else {
+            throw ContainerError.imagePullFailed("\(imageRef): missing tag/digest")
+        }
+        let client = try RegistryClient(reference: imageRef, auth: registryAuth(for: imageRef))
+        let descriptor = try await client.resolve(name: ref.path, tag: tag)
+        return descriptor.digest
+    }
+
+    /// Check whether the registry serves a newer sandbox base image than the one currently unpacked,
+    /// by comparing manifest digests (the recorded rootfs sidecar vs. a fresh registry HEAD). This is
+    /// the asset auto-update check: it lets a refreshed image re-pushed to the pinned tag reach the
+    /// app without an app release. Returns `.notInstalled` when nothing is cached yet (the first
+    /// session pulls the latest anyway), `.unknown` when the registry can't be reached, and never
+    /// re-pulls — applying an available update is the caller's explicit action (Force re-creation).
+    public func checkDefaultImageUpdate() async -> ImageUpdateStatus {
+        let imageRef = ProjectSandbox.defaultImage
+        guard FileManager.default.fileExists(atPath: rootfsCacheURL(for: imageRef).path) else {
+            return .notInstalled
+        }
+        // No recorded digest means this rootfs predates digest tracking; a fresh remote digest gives
+        // us nothing to compare against, so report unknown rather than a spurious "update available".
+        guard let localDigest = recordedRootfsDigest(for: imageRef) else {
+            return .unknown("no local digest recorded")
+        }
+        do {
+            let remoteDigest = try await remoteImageDigest(for: imageRef)
+            return remoteDigest == localDigest ? .upToDate : .updateAvailable
+        } catch {
+            return .unknown("\(error)")
         }
     }
 

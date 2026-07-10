@@ -20,13 +20,14 @@ on:
       tag:
         description: "Image tag to push (must match ProjectSandbox.defaultImage)"
         required: false
-        default: v5
+        default: v6
 
 env:
   # Sandbox runs are arm64 (Apple silicon hosts). Keep in sync with ProjectSandbox.defaultImage.
   # v4 adds control-bridge.js (required by the default-on vsock control plane) + the Codex/Grok CLIs.
   # v5 adds openssh-client (ssh-keygen) so the agent can sign commits with gpg.format=ssh.
-  IMAGE_TAG: v5
+  # v6 pins the Codex/Claude Code CLIs to @latest so a rebuild ships the current Codex + its models.
+  IMAGE_TAG: v6
 
 jobs:
   build-push:

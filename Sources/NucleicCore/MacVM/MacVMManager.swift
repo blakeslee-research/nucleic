@@ -422,6 +422,15 @@ public actor MacVMManager {
         await engine.reconcileDisk(keepNames: keep)
     }
 
+    /// On launch, force a re-provision of any engine-built base whose provisioning recipe is older than
+    /// the one this app version ships — i.e. a base whose baked-in toolchain/agent an app update has
+    /// since changed. Long-running when it fires (it re-runs the provisioning pass), so callers run it
+    /// off the launch path. See ``MacVMEngine/reprovisionStaleBaseIfNeeded(for:)``.
+    public func reprovisionStaleBaseImagesIfNeeded() async {
+        await engine.reprovisionStaleBaseIfNeeded(for: .macOS)
+        await engine.reprovisionStaleBaseIfNeeded(for: .linux)
+    }
+
     // MARK: - Idle timer
 
     private func armIdleTimer(_ name: String) {

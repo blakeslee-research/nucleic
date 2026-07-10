@@ -238,7 +238,13 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
     pull with the user's GitHub token (`read:packages`) via `ContainerEngine.registryAuth`
     (Settings → Sandbox → registry username, or `NUCLEIC_REGISTRY_USER`/`NUCLEIC_REGISTRY_TOKEN`);
     make it public only if you prefer anonymous pulls. Bring-your-own custom images are pulled the
-    same way (public anonymously, private via the same credentials).
+    same way (public anonymously, private via the same credentials). Two runtime refresh paths avoid
+    waiting for an app release when the CLIs need updating (e.g. a new Codex release unlocks new
+    models): **Settings → Control → "Check for updates"** runs `npm install -g …@latest` for Codex +
+    Claude Code **in place** inside the running container (instant, no re-pull;
+    `ContainerManager.updateAgentCLIs`), and **"Force re-creation"** re-pulls the base image from the
+    registry — evicting both the rootfs and image-store caches — so a tag re-pushed with a refreshed
+    image is fetched fresh (`recreateShared` → `removeDefaultRootfs`).
 - **Ephemeral.** VMs run in-process, so they're torn down when Nucleic quits and recreated on demand
   next launch (the per-container rootfs clone persists, so recreation skips the re-pull and
   re-seeding). Launch-time reconcile is on-disk GC, not orphan-VM reaping.

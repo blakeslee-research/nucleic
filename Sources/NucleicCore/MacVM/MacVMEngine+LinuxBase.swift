@@ -135,6 +135,9 @@ extension MacVMEngine {
             try await runLinuxProvisionBoot(bundle: base)
 
             status.provisioned = true
+            // Stamp the recipe this build provisioned under, so a later app update that bumps the Linux
+            // recipe can detect this base as stale and force a rebuild (MacVMEngine+Reprovision).
+            status.provisioningRecipe = Self.linuxProvisioningRecipe
             writeBaseStatus(base, status)
             baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
         } catch {

@@ -153,6 +153,45 @@ public struct ControlContainerEntry: Sendable, Equatable, Identifiable {
     }
 }
 
+/// Outcome of an in-place agent-CLI update (Settings ▸ Control ▸ "Check for updates") for a single
+/// running shared control container. Reports the container's friendly type label, whether the
+/// `npm install -g …@latest` succeeded, and a short detail tail — the resulting CLI versions on
+/// success, or the error/output tail on failure — for the confirmation surfaced to the user.
+public struct AgentCLIUpdateResult: Sendable, Equatable, Identifiable {
+    public let container: String
+    public let success: Bool
+    public let detail: String
+    public var id: String { container }
+
+    public init(container: String, success: Bool, detail: String) {
+        self.container = container
+        self.success = success
+        self.detail = detail
+    }
+}
+
+/// Result of an asset auto-update check for the sandbox **base image** — whether the registry serves
+/// a newer image than the one the app has unpacked, compared cheaply by manifest digest (a HEAD
+/// request, no layer download). Lets a refreshed image (e.g. a rebuilt toolchain re-pushed to the
+/// pinned tag) reach installed apps **without** an app release; the app surfaces `.updateAvailable`
+/// and applies it by re-pulling (Force re-creation). `.checking`/`.idle` are UI-transient states the
+/// engine never returns.
+public enum ImageUpdateStatus: Sendable, Equatable {
+    /// Not yet checked this run.
+    case idle
+    /// A check is in flight.
+    case checking
+    /// The unpacked image matches the registry's current digest.
+    case upToDate
+    /// The registry serves a newer digest than the unpacked image — an update is available.
+    case updateAvailable
+    /// No image is cached yet (never pulled on this machine); the first session pulls the latest.
+    case notInstalled
+    /// The check couldn't complete (offline, registry error, auth) — treated as "unknown", never as
+    /// up to date. Carries a short reason for the settings surface.
+    case unknown(String)
+}
+
 /// Progress of acquiring the sandbox container's on-disk artifacts — the one-time downloads that
 /// gate a Control session's first turn and are the usual cause of a slow first response: the Linux
 /// kernel, the vminitd init filesystem, and (the dominant cost) the `nucleic-sandbox` base image,

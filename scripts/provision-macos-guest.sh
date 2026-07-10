@@ -275,6 +275,22 @@ defaults -currentHost write com.apple.screensaver idleTime 0 2>/dev/null || \
 echo "  ✓ sleep disabled. Current pmset:"
 pmset -g custom 2>/dev/null | grep -Ei 'displaysleep|[^k] sleep|disksleep|powernap' | sed 's/^/      /' || true
 
+# ── Phase 5¾: disable the "Tips" app (don't let it auto-launch in the clones) ─────────────────────
+# macOS auto-launches the Tips app (via the com.apple.tipsd launch agent) on early logins to show its
+# "what's new" window. On a headless, auto-login session clone that window just steals focus and clutters
+# the screen we screenshot — so pin tipsd OFF in the golden base. `launchctl disable gui/<uid>/<svc>`
+# writes a PERSISTENT override (/var/db/com.apple.xpc.launchd/disabled.<uid>.plist) that lives in the
+# base image, hence in every clone. Target the `agent` uid explicitly (not `id -u`) so this is correct
+# even if the provisioner is ever invoked via sudo. Best effort — never fail the base over a cosmetic tweak.
+echo "▸ [5¾/8] Disabling the Tips app (com.apple.tipsd) so it never auto-launches in clones …"
+TIPS_UID="$(id -u "$AGENT_USER" 2>/dev/null || id -u)"
+if sudo launchctl disable "gui/$TIPS_UID/com.apple.tipsd" 2>/dev/null \
+  || launchctl disable "gui/$TIPS_UID/com.apple.tipsd" 2>/dev/null; then
+  echo "  ✓ tipsd disabled for uid $TIPS_UID."
+else
+  echo "  ⚠ could not disable com.apple.tipsd for uid $TIPS_UID (continuing)." >&2
+fi
+
 # ── Phase 6: warm the simulator + shut down clean ────────────────────────────────────────────────
 # Pre-accept / warm the iOS simulator first-launch so the first real agent turn isn't slowed by it.
 # Harmless (and skipped) if only the CLT are installed and no runtimes exist yet.

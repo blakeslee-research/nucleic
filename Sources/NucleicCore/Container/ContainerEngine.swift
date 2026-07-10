@@ -528,7 +528,7 @@ public actor ContainerEngine {
         }
 
         let vmm = try await sharedVMM()
-        let (rootfs, freshlyCloned) = try await instanceRootfs(for: spec)
+        let (rootfs, freshlyCloned, needsSeed) = try await instanceRootfs(for: spec)
         let (iface, gateway) = try makeInterface(for: spec.name)
 
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
@@ -598,8 +598,15 @@ public actor ContainerEngine {
         syncBackgroundActivity()
         if balloon != nil { startBalloonLoopIfNeeded() }
 
-        if freshlyCloned {
+        // Seed a fresh clone, and also re-seed a reused clone whose interceptor shims an app update has
+        // superseded (`needsSeed` — see `instanceRootfs`). Seeding is idempotent (it reinstalls the
+        // shims + git safe.directory), so re-running it in place safely refreshes the instrumentation
+        // without discarding the container's accumulated working files.
+        if needsSeed {
             await seed(spec, in: container)
+            recordSeedRecipe(for: spec.name)
+        }
+        if freshlyCloned {
             // The vsock control plane is mandatory for agent containers, and its in-guest half —
             // `node` + the control bridge — rides in the image (sandbox image ≥ v4). A custom
             // image missing either would otherwise surface only as the agent CLI's opaque
@@ -642,6 +649,39 @@ public actor ContainerEngine {
         return ContainerizedProcessHandle(
             process: process, stdin: stdin, stdoutWriter: outWriter, stderrWriter: errWriter,
             stdoutLines: outStream, stderrLines: errStream)
+    }
+
+    /// Run `argv` to completion in the named **running** container (as `uid`/`gid`), draining and
+    /// returning its combined stdout+stderr (line-joined, tail-capped) plus the exit code. Returns
+    /// `nil` only when the container isn't live. Unlike ``exec`` — which streams a long-lived agent
+    /// process — this is for short one-shot maintenance commands (the in-place CLI updater). Both
+    /// streams are drained concurrently with the wait so neither back-pressures the guest.
+    public func runCapturing(
+        name: String, argv: [String], env: [String: String] = [:], uid: Int = 0, gid: Int = 0
+    ) async -> (exitCode: Int32, output: String)? {
+        guard live[name] != nil else { return nil }
+        let handle: any ProcessHandle
+        do {
+            handle = try await exec(name: name, workdir: "/", env: env, argv: argv, uid: uid, gid: gid)
+        } catch {
+            return (exitCode: -1, output: "\(error)")
+        }
+        func drain(_ stream: AsyncThrowingStream<Data, Error>) async -> [String] {
+            var acc: [String] = []
+            do {
+                for try await line in stream where acc.count < 500 {
+                    if let s = String(data: line, encoding: .utf8) { acc.append(s) }
+                }
+            } catch { /* stream error → return what we collected */ }
+            return acc
+        }
+        async let out = drain(handle.stdoutLines)
+        async let err = drain(handle.stderrLines)
+        let code = await handle.wait()
+        let lines = await (out + err)
+        // Cap the reported tail so a chatty install can't bloat the result surfaced in the UI.
+        let tail = lines.suffix(60).joined(separator: "\n")
+        return (exitCode: code, output: tail)
     }
 
     /// Stop the container's VM (freeing its memory) but keep its on-disk rootfs clone, so the next
