@@ -3,9 +3,9 @@ import Foundation
 /// "Orchestra" — Nucleic's orchestration mode, modeled on Claude Code's ultracode mode.
 ///
 /// Orchestra is *not* an API effort level. It pairs the documented `xhigh` effort with
-/// standing consent for the agent to fan work out to parallel subagents (the `Task` /
-/// `Workflow` tools) by default. The user selects it in the effort menu like any other
-/// level, but it never reaches a backend verbatim:
+/// standing consent for the agent to fan work out through Nucleic-managed worker sessions.
+/// The user selects it in the effort menu like any other level, but it never reaches a
+/// backend verbatim:
 ///
 /// - `resolvedEffort` maps the `orchestra` sentinel to its real effort, `xhigh`, so the
 ///   `claude --effort` (and Codex) flag only ever sees a level the API accepts.
@@ -49,27 +49,27 @@ public enum OrchestrationMode {
     /// session and points at the fan-out / verification patterns to reach for. Re-sent every
     /// turn by the caller, so it doubles as the mode's recurring reminder.
     ///
-    /// The middle paragraph is load-bearing: Orchestra is purely a prompt nudge (Nucleic spawns
-    /// no subagents itself — the fan-out is whatever Task calls the model decides to emit), and the
-    /// model's most common failure is to *narrate* a fan-out in prose without emitting a single
-    /// Task call. So the consent is written imperatively and names that failure mode directly:
-    /// claiming to have fanned out without an actual Task call is the one thing it must not do.
+    /// The middle paragraph is load-bearing: Orchestra routes worker creation through Nucleic's
+    /// MCP tool so the app can manage the worker lifecycle and enforce the configured model. The
+    /// model's most common failure is to *narrate* a fan-out in prose without emitting a real tool
+    /// call, so the consent names that failure mode directly.
     public static let consentPrompt = """
         Orchestra (orchestration mode) is on: optimize for the most exhaustive, correct \
         answer rather than the fastest one, and put maximum thoroughness behind every \
         substantive request. Standing consent: you may fan work out to parallel subagents \
-        (the Task tool, or a Workflow/orchestration tool when available) on every substantive \
-        task without asking first.
+        through Nucleic's `nucleic_subagent` tool on every substantive task without asking first.
 
-        Make the fan-out real, not narrated. When a task is substantive, actually emit Task \
-        tool calls this turn: scout the task yourself, decompose it into independent subtasks \
-        sized to the problem's natural structure, and dispatch them as concurrent Task calls, \
-        reading their results between phases. Describing a fan-out in prose is not a fan-out — \
-        never say you are "fanning out", "delegating", "spawning subagents", or running work \
-        "in parallel" unless you have actually issued the corresponding Task tool calls in the \
-        same turn. If a turn is conversational or trivial enough that subagents would not help, \
-        say so plainly and do the work solo; do not announce an orchestration you are not \
-        performing.
+        Make the fan-out real, not narrated. When a task is substantive, actually call \
+        `nucleic_subagent` this turn: scout the task yourself, decompose it into independent \
+        subtasks sized to the problem's natural structure, and dispatch them as concurrent \
+        Nucleic-managed workers, reading their results between phases. Do not use native \
+        Task/Agent spawn tools for Orchestra; Nucleic-managed workers are required so the app \
+        can observe their full lifecycle and enforce the user's worker-model choice. Describing \
+        a fan-out in prose is not a fan-out — never say you are "fanning out", "delegating", \
+        "spawning subagents", or running work "in parallel" unless you have actually issued the \
+        corresponding `nucleic_subagent` calls in the same turn. If a turn is conversational or \
+        trivial enough that subagents would not help, say so plainly and do the work solo; do \
+        not announce an orchestration you are not performing.
 
         Lean on the quality patterns that fit: adversarial verification (a second wave that \
         tries to refute the first wave's findings against the source), a completeness critic \
