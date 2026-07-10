@@ -662,6 +662,63 @@ import Testing
         #expect(resp.body?["result"]?["serverInfo"]?["name"]?.stringValue == "nucleic-approval")
     }
 
+    @Test func tcpStartSelfHealsAfterListenerDeath() async throws {
+        // The TCP mirror of the unix-socket self-heal: on the default (non-vsock) transport, the
+        // shared control-container server serves every session over ONE long-lived TCP bind. If
+        // that listener dies post-`.ready` (network-stack `.failed`, an out-from-under cancel),
+        // the next session's `start(host:)` must REBIND rather than return the corpse's stale
+        // port — which the session baked into an unreachable MCP config, the claude CLI failed
+        // with "MCP tool mcp__nucleic__approve … not found. Available MCP tools: none", and every
+        // subsequent conversation in the container inherited until an app restart.
+        let server = MCPApprovalServer()
+        defer { Task { await server.stop() } }
+
+        let port0 = try await server.start(host: "127.0.0.1")
+        #expect(port0 != 0)
+
+        // Kill the listener out from under the cached bind, then wait for the state watcher to
+        // invalidate the cache (listener/port cleared → the desync is detected, not trusted).
+        await server.debugCancelTCPListenerOutFromUnder()
+        var tries = 0
+        while await server.port != 0 && tries < 200 {
+            try await Task.sleep(for: .milliseconds(10))
+            tries += 1
+        }
+        #expect(await server.port == 0)
+
+        // Re-calling start (what the next session's run loop does) binds a fresh, reachable port…
+        let port1 = try await server.start(host: "127.0.0.1")
+        #expect(port1 != 0)
+
+        // …and actually serves MCP again on it.
+        await server.register(token: "healtok") { _ in .deny(message: "n/a") }
+        let resp = try await post(
+            .object(["jsonrpc": .string("2.0"), "id": .number(1), "method": .string("initialize")]),
+            port: port1, token: "healtok")
+        #expect(resp.status == 200)
+        #expect(resp.body?["result"]?["serverInfo"]?["name"]?.stringValue == "nucleic-approval")
+    }
+
+    @Test func tcpStartRebindsWiderForWildcardAndKeepsWildcardForLoopback() async throws {
+        // A cached loopback bind can't serve a containerized child (which reaches the host over
+        // the VM gateway), so a `0.0.0.0` request must rebind wider; the reverse — a loopback
+        // request landing on a live wildcard bind — keeps the existing bind (wildcard serves
+        // loopback), so the shared server never churns ports on ordinary reuse.
+        let server = MCPApprovalServer()
+        defer { Task { await server.stop() } }
+
+        _ = try await server.start(host: "127.0.0.1")
+        #expect(await server.boundTCPHost == "127.0.0.1")
+
+        let wildcardPort = try await server.start(host: "0.0.0.0")
+        #expect(wildcardPort != 0)
+        #expect(await server.boundTCPHost == "0.0.0.0")
+
+        let loopbackPort = try await server.start(host: "127.0.0.1")
+        #expect(loopbackPort == wildcardPort)  // wildcard already serves loopback — no rebind
+        #expect(await server.boundTCPHost == "0.0.0.0")
+    }
+
     // MARK: - ApprovalServerRegistry (container-scoped shared server)
 
     @Test func registrySharesOneServerPerContainer() async {
