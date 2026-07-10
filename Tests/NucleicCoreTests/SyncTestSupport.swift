@@ -8,12 +8,17 @@ import NucleicProtocol
 /// delivery), so the full Noise + CBOR path is exercised without real TCP.
 final class MemoryChannel: FrameChannel, @unchecked Sendable {
     let peerDescription: String
+    /// The transport this channel reports — mirrors how the real host-accepted channels self-identify
+    /// (`LANChannel` → `.lan`, …). `nil` by default so existing tests exercise the "unknown transport"
+    /// path; a test that drives the LAN-drop reconnect nudge pairs with `.lan`.
+    let transport: SyncTransportHint?
     private let stream: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
     private var peer: MemoryChannel?
 
-    private init(name: String) {
+    private init(name: String, transport: SyncTransportHint?) {
         peerDescription = name
+        self.transport = transport
         var cont: AsyncStream<Data>.Continuation!
         stream = AsyncStream(bufferingPolicy: .unbounded) { cont = $0 }
         continuation = cont
@@ -23,9 +28,9 @@ final class MemoryChannel: FrameChannel, @unchecked Sendable {
     func send(_ frame: Data) { peer?.continuation.yield(frame) }
     func close() { continuation.finish(); peer?.continuation.finish() }
 
-    static func pair() -> (client: MemoryChannel, server: MemoryChannel) {
-        let a = MemoryChannel(name: "client")
-        let b = MemoryChannel(name: "server")
+    static func pair(transport: SyncTransportHint? = nil) -> (client: MemoryChannel, server: MemoryChannel) {
+        let a = MemoryChannel(name: "client", transport: transport)
+        let b = MemoryChannel(name: "server", transport: transport)
         a.peer = b
         b.peer = a
         return (a, b)

@@ -26,6 +26,7 @@ private func closeDescriptor(_ fd: Int32) { _ = Glibc.close(fd) }
 
 public final class FDFrameChannel: FrameChannel, @unchecked Sendable {
     public let peerDescription: String
+    public let transport: SyncTransportHint? = .tailnet
     private let io: DispatchIO
     private let queue = DispatchQueue(label: "nucleic.tailnet.channel")
     private let accumulator = FrameAccumulator()

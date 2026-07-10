@@ -119,6 +119,18 @@ export function adoptLiveActivityPayload(): Record<string, unknown> {
   };
 }
 
+/** A silent wake that asks a device to reconnect over a non-local transport, sent by the host when
+ * the device's LAN link drops (SYNC_PROTOCOL §3.2). Like the adopt wake it's a content-free
+ * `content-available` background push — it grants the app a moment of runtime to re-run its dial
+ * loop (LAN→tailnet→relay) and leaks nothing. Carries a `reconnect` marker so the phone routes it
+ * distinctly from the approval `clear` and the Live Activity `adopt`. */
+export function reconnectPayload(): Record<string, unknown> {
+  return {
+    aps: { "content-available": 1 },
+    reconnect: 1,
+  };
+}
+
 /** How long an `end`-push that carries a "Done" content-state lingers before iOS dismisses it. The
  * host no longer uses this path — a finished run is now *held* on the lock screen via ordinary
  * updates until the user opens the app (UX_IOS §5.3, `SyncHost.performLiveActivityPush`), and the
@@ -282,6 +294,20 @@ export async function sendApnsClear(
  * recalling a delivered alert, just granting the app runtime to register a push-started activity's
  * token — so it must not coalesce with (or evict) the approval tickle. */
 export async function sendApnsAdopt(
+  cfg: ApnsConfig,
+  deviceToken: string,
+  payload: Record<string, unknown>,
+  now = Date.now(),
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApnsResult> {
+  return postApns(cfg, deviceToken, payload, "background", cfg.topic, now, fetchImpl, { priority: "5" });
+}
+
+/** Send the silent "reconnect over a non-local transport" nudge (a `background` push at priority 5,
+ * Apple's requirement for a `content-available`-only push). Like the adopt wake it rides no
+ * collapse-id — it isn't recalling a delivered alert, just granting the app runtime to re-dial — so
+ * it must not coalesce with (or evict) the approval tickle. */
+export async function sendApnsReconnect(
   cfg: ApnsConfig,
   deviceToken: string,
   payload: Record<string, unknown>,

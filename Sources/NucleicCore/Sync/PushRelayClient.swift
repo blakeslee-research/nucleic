@@ -126,6 +126,10 @@ public actor PushRelayClient {
     /// Per-device throttle for the Live Activity "adopt" wake — separate from `lastWake` so an
     /// adopt nudge and an approval tickle don't throttle each other.
     private var lastAdoptWake: [String: Date] = [:]
+    /// Per-device throttle for the "reconnect over a non-local transport" nudge sent when a device's
+    /// LAN link drops. Separate from the other throttles so it doesn't starve (or get starved by) an
+    /// approval tickle or an adopt wake — a LAN drop and an approval are unrelated events.
+    private var lastReconnectNudge: [String: Date] = [:]
     /// Tokens already uploaded this run (re-uploading on every reconnect is redundant).
     private var registered: Set<String> = []
     /// Enrollment backoff so a down relay isn't hammered on every approval.
@@ -179,6 +183,20 @@ public actor PushRelayClient {
         if let last = lastAdoptWake[deviceID], now.timeIntervalSince(last) < Self.wakeInterval { return }
         lastAdoptWake[deviceID] = now
         _ = await authedPost("/v1/push/liveActivityAdopt", body: ["deviceId": deviceID])
+    }
+
+    /// Ask the relay to silently nudge a device to reconnect over a non-local transport, sent when
+    /// its LAN link drops (SYNC_PROTOCOL §3.2). A content-available background push — it carries no
+    /// content, just enough runtime for the app to re-run its dial loop, which walks LAN→tailnet→
+    /// relay and lands on a path that still reaches the Mac now that LAN is gone. Throttled per
+    /// device so a flapping link doesn't hammer APNs; best-effort like `wake`.
+    public func reconnect(deviceID: String) async {
+        let now = Date()
+        if let last = lastReconnectNudge[deviceID], now.timeIntervalSince(last) < Self.wakeInterval {
+            return
+        }
+        lastReconnectNudge[deviceID] = now
+        _ = await authedPost("/v1/push/reconnect", body: ["deviceId": deviceID])
     }
 
     /// Ask the relay to recall a phone's approval tickle — the counterpart to `wake`, sent once an
