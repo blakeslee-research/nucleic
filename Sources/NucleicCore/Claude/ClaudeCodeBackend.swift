@@ -1127,6 +1127,18 @@ public actor ClaudeCodeBackend: AgentBackend {
             nativeType: nil)
     }
 
+    /// Format an error thrown while booting/reusing a session VM into an agent-facing message. When the
+    /// boot was refused because the configured **maximum number of VMs is already running**
+    /// (``MacVMError/concurrencyLimit``), surface that error's own clear, VM-type-neutral text so the
+    /// agent is told the cap is reached (and to wait or free a VM) rather than reading it as an opaque
+    /// failure. Any other error keeps the `<kind> VM error:` prefix so its origin stays obvious.
+    private static func vmBootErrorMessage(_ error: Error, kind: String) -> String {
+        if case MacVMError.concurrencyLimit = error {
+            return String(describing: error)
+        }
+        return "\(kind) VM error: \(String(describing: error))"
+    }
+
     /// Gate + run a `mac_vm_exec` call: it boots or reuses **this session's own** isolated macOS VM and
     /// runs the command inside it over SSH. `hostWorktree` is shared into the VM so the build sees the
     /// repo (guest path `/Volumes/My Shared Files/workspace`). Because each session gets a distinct VM,
