@@ -34,7 +34,7 @@
 	// keep it commented; `npm run check` stays green either way.
 	// "containers": [
 	// 	{
-	// 		"class_name": "Runn:erContainer",
+	// 		"class_name": "RunnerContainer",
 	// 		"image": "../../containers/nucleic-runner/Dockerfile",
 	// 		"max_instances": 16,
 	// 		"instance_type": "standard"

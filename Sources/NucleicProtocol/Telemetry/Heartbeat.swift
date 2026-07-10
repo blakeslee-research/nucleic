@@ -1,5 +1,10 @@
 import Foundation
 
+// On Linux, URLSession lives in the separate FoundationNetworking module.
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
 /// Anonymous daily-active-installs (DAI) heartbeat (see `docs/CLOUD_INFRA.md` §4). No PII, no
 /// account, no IP — just enough to count active installs and slice them by platform / channel /
 /// version. The install ID is per-install, so this counts installs, not users (the relay counts

@@ -1,6 +1,14 @@
 import Foundation
 import NucleicProtocol
 
+// On Linux, URLSession lives in FoundationNetworking and XMLParser in FoundationXML.
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
+
 /// A provider whose public status page we watch, plus everything needed to fetch, parse,
 /// and filter its feed: the feed URL and envelope (Atom or RSS), the feed's HTML dialect
 /// (publishers encode an incident's current state differently), and the components we

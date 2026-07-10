@@ -4,12 +4,12 @@
 export interface Env {
   /** One Durable Object per runner pool (poolId = sha256 of the provisioning device's static
    * key). Owns the instance registry, placement, the max-containers cap, and epoch fencing. */
-  RUNNER_POOLS: DurableObjectNamespace;
+  NUCLEIC_RUNNER_POOLS: DurableObjectNamespace;
 
   /** One Durable Object per container instance (Cloudflare Containers class). The pool drives
    * these; each wraps one container running nucleicd (the host-of-record, instance "host") or a
    * session sandbox ("sb-<n>"). */
-  RUNNER_CONTAINERS: DurableObjectNamespace;
+  NUCLEIC_RUNNER_CONTAINERS: DurableObjectNamespace;
 
   /** Enroll challenges (`enroll-chal:<id>`, short TTL), pool credentials
    * (`poolauth:<poolId>` → sha256 of poolSecret), and revocations (`revoked:<poolId>`). */

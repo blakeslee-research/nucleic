@@ -1,5 +1,10 @@
 import Foundation
+
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 
 /// The relay routing envelope (mesh P2), the Swift counterpart of the Room DO's framing in
 /// `cloud/nucleic-edge/src/room.ts`. It exists **only on the host ↔ relay leg**: the relay stamps

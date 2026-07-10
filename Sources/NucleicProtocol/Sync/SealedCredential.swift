@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 
 /// Sealed-credential crypto (docs/ANTIMATTER_RUNNER.md §6): encrypt a credential directly *to*

@@ -6,23 +6,31 @@ The Antimatter runner's host-of-record container (design:
 is both the sync host of record and the agent sandbox — the CLOUD_RUNTIME `RunSpec.container =
 nil` model, where the container *is* the sandbox.
 
-## Build gate
+## Building
 
-The `nucleicd` **Linux** binary does not exist yet — it is the CLOUD_RUNTIME Phase-2 port
-(swift-crypto Noise interop, GRDB-on-Linux, NIO approval server, file secret store). Until then:
+The `nucleicd` **Linux** build is real — the CLOUD_RUNTIME Phase-2 port landed: the full
+NucleicProtocol test suite (Noise handshake vectors, relay-enrollment PoP, sealed-credential
+crypto) passes on Linux under swift-crypto, GRDB runs on Linux, the approval server listens on
+BSD sockets, secrets live in the 0600-file store, and the relay WebSocket is SwiftNIO. A booted
+Linux `nucleicd` enrolls with the deployed relay and mints pairing codes — verified on **both**
+aarch64 (glibc) and **x86_64** (the fully-static musl build, run under qemu).
 
 - **Self-host on a Mac:** you don't need this image at all — `swift run nucleicd` runs the
-  daemon natively (v0), joining the mesh as a `PeerKind.cloud` host.
-- **Container build (when the port lands):**
+  daemon natively, joining the mesh as a `PeerKind.cloud` host.
+- **Container build — Cloudflare Containers run `linux/amd64` ONLY.** The image binary is a
+  fully-static x86_64-musl cross-build (works at native speed from any host arch; the script
+  installs the Static Linux SDK and gives its sysroot the SQLite that GRDB links):
   ```sh
-  swift build -c release --product nucleicd      # on a Linux Swift toolchain
-  cp .build/release/nucleicd containers/nucleic-runner/
-  docker build -t nucleic-runner containers/nucleic-runner
+  docker run --rm -v "$PWD":/src -w /src swift:6.3-bookworm scripts/build-nucleicd-linux.sh
+  cp .build/x86_64-swift-linux-musl/release/nucleicd containers/nucleic-runner/
+  docker build --platform linux/amd64 -t nucleic-runner containers/nucleic-runner
   ```
 
-The `containers` block in [`cloud/nucleic-runner/wrangler.jsonc`](../../cloud/nucleic-runner/wrangler.jsonc)
-stays commented until this image builds; the rest of the runner stack (Worker + pool DO) deploys
-and is tested without it.
+Two gates before this image deploys to Cloudflare: the `nucleic-sandbox` **base image is
+arm64-only today** and needs its linux/amd64 CI variant (the exact work CLOUD_RUNTIME §3.2
+names), and the built image must be pushed to a registry — then uncomment the `containers`
+block in [`cloud/nucleic-runner/wrangler.jsonc`](../../cloud/nucleic-runner/wrangler.jsonc).
+The rest of the runner stack (Worker + pool DO) deploys and is tested without it.
 
 ## Runtime contract
 

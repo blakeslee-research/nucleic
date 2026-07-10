@@ -1,5 +1,11 @@
 import Foundation
 
+// On Linux, URLSession (incl. URLSessionWebSocketTask) lives in the separate
+// FoundationNetworking module of swift-corelibs-foundation.
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
 // The Nucleic Private Relay data path (SYNC_PROTOCOL §3.2, mesh P2): a WebSocket per device
 // into the host's relay room (`cloud/nucleic-edge`), carrying the same length-prefixed Noise
 // frames as every other transport. The relay only ever sees ciphertext — admission is a
@@ -115,6 +121,11 @@ public protocol RelayRoomSocket: AnyObject, Sendable {
 /// ping loop. Shared by the phone's `RelayFrameChannel` (raw Noise frames) and the host's
 /// room listener (enveloped frames + presence text). `connect` returns only after a
 /// ping/pong round-trip confirms the upgrade was admitted.
+///
+/// Two backends, one surface: `URLSessionWebSocketTask` on Darwin, and SwiftNIO on Linux
+/// (see the second `RelayWebSocket` below) — corelibs-foundation's WebSocket task rides
+/// libcurl's experimental WS support, absent from distro builds.
+#if canImport(Darwin)
 public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     public enum Message: Sendable {
         case binary(Data)
@@ -208,6 +219,292 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
         task.cancel(with: .goingAway, reason: nil)
     }
 }
+#else
+
+// Linux (the runner): the same `RelayWebSocket` surface on SwiftNIO — TLS via NIOSSL,
+// HTTP/1.1 upgrade, RFC 6455 client framing (masked frames, ping/pong, fragment
+// reassembly). The seam CLOUD_RUNTIME §3.1 names for the cloud host's outbound socket.
+import NIOCore
+import NIOFoundationCompat
+import NIOHTTP1
+import NIOPosix
+import NIOSSL
+import NIOWebSocket
+
+public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
+    public enum Message: Sendable {
+        case binary(Data)
+        case text(String)
+    }
+
+    /// One small shared loop group for every relay socket this process opens (a runner holds
+    /// exactly one room socket plus reconnect attempts — a single thread is plenty).
+    private static let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+    private static let sslContext: NIOSSLContext = {
+        // A client context with the platform trust roots; failure here is a build/deploy
+        // defect (BoringSSL always constructs a default client config).
+        try! NIOSSLContext(configuration: .makeClientConfiguration())
+    }()
+
+    /// How often to ping: keeps NAT bindings warm and detects a dead socket well inside the
+    /// reconnect budget. (Cloudflare's edge answers protocol pings without waking the DO.)
+    private static let pingInterval: Duration = .seconds(25)
+
+    private let channel: Channel
+    private let inbound: AsyncStream<Message>
+    private let inboundContinuation: AsyncStream<Message>.Continuation
+    private var pingTask: Task<Void, Never>?
+
+    public static func connect(url: URL, session: URLSession = .shared) async throws -> RelayWebSocket {
+        guard let host = url.host else { throw RelayAPI.Error.badResponse }
+        let useTLS = url.scheme == "wss" || url.scheme == "https"
+        let port = url.port ?? (useTLS ? 443 : 80)
+
+        var inCont: AsyncStream<Message>.Continuation!
+        let inbound = AsyncStream<Message>(bufferingPolicy: .unbounded) { inCont = $0 }
+        let continuation = inCont!
+
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        var uri = components?.percentEncodedPath ?? "/relay"
+        if uri.isEmpty { uri = "/relay" }
+        if let query = components?.percentEncodedQuery { uri += "?" + query }
+
+        // The upgrade settles exactly once: success from the upgrader's completion, or failure
+        // from the channel dying first (a rejected token closes the connection without a 101).
+        let upgraded = OnceResult()
+        let messageHandler = RelayWebSocketFrameHandler(continuation: continuation)
+        let upgrader = NIOWebSocketClientUpgrader(
+            requestKey: Data((0..<16).map { _ in UInt8.random(in: .min ... .max) }).base64EncodedString(),
+            maxFrameSize: WireFraming.maxFrameSize
+        ) { channel, _ in
+            channel.pipeline.addHandler(messageHandler)
+        }
+
+        let bootstrap = ClientBootstrap(group: group)
+            .connectTimeout(.seconds(10))
+            .channelInitializer { channel in
+                let requestSender = RelayUpgradeRequestSender(host: host, uri: uri)
+                let tls: EventLoopFuture<Void>
+                if useTLS {
+                    do {
+                        let ssl = try NIOSSLClientHandler(context: sslContext, serverHostname: host)
+                        tls = channel.pipeline.addHandler(ssl)
+                    } catch {
+                        return channel.eventLoop.makeFailedFuture(error)
+                    }
+                } else {
+                    tls = channel.eventLoop.makeSucceededVoidFuture()
+                }
+                return tls.flatMap {
+                    channel.pipeline.addHTTPClientHandlers(withClientUpgrade: (
+                        upgraders: [upgrader],
+                        completionHandler: { _ in upgraded.succeed() }
+                    ))
+                }.flatMap {
+                    channel.pipeline.addHandler(requestSender)
+                }
+            }
+
+        let channel = try await bootstrap.connect(host: host, port: port).get()
+        channel.closeFuture.whenComplete { _ in
+            upgraded.fail(RelayAPI.Error.socketClosed)
+            continuation.finish()
+        }
+        do {
+            try await upgraded.value()
+        } catch {
+            try? await channel.close()
+            throw error
+        }
+        return RelayWebSocket(channel: channel, inbound: inbound, continuation: continuation)
+    }
+
+    private init(
+        channel: Channel, inbound: AsyncStream<Message>,
+        continuation: AsyncStream<Message>.Continuation
+    ) {
+        self.channel = channel
+        self.inbound = inbound
+        self.inboundContinuation = continuation
+        pingTask = Task { [weak self, channel] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.pingInterval)
+                guard !Task.isCancelled else { break }
+                guard channel.isActive else {
+                    self?.close()
+                    break
+                }
+                let frame = WebSocketFrame(
+                    fin: true, opcode: .ping, maskKey: .random(),
+                    data: channel.allocator.buffer(capacity: 0))
+                channel.writeAndFlush(frame, promise: nil)
+            }
+        }
+    }
+
+    /// Ordered inbound messages; finishes when the socket dies.
+    public func messages() -> AsyncStream<Message> { inbound }
+
+    /// Enqueue one binary message (ordered, non-blocking — NIO serializes channel writes).
+    public func send(_ data: Data) {
+        let frame = WebSocketFrame(
+            fin: true, opcode: .binary, maskKey: .random(),
+            data: channel.allocator.buffer(bytes: data))
+        channel.writeAndFlush(frame, promise: nil)
+    }
+
+    /// Enqueue one text message (relay control plane — presence/register/wake, never E2EE
+    /// payload).
+    public func sendText(_ text: String) {
+        let frame = WebSocketFrame(
+            fin: true, opcode: .text, maskKey: .random(),
+            data: channel.allocator.buffer(string: text))
+        channel.writeAndFlush(frame, promise: nil)
+    }
+
+    public func close() {
+        pingTask?.cancel()
+        let goAway = WebSocketFrame(
+            fin: true, opcode: .connectionClose, maskKey: .random(),
+            data: channel.allocator.buffer(capacity: 0))
+        channel.writeAndFlush(goAway, promise: nil)
+        channel.close(promise: nil)
+        inboundContinuation.finish()
+    }
+}
+
+/// Settles a `connect` exactly once — the upgrader's completion races the channel's close
+/// (a rejected token never sends 101; the edge just closes), and completing an
+/// `EventLoopPromise` twice traps.
+private final class OnceResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Void, Error>?
+    private var waiter: CheckedContinuation<Void, Error>?
+
+    func succeed() { settle(.success(())) }
+    func fail(_ error: Error) { settle(.failure(error)) }
+
+    private func settle(_ outcome: Result<Void, Error>) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard result == nil else { return }
+        result = outcome
+        if let waiter {
+            self.waiter = nil
+            waiter.resume(with: outcome)
+        }
+    }
+
+    func value() async throws {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if let result {
+                lock.unlock()
+                c.resume(with: result)
+                return
+            }
+            waiter = c
+            lock.unlock()
+        }
+    }
+}
+
+/// Fires the HTTP upgrade GET the moment the (TLS) channel is up; the
+/// `NIOHTTPClientUpgradeHandler` ahead of it stamps the Upgrade/Sec-WebSocket-* headers on.
+private final class RelayUpgradeRequestSender: ChannelInboundHandler, RemovableChannelHandler,
+    @unchecked Sendable
+{
+    typealias InboundIn = HTTPClientResponsePart
+    typealias OutboundOut = HTTPClientRequestPart
+
+    private let host: String
+    private let uri: String
+
+    init(host: String, uri: String) {
+        self.host = host
+        self.uri = uri
+    }
+
+    func channelActive(context: ChannelHandlerContext) {
+        var head = HTTPRequestHead(version: .http1_1, method: .GET, uri: uri)
+        head.headers.add(name: "Host", value: host)
+        context.write(wrapOutboundOut(.head(head)), promise: nil)
+        context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+        context.fireChannelActive()
+    }
+}
+
+/// The post-upgrade WebSocket leg: reassembles fragmented messages, answers pings, and
+/// yields whole binary/text messages to the inbound stream.
+private final class RelayWebSocketFrameHandler: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = WebSocketFrame
+    typealias OutboundOut = WebSocketFrame
+
+    private let continuation: AsyncStream<RelayWebSocket.Message>.Continuation
+    /// A fragmented message in progress: its initial opcode + accumulated bytes.
+    private var pending: (opcode: WebSocketOpcode, buffer: ByteBuffer)?
+
+    init(continuation: AsyncStream<RelayWebSocket.Message>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        var frame = unwrapInboundIn(data)
+        switch frame.opcode {
+        case .binary, .text:
+            let payload = frame.unmaskedData
+            if frame.fin {
+                emit(opcode: frame.opcode, buffer: payload)
+            } else {
+                pending = (frame.opcode, payload)
+            }
+        case .continuation:
+            guard var partial = pending else { break }
+            var payload = frame.unmaskedData
+            partial.buffer.writeBuffer(&payload)
+            if frame.fin {
+                pending = nil
+                emit(opcode: partial.opcode, buffer: partial.buffer)
+            } else {
+                pending = partial
+            }
+        case .ping:
+            let pong = WebSocketFrame(
+                fin: true, opcode: .pong, maskKey: .random(), data: frame.unmaskedData)
+            context.writeAndFlush(wrapOutboundOut(pong), promise: nil)
+        case .connectionClose:
+            let close = WebSocketFrame(
+                fin: true, opcode: .connectionClose, maskKey: .random(),
+                data: context.channel.allocator.buffer(capacity: 0))
+            context.writeAndFlush(wrapOutboundOut(close), promise: nil)
+            context.close(promise: nil)
+        default:
+            break
+        }
+    }
+
+    private func emit(opcode: WebSocketOpcode, buffer: ByteBuffer) {
+        var buffer = buffer
+        if opcode == .text {
+            let text = buffer.readString(length: buffer.readableBytes) ?? ""
+            continuation.yield(.text(text))
+        } else {
+            let data = buffer.readData(length: buffer.readableBytes) ?? Data()
+            continuation.yield(.binary(data))
+        }
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        continuation.finish()
+        context.fireChannelInactive()
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        continuation.finish()
+        context.close(promise: nil)
+    }
+}
+#endif
 
 /// The phone-side relay `FrameChannel` (the client leg — raw Noise frames, no routing
 /// envelope; the Room DO addresses clients itself). Frames keep the same `WireFraming`

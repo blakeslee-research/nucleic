@@ -1,5 +1,10 @@
 import Foundation
+
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 
 /// Client (host) side of relay proof-of-possession enrollment (mesh P2). The relay room is
 /// addressed by `roomId = sha256(host static public key)`, and that static key is *public* — it

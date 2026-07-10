@@ -1,5 +1,52 @@
 import Foundation
+
+// Network.framework carries the TCP listener on Darwin; on Linux the TCP path is a BSD-socket
+// mirror of the AF_UNIX path below (CLOUD_RUNTIME §3.1's approval-server seam) — same accept
+// source, same `ByteConn` pipeline, so the HTTP/JSON-RPC dispatch is byte-identical.
+#if canImport(Network)
 import Network
+#endif
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
+// The libc socket surface differs in spelling across platforms; alias the few call sites the
+// server needs so both bind paths read the same. `bind`/`close` are qualified through helpers
+// because actor methods (`bind(host:)`) and connection methods (`close()`) shadow them.
+// Three C libraries: Darwin (Apple), Glibc (Linux distro builds), Musl (the static-linux SDK —
+// the runner image's fully-static amd64 build).
+#if canImport(Darwin)
+private let sockStreamType: Int32 = SOCK_STREAM
+private func posixBind(_ fd: Int32, _ addr: UnsafePointer<sockaddr>, _ len: socklen_t) -> Int32 {
+    Darwin.bind(fd, addr, len)
+}
+private func posixCloseFD(_ fd: Int32) { _ = Darwin.close(fd) }
+private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) -> Int {
+    write(fd, buf, count)  // SO_NOSIGPIPE is set on the fd at init
+}
+#elseif canImport(Musl)
+private let sockStreamType: Int32 = Int32(SOCK_STREAM)
+private func posixBind(_ fd: Int32, _ addr: UnsafePointer<sockaddr>, _ len: socklen_t) -> Int32 {
+    Musl.bind(fd, addr, len)
+}
+private func posixCloseFD(_ fd: Int32) { _ = Musl.close(fd) }
+private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) -> Int {
+    // Linux has no SO_NOSIGPIPE; MSG_NOSIGNAL per send is the localized equivalent.
+    send(fd, buf, count, Int32(MSG_NOSIGNAL))
+}
+#else
+private let sockStreamType = Int32(SOCK_STREAM.rawValue)
+private func posixBind(_ fd: Int32, _ addr: UnsafePointer<sockaddr>, _ len: socklen_t) -> Int32 {
+    Glibc.bind(fd, addr, len)
+}
+private func posixCloseFD(_ fd: Int32) { _ = Glibc.close(fd) }
+private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) -> Int {
+    // Linux has no SO_NOSIGPIPE; MSG_NOSIGNAL per send is the localized equivalent.
+    send(fd, buf, count, Int32(MSG_NOSIGNAL))
+}
+#endif
 
 /// Localhost HTTP MCP server hosted inside the app (ADAPTERS §1.2). Claude Code
 /// is pointed at it via `--mcp-config` + `--permission-prompt-tool`; it exposes a
@@ -582,7 +629,14 @@ public actor MCPApprovalServer {
     public static let orchestraAskSupervisorToolName = "nucleic_ask_supervisor"
     public static let qualifiedOrchestraAskSupervisorToolName = "mcp__nucleic__nucleic_ask_supervisor"
 
+    #if canImport(Network)
     private var listener: NWListener?
+    #else
+    /// The listening TCP socket fd + its accept source (the Linux BSD-socket mirror of
+    /// `listener`; same shape as the AF_UNIX pair below).
+    private var tcpListenFD: Int32?
+    private var tcpAcceptSource: DispatchSourceRead?
+    #endif
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
     /// control-container server via ``ApprovalServerRegistry``) join the SAME bind and all receive
     /// the real bound port. Without this, a second caller entering while the first is mid-bind saw a
@@ -658,6 +712,7 @@ public actor MCPApprovalServer {
     /// `claude` can reach the approval server over the VM gateway (bearer-token gated).
     @discardableResult
     public func start(host: String = "127.0.0.1") async throws -> UInt16 {
+        #if canImport(Network)
         // Self-heal (the TCP mirror of `start(unixSocketPath:)`). The shared control-container
         // server is long-lived — on the default (non-vsock) transport it serves EVERY session in
         // the container over this one TCP bind — so it must not trust its first bind forever.
@@ -678,8 +733,24 @@ public actor MCPApprovalServer {
         tcpStartTask = task
         defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
         return try await task.value
+        #else
+        // Linux (runner): same self-heal contract over a BSD listener — the fd is only ever
+        // closed by stop()/teardownTCPListener(), so a set fd is live; rebind when the cached
+        // bind is missing or narrower than the run needs.
+        if tcpListenFD != nil {
+            let servesHost = boundTCPHost == host || boundTCPHost == "0.0.0.0"
+            if port != 0, servesHost { return port }
+            teardownTCPListener()  // too-narrow bind — rebind below
+        }
+        if let task = tcpStartTask { return try await task.value }  // bind in flight → join it
+        let task = Task { [self] in try performTCPBind(host: host) }
+        tcpStartTask = task
+        defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
+        return try await task.value
+        #endif
     }
 
+    #if canImport(Network)
     /// Drop the cached TCP bind because its listener is no longer usable — it died after `.ready`
     /// (`.failed` on a network-stack transition, an out-from-under cancel) or it's bound to a
     /// narrower interface than the run needs. Clears `listener`/`port`/`boundTCPHost` so the next
@@ -693,6 +764,87 @@ public actor MCPApprovalServer {
         boundTCPHost = nil
         dead.cancel()
     }
+    #else
+    /// Linux counterpart of `invalidateTCPListener`: cancel the accept source (its cancel handler
+    /// closes the listening fd) and clear the cached bind so the next ``start(host:)`` rebinds.
+    private func teardownTCPListener() {
+        tcpAcceptSource?.cancel()
+        tcpAcceptSource = nil
+        tcpListenFD = nil
+        port = 0
+        boundTCPHost = nil
+    }
+
+    /// BSD-socket TCP bind for Linux — the same primitives (and the same accept-source → adopt
+    /// pipeline) as ``performUnixBind(path:)``, pointed at `host`:ephemeral. Returns the bound
+    /// port. Synchronous, like the unix bind, so the actor never exposes a half-bound listener.
+    private func performTCPBind(host: String) throws -> UInt16 {
+        let fd = socket(AF_INET, sockStreamType, 0)
+        guard fd >= 0 else {
+            throw UnixSocketError("socket() failed: \(String(cString: strerror(errno)))")
+        }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        let raw = inet_addr(host)
+        guard raw != in_addr_t(0xFFFF_FFFF) else {
+            posixCloseFD(fd)
+            throw UnixSocketError("bad bind host: \(host)")
+        }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(0).bigEndian  // ephemeral
+        addr.sin_addr = in_addr(s_addr: raw)
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                posixBind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0 else {
+            let err = String(cString: strerror(errno))
+            posixCloseFD(fd)
+            throw UnixSocketError("bind(\(host):0) failed: \(err)")
+        }
+        guard listen(fd, 16) == 0 else {
+            let err = String(cString: strerror(errno))
+            posixCloseFD(fd)
+            throw UnixSocketError("listen(\(host)) failed: \(err)")
+        }
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRC = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
+        }
+        guard nameRC == 0 else {
+            let err = String(cString: strerror(errno))
+            posixCloseFD(fd)
+            throw UnixSocketError("getsockname failed: \(err)")
+        }
+        let boundPort = UInt16(bigEndian: bound.sin_port)
+
+        let source = DispatchSource.makeReadSource(
+            fileDescriptor: fd, queue: .global(qos: .userInitiated))
+        source.setEventHandler { [weak self] in
+            let client = accept(fd, nil, nil)
+            guard client >= 0 else { return }
+            _ = fcntl(client, F_SETFD, FD_CLOEXEC)
+            guard let self else {
+                posixCloseFD(client)
+                return
+            }
+            Task { await self.adopt(UnixSocketByteConn(fd: client)) }
+        }
+        source.setCancelHandler { posixCloseFD(fd) }
+        source.resume()
+
+        tcpListenFD = fd
+        tcpAcceptSource = source
+        port = boundPort
+        boundTCPHost = host
+        return boundPort
+    }
+    #endif
 
     /// Bind the server to a **unix domain socket** instead of a TCP port — the transport for a
     /// sandboxed agent, whose connection is relayed in over vsock (the framework's
@@ -737,7 +889,7 @@ public actor MCPApprovalServer {
             withIntermediateDirectories: true)
         try? fm.removeItem(atPath: path)  // a bind fails if the path already exists
 
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        let fd = socket(AF_UNIX, sockStreamType, 0)
         guard fd >= 0 else {
             throw UnixSocketError("socket() failed: \(String(cString: strerror(errno)))")
         }
@@ -759,7 +911,7 @@ public actor MCPApprovalServer {
         }
         let bindRC = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                posixBind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
         guard bindRC == 0 else {
@@ -838,6 +990,7 @@ public actor MCPApprovalServer {
         return (st.st_dev, st.st_ino)
     }
 
+    #if canImport(Network)
     /// Bind a TCP listener and resume once it is `.ready` (or throw on failure). The connection-
     /// serving pipeline (``adopt(_:)`` → ``serve(_:)``) is transport-agnostic, so this drives the
     /// exact same HTTP/JSON-RPC dispatch as the unix-socket path. Returns the bound ephemeral port.
@@ -906,12 +1059,19 @@ public actor MCPApprovalServer {
         self.boundTCPHost = host
         return self.port
     }
+    #endif
 
     public func stop() {
         tcpStartTask?.cancel()
         tcpStartTask = nil
+        #if canImport(Network)
         listener?.cancel()
         listener = nil
+        #else
+        tcpAcceptSource?.cancel()  // its cancel handler closes the listening fd
+        tcpAcceptSource = nil
+        tcpListenFD = nil
+        #endif
         boundTCPHost = nil
         unixAcceptSource?.cancel()  // its cancel handler closes the listening fd
         unixAcceptSource = nil
@@ -944,7 +1104,11 @@ public actor MCPApprovalServer {
     /// `listener`/`port`, so tests can observe the watcher doing that itself. Internal for
     /// `@testable` access; never called from production code.
     func debugCancelTCPListenerOutFromUnder() {
+        #if canImport(Network)
         listener?.cancel()
+        #else
+        tcpAcceptSource?.cancel()
+        #endif
     }
 
     public func register(token: String, handler: @escaping Handler) {
@@ -2459,6 +2623,7 @@ private protocol ByteConn: Sendable {
     func close()
 }
 
+#if canImport(Network)
 /// ``ByteConn`` over a Network.framework connection (the TCP transport). Started on creation so the
 /// serve loop can receive immediately.
 private final class NWByteConn: ByteConn, @unchecked Sendable {
@@ -2494,6 +2659,7 @@ private final class NWByteConn: ByteConn, @unchecked Sendable {
     }
     func close() { connection.cancel() }
 }
+#endif
 
 /// ``ByteConn`` over an accepted `AF_UNIX` stream socket (the vsock-relayed transport). Reads/writes
 /// are blocking POSIX calls offloaded to a background queue, so the actor never blocks and a turn
@@ -2508,9 +2674,12 @@ private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
         self.fd = fd
         // A client that dies mid-call (a killed supervisor's CLI) closes its end while a response
         // may still be in flight; without this, that write raises SIGPIPE and kills the WHOLE app
-        // rather than surfacing as a plain EPIPE from `write` (handled in `send`).
+        // rather than surfacing as a plain EPIPE from `write` (handled in `send`). Linux has no
+        // SO_NOSIGPIPE; there `writeNoSigpipe` passes MSG_NOSIGNAL on every send instead.
+        #if canImport(Darwin)
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        #endif
     }
 
     func receive(maxLength: Int) async throws -> Data? {
@@ -2543,7 +2712,7 @@ private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
                     guard let base = raw.baseAddress else { return .success(()) }
                     var offset = 0
                     while offset < raw.count {
-                        let n = write(fd, base + offset, raw.count - offset)
+                        let n = writeNoSigpipe(fd, base + offset, raw.count - offset)
                         if n > 0 {
                             offset += n
                         } else if n < 0 && errno == EINTR {
@@ -2564,8 +2733,8 @@ private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
         defer { lock.unlock() }
         guard !closed else { return }
         closed = true
-        shutdown(fd, SHUT_RDWR)
-        _ = Darwin.close(fd)
+        shutdown(fd, Int32(SHUT_RDWR))  // Glibc spells the constant as Int; Int32 on both platforms
+        posixCloseFD(fd)
     }
 }
 
@@ -2575,6 +2744,7 @@ private struct UnixSocketError: Error, CustomStringConvertible {
     init(_ description: String) { self.description = description }
 }
 
+#if canImport(Network)
 /// Resume-once guard for NWListener state callbacks (ready may be followed by
 /// failed; the continuation must fire exactly once).
 private final class OnceBox: @unchecked Sendable {
@@ -2589,3 +2759,4 @@ private final class OnceBox: @unchecked Sendable {
         return true
     }
 }
+#endif

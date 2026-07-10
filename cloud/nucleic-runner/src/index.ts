@@ -45,7 +45,7 @@ async function resolveManagedPool(env: Env, request: Request, url: URL): Promise
 }
 
 function poolStub(env: Env, poolId: string): DurableObjectStub {
-  return env.RUNNER_POOLS.get(env.RUNNER_POOLS.idFromName(poolId));
+  return env.NUCLEIC_RUNNER_POOLS.get(env.NUCLEIC_RUNNER_POOLS.idFromName(poolId));
 }
 
 async function forwardToPool(
@@ -136,7 +136,7 @@ export default {
           return forwardToPool(env, poolId, "/stop", { method: "POST", auth: "pool" });
         case "GET /v1/pool/pairing": {
           // Provisioning proxy straight to the host container's nucleicd (one-shot there).
-          const id = env.RUNNER_CONTAINERS.get(env.RUNNER_CONTAINERS.idFromName(`${poolId}/host`));
+          const id = env.NUCLEIC_RUNNER_CONTAINERS.get(env.NUCLEIC_RUNNER_CONTAINERS.idFromName(`${poolId}/host`));
           return id.fetch("https://container/pairing");
         }
         default:
@@ -150,12 +150,12 @@ export default {
 
 // --- RunnerPool: the Workers-runtime binding over RunnerPoolCore ------------------------------
 
-/** Drives container slots through the RUNNER_CONTAINERS namespace. Env injection happens at
+/** Drives container slots through the NUCLEIC_RUNNER_CONTAINERS namespace. Env injection happens at
  * start; the control-plane URL is this Worker's public origin so containers can phone home. */
 function makeDriver(env: Env): ContainerDriver {
   return {
     async start(poolId, instanceId, extraEnv) {
-      const stub = env.RUNNER_CONTAINERS.get(env.RUNNER_CONTAINERS.idFromName(`${poolId}/${instanceId}`));
+      const stub = env.NUCLEIC_RUNNER_CONTAINERS.get(env.NUCLEIC_RUNNER_CONTAINERS.idFromName(`${poolId}/${instanceId}`));
       const containerEnv = buildContainerEnv({
         poolId,
         instanceId,
@@ -171,7 +171,7 @@ function makeDriver(env: Env): ContainerDriver {
       if (!res.ok) throw new Error(`container start failed: ${res.status}`);
     },
     async stop(poolId, instanceId) {
-      const stub = env.RUNNER_CONTAINERS.get(env.RUNNER_CONTAINERS.idFromName(`${poolId}/${instanceId}`));
+      const stub = env.NUCLEIC_RUNNER_CONTAINERS.get(env.NUCLEIC_RUNNER_CONTAINERS.idFromName(`${poolId}/${instanceId}`));
       await stub.fetch("https://container/stop", { method: "POST" });
     },
   };

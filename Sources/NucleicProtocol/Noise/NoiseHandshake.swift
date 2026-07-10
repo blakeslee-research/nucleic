@@ -1,5 +1,10 @@
 import Foundation
+
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 
 /// Drives a Noise handshake to completion, then yields the pair of transport `CipherState`s.
 /// Supports exactly the patterns the sync layer uses: `XXpsk0` (pairing, mutual auth bound

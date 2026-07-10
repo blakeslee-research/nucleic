@@ -1,6 +1,11 @@
 import Foundation
 import NucleicCore
 
+// On Linux, URLSession (the pool heartbeat client) lives in FoundationNetworking.
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
 /// `nucleicd` — the headless Antimatter runner host (docs/ANTIMATTER_RUNNER.md §9).
 ///
 /// The same host-of-record runtime the macOS cockpit drives — one `AppStore` object graph:
@@ -80,11 +85,15 @@ struct Nucleicd {
         if env["NUCLEIC_SYNC_TRANSPORTS"] == nil { setenv("NUCLEIC_SYNC_TRANSPORTS", "relay", 1) }
         UserDefaults.standard.set(true, forKey: "nucleic.relay.enabled")
         await store.startSyncServer()
-        guard store.syncHostID != nil else {
+        for (transport, failure) in store.syncTransportHealth.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+            log("transport \(transport.rawValue) failed: \(failure)")
+        }
+        guard store.syncRunning else {
             fail("sync server failed to start — no transport could listen")
         }
 
         log("nucleicd up — host \(store.syncHostID ?? "?") (\(store.syncHostName))")
+        log("listening on: \(store.syncActiveTransports.map(\.rawValue).sorted().joined(separator: ", "))")
         log("data dir: \(support.path)")
 
         if CommandLine.arguments.contains("--print-pairing") {

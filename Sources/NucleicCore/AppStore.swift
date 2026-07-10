@@ -917,7 +917,11 @@ public final class AppStore: ConflictArbiter {
     private var syncListener: (any SyncListener)?
     /// The child listeners behind `syncListener` (a composite on tailnet), kept for the
     /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
+    /// (The LAN listener is Network.framework — absent on a Linux runner, which listens
+    /// relay/tailnet-first; docs/ANTIMATTER_RUNNER.md §9.)
+    #if canImport(Network)
     private var syncLANListener: LANListener?
+    #endif
     private var syncTailnetListener: TailnetListener?
     private var syncRelayListener: RelayListener?
     /// Bonjour browser for sibling Macs (mesh LAN reconnect) — resolves a peer's live endpoint by
@@ -7202,6 +7206,7 @@ public final class AppStore: ConflictArbiter {
                     health[.tailnet] = "Tailscale: \(error.localizedDescription)"
                 }
             }
+            #if canImport(Network)
             if enabled.contains(.lan) {
                 // Reuse last launch's LAN port so a sibling Mac's stored `lanHint` survives our
                 // relaunch/update. The OS otherwise assigns a fresh ephemeral port each launch, which
@@ -7213,6 +7218,7 @@ public final class AppStore: ConflictArbiter {
                 syncLANListener = lanListener
                 children.append((.lan, lanListener))
             }
+            #endif
             if enabled.contains(.relay) {
                 do {
                     let (access, relayListener) = try await startRelayListener(identity: identity)
@@ -7247,7 +7253,9 @@ public final class AppStore: ConflictArbiter {
             func abandon() async {
                 listener.stop()
                 syncRelayListener?.stop()
+                #if canImport(Network)
                 syncLANListener = nil
+                #endif
                 syncTailnetListener = nil
                 syncRelayListener = nil
                 relayAccess = nil
@@ -7415,7 +7423,9 @@ public final class AppStore: ConflictArbiter {
         syncPairedStore = nil
         lastGossipedRoster = nil
         syncListener = nil
+        #if canImport(Network)
         syncLANListener = nil
+        #endif
         syncTailnetListener = nil
         syncRelayListener = nil
         relayAccess = nil
@@ -7503,6 +7513,7 @@ public final class AppStore: ConflictArbiter {
         // then carry the port, and every connected peer gets an `addressUpdate`. Without this a
         // sibling Mac can never relearn our address after we quit and relaunch onto a fresh
         // ephemeral port — it keeps dialing our now-dead old port and never reconnects.
+        #if canImport(Network)
         if syncActiveTransports.contains(.lan) {
             Task { [weak self] in
                 for _ in 0..<50 {
@@ -7516,6 +7527,7 @@ public final class AppStore: ConflictArbiter {
                 await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
             }
         }
+        #endif
         // The tailnet counterpart to the LAN re-push above: the tsnet node registers/comes up
         // asynchronously (a first-run browser login can take a while), so the initial address
         // snapshot carries no tailnet IP. Watch the node's status and re-publish our addresses each
@@ -7591,10 +7603,12 @@ public final class AppStore: ConflictArbiter {
     /// dialer's hellos so sibling Macs keep fresh reconnect hints.
     private func currentLocalAddresses() async -> PeerAddresses? {
         var lanHint: String?
+        #if canImport(Network)
         if syncActiveTransports.contains(.lan),
            let host = LANAddress.primaryIPv4(), let port = syncLANListener?.assignedPort {
             lanHint = "\(host):\(port)"
         }
+        #endif
         var tailnetHost: String?
         if syncActiveTransports.contains(.tailnet), syncTailnetListener != nil {
             let addrs = await TailnetNode.shared.addresses
@@ -7668,9 +7682,16 @@ public final class AppStore: ConflictArbiter {
             let pairingDeviceID = "pair-" + UUID().uuidString.prefix(8).lowercased()
             relay = await mintRelayMembership(for: pairingDeviceID)
         }
+        #if canImport(Network)
+        let pairingLANHost = LANAddress.primaryIPv4()
+        let pairingLANPort = syncLANListener?.assignedPort
+        #else
+        let pairingLANHost: String? = nil
+        let pairingLANPort: UInt16? = nil
+        #endif
         let payload = await syncHost.beginPairing(
-            lanHost: LANAddress.primaryIPv4(),
-            lanPort: syncLANListener?.assignedPort,
+            lanHost: pairingLANHost,
+            lanPort: pairingLANPort,
             transport: tailnetActive ? .tailnet : .lan,
             tailnetHost: addrs?.ip4 ?? addrs?.ip6,
             tailnetPort: tailnetActive ? syncTailnetListener?.port : nil,

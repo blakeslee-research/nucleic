@@ -1,5 +1,10 @@
 import Foundation
+
+// os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere. (This file is otherwise
+// portable — it only *generates* the in-container shim sources + env — and compiles on Linux.)
+#if canImport(os)
 import os
+#endif
 
 /// Command-interceptor tracing. Every observed command is logged (prefixed `CMDTRACE`) so the
 /// agent's shell activity can be followed from `log stream --predicate 'subsystem == "com.nucleic"'`

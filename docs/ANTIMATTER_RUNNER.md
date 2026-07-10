@@ -21,8 +21,8 @@
 | Runner control plane (Worker + `RunnerPool` DO + container binding) | `cloud/nucleic-runner/` | Implemented + unit-tested (node:test, same conventions as `nucleic-edge`) |
 | Wire protocol: intelligence delegation + sealed credential mesh | `Sources/NucleicProtocol/Sync/RunnerMessages.swift` (+ envelope/capability plumbing) | Implemented + tested; additive, capability-gated |
 | Sealed-credential crypto (`SealedCredentialBox`) | `Sources/NucleicProtocol/Sync/SealedCredential.swift` | Implemented + tested (X25519 + HKDF + ChaChaPoly) |
-| `nucleicd` headless host daemon | `Sources/nucleicd/` | Implemented for macOS (self-host v0 / dev harness); Linux port remains the CLOUD_RUNTIME Phase-2 spike |
-| Runner container image | `containers/nucleic-runner/` | Dockerfile extending `nucleic-sandbox`; `nucleicd` build stage gated on the Linux port |
+| `nucleicd` headless host daemon | `Sources/nucleicd/` | Implemented for macOS AND Linux — the CLOUD_RUNTIME Phase-2 port landed: the full protocol suite (Noise vectors, enrollment PoP, sealed boxes) passes on Linux under swift-crypto; GRDB green; approval server on BSD sockets; 0600-file secret store; relay WebSocket on SwiftNIO. A booted Linux `nucleicd` enrolls with the deployed relay, listens on it, and mints pairing codes — verified on aarch64 (glibc) AND **x86_64** (fully-static musl cross-build via `scripts/build-nucleicd-linux.sh`, booted under qemu), since **Cloudflare Containers run linux/amd64 only** |
+| Runner container image | `containers/nucleic-runner/` | Dockerfile extending `nucleic-sandbox`; ships the static amd64 `nucleicd` (see its README). Gates: the `nucleic-sandbox` base image needs its linux/amd64 CI variant (CLOUD_RUNTIME §3.2), then registry push + wrangler `containers` block enablement |
 | Settings ▸ Antimatter ▸ Runner (max containers, balancer policy) | `Sources/NucleicApp/RemoteAccessView.swift` + `RunnerSettings` in NucleicCore | Implemented |
 
 ## 1. Thesis
@@ -235,11 +235,14 @@ constant-time compares, HMAC `payload.signature` tokens).
 
 ## 9. `nucleicd`
 
-The headless host daemon. v0 (this slice) **runs on macOS** — genuinely useful immediately
-(dispatch onto a spare Mac mini with no UI; the self-host story's first rung) and it pins the
-container contract while the Linux port (CLOUD_RUNTIME Phase 2 spike: swift-crypto Noise
-interop, GRDB-on-Linux, NIO approval server, file secret store, swift-log) proceeds
-independently. Design rules:
+The headless host daemon. It **runs on macOS and on Linux**: macOS for the spare-Mac self-host
+rung, Linux for the runner container. The CLOUD_RUNTIME Phase-2 port is done — the seams landed
+exactly where §3.1 predicted: CryptoKit→swift-crypto behind `canImport(CryptoKit)` (interop
+pinned by the protocol suite passing on Linux), Keychain→0600-file `LinuxSecretStore`, the
+approval server's TCP leg on BSD sockets (mirroring its AF_UNIX path), the relay WebSocket on
+SwiftNIO (corelibs' URLSession WS rides libcurl's experimental WS, absent from distro builds),
+`os.Logger`→a stderr shim, Apple containerization/Virtualization excluded with stub actors
+(`LinuxSupport.swift`) so the shared object graph compiles unchanged. Design rules:
 
 - **Relay-first, LAN-optional.** The runner listens on the relay (`RelayListener`) always; LAN
   and tailnet only when configured (a self-hosted Mac mini on your LAN wants both).
@@ -256,9 +259,12 @@ independently. Design rules:
   infrastructure, **never** "E2EE execution." Publish the CLOUD_RUNTIME §5 three-tier table
   wherever runner marketing appears; the credential mesh's sealed injection means Nucleic's
   edge code never sees plaintext credentials, which is the honest, strong claim.
-- **Linux port is the long pole** (unchanged from CLOUD_RUNTIME §11.1); this slice keeps it
-  product-invisible — everything here lands and is testable without it (macOS `nucleicd`,
-  Worker, wire types, Settings).
+- **Linux port has landed its go/no-go** (CLOUD_RUNTIME §11.1's tail risk is now bounded): the
+  protocol vectors pass on Linux and a booted Linux `nucleicd` enrolls + listens on the deployed
+  relay. Remaining Linux follow-ups are operational, not existential: run the *NucleicCore* test
+  suite on Linux (only the protocol suite runs there today), verify a full agent turn in-container
+  (`claude` on the BSD-socket approval server), image push + weekly rebuild CI, and the
+  checkpoint/restore choreography (CLOUD_RUNTIME §3.5).
 - **Anthropic ToS flux** on BYO subscription tokens: unchanged mitigation — API-key/Console
   fallback first-class (`controlAuthMode == .apiKey` already exists end-to-end).
 - **SE overclaim hazard:** the SE wraps the vault at rest; sealing keys are Curve25519 in the

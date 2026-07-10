@@ -1,5 +1,9 @@
 import Foundation
+
+// os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
+#if canImport(os)
 import os
+#endif
 
 /// nvrsion lifecycle tracing (NVRSION). Every trunk ensure / land / reground is logged so a
 /// stuck edit can be diagnosed from `log stream --predicate 'subsystem == "com.nucleic"'`
