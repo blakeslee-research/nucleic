@@ -1495,7 +1495,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
             mounts: [MacVMSpec.Mount(host: hostWorktree, name: shareName, readOnly: false)],
-            workdir: "/mnt/nucleic/\(shareName)",
+            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
         do {
