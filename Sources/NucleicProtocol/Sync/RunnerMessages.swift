@@ -94,6 +94,38 @@ public struct WireIntelligenceResult: Sendable, Codable, Equatable {
     }
 }
 
+// MARK: - Remote project creation
+
+/// `ClientMsg.createProject` (CLOUD_RUNTIME §4.3; ANTIMATTER_RUNNER §0.2 item 1): ask a host to
+/// clone a git repository and register it as a project — the verb that lets a device seed work
+/// onto a fresh runner, whose store starts empty (`startChat` needs an existing project and
+/// transfer import rejects unknown ones). Works against any host advertising
+/// `WireCapabilities.canCreateProjects`; the clone lands as a Nucleic-controlled repo. Errors
+/// come back as `HostMsg.error`; success surfaces through the dashboard broadcast carrying the
+/// new project.
+public struct WireCreateProjectRequest: Sendable, Codable, Equatable {
+    /// The git URL to clone (https or scp-style ssh).
+    public let gitURL: String
+    /// The branch to check out; nil ⇒ the remote's default branch.
+    public let branch: String?
+    /// Display name for the project; nil/empty ⇒ derived from the URL's repo folder name.
+    public let name: String?
+
+    public init(gitURL: String, branch: String? = nil, name: String? = nil) {
+        self.gitURL = gitURL
+        self.branch = branch
+        self.name = name
+    }
+
+    private enum CodingKeys: String, CodingKey { case gitURL, branch, name }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.gitURL = try c.decode(String.self, forKey: .gitURL)
+        self.branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+    }
+}
+
 // MARK: - Credential mesh
 
 /// What a mirrored credential record is (docs/ANTIMATTER_RUNNER.md §6). Raw-string-backed so

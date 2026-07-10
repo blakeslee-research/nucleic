@@ -1536,12 +1536,14 @@ public final class AppStore: ConflictArbiter {
     /// `nucleicControl` is true the repo is cloned under `~/.nucleic/control/<name>` (kept
     /// out of iCloud and away from manual edits) and `destinationParent` is ignored;
     /// otherwise it's cloned into `destinationParent/<name>`. The folder name comes from the
-    /// git URL; the project's default branch is detected from what the clone checks out.
+    /// git URL; the project's default branch is detected from what the clone checks out
+    /// (`branch` clones a specific branch instead of the remote's default).
     /// On any clone/registration failure no project is added and a partial checkout is
     /// cleaned up.
     @discardableResult
     public func addClonedProject(
-        name: String, gitURL: String, nucleicControl: Bool, destinationParent: String?
+        name: String, gitURL: String, nucleicControl: Bool, destinationParent: String?,
+        branch: GitRef? = nil
     ) async -> Project? {
         guard !cloning else { return nil }
         let url = gitURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1578,7 +1580,7 @@ public final class AppStore: ConflictArbiter {
         defer { cloning = false }
 
         do {
-            try await cloner.clone(from: url, into: destination)
+            try await cloner.clone(from: url, into: destination, branch: branch)
         } catch {
             try? FileManager.default.removeItem(atPath: destination)
             lastError = "Clone failed: \(error)"
@@ -7891,7 +7893,11 @@ extension AppStore: SyncHostBridge {
             canPushLiveActivity: true,
             canPushToStartLiveActivity: true,
             canMintPairingCode: true,
-            canReceiveForegroundState: true)
+            canReceiveForegroundState: true,
+            // Clone-and-register (CLOUD_RUNTIME §4.3): the same `addClonedProject` the Mac's
+            // own "clone" sheet uses, so any AppStore-backed host — cockpit or runner — can be
+            // seeded with a project from a device.
+            canCreateProjects: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -8658,6 +8664,45 @@ extension AppStore: SyncHostBridge {
     /// Re-broadcast the dashboard so subscribed phones refresh Home/Projects/To-Dos.
     private func pushDashboard() async {
         broadcast(.dashboard(await dashboardSnapshot()))
+    }
+
+    /// Remote project creation (`ClientMsg.createProject`, CLOUD_RUNTIME §4.3): clone the URL
+    /// as a Nucleic-controlled repo and register it — the verb that seeds work onto a fresh
+    /// runner. Idempotent for a retrying device: a project whose `origin` already matches the
+    /// URL is success, not a second clone.
+    public func createProject(_ request: WireCreateProjectRequest) async throws {
+        let url = request.gitURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else {
+            throw WireError(code: .malformed, message: "createProject: empty git URL")
+        }
+        if await projectMatching(remote: url) != nil {
+            await pushDashboard()  // the retrying client still gets the project it asked for
+            return
+        }
+        let created = await addClonedProject(
+            name: request.name ?? "", gitURL: url, nucleicControl: true,
+            destinationParent: nil, branch: request.branch.map { GitRef($0) })
+        guard created != nil else {
+            throw WireError(
+                code: .backpressure, message: lastError ?? "createProject: clone failed")
+        }
+        await pushDashboard()
+    }
+
+    /// The registered project whose `origin` remote matches `gitURL` (normalized, so the
+    /// https/ssh spellings of one repo compare equal) — the idempotency probe for remote- and
+    /// boot-seeded clones.
+    public func projectMatching(remote gitURL: String) async -> Project? {
+        let want = TransferGitProbe.normalizeRemote(gitURL)
+        guard !want.isEmpty else { return nil }
+        let probe = TransferGitProbe()
+        for project in projects {
+            if let identity = try? await probe.repoIdentity(rootPath: project.rootPath),
+               identity.normalizedRemote == want {
+                return project
+            }
+        }
+        return nil
     }
 
     public func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {

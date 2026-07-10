@@ -195,6 +195,11 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `HostMsg.credentialNeeded`). A client must not send either unless this is set; an older
     /// host throws on the unknown tag. Omitted ⇒ `false`.
     public let canReceiveSealedCredentials: Bool
+    /// Whether this host accepts `ClientMsg.createProject` — cloning a git URL and registering
+    /// it as a project (CLOUD_RUNTIME §4.3), the verb that seeds work onto a fresh runner. A
+    /// client must not send it unless this is set; an older host throws on the unknown tag
+    /// (same gating contract as `canReceiveSealedCredentials`). Omitted ⇒ `false`.
+    public let canCreateProjects: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -203,7 +208,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canSyncRoster: Bool = false, canSyncTranscripts: Bool = false,
         canPushLiveActivity: Bool = false, canPushToStartLiveActivity: Bool = false,
         canMintPairingCode: Bool = false, canReceiveForegroundState: Bool = false,
-        canDelegateIntelligence: Bool = false, canReceiveSealedCredentials: Bool = false
+        canDelegateIntelligence: Bool = false, canReceiveSealedCredentials: Bool = false,
+        canCreateProjects: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -219,6 +225,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canReceiveForegroundState = canReceiveForegroundState
         self.canDelegateIntelligence = canDelegateIntelligence
         self.canReceiveSealedCredentials = canReceiveSealedCredentials
+        self.canCreateProjects = canCreateProjects
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -227,6 +234,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canPushLiveActivity, canPushToStartLiveActivity, canMintPairingCode
         case canReceiveForegroundState
         case canDelegateIntelligence, canReceiveSealedCredentials
+        case canCreateProjects
     }
 
     public init(from decoder: Decoder) throws {
@@ -255,6 +263,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canDelegateIntelligence) ?? false
         self.canReceiveSealedCredentials =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveSealedCredentials) ?? false
+        self.canCreateProjects =
+            try c.decodeIfPresent(Bool.self, forKey: .canCreateProjects) ?? false
     }
 }
 
