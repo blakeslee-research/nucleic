@@ -294,7 +294,16 @@ struct NewChatComposer: View {
 
     // Effective concrete values for the chat about to be started: the user's
     // override, or the app default (never shows "Default").
-    private var effectiveModel: String { modelOverride ?? store.defaultModel ?? ModelCatalog.fallbackModel }
+    private var effectiveModel: String {
+        // In Orchestra the parent chat is the supervisor, so it runs the configured supervisor
+        // model rather than the composer's pick (workers run the worker model). Kept in step with
+        // the parent-model resolution in `AppStore.createSession`. Uses `orchestraSelected`, not
+        // `isOrchestra`, to avoid recursing through this property.
+        if orchestraSelected {
+            return store.defaultSupervisorModel ?? ModelCatalog.fallbackSupervisorModel
+        }
+        return modelOverride ?? store.defaultModel ?? ModelCatalog.fallbackModel
+    }
     // Clamp to what the chosen model supports, so a stored "max" can't survive onto a Codex model.
     private var effectiveEffort: String {
         let raw = ModelCatalog.clampedEffort(
