@@ -21,6 +21,10 @@ import FoundationNetworking
 /// Configuration (env, all optional):
 ///   NUCLEIC_RUNNER_DATA_DIR        store root (default ~/Library/Application Support/NucleicRunner)
 ///   NUCLEIC_RUNNER_NAME            mesh display name (default "<hostname> Runner")
+///   NUCLEIC_RUNNER_PROJECTS        git URLs (comma/whitespace-separated) to clone + register at
+///                                  boot (ANTIMATTER_RUNNER §0.2 item 1a) — the interim seeding
+///                                  path until devices drive `createProject` over the wire.
+///                                  Idempotent: a URL whose repo is already registered is skipped
 ///   NUCLEIC_SYNC_TRANSPORTS        listener set, e.g. "relay" or "lan,relay" (default relay-only)
 ///   NUCLEIC_RELAY_URL              relay override (dev/self-host)
 ///   NUCLEIC_RUNNER_CONTROL_URL     pool control plane; with the vars below, enables heartbeats
@@ -79,6 +83,14 @@ struct Nucleicd {
         store.sweepOrphanedScratchDirs()
         await store.recoverInterruptedTransfers()
         await store.loadTodos()
+
+        // Interim project seeding (ANTIMATTER_RUNNER §0.2 item 1a): a fresh runner's store is
+        // empty, and neither `startChat` nor a session transfer can target a project that isn't
+        // registered — so clone + register the configured repos before the listener comes up.
+        // Devices with the `createProject` verb can add more over the wire.
+        if let seeds = env["NUCLEIC_RUNNER_PROJECTS"], !seeds.isEmpty {
+            await seedProjects(seeds, into: store)
+        }
 
         // A runner listens on the relay unless told otherwise; a self-hosted LAN runner opts
         // into "lan,relay". `SyncTransportSetting` already honors this env key.
@@ -142,6 +154,26 @@ struct Nucleicd {
         heartbeats?.cancel()
         await store.stopSyncServer()
         exit(0)
+    }
+
+    /// Clone + register each git URL in `list` (comma/whitespace-separated), skipping any whose
+    /// repo is already registered (matched by normalized origin remote, so a persistent-disk
+    /// reboot doesn't stack `repo-2`, `repo-3` clones). A failed seed logs and moves on — a
+    /// runner with one bad URL still comes up serving the rest.
+    private static func seedProjects(_ list: String, into store: AppStore) async {
+        let urls = list.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init)
+        for url in urls {
+            if let existing = await store.projectMatching(remote: url) {
+                log("project seed: \(url) already registered as “\(existing.name)”")
+                continue
+            }
+            if let project = await store.addClonedProject(
+                name: "", gitURL: url, nucleicControl: true, destinationParent: nil) {
+                log("project seed: cloned \(url) → “\(project.name)”")
+            } else {
+                log("warning: project seed failed for \(url): \(store.lastError ?? "unknown error")")
+            }
+        }
     }
 
     private static func dataDirectory(env: [String: String]) -> URL {

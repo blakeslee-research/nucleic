@@ -130,6 +130,12 @@ public enum ClientMsg: Sendable, Equatable {
     /// open boxes sealed to *its* key; everything in between carries ciphertext. Scope ≥ approve.
     /// Same gating as `credentialManifest`.
     case credentialProvision(SealedCredentialEnvelope)
+    /// Clone a git repository on the host and register it as a project (CLOUD_RUNTIME §4.3) —
+    /// how a device seeds work onto a fresh runner, whose store starts empty. `.control` scope.
+    /// Send only when the host advertised `WireCapabilities.canCreateProjects`; an older host
+    /// throws on the unknown tag. Failure comes back as `HostMsg.error`; success surfaces via
+    /// the dashboard broadcast carrying the new project.
+    case createProject(WireCreateProjectRequest)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -366,6 +372,8 @@ extension ClientMsg: Codable {
         case "credentialProvision":
             self = .credentialProvision(
                 try c.decode(SealedCredentialEnvelope.self, forKey: .credentials))
+        case "createProject":
+            self = .createProject(try c.decode(WireCreateProjectRequest.self, forKey: .request))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -505,6 +513,9 @@ extension ClientMsg: Codable {
         case .credentialProvision(let envelope):
             try c.encode("credentialProvision", forKey: .t)
             try c.encode(envelope, forKey: .credentials)
+        case .createProject(let request):
+            try c.encode("createProject", forKey: .t)
+            try c.encode(request, forKey: .request)
         }
     }
 }

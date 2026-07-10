@@ -470,6 +470,13 @@ actor ConnectionHandler {
                 send(.error(WireError(code: .unauthorized, message: "scope too low"))); return
             }
             await bridge.receiveCredentialProvision(envelope, from: deviceID)
+        case .createProject(let request):
+            // Clone-and-register (CLOUD_RUNTIME §4.3) — how a device seeds work onto a fresh
+            // runner. Gated client-side on `WireCapabilities.canCreateProjects`; a control action
+            // like `startChat`. Failure surfaces as `HostMsg.error`; the new project reaches
+            // clients through the dashboard broadcast.
+            guard requireControl() else { return }
+            await guardedCall { try await self.bridge.createProject(request) }
         }
     }
 

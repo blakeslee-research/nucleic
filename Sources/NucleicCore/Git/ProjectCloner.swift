@@ -84,10 +84,11 @@ public struct ProjectCloner: Sendable {
     // MARK: - Clone / inspect
 
     /// Clone `url` into `destination` (which must not already exist). Creates the parent
-    /// directory tree first and runs `git clone` from there. Non-interactive: a private
-    /// repo without cached credentials fails cleanly (GIT_TERMINAL_PROMPT=0) rather than
-    /// hanging on a username prompt.
-    public func clone(from url: String, into destination: String) async throws {
+    /// directory tree first and runs `git clone` from there; `branch` checks out a specific
+    /// branch instead of the remote's default. Non-interactive: a private repo without cached
+    /// credentials fails cleanly (GIT_TERMINAL_PROMPT=0) rather than hanging on a username
+    /// prompt.
+    public func clone(from url: String, into destination: String, branch: GitRef? = nil) async throws {
         let fm = FileManager.default
         let parent = (destination as NSString).deletingLastPathComponent
         try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
@@ -98,7 +99,9 @@ public struct ProjectCloner: Sendable {
         // unaffected; a no-op when no Managed Git credential is configured.
         let (env, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
-        try await git.checked(["clone", url, destination], in: parent, env: env)
+        var args = ["clone"]
+        if let branch { args += ["--branch", branch.value] }
+        try await git.checked(args + [url, destination], in: parent, env: env)
     }
 
     /// Initialize a brand-new git repo at `destination` (which must already exist) on `branch`

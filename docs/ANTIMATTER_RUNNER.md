@@ -4,9 +4,12 @@
 > `nucleicd` (both arches, incl. Cloudflare's required linux/amd64) boots, enrolls with the
 > **deployed production relay**, listens on it, and mints working pairing codes; the Cloudflare
 > control plane is written and unit-tested; the wire-protocol extensions are landed and
-> capability-gated. **Not yet possible: dispatching real work onto a fresh runner** — see §0.2
-> item 1 (`createProject`), the single biggest remaining gap. §11 is the handoff brief for
-> whoever picks this up.
+> capability-gated. **The dispatch gap is closed at the protocol layer**: a fresh runner can now
+> be seeded with projects at boot (`NUCLEIC_RUNNER_PROJECTS`) and any device can create one over
+> the wire (`ClientMsg.createProject`, gated on `WireCapabilities.canCreateProjects`) — verified
+> by a Linux boot smoke test (clone on first boot, idempotent skip on reboot). **Not yet done:
+> a real agent turn on a Linux runner** — §0.2 item 2 is now the front of the queue. §11 is the
+> handoff brief for whoever picks this up.
 >
 > The Antimatter Runner is a headless Nucleic host a user can dispatch agents onto *as if it
 > were a macOS host*. It joins the user's Antimatter mesh as `PeerKind.cloud`, speaks the
@@ -35,20 +38,21 @@
 | Linux protocol conformance | `swift test --filter NucleicProtocolTests` on Linux | All 162 tests green under swift-crypto — Noise handshake vectors, relay-enrollment PoP (byte-pinned against the Worker), sealed boxes. The CLOUD_RUNTIME go/no-go, answered **go** |
 | Runner container image | `containers/nucleic-runner/` | Dockerfile ships the static amd64 `nucleicd`; proven build recipe scripted (`scripts/build-nucleicd-linux.sh`) |
 | Settings ▸ Antimatter ▸ Runner UI | `RunnerSection` in `Sources/NucleicApp/RemoteAccessView.swift` + `RunnerSettings` in `Sources/NucleicCore/Project.swift` | Stepper + policy picker implemented; values persist locally (**not yet pushed to the pool** — §0.2 item 4) |
+| Project seeding — both layers of the former dispatch gap | `NUCLEIC_RUNNER_PROJECTS` boot seeding in `Sources/nucleicd/Nucleicd.swift`; `ClientMsg.createProject` (`WireCreateProjectRequest` in `RunnerMessages.swift`, gated on `WireCapabilities.canCreateProjects`) → `SyncHostBridge.createProject` → `AppStore.addClonedProject` (controlled clone; `branch` supported) | Implemented + tested (wire round-trip/legacy tests; iOS switches handled). Idempotent by normalized origin remote (`AppStore.projectMatching(remote:)`) — a reboot or client retry never stacks `repo-2` clones. Boot-smoke-verified on Linux |
 | Darwin regression | host + xcodebuild | NucleicApp/nucleicd/NucleicCore build; 162 protocol + 100+ core sync/transfer tests pass; iOS app builds — all re-verified after every port wave |
 
 ### 0.2 Remaining (ordered — this is the work queue)
 
-1. **`createProject` — the dispatch gap (do this first).** A fresh runner has an empty store:
-   `startChat` needs an existing project, and a session transfer **rejects** unknown projects
-   (`resolveTransferProject`). So today a runner can *pair* but cannot *receive work*. Two
-   layers: (a) interim — a `NUCLEIC_RUNNER_PROJECTS` env (git URLs) that `nucleicd` clones +
-   registers at boot; (b) real — the capability-gated `createProject(repoURL, branch)` wire
-   verb from CLOUD_RUNTIME §4.3 (remember: `ClientMsg` decode throws on unknown tags → new
-   `WireCapabilities` flag, same recipe as §11.4).
-2. **First real agent turn on a Linux runner.** CLIs + an API key on the box, run a Claude
-   session through the new BSD-socket approval server, approve from the iPhone via relay.
-   Credentials today = env keys or copied files (until item 5).
+1. ~~**`createProject` — the dispatch gap.**~~ **Done** (kept here so items 2–8 keep their
+   numbers; details in §0.1). Both layers landed: (a) `NUCLEIC_RUNNER_PROJECTS` boot seeding
+   and (b) the capability-gated `createProject` wire verb, built via the §11.4 recipe. What
+   remains of it is *client UI*: nothing sends `createProject` yet — the phone/Mac affordance
+   ships with CLOUD_RUNTIME §6's phone-initiated project creation (the iOS `RemoteStore`
+   switches already handle the case inertly).
+2. **First real agent turn on a Linux runner (do this first).** CLIs + an API key on the box,
+   run a Claude session through the new BSD-socket approval server, approve from the iPhone via
+   relay. Credentials today = env keys or copied files (until item 5). Projects are no longer
+   the blocker: seed via `NUCLEIC_RUNNER_PROJECTS` and `startChat` into the result.
 3. **Cloudflare container enablement.** (a) `nucleic-sandbox` base image is **arm64-only** —
    needs its linux/amd64 CI variant (exactly CLOUD_RUNTIME §3.2); (b) build + push the runner
    image; (c) uncomment the `containers` block in `wrangler.jsonc`; (d) implement `nucleicd`'s
@@ -147,7 +151,10 @@ Pairing and dispatch reuse mesh mechanics verbatim:
   matching `WireCapabilities` and the Mac sidebar's unified local/remote representation renders
   its projects and sessions like a sibling Mac's. "Move to Cloud" is the same "Move to Mac"
   flow gated on `canReceiveSessionTransfer` + `PeerKind.canOwnSessions` (already true for
-  `.cloud`).
+  `.cloud`). A fresh runner's empty store is populated by `ClientMsg.createProject` (clone a
+  git URL as a controlled repo, gated on `WireCapabilities.canCreateProjects` — any
+  AppStore-backed host advertises it, cockpit or runner) or by boot-time seeding (§9); the new
+  project reaches devices through the dashboard broadcast.
 - **Presence/wake.** A device connecting to the runner's room signals the RunnerPool DO to wake
   the container if asleep (relay presence → pool wake hook), mirroring CLOUD_RUNTIME §3.3.
   *(Designed, not yet built — §0.2 item 3e. Today: `--print-pairing` on stdout is the
@@ -301,7 +308,9 @@ SwiftNIO (corelibs' URLSession WS rides libcurl's experimental WS, absent from d
   and tailnet only when configured (a self-hosted Mac mini on your LAN wants both).
 - **Config via env** (`NUCLEIC_RUNNER_*`): control-plane URL + instance token, relay URL,
   data dir, transports, display name. No interactive setup; `nucleicd --print-pairing` emits
-  the pairing payload for the provisioning channel.
+  the pairing payload for the provisioning channel. `NUCLEIC_RUNNER_PROJECTS` (comma/
+  whitespace-separated git URLs) clones + registers projects at boot — idempotent by
+  normalized origin remote, and a failed seed logs and moves on rather than blocking boot.
 - **Same single-writer runtime.** It drives the same `AppStore`-rooted object graph headlessly
   (the CLOUD_RUNTIME "no TS twin / no fork" commitment) — identical semantics local and cloud.
 
