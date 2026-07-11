@@ -460,8 +460,15 @@ struct NewChatComposer: View {
         return Button {
             autoOverride = !effectiveAuto
         } label: {
-            Label("Auto", systemImage: effectiveAuto ? "bolt.fill" : "bolt.slash")
-                .foregroundStyle(effectiveAuto ? composerPalette.accent : Color.secondary)
+            Label {
+                Text("Auto")
+            } icon: {
+                Image(systemName: effectiveAuto ? "bolt.fill" : "bolt.slash")
+                    // These symbols have different intrinsic bounds. Keep their layout
+                    // footprint fixed so toggling Auto cannot resize the composer row.
+                    .frame(width: 16, height: 16)
+            }
+            .foregroundStyle(effectiveAuto ? composerPalette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
         .fixedSize()
@@ -495,8 +502,15 @@ struct NewChatComposer: View {
             guard shipAvailable else { return }
             shipOverride = !effectiveShip
         } label: {
-            Label("Ship", systemImage: effectiveShip ? "shippingbox.fill" : "shippingbox")
-                .foregroundStyle(effectiveShip ? composerPalette.accent : Color.secondary)
+            Label {
+                Text("Ship")
+            } icon: {
+                Image(systemName: effectiveShip ? "shippingbox.fill" : "shippingbox")
+                    // Filled and unfilled variants report slightly different bounds.
+                    // A stable footprint prevents the bordered button and bar from jumping.
+                    .frame(width: 16, height: 16)
+            }
+            .foregroundStyle(effectiveShip ? composerPalette.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
         .fixedSize()
