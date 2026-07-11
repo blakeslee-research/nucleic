@@ -590,9 +590,17 @@ private struct ResourceMeter: View {
 /// couldn't be mapped back to a live session (nothing to open).
 private struct MacVMRow: View {
     @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let vm: ControlVMEntry
     let onObserve: () -> Void
     let onStop: () -> Void
+
+    /// Set true the instant Stop is tapped: it spins the icon and disables the button so the stop
+    /// signal fires exactly once. The row drops out of the snapshot once the guest is down, which tears
+    /// this view down and ends the spin — so it never needs clearing back to false.
+    @State private var stopping = false
+    /// Flipped once `stopping` begins to kick off the icon's continuous rotation.
+    @State private var spinning = false
 
     /// The row's subtext: the guest OS ("macOS"/"Linux"), with an activity note (a system-managed
     /// VM's "Installing apps…") or the boot status folded in so that state isn't lost when the dot
@@ -621,9 +629,26 @@ private struct MacVMRow: View {
                 // A system-managed VM (the base-image maintenance boot) is driven by the app itself —
                 // no manual Stop, since tearing it down mid-op would corrupt the base disk.
                 if vm.stoppable {
-                    Button("Stop", systemImage: "stop.circle") { onStop() }
-                        .buttonStyle(.borderless).font(.caption).controlSize(.small)
-                        .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
+                    Button {
+                        guard !stopping else { return }
+                        stopping = true
+                        if !reduceMotion {
+                            withAnimation(.linear(duration: 0.8).repeatForever(autoreverses: false)) {
+                                spinning = true
+                            }
+                        }
+                        onStop()
+                    } label: {
+                        Label {
+                            Text("Stop")
+                        } icon: {
+                            Image(systemName: "stop.circle")
+                                .rotationEffect(.degrees(spinning ? 360 : 0))
+                        }
+                    }
+                    .buttonStyle(.borderless).font(.caption).controlSize(.small)
+                    .disabled(stopping)
+                    .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
                 }
             }
             // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
