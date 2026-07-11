@@ -34,6 +34,17 @@ struct VMMonitorPanel: View {
     /// guest screen does nothing — flashing the whole screen tells the user they're tapping on glass and
     /// their input isn't reaching the VM. Each flash self-removes when its animation finishes.
     @State private var clickFlashes: [ClickFlash] = []
+    /// Target time between the *start* of consecutive live-frame captures — a 60 Hz budget. Capture is
+    /// host-side (`VZVirtualMachineView.cacheDisplay` + JPEG encode, no in-guest round-trip), so ``poll()``
+    /// sleeps only the *remainder* of this budget after a capture finishes: the monitor refreshes as fast
+    /// as that pipeline allows, up to 60 Hz, and self-throttles below it when the main actor is busy
+    /// (a heavy encode simply eats the whole budget, leaving no sleep). The budget just caps the rate so a
+    /// cheap tick never spins hotter than 60 Hz.
+    private static let liveFrameBudget: Duration = .nanoseconds(1_000_000_000 / 60)  // 60 Hz
+    /// Refresh interval for a monitor with nothing new to show — a paused guest serves a frozen still and
+    /// an empty/booting stage has no moving frame, so poll them lazily rather than spinning at 60 Hz.
+    private static let idleFrameInterval: Duration = .milliseconds(2000)
+
     /// What the monitor is currently showing / waiting on. Drives the placeholder when there's no frame.
     private enum Status: Equatable {
         case idle          // no chat open, or the host can't run macOS guests at all
@@ -183,6 +194,9 @@ struct VMMonitorPanel: View {
                 try? await Task.sleep(for: .milliseconds(500))
                 continue
             }
+            // Time the capture work so a live frame can pace to the 60 Hz budget (sleep only the leftover
+            // after the tick), while an idle/paused monitor just backs off a fixed interval.
+            let tickStart = ContinuousClock.now
             let running = await store.runningMacVMs()
             // Match whichever of the session's guests (macOS or Linux) is actually up, and capture it
             // by its real name — the two never run at once for one session.
@@ -209,9 +223,16 @@ struct VMMonitorPanel: View {
                 workingInBackground = false
                 paused = false
             }
-            // Refresh briskly while a live frame is actually changing; back off when there's nothing new
-            // to show — a paused guest's still never moves, so poll it as lazily as an empty monitor.
-            try? await Task.sleep(for: .milliseconds(status == .live && !paused ? 1200 : 2000))
+            // A live, moving frame paces to the 60 Hz budget: sleep only the slice of the frame the tick
+            // didn't already eat (a slow encode leaves none, so it just runs as fast as it can). Anything
+            // with nothing new to show — a paused guest's frozen still, an empty/booting stage — backs off
+            // the lazy idle interval instead.
+            if status == .live && !paused {
+                let remaining = Self.liveFrameBudget - (ContinuousClock.now - tickStart)
+                if remaining > .zero { try? await Task.sleep(for: remaining) }
+            } else {
+                try? await Task.sleep(for: Self.idleFrameInterval)
+            }
         }
     }
 
