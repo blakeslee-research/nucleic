@@ -164,6 +164,15 @@ public protocol SyncHostBridge: Sendable {
     /// Credential records sealed to this host's sealing key (answering
     /// `HostMsg.credentialNeeded`, or a proactive push after a device-side refresh).
     func receiveCredentialProvision(_ envelope: SealedCredentialEnvelope, from deviceID: String) async
+
+    /// Clone a git repository and register it as a project (`ClientMsg.createProject`,
+    /// CLOUD_RUNTIME §4.3) — how a device seeds work onto a fresh runner. Returns the outcome
+    /// (echoing the request's `requestID`) for the requester's `HostMsg.projectCreated`; throws
+    /// a `WireError` on failure, which `ConnectionHandler` folds into a failed outcome. The full
+    /// project row reaches every client through the dashboard broadcast. Defaulted to reject so
+    /// bridges that don't create projects keep compiling — they just shouldn't advertise
+    /// `canCreateProjects`.
+    func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated
 }
 
 extension SyncHostBridge {
@@ -204,6 +213,10 @@ extension SyncHostBridge {
     public func receiveCredentialProvision(
         _ envelope: SealedCredentialEnvelope, from deviceID: String
     ) async {}
+
+    public func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
+        throw WireError(code: .unsupported, message: "This host can't create projects.")
+    }
 }
 
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's

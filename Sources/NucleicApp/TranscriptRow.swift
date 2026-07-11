@@ -1129,10 +1129,20 @@ private struct ToolCallRow: View {
     /// look the group card uses, so a lone Bash call reads identically while it summarizes.
     private var pendingPlaceholder: some View {
         HStack(spacing: 7) {
-            RoundedRectangle(cornerRadius: 4)
-                .fill(.tertiary)
-                .frame(width: 150, height: 10)
-                .opacity(0.45)
+            // Anchor the bar to a hidden line of the prose it stands in for: an empty
+            // `.callout` glyph gives the placeholder the exact line height, leading, and
+            // baseline of the real text, so the transcript doesn't jump vertically (or
+            // re-align against the baseline) when the AI line replaces it. The visible bar
+            // stays 10pt tall, centered in that text-sized box.
+            Text(verbatim: " ")
+                .font(.callout)
+                .frame(width: 150)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(.tertiary)
+                        .frame(height: 10)
+                        .opacity(0.45)
+                )
             ProgressView().controlSize(.small).scaleEffect(0.6)
         }
     }
@@ -1465,10 +1475,20 @@ private struct ToolGroupRow: View {
     /// a muted bar (where the prose will land) plus a small spinner.
     private var pendingPlaceholder: some View {
         HStack(spacing: 7) {
-            RoundedRectangle(cornerRadius: 4)
-                .fill(.tertiary)
-                .frame(width: 150, height: 10)
-                .opacity(0.45)
+            // Anchor the bar to a hidden line of the prose it stands in for: an empty
+            // `.callout` glyph gives the placeholder the exact line height, leading, and
+            // baseline of the real text, so the transcript doesn't jump vertically (or
+            // re-align against the baseline) when the AI line replaces it. The visible bar
+            // stays 10pt tall, centered in that text-sized box.
+            Text(verbatim: " ")
+                .font(.callout)
+                .frame(width: 150)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(.tertiary)
+                        .frame(height: 10)
+                        .opacity(0.45)
+                )
             ProgressView().controlSize(.small).scaleEffect(0.6)
         }
     }

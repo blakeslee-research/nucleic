@@ -1,5 +1,13 @@
 import Foundation
+
+// CryptoKit on Darwin, swift-crypto (the same API, BoringSSL-backed) on Linux. Interop across
+// the two backends is pinned byte-for-byte by NucleicProtocolTests' Noise handshake + transport
+// vectors, which run on both platforms (CLOUD_RUNTIME §3.1).
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 
 // A focused implementation of the Noise Protocol Framework (revision 34) for the two
 // patterns the sync layer needs (SYNC_PROTOCOL §4): XXpsk0 for QR pairing and IK for

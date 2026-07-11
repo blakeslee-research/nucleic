@@ -1,6 +1,14 @@
 import Foundation
 import NucleicProtocol
 
+// On Linux, URLSession lives in FoundationNetworking and XMLParser in FoundationXML.
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
+
 /// A provider whose public status page we watch, plus everything needed to fetch, parse,
 /// and filter its feed: the feed URL and envelope (Atom or RSS), the feed's HTML dialect
 /// (publishers encode an incident's current state differently), and the components we
@@ -105,9 +113,9 @@ public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
         case .claudeCode: return .claude
         case .codex, .codexExec: return .openai
         case .grok: return .xai
-        // The ACP wrapper agents (OpenCode/Hermes/Cursor) are model-agnostic and have no single
-        // public status page, so they drive no status-based failover.
-        case .opencode, .hermes, .cursorAgent: return nil
+        // The ACP wrapper agents (OpenCode/OpenClaw/Hermes/Cursor) are model-agnostic and have no
+        // single public status page, so they drive no status-based failover.
+        case .opencode, .openclaw, .hermes, .cursorAgent, .acp: return nil
         case nil: return nil
         }
     }
@@ -121,7 +129,7 @@ public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
         case .claudeCode: return .claude
         case .codex, .codexExec: return .openai
         case .grok: return .xai
-        case .opencode, .hermes, .cursorAgent: return nil
+        case .opencode, .openclaw, .hermes, .cursorAgent, .acp: return nil
         }
     }
 }

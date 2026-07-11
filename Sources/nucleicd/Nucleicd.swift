@@ -1,6 +1,11 @@
 import Foundation
 import NucleicCore
 
+// On Linux, URLSession (the pool heartbeat client) lives in FoundationNetworking.
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
 /// `nucleicd` — the headless Antimatter runner host (docs/ANTIMATTER_RUNNER.md §9).
 ///
 /// The same host-of-record runtime the macOS cockpit drives — one `AppStore` object graph:
@@ -16,6 +21,10 @@ import NucleicCore
 /// Configuration (env, all optional):
 ///   NUCLEIC_RUNNER_DATA_DIR        store root (default ~/Library/Application Support/NucleicRunner)
 ///   NUCLEIC_RUNNER_NAME            mesh display name (default "<hostname> Runner")
+///   NUCLEIC_RUNNER_PROJECTS        git URLs (comma/whitespace-separated) to clone + register at
+///                                  boot (ANTIMATTER_RUNNER §0.2 item 1a) — the interim seeding
+///                                  path until devices drive `createProject` over the wire.
+///                                  Idempotent: a URL whose repo is already registered is skipped
 ///   NUCLEIC_SYNC_TRANSPORTS        listener set, e.g. "relay" or "lan,relay" (default relay-only)
 ///   NUCLEIC_RELAY_URL              relay override (dev/self-host)
 ///   NUCLEIC_RUNNER_CONTROL_URL     pool control plane; with the vars below, enables heartbeats
@@ -24,6 +33,10 @@ import NucleicCore
 ///   NUCLEIC_RUNNER_POOL_ID         owning pool
 ///   NUCLEIC_RUNNER_EPOCH           fencing epoch stamped at boot (heartbeats carry it; a 409
 ///                                  means this instance is a zombie and must exit)
+///   NUCLEIC_RUNNER_CONTROL_PORT    loopback control endpoint port (default 9200). The endpoint
+///                                  (GET /pairing one-shot + GET /health) starts automatically
+///                                  in pool/container mode; setting this env starts it on a
+///                                  bare self-hosted runner too
 ///
 /// Flags: `--print-pairing` mints a one-time join code on stdout after the sync server is up —
 /// the provisioning channel for a self-hosted runner (the container path serves the same
@@ -75,16 +88,28 @@ struct Nucleicd {
         await store.recoverInterruptedTransfers()
         await store.loadTodos()
 
+        // Interim project seeding (ANTIMATTER_RUNNER §0.2 item 1a): a fresh runner's store is
+        // empty, and neither `startChat` nor a session transfer can target a project that isn't
+        // registered — so clone + register the configured repos before the listener comes up.
+        // Devices with the `createProject` verb can add more over the wire.
+        if let seeds = env["NUCLEIC_RUNNER_PROJECTS"], !seeds.isEmpty {
+            await seedProjects(seeds, into: store)
+        }
+
         // A runner listens on the relay unless told otherwise; a self-hosted LAN runner opts
         // into "lan,relay". `SyncTransportSetting` already honors this env key.
         if env["NUCLEIC_SYNC_TRANSPORTS"] == nil { setenv("NUCLEIC_SYNC_TRANSPORTS", "relay", 1) }
         UserDefaults.standard.set(true, forKey: "nucleic.relay.enabled")
         await store.startSyncServer()
-        guard store.syncHostID != nil else {
+        for (transport, failure) in store.syncTransportHealth.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+            log("transport \(transport.rawValue) failed: \(failure)")
+        }
+        guard store.syncRunning else {
             fail("sync server failed to start — no transport could listen")
         }
 
         log("nucleicd up — host \(store.syncHostID ?? "?") (\(store.syncHostName))")
+        log("listening on: \(store.syncActiveTransports.map(\.rawValue).sorted().joined(separator: ", "))")
         log("data dir: \(support.path)")
 
         if CommandLine.arguments.contains("--print-pairing") {
@@ -96,6 +121,26 @@ struct Nucleicd {
             }
         }
 
+        // Loopback control endpoint (ANTIMATTER_RUNNER §0.2 item 3d): GET /pairing serves the
+        // one-shot provisioning payload the pool's `GET /v1/pool/pairing` proxy expects (the
+        // container path's `--print-pairing`); GET /health is local liveness. On automatically
+        // in pool/container mode; a self-hosted runner opts in with NUCLEIC_RUNNER_CONTROL_PORT.
+        var controlEndpoint: ControlEndpoint?
+        if env["NUCLEIC_RUNNER_CONTROL_URL"] != nil || env["NUCLEIC_RUNNER_CONTROL_PORT"] != nil {
+            let port = env["NUCLEIC_RUNNER_CONTROL_PORT"].flatMap(UInt16.init) ?? 9200
+            let endpoint = ControlEndpoint(port: port) { [weak store] in
+                await store?.mintPairingCode()
+            }
+            do {
+                try endpoint.start()
+                controlEndpoint = endpoint
+                log("control endpoint on 127.0.0.1:\(port)")
+            } catch {
+                // Non-fatal: the runner still serves the mesh; only proxied provisioning is lost.
+                log("warning: control endpoint failed to start: \(error)")
+            }
+        }
+
         // Pool integration (container mode): heartbeat liveness + session counts so the pool's
         // load balancer can place work, carrying the fencing epoch — a 409 means a newer boot
         // of this slot exists and this process must exit, never write.
@@ -104,7 +149,10 @@ struct Nucleicd {
             Task { [weak store] in
                 while !Task.isCancelled {
                     let sessions = await store?.sessionSummaries().count ?? 0
-                    switch await client.heartbeat(sessions: sessions) {
+                    // The host's relay roomId rides every heartbeat so the pool can register the
+                    // room → pool mapping the relay's presence→wake hook resolves (§0.2 item 3e).
+                    let roomID = store?.syncHostID
+                    switch await client.heartbeat(sessions: sessions, roomID: roomID) {
                     case .ok: break
                     case .fenced:
                         log("fenced by the pool (stale epoch) — exiting")
@@ -131,8 +179,29 @@ struct Nucleicd {
 
         log("shutting down")
         heartbeats?.cancel()
+        controlEndpoint?.stop()
         await store.stopSyncServer()
         exit(0)
+    }
+
+    /// Clone + register each git URL in `list` (comma/whitespace-separated), skipping any whose
+    /// repo is already registered (matched by normalized origin remote, so a persistent-disk
+    /// reboot doesn't stack `repo-2`, `repo-3` clones). A failed seed logs and moves on — a
+    /// runner with one bad URL still comes up serving the rest.
+    private static func seedProjects(_ list: String, into store: AppStore) async {
+        let urls = list.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init)
+        for url in urls {
+            if let existing = await store.projectMatching(remote: url) {
+                log("project seed: \(url) already registered as “\(existing.name)”")
+                continue
+            }
+            if let project = await store.addClonedProject(
+                name: "", gitURL: url, nucleicControl: true, destinationParent: nil) {
+                log("project seed: cloned \(url) → “\(project.name)”")
+            } else {
+                log("warning: project seed failed for \(url): \(store.lastError ?? "unknown error")")
+            }
+        }
     }
 
     private static func dataDirectory(env: [String: String]) -> URL {
@@ -185,7 +254,7 @@ struct Nucleicd {
                     macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
                     approvalServerRegistry: approvalServerRegistry)
-            case .grok, .opencode, .hermes, .cursorAgent:
+            case .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp:
                 let agent = ACPAgent.forBackend(session.backend) ?? .grok
                 return ACPBackend(
                     configuration: .init(agent: agent),
@@ -239,14 +308,16 @@ private struct RunnerControlClient: Sendable {
         case unreachable(String)
     }
 
-    func heartbeat(sessions: Int) async -> Outcome {
+    func heartbeat(sessions: Int, roomID: String? = nil) async -> Outcome {
         var request = URLRequest(url: baseURL.appendingPathComponent("v1/pool/heartbeat"))
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "epoch": epoch, "sessions": sessions,
-        ])
+        var body: [String: Any] = ["epoch": epoch, "sessions": sessions]
+        // The relay roomId (= this host's HostID) — the Worker registers room→pool from it so
+        // relay presence can wake this pool after the container sleeps (§0.2 item 3e).
+        if let roomID { body["roomId"] = roomID }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
             let (_, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else { return .unreachable("no response") }

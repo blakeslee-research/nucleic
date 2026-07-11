@@ -137,7 +137,10 @@ public actor CodexExecBackend: AgentBackend {
         let stderrTail = CodexExecStderrTail()
         do {
             let prompt = run.prompt.plainText ?? ""
-            var args = ["exec"]
+            var args = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+                ? []
+                : ["-c", "mcp_servers={}"]
+            args.append("exec")
             if let resumeSessionID { args += ["resume", resumeSessionID] }
             args += [
                 "--json",

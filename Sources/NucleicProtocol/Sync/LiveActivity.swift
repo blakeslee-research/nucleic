@@ -192,8 +192,10 @@ extension LiveActivitySnapshot {
         case .codex, .codexExec: return "codex"
         case .grok: return "grok"
         case .opencode: return "opencode"
+        case .openclaw: return "openclaw"
         case .hermes: return "hermes"
         case .cursorAgent: return "cursor"
+        case .acp: return "acp"
         }
     }
 

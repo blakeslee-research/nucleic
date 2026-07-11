@@ -1,5 +1,11 @@
 import Foundation
+
+#if canImport(Security)
 import Security
+#endif
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// One subscription rate-limit window from the usage endpoint.
 public struct UsageWindow: Sendable, Equatable {
@@ -94,6 +100,7 @@ public enum SubscriptionUsageFetcher {
         return try parse(data)
     }
 
+    #if canImport(Security)
     /// Reads `claudeAiOauth.accessToken` from Claude Code's keychain item. Reading an
     /// item another app created may prompt the user for keychain access the first time.
     static func oauthToken() -> String? {
@@ -112,6 +119,19 @@ public enum SubscriptionUsageFetcher {
         else { return nil }
         return token
     }
+    #else
+    /// Linux (runner): the login lives in Claude's own credentials file — the same hub
+    /// `ClaudeLoginKeychain` reconciles through on this platform.
+    static func oauthToken() -> String? {
+        guard let json = ClaudeLoginKeychain.read(),
+              let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let oauth = obj["claudeAiOauth"] as? [String: Any],
+              let token = oauth["accessToken"] as? String
+        else { return nil }
+        return token
+    }
+    #endif
 
     static func parse(_ data: Data) throws -> SubscriptionUsage {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {

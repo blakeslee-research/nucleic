@@ -23,7 +23,9 @@ struct SettingsView: View {
     /// never collapses on its own when the window narrows (see `SidebarColumnController`). Paired with
     /// `.toolbar(removing: .sidebarToggle)` below, which drops the manual collapse button — together
     /// they make the sidebar impossible to hide.
-    @State private var sidebarColumn = SidebarColumnController()
+    // The main-app sidebar is 306pt; Settings needs 20% less width (244.8pt).
+    @State private var sidebarColumn = SidebarColumnController(
+        fixedWidth: SidebarColumnController.defaultFixedWidth * 0.8)
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
@@ -41,14 +43,13 @@ struct SettingsView: View {
                 sidebarSection(.environments)
                 sidebarSection(.connectivity)
             }
-            // Fixed sidebar width: 1.3× the former 291pt minimum (≈378) — wide enough to
-            // fit every tab name without truncating to "…". Equal min/ideal/max sets the
+            // Fixed sidebar width: 20% narrower than the main-app sidebar. Equal min/ideal/max sets the
             // SwiftUI hint; the hard pin (non-draggable divider) is enforced in AppKit via
-            // SidebarColumnController.fixedWidth.
+            // `sidebarColumn.fixedWidth`.
             .navigationSplitViewColumnWidth(
-                min: SidebarColumnController.fixedWidth,
-                ideal: SidebarColumnController.fixedWidth,
-                max: SidebarColumnController.fixedWidth)
+                min: sidebarColumn.fixedWidth,
+                ideal: sidebarColumn.fixedWidth,
+                max: sidebarColumn.fixedWidth)
             // Settings should always show its sidebar: drop the manual collapse control, and pin the
             // AppKit split-view item open so a narrow window can't auto-collapse it either.
             .toolbar(removing: .sidebarToggle)
@@ -66,7 +67,7 @@ struct SettingsView: View {
         }
         .navigationSplitViewStyle(.balanced)
         // Fixed overall width so the settings window can't be resized narrow (which is what
-        // drove the sidebar's auto-collapse). 378pt sidebar + ~462pt detail = 840. Height stays
+        // drove the sidebar's auto-collapse). The narrower sidebar leaves more room for detail. Height stays
         // flexible.
         .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
@@ -214,6 +215,7 @@ private struct AppearanceSettingsTab: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
+    @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
 
     var body: some View {
         Form {
@@ -228,6 +230,13 @@ private struct AppearanceSettingsTab: View {
                 Picker("Color vision", selection: $colorVisionRaw) {
                     ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
                 }
+            }
+
+            Section("Materials") {
+                Toggle("Ultra-glassy mode", isOn: $ultraGlass)
+                Text("Backs the main pane with the sidebar's glass instead of a flat fill, "
+                     + "tinted nearly opaque in the current theme color.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -2133,6 +2142,14 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
+    @AppStorage(ExternalAgentIntegration.mcp.defaultsKey)
+    private var externalMCPModels = ExternalAgentIntegration.mcp.defaultModelSelection
+    @AppStorage(ExternalAgentIntegration.skills.defaultsKey)
+    private var externalSkillsModels = ExternalAgentIntegration.skills.defaultModelSelection
+    @AppStorage(ExternalAgentIntegration.plugins.defaultsKey)
+    private var externalPluginModels = ExternalAgentIntegration.plugins.defaultModelSelection
+    @AppStorage(ACPAgent.genericExecutableDefaultsKey) private var genericACPExecutable = ""
+    @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -2178,6 +2195,28 @@ private struct AgentsSettingsTab: View {
                 .help("How many worker subagents the supervisor may run at once. Extra spawns wait for a free slot. The fan-out multiplies token usage, so raise this deliberately.")
             }
 
+            Section("External integrations") {
+                integrationModelsRow("MCP servers", selection: $externalMCPModels)
+                integrationModelsRow("Skills", selection: $externalSkillsModels)
+                integrationModelsRow("Plugins", selection: $externalPluginModels)
+                Text(
+                    "Use provider-configured integrations from your agent homes. Choose one or "
+                        + "more models for each category. Skills retain their existing all-model "
+                        + "behavior; MCP servers and plugins are explicit opt-ins.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Custom ACP agent") {
+                TextField("Executable", text: $genericACPExecutable, prompt: Text("acp-agent"))
+                    .textFieldStyle(.roundedBorder)
+                TextField("Arguments", text: $genericACPArguments, prompt: Text("acp"))
+                    .textFieldStyle(.roundedBorder)
+                Text("Configure any command that speaks Agent Client Protocol over stdio. Arguments are split without invoking a shell; quotes and backslash escaping are supported.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Backend") {
                 ForEach(providers) { provider in
                     HStack(spacing: 8) {
@@ -2192,7 +2231,9 @@ private struct AgentsSettingsTab: View {
                     .help(provider.detail)
                 }
             }
-            .task { providers = await ProviderAvailability.probeAll() }
+            .task(id: genericACPExecutable + "|" + genericACPArguments) {
+                providers = await ProviderAvailability.probeAll()
+            }
 
             Section("Service status") {
                 Picker("Show status indicator", selection: $statusVisibilityRaw) {
@@ -2225,6 +2266,60 @@ private struct AgentsSettingsTab: View {
             if defaultAutoShip { defaultAuto = true }  // shipping implies autonomous
             pushDefaults()
         }
+    }
+
+    @ViewBuilder
+    private func integrationModelsRow(_ title: String, selection: Binding<String>) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Menu(scopeLabel(selection.wrappedValue)) {
+                Button("All models") { selection.wrappedValue = "*" }
+                Button("No models") {
+                    selection.wrappedValue = ExternalAgentIntegrationSettings.encodedModels([])
+                }
+                Divider()
+                ForEach(ModelCatalog.models, id: \.self) { model in
+                    Button {
+                        toggleIntegrationModel(model, selection: selection)
+                    } label: {
+                        if scopeContains(model, raw: selection.wrappedValue) {
+                            Label(ModelCatalog.displayName(model), systemImage: "checkmark")
+                        } else {
+                            Text(ModelCatalog.displayName(model))
+                        }
+                    }
+                }
+            }
+            .fixedSize()
+        }
+    }
+
+    private func scopeContains(_ model: String, raw: String) -> Bool {
+        let models = ExternalAgentIntegrationSettings.models(from: raw)
+        return models.contains("*") || models.contains(model)
+    }
+
+    private func scopeLabel(_ raw: String) -> String {
+        let models = ExternalAgentIntegrationSettings.models(from: raw)
+        if models.contains("*") { return "All models" }
+        if models.isEmpty { return "No models" }
+        if models.count == 1, let model = models.first {
+            return ModelCatalog.displayName(model)
+        }
+        return "\(models.count) models"
+    }
+
+    private func toggleIntegrationModel(_ model: String, selection: Binding<String>) {
+        var models = ExternalAgentIntegrationSettings.models(from: selection.wrappedValue)
+        if models.contains("*") { models = Set(ModelCatalog.models) }
+        if models.contains(model) {
+            models.remove(model)
+        } else {
+            models.insert(model)
+        }
+        selection.wrappedValue = models == Set(ModelCatalog.models)
+            ? "*" : ExternalAgentIntegrationSettings.encodedModels(models)
     }
 
     private func pushDefaults() {

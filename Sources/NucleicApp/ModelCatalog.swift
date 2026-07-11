@@ -15,23 +15,25 @@ enum ModelCatalog {
         "claude-sonnet-5",
         "claude-sonnet-4-6",
         "claude-haiku-4-5",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
         "gpt-5.6-sol",
+        "gpt-5.6-luna",
+        "gpt-5.6-terra",
         "gpt-5.5",
         "gpt-5.4",
         "gpt-5.4-mini",
         "grok-build",
         "opencode",
+        "openclaw",
         "hermes",
         "cursor-agent",
+        "acp-agent",
     ]
     /// All effort levels, ordered lowest → highest. A given model supports a *prefix* of
     /// these (see `efforts(for:)`); the picker should only ever offer the supported ones.
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
 
-    /// The single **"Auto"** reasoning mode used by the ACP wrapper agents (Grok/OpenCode/Hermes/
-    /// Cursor): the agent picks the thinking depth itself, so the only API-level choice is `auto` —
+    /// The single **"Auto"** reasoning mode used by the ACP wrapper agents (Grok/OpenCode/OpenClaw/
+    /// Hermes/Cursor): the agent picks the thinking depth itself, so the only API-level choice is `auto` —
     /// presented under the "Reasoning" noun (see `effortNoun`) and rendered "Auto"
     /// (`effortDisplayName`). The backend never passes a reasoning flag; the selection is cosmetic.
     /// (Orchestra is still offered below it in the menu — an orchestration mode, not a reasoning
@@ -40,7 +42,9 @@ enum ModelCatalog {
 
     /// The backends whose agents expose only the single "Auto" reasoning (`autoEfforts`) — the ACP
     /// wrapper agents, which don't take a `reasoning_effort`-style flag.
-    static let autoReasoningBackends: Set<BackendID> = [.grok, .opencode, .hermes, .cursorAgent]
+    static let autoReasoningBackends: Set<BackendID> = [
+        .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp,
+    ]
 
     /// The effort levels `sku` actually supports. The ACP wrapper agents expose only their single
     /// "Auto" reasoning (`autoEfforts`); Codex models top out at "xhigh" (confirmed from `codex
@@ -75,7 +79,7 @@ enum ModelCatalog {
     /// expose a `reasoning_effort`-style thinking level), Claude "Effort".
     static func effortNoun(for sku: String) -> String {
         switch BackendID.forModel(sku) {
-        case .codex, .grok, .opencode, .hermes, .cursorAgent: return "Reasoning"
+        case .codex, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp: return "Reasoning"
         default: return "Effort"
         }
     }
@@ -112,8 +116,10 @@ enum ModelCatalog {
             case .codex, .codexExec: return modelBackend == .codex
             case .grok: return modelBackend == .grok
             case .opencode: return modelBackend == .opencode
+            case .openclaw: return modelBackend == .openclaw
             case .hermes: return modelBackend == .hermes
             case .cursorAgent: return modelBackend == .cursorAgent
+            case .acp: return modelBackend == .acp
             }
         }
     }
@@ -183,8 +189,10 @@ enum ModelCatalog {
         case "gpt-5.4-mini": return "GPT-5.4 Mini"
         case "grok-build": return "Grok Build"
         case "opencode": return "OpenCode"
+        case "openclaw": return "OpenClaw"
         case "hermes": return "Hermes"
         case "cursor-agent": return "Cursor Agent"
+        case "acp-agent": return "Custom ACP"
         default: return prettify(sku)
         }
     }
@@ -225,8 +233,10 @@ enum ModelCatalog {
         (.codex, "gpt-5.5", "medium"),
         (.grok, "grok-build", "auto"),
         (.opencode, "opencode", "auto"),
+        (.openclaw, "openclaw", "auto"),
         (.hermes, "hermes", "auto"),
         (.cursorAgent, "cursor-agent", "auto"),
+        (.acp, "acp-agent", "auto"),
     ]
 
     /// A comparable model on the *other* provider, for status-driven failover: each SKU pairs
@@ -258,7 +268,8 @@ enum ModelCatalog {
         if sku.hasPrefix("grok") { return 256_000 }  // grok-build window (inferred)
         // ACP wrapper agents are model-agnostic; use a conservative default window for the
         // composer's usage indicator until a live capture pins each one.
-        if sku.hasPrefix("opencode") || sku.hasPrefix("hermes") || sku.hasPrefix("cursor") {
+        if sku.hasPrefix("opencode") || sku.hasPrefix("openclaw") || sku.hasPrefix("hermes")
+            || sku.hasPrefix("cursor") || sku == "acp-agent" {
             return 200_000
         }
         return 200_000

@@ -200,6 +200,9 @@ public actor SessionController {
     private var isSandboxed: Bool {
         guard ContainerServiceSettings.serviceEnabled else { return false }
         guard let sandbox = project?.effectiveSandbox, sandbox.enabled else { return false }
+        if let agent = ACPAgent.forBackend(session.backend), !agent.supportsContainerizedRuns {
+            return false
+        }
         return true
     }
 
@@ -381,11 +384,17 @@ public actor SessionController {
             only on your own disposable VM, so they need NO approval. IMPORTANT — VMs are a scarce, \
             hard-capped resource: at most \(maxConcurrentVMs) can run concurrently across ALL agents, \
             so a VM you leave running idle blocks other agents (and your own later work) from booting \
-            one, and a fresh boot fails outright once the cap is hit. So the moment you're done with \
-            the Mac for this stretch of work, free the slot yourself: `suspend` it if you'll likely \
-            need it again soon (fast thaw, keeps state) or `stop` it if you're done for a while (frees \
-            RAM; a later command reboots it). Don't hold a VM you're not actively using. It's also \
-            torn down for you at session end, and `restart`/`kill` reset a wedged VM mid-session.
+            one, and a fresh boot fails outright once the cap is hit. NEVER leave a VM running that \
+            you are not actively using — `suspend` it the moment it goes idle, even if that is in \
+            the middle of the very turn you booted it in. Do not hold it "just in case" while you \
+            read files, think, edit code, or run container work: those steps don't touch the Mac, so \
+            free the slot before them and resume after. Suspend is the default: it freezes the VM in \
+            RAM, keeps all its state, and thaws in seconds. When you need the Mac again, `resume` it \
+            (or just issue any VM command, which auto-resumes) and pick up where you left off. Reach \
+            for `stop` only when you're done with the Mac for a long while and want its RAM back; a \
+            later command reboots it, losing in-VM state. Suspending between uses costs you almost \
+            nothing and is what keeps a slot free for other agents. The VM is also torn down for you \
+            at session end, and `restart`/`kill` reset a wedged VM mid-session.
             """ : ""
         // Agent-created containers: the lightest isolation, cheaper than any VM. Introduced before the
         // Linux-VM block so the ladder reads container → Linux VM → macOS VM.
@@ -425,10 +434,13 @@ public actor SessionController {
             You can manage that Linux VM's lifecycle with `linux_vm_control` — the sibling of \
             `mac_vm_control`, same ops (`status`, `stop`, `suspend`, `resume`, `restart`, `kill`) \
             acting on your own disposable Linux VM, no approval needed. The same scarcity rule \
-            applies: at most \(maxConcurrentVMs) VMs run concurrently across all agents, so `suspend` \
-            it (if you'll need it again soon) or `stop` it (if you're done for a while) the moment \
-            you finish with it — don't leave it running idle and blocking other agents. It's torn \
-            down for you at session end; `restart`/`kill` reset it mid-session.
+            applies: at most \(maxConcurrentVMs) VMs run concurrently across all agents, so NEVER \
+            leave one running that you aren't actively using. `suspend` it the moment it goes idle — \
+            even mid-turn, between two steps of the same task, while you read files or run container \
+            work — rather than holding it "just in case". That's the default: it keeps state and \
+            thaws in seconds. Then `resume` it (or just issue any VM command, which auto-resumes) \
+            when you come back. Reach for `stop` only when you're done for a long while and want the \
+            RAM back. It's torn down for you at session end; `restart`/`kill` reset it mid-session.
             """ : ""
         // The escalation ladder — a short policy that ties the rungs together, naming only the tools
         // actually exposed this run so it never points the agent at an unavailable tool.
@@ -553,6 +565,9 @@ public actor SessionController {
         // with it off, sessions run on the host regardless of the project's sandbox state.
         guard ContainerServiceSettings.serviceEnabled else { return nil }
         guard let project, let sandbox = project.effectiveSandbox, sandbox.enabled else { return nil }
+        if let agent = ACPAgent.forBackend(session.backend), !agent.supportsContainerizedRuns {
+            return nil
+        }
 
         let canon = GitWorktreeManager.canonical
         let shared = project.usesSharedControlContainer
@@ -580,34 +595,42 @@ public actor SessionController {
         // escape hatch forwards a static `OPENAI_API_KEY` (below) and deliberately keeps that shared
         // token OUT of the container so host and container can't revoke each other's rotation.
         let codexAPIKey: String? = Self.codexControlUsesAPIKey ? CodexControlAPIKeyStore.load() : nil
+        let external = ExternalAgentIntegrationSettings.enabledIntegrations(for: session.model)
         switch session.backend {
         case .claudeCode:
-            if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost) }
+            if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost, external: external) }
             Self.exportLoginCredentials(into: writableHost)
             Self.ensureClaudeConfigFile(into: writableHost)
         case .codex, .codexExec:
             let containerAuth = (writableHost as NSString).appendingPathComponent(".codex/auth.json")
+            var skipped: Set<String> = ["sessions", "log", "logs"]
+            if external.contains(.skills) == false { skipped.insert("skills") }
+            if external.contains(.plugins) == false { skipped.insert("plugins") }
             if codexAPIKey != nil {
                 // API-key auth: seed the rest of `~/.codex` (config, skills…) but never the OAuth
                 // login, and drop any `auth.json` a prior OAuth turn left behind — else `codex` would
                 // prefer the (rotating, revocable) ChatGPT token over the static key.
-                Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs", "auth.json"], into: writableHost)
+                skipped.insert("auth.json")
+                Self.seedAgentHome(hostDir: ".codex", skipping: skipped, into: writableHost)
                 try? FileManager.default.removeItem(atPath: containerAuth)
             } else {
-                Self.seedAgentHome(hostDir: ".codex", skipping: ["sessions", "log", "logs"], into: writableHost)
+                Self.seedAgentHome(hostDir: ".codex", skipping: skipped, into: writableHost)
                 // Push the freshest host login into the container before it runs — the host may have
                 // rotated the refresh token since this session was first seeded; the post-turn
                 // `syncCodexLoginBack()` writes any in-container rotation back. (LOGIN SYNC.)
                 let hostAuth = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
                 CodexAuthFile.copyIfNewer(from: hostAuth, to: containerAuth)
             }
-        case .grok, .opencode, .hermes, .cursorAgent:
+        case .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp:
             // ACP wrapper agents store auth as plain files under `$HOME` (like Codex/Grok). Seed
             // each of the agent's known home dirs so a sandboxed run authenticates as the user.
             // Host-only in v1, so this path is exercised only if containers are enabled for them.
             if let agent = ACPAgent.forBackend(session.backend) {
                 for dir in agent.containerHomeDirs {
-                    Self.seedAgentHome(hostDir: dir, skipping: [], into: writableHost)
+                    var skipped: Set<String> = []
+                    if external.contains(.skills) == false { skipped.insert("skills") }
+                    if external.contains(.plugins) == false { skipped.insert("plugins") }
+                    Self.seedAgentHome(hostDir: dir, skipping: skipped, into: writableHost)
                 }
             }
         }
@@ -834,11 +857,15 @@ public actor SessionController {
     /// (later turns skip it, preserving the container's accumulated session state). The
     /// per-session subdirs (`projects/`, `todos/`, `statsig/`) are skipped to keep the copy
     /// small and avoid leaking other projects' transcripts into the sandbox.
-    private static func seedClaudeHomeTemplate(into claudeHome: String) {
+    private static func seedClaudeHomeTemplate(
+        into claudeHome: String, external: Set<ExternalAgentIntegration>
+    ) {
         let fm = FileManager.default
         let source = (NSHomeDirectory() as NSString).appendingPathComponent(".claude")
         guard let entries = try? fm.contentsOfDirectory(atPath: source) else { return }
-        let skip: Set<String> = ["projects", "todos", "statsig", "shell-snapshots", ".credentials.json"]
+        var skip: Set<String> = ["projects", "todos", "statsig", "shell-snapshots", ".credentials.json"]
+        if external.contains(.skills) == false { skip.insert("skills") }
+        if external.contains(.plugins) == false { skip.insert("plugins") }
         for entry in entries where !skip.contains(entry) {
             let from = (source as NSString).appendingPathComponent(entry)
             let to = (claudeHome as NSString).appendingPathComponent(entry)

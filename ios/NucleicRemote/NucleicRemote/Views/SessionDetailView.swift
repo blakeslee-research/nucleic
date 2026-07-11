@@ -11,6 +11,11 @@ struct SessionDetailView: View {
     // matching NUCLEIC_TAB / NUCLEIC_DEMO_SESSION.
     @State private var showDiff = ProcessInfo.processInfo.environment["NUCLEIC_DETAIL_TAB"] == "1"
     @State private var draft = ""
+    // Files/images staged for the next follow-up (see `ComposerAttachments`); shipped as bytes and
+    // materialized into the session's working tree host-side. `attachmentsOverflowed` flags a pick
+    // refused for exceeding the per-message size cap.
+    @State private var attachments: [StagedAttachment] = []
+    @State private var attachmentsOverflowed = false
     @State private var showRename = false
     @State private var renameDraft = ""
     @State private var showIntegrate = false
@@ -25,6 +30,11 @@ struct SessionDetailView: View {
     // itself to the screen: a long host command or a long list of options must never grow the card
     // past the screen edge and push its Allow/Deny (or Submit) buttons out of reach.
     @State private var availableHeight: CGFloat = 0
+    // This mount's claim on the store's open-session state (`RemoteStore.openGeneration`). Two
+    // details for the same session can be mounted at once (a Live Activity deep link onto the
+    // already-open chat); the token lets `closeOpen` ignore the covered copy's teardown instead
+    // of wiping the transcript the visible copy is showing.
+    @State private var openToken = 0
 
     private var summary: WireSessionSummary? {
         store.sessions.first { $0.sessionID == sessionID }
@@ -78,10 +88,11 @@ struct SessionDetailView: View {
                     Button("Discard", role: .destructive) { store.discard(sessionID) }
                     Button("Cancel", role: .cancel) {}
                 }
-                .onAppear { store.open(sessionID) }
-                // Pass our own id so an iPad split-view A→B switch (which may mount B before A
-                // disappears) unsubscribes A without tearing down B's just-opened state.
-                .onDisappear { store.closeOpen(sessionID) }
+                .onAppear { openToken = store.open(sessionID) }
+                // Pass our own id + token so an iPad split-view A→B switch (which may mount B
+                // before A disappears) unsubscribes A without tearing down B's just-opened state —
+                // and so a covered duplicate of the *same* session tears down nothing at all.
+                .onDisappear { store.closeOpen(sessionID, token: openToken) }
                 .background { interruptShortcut }
                 // Publish the parent-determined height to the cards. `initial: true` seeds it on the
                 // first layout; it refreshes if the container resizes (rotation, keyboard, iPad split
@@ -398,7 +409,24 @@ struct SessionDetailView: View {
                         }
                         if store.canControl, let summary { controlRow(summary) }
                         if canCompose {
+                            // Staged attachments ride above the field, matching the queued-message
+                            // chips and the Mac composer.
+                            if !attachments.isEmpty {
+                                StagedAttachmentBar(attachments: $attachments)
+                            }
+                            if attachmentsOverflowed {
+                                Text("Some files were too large to attach.")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                             HStack(alignment: .bottom, spacing: 8) {
+                                // Attach photos/files to the next turn (control scope only — a
+                                // view-only device can't send).
+                                if store.canControl {
+                                    AttachMenuButton(
+                                        attachments: $attachments, overflowed: $attachmentsOverflowed)
+                                        .disabled(!store.connectivity.isLive)
+                                }
                                 // No keyboard-accessory Done button here (it floats awkwardly
                                 // over the glass bar on iOS 26) — a drag on the transcript
                                 // dismisses the keyboard instead (`scrollDismissesKeyboard`).
@@ -420,14 +448,18 @@ struct SessionDetailView: View {
                                     .accessibilityLabel("Stop")
                                 }
                                 Button {
-                                    store.sendInput(draft, to: sessionID)
+                                    store.sendInput(draft, attachments: attachments.wireAttachments,
+                                                    to: sessionID)
                                     draft = ""
+                                    attachments = []
+                                    attachmentsOverflowed = false
                                     scrollToBottomRequest += 1
                                 } label: {
-                                    Image(systemName: running ? "clock.arrow.circlepath" : "arrow.up.circle.fill")
+                                    Image(systemName: "arrow.up.circle.fill")
                                         .font(.title2)
                                 }
-                                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || !store.connectivity.isLive)
+                                // An attachment-only follow-up (files, no typed text) is sendable.
+                                .disabled((draft.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty) || !store.connectivity.isLive)
                                 // Hardware-keyboard send (Magic Keyboard on iPad), mirroring the
                                 // Mac — plain Return stays newline in the multiline field.
                                 .keyboardShortcut(.return, modifiers: .command)

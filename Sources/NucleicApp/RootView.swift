@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import NucleicCore
 
 /// Sidebar (projects → sessions) + detail, the macOS information architecture
@@ -6,6 +7,10 @@ import NucleicCore
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var showingAddProject = false
+    /// Whether the open chat's VM is up, sampled by `watchAutoVMMonitor`. Cached so the cheap triggers
+    /// that also gate the Picture-in-Picture monitor — Nucleic activating, the docked monitor being
+    /// closed — can re-decide immediately instead of waiting out the loop's 2-second tick.
+    @State private var openSessionHasVM = false
     /// Which of the three things the sidebar's top region shows — recent chats (default),
     /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
     @State private var sidebarMode: SidebarMode = .recents
@@ -97,23 +102,16 @@ struct RootView: View {
                         .onChange(of: proxy.size.width) { _, new in sidebarWidth = new }
                 }
             }
-            // Back the column with Safari's sidebar material (see `SidebarGlassBackground`).
-            // NavigationSplitView's built-in Liquid Glass pane mirrors the *detail pane's*
-            // content behind the sidebar, so the BuildBanner's saturated stripe refracted a
-            // smeared tint across the sidebar's top. This explicit backdrop sits between that
-            // mirror layer and the sidebar content: it blurs only what's behind the window
-            // (the desktop — the window is non-opaque, see `WindowTranslucencyConfigurator`),
-            // never in-window content, which is exactly how Safari's sidebar stays neutral
-            // beside vividly-colored page content. Extends through the safe area so the
-            // title-bar region above the list is shielded too.
+            // Back the column with Safari's sidebar material (see `WindowGlassBackground`).
+            // Extends through the safe area so the title-bar region above the list is
+            // shielded too.
             //
-
             // The raw material read as a detached slab of desktop blur, so a wash of the
             // theme's sidebar color layers over it, densifying the glass a step to match
             // the weight of the rest of the chrome.
             .background {
                 ZStack {
-                    SidebarGlassBackground()
+                    WindowGlassBackground()
                     AppTheme.sidebar.opacity(0.55)
                 }
                 .ignoresSafeArea()
@@ -189,7 +187,7 @@ struct RootView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(AppTheme.background)
+            .background(DetailSurface())
             // Transient error bubble (e.g. "Autoship failed: …"). Scoped to the detail
             // pane so it centers over the chat interface, not the full window width.
             .overlay(alignment: .bottom) {
@@ -241,6 +239,16 @@ struct RootView: View {
         // VM Monitor in the right column while the open chat has a VM up and retracts it when the open
         // chat has none — following both VM boots/shutdowns and the user switching chats.
         .task { await watchAutoVMMonitor() }
+        // The PiP yields to a foreground docked monitor, so re-decide the moment either half of that
+        // changes rather than up to two seconds later: Nucleic coming forward should retract the PiP
+        // instantly, and sending it to the back should float it right away.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            syncPictureInPictureMonitor()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            syncPictureInPictureMonitor()
+        }
+        .onChange(of: panels.hasVMMonitor) { syncPictureInPictureMonitor() }
         .toolbarBackground(.visible, for: .windowToolbar)
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
@@ -551,24 +559,46 @@ struct RootView: View {
     /// hosts.
     private func watchAutoVMMonitor() async {
         guard store.macVMSupported else { return }
+        var lastSessionID: SessionID?
         while !Task.isCancelled {
+            // Switching chats retires the previous chat's "I closed this" — the new chat gets the
+            // monitor its own VM is due.
+            if store.openSessionID != lastSessionID {
+                lastSessionID = store.openSessionID
+                panels.resetVMMonitorDismissal()
+            }
             let hasVM = await openSessionHasRunningVM()
-            // The docked, in-column monitor (off by default).
+            openSessionHasVM = hasVM
+            // The docked, in-column monitor (off by default). `autoRevealVMMonitor` respects a monitor
+            // the user closed by hand, so the close button isn't fighting this loop.
             if MacVMSettings.autoOpenVMMonitors, hasVM {
                 panels.autoRevealVMMonitor()
             } else {
                 panels.autoCloseVMMonitor()
             }
-            // The floating Picture-in-Picture monitor (on by default) — same follow-the-chat rule, but
-            // hovering above every other window instead of docking. Read-only, so it never captures the
-            // host's mouse or keyboard.
-            if MacVMSettings.pictureInPictureVMMonitors, hasVM, let session = store.openSession {
-                VMMonitorPiPController.shared.show(session: session, store: store)
-            } else {
-                VMMonitorPiPController.shared.hide()
-            }
+            syncPictureInPictureMonitor()
             try? await Task.sleep(for: .seconds(2))
         }
+    }
+
+    /// Show or retract the floating Picture-in-Picture monitor (on by default) — the same
+    /// follow-the-chat rule as the docked monitor, but hovering above every other window instead of
+    /// docking. Read-only, so it never captures the host's mouse or keyboard.
+    ///
+    /// It yields to the docked monitor: while a VM Monitor panel is placed *and* Nucleic is the active
+    /// app, the user is already looking at that guest in the main window, so a floating copy of the same
+    /// screen is only clutter. Send Nucleic to the back (or close the panel) and the PiP takes over —
+    /// which is the case it exists for. The docked panel stops capturing while the PiP is up, so exactly
+    /// one of the two ever polls the guest.
+    private func syncPictureInPictureMonitor() {
+        let dockedMonitorInForeground = panels.hasVMMonitor && NSApp.isActive
+        guard MacVMSettings.pictureInPictureVMMonitors, openSessionHasVM, !dockedMonitorInForeground,
+              let session = store.openSession
+        else {
+            VMMonitorPiPController.shared.hide()
+            return
+        }
+        VMMonitorPiPController.shared.show(session: session, store: store)
     }
 
     /// Whether the currently open chat has a macOS or Linux VM running right now — the gate for the
@@ -1316,31 +1346,11 @@ extension SessionStatus {
     }
 }
 
-/// The sidebar's explicit backdrop — the same glass Safari uses for its sidebar and top
-/// bar: the system `.sidebar` material with *behind-window* blending, which samples only
-/// what's behind the window (the desktop). The split view's own Liquid Glass sidebar pane
-/// samples in-window content too — it mirrors and blurs the detail pane's leading edge
-/// under the column — so the BuildBanner's bright channel stripe smeared a distorted tint
-/// across the sidebar (canary yellow at the top of a canary build). Layered as the column's
-/// background, this material draws over that mirror layer and replaces it with the neutral
-/// desktop blur, while staying visually identical to the built-in sidebar glass everywhere
-/// the detail content is calm.
-private struct SidebarGlassBackground: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .sidebar
-        view.blendingMode = .behindWindow
-        view.state = .followsWindowActiveState
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
-}
-
-/// Clears the host window's opaque backing so the sidebar's behind-window glass material
-/// blurs the desktop instead of the window's own content. The detail pane keeps its own
-/// opaque `AppTheme.background` fill, so only the material-backed sidebar region turns
-/// translucent — matching the Settings window, which is non-opaque for the same reason.
+/// Clears the host window's opaque backing so the behind-window glass materials blur the
+/// desktop instead of the window's own content. The sidebar is always material-backed; the
+/// detail pane joins it only in Ultra-glassy mode (see `DetailSurface`), and otherwise keeps
+/// an opaque `AppTheme.background` fill of its own. Matches the Settings window, which is
+/// non-opaque for the same reason.
 private struct WindowTranslucencyConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { NSView() }
 

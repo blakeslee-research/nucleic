@@ -1,10 +1,15 @@
 import Foundation
+
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 
 /// A device's long-term identity (SYNC_PROTOCOL §4.1): an X25519 static keypair (the Noise
 /// `s`) plus an Ed25519 signing key. On-device these live in the Secure Enclave / Keychain;
 /// this type is the in-memory handle and a raw-bytes codec for that storage.
-public struct DeviceIdentity: Sendable {
+public struct DeviceIdentity {
     public let staticKey: Curve25519.KeyAgreement.PrivateKey
     public let signingKey: Curve25519.Signing.PrivateKey
 
@@ -58,6 +63,15 @@ public struct DeviceIdentity: Sendable {
         return pk.isValidSignature(signature, for: data)
     }
 }
+
+#if canImport(CryptoKit)
+extension DeviceIdentity: Sendable {}
+#else
+// swift-crypto's Curve25519 private keys aren't (yet) marked Sendable the way CryptoKit's are.
+// They are immutable value wrappers over raw key bytes on both backends, so vouching here is
+// sound — drop the @unchecked side if swift-crypto adds the conformance upstream.
+extension DeviceIdentity: @unchecked Sendable {}
+#endif
 
 public enum SecureChannelError: Error, Equatable {
     case badIdentityBlob

@@ -156,7 +156,7 @@ struct BuildRunConsoleView: View {
                 }
                 .padding(12)
             }
-            .background(AppTheme.background)
+            .background(DetailSurface(layer: .inner))
             .onChange(of: runner.lines.count) {
                 withAnimation(.linear(duration: 0.1)) { proxy.scrollTo(consoleBottomID, anchor: .bottom) }
             }

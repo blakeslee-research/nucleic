@@ -8,9 +8,11 @@ import {
   approvalPayload,
   clearPayload,
   liveActivityPayload,
+  reconnectPayload,
   sendApns,
   sendApnsAdopt,
   sendApnsClear,
+  sendApnsReconnect,
   sendLiveActivityApns,
   type ApnsConfig,
 } from "../src/apns.ts";
@@ -270,6 +272,36 @@ test("sendApnsAdopt posts a background push at priority 5 with no collapse-id", 
   const r = await sendApnsAdopt(cfg, "devtoken", adoptLiveActivityPayload(), T0, fakeFetch);
   assert.equal(r.status, 200);
   // Rides the bare device topic (not the .push-type.liveactivity one) — it wakes the app, not the activity.
+  assert.equal(captured!.headers["apns-topic"], "xyz.blakeslee.nucleic.remote");
+  assert.equal(captured!.headers["apns-push-type"], "background");
+  assert.equal(captured!.headers["apns-priority"], "5");
+  // Must NOT share the approval tickle's collapse-id, or it would evict/coalesce with it.
+  assert.equal(captured!.headers["apns-collapse-id"], undefined);
+});
+
+test("reconnectPayload is a content-free silent wake with a reconnect marker", () => {
+  const p = reconnectPayload() as { aps: Record<string, unknown>; reconnect?: unknown };
+  assert.equal(p.aps["content-available"], 1);
+  assert.equal(p.aps.alert, undefined);
+  assert.equal(p.aps.sound, undefined);
+  assert.equal(p.reconnect, 1);
+  assert.equal(/transcript|diff|prompt|secret/.test(JSON.stringify(p)), false);
+});
+
+test("sendApnsReconnect posts a background push at priority 5 with no collapse-id", async () => {
+  const { pem } = await freshKey();
+  const cfg: ApnsConfig = {
+    keyP8: pem, keyId: "ABCDE12345", teamId: "L7UDTQ6F5W", topic: "xyz.blakeslee.nucleic.remote", env: "production",
+  };
+  let captured: { url: string; headers: Record<string, string> } | null = null;
+  const fakeFetch = (async (url: string, init: { headers: Record<string, string> }) => {
+    captured = { url, headers: init.headers };
+    return new Response(null, { status: 200, headers: { "apns-id": "rec" } });
+  }) as unknown as typeof fetch;
+
+  const r = await sendApnsReconnect(cfg, "devtoken", reconnectPayload(), T0, fakeFetch);
+  assert.equal(r.status, 200);
+  // Rides the bare device topic — it wakes the app so it can re-dial, not any activity.
   assert.equal(captured!.headers["apns-topic"], "xyz.blakeslee.nucleic.remote");
   assert.equal(captured!.headers["apns-push-type"], "background");
   assert.equal(captured!.headers["apns-priority"], "5");

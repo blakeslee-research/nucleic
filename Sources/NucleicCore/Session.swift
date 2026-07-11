@@ -92,8 +92,8 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var diffStat: DiffStat?
     public var ahead: Int?
     public var behind: Int?
-    /// Auto-approval mode: run with Claude's `--permission-mode auto` (its classifier
-    /// auto-approves safe actions; destructive ones still route to our approval UI).
+    /// Auto-approval mode: use the selected backend's native classifier when available
+    /// (Claude permission auto mode or Codex approval auto-review).
     public var auto: Bool
     /// Autoship mode: when the agent finishes its work (turn classified `.completed`),
     /// the session's branch is squash-merged into the project's default branch via the

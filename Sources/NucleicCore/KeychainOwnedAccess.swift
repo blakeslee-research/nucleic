@@ -1,3 +1,6 @@
+// Darwin-only by nature: the whole point of this type is the data-protection Keychain. On
+// Linux the callers branch to the 0600-file `LinuxSecretStore` (LinuxSupport.swift) instead.
+#if canImport(Security)
 import Foundation
 import Security
 
@@ -171,3 +174,4 @@ enum KeychainOwnedAccess {
         return access
     }
 }
+#endif

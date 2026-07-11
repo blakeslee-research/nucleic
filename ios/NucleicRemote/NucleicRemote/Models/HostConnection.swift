@@ -113,6 +113,9 @@ final class HostConnection {
         var macPairRequested: (WireMacPairRequest) -> Void = { _ in }
         /// The forwarded Mac-pair (by deviceID) was answered/withdrawn — dismiss the prompt.
         var macPairResolved: (String) -> Void = { _ in }
+        /// The outcome of a `createProject` this phone sent (CLOUD_RUNTIME §4.3), correlated by
+        /// requestID — settle the Add Project sheet (the project row rides the dashboard push).
+        var projectCreated: (WireProjectCreated) -> Void = { _ in }
     }
     private let callbacks: Callbacks
 
@@ -640,6 +643,10 @@ final class HostConnection {
         case .macPairResolved(let deviceID, _):
             // Answered on this Mac or another device (or timed out) — dismiss the prompt.
             callbacks.macPairResolved(deviceID)
+        case .projectCreated(let outcome):
+            // The host settled a createProject we sent — hand it up so the Add Project sheet
+            // resolves (success or failure). Correlation by requestID happens in RemoteStore.
+            callbacks.projectCreated(outcome)
         case .intelligenceRequest, .credentialNeeded, .credentialUpdate:
             // Antimatter runner verbs (docs/ANTIMATTER_RUNNER.md §5–6): a runner host delegating
             // intelligence work or asking for / mirroring sealed credentials. Inert here until the

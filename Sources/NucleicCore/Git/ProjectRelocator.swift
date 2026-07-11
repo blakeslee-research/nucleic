@@ -69,6 +69,11 @@ public struct ProjectRelocator: Sendable {
     ///   bug: a stale/orphan stub used to spin the loop to its full ceiling doing nothing.
     /// - Still honors a hard `ceilingSeconds` cap and bails at once on cancel.
     private func downloadPlaceholders(at root: String, progress: (@Sendable (Double) -> Void)? = nil) async {
+        #if !canImport(Darwin)
+        // iCloud doesn't exist off-Darwin: nothing under a Linux runner can be a ubiquitous
+        // placeholder, and corelibs-foundation has none of the ubiquitous-item API.
+        return
+        #else
         let fm = FileManager.default
         let tick = 0.5
         let ceilingSeconds = 60.0
@@ -127,6 +132,7 @@ public struct ProjectRelocator: Sendable {
         let leftover = Self.placeholderRealURLs(under: root).count
         log?.line("iCloud download: hit \(Int(ceilingSeconds))s ceiling with \(leftover) still pending — proceeding")
         progress?(max(0, lastReported))
+        #endif
     }
 
     /// Why placeholders are still pending, read from iCloud's per-item download state: how many it
@@ -143,6 +149,10 @@ public struct ProjectRelocator: Sendable {
 
     static func classifyPending(_ urls: [URL]) -> PendingStatus {
         var s = PendingStatus()
+        #if !canImport(Darwin)
+        s.idle = urls.count  // no iCloud off-Darwin — nothing is ever downloading
+        return s
+        #else
         let keys: Set<URLResourceKey> = [.ubiquitousItemDownloadingStatusKey, .ubiquitousItemDownloadingErrorKey]
         for url in urls {
             let values = try? url.resourceValues(forKeys: keys)
@@ -158,6 +168,7 @@ public struct ProjectRelocator: Sendable {
             }
         }
         return s
+        #endif
     }
 
     /// One tick of the placeholder-download decision, factored out *pure* so its two invariants are
@@ -252,6 +263,10 @@ public struct ProjectRelocator: Sendable {
     /// instead of wedged) and fires `beat` periodically (refreshing the caller's liveness
     /// timestamp so the UI doesn't flag a busy scan as stalled).
     private func resolveConflicts(at root: String, beat: (@Sendable () -> Void)? = nil) async {
+        #if !canImport(Darwin)
+        // iCloud file-version conflicts can't exist off-Darwin (no NSFileVersion, no iCloud).
+        return
+        #else
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: URL(fileURLWithPath: root), includingPropertiesForKeys: nil) else { return }
@@ -275,6 +290,7 @@ public struct ProjectRelocator: Sendable {
             resolved += 1
         }
         log?.line("iCloud conflicts: done — \(checked) files checked, \(resolved) resolved")
+        #endif
     }
 
     // MARK: - Copy / repair / verify / delete

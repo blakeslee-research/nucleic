@@ -1,5 +1,55 @@
 import Foundation
 
+/// User-configured provider resources that may be made available to an agent. The settings are
+/// model-scoped rather than backend-scoped: two models served by the same CLI can deliberately have
+/// different tool surfaces. Skills default to all models to preserve historical agent-home seeding;
+/// external MCP servers and plugins remain opt-in because Claude has historically
+/// launched with strict MCP configuration.
+public enum ExternalAgentIntegration: String, CaseIterable, Sendable, Codable, Hashable {
+    case mcp
+    case skills
+    case plugins
+
+    public var defaultsKey: String { "nucleic.agents.external.\(rawValue).models" }
+    public var defaultModelSelection: String { self == .skills ? "*" : "" }
+}
+
+/// App-wide, model-scoped external-agent integration policy. Values are stored as either `*` (all
+/// models) or a JSON array of model SKUs. Keeping the parser in Core makes launch decisions and the
+/// Settings UI share one tolerant representation.
+public enum ExternalAgentIntegrationSettings {
+    public static func models(from raw: String) -> Set<String> {
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines) == "*" { return ["*"] }
+        guard let data = raw.data(using: .utf8),
+            let values = try? JSONDecoder().decode([String].self, from: data)
+        else { return [] }
+        return Set(values.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+    }
+
+    public static func encodedModels(_ models: Set<String>) -> String {
+        if models.contains("*") { return "*" }
+        return (try? String(data: JSONEncoder().encode(models.sorted()), encoding: .utf8)) ?? "[]"
+    }
+
+    public static func allows(
+        _ integration: ExternalAgentIntegration,
+        model: String?,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        guard let model, !model.isEmpty else { return false }
+        let raw = defaults.string(forKey: integration.defaultsKey)
+            ?? integration.defaultModelSelection
+        let selected = models(from: raw)
+        return selected.contains("*") || selected.contains(model)
+    }
+
+    public static func enabledIntegrations(
+        for model: String?, defaults: UserDefaults = .standard
+    ) -> Set<ExternalAgentIntegration> {
+        Set(ExternalAgentIntegration.allCases.filter { allows($0, model: model, defaults: defaults) })
+    }
+}
+
 // MARK: - Project domain model (RUNTIME §4, PLAN "Core domain model")
 // ProjectID moved to NucleicProtocol/CoreIdentifiers.swift (shared with the iOS client).
 
@@ -387,8 +437,19 @@ public enum ContainerServiceSettings {
     }
 
     /// Whether the container service is enabled app-wide.
+    ///
+    /// Always false on Linux: the Apple-containerization service exists only on macOS, and on a
+    /// runner the surrounding container IS the sandbox (docs/ANTIMATTER_RUNNER.md §4 tier 0) —
+    /// sessions run in place (`RunSpec.container == nil`) and tier-1 isolation arrives through
+    /// the RunnerPool acquire seam, not this switch. Without this gate, a controlled project
+    /// (the runner's default project shape) would pin the service on via
+    /// `reconcileContainerService` and every dispatch would die in the `ContainerManager` stub.
     public static var serviceEnabled: Bool {
-        defaults.bool(forKey: serviceEnabledKey)
+        #if os(Linux)
+        return false
+        #else
+        return defaults.bool(forKey: serviceEnabledKey)
+        #endif
     }
 
     /// Set once the app has finished its first-launch bootstrap, so the one-time remnant scan
@@ -670,6 +731,11 @@ public enum MacVMSettings {
     /// working peers. Only reached when every occupied slot is a busy chat (a done chat's VM is evicted
     /// first, never queued behind). See ``MacVMEngine/ensureRunning(_:)``.
     public static let vmQueueTimeoutSecondsKey = "nucleic.macvm.queueTimeoutSeconds"
+    /// How long (seconds) a guest gets to power itself off after Nucleic asks it to, before its virtual
+    /// power is cut. Applies wherever the on-disk clone *survives* the stop and is rebooted later — the
+    /// idle timer, the agent's explicit `stop`, a `restart`, and eviction under the concurrent-VM
+    /// ceiling. See ``MacVMEngine/shutdown(name:timeout:)``.
+    public static let gracefulShutdownTimeoutSecondsKey = "nucleic.macvm.gracefulShutdownTimeoutSeconds"
     /// The in-guest account Nucleic SSHes in as (baked into the base by provisioning).
     public static let sshUserKey = "nucleic.macvm.sshUser"
 
@@ -683,6 +749,11 @@ public enum MacVMSettings {
     /// ride out a peer's turn wrapping up, short enough that a full house surfaces the ceiling error
     /// rather than stalling the tool call indefinitely.
     public static let defaultVMQueueTimeoutSeconds = 180
+    /// Default shutdown grace (see ``gracefulShutdownTimeoutSecondsKey``): 20 seconds. An idle guest
+    /// unmounts and halts well inside this; overrunning it means the guest is wedged, and cutting power
+    /// is then no worse than the hard stop this replaced. Comfortably inside
+    /// ``defaultVMQueueTimeoutSeconds`` so an eviction can't stall a queued boot into its ceiling error.
+    public static let defaultGracefulShutdownTimeoutSeconds = 20
     public static let defaultSSHUser = "agent"
 
     /// Whether the macOS-VM service is enabled app-wide.
@@ -820,6 +891,9 @@ public enum MacVMSettings {
     }
     public static var vmQueueTimeoutSeconds: Int {
         resource(vmQueueTimeoutSecondsKey, default: defaultVMQueueTimeoutSeconds)
+    }
+    public static var gracefulShutdownTimeoutSeconds: Int {
+        resource(gracefulShutdownTimeoutSecondsKey, default: defaultGracefulShutdownTimeoutSeconds)
     }
 
     // MARK: - Linux guests

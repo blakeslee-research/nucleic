@@ -15,6 +15,7 @@ import { authedPool, enrollChallenge, enrollComplete, POOL_AUTH_TTL, sha256Hex }
 import { INSTANCE_TTL, mintClaims, signToken, verifyToken } from "./runnerToken.ts";
 import { RunnerPoolCore, type ContainerDriver, type PoolStateLike } from "./pool.ts";
 import { buildContainerEnv, RunnerContainer } from "./container.ts";
+import { handleWakeHook, registerRoomMapping } from "./wake.ts";
 
 export { RunnerContainer };
 
@@ -45,7 +46,7 @@ async function resolveManagedPool(env: Env, request: Request, url: URL): Promise
 }
 
 function poolStub(env: Env, poolId: string): DurableObjectStub {
-  return env.RUNNER_POOLS.get(env.RUNNER_POOLS.idFromName(poolId));
+  return env.NUCLEIC_RUNNER_POOLS.get(env.NUCLEIC_RUNNER_POOLS.idFromName(poolId));
 }
 
 async function forwardToPool(
@@ -90,6 +91,19 @@ export default {
       return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
     }
 
+    // --- Relay presence → wake hook (docs/ANTIMATTER_RUNNER.md §3, item 3e) ---
+    // The relay's Room DO calls this when a client connects to a room with no host present;
+    // the room→pool mapping below is registered by host heartbeats (wake.ts).
+    if (request.method === "POST" && pathname === "/v1/hook/wake") {
+      return handleWakeHook({
+        kv: env.NUCLEIC_RUNNER_TOKENS,
+        secret: env.RUNNER_WAKE_SECRET,
+        token: bearer(request),
+        body: await readJson(request),
+        forward: (poolId) => forwardToPool(env, poolId, "/wake", { method: "POST", auth: "pool" }),
+      });
+    }
+
     // --- Instance-token routes (containers phoning home) ---
     if (
       request.method === "POST" &&
@@ -106,11 +120,24 @@ export default {
       if (await env.NUCLEIC_RUNNER_TOKENS.get(`revoked:${verdict.claims.poolId}`)) {
         return new Response("unauthorized: revoked", { status: 401 });
       }
+      const bodyText = await request.text();
+      if (pathname === "/v1/pool/heartbeat") {
+        // A host heartbeat carries the runner's relay roomId — refresh the room→pool record
+        // the wake hook resolves. Tolerant of a missing/malformed body (older nucleicd).
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          parsed = JSON.parse(bodyText) as Record<string, unknown>;
+        } catch {
+          parsed = null;
+        }
+        await registerRoomMapping(
+          env.NUCLEIC_RUNNER_TOKENS, verdict.claims.poolId, verdict.claims.instanceId, parsed);
+      }
       const subPath = pathname.replace("/v1/pool", "");
       return forwardToPool(env, verdict.claims.poolId, subPath, {
         method: "POST",
         auth: `instance:${verdict.claims.instanceId}`,
-        body: await request.text(),
+        body: bodyText,
       });
     }
 
@@ -136,7 +163,7 @@ export default {
           return forwardToPool(env, poolId, "/stop", { method: "POST", auth: "pool" });
         case "GET /v1/pool/pairing": {
           // Provisioning proxy straight to the host container's nucleicd (one-shot there).
-          const id = env.RUNNER_CONTAINERS.get(env.RUNNER_CONTAINERS.idFromName(`${poolId}/host`));
+          const id = env.NUCLEIC_RUNNER_CONTAINERS.get(env.NUCLEIC_RUNNER_CONTAINERS.idFromName(`${poolId}/host`));
           return id.fetch("https://container/pairing");
         }
         default:
@@ -150,12 +177,12 @@ export default {
 
 // --- RunnerPool: the Workers-runtime binding over RunnerPoolCore ------------------------------
 
-/** Drives container slots through the RUNNER_CONTAINERS namespace. Env injection happens at
+/** Drives container slots through the NUCLEIC_RUNNER_CONTAINERS namespace. Env injection happens at
  * start; the control-plane URL is this Worker's public origin so containers can phone home. */
 function makeDriver(env: Env): ContainerDriver {
   return {
     async start(poolId, instanceId, extraEnv) {
-      const stub = env.RUNNER_CONTAINERS.get(env.RUNNER_CONTAINERS.idFromName(`${poolId}/${instanceId}`));
+      const stub = env.NUCLEIC_RUNNER_CONTAINERS.get(env.NUCLEIC_RUNNER_CONTAINERS.idFromName(`${poolId}/${instanceId}`));
       const containerEnv = buildContainerEnv({
         poolId,
         instanceId,
@@ -171,7 +198,7 @@ function makeDriver(env: Env): ContainerDriver {
       if (!res.ok) throw new Error(`container start failed: ${res.status}`);
     },
     async stop(poolId, instanceId) {
-      const stub = env.RUNNER_CONTAINERS.get(env.RUNNER_CONTAINERS.idFromName(`${poolId}/${instanceId}`));
+      const stub = env.NUCLEIC_RUNNER_CONTAINERS.get(env.NUCLEIC_RUNNER_CONTAINERS.idFromName(`${poolId}/${instanceId}`));
       await stub.fetch("https://container/stop", { method: "POST" });
     },
   };

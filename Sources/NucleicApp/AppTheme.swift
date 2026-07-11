@@ -86,6 +86,67 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     }
 }
 
+/// "Ultra-glassy" mode (Settings → Appearance). Off by default. When on, the detail pane
+/// stops being a flat slab and picks up the same glass the sidebar wears, so the two columns
+/// share one continuous material instead of a material meeting a painted wall.
+enum UltraGlass {
+    static let enabledKey = "nucleic.appearance.ultraGlass"
+
+    /// How densely `AppTheme.background` washes over the material. Nearly opaque on purpose:
+    /// the detail pane carries the app's prose, and a genuinely translucent backdrop drags the
+    /// desktop's contrast into every line of it. At this density the desktop reads only as a
+    /// slow shift of tone when the window moves — fluidity, not transparency.
+    static let washOpacity = 0.93
+}
+
+/// Safari's sidebar glass: the system `.sidebar` material blurring *behind-window* content only
+/// (the desktop — the host window is made non-opaque by `WindowTranslucencyConfigurator`). It
+/// deliberately never samples in-window content, the way `NavigationSplitView`'s built-in Liquid
+/// Glass pane does: that one mirrors the detail pane's leading edge under the column, which smeared
+/// the BuildBanner's saturated stripe across the sidebar's top. Layered as a background, this draws
+/// over that mirror and replaces it with a neutral desktop blur.
+struct WindowGlassBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+/// The fill behind the detail pane and behind the regions stacked inside it. Normally a flat
+/// `AppTheme.background` everywhere. In Ultra-glassy mode the pane's outermost layer becomes
+/// `WindowGlassBackground` under a near-opaque wash of that same theme color, and every inner layer
+/// drops to `.clear` so the single sheet of glass reads through all of them. The inner layers can't
+/// each paint their own wash: alpha compounds, and two or three stacked washes converge back on the
+/// opaque color this mode exists to get away from.
+struct DetailSurface: View {
+    enum Layer {
+        /// The detail pane itself — the one layer that paints glass.
+        case root
+        /// A region *within* the detail pane that would otherwise repaint the background color.
+        case inner
+    }
+
+    var layer: Layer = .root
+
+    @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
+
+    var body: some View {
+        if !ultraGlass {
+            AppTheme.background
+        } else if layer == .root {
+            WindowGlassBackground()
+                .overlay(AppTheme.background.opacity(UltraGlass.washOpacity))
+        } else {
+            Color.clear
+        }
+    }
+}
+
 /// Whether triage badges show the encouraging, opportunity-framed labels
 /// (Max Impact / High Impact / Worthwhile / Someday) or the classic severity words
 /// (Critical / High / Medium / Low). Toggled in Settings → Appearance; defaults to

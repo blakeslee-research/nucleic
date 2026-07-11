@@ -130,6 +130,14 @@ public actor CodexAppServerBackend: AgentBackend {
         return makeStream(run: run, resumeThreadID: resume.backendSessionID)
     }
 
+    /// Codex keeps the approval trigger policy (`on-request`) separate from who reviews
+    /// those requests. `auto_review` invokes Codex's native risk-review subagent; `user`
+    /// preserves Nucleic's interactive approval flow. Kept as a small pure mapping so the
+    /// wire value is covered independently of the process-backed app-server loop.
+    nonisolated static func approvalsReviewer(autoApprove: Bool) -> String {
+        autoApprove ? "auto_review" : "user"
+    }
+
     public func send(_ input: AgentInput) async throws {
         // Conversational follow-ups arrive via resume() (single-shot turn model); there is
         // no mid-stream send in v0. Non-conversational streaming would use turn/steer.
@@ -203,6 +211,9 @@ public actor CodexAppServerBackend: AgentBackend {
                 let (name, _) = try await containerManager.ensureRunning(cspec)
                 activeContainerName = name
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
+                let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+                    ? []
+                    : ["-c", "mcp_servers={}"]
                 // Extra `codex` args (before the `app-server` subcommand) that wire it to our MCP
                 // endpoint when the per-container control server is up.
                 var mcpArgs: [String] = []
@@ -254,12 +265,14 @@ public actor CodexAppServerBackend: AgentBackend {
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
-                    argv: [configuration.executable] + mcpArgs + ["app-server"],
+                    argv: [configuration.executable] + externalMCPArgs + mcpArgs + ["app-server"],
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
+                let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+                    ? [] : ["-c", "mcp_servers={}"]
                 let spec = ProcessSpec(
                     executable: configuration.executable,
-                    args: ["app-server"],
+                    args: externalMCPArgs + ["app-server"],
                     cwd: run.worktree,
                     env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new },
                     stdinMode: .pipe)
@@ -300,7 +313,13 @@ public actor CodexAppServerBackend: AgentBackend {
             //    the preferred resume path; codex loads the thread from its on-disk rollout).
             let threadResult: JSONValue
             if let resumeThreadID {
-                var resumeParams: [String: JSONValue] = ["threadId": .string(resumeThreadID)]
+                var resumeParams: [String: JSONValue] = [
+                    "threadId": .string(resumeThreadID),
+                    // Override on every resume so changing Auto in the chat header takes effect
+                    // on the very next turn (the app-server persists this for subsequent turns).
+                    "approvalsReviewer": .string(Self.approvalsReviewer(
+                        autoApprove: run.autoApprove)),
+                ]
                 if let prompt = run.appendSystemPrompt {
                     resumeParams["developerInstructions"] = .string(prompt)
                 }
@@ -309,6 +328,8 @@ public actor CodexAppServerBackend: AgentBackend {
                 var startParams: [String: JSONValue] = [
                     "cwd": .string(run.worktree),
                     "approvalPolicy": .string(configuration.approvalPolicy),
+                    "approvalsReviewer": .string(Self.approvalsReviewer(
+                        autoApprove: run.autoApprove)),
                     "sandbox": .string((run.sandbox ?? .workspaceWrite).rawValue),
                 ]
                 if let model = run.model { startParams["model"] = .string(model) }
@@ -698,6 +719,10 @@ public actor CodexAppServerBackend: AgentBackend {
                 items.append(textInput(text))
             case .context(let label, let body):
                 items.append(textInput("[\(label)]\n\(body)"))
+            case .attachment(let attachment):
+                // Defensive: attachments are materialized + folded into text before reaching a
+                // backend (`AppStore.materializeRemoteAttachments`); reference by name if one leaks.
+                items.append(textInput("[Attached file: \(attachment.filename)]"))
             }
         }
         return .array(items)

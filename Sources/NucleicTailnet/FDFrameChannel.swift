@@ -10,8 +10,23 @@ import NucleicProtocol
 ///
 /// TailscaleKit-independent on purpose — it works over any connected fd, which is also what
 /// makes it unit-testable with an ordinary socketpair.
+// The libc close(2), qualified through a free function because `FDFrameChannel.close()` shadows
+// the unqualified name inside the type. Darwin on Apple platforms, Glibc/Musl on Linux (the
+// static-linux SDK targets musl — the runner image's fully-static amd64 build).
+#if canImport(Darwin)
+import Darwin
+private func closeDescriptor(_ fd: Int32) { _ = Darwin.close(fd) }
+#elseif canImport(Musl)
+import Musl
+private func closeDescriptor(_ fd: Int32) { _ = Musl.close(fd) }
+#else
+import Glibc
+private func closeDescriptor(_ fd: Int32) { _ = Glibc.close(fd) }
+#endif
+
 public final class FDFrameChannel: FrameChannel, @unchecked Sendable {
     public let peerDescription: String
+    public let transport: SyncTransportHint? = .tailnet
     private let io: DispatchIO
     private let queue = DispatchQueue(label: "nucleic.tailnet.channel")
     private let accumulator = FrameAccumulator()
@@ -26,7 +41,7 @@ public final class FDFrameChannel: FrameChannel, @unchecked Sendable {
         stream = AsyncStream(bufferingPolicy: .unbounded) { cont = $0 }
         continuation = cont
         io = DispatchIO(type: .stream, fileDescriptor: fd, queue: queue) { _ in
-            Darwin.close(fd)
+            closeDescriptor(fd)
         }
         io.setLimit(lowWater: 1)
         receiveLoop()

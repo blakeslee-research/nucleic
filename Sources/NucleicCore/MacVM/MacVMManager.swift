@@ -53,6 +53,10 @@ public actor MacVMManager {
     private var active: [String: Int] = [:]              // in-flight turn count, by VM name
     private var idleTimeouts: [String: TimeInterval] = [:]
     private var idleTimers: [String: Task<Void, Never>] = [:]
+    /// VMs whose owning chat reached Done while the manager still had an in-flight operation. The
+    /// last matching `finished` pauses them after arming the existing idle timer. `ensureRunning`
+    /// clears the request when a follow-up starts, so live work is never frozen underneath itself.
+    private var suspendWhenIdle: Set<String> = []
 
     // Fine-grained activity, by VM name, that lets the live monitor tell *headless* work from
     // *screen-driving* work — the two `mac_vm_exec`/`mac_vm_computer` (and Linux siblings) paths.
@@ -99,12 +103,13 @@ public actor MacVMManager {
     /// opaquely. (Enforcing it here would be a TOCTOU: the check and the boot aren't atomic across actors.)
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         cancelIdleTimer(spec.name)
+        suspendWhenIdle.remove(spec.name)
         active[spec.name, default: 0] += 1
         idleTimeouts[spec.name] = spec.idleTimeout
         do {
             return try await engine.ensureRunning(spec)
         } catch {
-            finishBookkeeping(spec.name)  // roll back the activity bump so a failed boot doesn't pin busy
+            await finishBookkeeping(spec.name)  // roll back so a failed boot doesn't pin busy
             throw error
         }
     }
@@ -184,12 +189,54 @@ public actor MacVMManager {
     }
 
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
-    public func finished(name: String) { finishBookkeeping(name) }
+    public func finished(name: String) async { await finishBookkeeping(name) }
 
-    private func finishBookkeeping(_ name: String) {
+    private func finishBookkeeping(_ name: String) async {
         let remaining = max(0, (active[name] ?? 0) - 1)
         active[name] = remaining
-        if remaining == 0 { armIdleTimer(name) }
+        if remaining == 0 {
+            armIdleTimer(name)
+            if suspendWhenIdle.remove(name) != nil {
+                await suspendUnlessReactivated(name)
+            }
+        }
+    }
+
+    /// Pause any running guest(s) owned by a chat that just reached Done, while preserving the idle
+    /// timer already armed by `finished`. A follow-up transparently resumes the guest through
+    /// `ensureRunning`; if there is no follow-up, the unchanged timer still stops it at the current
+    /// TTL. If completion races the final VM operation's bookkeeping, defer the pause until that
+    /// operation calls `finished` instead of freezing work that is technically still active.
+    public func suspendIfIdle(_ session: SessionID) async {
+        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+            if (active[name] ?? 0) > 0 {
+                suspendWhenIdle.insert(name)
+                continue
+            }
+            // Don't create timers for the session's unused guest type (most chats boot only one).
+            guard await engine.isRunning(name) else { continue }
+            // The engine hop above is a suspension point; a follow-up may have started meanwhile.
+            // Defer to its eventual `finished` rather than pausing an operation in flight.
+            guard (active[name] ?? 0) == 0 else {
+                suspendWhenIdle.insert(name)
+                continue
+            }
+            // Keep an existing deadline exactly as-is. A manually-disarmed VM still gets the current
+            // configured TTL starting now, so every untouched Done chat eventually powers down.
+            if idleTimers[name] == nil { armIdleTimer(name) }
+            await suspendUnlessReactivated(name)
+        }
+    }
+
+    /// Pausing crosses into the engine actor and then into Virtualization, so this manager actor can
+    /// accept a new `ensureRunning` while the pause is in flight. If that happened, thaw the guest
+    /// again before returning. If the follow-up starts just after this check, the engine already
+    /// records the VM as paused and its own `ensureRunning` fast path performs the transparent resume.
+    private func suspendUnlessReactivated(_ name: String) async {
+        let suspended = await engine.suspend(name: name)
+        if suspended, (active[name] ?? 0) > 0 {
+            _ = await engine.resume(name: name)
+        }
     }
 
     /// Stop and remove the session's VM (and its on-disk clone). Returns the name if it could NOT be
@@ -201,6 +248,7 @@ public actor MacVMManager {
         for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
             if waitForActive { await waitUntilIdle(name) }
             cancelIdleTimer(name)
+            suspendWhenIdle.remove(name)
             active[name] = nil
             idleTimeouts[name] = nil
             let removed = await engine.remove(name: name)
@@ -214,6 +262,7 @@ public actor MacVMManager {
         let name = Self.vmName(for: session)
         guard (active[name] ?? 0) == 0 else { return }
         cancelIdleTimer(name)
+        suspendWhenIdle.remove(name)
         await engine.restart(name: name)
     }
 
@@ -225,11 +274,14 @@ public actor MacVMManager {
     // and, for stop/remove, clears the busy bookkeeping so the explicit action isn't second-guessed.
 
     /// Stop the named VM now (frees its host RAM), keeping the on-disk clone so the next exec reboots
-    /// it. Disarms the idle timer and clears the busy count — the agent explicitly took it down.
+    /// it. Disarms the idle timer and clears the busy count — the agent explicitly took it down. The
+    /// clone is rebooted later, so the guest is asked to halt itself before its power is cut.
     public func stop(name: String) async {
         cancelIdleTimer(name)
+        suspendWhenIdle.remove(name)
         active[name] = nil
-        await engine.stop(name: name)
+        await engine.shutdown(
+            name: name, timeout: TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds))
     }
 
     /// Suspend (freeze) the named VM in place: keeps its RAM but pauses CPU; ``resume(name:)`` thaws it
@@ -239,6 +291,7 @@ public actor MacVMManager {
     @discardableResult
     public func suspend(name: String) async -> Bool {
         cancelIdleTimer(name)
+        suspendWhenIdle.remove(name)
         return await engine.suspend(name: name)
     }
 
@@ -252,6 +305,7 @@ public actor MacVMManager {
     /// if the engine has no spec to re-boot it from (e.g. it was never booted this process).
     public func restart(name: String) async {
         cancelIdleTimer(name)
+        suspendWhenIdle.remove(name)
         await engine.restart(name: name)
     }
 
@@ -260,6 +314,7 @@ public actor MacVMManager {
     @discardableResult
     public func remove(name: String) async -> Bool {
         cancelIdleTimer(name)
+        suspendWhenIdle.remove(name)
         active[name] = nil
         idleTimeouts[name] = nil
         return await engine.remove(name: name)
@@ -451,7 +506,11 @@ public actor MacVMManager {
     private func stopIfIdle(_ name: String) async {
         idleTimers[name] = nil
         guard (active[name] ?? 0) == 0 else { return }
-        await engine.stop(name: name)  // keep the clone on disk — idle-restart reuses it
+        // Keep the clone on disk — idle-restart reuses it — so let the guest halt itself rather than
+        // cutting power out from under the filesystem the next boot will mount. For a Done chat the
+        // guest is suspended by now; `shutdown` thaws it to deliver the request.
+        await engine.shutdown(
+            name: name, timeout: TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds))
     }
 
     private func waitUntilIdle(_ name: String) async {

@@ -120,6 +120,22 @@ final class RemoteStore: ObservableObject {
     /// its pairing window.
     private var pairingMintHostID: String?
 
+    /// "Add a project" (Projects tab): the phone asks a connected host advertising
+    /// `canCreateProjects` to clone a git URL and register it (CLOUD_RUNTIME §4.3) — how a
+    /// fresh Antimatter runner gets its first project. The outcome arrives asynchronously as
+    /// `HostMsg.projectCreated`, correlated by the request id below; the project row itself
+    /// rides the dashboard push.
+    enum AddProjectState: Equatable {
+        case idle
+        case creating            // waiting on the host's `projectCreated` reply
+        case created(String)     // success — the new project's display name
+        case failed(String)      // the host's human-readable failure (clone error, bad URL, …)
+    }
+    @Published private(set) var addProject: AddProjectState = .idle
+    /// The in-flight request's id — replies are matched on it, so a late/stale `projectCreated`
+    /// (the user dismissed the sheet and started another) can't settle the wrong request.
+    private var createProjectRequestID: String?
+
     /// A Mac trying to join via a code this phone shared, awaiting the user's allow/deny — the Mac
     /// forwarded its pairing confirm here (`HostMsg.macPairRequested`) so it can be approved from
     /// the phone. The "add a device" sheet renders an allow/deny dialog for it.
@@ -579,6 +595,53 @@ final class RemoteStore: ObservableObject {
         }
     }
 
+    /// Handle the host's silent "reconnect" nudge (SYNC_PROTOCOL §3.2): the Mac noticed our LAN link
+    /// drop and is asking us to re-dial over a non-local transport before the connection silently
+    /// goes dark. Called from `PushAppDelegate` on a `content-available` background push, which may
+    /// relaunch the app with no scene, so this does the setup `onAppear` normally would. Re-running
+    /// `reconnect()` walks each host's LAN→tailnet→relay candidate loop — LAN just failed, so it
+    /// lands on tailnet or relay from wherever the phone now is. Holds a background-task assertion
+    /// until a host is live again or the window closes. Best-effort: iOS may deny background runtime
+    /// (budget, force-quit), in which case the reconnect simply happens on the next foreground.
+    func handleReconnectWake(completion: @escaping () -> Void) {
+        guard !demoMode, isPaired else { completion(); return }
+        // A silent wake means we're background (possibly cold-launched with no scene, where
+        // `isForeground`'s default would read stale-true); record that so the reconnect reports
+        // background and the host keeps owning the Live Activity via push-to-start (UX_IOS §5.3).
+        setForegroundState(false)
+        startNetworkingIfNeeded()
+        #if canImport(UIKit)
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        var finished = false
+        let finish = {
+            guard !finished else { return }
+            finished = true
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+            completion()
+        }
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "nucleic.sync.reconnect") {
+            finish()   // the OS reclaimed the grant before we finished — report what we have
+        }
+        #else
+        let finish = completion
+        #endif
+        pathMonitor.refresh()
+        reconnect()
+        // Poll until at least one host is live again (the dial loop found a working path), or we run
+        // out of background runtime.
+        Task { @MainActor [weak self] in
+            for _ in 0..<50 {   // ~25s at a 0.5s cadence, inside iOS's ~30s background grant
+                guard let self, !self.connections.values.contains(where: { $0.connectivity.isLive })
+                else { break }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            finish()
+        }
+    }
+
     private func seedDemo() {
         connectivity = .connected(.lan)
         hostName = "Andrew's Mac"
@@ -886,6 +949,18 @@ final class RemoteStore: ObservableObject {
             guard let self, self.pendingMacPairRequest?.deviceID == deviceID else { return }
             self.pendingMacPairRequest = nil
             self.pendingMacPairHostID = nil
+        }
+        cb.projectCreated = { [weak self] outcome in
+            guard let self else { return }
+            // Only the reply to the request in flight settles the sheet — a stale one (the user
+            // dismissed and retried, or another device's create) is dropped.
+            guard let pending = self.createProjectRequestID, outcome.requestID == pending else { return }
+            self.createProjectRequestID = nil
+            if let error = outcome.error {
+                self.addProject = .failed(error)
+            } else {
+                self.addProject = .created(outcome.name ?? "Project")
+            }
         }
         return cb
     }
@@ -1290,14 +1365,30 @@ final class RemoteStore: ObservableObject {
 
     // MARK: - Intents (UX_IOS §9)
 
-    func open(_ sessionID: SessionID) {
-        openSessionID = sessionID
+    /// Ownership token for the open-session state: `open()` bumps and returns it, and the detail
+    /// view hands its own back to `closeOpen`. Two detail views for the *same* session can be
+    /// mounted at once — a Live Activity deep link onto an already-open chat pushes a duplicate,
+    /// and a tab switch can remount the open session in another tab's stack. `closeOpen`'s
+    /// session-id guard can't tell those copies apart, so without the token the covered copy's
+    /// teardown would wipe the state the copy on screen is using (blank transcript, dead
+    /// subscription, tab bar restored over the chat bar).
+    private var openGeneration = 0
+
+    @discardableResult
+    func open(_ sessionID: SessionID) -> Int {
+        openGeneration += 1
         // Hide the compact shell's floating tab bar the instant a session view opens — from *any*
         // entry point (Sessions, Home, Projects, a notification tap), since every one funnels
         // through here. Tied to the session view opening rather than the Sessions list being
         // navigated away from, so the bar slides out even when the chat wasn't launched from that
         // list. `SessionsView` still clears it early on back-swipe for a responsive re-show.
         compactDetailPresented = true
+        markOpened(sessionID)
+        // A second mount of the already-open session (see `openGeneration`): the transcript,
+        // approvals, and wire subscription are live and already this session's — keep them,
+        // don't wipe and reload. The new mount just takes ownership via the fresh generation.
+        guard openSessionID != sessionID else { return openGeneration }
+        openSessionID = sessionID
         // Record which Mac owns this session (mesh P3) so its connection forwards the transcript and
         // the host-specific projected values follow it.
         openSessionHostID = connection(owningSession: sessionID)?.hostID
@@ -1306,8 +1397,7 @@ final class RemoteStore: ObservableObject {
         openApprovals = []
         openDiff = nil
         diffLoading = false
-        markOpened(sessionID)
-        if demoMode { seedDemoTranscript(sessionID); return }
+        if demoMode { seedDemoTranscript(sessionID); return openGeneration }
         // Seed from the on-device cache so the transcript shows instantly — including fully offline,
         // where the subscribe below is a no-op. Live events merge on top by seq (dedup).
         loadCachedTranscript(sessionID)
@@ -1319,6 +1409,7 @@ final class RemoteStore: ObservableObject {
         // Pull the full history too — the subscribe above only returns a 200-event tail, so without
         // this the transcript would start at the connection point with no events from before it.
         connection(owningSession: sessionID)?.fetchFullTranscript(sessionID)
+        return openGeneration
     }
 
     /// Bind the open session to its owning Mac once that Mac is live — the deferred half of `open()`
@@ -1400,6 +1491,49 @@ final class RemoteStore: ObservableObject {
     /// A stand-in join code for the offline demo so the QR/copy sheet renders without a Mac.
     private static let demoPairingCode = "nucleic://pair?d=demo"
 
+    // MARK: - Add a project (CLOUD_RUNTIME §4.3)
+
+    /// Hosts that can register a project right now (live + advertising `canCreateProjects`) —
+    /// the Add Project sheet's destination picker. Name-sorted for a stable picker.
+    var projectCreationHosts: [(hostID: String, name: String)] {
+        connections.values
+            .filter { $0.connectivity.isLive && $0.capabilities.canCreateProjects }
+            .map { ($0.hostID, $0.hostName) }
+            .sorted { $0.name < $1.name }
+    }
+
+    /// Whether the Add Project affordance should appear: a capable host is reachable (or demo).
+    var canCreateProject: Bool { demoMode || !projectCreationHosts.isEmpty }
+
+    /// Ask `hostID` (or the first capable host) to clone `gitURL` and register it as a project.
+    /// The outcome arrives asynchronously as `.created`/`.failed` via the host connection; the
+    /// new project row follows on the dashboard push.
+    func createProject(gitURL: String, name: String?, branch: String?, onHost hostID: String?) {
+        if demoMode {
+            addProject = .created(name?.isEmpty == false ? name! : "Project")
+            return
+        }
+        let conn = hostID.flatMap { connections[$0] }
+            ?? connections.values.first { $0.connectivity.isLive && $0.capabilities.canCreateProjects }
+        guard let conn, conn.connectivity.isLive, conn.capabilities.canCreateProjects else {
+            addProject = .failed("No connected host can add projects right now.")
+            return
+        }
+        let requestID = UUID().uuidString
+        createProjectRequestID = requestID
+        addProject = .creating
+        conn.send(.createProject(WireCreateProjectRequest(
+            gitURL: gitURL, branch: branch?.isEmpty == false ? branch : nil,
+            name: name?.isEmpty == false ? name : nil, requestID: requestID)))
+    }
+
+    /// The Add Project sheet closed — drop any in-flight correlation (a late reply is ignored)
+    /// and reset the state for the next open.
+    func resetAddProject() {
+        createProjectRequestID = nil
+        addProject = .idle
+    }
+
     /// Record that the user looked at this session now (clears its unseen-completion wash).
     func markOpened(_ sessionID: SessionID) {
         lastOpenedAt[sessionID] = Date()
@@ -1466,8 +1600,22 @@ final class RemoteStore: ObservableObject {
     /// unsubscribe the named session but only tear down the shared open-state when it still
     /// belongs to that session — otherwise we'd wipe B's freshly-loaded transcript. Called with
     /// no argument it closes whatever is currently open (the iPhone push/pop path, unchanged).
-    func closeOpen(_ id: SessionID? = nil) {
+    ///
+    /// `token` is the value the closing view got from its `open()` call. A stale token means
+    /// another detail has since taken ownership — possibly of the *same* session (a Live Activity
+    /// deep link onto the already-open chat mounts a duplicate detail): then even the unsubscribe
+    /// must be skipped, because the wire subscription now belongs to the copy still on screen.
+    func closeOpen(_ id: SessionID? = nil, token: Int? = nil) {
         guard let target = id ?? openSessionID else { return }
+        if let token, token != openGeneration {
+            // Stale mount unmounting after a newer `open()`. Same session: everything belongs to
+            // the current owner — full no-op. Different session (the iPad A→B switch): it still
+            // unsubscribes itself, exactly as before.
+            guard target != openSessionID else { return }
+            send(.unsubscribe(target))
+            markOpened(target)
+            return
+        }
         send(.unsubscribe(target))
         markOpened(target)  // everything up to now has been seen
         guard openSessionID == target else { return }
@@ -1504,10 +1652,12 @@ final class RemoteStore: ObservableObject {
         openApprovals.removeAll { $0.id == approval.id }  // optimistic dismiss; host confirms
     }
 
-    func sendInput(_ text: String, to sessionID: SessionID) {
+    func sendInput(_ text: String, attachments: [WireAttachment] = [], to sessionID: SessionID) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        send(.sendInput(sessionID, AgentInput(text: trimmed)))
+        // An attachment-only follow-up (files, no typed text) is a valid turn — the host folds the
+        // file references in as the message body.
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        send(.sendInput(sessionID, AgentInput(text: trimmed, attachments: attachments)))
     }
 
     func refreshSessions() { send(.listSessions); send(.listDashboard) }
@@ -1516,12 +1666,15 @@ final class RemoteStore: ObservableObject {
 
     func startChat(in projectID: ProjectID, message: String, model: String? = nil,
                    effort: String? = nil, baseBranch: String? = nil,
-                   useWorktree: Bool = true, auto: Bool? = nil) {
+                   useWorktree: Bool = true, auto: Bool? = nil,
+                   attachments: [WireAttachment] = []) {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        // An attachment-only opening message is allowed — the host materializes the files into the
+        // new working tree and uses their references as the first prompt.
+        guard !text.isEmpty || !attachments.isEmpty else { return }
         send(.startChat(StartChatRequest(
             projectID: projectID, message: text, model: model, effort: effort,
-            baseBranch: baseBranch, useWorktree: useWorktree, auto: auto)))
+            baseBranch: baseBranch, useWorktree: useWorktree, auto: auto, attachments: attachments)))
     }
 
     func captureTodo(_ text: String, projectID: ProjectID?) {
@@ -1674,11 +1827,13 @@ final class RemoteStore: ObservableObject {
         // `requestPairingCode()`/`cancelPairingCode()`, not through this owner-routing switch.
         // The runner verbs (intelligence results, credential mesh — ANTIMATTER_RUNNER §5–6) will
         // ride their own executor/vault loops when the phone side lands; nothing routes them here.
+        // `createProject` (CLOUD_RUNTIME §4.3) will go straight to a user-chosen host when the
+        // phone grows that UI — a brand-new project has no owner to route by.
         case .hello, .ping, .listPeers, .addressUpdate, .meshRoster,
              .registerLiveActivity, .endLiveActivity, .registerPushToStartToken, .setForeground,
              .transferOffer, .transferChunk, .transferCommit, .transferCancel, .fetchTranscript,
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
-             .intelligenceResult, .credentialManifest, .credentialProvision:
+             .intelligenceResult, .credentialManifest, .credentialProvision, .createProject:
             break
         }
     }
@@ -1867,7 +2022,9 @@ final class RemoteStore: ObservableObject {
              // the demo path short-circuits in `requestPairingCode()` with a stand-in code.
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
              // Antimatter runner verbs (ANTIMATTER_RUNNER §5–6) — demo has no runner host.
-             .intelligenceResult, .credentialManifest, .credentialProvision:
+             .intelligenceResult, .credentialManifest, .credentialProvision,
+             // Remote project creation (CLOUD_RUNTIME §4.3) — demo has no host to clone on.
+             .createProject:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }

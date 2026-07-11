@@ -1,6 +1,11 @@
 import Foundation
-import CryptoKit
 import NucleicProtocol
+
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 
 /// SHA-256 hex of some bytes — the transfer manifest's per-item integrity check.
 enum TransferHash {

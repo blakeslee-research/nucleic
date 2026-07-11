@@ -1,6 +1,11 @@
-import CryptoKit
 import Foundation
 import Testing
+
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 
 @testable import NucleicProtocol
 
@@ -113,6 +118,53 @@ import Testing
         let envelope = SealedCredentialEnvelope(records: [record])
         #expect(try roundTrip(ClientMsg.credentialProvision(envelope)) == .credentialProvision(envelope))
         #expect(try roundTrip(HostMsg.credentialUpdate(envelope)) == .credentialUpdate(envelope))
+    }
+
+    // MARK: Remote project creation (CLOUD_RUNTIME §4.3)
+
+    @Test func wireCapabilitiesLegacyShapeDecodesCreateProjectsFalse() throws {
+        // A host that predates the verb omits the key — it must read as false so a client
+        // never sends the tag at a host that would throw on it.
+        let legacy = Data(#"{"canModifyToolInput":true,"allowAlwaysScopes":[]}"#.utf8)
+        let caps = try JSONDecoder().decode(WireCapabilities.self, from: legacy)
+        #expect(!caps.canCreateProjects)
+    }
+
+    @Test func wireCapabilitiesCreateProjectsRoundTrips() throws {
+        let caps = WireCapabilities(
+            canModifyToolInput: false, allowAlwaysScopes: [], canCreateProjects: true)
+        #expect(try roundTrip(caps).canCreateProjects)
+    }
+
+    @Test func createProjectRoundTripsThroughEnvelope() throws {
+        let request = WireCreateProjectRequest(
+            gitURL: "git@github.com:me/proj.git", branch: "main", name: "Proj")
+        #expect(try roundTrip(ClientMsg.createProject(request)) == .createProject(request))
+    }
+
+    @Test func createProjectRequestWithoutOptionalsDecodes() throws {
+        // A minimal request (URL only) from a build that never sets branch/name/requestID must
+        // decode, not throw — the decode-defaulted-optionals discipline.
+        let minimal = Data(#"{"gitURL":"https://github.com/me/proj"}"#.utf8)
+        let request = try JSONDecoder().decode(WireCreateProjectRequest.self, from: minimal)
+        #expect(request.gitURL == "https://github.com/me/proj")
+        #expect(request.branch == nil)
+        #expect(request.name == nil)
+        #expect(request.requestID == nil)
+    }
+
+    @Test func projectCreatedRoundTripsThroughEnvelope() throws {
+        let success = WireProjectCreated(
+            requestID: "req-1", projectID: ProjectID(rawValue: UUID().uuidString), name: "Proj")
+        #expect(try roundTrip(HostMsg.projectCreated(success)) == .projectCreated(success))
+
+        let failure = WireProjectCreated(requestID: "req-2", error: "clone failed: no such repo")
+        let back = try roundTrip(HostMsg.projectCreated(failure))
+        #expect(back == .projectCreated(failure))
+        if case .projectCreated(let outcome) = back {
+            #expect(outcome.projectID == nil)
+            #expect(outcome.error == "clone failed: no such repo")
+        }
     }
 
     @Test func manifestWithoutLeasesDecodes() throws {

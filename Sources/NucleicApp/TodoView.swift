@@ -8,12 +8,11 @@ struct QuickTodoSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var projectID: ProjectID?
-    @FocusState private var focused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("New idea").font(.headline)
-            IdeaEditor(text: $text, focused: $focused)
+            IdeaEditor(text: $text, onSubmit: save)
             HStack {
                 Menu {
                     Button("No project") { projectID = nil }
@@ -47,7 +46,6 @@ struct QuickTodoSheet: View {
         .frame(width: 460)
         .onAppear {
             projectID = store.quickTodoProjectID  // pre-select when opened from a project page
-            focused = true
         }
     }
 
@@ -74,12 +72,11 @@ struct EditTodoSheet: View {
     let todoID: TodoID
     @State private var text = ""
     @State private var projectID: ProjectID?
-    @FocusState private var focused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Edit idea").font(.headline)
-            IdeaEditor(text: $text, focused: $focused)
+            IdeaEditor(text: $text, onSubmit: save)
             HStack {
                 Menu {
                     Button("No project") { projectID = nil }
@@ -113,7 +110,6 @@ struct EditTodoSheet: View {
         .frame(width: 460)
         .onAppear {
             if let todo = store.todo(todoID) { text = todo.text; projectID = todo.projectID }
-            focused = true
         }
     }
 
@@ -132,34 +128,40 @@ struct EditTodoSheet: View {
     }
 }
 
-/// A roomy multi-line composer for fleshing out an idea — a scrolling TextEditor
-/// (with a placeholder overlay, which TextEditor lacks natively) so a thought can
-/// grow into a few paragraphs instead of a cramped one-liner. The whole thing is
-/// the dispatched prompt, so there's room to explore before sending it off.
+/// A roomy multi-line composer for fleshing out an idea, so a thought can grow into a
+/// few paragraphs instead of a cramped one-liner. The whole thing is the dispatched
+/// prompt, so there's room to explore before sending it off.
+///
+/// Backed by the NSTextView `ChatInputField` (not SwiftUI's `TextEditor`): a native
+/// `TextEditor` is an unconstrained `NSScrollView` whose fitting width tracks its
+/// longest line, which leaks past the sheet's fixed `.frame(width:)` and stretches the
+/// whole panel disproportionately wide as you type. `ChatInputField` pins the text
+/// container to the view width (`widthTracksTextView`, no horizontal scroller), so long
+/// lines wrap instead of widening the sheet — the same reason the chat bar uses it.
 private struct IdeaEditor: View {
     @Binding var text: String
     var placeholder = "What's on your mind? Jot the gist, then flesh it out…"
-    @FocusState.Binding var focused: Bool
+    /// ⌘↵ from within the field, wired to the sheet's Add/Save action.
+    var onSubmit: () -> Void
+    /// Grows with the text (`ChatInputField` reports the fitted height), clamped to a
+    /// roomy band so an empty box still opens tall and a long idea scrolls rather than
+    /// pushing the sheet off-screen.
+    @State private var height = ChatInputField.restingHeight
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            // Native TextEditor has no placeholder, so float one behind the cursor
-            // until the user types. Insets match TextEditor's internal text container.
-            if text.isEmpty {
-                Text(placeholder)
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 8)
-                    .allowsHitTesting(false)
-            }
-            TextEditor(text: $text)
-                .font(.body)
-                .scrollContentBackground(.hidden)
-                .focused($focused)
-                .frame(minHeight: 160, maxHeight: 360)
-        }
-        .padding(6)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+        ChatInputField(
+            text: $text,
+            placeholder: placeholder,
+            // ⌘↵ sends (matching the "⌘↵ add" hint); plain Return inserts newlines so a
+            // multi-paragraph idea composes naturally.
+            submitMode: .modifierSends,
+            isEnabled: true,
+            height: $height,
+            onSend: { _ in onSubmit() },
+            autoFocus: true)
+            .frame(height: min(max(height, 160), 360))
+            .padding(6)
+            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
     }
 }
 

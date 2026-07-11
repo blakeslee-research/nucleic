@@ -65,18 +65,28 @@ public enum TranscriptItem: Identifiable {
         return note.lockEvent
     }
 
-    /// Items that draw no visible row: hidden debug events, and a `.thinking` block
-    /// whose text is empty/whitespace (Claude streams a finalized empty thinking item
-    /// whenever the reasoning itself is redacted — the view renders nothing for it).
+    /// A `.thinking` block whose text is empty/whitespace: Claude streams a finalized empty
+    /// thinking item whenever the reasoning itself is redacted. Unlike a debug row — which
+    /// draws nothing only while "advanced detail" is off, and is *filtered out* of the item
+    /// list then — this one can never draw anything under any setting, so `flatItems` drops
+    /// it outright rather than carrying a phantom row into the transcript.
+    ///
+    /// It has to be dropped, not merely rendered as an empty view: the transcript is a
+    /// `VStack(spacing: 6)` over `TranscriptRow`s, and a row whose body resolves to nothing
+    /// is still a *child* of that stack — SwiftUI can't elide an opaque `View` struct the way
+    /// it elides a literal `EmptyView`, so it still claims its 6pt inter-row gap. A long tool
+    /// run interleaved with redacted thinking (one empty block per call) held them all aside
+    /// and re-emitted them after the group, stacking one gap each into a large band of blank
+    /// space between the card and the next row.
+    var isEmptyThinking: Bool {
+        guard case .thinking(_, let text, _) = self else { return false }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Items that draw no visible row: hidden debug events, and an empty `.thinking` block.
     /// These must not break a run of tool calls when coalescing: an invisible row
     /// sitting between two calls would otherwise split them into two cards with a gap.
-    var rendersNothing: Bool {
-        if isDebug { return true }
-        if case .thinking(_, let text, _) = self {
-            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        return false
-    }
+    var rendersNothing: Bool { isDebug || isEmptyThinking }
 }
 
 /// One tool call within a coalesced group (or a subagent's child list): the call, its result,
@@ -563,7 +573,12 @@ public enum TranscriptProjection {
                 items.append(.event(event))
             }
         }
-        return items
+        // A redacted (empty) thinking block draws no row but would still cost one inter-row
+        // gap in the transcript's spaced VStack — see `isEmptyThinking`. Drop it here, after
+        // the upserts, so a *streaming* thinking item is judged on its accumulated text
+        // rather than on the empty first delta. Debug rows stay: they're real rows under
+        // "advanced detail", and the view filters them out when it hides them.
+        return items.filter { !$0.isEmptyThinking }
     }
 
     /// The cumulative + per-ping token estimate of a Claude `system/thinking_tokens`

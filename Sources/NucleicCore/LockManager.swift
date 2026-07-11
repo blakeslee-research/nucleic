@@ -1,5 +1,9 @@
 import Foundation
+
+// os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
+#if canImport(os)
 import os
+#endif
 
 /// Lock-lifecycle tracing. Every grant/release/queue is logged so a stuck lock can be diagnosed
 /// from `log stream --predicate 'subsystem == "com.nucleic"'` (or Console.app, category "locks").

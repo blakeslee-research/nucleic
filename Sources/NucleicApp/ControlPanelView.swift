@@ -189,6 +189,7 @@ struct SidebarControlPanel: View {
                                 detail: Self.memoryDetail(usage))
                         }
                         .padding(.top, 4)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 } else {
                     Text("Nucleic Control needs the container service. Enable it in Settings → Sandbox.")
@@ -197,6 +198,9 @@ struct SidebarControlPanel: View {
                 }
             }
             .padding(.vertical, 4)
+            // The meters arrive a beat after the section (the usage probe is async and non-blocking),
+            // so fade the pair in rather than letting them pop the section taller.
+            .animation(.easeInOut(duration: 0.28), value: c.usage != nil)
         }
     }
 
@@ -529,6 +533,13 @@ private struct DownloadBar: View {
 /// color-coded by load — green below 70%, amber 70–89%, red 90%+ — so a container creeping toward
 /// its memory ceiling (the status-137 OOM threshold) reads at a glance. `detail` (e.g. used/total
 /// GB) rides the tooltip so both lines stay the same shape.
+///
+/// The bar, its tint, and the readout all animate between probes. The snapshot poll lands every
+/// 2s, so an unanimated meter reads as a jump-cut; the fill glides over most of the gap while the
+/// color crossfades a touch slower, which keeps a threshold crossing legible rather than making it
+/// blink. Animations are keyed to `fraction`/`tint` (not the view identity), so a meter appearing
+/// for the first time — when its first probe lands — renders at its true value instead of sweeping
+/// up from zero.
 private struct ResourceMeter: View {
     @Environment(\.appPalette) private var palette
     let label: String
@@ -556,11 +567,15 @@ private struct ResourceMeter: View {
                     // A visible sliver even at ~0% so the bar never looks empty/broken.
                     Capsule().fill(tint)
                         .frame(width: max(2, geo.size.width * fraction))
+                        .animation(.easeInOut(duration: 0.55), value: tint)
+                        .animation(.smooth(duration: 0.6), value: fraction)
                 }
             }
             .frame(height: 5)
             Text("\(Int(percent.rounded()))%")
                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                .contentTransition(.numericText(value: percent))
+                .animation(.easeInOut(duration: 0.35), value: percent)
                 .frame(width: 34, alignment: .trailing)
         }
         .help(detail.map { "\(label): \($0)" } ?? "\(label): \(Int(percent.rounded()))%")
@@ -619,8 +634,10 @@ private struct MacVMRow: View {
                         label: "RAM", percent: usage.memoryPercent,
                         detail: Self.memoryDetail(usage))
                 }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
+        .animation(.easeInOut(duration: 0.28), value: vm.usage != nil)
         .help(vm.name)
     }
 

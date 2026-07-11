@@ -63,19 +63,30 @@ public enum BackendID: String, Sendable, Codable {
     /// **Cursor CLI agent** over ACP (`cursor-agent acp`). ACP sibling on the shared `ACPBackend`;
     /// authenticates with `CURSOR_API_KEY` / `cursor-agent login`. Host-only in v1.
     case cursorAgent
+    /// **OpenClaw** over ACP (`openclaw acp`). ACP sibling on the shared `ACPBackend`, but unlike
+    /// the other wrappers `openclaw acp` is a *bridge*, not a self-contained harness: it forwards
+    /// prompts over WebSocket to a running OpenClaw Gateway, so a reachable Gateway is a
+    /// prerequisite for a turn to succeed. Host-only in v1.
+    case openclaw
+    /// A user-configured ACP-compatible agent. Its executable and ACP-mode arguments live in
+    /// Nucleic's agent settings; the stable backend id survives persistence and mesh sync without
+    /// requiring a new protocol enum case for every ACP implementation.
+    case acp
 
     /// Infer the backend from a model SKU so the model picker doubles as the backend
     /// selector: Claude SKUs → `claudeCode`, OpenAI/Codex SKUs (`gpt-*`, `o3*`, `o4*`, or
     /// anything containing `codex`) → `codex`, xAI SKUs (`grok-*`) → `grok`, and each ACP wrapper
-    /// agent by its own SKU (`opencode`/`hermes`/`cursor-agent`). `nil` when unrecognized, so
+    /// agent by its own SKU (`opencode`/`openclaw`/`hermes`/`cursor-agent`). `nil` when unrecognized, so
     /// callers fall back to the project/app default.
     public static func forModel(_ model: String?) -> BackendID? {
         guard let model = model?.lowercased() else { return nil }
         if model.hasPrefix("claude") { return .claudeCode }
         if model.hasPrefix("grok") { return .grok }
         if model.hasPrefix("opencode") { return .opencode }
+        if model.hasPrefix("openclaw") { return .openclaw }
         if model.hasPrefix("hermes") { return .hermes }
         if model.hasPrefix("cursor") { return .cursorAgent }
+        if model == "acp-agent" { return .acp }
         if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
             || model.contains("codex")
         {
@@ -92,7 +103,7 @@ public enum BackendID: String, Sendable, Codable {
     public var isCodexFamily: Bool {
         switch self {
         case .codex, .codexExec: return true
-        case .claudeCode, .grok, .opencode, .hermes, .cursorAgent: return false
+        case .claudeCode, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp: return false
         }
     }
 }
@@ -135,14 +146,39 @@ public enum TodoStatus: String, Sendable, Codable {
 
 public typealias WorktreePath = String
 
+// MARK: - WireAttachment (attachment bytes carried device → host by `sendInput` / `startChat`)
+
+/// A file or image the user attached in a composer, carried over the wire from a device (the iOS
+/// remote) to the host, which materializes it into the session's working tree via
+/// `AttachmentMaterializer`. Just bytes plus a display name — the sender has already read the file
+/// (or captured/compressed the picked image) before handing it over. The host equivalent is
+/// `PendingAttachment` (NucleicCore); this is its on-the-wire twin so attachment bytes can travel
+/// from a device that can't reach the host's working tree.
+public struct WireAttachment: Sendable, Codable, Equatable {
+    /// The original (or synthesized) file name, e.g. `screenshot.png`. Sanitized host-side before it
+    /// hits disk — never trusted as a path.
+    public let filename: String
+    public let data: Data
+
+    public init(filename: String, data: Data) {
+        self.filename = filename
+        self.data = data
+    }
+}
+
 // MARK: - AgentInput (user turn payload; carried over the wire by `sendInput`)
 
 public struct AgentInput: Sendable, Codable, Equatable {
     public enum Part: Sendable, Codable, Equatable {
         case text(String)
         case context(label: String, body: String)
+        /// A file/image attached on a device, carried as bytes for the host to materialize into the
+        /// working tree. Only ever *originated* by a remote (the phone) — the host strips these out
+        /// and folds a path reference into the text before the backend ever sees the turn, so a
+        /// backend `Part` consumer never encounters `.attachment`.
+        case attachment(WireAttachment)
 
-        private enum CodingKeys: String, CodingKey { case type, text, label, body }
+        private enum CodingKeys: String, CodingKey { case type, text, label, body, filename, data }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -153,6 +189,10 @@ public struct AgentInput: Sendable, Codable, Equatable {
                 self = .context(
                     label: try c.decode(String.self, forKey: .label),
                     body: try c.decode(String.self, forKey: .body))
+            case "attachment":
+                self = .attachment(WireAttachment(
+                    filename: try c.decode(String.self, forKey: .filename),
+                    data: try c.decode(Data.self, forKey: .data)))
             case let other:
                 throw DecodingError.dataCorruptedError(
                     forKey: .type, in: c, debugDescription: "Unknown AgentInput.Part \(other)")
@@ -169,6 +209,10 @@ public struct AgentInput: Sendable, Codable, Equatable {
                 try c.encode("context", forKey: .type)
                 try c.encode(label, forKey: .label)
                 try c.encode(body, forKey: .body)
+            case .attachment(let attachment):
+                try c.encode("attachment", forKey: .type)
+                try c.encode(attachment.filename, forKey: .filename)
+                try c.encode(attachment.data, forKey: .data)
             }
         }
     }
@@ -178,12 +222,28 @@ public struct AgentInput: Sendable, Codable, Equatable {
     public init(parts: [Part]) { self.parts = parts }
     public init(text: String) { self.parts = [.text(text)] }
 
-    /// Flattened user-facing text (for the injected `userText` transcript event).
+    /// Build a user turn from typed text plus attached files, dropping the text part when empty (an
+    /// attachment-only turn). Used by the iOS remote's composers.
+    public init(text: String, attachments: [WireAttachment]) {
+        var parts: [Part] = []
+        if !text.isEmpty { parts.append(.text(text)) }
+        parts.append(contentsOf: attachments.map { .attachment($0) })
+        self.parts = parts
+    }
+
+    /// The attachment parts, in order — what the host materializes into the working tree.
+    public var attachments: [WireAttachment] {
+        parts.compactMap { if case .attachment(let a) = $0 { return a } else { return nil } }
+    }
+
+    /// Flattened user-facing text (for the injected `userText` transcript event). Attachment parts
+    /// contribute no text — they're referenced by path once the host materializes them.
     public var plainText: String? {
-        let pieces = parts.map { part -> String in
+        let pieces = parts.compactMap { part -> String? in
             switch part {
             case .text(let text): return text
             case .context(let label, let body): return "[\(label)]\n\(body)"
+            case .attachment: return nil
             }
         }
         let joined = pieces.joined(separator: "\n")

@@ -73,6 +73,10 @@ struct ChatInputField: NSViewRepresentable {
     /// Fires true while a file/image drag hovers the field and false when it leaves or drops, so
     /// the composer can light up the drop zone.
     var onDropTargetedChanged: (Bool) -> Void = { _ in }
+    /// When true, the field grabs first-responder focus once it's on-screen — for sheets/panels
+    /// (e.g. the quick-capture idea box) that should be ready to type into the moment they open.
+    /// Off by default so an inline composer doesn't steal focus on appear.
+    var autoFocus = false
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -126,11 +130,20 @@ struct ChatInputField: NSViewRepresentable {
 
         context.coordinator.textView = textView
         context.coordinator.scrollView = scroll
+        context.coordinator.pendingAutoFocus = autoFocus
         scroll.onLayout = { [weak coordinator = context.coordinator] in
             coordinator?.recomputeHeight()
+            coordinator?.focusIfNeeded()
         }
         apply(to: textView, coordinator: context.coordinator)
         context.coordinator.recomputeHeight()
+        // The window isn't attached yet in makeNSView; try once on the next runloop (and again
+        // from onLayout above) so focus lands as soon as the field is on-screen.
+        if autoFocus {
+            DispatchQueue.main.async { [weak coordinator = context.coordinator] in
+                coordinator?.focusIfNeeded()
+            }
+        }
         return scroll
     }
 
@@ -177,6 +190,9 @@ struct ChatInputField: NSViewRepresentable {
         var parent: ChatInputField
         weak var textView: ComposerTextView?
         weak var scrollView: HeightTrackingScrollView?
+        /// Set when `autoFocus` is on; cleared once focus actually lands (the field needs a
+        /// window first, which it lacks in `makeNSView`), so it fires exactly once.
+        var pendingAutoFocus = false
 
         init(_ parent: ChatInputField) { self.parent = parent }
 
@@ -184,6 +200,15 @@ struct ChatInputField: NSViewRepresentable {
             guard let textView else { return }
             parent.text = textView.string
             recomputeHeight()
+        }
+
+        /// Make the text view first responder once it has a window — the auto-focus path for a
+        /// freshly presented sheet/panel. No-ops after it succeeds so later layout passes (window
+        /// resize, text growth) don't yank focus back.
+        func focusIfNeeded() {
+            guard pendingAutoFocus, let textView, let window = textView.window else { return }
+            window.makeFirstResponder(textView)
+            pendingAutoFocus = false
         }
 
         /// Report the fitted height: one line at rest, growing with the text, capped

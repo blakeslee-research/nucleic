@@ -917,7 +917,11 @@ public final class AppStore: ConflictArbiter {
     private var syncListener: (any SyncListener)?
     /// The child listeners behind `syncListener` (a composite on tailnet), kept for the
     /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
+    /// (The LAN listener is Network.framework — absent on a Linux runner, which listens
+    /// relay/tailnet-first; docs/ANTIMATTER_RUNNER.md §9.)
+    #if canImport(Network)
     private var syncLANListener: LANListener?
+    #endif
     private var syncTailnetListener: TailnetListener?
     private var syncRelayListener: RelayListener?
     /// Bonjour browser for sibling Macs (mesh LAN reconnect) — resolves a peer's live endpoint by
@@ -1532,12 +1536,14 @@ public final class AppStore: ConflictArbiter {
     /// `nucleicControl` is true the repo is cloned under `~/.nucleic/control/<name>` (kept
     /// out of iCloud and away from manual edits) and `destinationParent` is ignored;
     /// otherwise it's cloned into `destinationParent/<name>`. The folder name comes from the
-    /// git URL; the project's default branch is detected from what the clone checks out.
+    /// git URL; the project's default branch is detected from what the clone checks out
+    /// (`branch` clones a specific branch instead of the remote's default).
     /// On any clone/registration failure no project is added and a partial checkout is
     /// cleaned up.
     @discardableResult
     public func addClonedProject(
-        name: String, gitURL: String, nucleicControl: Bool, destinationParent: String?
+        name: String, gitURL: String, nucleicControl: Bool, destinationParent: String?,
+        branch: GitRef? = nil
     ) async -> Project? {
         guard !cloning else { return nil }
         let url = gitURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1574,7 +1580,7 @@ public final class AppStore: ConflictArbiter {
         defer { cloning = false }
 
         do {
-            try await cloner.clone(from: url, into: destination)
+            try await cloner.clone(from: url, into: destination, branch: branch)
         } catch {
             try? FileManager.default.removeItem(atPath: destination)
             lastError = "Clone failed: \(error)"
@@ -5496,6 +5502,23 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Materialize the attachment parts a remote (phone) turn carried into `id`'s working tree and
+    /// fold their paths into the message, returning the rewritten turn (text-only, ready for the
+    /// backend) and a `QueuedMessage` for display should the turn end up queued mid-flight. A turn
+    /// with no attachment parts comes back unchanged with a `nil` display (the controller then
+    /// derives its own from the plain text), so the ordinary text-only path is untouched.
+    private func materializeRemoteAttachments(
+        _ input: AgentInput, forSession id: SessionID
+    ) async -> (AgentInput, QueuedMessage?) {
+        let wireAttachments = input.attachments
+        guard !wireAttachments.isEmpty else { return (input, nil) }
+        let text = input.plainText ?? ""
+        let worktree = await controllers[id]?.snapshot.session.worktreePath
+        let pending = wireAttachments.map { PendingAttachment(filename: $0.filename, data: $0.data) }
+        let (augmented, refs) = await augmentWithAttachments(text, pending, worktree: worktree)
+        return (AgentInput(text: augmented), QueuedMessage(text: text, attachments: refs))
+    }
+
     /// Cancel one of the open chat's queued (not-yet-sent) follow-ups by id, returning the
     /// removed message so the composer can refill its text and restore its attachment chips.
     /// Returns `nil` if nothing matched.
@@ -5588,7 +5611,7 @@ public final class AppStore: ConflictArbiter {
         await mutateOpenSession { await $0.setEffort(effort) }
     }
 
-    /// Toggle Claude's auto-approval mode for the open session's next turn.
+    /// Toggle the selected backend's auto-approval mode for the open session's next turn.
     public func setOpenSessionAuto(_ auto: Bool) async {
         if await sendToOpenSessionOwner({ .setSessionAuto($0, auto) },
             onSent: { if var s = openSession { s.auto = auto; openSession = s } }) { return }
@@ -5720,9 +5743,10 @@ public final class AppStore: ConflictArbiter {
     /// "needs attention". A no-op unless the chat is idle at `.awaitingInput` — the only state the
     /// disposition refines (`setDisposition` enforces this) — so it can never override a running,
     /// blocked, or terminal chat. Deliberately does *not* autoship or release the chat's locks:
-    /// it only corrects the displayed state.
+    /// beyond correcting the displayed state, it only applies the normal Done VM suspension policy.
     public func markSessionDone(_ id: SessionID) async {
         await mutateSession(id) { await $0.setDisposition(.completed) }
+        await suspendVMIfCompleted(id)
     }
 
     public func setSessionArchived(_ id: SessionID, _ archived: Bool) async {
@@ -6911,6 +6935,12 @@ public final class AppStore: ConflictArbiter {
             // The turn was just classified done/awaiting — refresh the unread dot, which
             // for conversational chats is driven by this disposition rather than `.finished`.
             await self.reconcileUnseenCompletion(sessionID, snapshot)
+            // Suspension is reversible and belongs to the displayed Done transition itself. Keep it
+            // outside the clean-outcome gate below: an interrupted/max-turn run can still settle as
+            // Done, and a follow-up will transparently thaw its VM.
+            if disposition == .completed {
+                await self.suspendVMIfCompleted(sessionID)
+            }
             // Finalize the chat (autoship + free its sandbox/locks) only when the agent both
             // classified the turn done *and* the run actually completed cleanly. A run that
             // errored, was interrupted, or hit the turn cap can still leave done-looking prose
@@ -6976,6 +7006,19 @@ public final class AppStore: ConflictArbiter {
         if let name = await containerManager.teardown(sessionID, waitForActive: true) {
             reportSandboxCleanupFailures([name])
         }
+    }
+
+    /// A completed chat no longer needs guest CPU, so freeze either per-session macOS/Linux VM now.
+    /// The VM manager deliberately leaves its already-running idle TTL intact: a follow-up thaws the
+    /// guest transparently, while an untouched Done chat still reaches the existing stop path on time.
+    /// Re-check the live controller because classification and a new user turn can race.
+    private func suspendVMIfCompleted(_ sessionID: SessionID) async {
+        guard let macVMManager, let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard session.lastTurnDisposition == .completed, session.status == .awaitingInput else {
+            return
+        }
+        await macVMManager.suspendIfIdle(sessionID)
     }
 
     /// On a session's first user message, derive a concise title and rename. Runs at
@@ -7182,6 +7225,7 @@ public final class AppStore: ConflictArbiter {
                     health[.tailnet] = "Tailscale: \(error.localizedDescription)"
                 }
             }
+            #if canImport(Network)
             if enabled.contains(.lan) {
                 // Reuse last launch's LAN port so a sibling Mac's stored `lanHint` survives our
                 // relaunch/update. The OS otherwise assigns a fresh ephemeral port each launch, which
@@ -7193,6 +7237,7 @@ public final class AppStore: ConflictArbiter {
                 syncLANListener = lanListener
                 children.append((.lan, lanListener))
             }
+            #endif
             if enabled.contains(.relay) {
                 do {
                     let (access, relayListener) = try await startRelayListener(identity: identity)
@@ -7227,7 +7272,9 @@ public final class AppStore: ConflictArbiter {
             func abandon() async {
                 listener.stop()
                 syncRelayListener?.stop()
+                #if canImport(Network)
                 syncLANListener = nil
+                #endif
                 syncTailnetListener = nil
                 syncRelayListener = nil
                 relayAccess = nil
@@ -7298,6 +7345,19 @@ public final class AppStore: ConflictArbiter {
     private func mintRelayMembership(for deviceID: String) async -> WireRelayMembership? {
         guard let relayAccess else { return nil }
         return try? await relayAccess.mintMembership(deviceID: deviceID)
+    }
+
+    /// The Settings→pool client (docs/ANTIMATTER_RUNNER.md §0.2 item 4): PoP-enrolls this Mac's
+    /// runner pool and drives provision / knob pushes / the status list. Lazily built, and
+    /// rebuilt when the dev control-URL override changes so the Settings field takes effect
+    /// without a relaunch.
+    private var runnerPool: RunnerPoolClient?
+    public func runnerPoolClient() -> RunnerPoolClient {
+        let base = RunnerPoolClient.resolveBaseURL()
+        if let runnerPool, runnerPool.baseURL == base { return runnerPool }
+        let client = RunnerPoolClient(identity: HostIdentityStore.loadOrCreate(), baseURL: base)
+        runnerPool = client
+        return client
     }
 
     /// Bring the embedded Tailscale node up and bind the sync listener to it on the fixed
@@ -7395,7 +7455,9 @@ public final class AppStore: ConflictArbiter {
         syncPairedStore = nil
         lastGossipedRoster = nil
         syncListener = nil
+        #if canImport(Network)
         syncLANListener = nil
+        #endif
         syncTailnetListener = nil
         syncRelayListener = nil
         relayAccess = nil
@@ -7483,6 +7545,7 @@ public final class AppStore: ConflictArbiter {
         // then carry the port, and every connected peer gets an `addressUpdate`. Without this a
         // sibling Mac can never relearn our address after we quit and relaunch onto a fresh
         // ephemeral port — it keeps dialing our now-dead old port and never reconnects.
+        #if canImport(Network)
         if syncActiveTransports.contains(.lan) {
             Task { [weak self] in
                 for _ in 0..<50 {
@@ -7496,6 +7559,7 @@ public final class AppStore: ConflictArbiter {
                 await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
             }
         }
+        #endif
         // The tailnet counterpart to the LAN re-push above: the tsnet node registers/comes up
         // asynchronously (a first-run browser login can take a while), so the initial address
         // snapshot carries no tailnet IP. Watch the node's status and re-publish our addresses each
@@ -7571,10 +7635,12 @@ public final class AppStore: ConflictArbiter {
     /// dialer's hellos so sibling Macs keep fresh reconnect hints.
     private func currentLocalAddresses() async -> PeerAddresses? {
         var lanHint: String?
+        #if canImport(Network)
         if syncActiveTransports.contains(.lan),
            let host = LANAddress.primaryIPv4(), let port = syncLANListener?.assignedPort {
             lanHint = "\(host):\(port)"
         }
+        #endif
         var tailnetHost: String?
         if syncActiveTransports.contains(.tailnet), syncTailnetListener != nil {
             let addrs = await TailnetNode.shared.addresses
@@ -7648,9 +7714,16 @@ public final class AppStore: ConflictArbiter {
             let pairingDeviceID = "pair-" + UUID().uuidString.prefix(8).lowercased()
             relay = await mintRelayMembership(for: pairingDeviceID)
         }
+        #if canImport(Network)
+        let pairingLANHost = LANAddress.primaryIPv4()
+        let pairingLANPort = syncLANListener?.assignedPort
+        #else
+        let pairingLANHost: String? = nil
+        let pairingLANPort: UInt16? = nil
+        #endif
         let payload = await syncHost.beginPairing(
-            lanHost: LANAddress.primaryIPv4(),
-            lanPort: syncLANListener?.assignedPort,
+            lanHost: pairingLANHost,
+            lanPort: pairingLANPort,
             transport: tailnetActive ? .tailnet : .lan,
             tailnetHost: addrs?.ip4 ?? addrs?.ip6,
             tailnetPort: tailnetActive ? syncTailnetListener?.port : nil,
@@ -7850,7 +7923,11 @@ extension AppStore: SyncHostBridge {
             canPushLiveActivity: true,
             canPushToStartLiveActivity: true,
             canMintPairingCode: true,
-            canReceiveForegroundState: true)
+            canReceiveForegroundState: true,
+            // Clone-and-register (CLOUD_RUNTIME §4.3): the same `addClonedProject` the Mac's
+            // own "clone" sheet uses, so any AppStore-backed host — cockpit or runner — can be
+            // seeded with a project from a device.
+            canCreateProjects: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -8550,10 +8627,15 @@ extension AppStore: SyncHostBridge {
         // reveal: false — a chat started from another device (phone composer, a peer Mac's
         // unified sidebar) must not yank THIS Mac's open view over to it; the initiator sees
         // the new row through the creation broadcast instead.
+        // Attachment bytes the phone shipped along become host-side `PendingAttachment`s, which
+        // `createSession` materializes into the new working tree and folds into the first prompt.
+        let attachments = request.attachments.map {
+            PendingAttachment(filename: $0.filename, data: $0.data)
+        }
         _ = await startChat(
             in: project, message: request.message, model: request.model, effort: request.effort,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
-            auto: request.auto, reveal: false)
+            auto: request.auto, attachments: attachments, reveal: false)
         await pushDashboard()
     }
 
@@ -8619,6 +8701,48 @@ extension AppStore: SyncHostBridge {
         broadcast(.dashboard(await dashboardSnapshot()))
     }
 
+    /// Remote project creation (`ClientMsg.createProject`, CLOUD_RUNTIME §4.3): clone the URL
+    /// as a Nucleic-controlled repo and register it — the verb that seeds work onto a fresh
+    /// runner. Idempotent for a retrying device: a project whose `origin` already matches the
+    /// URL is success (answered with the existing project), not a second clone.
+    public func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
+        let url = request.gitURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else {
+            throw WireError(code: .malformed, message: "createProject: empty git URL")
+        }
+        if let existing = await projectMatching(remote: url) {
+            await pushDashboard()  // the retrying client still gets the project it asked for
+            return WireProjectCreated(
+                requestID: request.requestID, projectID: existing.id, name: existing.name)
+        }
+        guard let created = await addClonedProject(
+            name: request.name ?? "", gitURL: url, nucleicControl: true,
+            destinationParent: nil, branch: request.branch.map { GitRef($0) })
+        else {
+            throw WireError(
+                code: .backpressure, message: lastError ?? "createProject: clone failed")
+        }
+        await pushDashboard()
+        return WireProjectCreated(
+            requestID: request.requestID, projectID: created.id, name: created.name)
+    }
+
+    /// The registered project whose `origin` remote matches `gitURL` (normalized, so the
+    /// https/ssh spellings of one repo compare equal) — the idempotency probe for remote- and
+    /// boot-seeded clones.
+    public func projectMatching(remote gitURL: String) async -> Project? {
+        let want = TransferGitProbe.normalizeRemote(gitURL)
+        guard !want.isEmpty else { return nil }
+        let probe = TransferGitProbe()
+        for project in projects {
+            if let identity = try? await probe.repoIdentity(rootPath: project.rootPath),
+               identity.normalizedRemote == want {
+                return project
+            }
+        }
+        return nil
+    }
+
     public func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
         // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner over the
         // mesh, and optimistically drop it from the open strip (the owner confirms via broadcast).
@@ -8648,7 +8772,13 @@ extension AppStore: SyncHostBridge {
         guard let controller = controllers[id] else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
-        try await controller.sendInput(input)
+        // A remote (phone) turn may carry attachment bytes it couldn't materialize itself — it can't
+        // reach this Mac's working tree. Drop them into the session's tree here and fold their paths
+        // into the message (exactly as the Mac composer does in `sendToOpenSession`), so the agent's
+        // `Read` tool can open them. A turn with no attachments passes through untouched, so the
+        // ordinary text-only path is unaffected.
+        let (materialized, display) = await materializeRemoteAttachments(input, forSession: id)
+        try await controller.sendInput(materialized, display: display)
         // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
         // (carrying `queuedMessage`) so the phone's composer reflects the queued state.
         let snapshot = await controller.snapshot

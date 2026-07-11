@@ -406,6 +406,9 @@ import Testing
             #expect(MacVMSettings.vmMemoryGiB == MacVMSettings.defaultVMMemoryGiB)
             #expect(MacVMSettings.maxConcurrentVMs == MacVMSettings.defaultMaxConcurrentVMs)
             #expect(MacVMSettings.vmQueueTimeoutSeconds == MacVMSettings.defaultVMQueueTimeoutSeconds)
+            #expect(
+                MacVMSettings.gracefulShutdownTimeoutSeconds
+                    == MacVMSettings.defaultGracefulShutdownTimeoutSeconds)
             #expect(MacVMSettings.sshUser == MacVMSettings.defaultSSHUser)
             #expect(MacVMSettings.basePrebuiltPath == nil)
             #expect(MacVMSettings.restoreImagePath == nil)
@@ -415,15 +418,27 @@ import Testing
             suite.set(true, forKey: MacVMSettings.exposeByDefaultKey)
             suite.set(16, forKey: MacVMSettings.vmCPUsKey)
             suite.set(45, forKey: MacVMSettings.vmQueueTimeoutSecondsKey)
+            suite.set(5, forKey: MacVMSettings.gracefulShutdownTimeoutSecondsKey)
             suite.set("   ", forKey: MacVMSettings.sshUserKey)  // blank falls back to default
             suite.set("/base/bundle", forKey: MacVMSettings.basePrebuiltPathKey)
             #expect(MacVMSettings.serviceEnabled == true)
             #expect(MacVMSettings.exposeByDefault == true)  // now that the service is on
             #expect(MacVMSettings.vmCPUs == 16)
             #expect(MacVMSettings.vmQueueTimeoutSeconds == 45)
+            #expect(MacVMSettings.gracefulShutdownTimeoutSeconds == 5)
             #expect(MacVMSettings.sshUser == MacVMSettings.defaultSSHUser)
             #expect(MacVMSettings.basePrebuiltPath == "/base/bundle")
         }
+    }
+
+    /// Eviction under the concurrent-VM ceiling now shuts the victim down *gracefully*, and that happens
+    /// while another chat's boot is parked in the admission queue. So the shutdown grace a wedged victim
+    /// can burn must stay comfortably inside the queue's own timeout — otherwise one unresponsive guest
+    /// could push the boot it's blocking into a spurious `concurrencyLimit` error.
+    @Test func gracefulShutdownBudgetFitsInsideTheAdmissionQueueTimeout() {
+        #expect(
+            MacVMSettings.defaultGracefulShutdownTimeoutSeconds
+                < MacVMSettings.defaultVMQueueTimeoutSeconds)
     }
 
     // MARK: - Admission / eviction ranking
@@ -545,14 +560,18 @@ import Testing
     }
 
     @Test func vmLifecycleGuidanceInstructsProactiveFreeingUnderTheCap() {
-        // Both control blocks must push the agent to free its own VM when done — VMs are hard-capped
-        // across agents, so an idle VM starves the pool. The cap number is threaded in, not hardcoded,
-        // so the prose stays truthful when the user overrides `maxConcurrentVMs`.
+        // Both control blocks must push the agent to free its own VM the moment it goes idle — VMs
+        // are hard-capped across agents, so an idle VM starves the pool. "Idle" includes mid-turn
+        // gaps (reading files, container work), not just the end of a stretch of VM work, so both
+        // blocks say so explicitly. The cap number is threaded in, not hardcoded, so the prose stays
+        // truthful when the user overrides `maxConcurrentVMs`.
         let mac = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowMacVMExec: true, maxConcurrentVMs: 2)
         #expect(mac.contains("at most 2 can run concurrently"))
-        #expect(mac.contains("suspend"))
-        #expect(mac.contains("free the slot"))
+        #expect(mac.contains("NEVER leave a VM running that you are not actively using"))
+        #expect(mac.contains("`suspend` it the moment it goes idle"))
+        #expect(mac.contains("even if that is in the middle of the very turn you booted it in"))
+        #expect(mac.contains("free the slot before them and resume after"))
         // A non-default cap flows through verbatim.
         let macFour = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowMacVMExec: true, maxConcurrentVMs: 4)
@@ -560,7 +579,9 @@ import Testing
         let linux = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowLinuxVMExec: true, maxConcurrentVMs: 2)
         #expect(linux.contains("at most 2 VMs run concurrently"))
-        #expect(linux.contains("don't leave it running idle"))
+        #expect(linux.contains("NEVER leave one running that you aren't actively using"))
+        #expect(linux.contains("`suspend` it the moment it goes idle"))
+        #expect(linux.contains("even mid-turn, between two steps of the same task"))
     }
 
     // MARK: - Computer-use command builders

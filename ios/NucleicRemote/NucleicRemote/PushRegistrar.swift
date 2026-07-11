@@ -46,7 +46,7 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate {
         // Best-effort: no token → the phone still works on LAN, just no remote wake.
     }
 
-    /// Silent pushes (content-available). Two kinds route here:
+    /// Silent pushes (content-available). Three kinds route here:
     /// - `clear`: recall the "waiting for your approval" tickle once the approval is resolved on
     ///   another device — wake briefly to withdraw the stale notification.
     /// - `adopt`: a Mac push-started a Live Activity while the app was closed; come online long
@@ -54,6 +54,9 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate {
     ///   resume without the user opening the app (UX_IOS §5.3). This one holds the completion handler
     ///   until the token is registered (or the background window closes), so the process isn't
     ///   suspended mid-connect.
+    /// - `reconnect`: the Mac noticed our LAN link drop and is nudging us to re-dial over a non-local
+    ///   transport (tailnet/relay). Come online long enough to re-run the candidate loop so the
+    ///   connection follows the phone off-LAN without the user opening the app (SYNC_PROTOCOL §3.2).
     /// Other pushes (e.g. the approval wake tickle, which is an alert) don't route here.
     func application(
         _ application: UIApplication,
@@ -65,6 +68,14 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate {
             // has brought the connection up and registered the token (or given up).
             Task { @MainActor in
                 RemoteStore.shared.handleLiveActivityAdoptWake { completionHandler(.newData) }
+            }
+            return
+        }
+        if userInfo["reconnect"] != nil {
+            // The store holds its own background-task assertion while it re-dials; report .newData
+            // once a link is back up (or the background window closed).
+            Task { @MainActor in
+                RemoteStore.shared.handleReconnectWake { completionHandler(.newData) }
             }
             return
         }

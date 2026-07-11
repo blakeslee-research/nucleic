@@ -585,6 +585,47 @@ import NucleicProtocol
         assertEquivalent(s.events, expectSealing: true)
         assertEquivalent(s.events, showRaw: true, showLockEvents: false, expectSealing: true)
     }
+
+    @Test func emptyThinkingIsDroppedRatherThanTrailingTheBlock() {
+        // A long tool run interleaved with redacted (empty) thinking: each empty block is a
+        // distinct message, so each used to survive as its own item, held aside by the coalescer
+        // and re-emitted *after* the block. Those rows draw nothing, but each still claimed one
+        // 14pt gap in the transcript's spaced VStack — a long Bash run stacked them into a large
+        // band of blank space below the card. They must not reach the view at all.
+        let s = Stream()
+        s.started()
+        for i in 0..<10 {
+            s.toolComplete("t\(i)", "Bash", .object(["command": .string("swift build")]))
+            s.result("t\(i)")
+            s.thinkingFinal("m\(i)", "")
+        }
+        let items = TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true)
+        #expect(!items.contains { $0.isEmptyThinking })
+        // The ten calls read as exactly one card (plus the `sessionStarted` row), nothing trails it.
+        #expect(items.count == 2)
+        guard case .toolBlock(let groups) = items[1].kind else {
+            Issue.record("ten adjacent Bash calls must coalesce into one block"); return
+        }
+        #expect(groups.count == 10)
+        // And the incremental projector agrees at every prefix — the drop is fold-equivalent.
+        assertEquivalent(s.events)
+    }
+
+    @Test func streamingThinkingSurvivesItsEmptyFirstDelta() {
+        // The drop is judged on accumulated text, not the first (empty) delta — otherwise a
+        // thinking block would vanish for a frame and pop back in as its text streams.
+        let s = Stream()
+        s.started()
+        s.thinkingDelta("m1", "")
+        s.thinkingDelta("m1", "pondering")
+        let items = TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true)
+        #expect(items.count == 2)
+        guard case .thinking(let text) = items[1].kind else {
+            Issue.record("a thinking block that streamed real text must survive"); return
+        }
+        #expect(text == "pondering")
+        assertEquivalent(s.events, expectSealing: false)
+    }
 }
 
 /// Small deterministic RNG so fuzz failures reproduce exactly.

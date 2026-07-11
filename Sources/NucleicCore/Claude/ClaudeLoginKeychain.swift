@@ -1,5 +1,8 @@
 import Foundation
+
+#if canImport(Security)
 import Security
+#endif
 
 /// Keeps the containerized Claude login coherent with the macOS Keychain — the single source of
 /// truth every non-sandbox Claude client already shares (LOGIN SYNC).
@@ -109,6 +112,7 @@ public enum ClaudeLoginKeychain {
 
     // MARK: - Keychain I/O
 
+    #if canImport(Security)
     /// The raw `Claude Code-credentials` value (the OAuth JSON), or nil when there's no such item
     /// (logged out / API-key auth) or the read is denied.
     static func read() -> String? {
@@ -139,4 +143,43 @@ public enum ClaudeLoginKeychain {
         let attributes: [String: Any] = [kSecValueData as String: data]
         return SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecSuccess
     }
+    #else
+    // Linux (runner): the shared source of truth is Claude's OWN credentials file —
+    // `~/.claude/.credentials.json`, exactly where the Linux `claude` CLI keeps its login. The
+    // reconciliation semantics above (newest-wins by `expiresAt`, never fabricate, never
+    // downgrade) apply unchanged; only the hub moves from the Keychain to that file. Credentials
+    // arrive here via the sealed credential mesh (ANTIMATTER_RUNNER §6).
+
+    /// Claude's credentials file on Linux (`$CLAUDE_CONFIG_DIR` honored like the CLI does).
+    static var linuxCredentialsFile: URL {
+        let env = ProcessInfo.processInfo.environment
+        let configDir = env["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".claude", isDirectory: true)
+        return configDir.appendingPathComponent(".credentials.json")
+    }
+
+    static func read() -> String? {
+        guard !disabled else { return nil }
+        return try? String(contentsOf: linuxCredentialsFile, encoding: .utf8)
+    }
+
+    /// Update the credentials file in place. Like the Keychain path, this only ever *updates* an
+    /// existing login — a missing file means logged out, and we never fabricate one.
+    @discardableResult
+    static func write(_ json: String) -> Bool {
+        guard !disabled, FileManager.default.fileExists(atPath: linuxCredentialsFile.path) else {
+            return false
+        }
+        do {
+            try Data(json.utf8).write(to: linuxCredentialsFile, options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600], ofItemAtPath: linuxCredentialsFile.path)
+            return true
+        } catch {
+            return false
+        }
+    }
+    #endif
 }

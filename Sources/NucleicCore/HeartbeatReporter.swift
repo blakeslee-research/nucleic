@@ -1,6 +1,12 @@
 import Foundation
-import Security
 import NucleicProtocol
+
+#if canImport(Security)
+import Security
+#endif
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Sends the macOS host's anonymous DAI (daily active installs) heartbeat at most once per day
 /// (`docs/CLOUD_INFRA.md` §4).
@@ -85,6 +91,7 @@ public enum HeartbeatReporter {
 
     private static let installAccount = "com.nucleic.host.installid"
 
+    #if canImport(Security)
     private static var identity: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: installAccount]
     }
@@ -100,4 +107,15 @@ public enum HeartbeatReporter {
         KeychainOwnedAccess.set(add)
         return id
     }
+    #else
+    private static func installID() -> String {
+        if let data = LinuxSecretStore.read(account: installAccount),
+           let id = String(data: data, encoding: .utf8) {
+            return id
+        }
+        let id = UUID().uuidString
+        LinuxSecretStore.write(account: installAccount, data: Data(id.utf8))
+        return id
+    }
+    #endif
 }

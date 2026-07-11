@@ -1,6 +1,12 @@
 import Foundation
-import Security
 import NucleicProtocol
+
+#if canImport(Security)
+import Security
+#endif
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// The host's data-path relay account (mesh P2, distinct from `PushRelayClient`'s push
 /// credential): the proof-of-possession enrollment that binds this Mac to its relay room,
@@ -168,6 +174,7 @@ struct RelayRoomCredential: Sendable {
 enum RelayRoomCredentialStore {
     private static let account = "com.nucleic.host.relay-room-credential"
 
+    #if canImport(Security)
     private static var identity: [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
@@ -189,6 +196,22 @@ enum RelayRoomCredentialStore {
         base[kSecValueData as String] = Data(credential.bearer.utf8)
         KeychainOwnedAccess.set(base)
     }
+    #else
+    // Linux (runner): the room credential lives in the 0600-file secret store (CLOUD_RUNTIME
+    // §3.1's Keychain seam), checkpointed with the rest of the runner's state.
+    static func load() -> RelayRoomCredential? {
+        guard let data = LinuxSecretStore.read(account: account),
+              let joined = String(data: data, encoding: .utf8),
+              let dot = joined.firstIndex(of: ".")
+        else { return nil }
+        return RelayRoomCredential(
+            hostID: String(joined[..<dot]), secret: String(joined[joined.index(after: dot)...]))
+    }
+
+    static func save(_ credential: RelayRoomCredential) {
+        LinuxSecretStore.write(account: account, data: Data(credential.bearer.utf8))
+    }
+    #endif
 }
 
 // base64url helpers matching the Worker's `b64urlEncode`/`b64Decode` (no padding).

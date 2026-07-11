@@ -6,23 +6,29 @@
 # CLOUD_RUNTIME insight): claude/codex/grok, git, gh, and the control-bridge instrumentation all
 # come from the base; this image adds only the daemon and its runtime.
 #
-# ── Linux-build gate ─────────────────────────────────────────────────────────────────────────
-# The `nucleicd` Linux binary does NOT exist yet — it is the CLOUD_RUNTIME Phase-2 spike
-# (swift-crypto Noise interop, GRDB-on-Linux, NIO approval server, file secret store). Until it
-# lands, this image builds only with a prebuilt binary supplied via the build context:
+# ── Building the binary (linux/amd64 — Cloudflare Containers run amd64 ONLY) ─────────────────
+# The `nucleicd` Linux build is REAL (the CLOUD_RUNTIME Phase-2 port landed: swift-crypto Noise
+# interop proven by the protocol suite on Linux, GRDB-on-Linux green, BSD-socket approval
+# server, 0600-file secret store, NIO relay WebSocket). The image binary is a fully-static
+# x86_64-musl build via Swift's Static Linux SDK — cross-compiles at native speed from ANY host
+# arch (including the arm64 swift container on an Apple-silicon Mac), no Swift runtime libs to
+# ship. The proven recipe is scripted:
 #
-#   swift build -c release --product nucleicd   # on a Linux Swift toolchain, when the port lands
-#   cp .build/release/nucleicd containers/nucleic-runner/
-#   docker build containers/nucleic-runner
+#   docker run --rm -v "$PWD":/src -w /src swift:6.3-bookworm scripts/build-nucleicd-linux.sh
+#   cp .build/x86_64-swift-linux-musl/release/nucleicd containers/nucleic-runner/
+#   docker build --platform linux/amd64 -t nucleic-runner containers/nucleic-runner
 #
-# The wrangler `containers` block in cloud/nucleic-runner/wrangler.jsonc stays commented until
-# this builds; nothing else in the runner stack depends on it (the Worker + pool DO deploy and
-# run today, and a self-hosted Mac runs `nucleicd` natively without any container).
+# Verified end to end: the static amd64 binary (run under qemu-x86_64) enrolls with the deployed
+# relay, listens on it, and mints working pairing codes.
+#
+# ── Gates before this deploys to Cloudflare ──────────────────────────────────────────────────
+#   • The FROM base below (nucleic-sandbox) is **arm64-only today** — its CI must publish a
+#     linux/amd64 variant first (CLOUD_RUNTIME §3.2 names this exact work: "CI adds linux/amd64
+#     (Cloudflare requirement) alongside arm64 and smoke-tests each CLI per-arch").
+#   • Push this image to a registry, then uncomment the wrangler `containers` block in
+#     cloud/nucleic-runner/wrangler.jsonc. The Worker + pool DO deploy and run without it, and a
+#     self-hosted box runs `nucleicd` natively with no container at all.
 FROM ghcr.io/abkslm/nucleic-sandbox:v5
-
-# Swift runtime libraries for the daemon. Static-stdlib builds can skip this layer; keeping it
-# explicit documents the dependency either way.
-# (When the Linux port lands, prefer: swift build -Xswiftc -static-stdlib.)
 
 COPY nucleicd /usr/local/bin/nucleicd
 

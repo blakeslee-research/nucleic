@@ -400,7 +400,7 @@ final class LiveActivityManager {
         case .codex, .codexExec: .codex
         case .grok: .grok
         // ACP wrapper agents share the generic "Agent" tag/tint in the Live Activity for now.
-        case .opencode, .hermes, .cursorAgent: .other
+        case .opencode, .openclaw, .hermes, .cursorAgent, .acp: .other
         }
     }
 

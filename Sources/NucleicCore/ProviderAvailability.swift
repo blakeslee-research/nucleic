@@ -59,14 +59,15 @@ public enum ProviderAvailability {
         let isAuthenticated: @Sendable () -> Bool
     }
 
-    private static let probes: [Probe] = [
-        Probe(backend: .claudeCode, name: "Claude Code", executable: "claude",
+    private static var probes: [Probe] {
+        return [
+            Probe(backend: .claudeCode, name: "Claude Code", executable: "claude",
               isAuthenticated: {
                   // ANTHROPIC_API_KEY (Claude Code prefers it over OAuth), else the login
                   // keychain item Claude Code writes (read via the existing usage fetcher).
                   envKeyPresent("ANTHROPIC_API_KEY") || SubscriptionUsageFetcher.oauthToken() != nil
               }),
-        Probe(backend: .codex, name: "Codex", executable: "codex",
+            Probe(backend: .codex, name: "Codex", executable: "codex",
               isAuthenticated: {
                   // OPENAI_API_KEY, else the credentials `codex login` writes.
                   envKeyPresent("OPENAI_API_KEY") || credentialFileExists(".codex/auth.json")
@@ -74,14 +75,16 @@ public enum ProviderAvailability {
     ]
         // The ACP agents (Grok + the wrapper agents) share one probe shape driven by their profile:
         // any auth env var present, else the CLI's on-disk credential file. Listed after the
-        // native providers, in `ACPAgent.all` order.
-        + ACPAgent.all.map { agent in
+        // native providers, in `ACPAgent.configured` order.
+        + ACPAgent.configured.map { agent in
             Probe(backend: agent.backend, name: agent.displayName, executable: agent.executable,
                   isAuthenticated: {
-                      agent.authEnvVars.contains(where: envKeyPresent)
+                      agent.authenticationIsManagedByAgent
+                          || agent.authEnvVars.contains(where: envKeyPresent)
                           || (agent.credentialFile.map(credentialFileExists) ?? false)
                   })
         }
+    }
 
     /// Probe every provider concurrently, returning their statuses in display order.
     public static func probeAll(processHost: ProcessHost = ProcessHost()) async -> [ProviderStatus] {
