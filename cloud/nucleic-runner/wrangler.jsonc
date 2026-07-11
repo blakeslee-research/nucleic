@@ -35,14 +35,14 @@
 	// item 3a) and runner-image.yml (this image, item 3b). A private GHCR package also needs
 	// `wrangler containers registries configure ghcr.io` once. Until then deploys go out
 	// without the containers block; `npm run check` stays green either way.
-	// "containers": [
+	"containers": [
 	// 	{
-	// 		"class_name": "RunnerContainer",
-	// 		"image": "ghcr.io/abkslm/nucleic-runner:v1",
-	// 		"max_instances": 16,
-	// 		"instance_type": "standard"
-	// 	}
-	// ],
+			"class_name": "RunnerContainer",
+ 			"image": "ghcr.io/abkslm/nucleic-runner:v1",
+	 		"max_instances": 16,
+	 		"instance_type": "standard"
+	 	}
+	],
 	// Enroll challenges, pool credential hashes, revocations.
 	// Create with `wrangler kv namespace create NUCLEIC_RUNNER_TOKENS` and paste the id.
 	"kv_namespaces": [
