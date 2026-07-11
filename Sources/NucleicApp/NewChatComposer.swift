@@ -710,8 +710,9 @@ struct NewChatComposerSheet: View {
             background: store.newChatComposerStartsInBackground,
             initialEphemeral: store.newChatComposerStartsEphemeral)
             // The panel keeps its own rounded card chrome; the sheet shrink-wraps it into a
-            // compact popover bar (it is not meant to fill the window).
-            .background(.regularMaterial, in: .rect(cornerRadius: 16))
+            // compact popover bar (it is not meant to fill the window). The card is backed by
+            // the system Liquid Glass material so it samples and refracts the window behind it.
+            .glassEffect(.regular, in: .rect(cornerRadius: 16))
             // A click in the empty space around the panel dismisses it — the click-outside-to-close
             // feel of a popover. The panel's own material intercepts its clicks, so only the
             // surrounding space dismisses.
