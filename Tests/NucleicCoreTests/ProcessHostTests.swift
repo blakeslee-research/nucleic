@@ -73,6 +73,19 @@ import Testing
         #expect(pinned["MCP_TOOL_TIMEOUT"] == "2147483647")
     }
 
+    /// A gated MCP tool call (e.g. `approve`, `AskUserQuestion`) suspends on a human and emits no
+    /// progress, so the CLI's MCP tool *idle* timeout (5 min for our HTTP approval server) would abort
+    /// it even though the wall-clock `MCP_TOOL_TIMEOUT` is pinned high. We pin the idle timeout to 0
+    /// (disable the check) on every spawn, and the pinned env must still carry the other timeouts.
+    @Test func mcpToolIdleTimeoutIsDisabled() {
+        #expect(ClaudeCodeBackend.mcpToolIdleTimeoutEnv["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] == "0")
+        let pinned = ClaudeCodeBackend.pinnedChildEnv
+        #expect(pinned["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] == "0")
+        #expect(pinned["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "0")
+        #expect(pinned["MCP_TIMEOUT"] == "60000")
+        #expect(pinned["MCP_TOOL_TIMEOUT"] == "2147483647")
+    }
+
     /// The background-wait cutoff detector matches the CLI's actual warning (so the loss is surfaced)
     /// but not unrelated stderr chatter that merely mentions one of the words.
     @Test func detectsBackgroundWaitCutoffWarning() {

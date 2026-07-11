@@ -22,15 +22,46 @@
 # relay, listens on it, and mints working pairing codes.
 #
 # ── Gates before this deploys to Cloudflare ──────────────────────────────────────────────────
-#   • The FROM base below (nucleic-sandbox) is **arm64-only today** — its CI must publish a
-#     linux/amd64 variant first (CLOUD_RUNTIME §3.2 names this exact work: "CI adds linux/amd64
-#     (Cloudflare requirement) alongside arm64 and smoke-tests each CLI per-arch").
-#   • Push this image to a registry, then uncomment the wrangler `containers` block in
-#     cloud/nucleic-runner/wrangler.jsonc. The Worker + pool DO deploy and run without it, and a
-#     self-hosted box runs `nucleicd` natively with no container at all.
-FROM ghcr.io/abkslm/nucleic-sandbox:v5
+#   • The FROM base below (nucleic-sandbox) must ship a linux/amd64 variant — Cloudflare
+#     Containers run amd64 only. That landed with sandbox tag **v6**, the first multi-arch index
+#     (linux/amd64 + linux/arm64; sandbox-image.yml, CLOUD_RUNTIME §3.2). v5 was arm64-only, so
+#     the amd64 `RUN` layers here failed with exit 255 ("exec format" on the wrong-arch base) —
+#     keep this pinned at a multi-arch tag.
+#   • Push this image to **Cloudflare's managed registry** (`registry.cloudflare.com/<ACCOUNT_ID>/
+#     nucleic-runner`) — NOT GHCR, which Wrangler/Cloudflare Containers can't pull without extra
+#     `wrangler containers registries configure` + credentials. `wrangler containers push` handles
+#     auth (CLOUDFLARE_API_TOKEN) and Cloudflare pulls it at deploy with no further config;
+#     .github/workflows/runner-image.yml does this in CI. Then the wrangler `containers` block in
+#     cloud/nucleic-runner/wrangler.jsonc references it. The Worker + pool DO deploy and run without
+#     it, and a self-hosted box runs `nucleicd` natively with no container at all.
+#     (The FROM base below stays on GHCR — it's pulled only at build time, by Docker in CI.)
+FROM ghcr.io/abkslm/nucleic-sandbox:v6
 
 COPY nucleicd /usr/local/bin/nucleicd
+
+# Reachability transport, split by who operates the runner (WITH_TAILSCALE build arg):
+#   • Nucleic-hosted (default, WITH_TAILSCALE=0): reachable ONLY over Nucleic's own relay infra
+#     (nucleicd listens relay-only), so no tailscale is installed — it would be dead weight the
+#     cloud runner never uses. This is the image CI builds + pushes to Cloudflare
+#     (.github/workflows/runner-image.yml).
+#   • Self-hosted (WITH_TAILSCALE=1, built + tagged separately — e.g. `:self-hosted`): an operator
+#     may want the container reachable over THEIR tailnet, so we install the OS-level tailscale
+#     package here. (nucleicd's own Tailnet transport is TailscaleKit, which is Darwin-only and has
+#     no Linux build, so on Linux "tailscale" can only mean the system daemon — the operator brings
+#     a TS_AUTHKEY and runs `tailscaled` + `tailscale up` alongside the daemon.) See
+#     containers/nucleic-runner/README.md "Self-hosted variant".
+ARG WITH_TAILSCALE=0
+RUN if [ "$WITH_TAILSCALE" = "1" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends curl ca-certificates \
+        && curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg \
+            -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
+        && curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.tailscale-keyring.list \
+            -o /etc/apt/sources.list.d/tailscale.list \
+        && apt-get update \
+        && apt-get install -y --no-install-recommends tailscale \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # The runner's store lives on the container's own (ephemeral) disk; durable state rides git
 # remotes + checkpoints per CLOUD_RUNTIME §3.5. Fixed path so checkpoint tooling can find it.
