@@ -7466,6 +7466,15 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// The credential kinds this Mac can currently provide to a runner over the mesh
+    /// (ANTIMATTER_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
+    /// answered with. Drives the Settings "shared with runners" list. Reads the local
+    /// Keychain/stores, so call it off a UI refresh, not per frame.
+    public func credentialKindsSharedWithRunners() -> [CredentialKind] {
+        let deviceID = syncHostID ?? HostIdentityStore.loadOrCreate().hostID
+        return CredentialProvider(deviceID: deviceID).manifest().records.map(\.kind)
+    }
+
     /// A runner mirrored a rotated credential back and it was written into this Mac's source of
     /// truth (`credentialUpdate` — ANTIMATTER_RUNNER §6). Log for now; a future slice refreshes
     /// any live sandbox seeding. Hop to the actor so callers can be nonisolated closures.

@@ -83,16 +83,26 @@ public struct CredentialProvider: Sendable {
                     _ = ClaudeLoginKeychain.write(json)
                     landed.append(.claudeOAuth)
                 }
-            case .githubToken:
-                // A rotated GitHub token: replace the stored one (tokens carry no freshness
-                // stamp, so the runner only pushes on an actual change).
-                if let token = String(data: plaintext, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty,
-                   token != GitHubCredentialStore.loadToken() {
-                    GitHubCredentialStore.saveToken(token)
-                    landed.append(.githubToken)
+            case .codexAuth:
+                // The Codex login rotates too (last_refresh) — reconcile newest-wins into the
+                // host's ~/.codex/auth.json, the same hub the sandbox write-back uses.
+                let hostAuth = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent(".codex/auth.json").path
+                if let json = String(data: plaintext, encoding: .utf8),
+                   CodexAuthFile.shouldReplace(
+                       candidate: json, current: try? String(contentsOfFile: hostAuth, encoding: .utf8)) {
+                    try? FileManager.default.createDirectory(
+                        atPath: (hostAuth as NSString).deletingLastPathComponent,
+                        withIntermediateDirectories: true)
+                    if (try? json.write(toFile: hostAuth, atomically: true, encoding: .utf8)) != nil {
+                        try? FileManager.default.setAttributes(
+                            [.posixPermissions: 0o600], ofItemAtPath: hostAuth)
+                        landed.append(.codexAuth)
+                    }
                 }
             default:
+                // Static keys / configs (github-token, API keys, grok) don't rotate on the
+                // runner, so nothing flows back for them — the device is their source of truth.
                 break
             }
         }
@@ -120,9 +130,12 @@ public struct CredentialProvider: Sendable {
 
     // MARK: - Local sources
 
-    /// Every kind this provider knows how to read. `claude-oauth` + `github-token` today —
-    /// the two the runner lands (`RunnerCredentialVault`); grows in lockstep with that map.
-    public static let allKinds: [CredentialKind] = [.claudeOAuth, .githubToken]
+    /// Every kind this provider knows how to read — the full set the runner can land
+    /// (`RunnerCredentialVault.landings`); kept in lockstep with that table.
+    public static let allKinds: [CredentialKind] = [
+        .claudeOAuth, .codexAuth, .grokConfig,
+        .githubToken, .anthropicAPIKey, .openAIAPIKey, .xaiAPIKey,
+    ]
 
     /// The plaintext bytes for a kind, or nil when this device doesn't hold it.
     public func plaintext(for kind: CredentialKind) -> Data? {
@@ -132,14 +145,42 @@ public struct CredentialProvider: Sendable {
             // stores it as the bare OAuth object, so wrap it under `claudeAiOauth` if needed.
             guard let raw = ClaudeLoginKeychain.read() else { return nil }
             return Self.claudeCredentialsFileBytes(fromKeychainBlob: raw)
+        case .codexAuth:
+            // The Codex ChatGPT login is a plain file the host shares with its containers.
+            return fileBytes(atHomePath: ".codex/auth.json")
+        case .grokConfig:
+            return fileBytes(atHomePath: ".grok/config.toml")
         case .githubToken:
-            guard let token = GitHubCredentialStore.loadToken(),
-                  !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { return nil }
-            return Data(token.utf8)
+            return nonBlank(GitHubCredentialStore.loadToken())
+        case .anthropicAPIKey:
+            // The user-supplied Control API key (Keychain), else the process env.
+            return nonBlank(ControlAPIKeyStore.load()) ?? envBytes("ANTHROPIC_API_KEY")
+        case .openAIAPIKey:
+            return nonBlank(CodexControlAPIKeyStore.load()) ?? envBytes("OPENAI_API_KEY")
+        case .xaiAPIKey:
+            // No dedicated store — xAI is env-only on the Mac today.
+            return envBytes("XAI_API_KEY")
         default:
             return nil
         }
+    }
+
+    /// Bytes of a file under the user's home, or nil if absent.
+    private func fileBytes(atHomePath path: String) -> Data? {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(path)
+        return try? Data(contentsOf: url)
+    }
+
+    /// A non-blank string as UTF-8 bytes, or nil.
+    private func nonBlank(_ value: String?) -> Data? {
+        guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return Data(value.utf8)
+    }
+
+    /// A non-blank env var as bytes, or nil.
+    private func envBytes(_ name: String) -> Data? {
+        nonBlank(ProcessInfo.processInfo.environment[name])
     }
 
     /// Wrap the raw Keychain OAuth value into the `{ "claudeAiOauth": { … } }` file shape the
@@ -156,12 +197,22 @@ public struct CredentialProvider: Sendable {
         return try? JSONSerialization.data(withJSONObject: wrapped)
     }
 
-    /// Best-effort freshness for a kind: the OAuth `expiresAt` (ms → s) when readable, else now.
-    /// A later `expiresAt` means a fresher login, so cross-device merge picks the newest.
+    /// Best-effort freshness for a kind: the rotating logins' own timestamps (Claude `expiresAt`
+    /// ms, Codex `last_refresh` s) when readable, so cross-device merge picks the newest; else
+    /// now (a static key has no lineage — the newest capture wins trivially).
     private func freshness(of kind: CredentialKind) -> Date {
-        if kind == .claudeOAuth, let raw = ClaudeLoginKeychain.read(),
-           let expiresMs = ClaudeLoginKeychain.expiresAt(raw) {
-            return Date(timeIntervalSince1970: expiresMs / 1000)
+        switch kind {
+        case .claudeOAuth:
+            if let raw = ClaudeLoginKeychain.read(), let expiresMs = ClaudeLoginKeychain.expiresAt(raw) {
+                return Date(timeIntervalSince1970: expiresMs / 1000)
+            }
+        case .codexAuth:
+            if let bytes = plaintext(for: .codexAuth), let json = String(data: bytes, encoding: .utf8),
+               let last = CodexAuthFile.lastRefresh(json) {
+                return Date(timeIntervalSince1970: last)
+            }
+        default:
+            break
         }
         return Date()
     }

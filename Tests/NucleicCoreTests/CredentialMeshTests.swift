@@ -77,6 +77,58 @@ struct CredentialMeshTests {
         }
     }
 
+    /// Every kind the provider advertises has a runner landing row, and vice versa — the two
+    /// tables stay in lockstep (a new kind needs both, or it half-works).
+    @Test func providerAndVaultKindsAgree() {
+        let vaultKinds = Set(RunnerCredentialVault.landings.map(\.kind))
+        let providerKinds = Set(CredentialProvider.allKinds)
+        #expect(vaultKinds == providerKinds)
+        // The rotating logins mirror back; static keys don't.
+        #expect(Set(RunnerCredentialVault.mirrorableKinds) == [.claudeOAuth, .codexAuth])
+    }
+
+    /// A newly added kind (Codex auth) lands to its CLI path and mirrors back like Claude.
+    @Test func codexAuthLandsAndMirrors() throws {
+        let home = tempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
+        let vault = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
+
+        let auth = Data(#"{"tokens":{"refresh_token":"r"},"last_refresh":"2026-07-09T10:56:59Z"}"#.utf8)
+        let stub = SealedCredentialRecord(
+            kind: .codexAuth, updatedAt: Date(),
+            box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+        let box = try SealedCredentialBox.seal(
+            auth, to: runnerKey.publicKey.rawRepresentation, additionalData: stub.additionalData)
+        let path = try vault.land(SealedCredentialRecord(kind: .codexAuth, updatedAt: Date(), box: box))
+        #expect(path.hasSuffix(".codex/auth.json"))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == auth)
+        // Codex is mirrorable, so a device key can receive the rotation.
+        let deviceKey = Curve25519.KeyAgreement.PrivateKey()
+        let env = vault.mirrorBackEnvelope(for: [.codexAuth], toSealingKey: deviceKey.publicKey.rawRepresentation)
+        let record = try #require(env?.records.first)
+        #expect(try record.box.open(with: deviceKey, additionalData: record.additionalData) == auth)
+    }
+
+    /// An env-backed key (xAI) lands to its file AND exports its env var for spawned agents.
+    @Test func apiKeyLandsToFileAndEnv() throws {
+        let home = tempHome()
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            unsetenv("XAI_API_KEY")
+        }
+        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
+        let vault = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
+        let stub = SealedCredentialRecord(
+            kind: .xaiAPIKey, updatedAt: Date(),
+            box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+        let box = try SealedCredentialBox.seal(
+            Data("xai-key-123".utf8), to: runnerKey.publicKey.rawRepresentation,
+            additionalData: stub.additionalData)
+        _ = try vault.land(SealedCredentialRecord(kind: .xaiAPIKey, updatedAt: Date(), box: box))
+        #expect(ProcessInfo.processInfo.environment["XAI_API_KEY"] == "xai-key-123")
+    }
+
     /// The change-gate digest: identical bytes give one digest, a rotation gives another.
     @Test func mirrorDigestTracksRotation() throws {
         let home = tempHome()

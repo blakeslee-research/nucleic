@@ -17,14 +17,16 @@ import Security
 /// where the local sandbox seeding puts them — so the existing per-turn seeding (and the CLIs
 /// themselves) pick them up unchanged.
 ///
-/// Landing map (the kinds this slice serves):
-///   • `claude-oauth`  → `<home>/.claude/.credentials.json` — what the `claude` CLI reads.
-///   • `github-token`  → `<home>/.nucleic/github-token` (0600) + `GITHUB_TOKEN` in the daemon's
-///     environment, which every spawned agent inherits. Re-exported at boot from the file.
+/// Landing map (`Landing` table below — the single source of truth):
+///   • file-native rotating logins the CLI reads directly: `claude-oauth` →
+///     `~/.claude/.credentials.json`, `codex-auth` → `~/.codex/auth.json`.
+///   • the file-native Grok config: `grok-config` → `~/.grok/config.toml`.
+///   • env-backed secrets — the GitHub token + the Anthropic/OpenAI/xAI API keys — land to a
+///     0600 nucleic-owned file AND export their env var (`GITHUB_TOKEN`, `ANTHROPIC_API_KEY`,
+///     `OPENAI_API_KEY`, `XAI_API_KEY`), re-exported at boot so spawned agents inherit them.
 ///
-/// The device-side vault (manifest mirroring across the mesh, refresh leases, the Mac's
-/// Keychain-backed capture) is the remaining half of item 5; this type is deliberately only
-/// what a runner needs to RECEIVE.
+/// The device side (`CredentialProvider`) is the counterpart — it captures these from a Mac's
+/// Keychain/stores and seals them here.
 public struct RunnerCredentialVault: Sendable {
     /// Landing root — the daemon's `$HOME` (agents and CLIs resolve their dot-dirs from it).
     public let home: URL
@@ -70,25 +72,54 @@ public struct RunnerCredentialVault: Sendable {
         return key.publicKey.rawRepresentation
     }
 
-    // MARK: - Inventory
+    // MARK: - Landing map
 
-    private var claudeOAuthPath: URL {
-        home.appendingPathComponent(".claude/.credentials.json")
+    /// Where one credential kind lands on the runner and how it reaches spawned agents. The
+    /// table is the single source of truth for the inventory, landing, and mirror-back — add a
+    /// row (and a `CredentialProvider` source) to support a new kind; nothing else changes.
+    struct Landing {
+        let kind: CredentialKind
+        /// Path under the daemon's HOME (dot-dir where the CLI reads it, or a nucleic-owned file
+        /// for env-only secrets).
+        let relativePath: String
+        /// The env var to export so spawned agents inherit it (API keys / the GitHub token);
+        /// nil for file-native credentials the CLI reads directly.
+        let envVar: String?
+        /// Whether the runner's session CLI *refreshes* this in place, so a rotation is mirrored
+        /// back to devices. True for the two rotating OAuth logins; false for static keys.
+        let mirrorable: Bool
     }
-    private var githubTokenPath: URL {
-        home.appendingPathComponent(".nucleic/github-token")
+
+    /// The kinds the runner knows how to land. Claude/Codex are file-native rotating logins;
+    /// the GitHub token + the three API keys land to a nucleic-owned file AND an env var (the
+    /// value spawned agents read); Grok is a file-native config.
+    static let landings: [Landing] = [
+        Landing(kind: .claudeOAuth, relativePath: ".claude/.credentials.json", envVar: nil, mirrorable: true),
+        Landing(kind: .codexAuth, relativePath: ".codex/auth.json", envVar: nil, mirrorable: true),
+        Landing(kind: .grokConfig, relativePath: ".grok/config.toml", envVar: nil, mirrorable: false),
+        Landing(kind: .githubToken, relativePath: ".nucleic/github-token", envVar: "GITHUB_TOKEN", mirrorable: false),
+        Landing(kind: .anthropicAPIKey, relativePath: ".nucleic/anthropic-api-key", envVar: "ANTHROPIC_API_KEY", mirrorable: false),
+        Landing(kind: .openAIAPIKey, relativePath: ".nucleic/openai-api-key", envVar: "OPENAI_API_KEY", mirrorable: false),
+        Landing(kind: .xaiAPIKey, relativePath: ".nucleic/xai-api-key", envVar: "XAI_API_KEY", mirrorable: false),
+    ]
+
+    private func landing(for kind: CredentialKind) -> Landing? {
+        Self.landings.first { $0.kind == kind }
+    }
+    private func path(for kind: CredentialKind) -> URL? {
+        landing(for: kind).map { home.appendingPathComponent($0.relativePath) }
     }
 
     /// The kinds this runner is missing — what `credentialNeeded` asks connected devices for.
+    /// A device only seals the subset it actually holds, so asking for the whole missing set is
+    /// safe (over-asking costs nothing).
     public func missingKinds() -> [CredentialKind] {
-        var missing: [CredentialKind] = []
         let fm = FileManager.default
-        if !fm.fileExists(atPath: claudeOAuthPath.path) { missing.append(.claudeOAuth) }
-        if ProcessInfo.processInfo.environment["GITHUB_TOKEN"] == nil,
-           !fm.fileExists(atPath: githubTokenPath.path) {
-            missing.append(.githubToken)
+        return Self.landings.compactMap { landing in
+            if let env = landing.envVar, ProcessInfo.processInfo.environment[env] != nil { return nil }
+            let path = home.appendingPathComponent(landing.relativePath).path
+            return fm.fileExists(atPath: path) ? nil : landing.kind
         }
-        return missing
     }
 
     // MARK: - Landing
@@ -98,20 +129,16 @@ public struct RunnerCredentialVault: Sendable {
     }
 
     /// Open one sealed record (the kind string is the AAD — a box can't be replayed as a
-    /// different kind) and land the plaintext at its path, 0600 under a 0700 parent. Returns
-    /// the landed path for logging.
+    /// different kind) and land the plaintext at its path, 0600 under a 0700 parent, exporting
+    /// its env var when it has one. Returns the landed path for logging.
     @discardableResult
     public func land(_ record: SealedCredentialRecord) throws -> String {
-        let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
-        let plaintext = try record.box.open(with: key, additionalData: record.additionalData)
-
-        let destination: URL
-        switch record.kind {
-        case .claudeOAuth: destination = claudeOAuthPath
-        case .githubToken: destination = githubTokenPath
-        default:
+        guard let landing = landing(for: record.kind) else {
             throw UnsupportedKind(description: "no landing path for credential kind \(record.kind.rawValue)")
         }
+        let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
+        let plaintext = try record.box.open(with: key, additionalData: record.additionalData)
+        let destination = home.appendingPathComponent(landing.relativePath)
 
         let fm = FileManager.default
         try fm.createDirectory(
@@ -120,40 +147,47 @@ public struct RunnerCredentialVault: Sendable {
         try plaintext.write(to: destination, options: .atomic)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
 
-        if record.kind == .githubToken,
-           let token = String(data: plaintext, encoding: .utf8)?
-               .trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
-            setenv("GITHUB_TOKEN", token, 1)
+        if let env = landing.envVar, let value = Self.envValue(from: plaintext) {
+            setenv(env, value, 1)
         }
         return destination.path
     }
 
-    /// Boot-time re-export: a github token landed on a previous boot lives in the file; put it
-    /// back into the daemon's environment so spawned agents inherit it.
+    /// The env-var string for an env-backed credential: the trimmed contents (a token / key is a
+    /// single line). Nil when blank.
+    private static func envValue(from plaintext: Data) -> String? {
+        guard let s = String(data: plaintext, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        return s
+    }
+
+    /// Boot-time re-export: env-backed credentials landed on a previous boot live in files; put
+    /// each back into the daemon's environment so spawned agents inherit it (the value's still on
+    /// disk from the last boot, but the env var is fresh each process).
     public func exportPersistedTokens() {
-        guard ProcessInfo.processInfo.environment["GITHUB_TOKEN"] == nil,
-              let data = try? Data(contentsOf: githubTokenPath),
-              let token = String(data: data, encoding: .utf8)?
-                  .trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty
-        else { return }
-        setenv("GITHUB_TOKEN", token, 1)
+        for landing in Self.landings {
+            guard let env = landing.envVar,
+                  ProcessInfo.processInfo.environment[env] == nil,
+                  let data = try? Data(contentsOf: home.appendingPathComponent(landing.relativePath)),
+                  let value = Self.envValue(from: data)
+            else { continue }
+            setenv(env, value, 1)
+        }
     }
 
     // MARK: - Mirror-back (runner → device, the syncClaudeLoginBack analogue)
 
-    /// The kinds whose in-place refresh the runner mirrors back to devices. `claude-oauth`
-    /// rotates (~daily, refresh-token roll); `github-token` doesn't refresh, so it's excluded
-    /// (a device change flows the other way, device→runner). Grows with the landing map.
-    public static let mirrorableKinds: [CredentialKind] = [.claudeOAuth]
+    /// The kinds whose in-place refresh the runner mirrors back to devices — the rotating OAuth
+    /// logins (Claude ~daily, Codex on its own cadence). Static keys and file configs don't
+    /// rotate, so a change there flows the other way (device→runner). Derived from the table.
+    public static let mirrorableKinds: [CredentialKind] =
+        landings.filter(\.mirrorable).map(\.kind)
 
     /// The current on-disk plaintext for a kind the runner holds — what a session's CLI may have
     /// *refreshed* in place during a turn. Nil when absent.
     public func currentPlaintext(for kind: CredentialKind) -> Data? {
-        switch kind {
-        case .claudeOAuth: return try? Data(contentsOf: claudeOAuthPath)
-        case .githubToken: return try? Data(contentsOf: githubTokenPath)
-        default: return nil
-        }
+        guard let path = path(for: kind) else { return nil }
+        return try? Data(contentsOf: path)
     }
 
     /// A content digest of the credential the runner holds for `kind` — the change signal that
