@@ -20,7 +20,10 @@ extension MacVMEngine {
     /// in `scripts/provision-macos-guest.sh`, a new `NucleicVMAgent` capability, or a change to the
     /// default packages/apps baked in. (Kept in lockstep with those assets exactly like the container
     /// image tag is kept in lockstep with `containers/nucleic-sandbox/Dockerfile`.)
-    public static let macOSProvisioningRecipe = 1
+    // v2: Phase 4 bakes the major dev toolchains into the base — Rust (rustc/cargo/rustup), Go, plus
+    //     cmake/make/pkg-config + more common CLI tools — and adds ~/.cargo/bin & ~/go/bin to the
+    //     /etc/zshenv PATH, so every clone is born build-ready for JS/Python/Rust/Go/C++.
+    public static let macOSProvisioningRecipe = 2
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
