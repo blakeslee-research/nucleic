@@ -599,6 +599,50 @@ import Testing
         #expect(selected == current.id)
     }
 
+    @Test func pictureInPictureListOrdersBackgroundVMsExcludingOpen() {
+        let old = Date(timeIntervalSince1970: 1_000)
+        let new = Date(timeIntervalSince1970: 2_000)
+        let open = summary(id: "AAAAAAAA", status: .running, lastUser: new, updated: new)
+        let working = summary(id: "BBBBBBBB", status: .running, lastUser: old, updated: old)
+        let idleNewer = summary(id: "CCCCCCCC", status: .awaitingInput, lastUser: new, updated: new)
+        let idleOlder = summary(id: "DDDDDDDD", status: .awaitingInput, lastUser: old, updated: old)
+        let running = [open, working, idleNewer, idleOlder].map { MacVMManager.vmName(for: $0.id) }
+
+        let ids = AppStore.pictureInPictureVMSessionIDs(
+            runningVMNames: running, openSessionID: open.id,
+            preferredSessionID: nil, summaries: [open, working, idleNewer, idleOlder])
+
+        // Open session excluded; a turn in flight leads, then most-recently-updated among the idle.
+        #expect(ids == [working.id, idleNewer.id, idleOlder.id])
+    }
+
+    @Test func pictureInPictureListFloatsPreferredCardFirst() {
+        let old = Date(timeIntervalSince1970: 1_000)
+        let new = Date(timeIntervalSince1970: 2_000)
+        let working = summary(id: "BBBBBBBB", status: .running, lastUser: new, updated: new)
+        let picked = summary(id: "CCCCCCCC", status: .awaitingInput, lastUser: old, updated: old)
+        let running = [working, picked].map { MacVMManager.vmName(for: $0.id) }
+
+        let ids = AppStore.pictureInPictureVMSessionIDs(
+            runningVMNames: running, openSessionID: SessionID(rawValue: "AAAAAAAA"),
+            preferredSessionID: picked.id, summaries: [working, picked])
+
+        // The user's hand-picked card leads even over a working session; it's a bias, not a filter.
+        #expect(ids == [picked.id, working.id])
+    }
+
+    @Test func pictureInPictureListEmptyWhenOnlyOpenOwnsVM() {
+        let at = Date(timeIntervalSince1970: 1_000)
+        let owner = summary(id: "AAAAAAAA", status: .running, lastUser: at, updated: at)
+        let running = [MacVMManager.linuxVMName(for: owner.id)]
+
+        let ids = AppStore.pictureInPictureVMSessionIDs(
+            runningVMNames: running, openSessionID: owner.id,
+            preferredSessionID: nil, summaries: [owner])
+
+        #expect(ids.isEmpty)
+    }
+
 
 
     // MARK: - Guidance

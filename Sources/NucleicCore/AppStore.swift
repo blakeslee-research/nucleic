@@ -1953,40 +1953,62 @@ public final class AppStore: ConflictArbiter {
         return candidates.sorted { $0.lastUsed < $1.lastUsed }.map(\.name)
     }
 
-    /// Pick the session whose running guest should occupy the single floating VM monitor. The open
-    /// session is deliberately excluded while any background owner exists: its guest belongs in the
-    /// in-chat monitor, while Picture in Picture exists to keep a different session's guest visible.
+    /// Local, non-archived sessions that currently have a running macOS or Linux guest — the pool the
+    /// floating PiP monitor draws from. Shared by the single-featured selector and the ordered
+    /// fan-candidate list so both agree on membership.
+    private nonisolated static func localPiPVMSessions(
+        runningVMNames: [String], summaries: [SessionSummary]
+    ) -> [SessionSummary] {
+        let running = Set(runningVMNames)
+        return summaries.filter { summary in
+            summary.hostID == nil && !summary.archived && (
+                running.contains(MacVMManager.vmName(for: summary.id)) ||
+                running.contains(MacVMManager.linuxVMName(for: summary.id)))
+        }
+    }
+
+    /// The background sessions whose running guest can occupy the floating PiP monitor, ordered so the
+    /// one that should be featured (the "top" card of the stack) is **first**. The open session is
+    /// excluded throughout: its guest belongs in the in-chat monitor, while Picture in Picture exists to
+    /// keep *other* sessions' guests visible. This is the source list for the PiP stack + hover fan-out.
     ///
-    /// Keep the currently floated owner when possible so several background VMs do not make the PiP
-    /// jump between screens on every poll. Otherwise prefer a working session, then the most recently
-    /// updated one. When the open session owns the only running VM, return it as a dormant selection;
+    /// Ordering: the user's last hand-picked card (`preferredSessionID`) sorts first while it's still a
+    /// running background VM — a transient bias, not a hard pin, that also keeps the currently-floated
+    /// owner stable so several background VMs don't make the PiP jump every poll. Otherwise prefer a
+    /// working session (a turn in flight), then the most recently updated one.
+    public nonisolated static func pictureInPictureVMSessionIDs(
+        runningVMNames: [String], openSessionID: SessionID?,
+        preferredSessionID: SessionID?, summaries: [SessionSummary]
+    ) -> [SessionID] {
+        localPiPVMSessions(runningVMNames: runningVMNames, summaries: summaries)
+            .filter { $0.id != openSessionID }
+            .sorted { lhs, rhs in
+                let lhsPreferred = lhs.id == preferredSessionID
+                let rhsPreferred = rhs.id == preferredSessionID
+                if lhsPreferred != rhsPreferred { return lhsPreferred }
+                if lhs.status.hasTurnInFlight != rhs.status.hasTurnInFlight {
+                    return lhs.status.hasTurnInFlight
+                }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            .map(\.id)
+    }
+
+    /// Pick the single session whose running guest should occupy the featured (top) floating VM monitor
+    /// — the head of ``pictureInPictureVMSessionIDs(runningVMNames:openSessionID:preferredSessionID:summaries:)``,
+    /// with `currentSessionID` biasing the currently-floated owner to the front. When no background VM is
+    /// running but the open session owns the only running guest, return it as a *dormant* selection;
     /// RootView keeps it cached (but hidden) so switching away can float it immediately.
     public nonisolated static func pictureInPictureVMSessionID(
         runningVMNames: [String], openSessionID: SessionID?, currentSessionID: SessionID?,
         summaries: [SessionSummary]
     ) -> SessionID? {
-        let running = Set(runningVMNames)
-        let local = summaries.filter { summary in
-            summary.hostID == nil && !summary.archived && (
-                running.contains(MacVMManager.vmName(for: summary.id)) ||
-                running.contains(MacVMManager.linuxVMName(for: summary.id)))
+        if let featured = pictureInPictureVMSessionIDs(
+            runningVMNames: runningVMNames, openSessionID: openSessionID,
+            preferredSessionID: currentSessionID, summaries: summaries).first {
+            return featured
         }
-        if let currentSessionID,
-           currentSessionID != openSessionID,
-           local.contains(where: { $0.id == currentSessionID }) {
-            return currentSessionID
-        }
-        if let background = local
-            .filter({ $0.id != openSessionID })
-            .sorted(by: {
-                if $0.status.hasTurnInFlight != $1.status.hasTurnInFlight {
-                    return $0.status.hasTurnInFlight
-                }
-                return $0.updatedAt > $1.updatedAt
-            })
-            .first {
-            return background.id
-        }
+        let local = localPiPVMSessions(runningVMNames: runningVMNames, summaries: summaries)
         return local.contains(where: { $0.id == openSessionID }) ? openSessionID : nil
     }
 

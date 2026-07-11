@@ -14,10 +14,14 @@ struct RootView: View {
     /// so the event-driven `syncPictureInPictureMonitor` calls can tell a paused guest from a live one
     /// without re-polling — a suspended guest's PiP retracts until it resumes.
     @State private var pausedVMNames: Set<String> = []
-    /// The session whose running guest is assigned to the single PiP window. This is intentionally
+    /// The session whose running guest is assigned to the featured (top) PiP window. This is intentionally
     /// independent of openSession: it remains cached while its owner is selected (and the PiP is
     /// hidden), then appears immediately when the user switches to another session.
     @State private var pictureInPictureVMSession: Session?
+    /// The ordered background sessions with running guests (featured first) that the PiP stack fans out
+    /// to on hover. Resolved from `AppStore.pictureInPictureVMSessionIDs` each poll and cached so the
+    /// event-driven `syncPictureInPictureMonitor` calls can reuse it without re-resolving.
+    @State private var pictureInPictureVMCandidates: [Session] = []
     /// Which of the three things the sidebar's top region shows — recent chats (default),
     /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
     @State private var sidebarMode: SidebarMode = .recents
@@ -590,10 +594,21 @@ struct RootView: View {
             pausedVMNames = Set(running.filter(\.paused).map(\.name))
             let hasVM = openSessionHasRunningVM(in: runningNames)
             openSessionHasVM = hasVM
+            // The user's hand-picked "top" card biases selection until its VM is gone (or its chat is
+            // opened), at which point it's cleared and the auto-driver resumes.
+            let preferred = VMMonitorPiPState.shared.userFeaturedSessionID
+            let candidateIDs = AppStore.pictureInPictureVMSessionIDs(
+                runningVMNames: runningNames,
+                openSessionID: store.openSessionID,
+                preferredSessionID: preferred,
+                summaries: store.summaries)
+            if let preferred, !candidateIDs.contains(preferred) {
+                VMMonitorPiPState.shared.userFeaturedSessionID = nil
+            }
             let pipSessionID = AppStore.pictureInPictureVMSessionID(
                 runningVMNames: runningNames,
                 openSessionID: store.openSessionID,
-                currentSessionID: pictureInPictureVMSession?.id,
+                currentSessionID: preferred ?? pictureInPictureVMSession?.id,
                 summaries: store.summaries)
             if pipSessionID != pictureInPictureVMSession?.id {
                 if pipSessionID == store.openSessionID {
@@ -604,6 +619,18 @@ struct RootView: View {
                     pictureInPictureVMSession = nil
                 }
             }
+            // Resolve the ordered fan candidates (background VMs, featured first) to Sessions for the
+            // hover fan-out. The featured one reuses the just-resolved session; the rest come from each
+            // live controller's cheap snapshot.
+            var candidates: [Session] = []
+            for id in candidateIDs {
+                if let featured = pictureInPictureVMSession, featured.id == id {
+                    candidates.append(featured)
+                } else if let session = await store.liveSnapshot(id)?.session {
+                    candidates.append(session)
+                }
+            }
+            pictureInPictureVMCandidates = candidates
             // The docked, in-column monitor (off by default). `autoRevealVMMonitor` respects a monitor
             // the user closed by hand, so the close button isn't fighting this loop.
             if MacVMSettings.autoOpenVMMonitors, hasVM {
@@ -641,7 +668,10 @@ struct RootView: View {
             VMMonitorPiPController.shared.hideForSuspension()
             return
         }
-        VMMonitorPiPController.shared.show(session: session, store: store)
+        // Exclude the featured session from the fan candidates it hands to the controller only if it
+        // somehow isn't first; the controller already fans `candidates` minus the featured one.
+        VMMonitorPiPController.shared.show(
+            session: session, candidates: pictureInPictureVMCandidates, store: store)
     }
 
     /// Whether the currently open chat has a macOS or Linux VM running right now — the gate for the
