@@ -68,6 +68,16 @@ jobs:
         run: |
           chmod +x containers/nucleic-runner/nucleicd
           file containers/nucleic-runner/nucleicd
+          # Independent egress probe: can THIS runner reach the relay's enroll endpoint, and what
+          # does it answer? Isolates a runner-network/relay problem from a Swift-binary (static-musl
+          # URLSession/libcurl) problem — the daemon's own enroll POST goes through URLSession.
+          echo "----- relay egress probe (curl) -----"
+          curl -sS -m 15 -o /tmp/relay.out -w 'HTTP %{http_code} in %{time_total}s\n' \
+            -X POST https://relay.nucleic.blakeslee.xyz/v1/relay/enroll/challenge \
+            -H 'content-type: application/json' -d '{"staticKey":"probe"}' \
+            || echo "curl failed: exit $?"
+          head -c 400 /tmp/relay.out 2>/dev/null; echo
+          echo "-------------------------------------"
           # Don't let `set -e` abort before we've printed the log: capture the exit code, then
           # decide. `timeout` returns 124 when it had to kill a still-running daemon (the healthy
           # case — nucleicd runs forever); a clean SIGTERM shutdown returns 0. Any other code is a
