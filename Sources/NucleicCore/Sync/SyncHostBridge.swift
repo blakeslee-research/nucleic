@@ -12,7 +12,7 @@ public protocol SyncHostBridge: Sendable {
     var capabilities: WireCapabilities { get async }
     /// What kind of host this is (`PeerKind`), stamped into `Welcome.hostKind` so a device
     /// pairing directly with it pins the right kind. Defaulted `.mac`; a runner's bridge returns
-    /// `.cloud` (docs/ANTIMATTER_RUNNER.md §3).
+    /// `.cloud` (docs/CARBON_RUNNER.md §3).
     var hostKind: PeerKind { get async }
     /// The model/effort catalog the phone's pickers mirror (SYNC §5.2), sent in `Welcome`.
     var modelCatalog: WireModelCatalog { get async }
@@ -149,8 +149,8 @@ public protocol SyncHostBridge: Sendable {
     /// The source abandoned the transfer; discard any staged data.
     func receiveTransferCancel(_ transferID: String) async
 
-    // MARK: Antimatter runner — intelligence delegation + credential mesh
-    // (docs/ANTIMATTER_RUNNER.md §5–6.) All defaulted no-op: a Mac host today neither delegates
+    // MARK: Carbon runner — intelligence delegation + credential mesh
+    // (docs/CARBON_RUNNER.md §5–6.) All defaulted no-op: a Mac host today neither delegates
     // intelligence nor ingests mesh credentials — it just doesn't advertise
     // `canDelegateIntelligence` / `canReceiveSealedCredentials`. A runner host's bridge overrides
     // these.
@@ -160,7 +160,7 @@ public protocol SyncHostBridge: Sendable {
     func receiveIntelligenceResult(_ result: WireIntelligenceResult, from deviceID: String) async
 
     /// A connected device advertised `canProvideIntelligence` — enroll it as a worker in this
-    /// host's mesh AFM queue (ANTIMATTER_RUNNER §5). `connectionID` scopes the registration to
+    /// host's mesh AFM queue (CARBON_RUNNER §5). `connectionID` scopes the registration to
     /// one connection so a superseded socket's teardown can't unregister its replacement;
     /// `send` pushes one `HostMsg.intelligenceRequest` at the device. Defaulted no-op — a host
     /// that never delegates just ignores the offer.
@@ -183,7 +183,7 @@ public protocol SyncHostBridge: Sendable {
     /// approve-scope peers. Defaulted nil — a Mac host lacks nothing over the mesh.
     func credentialNeed() async -> WireCredentialNeed?
 
-    /// The runner-pool credential this device holds (ANTIMATTER_RUNNER §0.2 item 4), pushed
+    /// The runner-pool credential this device holds (CARBON_RUNNER §0.2 item 4), pushed
     /// post-hello to control-scope peers the way relay memberships are — so every trusted mesh
     /// device manages the same pool instead of PoP-enrolling its own (which rotates the secret
     /// out from under the sharer). Defaulted nil for bridges that hold none.
@@ -197,6 +197,28 @@ public protocol SyncHostBridge: Sendable {
     /// bridges that don't create projects keep compiling — they just shouldn't advertise
     /// `canCreateProjects`.
     func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated
+
+    // MARK: Mesh casting (CastMessages.swift)
+    // Both defaulted empty so bridges that don't cast keep compiling — they just shouldn't
+    // advertise `canCast`.
+
+    /// Every (origin, channel) this host holds casts for — owned publishes AND mirrored peers'
+    /// casts — so `ConnectionHandler` can serve a `castSubscribe` catch-up pass over all of them.
+    func castTips() async -> [CastTip]
+
+    /// The catch-up reply for one (origin, channel) at the given cursor, pre-chunked into
+    /// ordered `CastCatchUp` batches (≤ `CastCatchUp.maxCastsPerBatch` each, last one
+    /// `complete: true`). State channels return the compacted snapshot (`reset: true`); stream
+    /// channels the gap `(afterSeq, tip]`, or a reset when the cursor fell below the retention
+    /// floor.
+    func castCatchUp(origin: String, channel: String, afterSeq: UInt64) async -> [CastCatchUp]
+
+    /// Mesh dispatch: start a chat and answer with a correlated, definitive outcome —
+    /// idempotent per `requestID` (a repeated id acks the already-created session and starts
+    /// nothing, so the dispatcher's timeout-retry can never double-start). Defaulted to a
+    /// failure outcome so bridges that don't dispatch keep compiling — they just shouldn't
+    /// advertise `canAcknowledgeDispatch`.
+    func startChatAcknowledged(_ request: StartChatRequest, requestID: String) async -> WireChatStarted
 }
 
 extension SyncHostBridge {
@@ -250,6 +272,15 @@ extension SyncHostBridge {
     public func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
         throw WireError(code: .unsupported, message: "This host can't create projects.")
     }
+
+    public func castTips() async -> [CastTip] { [] }
+    public func castCatchUp(origin: String, channel: String, afterSeq: UInt64) async -> [CastCatchUp] { [] }
+
+    public func startChatAcknowledged(
+        _ request: StartChatRequest, requestID: String
+    ) async -> WireChatStarted {
+        WireChatStarted(requestID: requestID, error: "This host can't accept mesh dispatches.")
+    }
 }
 
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's
@@ -278,4 +309,8 @@ public enum HostBroadcast: Sendable {
     case macPairRequested(WireMacPairRequest)
     /// The pending Mac-pair was answered/withdrawn — clients dismiss the forwarded prompt.
     case macPairResolved(deviceID: String, approved: Bool)
+    /// A batch of mesh casts to fan out (mesh casting) — a local publish, or the freshly
+    /// inserted subset of a peer's casts being re-forwarded. Per-connection filtering (client
+    /// opt-in, channel scope, echo suppression) happens in `ConnectionHandler.deliver`.
+    case casts([WireCast])
 }

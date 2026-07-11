@@ -121,7 +121,7 @@ struct NucleicApp: App {
                 }
             }
             store.intelligence = AppleIntelligenceProvider()
-            // Offer this Mac as a mesh intelligence executor (ANTIMATTER_RUNNER §5): a runner
+            // Offer this Mac as a mesh intelligence executor (CARBON_RUNNER §5): a runner
             // peer's AFM queue may place delegated work here. Desktop class — eligible for
             // every priority tier — with the chip name driving the queue's power bias. Only
             // where Foundation Models exist; if the model is off/unavailable at request time
@@ -221,6 +221,9 @@ struct NucleicApp: App {
                     // abandoned locks now; a tombstoned source's commit finishes when its peer
                     // reconnects (via `meshPeersChanged`).
                     await store.recoverInterruptedTransfers()
+                    // Seed the fleet activity feed from the durable cast table (mesh casting) —
+                    // items published while the app was closed render immediately.
+                    await store.seedActivityFeed()
                     await store.loadTodos()
                     await reconcileDefaultModel()
                     store.startQuotaPolling()

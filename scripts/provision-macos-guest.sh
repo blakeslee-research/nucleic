@@ -69,6 +69,16 @@ else
   sudo -v
 fi
 
+# Keep passwordless sudo after the base is sealed. Agent execs have no TTY in which to answer a
+# password prompt, and this also makes hands-on/manual base provisioning match the host bootstrap.
+if ! sudo grep -Eq '^[[:space:]]*@includedir[[:space:]]+/private/etc/sudoers.d' /etc/sudoers; then
+  printf '%s\n' '@includedir /private/etc/sudoers.d' | sudo tee -a /etc/sudoers >/dev/null
+fi
+sudo mkdir -p /private/etc/sudoers.d
+printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$AGENT_USER" \
+  | sudo tee /private/etc/sudoers.d/nucleic-agent >/dev/null
+sudo chmod 0440 /private/etc/sudoers.d/nucleic-agent
+
 # ── Phases 1–2: legacy SSH access (OFF by default — the control plane is vsock) ───────────────────
 # Nucleic reaches the guest entirely over vsock now (exec + computer-use via the native in-guest
 # agent installed in Phase 7d); Remote Login and an authorized SSH key are no longer part of the

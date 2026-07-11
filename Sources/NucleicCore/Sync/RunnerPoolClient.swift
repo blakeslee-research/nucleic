@@ -8,7 +8,7 @@ import Security
 import FoundationNetworking
 #endif
 
-/// Settings → pool: the client side of the runner control plane (docs/ANTIMATTER_RUNNER.md §7–8,
+/// Settings → pool: the client side of the runner control plane (docs/CARBON_RUNNER.md §7–8,
 /// §0.2 item 4). Mirrors `RelayAccess` exactly: an X25519 proof-of-possession enrollment binds
 /// this Mac to *its* pool (`poolId = sha256(static public key)` — the same string as its
 /// `hostID`/relay roomId), the minted `poolId.poolSecret` credential lives in the login Keychain,
@@ -107,15 +107,17 @@ public actor RunnerPoolClient {
 
     /// Push the Settings knobs. The DO re-clamps server-side (`clampSettings` — same 1…16
     /// bounds as `RunnerSettings.maxContainersRange`; keep them in lockstep), so a stale client
-    /// can't exceed the cap.
+    /// can't exceed the cap. `intelligenceMode` reaches a container as
+    /// `NUCLEIC_RUNNER_INTELLIGENCE_MODE` on its next boot (CARBON_RUNNER §5, item 6).
     public func pushSettings(
         maxContainers: Int? = nil, balancerPolicy: RunnerBalancerPolicy? = nil,
-        idleTimeoutSeconds: Int? = nil
+        idleTimeoutSeconds: Int? = nil, intelligenceMode: RunnerIntelligenceMode? = nil
     ) async throws {
         var patch: [String: Any] = [:]
         if let maxContainers { patch["maxContainers"] = maxContainers }
         if let balancerPolicy { patch["balancerPolicy"] = balancerPolicy.rawValue }
         if let idleTimeoutSeconds { patch["idleTimeoutSeconds"] = idleTimeoutSeconds }
+        if let intelligenceMode { patch["intelligenceMode"] = intelligenceMode.rawValue }
         _ = try await authed("PATCH", "/v1/pool/settings", body: patch)
     }
 
@@ -257,6 +259,9 @@ public struct RunnerPoolStatus: Decodable, Sendable, Equatable {
         public let maxContainers: Int
         public let balancerPolicy: String
         public let idleTimeoutSeconds: Int
+        /// "mesh" | "agent" | "heuristic" (CARBON_RUNNER §5); nil from a Worker that
+        /// predates the knob.
+        public let intelligenceMode: String?
     }
 
     public struct Instance: Decodable, Sendable, Equatable, Identifiable {

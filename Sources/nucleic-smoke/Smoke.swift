@@ -7,7 +7,7 @@ import FoundationNetworking
 #endif
 
 /// `nucleic-smoke` — a headless mesh client for exercising a runner end to end
-/// (docs/ANTIMATTER_RUNNER.md §0.2 item 2: the "first real agent turn on a Linux runner").
+/// (docs/CARBON_RUNNER.md §0.2 item 2: the "first real agent turn on a Linux runner").
 ///
 /// It plays the iPhone's part programmatically: pair with a host from its pairing code
 /// (`nucleic://pair?d=…`, the `--print-pairing` line), dial through the relay, start a chat in
@@ -17,7 +17,15 @@ import FoundationNetworking
 /// static musl Linux build.
 ///
 ///     nucleic-smoke '<pairing-code>' --prompt "run `echo hi` in the shell" [--project name]
-///                   [--model sku] [--timeout 300] [--deny]
+///                   [--model sku] [--timeout 300] [--deny] [--expect-intelligence]
+///
+/// It also plays an **intelligence worker** (CARBON_RUNNER §5, item 6): it advertises
+/// `canProvideIntelligence` (desktop class, so every priority tier is eligible) and answers any
+/// delegated `intelligenceRequest` with deterministic canned output — no model needed; the point
+/// is proving the wire path. With `--expect-intelligence` the exercise PASSES when a delegated
+/// `sessionName` job round-trips end to end: request received here, canned title answered, and
+/// the host's `sessionUpdated` comes back carrying that exact title. The agent turn itself may
+/// error (a bare container has no `claude`); the naming path is what's under test.
 @main
 struct Smoke {
     struct Options {
@@ -27,7 +35,13 @@ struct Smoke {
         var model: String?
         var timeoutSeconds: Double = 300
         var deny = false              // answer approvals with deny instead of allow
+        /// PASS on a delegated-intelligence round trip instead of on turn completion.
+        var expectIntelligence = false
     }
+
+    /// The canned title the worker answers a delegated `sessionName` job with — and the exact
+    /// string `--expect-intelligence` waits to see come back in a `sessionUpdated`.
+    static let cannedSessionTitle = "Mesh Delegation Proven"
 
     static func main() async {
         var options = Options()
@@ -41,6 +55,7 @@ struct Smoke {
             case "--timeout":
                 options.timeoutSeconds = Double(args.isEmpty ? "" : args.removeFirst()) ?? 300
             case "--deny": options.deny = true
+            case "--expect-intelligence": options.expectIntelligence = true
             default:
                 if options.pairingCode.isEmpty, arg.contains("d=") { options.pairingCode = arg }
                 else { fail("unknown argument: \(arg)") }
@@ -48,7 +63,7 @@ struct Smoke {
         }
         guard !options.pairingCode.isEmpty else {
             fail("usage: nucleic-smoke '<nucleic://pair?d=…>' [--prompt …] [--project …] "
-                + "[--model …] [--timeout seconds] [--deny]")
+                + "[--model …] [--timeout seconds] [--deny] [--expect-intelligence]")
         }
 
         let payload: PairingPayload
@@ -70,7 +85,14 @@ struct Smoke {
             channel: channel, identity: identity, hostStaticKey: payload.hostStaticKey,
             mode: .pair(secret: payload.pairingSecret),
             deviceID: DeviceIdentity.hostID(ofStaticKey: identity.staticPublicKey),
-            deviceLabel: "nucleic-smoke", scopeClaim: .control)
+            deviceLabel: "nucleic-smoke", scopeClaim: .control,
+            // Offer this process as a mesh AFM worker (CARBON_RUNNER §5): desktop class so
+            // every priority tier may land here, with a fake top-rank chip so a mesh-mode
+            // runner's queue prefers it. Answers are canned — the wire path is what's tested.
+            clientCaps: WireClientCapabilities(
+                mesh: 1, canProvideIntelligence: true,
+                intelligenceProfile: IntelligenceWorkerProfile(
+                    deviceClass: .desktop, chip: "Apple M4 Max")))
 
         // Hard deadline for the whole exercise — a hung relay/turn must not wedge CI.
         let timeout = Task {
@@ -90,6 +112,7 @@ struct Smoke {
         var sessionID: SessionID?
         var sawAssistantActivity = false
         var approvalsAnswered = 0
+        var intelligenceServed = 0
 
         for await event in await client.start() {
             switch event {
@@ -98,7 +121,7 @@ struct Smoke {
             case .ready(let welcome):
                 log("paired: host “\(welcome.host.hostName)” (\(welcome.hostKind ?? "mac")) "
                     + "scope=\(welcome.grantedScope) canCreateProjects=\(welcome.capabilities.canCreateProjects)")
-                // Credential settling (ANTIMATTER_RUNNER §6): a host that ingests sealed
+                // Credential settling (CARBON_RUNNER §6): a host that ingests sealed
                 // credentials pushes its `credentialNeeded` right after registration. Delay the
                 // dashboard pull so that push is consumed (and answered) BEFORE the dashboard
                 // arrives and triggers `startChat` — the turn then runs on the credentials we
@@ -124,6 +147,14 @@ struct Smoke {
                     projectID: project.id, message: options.prompt, model: options.model,
                     useWorktree: true, auto: false)))
             case .sessionUpdated(let summary):
+                // The delegated-naming proof (--expect-intelligence): the canned title we
+                // answered the sessionName job with came back as the session's actual name —
+                // the job round-tripped submit → queue → this worker → rename → broadcast.
+                if options.expectIntelligence, summary.title == cannedSessionTitle {
+                    log("PASS — delegated intelligence round-tripped: session renamed to "
+                        + "“\(summary.title)” (\(intelligenceServed) request(s) served)")
+                    exit(0)
+                }
                 // The chat we started is the session that appears (or changes) after startChat.
                 if sessionID == nil, startedChat, summary.status.hasTurnInFlight {
                     sessionID = summary.sessionID
@@ -135,6 +166,12 @@ struct Smoke {
                 guard summary.sessionID == sessionID else { break }
                 log("status: \(summary.status.rawValue)")
                 if summary.status == .error {
+                    // Under --expect-intelligence the turn is allowed to die (a bare container
+                    // has no agent CLI) — the naming push can still land after the error.
+                    if options.expectIntelligence {
+                        log("session errored (tolerated — waiting on the naming round trip)")
+                        break
+                    }
                     log("FAIL — session errored")
                     exit(1)
                 }
@@ -160,8 +197,13 @@ struct Smoke {
                 }
             case .approvalRequested(let approval):
                 answer(approval, client: client, deny: options.deny, count: &approvalsAnswered)
+            case .intelligenceRequest(let request):
+                // A mesh-mode runner delegated one AFM job here (CARBON_RUNNER §5). Render
+                // the shared template (proves the kind decodes) and answer canned output.
+                intelligenceServed += 1
+                await serveIntelligence(request, client: client)
             case .credentialNeeded(let need):
-                // The runner lacks credentials (ANTIMATTER_RUNNER §6) — play the holding
+                // The runner lacks credentials (CARBON_RUNNER §6) — play the holding
                 // device: read the local files, seal each requested kind to the runner's key,
                 // and provision. This is how a real device answers; here it's the E2E harness.
                 await provideCredentials(need, client: client)
@@ -179,6 +221,32 @@ struct Smoke {
                 break
             }
         }
+    }
+
+    /// Answer one delegated intelligence job with deterministic canned output — the worker
+    /// half of the mesh AFM queue, minus the model. `sessionName` answers the canned title the
+    /// `--expect-intelligence` proof watches for; `classifyTurn` answers the template's DONE
+    /// token; anything else gets a one-line placeholder. An unknown kind answers with `error`
+    /// set, exactly as a real executor does.
+    private static func serveIntelligence(
+        _ request: WireIntelligenceRequest, client: SyncClient
+    ) async {
+        let priority = request.priority?.rawValue ?? "background"
+        guard IntelligenceDelegate.job(for: request) != nil else {
+            log("intelligence request \(request.kind.rawValue) (\(priority)) — unknown kind, answering error")
+            await client.send(.intelligenceResult(WireIntelligenceResult(
+                id: request.id, error: "unsupported kind: \(request.kind.rawValue)")))
+            return
+        }
+        let output: String
+        switch request.kind {
+        case .sessionName: output = cannedSessionTitle
+        case .classifyTurn: output = "DONE"
+        default: output = "Delegated \(request.kind.rawValue) output"
+        }
+        log("intelligence request \(request.kind.rawValue) (\(priority)) — answering “\(output)”")
+        await client.send(.intelligenceResult(WireIntelligenceResult(
+            id: request.id, outputs: [output])))
     }
 
     /// Answer a `credentialNeeded`: seal every requested kind we can satisfy from this

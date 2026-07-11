@@ -1,4 +1,4 @@
-# Nucleic — Antimatter Runner
+# Nucleic — Carbon Cloud Runner
 
 > **Status (2026-07-10): designed; foundation implemented and verified end to end** — a Linux
 > `nucleicd` (both arches, incl. Cloudflare's required linux/amd64) boots, enrolls with the
@@ -33,8 +33,8 @@
 > shares. **Next up: item 6 — intelligence delegation's device-side executor.** §11 is the
 > handoff brief for whoever picks this up.
 >
-> The Antimatter Runner is a headless Nucleic host a user can dispatch agents onto *as if it
-> were a macOS host*. It joins the user's Antimatter mesh as `PeerKind.cloud`, speaks the
+> The Carbon Cloud Runner is a headless Nucleic host a user can dispatch agents onto *as if it
+> were a macOS host*. It joins the user's Carbon mesh as `PeerKind.cloud`, speaks the
 > existing Noise/CBOR sync protocol through the deployed relay, and provides the same backend
 > functionality the macOS app's backend provides. First deployment target is the Cloudflare
 > developer platform (Workers + Durable Objects + Containers); self-hosting (plain container,
@@ -59,7 +59,7 @@
 | `nucleicd` headless host daemon | `Sources/nucleicd/` | Runs on **macOS** (self-host rung) and **Linux** — the CLOUD_RUNTIME Phase-2 port landed (§9). Boot-verified on aarch64-glibc and on **x86_64** (fully-static musl cross-build via `scripts/build-nucleicd-linux.sh`, run under qemu): enrolls with the production relay via PoP, `listening on: relay`, mints working pairing codes, clean SIGTERM shutdown, pool heartbeats with epoch fencing (409 → exit 75) |
 | Linux protocol conformance | `swift test --filter NucleicProtocolTests` on Linux | All 162 tests green under swift-crypto — Noise handshake vectors, relay-enrollment PoP (byte-pinned against the Worker), sealed boxes. The CLOUD_RUNTIME go/no-go, answered **go** |
 | Runner container image | `containers/nucleic-runner/` | Dockerfile ships the static amd64 `nucleicd`; proven build recipe scripted (`scripts/build-nucleicd-linux.sh`) |
-| Settings ▸ Antimatter ▸ Runner UI, wired to the pool (item 4) | `RunnerSection` in `Sources/NucleicApp/RemoteAccessView.swift` → `AppStore.runnerPoolClient()` → `RunnerPoolClient` (`Sources/NucleicCore/Sync/RunnerPoolClient.swift`); PoP enroll via `RunnerEnrollment` (NucleicProtocol, context `nucleic-runner-enroll-v1:`) | Implemented: knob changes debounce-push `PATCH /settings`, Provision/Refresh drive `/provision` + `/status` (per-instance list), the one-shot pairing code surfaces after provision. Proof byte-pinned against the Worker beside the relay vectors (RelayEnrollmentTests — 169 protocol tests green on Linux); credential in Keychain (Darwin) / 0600 file (Linux) with the 401-re-enroll retry. Mesh-riding the pool credential remains (item 4 note) |
+| Settings ▸ Carbon ▸ Runner UI, wired to the pool (item 4) | `RunnerSection` in `Sources/NucleicApp/RemoteAccessView.swift` → `AppStore.runnerPoolClient()` → `RunnerPoolClient` (`Sources/NucleicCore/Sync/RunnerPoolClient.swift`); PoP enroll via `RunnerEnrollment` (NucleicProtocol, context `nucleic-runner-enroll-v1:`) | Implemented: knob changes debounce-push `PATCH /settings`, Provision/Refresh drive `/provision` + `/status` (per-instance list), the one-shot pairing code surfaces after provision. Proof byte-pinned against the Worker beside the relay vectors (RelayEnrollmentTests — 169 protocol tests green on Linux); credential in Keychain (Darwin) / 0600 file (Linux) with the 401-re-enroll retry. Mesh-riding the pool credential remains (item 4 note) |
 | Project seeding — both layers of the former dispatch gap | `NUCLEIC_RUNNER_PROJECTS` boot seeding in `Sources/nucleicd/Nucleicd.swift`; `ClientMsg.createProject` (`WireCreateProjectRequest` in `RunnerMessages.swift`, gated on `WireCapabilities.canCreateProjects`) → `SyncHostBridge.createProject` → `AppStore.addClonedProject` (controlled clone; `branch` supported), answered by `HostMsg.projectCreated` correlated on `requestID` | Implemented + tested (wire round-trip/legacy tests; iOS switches handled). Idempotent by normalized origin remote (`AppStore.projectMatching(remote:)`) — a reboot or client retry never stacks `repo-2` clones. Boot-smoke-verified on Linux |
 | Phone-initiated project creation (CLOUD_RUNTIME §6) | iOS `ProjectsView` Add Project sheet → `RemoteStore.createProject` (host picker over live hosts advertising `canCreateProjects`; `addProject` state settled by the correlated `projectCreated` reply) | Implemented; iOS builds. The project row itself arrives via the dashboard push |
 | Loopback control endpoint (item 3d) | `Sources/nucleicd/ControlEndpoint.swift`: `GET /pairing` (one-shot mint → serve → burn, then 410) + `GET /health` on `127.0.0.1:9200`; auto-on in pool mode, `NUCLEIC_RUNNER_CONTROL_PORT` opts a self-host in | Implemented; curl-verified on Linux (ok / payload / 410 / 404 / clean shutdown). This is what the Worker's `GET /v1/pool/pairing` proxy reaches |
@@ -163,7 +163,7 @@
      reconciles a mirrored-back Codex rotation newest-wins by `last_refresh` (`CodexAuthFile`)
      the way it does Claude by `expiresAt`. The two tables are lockstep-tested
      (`providerAndVaultKindsAgree`).
-   - *Mac UI:* Settings ▸ Antimatter ▸ Runner shows a read-only "Credentials shared with
+   - *Mac UI:* Settings ▸ Carbon ▸ Runner shows a read-only "Credentials shared with
      runners" list (`AppStore.credentialKindsSharedWithRunners`) — what a `credentialNeeded`
      would be answered with, sealed on request.
    - **Fully done.** Gotcha encoded in `RunnerCredentialVault.processHome`: on Linux
@@ -179,10 +179,16 @@
    .generateText`; iOS `PhoneIntelligenceExecutor` on FoundationModels), the wire additions
    (`WireIntelligenceRequest.priority`, `WireClientCapabilities.intelligenceProfile`), and
    nucleicd's `NUCLEIC_RUNNER_INTELLIGENCE_MODE` / `nucleic.runner.intelligenceMode` selection
-   (default `mesh`). **Remaining:** a Settings picker for the mode (today: defaults key + env),
-   plumbing the knob through the pool control plane to container env, and an E2E smoke on a
-   live runner (unit + integration suites are green; `nucleic-smoke` doesn't yet advertise
-   `canProvideIntelligence`).
+   (default `mesh`). The tail is done too: Settings ▸ Carbon ▸ Runner has the mode picker
+   (rides the debounced `PATCH /settings` push), the pool control plane carries
+   `intelligenceMode` in `PoolSettings` (server-clamped to the three modes; older stored
+   records read the default) and injects `NUCLEIC_RUNNER_INTELLIGENCE_MODE` into every
+   container boot (host + sandboxes), and `nucleic-smoke` plays an intelligence worker
+   (`canProvideIntelligence`, desktop profile, canned answers; `--expect-intelligence` PASSes
+   on the round trip). **E2E-verified over the production relay**: a Linux nucleicd in mesh
+   mode delegated the chat-naming job (interactive tier → the desktop-class worker), the smoke
+   answered a canned title, and the session came back renamed with it — with the agent turn
+   itself dying (no `claude` in the container), proving naming never blocks on a dead turn.
 7. **Tier-1 sandboxes in nucleicd** — a `RunnerSandboxProvider` seam calling
    `/v1/pool/sandbox/acquire`/`release` (pool side is done + tested; `at_capacity` must fall
    back to tier-0 in-place, never fail a dispatch).
@@ -249,7 +255,7 @@ against a host that happens to run in a container. So the runner is not a new pr
 
 Pairing and dispatch reuse mesh mechanics verbatim:
 
-- **Enrollment/pairing.** Provisioning happens from the Mac app (Settings ▸ Antimatter ▸
+- **Enrollment/pairing.** Provisioning happens from the Mac app (Settings ▸ Carbon ▸
   Runner) or, later, iOS. The provisioning device calls the runner control plane, which boots
   the container; `nucleicd` generates its identity *inside* the container (the private key
   never leaves it), enrolls with the relay via the existing X25519 PoP flow, and returns a
@@ -352,7 +358,11 @@ would choke on the unknown `ClientMsg` tag), and only clients advertising
 template coverage), `MeshIntelligenceQueueTests` (scheduling contracts),
 `DelegatedIntelligenceTests` (encoding/parsing/guardrails/executor), and
 `SyncHostTests.intelligenceWorkerRegistersAndRoundTripsAJob` (hello → registration → push →
-result, end to end over the real Noise/CBOR pipe).
+result, end to end over the real Noise/CBOR pipe). Live E2E: boot nucleicd with
+`NUCLEIC_RUNNER_INTELLIGENCE_MODE=mesh` + a seeded project and run
+`nucleic-smoke '<pairing>' --expect-intelligence` — it advertises the worker capability,
+serves the delegated `sessionName` job with a canned title, and PASSes when the
+`sessionUpdated` comes back carrying it (verified over the production relay on Linux).
 
 ## 6. The credential mesh
 
@@ -402,7 +412,7 @@ containers per turn, and refreshed tokens are synced *back* (`syncClaudeLoginBac
   `least-sessions` (default) or `round-robin`. Placement is a pure function
   (`placeSandbox()`), unit-tested, and returns the chosen instance + a **monotonic fencing
   epoch** (stale instances' writes are rejected — CLOUD_RUNTIME §3.3's zombie-writer answer).
-- **Max containers.** `Settings ▸ Antimatter ▸ Runner` gains a stepper
+- **Max containers.** `Settings ▸ Carbon ▸ Runner` gains a stepper
   (`nucleic.runner.maxContainers`, default 4, clamp 1…16 — mirroring
   `nucleic.macvm.maxConcurrent`'s pattern) plus a balancer-policy picker
   (`nucleic.runner.balancerPolicy`). The Mac pushes these to

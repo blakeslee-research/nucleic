@@ -193,8 +193,10 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Whether the current run is in auto-approve mode (set per run). Edit tools are routed
     /// through us even in auto mode for a conflict pre-check; on no-conflict they auto-allow.
     private var autoApprove = false
-    /// During Orchestra, native Claude Task/Agent spawns are blocked so worker creation goes through
-    /// Nucleic's managed `nucleic_subagent` tool, where model selection and lifecycle are enforced.
+    /// When set, native Claude Task/Agent spawns are blocked so subagent creation goes through
+    /// Nucleic's managed `nucleic_subagent` tool, where model selection and lifecycle are enforced and
+    /// each worker is an observed session. True for an Orchestra supervisor (non-blocking spawner) and
+    /// for a Control-project run with the blocking subagent spawner.
     private var blockNativeSubagentSpawns = false
     /// Set once the user picks "Allow for this session" on a `host_exec` prompt, so further host
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
@@ -267,9 +269,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             allowAgentContainers: resume.allowAgentContainers,
             orchestraActive: resume.orchestraActive,
             orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
+            blockingSubagentSpawner: resume.blockingSubagentSpawner,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
+            meshMessaging: resume.meshMessaging,
             appendSystemPrompt: resume.appendSystemPrompt)
         return makeStream(run: run, resumeArgs: args)
     }
@@ -338,7 +342,9 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.spawnStalled = false
         self.reportedBackgroundWaitCutoff = false
         self.autoApprove = run.autoApprove
-        self.blockNativeSubagentSpawns = run.orchestraActive && run.orchestraSubagentSpawner != nil
+        self.blockNativeSubagentSpawns =
+            (run.orchestraActive && run.orchestraSubagentSpawner != nil)
+            || run.blockingSubagentSpawner != nil
 
         do {
             // 0. Resolve the approval server for this run. Sessions that share a Nucleic Control
@@ -522,6 +528,18 @@ public actor ClaudeCodeBackend: AgentBackend {
                     return await spawner(request)
                 }
             }
+            // Managed-subagent bridge (non-Orchestra, Nucleic Control projects): the same
+            // `nucleic_subagent` tool in its BLOCKING shape — the call runs a worker session to
+            // completion and returns its final reply inline, a drop-in for the native Task/Agent tool
+            // (which is denied while this is active). Registered on the same handler slot as the
+            // Orchestra spawner; the two are mutually exclusive per run, and the absence of a
+            // `supervise` handler is what makes the tool advertise its blocking description.
+            else if let blockingSpawner = run.blockingSubagentSpawner {
+                await server.registerOrchestraSubagent(token: token) { call in
+                    let request = OrchestraSubagentRequest(task: call.task, prompt: call.prompt)
+                    return await blockingSpawner(request)
+                }
+            }
             // Supervisor drive loop: `nucleic_supervise` (block for worker events) and
             // `nucleic_reply_to_worker` (answer a worker's question). Present for an active supervisor
             // alongside the spawner.
@@ -541,6 +559,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerOrchestraAskSupervisor(token: token) { call in
                     await askSupervisor(call.question)
                 }
+            }
+            // Mesh messaging bridge: `nucleic_send_message` + `nucleic_subscribe_topic` (mesh
+            // casting "messages" channel). Present only when the user enabled agent messaging in
+            // Settings; the host stamps sender provenance, so tool args can't forge an identity.
+            if let mesh = run.meshMessaging {
+                await server.registerMeshMessaging(
+                    token: token,
+                    send: { request in await mesh.send(request) },
+                    subscribe: { topic in await mesh.subscribe(topic) },
+                    waitForMessage: { topic, timeout in await mesh.waitForMessage(topic, timeout) })
             }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
@@ -648,6 +676,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.orchestraActive, run.orchestraSubagentSpawner != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraSubagentToolName)
             }
+            // Blocking managed subagent (non-Orchestra Control run): pre-allow the same tool so its
+            // calls reach our handler directly, and so native Task/Agent (deliberately not pre-allowed)
+            // still routes through the permission path where we deny it toward `nucleic_subagent`.
+            else if run.blockingSubagentSpawner != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraSubagentToolName)
+            }
             // Supervisor drive/reply tools — pre-allowed so they reach our handlers directly, like the
             // spawner (they suspend/mutate the worker channel, never the permission path).
             if run.orchestraActive, run.orchestraSuperviseHandler != nil {
@@ -659,6 +693,13 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Worker-side ask tool — pre-allowed for a machine-spawned worker.
             if run.orchestraAskSupervisorHandler != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName)
+            }
+            // Mesh messaging tools — pre-allowed (sending text within the user's own mesh is
+            // benign; the Settings toggle is the gate, and the body size is capped host-side).
+            if run.meshMessaging != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedMeshSendMessageToolName)
+                allowedTools.append(MCPApprovalServer.qualifiedMeshSubscribeTopicToolName)
+                allowedTools.append(MCPApprovalServer.qualifiedMeshWaitForMessageToolName)
             }
             if !allowedTools.isEmpty {
                 args += ["--allowedTools", allowedTools.joined(separator: ",")]
@@ -966,9 +1007,10 @@ public actor ClaudeCodeBackend: AgentBackend {
     {
         if blockNativeSubagentSpawns, call.toolName == "Task" || call.toolName == "Agent" {
             return .deny(message:
-                "Orchestra worker spawning must go through Nucleic's `nucleic_subagent` tool so "
-                    + "Nucleic can manage the worker lifecycle and enforce the configured worker model. "
-                    + "Call `nucleic_subagent` with a short task label and complete worker prompt.")
+                "Subagent spawning must go through Nucleic's `nucleic_subagent` tool so Nucleic can "
+                    + "run the worker as an observed session (shown in the Subagents panel) and enforce "
+                    + "the configured worker model. Call `nucleic_subagent` with a short task label and "
+                    + "a complete, self-contained worker prompt — it works just like the Task tool.")
         }
 
         // Structured-edit enforcement: a raw shell command that mutates a workspace file

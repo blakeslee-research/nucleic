@@ -29,6 +29,11 @@ public actor SessionController {
     /// Optional Nucleic-managed worker spawner for Orchestra. The app supplies this so the
     /// backend's MCP tool can create ordinary observed Nucleic sessions for subagents.
     private let orchestraSubagentSpawner: OrchestraSubagentSpawner?
+    /// Optional Nucleic-managed **blocking** subagent spawner. Supplied for every session; exposed as
+    /// the `nucleic_subagent` tool (blocking shape) only when this session is on a Nucleic Control
+    /// project and is NOT an active Orchestra supervisor — see `activeBlockingSubagentSpawner`. Lets
+    /// ordinary (non-Orchestra) sessions route their subagents through observed Nucleic sessions too.
+    private let blockingSubagentSpawner: OrchestraSubagentSpawner?
     /// Supervisor-side Orchestra drive/reply handlers — exposed as `nucleic_supervise` /
     /// `nucleic_reply_to_worker` while this session is an active supervisor. Supplied for every
     /// session; gated by `orchestraActive` like `orchestraSubagentSpawner`.
@@ -38,6 +43,10 @@ public actor SessionController {
     /// machine-spawned worker session, so its presence is what marks this run as a worker (it drives
     /// both the worker briefing and the tool). See `orchestraRole`.
     private let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
+    /// Mesh messaging tool bridge (mesh casting) — exposed as `nucleic_send_message` /
+    /// `nucleic_subscribe_topic` on every run when supplied (the app supplies it only while the
+    /// Settings toggle is on).
+    private let meshMessagingHandlers: MeshMessagingHandlers?
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
@@ -64,9 +73,11 @@ public actor SessionController {
         metadataStore: (any SessionMetadataStore)? = nil,
         conversational: Bool = false,
         orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
+        meshMessagingHandlers: MeshMessagingHandlers? = nil,
         initialHistory: [AgentEvent] = [],
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -79,9 +90,11 @@ public actor SessionController {
         self.metadataStore = metadataStore
         self.conversational = conversational
         self.orchestraSubagentSpawner = orchestraSubagentSpawner
+        self.blockingSubagentSpawner = blockingSubagentSpawner
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
+        self.meshMessagingHandlers = meshMessagingHandlers
         self.history = initialHistory  // replayed transcript for a resumed session
         self.now = now
     }
@@ -259,6 +272,17 @@ public actor SessionController {
     /// backend exposes no `nucleic_subagent` tool. Gated by `orchestraActive` for the same reason.
     private var activeOrchestraSubagentSpawner: OrchestraSubagentSpawner? {
         orchestraActive ? orchestraSubagentSpawner : nil
+    }
+
+    /// The **blocking** subagent spawner to hand the backend this turn — exposed as the
+    /// `nucleic_subagent` tool (blocking shape, a native-Task drop-in) on any Nucleic Control run that
+    /// is NOT an active Orchestra supervisor. That covers ordinary chats (so their subagents become
+    /// observed Nucleic sessions in the Subagents panel) and worker sessions (so a worker's own nested
+    /// subagents are managed too). `nil` for an active supervisor (it uses the non-blocking spawner
+    /// with the supervise loop) and off-Control (native Task/Agent stay untouched there).
+    private var activeBlockingSubagentSpawner: OrchestraSubagentSpawner? {
+        guard project?.isNucleicControlled == true, !orchestraActive else { return nil }
+        return blockingSubagentSpawner
     }
 
     /// The supervisor-side drive/reply handlers to hand the backend this turn — exposed only while
@@ -975,9 +999,11 @@ public actor SessionController {
             allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
             orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
+            blockingSubagentSpawner: activeBlockingSubagentSpawner,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+            meshMessaging: meshMessagingHandlers,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
@@ -1001,9 +1027,11 @@ public actor SessionController {
             allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
             orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
+            blockingSubagentSpawner: activeBlockingSubagentSpawner,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+            meshMessaging: meshMessagingHandlers,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
@@ -1149,9 +1177,11 @@ public actor SessionController {
                 allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
                 orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
+                blockingSubagentSpawner: activeBlockingSubagentSpawner,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+                meshMessaging: meshMessagingHandlers,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
         } else {
@@ -1168,9 +1198,11 @@ public actor SessionController {
                 allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
                 orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
+                blockingSubagentSpawner: activeBlockingSubagentSpawner,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+                meshMessaging: meshMessagingHandlers,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }

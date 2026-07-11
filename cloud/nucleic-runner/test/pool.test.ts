@@ -40,6 +40,20 @@ test("clampSettings bounds maxContainers and idle timeout, keeps unknown-free", 
   assert.deepEqual(s4, DEFAULT_SETTINGS);
 });
 
+test("clampSettings accepts only known intelligence modes (item 6)", () => {
+  assert.equal(DEFAULT_SETTINGS.intelligenceMode, "mesh");
+  const agent = clampSettings(DEFAULT_SETTINGS, { intelligenceMode: "agent" });
+  assert.equal(agent.intelligenceMode, "agent");
+  const heuristic = clampSettings(agent, { intelligenceMode: "heuristic" });
+  assert.equal(heuristic.intelligenceMode, "heuristic");
+  // Garbage keeps the current value — the DO never trusts a client.
+  const bogus = clampSettings(agent, { intelligenceMode: "gpt-99" as never });
+  assert.equal(bogus.intelligenceMode, "agent");
+  // A patch that doesn't mention it leaves it untouched.
+  const untouched = clampSettings(agent, { maxContainers: 2 });
+  assert.equal(untouched.intelligenceMode, "agent");
+});
+
 test("least-sessions places on the emptiest live sandbox, ties break deterministically", () => {
   const placement = placeSandbox({
     instances: [
@@ -179,10 +193,42 @@ test("provision boots the host container once and is idempotent", async () => {
   assert.equal(first.alreadyRunning, false);
   assert.equal(started.length, 1);
   assert.equal(started[0].env.NUCLEIC_RUNNER_INSTANCE_TOKEN, "tok-pool-1-host");
+  // Intelligence mode rides every boot (item 6) — the default when never patched.
+  assert.equal(started[0].env.NUCLEIC_RUNNER_INTELLIGENCE_MODE, "mesh");
 
   const second = (await (await core.fetch(req("POST", "/provision", "pool"))).json()) as Record<string, unknown>;
   assert.equal(second.alreadyRunning, true);
   assert.equal(started.length, 1);
+});
+
+test("a patched intelligence mode reaches the next container boot (item 6)", async () => {
+  const { core, started } = makeCore();
+  const patched = (await (
+    await core.fetch(req("PATCH", "/settings", "pool", { intelligenceMode: "agent" }))
+  ).json()) as { settings: PoolSettings };
+  assert.equal(patched.settings.intelligenceMode, "agent");
+
+  await core.fetch(req("POST", "/provision", "pool"));
+  assert.equal(started[0].env.NUCLEIC_RUNNER_INTELLIGENCE_MODE, "agent");
+
+  // Sandboxes booted by acquire carry it too.
+  const boot = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(boot.decision, "boot");
+  assert.equal(started[1].env.NUCLEIC_RUNNER_INTELLIGENCE_MODE, "agent");
+});
+
+test("settings stored before the intelligenceMode field read the default", async () => {
+  const { core, storage } = makeCore();
+  // A pre-item-6 pool persisted a settings record without the field.
+  await storage.put("settings", { maxContainers: 2, balancerPolicy: "round-robin", idleTimeoutSeconds: 120 });
+  const status = (await (await core.fetch(req("GET", "/status", "pool"))).json()) as {
+    settings: PoolSettings;
+  };
+  assert.equal(status.settings.intelligenceMode, "mesh");
+  assert.equal(status.settings.maxContainers, 2);
 });
 
 test("acquire boots a sandbox, then places on it once it heartbeats ready", async () => {

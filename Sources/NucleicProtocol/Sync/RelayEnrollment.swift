@@ -43,7 +43,7 @@ public enum RelayEnrollment {
     }
 }
 
-/// Client side of runner-pool proof-of-possession enrollment (docs/ANTIMATTER_RUNNER.md §8).
+/// Client side of runner-pool proof-of-possession enrollment (docs/CARBON_RUNNER.md §8).
 /// The exact algorithm the relay uses (`RelayEnrollment` above; Worker counterpart
 /// `cloud/nucleic-runner/src/enroll.ts`) with a **different proof context**, so a proof captured
 /// for one service can never be replayed against the other. `poolId = sha256(static public key)`

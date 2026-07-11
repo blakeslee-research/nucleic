@@ -96,7 +96,7 @@ import NucleicProtocol
         // A client advertising `canProvideIntelligence` + a profile must be enrolled with the
         // bridge (→ the mesh AFM queue), receive a pushed `intelligenceRequest` through its
         // registration's send leg, and its `intelligenceResult` must land back at the bridge
-        // tagged with its deviceID (ANTIMATTER_RUNNER §5, item 6).
+        // tagged with its deviceID (CARBON_RUNNER §5, item 6).
         let bridge = FakeSyncBridge(sessions: [])
         let hostIdentity = DeviceIdentity()
         let host = SyncHost(

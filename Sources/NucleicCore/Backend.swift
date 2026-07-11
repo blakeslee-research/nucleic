@@ -185,15 +185,25 @@ public struct OrchestraSubagentRequest: Sendable, Equatable {
     }
 }
 
-/// The immediate acknowledgement of a `nucleic_subagent` spawn, serialized back to the supervisor
-/// via ``wireJSON()``. Orchestra's spawn is **non-blocking**: the tool returns as soon as the worker
-/// is registered and started, so the supervisor gets a `worker_id` to track (and drive via
-/// `nucleic_supervise` / `nucleic_reply_to_worker`) rather than the worker's final output. `denied`
-/// means the spawn was refused (feature off / app unavailable); the worker's completion, failure, and
-/// any questions arrive later as ``OrchestraWorkerEvent``s drained by `nucleic_supervise`.
+/// The result of a `nucleic_subagent` spawn, serialized back to the caller via ``wireJSON()``.
+///
+/// Two spawn shapes share this type:
+/// - **Orchestra (supervisor)**: **non-blocking** — the tool returns `.spawned` as soon as the worker
+///   is registered and started, so the supervisor gets a `worker_id` to track (and drive via
+///   `nucleic_supervise` / `nucleic_reply_to_worker`) rather than the worker's final output; the
+///   worker's completion, failure, and questions arrive later as ``OrchestraWorkerEvent``s.
+/// - **Managed subagent (non-Orchestra, Control projects)**: **blocking** — the tool runs the worker
+///   to completion and returns `.completed` with the worker's final reply inline, a drop-in for the
+///   provider-native `Task`/`Agent` subagent (which Nucleic blocks so every subagent is an observed
+///   session that shows in the Subagents panel).
+///
+/// `denied` means the spawn was refused (feature off / app unavailable / worker errored).
 public enum OrchestraSubagentResult: Sendable, Equatable {
     case denied(message: String)
     case spawned(workerID: SessionID, title: String, model: String?)
+    /// A blocking subagent that ran to completion; `output` is the worker's final reply, returned
+    /// inline as the tool result so the caller reads it like a `Task` subagent's report.
+    case completed(workerID: SessionID, title: String, model: String?, output: String)
 
     public func wireJSON() -> String {
         switch self {
@@ -209,6 +219,15 @@ public enum OrchestraSubagentResult: Sendable, Equatable {
                 "status": .string("running"),
                 "title": .string(title),
                 "model": model.map(JSONValue.string) ?? .null,
+            ]).canonicalString()
+        case .completed(let workerID, let title, let model, let output):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "worker_id": .string(workerID.rawValue),
+                "status": .string("completed"),
+                "title": .string(title),
+                "model": model.map(JSONValue.string) ?? .null,
+                "output": .string(output),
             ]).canonicalString()
         }
     }
@@ -410,6 +429,13 @@ public struct RunSpec: Sendable {
     /// Nucleic MCP tool whose calls create ordinary observed Nucleic sessions using the configured
     /// worker model, rather than letting the provider's opaque background subagent mechanism choose.
     public let orchestraSubagentSpawner: OrchestraSubagentSpawner?
+    /// Nucleic-managed **blocking** subagent spawner, used outside Orchestra on Nucleic Control
+    /// projects. When present, the backend exposes the same `nucleic_subagent` MCP tool but in its
+    /// blocking shape (the call runs a worker session to completion and returns its final reply
+    /// inline) and blocks the provider-native `Task`/`Agent` tools — so every subagent is an observed
+    /// Nucleic session that shows in the Subagents panel. Mutually exclusive with
+    /// `orchestraSubagentSpawner` (a run is either an Orchestra supervisor or a blocking-subagent run).
+    public let blockingSubagentSpawner: OrchestraSubagentSpawner?
     /// Supervisor-side Orchestra drive handler: exposes `nucleic_supervise` (drain worker events).
     /// Present alongside `orchestraSubagentSpawner` for a supervisor run.
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
@@ -418,6 +444,11 @@ public struct RunSpec: Sendable {
     /// Worker-side Orchestra handler: exposes `nucleic_ask_supervisor`. Present *only* for a
     /// machine-spawned worker run — its presence is what tells the backend this run is a worker.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
+    /// Mesh messaging tool bridge (mesh casting "messages" channel). When present, the backend
+    /// exposes `nucleic_send_message` + `nucleic_subscribe_topic` so this session can exchange
+    /// app-level messages with sessions/devices across the mesh, host-mediated (provenance is
+    /// stamped host-side). Present only when the user enabled agent messaging in Settings.
+    public let meshMessaging: MeshMessagingHandlers?
     public let mcpConfigPath: URL?
     public let appendSystemPrompt: String?
     public let extraEnv: [String: String]
@@ -441,9 +472,11 @@ public struct RunSpec: Sendable {
         allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
         orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
+        meshMessaging: MeshMessagingHandlers? = nil,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
         extraEnv: [String: String] = [:],
@@ -466,9 +499,11 @@ public struct RunSpec: Sendable {
         self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
         self.orchestraSubagentSpawner = orchestraSubagentSpawner
+        self.blockingSubagentSpawner = blockingSubagentSpawner
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
+        self.meshMessaging = meshMessaging
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
         self.extraEnv = extraEnv
@@ -508,11 +543,17 @@ public struct ResumeSpec: Sendable {
     public let orchestraActive: Bool
     /// Nucleic-managed subagent spawner for this resumed turn. See `RunSpec`.
     public let orchestraSubagentSpawner: OrchestraSubagentSpawner?
+    /// Nucleic-managed **blocking** subagent spawner for this resumed turn, re-applied each turn (the
+    /// CLI doesn't persist `--allowedTools` across `--resume`). See `RunSpec.blockingSubagentSpawner`.
+    public let blockingSubagentSpawner: OrchestraSubagentSpawner?
     /// Supervisor-side drive/reply handlers for this resumed turn, re-applied each turn. See `RunSpec`.
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
     /// Worker-side ask handler for this resumed turn (present only for worker sessions). See `RunSpec`.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
+    /// Mesh messaging tool bridge for this resumed turn, re-applied each turn (the CLI doesn't
+    /// persist `--allowedTools` across `--resume`). See `RunSpec.meshMessaging`.
+    public let meshMessaging: MeshMessagingHandlers?
     /// Re-applied every resumed turn (the CLI doesn't persist it across `--resume`), so
     /// environment guidance like the sandbox build instructions stays in effect. See `RunSpec`.
     public let appendSystemPrompt: String?
@@ -526,9 +567,11 @@ public struct ResumeSpec: Sendable {
         allowLinuxVMComputer: Bool = false, allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
         orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
+        meshMessaging: MeshMessagingHandlers? = nil,
         appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
@@ -548,9 +591,11 @@ public struct ResumeSpec: Sendable {
         self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
         self.orchestraSubagentSpawner = orchestraSubagentSpawner
+        self.blockingSubagentSpawner = blockingSubagentSpawner
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
+        self.meshMessaging = meshMessaging
         self.appendSystemPrompt = appendSystemPrompt
     }
 }

@@ -191,14 +191,14 @@ public actor SyncHost {
                 await handler?.deliverRelayMembership(membership)
             }
         }
-        // Share the runner-pool credential the same way (ANTIMATTER_RUNNER item 4): pushed on
+        // Share the runner-pool credential the same way (CARBON_RUNNER item 4): pushed on
         // every connect so trusted devices converge on the newest revision (the handler gates
         // on control scope). Best-effort, off the hello path.
         Task { [weak handler, bridge] in
             guard let credential = await bridge.runnerPoolCredential() else { return }
             await handler?.deliverRunnerPoolCredential(credential)
         }
-        // A runner missing credentials asks each connecting device (ANTIMATTER_RUNNER §6):
+        // A runner missing credentials asks each connecting device (CARBON_RUNNER §6):
         // kinds + the sealing key; a holder answers `credentialProvision`, sealed to that key.
         // Nil on a Mac host or once the runner has everything. Best-effort, off the hello path.
         Task { [weak handler, bridge] in
@@ -211,7 +211,7 @@ public actor SyncHost {
         // connect→drop; two independent Tasks here could invert and leave a ghost worker.)
     }
 
-    /// Mirror a rotated credential back to one connected device (ANTIMATTER_RUNNER §6, item 5) —
+    /// Mirror a rotated credential back to one connected device (CARBON_RUNNER §6, item 5) —
     /// the runner's CLI refreshed a token this turn; push the new revision, sealed to that
     /// device's key, so its Keychain converges. No-op when the device isn't currently connected.
     public func pushCredentialUpdate(to deviceID: String, _ envelope: SealedCredentialEnvelope) async {
@@ -555,7 +555,7 @@ public actor SyncHost {
             if !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty {
                 scheduleLiveActivityPush()
             }
-        case .events, .dashboard, .toolSummaries, .macPairRequested, .macPairResolved:
+        case .events, .dashboard, .toolSummaries, .macPairRequested, .macPairResolved, .casts:
             break
         }
     }

@@ -46,9 +46,26 @@ struct OrchestraWorkerCoordinatorTests {
     /// With no workers registered, `supervise` returns at once — the supervisor learns it is done.
     @Test func superviseReturnsEmptyWhenNothingRunning() async {
         let coord = OrchestraWorkerCoordinator()
+        #expect(await coord.needsSupervision() == false)
         let result = await coord.supervise()
         #expect(result.events.isEmpty)
         #expect(result.remainingRunning == 0)
+    }
+
+    /// A turn boundary must remain wakeable both while a worker runs and after its terminal event
+    /// arrives but before the supervisor drains it. Only draining the event settles the channel.
+    @Test func needsSupervisionCoversRunningAndUndrainedTerminalEvents() async {
+        let coord = OrchestraWorkerCoordinator()
+        let w = worker("w1")
+
+        await coord.register(workerID: w, task: "scan")
+        #expect(await coord.needsSupervision())
+
+        await coord.complete(workerID: w, model: "m", output: "done")
+        #expect(await coord.needsSupervision())
+
+        _ = await coord.supervise()
+        #expect(await coord.needsSupervision() == false)
     }
 
     /// A worker's question surfaces to the supervisor, and the supervisor's reply resumes that exact

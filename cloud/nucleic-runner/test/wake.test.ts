@@ -1,6 +1,6 @@
 // node --experimental-strip-types --test
 //
-// The relay-presence → pool wake hook (docs/ANTIMATTER_RUNNER.md §3, §0.2 item 3e): host
+// The relay-presence → pool wake hook (docs/CARBON_RUNNER.md §3, §0.2 item 3e): host
 // heartbeats register room→pool; the relay's authenticated hook resolves a roomId and forwards
 // a pool-auth /wake.
 import { test } from "node:test";

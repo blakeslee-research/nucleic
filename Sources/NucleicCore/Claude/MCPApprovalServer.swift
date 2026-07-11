@@ -553,6 +553,14 @@ public actor MCPApprovalServer {
     public typealias OrchestraReplyToWorkerServerHandler = @Sendable (OrchestraReplyToWorkerCall) async -> OrchestraReplyResult
     /// Worker-side: `nucleic_ask_supervisor` — routes a question to the supervisor and blocks for the reply.
     public typealias OrchestraAskSupervisorServerHandler = @Sendable (OrchestraAskSupervisorCall) async -> OrchestraAskSupervisorResult
+    /// Mesh messaging: `nucleic_send_message` — publish an app-level message onto the mesh
+    /// (host-mediated; provenance is stamped host-side). Returns the tool's result text.
+    public typealias MeshSendMessageHandler = @Sendable (MeshSendRequest) async -> String
+    /// Mesh messaging: `nucleic_subscribe_topic` — subscribe this session to a broadcast topic.
+    public typealias MeshSubscribeTopicHandler = @Sendable (String) async -> String
+    /// Mesh messaging: `nucleic_wait_for_message` — block until a message arrives for this
+    /// session (optionally on a topic) or the timeout lapses. `(topic, timeoutSeconds)`.
+    public typealias MeshWaitForMessageHandler = @Sendable (String?, Int?) async -> String
     public typealias VMControlHandler = @Sendable (VMControlCall) async -> VMControlReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
@@ -630,6 +638,15 @@ public actor MCPApprovalServer {
     /// Worker asks its supervisor and blocks for the reply.
     public static let orchestraAskSupervisorToolName = "nucleic_ask_supervisor"
     public static let qualifiedOrchestraAskSupervisorToolName = "mcp__nucleic__nucleic_ask_supervisor"
+    /// Mesh messaging (mesh casting "messages" channel): send a message to a session/topic.
+    public static let meshSendMessageToolName = "nucleic_send_message"
+    public static let qualifiedMeshSendMessageToolName = "mcp__nucleic__nucleic_send_message"
+    /// Mesh messaging: subscribe this session to a broadcast topic.
+    public static let meshSubscribeTopicToolName = "nucleic_subscribe_topic"
+    public static let qualifiedMeshSubscribeTopicToolName = "mcp__nucleic__nucleic_subscribe_topic"
+    /// Mesh messaging: block for the next inbound message.
+    public static let meshWaitForMessageToolName = "nucleic_wait_for_message"
+    public static let qualifiedMeshWaitForMessageToolName = "mcp__nucleic__nucleic_wait_for_message"
 
     #if canImport(Network)
     private var listener: NWListener?
@@ -665,6 +682,9 @@ public actor MCPApprovalServer {
     private var orchestraSuperviseHandlers: [String: OrchestraSuperviseServerHandler] = [:]
     private var orchestraReplyToWorkerHandlers: [String: OrchestraReplyToWorkerServerHandler] = [:]
     private var orchestraAskSupervisorHandlers: [String: OrchestraAskSupervisorServerHandler] = [:]
+    private var meshSendMessageHandlers: [String: MeshSendMessageHandler] = [:]
+    private var meshSubscribeTopicHandlers: [String: MeshSubscribeTopicHandler] = [:]
+    private var meshWaitForMessageHandlers: [String: MeshWaitForMessageHandler] = [:]
     private var macVMControlHandlers: [String: VMControlHandler] = [:]
     private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
@@ -1203,6 +1223,20 @@ public actor MCPApprovalServer {
         orchestraAskSupervisorHandlers[token] = handler
     }
 
+    /// Register the mesh-messaging handlers — advertises `nucleic_send_message` /
+    /// `nucleic_subscribe_topic` and routes them to the host's mediated publish path
+    /// (mesh casting "messages" channel). Registered only when agent messaging is enabled.
+    public func registerMeshMessaging(
+        token: String,
+        send: @escaping MeshSendMessageHandler,
+        subscribe: @escaping MeshSubscribeTopicHandler,
+        waitForMessage: @escaping MeshWaitForMessageHandler
+    ) {
+        meshSendMessageHandlers[token] = send
+        meshSubscribeTopicHandlers[token] = subscribe
+        meshWaitForMessageHandlers[token] = waitForMessage
+    }
+
     /// Register the per-session `mac_vm_control` handler — advertises the tool and routes the agent's
     /// macOS-VM lifecycle ops (status/stop/suspend/resume/restart/kill) to the VM manager.
     public func registerMacVMControl(token: String, handler: @escaping VMControlHandler) {
@@ -1290,6 +1324,9 @@ public actor MCPApprovalServer {
         orchestraSuperviseHandlers.removeValue(forKey: token)
         orchestraReplyToWorkerHandlers.removeValue(forKey: token)
         orchestraAskSupervisorHandlers.removeValue(forKey: token)
+        meshSendMessageHandlers.removeValue(forKey: token)
+        meshSubscribeTopicHandlers.removeValue(forKey: token)
+        meshWaitForMessageHandlers.removeValue(forKey: token)
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
@@ -2063,26 +2100,43 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
-            // Only advertise nucleic_subagent when Orchestra is active for this session.
+            // Advertise nucleic_subagent whenever a subagent handler is registered — for an Orchestra
+            // supervisor (non-blocking, driven via nucleic_supervise) or for a Control-project blocking
+            // subagent run. The two are told apart by whether a `supervise` handler is registered: only
+            // the supervisor has one, so its absence means this is the blocking (Task-drop-in) shape,
+            // which gets a matching description.
             if orchestraSubagentHandlers[token] != nil {
+                let isSupervisor = orchestraSuperviseHandlers[token] != nil
+                let description = isSupervisor
+                    ? ("Spawn a Nucleic-managed worker subagent for Orchestra. Use this instead "
+                        + "of native Task/Agent tools: Nucleic creates an ordinary observed "
+                        + "session for the worker, applies the user's configured worker model, "
+                        + "and routes it through Nucleic Control/sandboxing, tracking its "
+                        + "transcript and approvals. NON-BLOCKING: it returns as soon as the "
+                        + "worker starts, with a `worker_id` to track it — it does NOT wait "
+                        + "for the worker to finish. Pass `task`: a short label, and `prompt`: "
+                        + "the complete self-contained instructions the worker should execute. "
+                        + "For independent subtasks, issue multiple calls in one message to fan "
+                        + "out (bounded by the user's worker cap). After dispatching, call "
+                        + "`nucleic_supervise` to receive worker questions and results, and "
+                        + "`nucleic_reply_to_worker` to answer questions. Returns "
+                        + "{ok, worker_id, status:\"running\", title, model} or "
+                        + "{denied:true, message}.")
+                    : ("Spawn a Nucleic-managed worker subagent to carry out a delegated subtask. "
+                        + "Use this instead of the native Task/Agent tools (which are disabled): "
+                        + "Nucleic runs the worker as an ordinary observed session — shown in the "
+                        + "Subagents panel with its own transcript and approvals — using the "
+                        + "configured worker model. BLOCKING: the call runs the worker to completion "
+                        + "and returns its final report inline, so use it exactly like a Task "
+                        + "subagent. Pass `task`: a short label, and `prompt`: the complete, "
+                        + "self-contained instructions the worker should execute. For independent "
+                        + "subtasks, issue multiple calls in one message to run them in parallel. "
+                        + "Returns {ok, worker_id, status:\"completed\", title, model, output} or "
+                        + "{denied:true, message}.")
                 tools.append(
                     .object([
                         "name": .string(Self.orchestraSubagentToolName),
-                        "description": .string(
-                            "Spawn a Nucleic-managed worker subagent for Orchestra. Use this instead "
-                                + "of native Task/Agent tools: Nucleic creates an ordinary observed "
-                                + "session for the worker, applies the user's configured worker model, "
-                                + "and routes it through Nucleic Control/sandboxing, tracking its "
-                                + "transcript and approvals. NON-BLOCKING: it returns as soon as the "
-                                + "worker starts, with a `worker_id` to track it — it does NOT wait "
-                                + "for the worker to finish. Pass `task`: a short label, and `prompt`: "
-                                + "the complete self-contained instructions the worker should execute. "
-                                + "For independent subtasks, issue multiple calls in one message to fan "
-                                + "out (bounded by the user's worker cap). After dispatching, call "
-                                + "`nucleic_supervise` to receive worker questions and results, and "
-                                + "`nucleic_reply_to_worker` to answer questions. Returns "
-                                + "{ok, worker_id, status:\"running\", title, model} or "
-                                + "{denied:true, message}."),
+                        "description": .string(description),
                         // Claude Code executes an MCP tool call concurrently with its siblings only
                         // when the tool advertises `readOnlyHint` (its MCP adapter maps
                         // isConcurrencySafe directly to that annotation; there is no separate
@@ -2185,6 +2239,87 @@ public actor MCPApprovalServer {
                                 ]),
                             ]),
                             "required": .array([.string("question")]),
+                        ]),
+                    ]))
+            }
+            // Mesh messaging — advertised only when the user enabled agent messaging in Settings.
+            if meshSendMessageHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.meshSendMessageToolName),
+                        "description": .string(
+                            "Send a short app-level message to another Nucleic session or device "
+                                + "on this user's mesh (their other Macs/runners), or broadcast it "
+                                + "on a topic. Use it to coordinate with agent sessions running "
+                                + "elsewhere — hand off findings, signal readiness, request "
+                                + "artifacts. Pass exactly one destination: `topic` (delivered to "
+                                + "sessions subscribed via nucleic_subscribe_topic), or `to` (a "
+                                + "host's name or id) with optional `session` (a session id on "
+                                + "that host). `body` is markdown text (max 16 KiB). Delivery is "
+                                + "asynchronous and best-effort: the message lands as a user turn "
+                                + "in the target session's transcript, attributed to this session. "
+                                + "Your identity is attached by Nucleic automatically and cannot "
+                                + "be spoofed via arguments."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "to": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Destination host name or id."),
+                                ]),
+                                "session": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Target session id on that host."),
+                                ]),
+                                "topic": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Broadcast topic (instead of to/session)."),
+                                ]),
+                                "body": .object(["type": .string("string")]),
+                            ]),
+                            "required": .array([.string("body")]),
+                        ]),
+                    ]))
+            }
+            if meshSubscribeTopicHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.meshSubscribeTopicToolName),
+                        "description": .string(
+                            "Subscribe this session to a mesh message topic. Messages other "
+                                + "sessions/devices broadcast on that topic (nucleic_send_message "
+                                + "with `topic`) are then delivered into this session as user "
+                                + "turns. The subscription lasts for this session's lifetime. "
+                                + "Pass `topic`."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "topic": .object(["type": .string("string")]),
+                            ]),
+                            "required": .array([.string("topic")]),
+                        ]),
+                    ]))
+            }
+            if meshWaitForMessageHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.meshWaitForMessageToolName),
+                        "description": .string(
+                            "BLOCK until a mesh message arrives for this session, then return it. "
+                                + "Use this to coordinate with agent sessions elsewhere on the mesh "
+                                + "— wait for another session to hand off a result or signal "
+                                + "readiness before you continue. Pass an optional `topic` (waits "
+                                + "for the next message broadcast on it — and subscribes you to it) "
+                                + "and an optional `timeout_seconds` (default 300, max 3600). "
+                                + "Returns {from, topic, body} on a message, {timedOut:true} if "
+                                + "nothing arrived, or {unavailable:true} if the session ended. Do "
+                                + "NOT poll in a tight loop; one call blocks efficiently."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "topic": .object(["type": .string("string")]),
+                                "timeout_seconds": .object(["type": .string("integer")]),
+                            ]),
                         ]),
                     ]))
             }
@@ -2430,6 +2565,34 @@ public actor MCPApprovalServer {
                 // the AppStore side resumes it with an `.unavailable` answer).
                 let reply = await askHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.meshSendMessageToolName:
+                guard let sendHandler = meshSendMessageHandlers[token] else {
+                    return toolResult(
+                        id: id, text: "Mesh messaging is not enabled on this Mac.")
+                }
+                let request = MeshSendRequest(
+                    to: arguments?["to"]?.stringValue,
+                    sessionID: arguments?["session"]?.stringValue,
+                    topic: arguments?["topic"]?.stringValue,
+                    body: arguments?["body"]?.stringValue ?? "")
+                return toolResult(id: id, text: await sendHandler(request))
+
+            case Self.meshSubscribeTopicToolName:
+                guard let subscribeHandler = meshSubscribeTopicHandlers[token] else {
+                    return toolResult(
+                        id: id, text: "Mesh messaging is not enabled on this Mac.")
+                }
+                let topic = arguments?["topic"]?.stringValue ?? ""
+                return toolResult(id: id, text: await subscribeHandler(topic))
+
+            case Self.meshWaitForMessageToolName:
+                guard let waitHandler = meshWaitForMessageHandlers[token] else {
+                    return toolResult(id: id, text: "Mesh messaging is not enabled on this Mac.")
+                }
+                let topic = arguments?["topic"]?.stringValue
+                let timeout = arguments?["timeout_seconds"]?.intValue
+                return toolResult(id: id, text: await waitHandler(topic, timeout))
 
             case Self.macVMControlToolName:
                 let call = VMControlCall(op: arguments?["op"]?.stringValue ?? "")

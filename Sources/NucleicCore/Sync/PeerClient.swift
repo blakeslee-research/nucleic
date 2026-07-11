@@ -75,10 +75,10 @@ public actor PeerClient {
         public var releaseChannel: ReleaseChannel?
         /// This device's own mesh kind, advertised in the `Hello.deviceKind` it sends when
         /// dialing sibling peers — `.mac` for a Mac, `.cloud` for a runner
-        /// (docs/ANTIMATTER_RUNNER.md §3). Defaults to `.mac` so every existing caller is
+        /// (docs/CARBON_RUNNER.md §3). Defaults to `.mac` so every existing caller is
         /// unchanged; a peer pins this device with the kind it claims here.
         public var selfKind: PeerKind
-        /// This device's intelligence-worker profile (ANTIMATTER_RUNNER §5), advertised as
+        /// This device's intelligence-worker profile (CARBON_RUNNER §5), advertised as
         /// `canProvideIntelligence` + `intelligenceProfile` on every dial when non-nil — how a
         /// Mac offers its Apple Foundation Models to a runner peer's mesh AFM queue. Nil (the
         /// default) never advertises.
@@ -109,8 +109,17 @@ public actor PeerClient {
             WireClientCapabilities(
                 mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true,
                 canProvideIntelligence: intelligenceProfile != nil,
-                intelligenceProfile: intelligenceProfile)
+                intelligenceProfile: intelligenceProfile,
+                canCast: true)
         }
+    }
+
+    /// One mesh-cast delivery from a peer (mesh casting): a live batch, or one catch-up batch.
+    /// Both route into the app's single ingest path (`AppStore.ingestPeerCasts`), which dedups
+    /// on the cast identity and re-broadcasts only fresh rows.
+    public enum PeerCastEvent: Sendable {
+        case live([WireCast])
+        case catchUp(CastCatchUp)
     }
 
     /// One peer Mac as the UI sees it: the stored record plus live connection truth.
@@ -138,6 +147,9 @@ public actor PeerClient {
         /// Whether this peer can receive a session transfer (mesh P5) — the "Move to <Mac>"
         /// picker filters on it. Learned from the peer's welcome capabilities.
         public var canReceiveSessionTransfer: Bool
+        /// Whether this peer acknowledges mesh-dispatched chats (`startChat` + requestID →
+        /// `chatStarted`) — the Mesh-candidacy gate. Learned from the welcome.
+        public var canAcknowledgeDispatch: Bool
         public var lastError: String?
 
         public init(
@@ -146,6 +158,7 @@ public actor PeerClient {
             grantedScope: DeviceScope? = nil, remotePeers: [PeerSummary] = [],
             sessions: [WireSessionSummary] = [], dashboard: DashboardSnapshot? = nil,
             canReceiveSessionTransfer: Bool = false,
+            canAcknowledgeDispatch: Bool = false,
             lastError: String? = nil
         ) {
             self.deviceID = deviceID
@@ -158,6 +171,7 @@ public actor PeerClient {
             self.sessions = sessions
             self.dashboard = dashboard
             self.canReceiveSessionTransfer = canReceiveSessionTransfer
+            self.canAcknowledgeDispatch = canAcknowledgeDispatch
             self.lastError = lastError
         }
     }
@@ -224,11 +238,11 @@ public actor PeerClient {
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
     private var mergeRoster: (@Sendable (MeshRosterPush, String) async -> Void)?
-    /// Where a runner-pool credential a peer shares lands (ANTIMATTER_RUNNER item 4). Set by the
+    /// Where a runner-pool credential a peer shares lands (CARBON_RUNNER item 4). Set by the
     /// app to route into `AppStore.mergeRunnerPoolCredential` (newest `updatedAt` wins). Nil in
     /// tests/minimal hosts → dropped.
     private var mergePoolCredential: (@Sendable (WireRunnerPoolCredential) async -> Void)?
-    // Credential mesh, device side (ANTIMATTER_RUNNER §6, item 5). All nil in tests/minimal
+    // Credential mesh, device side (CARBON_RUNNER §6, item 5). All nil in tests/minimal
     // hosts → no credentials offered.
     /// This device's manifest (what it can provide + its sealing key), pushed to a runner peer.
     private var credentialManifest: (@Sendable () async -> CredentialManifest?)?
@@ -236,11 +250,25 @@ public actor PeerClient {
     private var sealCredentials: (@Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?)?
     /// Land a credential a runner mirrored back (`credentialUpdate`) into this device's vault.
     private var landCredentialUpdate: (@Sendable (SealedCredentialEnvelope) async -> Void)?
-    /// Execute a delegated intelligence job a runner peer pushes (ANTIMATTER_RUNNER §5) — set
+    /// Execute a delegated intelligence job a runner peer pushes (CARBON_RUNNER §5) — set
     /// by the app to render the shared template on this device's provider. Nil in tests/minimal
     /// hosts → answered with an error result so the peer falls back to heuristics immediately.
     private var intelligenceExecutor:
         (@Sendable (WireIntelligenceRequest) async -> WireIntelligenceResult)?
+    /// Where a peer's mesh casts land (mesh casting) — the app's single ingest path
+    /// (`AppStore.ingestPeerCasts`: dedup on identity, re-broadcast only fresh rows). Nil in
+    /// tests/minimal hosts → dropped.
+    private var castHandler: (@Sendable (PeerCastEvent, String) async -> Void)?
+    /// The cursors this device subscribes with — tips for **every origin it holds**, not just
+    /// the dialed peer, so any holder tops up any origin (convergence-via-any-holder: B catches
+    /// up on A's casts from C while A is offline). Nil → subscribe from zero.
+    private var castCursorProvider: (@Sendable () async -> [CastCursor])?
+    /// Where a peer's `chatStarted` dispatch acks land (mesh dispatch) — the app correlates by
+    /// requestID. Nil in tests/minimal hosts → dropped.
+    private var chatStartedHandler: (@Sendable (WireChatStarted) async -> Void)?
+    /// Where a peer's `projectCreated` outcome lands (mesh dispatch dispatch-time cloning) — the
+    /// app correlates by requestID. Nil in tests/minimal hosts → dropped.
+    private var projectCreatedHandler: (@Sendable (WireProjectCreated) async -> Void)?
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
@@ -301,14 +329,14 @@ public actor PeerClient {
     }
 
     /// Route runner-pool credentials shared by peer Macs into the app's merge path
-    /// (ANTIMATTER_RUNNER item 4).
+    /// (CARBON_RUNNER item 4).
     public func setRunnerPoolCredentialHandler(
         _ handler: @escaping @Sendable (WireRunnerPoolCredential) async -> Void
     ) {
         mergePoolCredential = handler
     }
 
-    /// Wire the credential-mesh device handlers (ANTIMATTER_RUNNER §6, item 5): the manifest a
+    /// Wire the credential-mesh device handlers (CARBON_RUNNER §6, item 5): the manifest a
     /// runner is told, the sealing responder for its `credentialNeeded`, and the landing of a
     /// `credentialUpdate` it mirrors back. All route into `AppStore`'s `CredentialProvider`.
     public func setCredentialHandlers(
@@ -321,12 +349,36 @@ public actor PeerClient {
         landCredentialUpdate = landUpdate
     }
 
-    /// Route a peer's delegated intelligence requests (ANTIMATTER_RUNNER §5) into this
+    /// Route a peer's delegated intelligence requests (CARBON_RUNNER §5) into this
     /// device's provider (`IntelligenceDelegateExecutor` over `AppStore.intelligence`).
     public func setIntelligenceExecutor(
         _ handler: @escaping @Sendable (WireIntelligenceRequest) async -> WireIntelligenceResult
     ) {
         intelligenceExecutor = handler
+    }
+
+    /// Route peers' `chatStarted` dispatch acks (mesh dispatch) to the app's correlation map.
+    public func setChatStartedHandler(
+        _ handler: @escaping @Sendable (WireChatStarted) async -> Void
+    ) {
+        chatStartedHandler = handler
+    }
+
+    /// Route peers' `projectCreated` outcomes (dispatch-time cloning) to the app's map.
+    public func setProjectCreatedHandler(
+        _ handler: @escaping @Sendable (WireProjectCreated) async -> Void
+    ) {
+        projectCreatedHandler = handler
+    }
+
+    /// Route peers' mesh casts into the app's single ingest path, and supply the cursors each
+    /// (re)connect subscribes with (mesh casting).
+    public func setCastHandlers(
+        cursors: @escaping @Sendable () async -> [CastCursor],
+        ingest: @escaping @Sendable (PeerCastEvent, String) async -> Void
+    ) {
+        castCursorProvider = cursors
+        castHandler = ingest
     }
 
     /// Push a fresh roster to every connected peer Mac that speaks roster gossip (mesh "join").
@@ -751,6 +803,7 @@ public actor PeerClient {
                     $0.transport = transport
                     $0.grantedScope = welcome.grantedScope
                     $0.canReceiveSessionTransfer = welcome.capabilities.canReceiveSessionTransfer
+                    $0.canAcknowledgeDispatch = welcome.capabilities.canAcknowledgeDispatch
                     $0.lastError = nil
                 }
                 // Re-advertise where *we* can be dialed now the session is live: our hello may
@@ -774,12 +827,19 @@ public actor PeerClient {
                 // connected client, incl. peers).
                 await client.send(.listSessions)
                 await client.send(.listDashboard)
-                // Credential mesh (ANTIMATTER_RUNNER §6): if the peer ingests sealed credentials
+                // Credential mesh (CARBON_RUNNER §6): if the peer ingests sealed credentials
                 // (a runner), tell it what we can provide so it knows what to ask for. The peer
                 // answers with `credentialNeeded`, which we seal + provision below.
                 if welcome.capabilities.canReceiveSealedCredentials,
                    let manifest = await credentialManifest?() {
                     await client.send(.credentialManifest(manifest))
+                }
+                // Mesh casting: subscribe to the peer's cast feed with cursors covering every
+                // origin we hold — the peer serves the gaps (its own casts AND any it mirrors),
+                // then live casts flow. This is both the mirror leg and the offline-origin
+                // catch-up leg in one subscribe.
+                if welcome.capabilities.canCast, let cursors = castCursorProvider {
+                    await client.send(.castSubscribe(CastSubscribe(cursors: await cursors())))
                 }
             case .credentialNeeded(let need):
                 // A runner lacks credentials — seal each kind we hold to its key and provision.
@@ -792,7 +852,7 @@ public actor PeerClient {
                 // back, sealed to our key — reconcile into our source of truth (newest wins).
                 await landCredentialUpdate?(envelope)
             case .intelligenceRequest(let request):
-                // A runner peer delegated one AFM job here (ANTIMATTER_RUNNER §5). Generate off
+                // A runner peer delegated one AFM job here (CARBON_RUNNER §5). Generate off
                 // the event loop — a model call takes seconds and must not stall this stream —
                 // and answer with the same id. No executor wired (tests/minimal hosts) answers
                 // an error so the peer falls back to heuristics instead of waiting its deadline.
@@ -807,9 +867,22 @@ public actor PeerClient {
                 // can dial that stable room when the peer's LAN port has gone stale (mesh healing).
                 await persistRelayMembership(membership, for: deviceID)
             case .runnerPoolCredential(let credential):
-                // The peer shared the owner's runner-pool credential (ANTIMATTER_RUNNER item 4) —
+                // The peer shared the owner's runner-pool credential (CARBON_RUNNER item 4) —
                 // merge it (newest updatedAt wins) so this Mac manages the same pool.
                 await mergePoolCredential?(credential)
+            case .chatStarted(let outcome):
+                // A dispatch ack (mesh dispatch) — up to the app's requestID correlation map.
+                await chatStartedHandler?(outcome)
+            case .projectCreated(let outcome):
+                // A dispatch-time clone outcome — up to the app's requestID correlation map.
+                await projectCreatedHandler?(outcome)
+            case .casts(let batch):
+                // Live mesh casts from the peer — ingest (dedup) + re-broadcast fresh rows.
+                await castHandler?(.live(batch.casts), deviceID)
+            case .castCatchUp(let catchUp):
+                // One catch-up batch for one (origin, channel) — the ingest path applies
+                // `reset` (baseline replace) on the first batch and appends the rest.
+                await castHandler?(.catchUp(catchUp), deviceID)
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
             case .meshRoster(let push):

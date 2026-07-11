@@ -906,8 +906,8 @@ public final class AppStore: ConflictArbiter {
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac"
 
-    /// This host's mesh kind (docs/ANTIMATTER_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
-    /// when running headless as an Antimatter runner (`nucleicd` sets this before starting the
+    /// This host's mesh kind (docs/CARBON_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
+    /// when running headless as an Carbon runner (`nucleicd` sets this before starting the
     /// sync server). Advertised in `Welcome.hostKind` (direct pairings) and the outbound
     /// `Hello.deviceKind` the peer dialer sends, so peers pin this device with the right kind.
     public var meshSelfKind: PeerKind = .mac
@@ -918,7 +918,7 @@ public final class AppStore: ConflictArbiter {
     /// The child listeners behind `syncListener` (a composite on tailnet), kept for the
     /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
     /// (The LAN listener is Network.framework — absent on a Linux runner, which listens
-    /// relay/tailnet-first; docs/ANTIMATTER_RUNNER.md §9.)
+    /// relay/tailnet-first; docs/CARBON_RUNNER.md §9.)
     #if canImport(Network)
     private var syncLANListener: LANListener?
     #endif
@@ -950,6 +950,40 @@ public final class AppStore: ConflictArbiter {
     /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
     /// server loads the host identity.
     public private(set) var syncHostID: String?
+    /// The merged fleet feed (mesh casting), oldest-first — every origin's activity casts this
+    /// host holds (its own and mirrored peers'). Seeded from the durable cast table at launch
+    /// (`seedActivityFeed`), appended live from publish/ingest. The bell renders it reversed.
+    public internal(set) var activityFeed: [ActivityFeedItem] = []
+    /// When the user last opened the feed — rows newer than this count as unread.
+    public internal(set) var feedLastSeenAt: Date =
+        UserDefaults.standard.object(forKey: "nucleic.feed.lastSeenAt") as? Date ?? .distantPast
+    /// Per-session mesh-topic subscriptions (`nucleic_subscribe_topic`) — in-memory and
+    /// session-scoped by design: coordination state that dies with the session, not durable
+    /// mail. Entries for gone sessions are dropped lazily at delivery.
+    var meshTopicSubscriptions: [SessionID: Set<String>] = [:]
+    /// Sessions parked in `nucleic_wait_for_message` — a matching delivery resumes the waiter
+    /// (returned as the tool result) instead of injecting a user turn. One waiter per session.
+    var meshMessageWaiters: [SessionID: (topic: String?, continuation: CheckedContinuation<String, Never>)] = [:]
+    /// Mesh-dispatch idempotency (the double-start killer): requestID → the session it
+    /// created, TTL'd in `startChatAcknowledged`. A retried dispatch acks the same session.
+    var recentDispatches: [String: (sessionID: SessionID, at: Date)] = [:]
+    /// The latest runner-presence card per host (the `runner.presence` state channel, all
+    /// origins merged) — the mesh dispatcher's candidate pool. Includes this host's own card.
+    public internal(set) var runnerPresenceByHost: [String: RunnerPresence] = [:]
+    /// Debounce for `publishRunnerPresence` (presence publishes on change, never as a heartbeat).
+    var presencePublishTask: Task<Void, Never>?
+    /// Cached repo-identity descriptors (root commit / normalized remote are stable; probing is
+    /// a git round-trip we don't want on every presence publish).
+    var projectDescriptorCache: [ProjectID: ProjectDescriptor] = [:]
+    /// In-flight mesh dispatches awaiting their `chatStarted` ack, keyed by requestID.
+    var chatStartedWaiters: [String: CheckedContinuation<WireChatStarted?, Never>] = [:]
+    /// In-flight dispatch-time clones awaiting their `projectCreated` outcome, keyed by requestID.
+    var projectCreatedWaiters: [String: CheckedContinuation<WireProjectCreated?, Never>] = [:]
+    /// The count of chats parked in the durable mesh-dispatch queue (mesh dispatch), for a
+    /// Settings/UI "N queued" affordance. Refreshed after enqueue/reconcile.
+    public internal(set) var queuedMeshDispatchCount = 0
+    /// Single-flight guard for `retryQueuedMeshDispatches`.
+    var reconcilingDispatches = false
     /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
     /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
     /// fingerprint is stable across launches and matches the one peers see for this host, so
@@ -1233,6 +1267,10 @@ public final class AppStore: ConflictArbiter {
         archivedProjects = loaded.filter { $0.isArchived }
             .sorted { ($0.archivedAt ?? .distantPast) > ($1.archivedAt ?? .distantPast) }
         projectsByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // A gone project's cached repo identity must not linger (mesh dispatch presence).
+        projectDescriptorCache = projectDescriptorCache.filter { projectsByID[$0.key] != nil }
+        // Mesh dispatch: the held-projects set changed — refresh the presence card (debounced).
+        publishRunnerPresence()
         // Keep the service lock current after every reload (create/convert/delete all reload
         // here), and run the one-shot first-install remnant adopt on the first launch pass.
         reconcileContainerService()
@@ -1505,7 +1543,9 @@ public final class AppStore: ConflictArbiter {
         return SessionController(
             session: session, backend: backendFactory(session), transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
-            metadataStore: database, conversational: true, initialHistory: events, now: now)
+            metadataStore: database, conversational: true,
+            meshMessagingHandlers: meshMessagingHandlers(for: session.id),
+            initialHistory: events, now: now)
     }
 
     @discardableResult
@@ -1913,6 +1953,43 @@ public final class AppStore: ConflictArbiter {
         return candidates.sorted { $0.lastUsed < $1.lastUsed }.map(\.name)
     }
 
+    /// Pick the session whose running guest should occupy the single floating VM monitor. The open
+    /// session is deliberately excluded while any background owner exists: its guest belongs in the
+    /// in-chat monitor, while Picture in Picture exists to keep a different session's guest visible.
+    ///
+    /// Keep the currently floated owner when possible so several background VMs do not make the PiP
+    /// jump between screens on every poll. Otherwise prefer a working session, then the most recently
+    /// updated one. When the open session owns the only running VM, return it as a dormant selection;
+    /// RootView keeps it cached (but hidden) so switching away can float it immediately.
+    public nonisolated static func pictureInPictureVMSessionID(
+        runningVMNames: [String], openSessionID: SessionID?, currentSessionID: SessionID?,
+        summaries: [SessionSummary]
+    ) -> SessionID? {
+        let running = Set(runningVMNames)
+        let local = summaries.filter { summary in
+            summary.hostID == nil && !summary.archived && (
+                running.contains(MacVMManager.vmName(for: summary.id)) ||
+                running.contains(MacVMManager.linuxVMName(for: summary.id)))
+        }
+        if let currentSessionID,
+           currentSessionID != openSessionID,
+           local.contains(where: { $0.id == currentSessionID }) {
+            return currentSessionID
+        }
+        if let background = local
+            .filter({ $0.id != openSessionID })
+            .sorted(by: {
+                if $0.status.hasTurnInFlight != $1.status.hasTurnInFlight {
+                    return $0.status.hasTurnInFlight
+                }
+                return $0.updatedAt > $1.updatedAt
+            })
+            .first {
+            return background.id
+        }
+        return local.contains(where: { $0.id == openSessionID }) ? openSessionID : nil
+    }
+
     /// The one-time base-image build progress (download / install / provision), for the panel's bar.
     /// `nil` when nothing is building. No-op → `nil` when no manager is wired.
     public func macVMBaseProgress() async -> MacVMBaseProgress? {
@@ -2241,6 +2318,11 @@ public final class AppStore: ConflictArbiter {
         }
         do {
             try await database.deleteProject(id: id)
+            // Drop any chats parked in the durable mesh-dispatch queue for this project (mesh
+            // dispatch) — the repo they'd run is gone.
+            try? await meshDispatchStore?.removeMeshDispatches(projectID: id)
+            await refreshQueuedDispatchCount()
+            projectDescriptorCache[id] = nil
             // A Nucleic Control repo lives entirely inside `~/.nucleic/control/` — Nucleic owns
             // that tree, so deleting the project removes its directory and everything under it
             // (the `.nucleic/worktrees` checkouts included). Re-check the canonical path is
@@ -3335,6 +3417,16 @@ public final class AppStore: ConflictArbiter {
         }
         shipStatuses[id] = status
         shippedAt[id] = isBenignTerminal(status) ? now() : nil
+        // Fleet activity feed: a landed merge, from the one choke point every ship path
+        // (autoship queue, agent-performed merge, remote integrate) flows through.
+        if case .merged(let commit) = status, let controller = controllers[id] {
+            Task { [weak self] in
+                guard let self else { return }
+                self.recordFeedEvent(
+                    .shipped, session: await controller.snapshot.session,
+                    detail: String(commit.prefix(7)))
+            }
+        }
     }
 
     /// Drop all autoship bookkeeping for a session that's going away (deleted/stopped/unloaded),
@@ -5113,6 +5205,15 @@ public final class AppStore: ConflictArbiter {
             }
             return await self.spawnOrchestraSubagent(request, parent: session, project: project)
         }
+        // Blocking subagent spawner: the non-Orchestra counterpart, exposed on Control-project runs
+        // that aren't an active supervisor (`SessionController.activeBlockingSubagentSpawner`). Runs
+        // the worker to completion and returns its final reply inline — a drop-in for native Task.
+        let blockingSubagentSpawner: OrchestraSubagentSpawner = { [weak self] request in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available to spawn a subagent.")
+            }
+            return await self.runBlockingSubagent(request, parent: session, project: project)
+        }
         let superviseHandler: OrchestraSuperviseHandler = { [weak self] in
             guard let self else { return OrchestraSuperviseResult(events: [], remainingRunning: 0) }
             return await self.superviseOrchestra(supervisor: sessionID)
@@ -5143,13 +5244,17 @@ public final class AppStore: ConflictArbiter {
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
             orchestraSubagentSpawner: subagentSpawner,
+            blockingSubagentSpawner: blockingSubagentSpawner,
             orchestraSuperviseHandler: superviseHandler,
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
-            orchestraAskSupervisorHandler: askSupervisorHandler, now: now)
+            orchestraAskSupervisorHandler: askSupervisorHandler,
+            meshMessagingHandlers: meshMessagingHandlers(for: sessionID), now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try? await database.saveSession(session)
         upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
+        // Mesh dispatch: the active-session count changed — refresh the presence card.
+        publishRunnerPresence()
         if ephemeral {
             // Seed the per-session persistence choice from the app default; the in-window
             // Ephemeral/Saved switch flips it later. Saved chats stay in the DB under the reserved
@@ -5370,6 +5475,71 @@ public final class AppStore: ConflictArbiter {
         await coordinator.complete(
             workerID: workerID, model: snapshot.session.model,
             output: output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+    }
+
+    /// Run one **blocking** managed subagent to completion and return its final reply, the
+    /// non-Orchestra counterpart of `spawnOrchestraSubagent` used on Control projects. Unlike the
+    /// Orchestra spawn (non-blocking, driven by a supervise loop), this awaits the whole worker turn
+    /// so the `nucleic_subagent` tool call returns the worker's report inline — a drop-in for the
+    /// provider-native `Task`/`Agent` subagent, which Nucleic blocks so the worker is an observed
+    /// session (sidebar-hidden, surfaced in the Subagents panel like an Orchestra worker).
+    ///
+    /// The worker runs at the configured worker model (`defaultOrchestraWorkerModel ?? parent.model`)
+    /// and inherits the parent's effort. It does NOT take an Orchestra concurrency slot: a blocking
+    /// parent holds no slot to deadlock against its child, and nested subagents (a worker spawning its
+    /// own) must be free to descend. Claude bounds concurrent tool calls, so a parent's parallel fan-out
+    /// is naturally capped. This runs on the MCP handler's task, which is cancelled if the parent's turn
+    /// ends — that interrupts the worker (its report would have nowhere to go).
+    func runBlockingSubagent(
+        _ request: OrchestraSubagentRequest, parent: Session, project: Project
+    ) async -> OrchestraSubagentResult {
+        let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else {
+            return .denied(message: "Subagent prompt is required.")
+        }
+        let workerModel = defaultOrchestraWorkerModel ?? parent.model
+        let title = Self.orchestraWorkerTitle(for: request.task)
+        let workerID: SessionID
+        do {
+            workerID = try await createSession(
+                in: project, title: title, prompt: prompt,
+                model: workerModel, effort: parent.effort,
+                useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
+                spawnedBy: parent.id, startRun: false)
+        } catch {
+            return .denied(message: "Subagent session could not be created: \(error)")
+        }
+        guard let controller = controllers[workerID] else {
+            return .denied(message: "Subagent session was created but its controller is unavailable.")
+        }
+        await controller.start(prompt: AgentInput(text: prompt))
+        // Block until the worker's turn ends. If the parent's run ends first, our handler task is
+        // cancelled — interrupt the worker rather than run on for a report nobody will read.
+        await withTaskCancellationHandler {
+            await controller.join()
+        } onCancel: {
+            Task { await controller.interrupt() }
+        }
+        let snapshot = await controller.snapshot
+        let events = await controller.transcriptSoFar()
+        // Nothing resumes a subagent session (each spawn is fresh), so archive it now — it otherwise
+        // rests at `.awaitingInput` and counts as an active chat forever, holding its sandbox. Spared
+        // only when it's the chat the user has open (peeking via the Subagents panel).
+        if workerID != openSessionID { await setSessionArchived(workerID, true) }
+        if Task.isCancelled {
+            return .denied(message: "The parent run ended; the subagent was interrupted.")
+        }
+        let lastError = events.reversed().compactMap { event -> AgentError? in
+            if case .error(let error) = event.kind { return error }
+            return nil
+        }.first
+        if let lastError {
+            return .denied(message: lastError.message)
+        }
+        let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .completed(
+            workerID: workerID, title: title, model: snapshot.session.model,
+            output: output?.isEmpty == false ? output! : "Subagent completed without a final reply.")
     }
 
     /// Supervisor side (`nucleic_supervise`): block until this supervisor's workers report events,
@@ -6240,21 +6410,32 @@ public final class AppStore: ConflictArbiter {
         // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
         if case .runFinished(let finished) = event.kind {
             classifyDisposition(sessionID, controller, outcome: finished.outcome)
+            // Mesh dispatch: the active-session count changed — refresh the presence card.
+            publishRunnerPresence()
         }
         // A finished turn is the first point where the agent's actions can sharpen a
         // weak first-message title; attempt the one-time post-run rename.
         if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
-        // Orchestra supervisor turn ended: dissolve this turn's live worker channel. A supervisor's
-        // `nucleic_supervise`/`nucleic_reply_to_worker` tools live only for the turn (the CLI
-        // re-applies `--allowedTools` each turn), so the coordinator that backs them must end with
-        // the turn too. `teardownOrchestra` force-drains — it answers any worker still parked in
-        // `nucleic_ask_supervisor` with "supervisor unavailable" and interrupts any worker still
-        // running — so no worker outlives, or hangs waiting on, a supervisor whose turn is over,
-        // regardless of whether the model finished its supervise loop. A clean completion (workers
-        // already done) is a cheap no-op. Only supervisors own a coordinator, so this is inert for
-        // ordinary sessions and for workers. A follow-up supervisor turn builds a fresh coordinator.
-        if case .runFinished = event.kind, orchestraCoordinators[sessionID] != nil {
-            await teardownOrchestra(supervisor: sessionID)
+        // Orchestra supervisor turn ended. A model occasionally returns prose such as "waiting for
+        // the workers" instead of keeping its blocking `nucleic_supervise` call alive. Previously we
+        // tore the coordinator down here, which cancelled the workers and destroyed the very event
+        // the supervisor claimed it was waiting for — a permanent lost wake-up. On a clean turn end,
+        // keep the channel and queue an automatic follow-up whenever live workers or undrained
+        // terminal events remain. `sendInput` sees the controller's closing `runTask` and queues the
+        // continuation; `finishRun` starts it as soon as the stream actually closes, with all
+        // Orchestra tools re-applied. Stop/error/max-turn endings still tear down immediately, as does
+        // a clean turn that really drained its workers.
+        if case .runFinished(let finished) = event.kind,
+           let coordinator = orchestraCoordinators[sessionID] {
+            if finished.outcome == .completed, await coordinator.needsSupervision() {
+                let prompt = "[Nucleic automatic continuation] Worker activity is still pending. "
+                    + "Continue the supervise loop now: call `nucleic_supervise`, handle every event, "
+                    + "and do not finish until it reports that no workers remain running and you have "
+                    + "incorporated their results."
+                try? await controller.sendInput(AgentInput(text: prompt))
+            } else {
+                await teardownOrchestra(supervisor: sessionID)
+            }
         }
         let snapshot = await controller.snapshot
         // An agent error is often the first sign of a provider-side incident (an api_retry/overload
@@ -6265,6 +6446,19 @@ public final class AppStore: ConflictArbiter {
             Task { [weak self] in await self?.refreshStatusFeedOnError(for: provider) }
         }
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
+        // Fleet activity feed (mesh casting): the broadcast-wide "what happened" items.
+        // Approvals record once per ApprovalID (the event fires once); errors record at turn
+        // level only — per-event `.error`s can be transient api_retry noise. The finished/
+        // needs-input pair records from `classifyDisposition` (it knows which one this was).
+        if case .approvalRequested(let req) = event.kind {
+            recordFeedEvent(
+                .needsApproval, session: snapshot.session, detail: req.title, approvalID: req.id)
+        }
+        if case .runFinished(let finished) = event.kind, finished.outcome == .errored {
+            recordFeedEvent(
+                .error, session: snapshot.session,
+                detail: finished.finalText.map { String($0.prefix(200)) })
+        }
         // This event may have flipped whether any chat in the project is mid-turn — the gate the
         // auto-integrate countdown waits on. Re-evaluate it: a turn ending in the last working chat
         // arms the countdown; a turn starting cancels it.
@@ -6935,6 +7129,13 @@ public final class AppStore: ConflictArbiter {
             // The turn was just classified done/awaiting — refresh the unread dot, which
             // for conversational chats is driven by this disposition rather than `.finished`.
             await self.reconcileUnseenCompletion(sessionID, snapshot)
+            // Fleet activity feed: exactly one of finished/needsInput per cleanly-completed
+            // turn (an errored/interrupted run already recorded — or deliberately didn't).
+            if outcome == .completed {
+                self.recordFeedEvent(
+                    disposition == .completed ? .finished : .needsInput,
+                    session: snapshot.session)
+            }
             // Suspension is reversible and belongs to the displayed Done transition itself. Keep it
             // outside the clean-outcome gate below: an interrupted/max-turn run can still settle as
             // Done, and a follow-up will transparently thaw its VM.
@@ -7347,7 +7548,7 @@ public final class AppStore: ConflictArbiter {
         return try? await relayAccess.mintMembership(deviceID: deviceID)
     }
 
-    /// The Settings→pool client (docs/ANTIMATTER_RUNNER.md §0.2 item 4): PoP-enrolls this Mac's
+    /// The Settings→pool client (docs/CARBON_RUNNER.md §0.2 item 4): PoP-enrolls this Mac's
     /// runner pool and drives provision / knob pushes / the status list. Lazily built, and
     /// rebuilt when the dev control-URL override changes so the Settings field takes effect
     /// without a relaunch.
@@ -7361,7 +7562,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The runner-pool credential this device holds, for the post-hello mesh push
-    /// (`HostMsg.runnerPoolCredential` — ANTIMATTER_RUNNER item 4).
+    /// (`HostMsg.runnerPoolCredential` — CARBON_RUNNER item 4).
     public func runnerPoolCredential() async -> WireRunnerPoolCredential? {
         guard let credential = RunnerPoolCredentialStore.load() else { return nil }
         return WireRunnerPoolCredential(
@@ -7369,12 +7570,12 @@ public final class AppStore: ConflictArbiter {
             url: credential.url, updatedAt: credential.updatedAt)
     }
 
-    /// The runner's credential-mesh receiving half (ANTIMATTER_RUNNER §6, item 5): set by
+    /// The runner's credential-mesh receiving half (CARBON_RUNNER §6, item 5): set by
     /// nucleicd at boot; nil on a cockpit Mac. Gates `canReceiveSealedCredentials`, the
     /// post-hello `credentialNeeded` push, and the landing of provisioned records.
     public var runnerCredentialVault: RunnerCredentialVault?
 
-    // MARK: Intelligence delegation (ANTIMATTER_RUNNER §5, item 6)
+    // MARK: Intelligence delegation (CARBON_RUNNER §5, item 6)
 
     /// The mesh-wide AFM queue: connected devices that advertised `canProvideIntelligence`
     /// register as workers, and the mesh-mode provider (`DelegatedIntelligenceProvider.mesh`)
@@ -7405,7 +7606,7 @@ public final class AppStore: ConflictArbiter {
         return WireCredentialNeed(kinds: missing, sealingPublicKey: key)
     }
 
-    /// A connected device offered AFM execution (ANTIMATTER_RUNNER §5) — enroll it in the mesh
+    /// A connected device offered AFM execution (CARBON_RUNNER §5) — enroll it in the mesh
     /// intelligence queue. Harmless on a host that never delegates (nothing ever submits).
     public func intelligenceWorkerConnected(
         deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile,
@@ -7429,7 +7630,7 @@ public final class AppStore: ConflictArbiter {
         await meshIntelligence.receiveResult(result, from: deviceID)
     }
 
-    /// Land credential records a device sealed to this runner's key (ANTIMATTER_RUNNER §6).
+    /// Land credential records a device sealed to this runner's key (CARBON_RUNNER §6).
     /// A record that fails to open (sealed to a stale key, replayed AAD) or has no landing
     /// path is skipped — the rest still land; the device re-answers a future `credentialNeeded`.
     public func receiveCredentialProvision(
@@ -7447,7 +7648,7 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Devices that shared a `CredentialManifest` (ANTIMATTER_RUNNER §6): their sealing key (so
+    /// Devices that shared a `CredentialManifest` (CARBON_RUNNER §6): their sealing key (so
     /// the runner can mirror a rotation back) and the refresh leases they gossiped. Runner side.
     private struct DeviceCredentialRecord {
         var sealingKey: Data?
@@ -7469,7 +7670,7 @@ public final class AppStore: ConflictArbiter {
             sealingKey: manifest.sealingPublicKey, leases: manifest.leases)
     }
 
-    /// The elected refresher for `kind` across the group (ANTIMATTER_RUNNER §6): arbitrate every
+    /// The elected refresher for `kind` across the group (CARBON_RUNNER §6): arbitrate every
     /// device's gossiped leases with `CredentialRefreshLease.merged` (stable — earliest live
     /// claim wins), so at most one device advances a rotating refresh token. Nil ⇒ no live lease
     /// (the runner's own session CLI is then the de-facto refresher, and newest-wins mirror-back
@@ -7485,7 +7686,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Mirror any credential the runner's session CLI *refreshed* this turn back to connected
-    /// devices, sealed to each device's key (ANTIMATTER_RUNNER §6 — the `syncClaudeLoginBack`
+    /// devices, sealed to each device's key (CARBON_RUNNER §6 — the `syncClaudeLoginBack`
     /// analogue). Gated on a digest change per kind, so an unchanged credential never re-writes
     /// a device's Keychain. Runner side; driven by a periodic sweep in nucleicd.
     public func mirrorRefreshedCredentials() async {
@@ -7511,7 +7712,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The credential kinds this Mac can currently provide to a runner over the mesh
-    /// (ANTIMATTER_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
+    /// (CARBON_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
     /// answered with. Drives the Settings "shared with runners" list. Reads the local
     /// Keychain/stores, so call it off a UI refresh, not per frame.
     public func credentialKindsSharedWithRunners() -> [CredentialKind] {
@@ -7520,7 +7721,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// A runner mirrored a rotated credential back and it was written into this Mac's source of
-    /// truth (`credentialUpdate` — ANTIMATTER_RUNNER §6). Log for now; a future slice refreshes
+    /// truth (`credentialUpdate` — CARBON_RUNNER §6). Log for now; a future slice refreshes
     /// any live sandbox seeding. Hop to the actor so callers can be nonisolated closures.
     private func noteCredentialUpdateLanded(_ kinds: [CredentialKind]) {
         lastError = nil  // touch the actor; no user-facing surface yet
@@ -7677,9 +7878,9 @@ public final class AppStore: ConflictArbiter {
                 deviceID: identity.hostID, deviceLabel: syncHostName,
                 releaseChannel: releaseChannel,
                 // Advertise this device's mesh kind on outbound dials — `.cloud` for a runner
-                // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/ANTIMATTER_RUNNER.md §3).
+                // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/CARBON_RUNNER.md §3).
                 selfKind: meshSelfKind,
-                // Offer this device as an AFM executor to peers it dials (ANTIMATTER_RUNNER §5)
+                // Offer this device as an AFM executor to peers it dials (CARBON_RUNNER §5)
                 // — how a Mac serves a runner's mesh intelligence queue. Nil ⇒ never advertised.
                 intelligenceProfile: meshIntelligenceProfile),
             discovery: discovery)
@@ -7687,11 +7888,11 @@ public final class AppStore: ConflictArbiter {
         await client.setMeshRosterHandler { [weak self] push, deviceID in
             await self?.mergeMeshRoster(push, from: deviceID)
         }
-        // Adopt a runner-pool credential a peer shares (ANTIMATTER_RUNNER item 4), newest wins.
+        // Adopt a runner-pool credential a peer shares (CARBON_RUNNER item 4), newest wins.
         await client.setRunnerPoolCredentialHandler { [weak self] credential in
             await self?.mergeRunnerPoolCredential(credential)
         }
-        // Credential mesh, device side (ANTIMATTER_RUNNER §6, item 5): answer a runner peer's
+        // Credential mesh, device side (CARBON_RUNNER §6, item 5): answer a runner peer's
         // requests from this Mac's own Keychain/store credentials, and land a mirrored-back
         // rotation. Reads happen on the credential provider (host id = provenance).
         let credentialDeviceID = identity.hostID
@@ -7708,13 +7909,31 @@ public final class AppStore: ConflictArbiter {
                     await self?.noteCredentialUpdateLanded(landed)
                 }
             })
-        // Execute delegated intelligence jobs a runner peer pushes (ANTIMATTER_RUNNER §5):
+        // Execute delegated intelligence jobs a runner peer pushes (CARBON_RUNNER §5):
         // render the shared template on this Mac's provider (AFM in the app; the heuristic
         // default answers with an error result, so the runner falls back immediately).
         await client.setIntelligenceExecutor { [weak self] request in
             let provider: any IntelligenceProviding =
                 await self?.intelligence ?? HeuristicIntelligence()
             return await IntelligenceDelegateExecutor.execute(request, provider: provider)
+        }
+        // Mesh casting: subscribe every dialed peer with cursors covering ALL origins we hold
+        // (any holder tops up any origin), and route what arrives into the single ingest path
+        // (dedup + re-broadcast of fresh rows only).
+        await client.setCastHandlers(
+            cursors: { [weak self] in
+                await self?.castSubscribeCursors() ?? []
+            },
+            ingest: { [weak self] event, deviceID in
+                await self?.ingestPeerCasts(event, from: deviceID)
+            })
+        // Mesh dispatch: route peers' `chatStarted` acks into the requestID correlation map.
+        await client.setChatStartedHandler { [weak self] outcome in
+            await self?.handleChatStarted(outcome)
+        }
+        // Dispatch-time cloning: route peers' `projectCreated` outcomes likewise.
+        await client.setProjectCreatedHandler { [weak self] outcome in
+            await self?.handleProjectCreated(outcome)
         }
         // Do all the actor hops on the *local* client first, before publishing it, so a stop
         // landing in these awaits can't observe (or race) a half-installed peerClient.
@@ -7726,6 +7945,8 @@ public final class AppStore: ConflictArbiter {
         }
         // Commit synchronously — no await between the guard and here.
         peerClient = client
+        // Mesh dispatch: (re)announce this host's presence card now the mesh is up.
+        publishRunnerPresence()
         // Full-transcript mesh sync: proactively mirror peers' active-session transcripts so they
         // open with full history (not a 200-event tail) and can be re-served to a third Mac. The
         // fetch closure dials the peer through the same client. Mac-only by construction (this is
@@ -7959,6 +8180,8 @@ public final class AppStore: ConflictArbiter {
         // Drop every transcript mirror synced from the revoked device (full-transcript mesh sync)
         // — a single directory removal; we no longer trust or serve its history.
         await mirrorStore.removeSource(deviceID)
+        // And its mirrored casts (mesh casting) — we no longer re-serve its channels either.
+        try? await castStore?.removeCasts(origin: deviceID)
         await meshPeersChanged()  // refresh + gossip the tombstone to connected members
     }
 
@@ -7970,6 +8193,7 @@ public final class AppStore: ConflictArbiter {
         for mac in pairedDevices where mac.kind.canOwnSessions {
             await syncHost?.tombstone(deviceID: mac.deviceID)
             await mirrorStore.removeSource(mac.deviceID)  // drop its mirrored transcripts too
+            try? await castStore?.removeCasts(origin: mac.deviceID)  // and its mirrored casts
         }
         await peerClient?.reconcile()
         await meshPeersChanged()
@@ -8115,7 +8339,7 @@ extension AppStore: SyncHostBridge {
     }
 
     /// This host's mesh kind, stamped into `Welcome.hostKind` so a device pairing directly with
-    /// it pins the right kind (docs/ANTIMATTER_RUNNER.md §3). `.mac` for the cockpit; nucleicd
+    /// it pins the right kind (docs/CARBON_RUNNER.md §3). `.mac` for the cockpit; nucleicd
     /// sets `meshSelfKind = .cloud`.
     public var hostKind: PeerKind { meshSelfKind }
 
@@ -8136,10 +8360,10 @@ extension AppStore: SyncHostBridge {
             canPushToStartLiveActivity: true,
             canMintPairingCode: true,
             canReceiveForegroundState: true,
-            // Sealed-credential ingestion (ANTIMATTER_RUNNER §6): only a host with a runner
+            // Sealed-credential ingestion (CARBON_RUNNER §6): only a host with a runner
             // vault (nucleicd sets one at boot) — a cockpit Mac neither asks for nor lands
             // mesh credentials today.
-            // Intelligence delegation (ANTIMATTER_RUNNER §5): a runner in mesh mode solicits
+            // Intelligence delegation (CARBON_RUNNER §5): a runner in mesh mode solicits
             // `intelligenceResult`s; a client never sends one at a host that didn't advertise
             // this (an older host throws on the unknown tag).
             canDelegateIntelligence: delegatesIntelligence,
@@ -8147,7 +8371,14 @@ extension AppStore: SyncHostBridge {
             // Clone-and-register (CLOUD_RUNTIME §4.3): the same `addClonedProject` the Mac's
             // own "clone" sheet uses, so any AppStore-backed host — cockpit or runner — can be
             // seeded with a project from a device.
-            canCreateProjects: true)
+            canCreateProjects: true,
+            // Mesh casting: served whenever the metadata store persists casts (GRDB v27) —
+            // both the cockpit Mac and nucleicd run that store.
+            canCast: database is any CastPersisting,
+            // Mesh dispatch: this host answers `startChat(requestID:)` with a correlated,
+            // idempotent `chatStarted` (whether it *accepts* is the Settings toggle, checked
+            // per request — the capability is the protocol contract, not the policy).
+            canAcknowledgeDispatch: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -8226,6 +8457,8 @@ extension AppStore: SyncHostBridge {
         // A peer (re)connecting is our chance to finish a transfer a crash left tombstoned (mesh P5).
         // Fire-and-forget + single-flight, so it doesn't stall the mesh refresh or double up.
         Task { [weak self] in await self?.recoverInterruptedTransfers() }
+        // …and to place any chats parked in the durable mesh-dispatch queue on a freed runner.
+        Task { [weak self] in await self?.retryQueuedMeshDispatches() }
     }
 
     // MARK: Mesh "join" — roster gossip
@@ -8408,6 +8641,11 @@ extension AppStore: SyncHostBridge {
         let summary = SessionSummary(session, pendingApprovalCount: 0)
         upsertSummary(summary)
         broadcast(.sessionUpdated(wireSummary(for: session)))
+        // Fleet activity feed: the session arrived here from its source Mac.
+        recordFeedEvent(
+            .transferredIn, session: session,
+            counterpartHostID: session.arrivedFromDeviceID,
+            counterpartHostName: arrivedSource(for: session)?.deviceName)
     }
 
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
@@ -8428,7 +8666,7 @@ extension AppStore: SyncHostBridge {
     /// Peers this session could be moved to right now: connected session-owning peers (a sibling
     /// Mac or a cloud runner) that advertised the transfer capability. Feeds the "Move to …"
     /// picker. `canOwnSessions` (not `== .mac`) so a runner is a valid destination
-    /// (docs/ANTIMATTER_RUNNER.md §3).
+    /// (docs/CARBON_RUNNER.md §3).
     public func transferDestinations() -> [PeerClient.PeerPresence] {
         meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind.canOwnSessions }
     }
@@ -8555,6 +8793,12 @@ extension AppStore: SyncHostBridge {
             // the sidebar's Archived section — and the same marker rides the wire to phones.
             upsertSummary(SessionSummary(moved, pendingApprovalCount: 0, movedTo: movedDestination(for: moved)))
             broadcast(.sessionUpdated(wireSummary(for: moved)))
+            // Fleet activity feed: the session left this Mac.
+            let destination = movedDestination(for: moved)
+            recordFeedEvent(
+                .transferredOut, session: moved,
+                counterpartHostID: moved.movedToDeviceID,
+                counterpartHostName: destination?.deviceName)
         }
         await controller.shutdown()
         if let name = await containerManager?.teardown(id, waitForActive: false) {
@@ -8859,6 +9103,45 @@ extension AppStore: SyncHostBridge {
         await pushDashboard()
     }
 
+    /// Mesh dispatch (mesh casting): the acknowledged `startChat`. **Idempotent per
+    /// requestID** — the double-start killer: a dispatcher that timed out and retried gets the
+    /// already-created session's id back, so at most one session ever exists per (host,
+    /// requestID). Entries age out after 10 minutes (far past any retry window).
+    public func startChatAcknowledged(
+        _ request: StartChatRequest, requestID: String
+    ) async -> WireChatStarted {
+        recentDispatches = recentDispatches.filter { now().timeIntervalSince($0.value.at) < 600 }
+        if let existing = recentDispatches[requestID] {
+            return WireChatStarted(requestID: requestID, sessionID: existing.sessionID)
+        }
+        guard MeshDispatchSettings.acceptsDispatch else {
+            return WireChatStarted(
+                requestID: requestID, error: "This host isn't accepting mesh dispatches.")
+        }
+        guard let project = projectsByID[request.projectID] else {
+            return WireChatStarted(requestID: requestID, error: "No such project on this host.")
+        }
+        let attachments = request.attachments.map {
+            PendingAttachment(filename: $0.filename, data: $0.data)
+        }
+        guard let sessionID = await startChat(
+            in: project, message: request.message, model: request.model, effort: request.effort,
+            base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
+            auto: request.auto, attachments: attachments, reveal: false)
+        else {
+            return WireChatStarted(
+                requestID: requestID,
+                error: lastError ?? "The chat couldn't be started on this host.")
+        }
+        recentDispatches[requestID] = (sessionID, now())
+        // Fleet activity feed: tell the mesh where this dispatch landed.
+        if let session = try? await database.loadSession(id: sessionID) {
+            recordFeedEvent(.dispatched, session: session)
+        }
+        await pushDashboard()
+        return WireChatStarted(requestID: requestID, sessionID: sessionID)
+    }
+
     public func captureTodo(_ request: CaptureTodoRequest) async throws {
         _ = await addTodo(request.text, projectID: request.projectID)
         await pushDashboard()
@@ -9010,6 +9293,10 @@ extension AppStore: SyncHostBridge {
         guard let controller = controllers[id] else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
+        // Unblock a `nucleic_wait_for_message` parked in this session so the interrupt takes
+        // effect instead of the tool sitting out its timeout.
+        meshMessageWaiters.removeValue(forKey: id)?
+            .continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"interrupted\"}")
         await controller.interrupt()
     }
 
@@ -9066,5 +9353,727 @@ extension AppStore: SyncHostBridge {
 
     public func broadcasts() async -> AsyncStream<HostBroadcast> {
         AsyncStream { continuation in syncBroadcastContinuation = continuation }
+    }
+
+    // MARK: - Mesh casting (CastMessages.swift)
+
+    /// The cast table, when the metadata store provides one (GRDB v27). Nil on a store that
+    /// doesn't persist casts — publishing becomes a no-op, never an error.
+    private var castStore: (any CastPersisting)? { database as? CastPersisting }
+
+    /// This device's cast origin id — its `HostID`, independent of whether the sync server is
+    /// up (a cast published while sync is off must still be durably sequenced so late joiners
+    /// catch up on it once the server returns).
+    private var castOriginID: String { syncHostID ?? HostIdentityStore.loadOrCreate().hostID }
+
+    /// Publish one cast onto the mesh as this host: durably assign its per-(origin, channel)
+    /// seq, then fan it out to subscribed connections. The origin-side entry point for every
+    /// cast-riding feature (activity feed, messaging, runner presence); nucleicd publishes
+    /// through the exact same path.
+    public func publishCast(
+        channel: String, typeID: String, key: String? = nil,
+        payload: Data, deleted: Bool = false
+    ) async {
+        guard let castStore else { return }
+        let policy = CastChannelRegistry.policy(for: channel)
+        guard payload.count <= policy.maxPayloadBytes else {
+            castLog.error("cast dropped: payload \(payload.count)B over cap on \(channel, privacy: .public)")
+            return
+        }
+        let mode = policy.mode ?? .stream
+        if mode == .state, key == nil {
+            castLog.error("cast dropped: state channel \(channel, privacy: .public) requires a key")
+            return
+        }
+        do {
+            let cast = try await castStore.publishCast(
+                origin: castOriginID, channel: channel, mode: mode, key: key,
+                typeID: typeID, payload: payload, deleted: deleted, sentAt: Date())
+            broadcast(.casts([cast]))
+            appendToActivityFeed([cast])
+            deliverMeshMessages([cast])
+            updateRunnerPresence([cast])
+        } catch {
+            castLog.error("cast publish failed on \(channel, privacy: .public): \(error)")
+        }
+    }
+
+    /// Every (origin, channel) this host holds — the catch-up index `ConnectionHandler`
+    /// iterates when a subscriber connects (`SyncHostBridge`).
+    public func castTips() async -> [CastTip] {
+        guard let castStore else { return [] }
+        return (try? await castStore.castTips()) ?? []
+    }
+
+    /// The catch-up batches for one (origin, channel) at a subscriber's cursor
+    /// (`SyncHostBridge`): state ⇒ compacted snapshot (`reset`), stream ⇒ the gap
+    /// `(afterSeq, tip]`, or a reset when the cursor fell below the retention floor. Always at
+    /// least one batch (possibly empty) carrying `complete: true` + `tipSeq`, so the
+    /// subscriber's cursor advances even when there's nothing new.
+    public func castCatchUp(
+        origin: String, channel: String, afterSeq: UInt64
+    ) async -> [CastCatchUp] {
+        guard let castStore else { return [] }
+        do {
+            guard let tip = try await castStore.castTips()
+                .first(where: { $0.originHostID == origin && $0.channel == channel })
+            else { return [] }
+            let mode = CastChannelRegistry.policy(for: channel).mode ?? tip.mode
+            var casts: [WireCast] = []
+            var reset = false
+            if afterSeq >= tip.tipSeq {
+                // Current (or ahead of us — a fresher holder exists): one empty complete batch.
+                // The subscriber keeps max(cursor, tipSeq), so it never regresses.
+            } else if mode == .state {
+                // Late joiner: the compacted snapshot replaces its state wholesale.
+                casts = try await castStore.castStateSnapshot(origin: origin, channel: channel)
+                reset = true
+            } else if afterSeq + 1 < tip.floorSeq {
+                // The gap fell below our retention floor — unrecoverable here; re-baseline.
+                casts = try await castStore.castsAfter(origin: origin, channel: channel, afterSeq: 0)
+                reset = true
+            } else {
+                casts = try await castStore.castsAfter(
+                    origin: origin, channel: channel, afterSeq: afterSeq)
+            }
+            return Self.chunkCastCatchUp(
+                origin: origin, channel: channel, mode: mode, casts: casts,
+                tipSeq: tip.tipSeq, reset: reset)
+        } catch {
+            castLog.error("cast catch-up failed for \(channel, privacy: .public): \(error)")
+            return []
+        }
+    }
+
+    // MARK: Fleet activity feed
+
+    public var feedUnreadCount: Int {
+        activityFeed.reduce(0) { $0 + ($1.event.at > feedLastSeenAt ? 1 : 0) }
+    }
+    public func markFeedSeen() {
+        feedLastSeenAt = now()
+        UserDefaults.standard.set(feedLastSeenAt, forKey: "nucleic.feed.lastSeenAt")
+    }
+
+    /// Seed the feed from the durable cast table (launch): items published while the app was
+    /// closed — here or on peers whose casts we mirrored — render immediately.
+    public func seedActivityFeed() async {
+        guard let castStore else { return }
+        var casts: [WireCast] = []
+        for tip in (try? await castStore.castTips()) ?? [] {
+            switch tip.channel {
+            case MeshCastChannel.activity:
+                casts += (try? await castStore.castsAfter(
+                    origin: tip.originHostID, channel: tip.channel, afterSeq: 0)) ?? []
+            case MeshCastChannel.runnerPresence:
+                // Seed the dispatcher's candidate pool from mirrored presence cards too.
+                updateRunnerPresence((try? await castStore.castStateSnapshot(
+                    origin: tip.originHostID, channel: tip.channel)) ?? [])
+            default:
+                break
+            }
+        }
+        activityFeed = ActivityFeedItem.merged(activityFeed, adding: casts)
+        await refreshQueuedDispatchCount()
+    }
+
+    /// Fold freshly stored casts into the in-memory feed (identity-deduped, capped).
+    private func appendToActivityFeed(_ casts: [WireCast]) {
+        activityFeed = ActivityFeedItem.merged(activityFeed, adding: casts)
+    }
+
+    // MARK: Mesh dispatch — presence + routing (the "runner.presence" channel)
+
+    /// Publish this host's runner-presence card, debounced 2 s — called on change (boot,
+    /// project add/remove, session start/finish, Settings flip), NEVER as a heartbeat:
+    /// liveness is the dispatcher's own connection to us, this cast carries only the
+    /// capability metadata a socket can't (capacity, backends, held projects).
+    public func publishRunnerPresence() {
+        presencePublishTask?.cancel()
+        presencePublishTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            await self?.publishRunnerPresenceNow()
+        }
+    }
+
+    func publishRunnerPresenceNow() async {
+        guard castStore != nil else { return }
+        guard let presence = await localRunnerPresence(),
+              let payload = presence.encodedCastPayload() else { return }
+        await publishCast(
+            channel: MeshCastChannel.runnerPresence, typeID: RunnerPresence.typeID,
+            key: castOriginID, payload: payload)
+    }
+
+    /// This host's own presence card — also the local candidate the dispatcher ranks (Mesh may
+    /// legitimately pick "here"). `backends` is left empty in v1 (= unknown; the scorer skips
+    /// the backend filter for an empty list) until per-provider availability is threaded in.
+    func localRunnerPresence() async -> RunnerPresence? {
+        RunnerPresence(
+            hostName: syncHostName, kind: meshSelfKind, canRunAgents: true,
+            acceptsMeshDispatch: MeshDispatchSettings.acceptsDispatch,
+            activeSessionCount: summaries.filter { $0.status == .running }.count,
+            maxConcurrent: nil,
+            backends: [],
+            projects: await projectDescriptors(),
+            canCreateProjects: true, updatedAt: now())
+    }
+
+    /// Identity descriptors for every active project (cached — root commit and normalized
+    /// remote are stable per repo; a probe is a git round-trip).
+    func projectDescriptors() async -> [ProjectDescriptor] {
+        var descriptors: [ProjectDescriptor] = []
+        for project in projects where !project.isArchived {
+            if let cached = projectDescriptorCache[project.id] {
+                descriptors.append(cached)
+                continue
+            }
+            let identity = try? await TransferGitProbe().repoIdentity(rootPath: project.rootPath)
+            let descriptor = ProjectDescriptor(
+                projectID: project.id, name: project.name,
+                rootCommitSHA: identity?.rootCommitSHA,
+                normalizedRemote: identity?.normalizedRemote,
+                defaultBranch: project.defaultBranch.value)
+            projectDescriptorCache[project.id] = descriptor
+            descriptors.append(descriptor)
+        }
+        return descriptors
+    }
+
+    /// Whether the composer should offer the "Mesh" destination for `project`: some connected,
+    /// acknowledging peer's presence card holds a matching repo. Synchronous (drives a menu's
+    /// visibility every render) — identity matching uses the cached descriptor, falling back to
+    /// UUID-only until the first presence publish warms the cache.
+    public func meshDispatchAvailable(for project: Project) -> Bool {
+        let descriptor = projectDescriptorCache[project.id] ?? ProjectDescriptor(
+            projectID: project.id, name: project.name, rootCommitSHA: nil,
+            normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
+        return runnerPresenceByHost.contains { hostID, presence in
+            guard hostID != castOriginID, presence.acceptsMeshDispatch,
+                  presence.canRunAgents, presence.kind.canOwnSessions else { return false }
+            guard let peer = meshPeers.first(where: { $0.deviceID == hostID }),
+                  peer.connected, peer.canAcknowledgeDispatch else { return false }
+            return presence.projects.contains { $0.matches(descriptor) }
+        }
+    }
+
+    /// Fold fresh presence casts into the dispatcher's candidate pool (latest per host).
+    private func updateRunnerPresence(_ casts: [WireCast]) {
+        var changed = false
+        for cast in casts where cast.channel == MeshCastChannel.runnerPresence {
+            guard let key = cast.key, let presence = RunnerPresence.decode(cast) else { continue }
+            runnerPresenceByHost[key] = presence
+            changed = true
+        }
+        // A runner's presence just changed (came online / freed capacity / added a project) — a
+        // chance to place a parked dispatch. Fire-and-forget + single-flight.
+        if changed, queuedMeshDispatchCount > 0 {
+            Task { [weak self] in await self?.retryQueuedMeshDispatches() }
+        }
+    }
+
+    /// A peer's `chatStarted` dispatch ack arrived — resume the matching waiter.
+    func handleChatStarted(_ outcome: WireChatStarted) {
+        chatStartedWaiters.removeValue(forKey: outcome.requestID)?.resume(returning: outcome)
+    }
+
+    /// A peer's `projectCreated` outcome arrived (dispatch-time clone) — resume the waiter.
+    func handleProjectCreated(_ outcome: WireProjectCreated) {
+        guard let requestID = outcome.requestID else { return }
+        projectCreatedWaiters.removeValue(forKey: requestID)?.resume(returning: outcome)
+    }
+
+    /// The cloneable origin URL for a local project (dispatch-time cloning). `git remote get-url
+    /// origin` — the real URL (creds intact for the runner to clone with), not the normalized
+    /// identity. Nil for a repo with no origin remote (a purely local repo can't be cloned onto
+    /// a runner — that host is simply not a cloner candidate).
+    func projectCloneURL(_ project: Project) async -> String? {
+        let url = try? await GitRunner().checked(["remote", "get-url", "origin"], in: project.rootPath)
+        let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    /// Ask `hostID` to clone `gitURL` and register it, awaiting the correlated `projectCreated`
+    /// (nil on timeout / unreachable / failure). The new project's id is used for the follow-up
+    /// `startChat`. Long timeout — a clone of a real repo can take a while.
+    private func sendCreateProject(
+        to hostID: String, gitURL: String, branch: String?, timeout: Duration
+    ) async -> ProjectID? {
+        guard let peerClient else { return nil }
+        let requestID = UUID().uuidString
+        let request = WireCreateProjectRequest(gitURL: gitURL, branch: branch, requestID: requestID)
+        guard await peerClient.sendCommand(.createProject(request), to: hostID) else { return nil }
+        let outcome: WireProjectCreated? = await withCheckedContinuation { continuation in
+            projectCreatedWaiters[requestID] = continuation
+            Task { [weak self] in
+                try? await Task.sleep(for: timeout)
+                self?.projectCreatedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+            }
+        }
+        if let error = outcome?.error {
+            lastError = "\(meshPeers.first { $0.deviceID == hostID }?.label ?? "Mesh host"): \(error)"
+        }
+        return outcome?.projectID
+    }
+
+    /// Send one dispatch to `hostID` and await its correlated ack (nil = timed out /
+    /// unreachable). The requestID makes a re-send of the SAME request idempotent host-side.
+    private func sendDispatch(
+        _ request: StartChatRequest, to hostID: String, timeout: Duration
+    ) async -> WireChatStarted? {
+        guard let peerClient, let requestID = request.requestID else { return nil }
+        guard await peerClient.sendCommand(.startChat(request), to: hostID) else { return nil }
+        return await withCheckedContinuation { continuation in
+            chatStartedWaiters[requestID] = continuation
+            Task { [weak self] in
+                try? await Task.sleep(for: timeout)
+                self?.chatStartedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+            }
+        }
+    }
+
+    /// The durable dispatch queue, when the store provides one.
+    private var meshDispatchStore: (any MeshDispatchPersisting)? { database as? MeshDispatchPersisting }
+
+    /// Dispatch a new chat to the abstract **Mesh** destination. Ranks eligible runners (self
+    /// included), routes with a correlated idempotent ack + timeout-retry + candidate fallback,
+    /// and **queues the chat durably when no runner is free right now** — it starts
+    /// automatically when one comes online (`retryQueuedMeshDispatches`). Returns the landing
+    /// (host, session), or nil when it was queued / the project couldn't be identified.
+    @discardableResult
+    public func dispatchChatToMesh(
+        project: Project, message: String, model: String? = nil, effort: String? = nil,
+        auto: Bool? = nil
+    ) async -> (hostID: String, sessionID: SessionID)? {
+        let descriptors = await projectDescriptors()
+        guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
+            lastError = "Mesh dispatch: couldn't identify this project's repository."
+            return nil  // permanent — never queued
+        }
+        if let landed = await attemptMeshDispatch(
+            project: project, descriptor: descriptor, message: message,
+            model: model, effort: effort, auto: auto, reveal: true) {
+            return landed
+        }
+        // Transient: no runner free now — park it durably and retry when one appears.
+        await enqueueMeshDispatch(
+            project: project, message: message, model: model, effort: effort, auto: auto)
+        lastError = "No mesh runner is free right now — the chat is queued and starts when one comes online."
+        return nil
+    }
+
+    /// Enqueue a mesh dispatch for later retry (durable queue).
+    private func enqueueMeshDispatch(
+        project: Project, message: String, model: String?, effort: String?, auto: Bool?
+    ) async {
+        guard let store = meshDispatchStore else { return }
+        try? await store.enqueueMeshDispatch(MeshDispatchRecord(
+            id: UUID().uuidString, projectID: project.id, message: message,
+            model: model, effort: effort, auto: auto, createdAt: now()))
+        await refreshQueuedDispatchCount()
+    }
+
+    /// Retry every parked mesh dispatch (durable queue) — driven when a runner's presence
+    /// changes or a peer connects. Single-flight; a dispatch that places is removed, others stay.
+    public func retryQueuedMeshDispatches() async {
+        guard let store = meshDispatchStore, !reconcilingDispatches else { return }
+        reconcilingDispatches = true
+        defer { reconcilingDispatches = false }
+        let queued = (try? await store.queuedMeshDispatches()) ?? []
+        for record in queued {
+            guard let project = projectsByID[record.projectID], !project.isArchived else {
+                try? await store.removeMeshDispatch(id: record.id)  // project gone — drop it
+                continue
+            }
+            let descriptors = await projectDescriptors()
+            guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
+                continue
+            }
+            // Reveal only in the interactive path — a background retry must not yank the user's view.
+            if await attemptMeshDispatch(
+                project: project, descriptor: descriptor, message: record.message,
+                model: record.model, effort: record.effort, auto: record.auto, reveal: false) != nil {
+                try? await store.removeMeshDispatch(id: record.id)
+            }
+        }
+        await refreshQueuedDispatchCount()
+    }
+
+    private func refreshQueuedDispatchCount() async {
+        queuedMeshDispatchCount = ((try? await meshDispatchStore?.queuedMeshDispatches()) ?? []).count
+    }
+
+    /// One placement attempt: rank candidates and try them in order (clone-first when a cloner is
+    /// picked). Returns the landing, or nil when nothing could take it (the caller decides whether
+    /// to queue). Never queues; never emits the "no runner" error itself.
+    private func attemptMeshDispatch(
+        project: Project, descriptor: ProjectDescriptor, message: String,
+        model: String?, effort: String?, auto: Bool?, reveal: Bool
+    ) async -> (hostID: String, sessionID: SessionID)? {
+        var candidates: [MeshDispatchScorer.Candidate] = []
+        if let local = await localRunnerPresence() {
+            candidates.append(MeshDispatchScorer.Candidate(
+                hostID: castOriginID, presence: local, live: true, canAcknowledgeDispatch: true))
+        }
+        for (hostID, presence) in runnerPresenceByHost where hostID != castOriginID {
+            let peer = meshPeers.first { $0.deviceID == hostID }
+            candidates.append(MeshDispatchScorer.Candidate(
+                hostID: hostID, presence: presence,
+                live: peer?.connected ?? false,
+                canAcknowledgeDispatch: peer?.canAcknowledgeDispatch ?? false))
+        }
+        // Dispatch-time cloning: a runner that doesn't hold the repo but can create projects is
+        // an eligible (lower-ranked) candidate when the repo has a cloneable origin.
+        let cloneURL = await projectCloneURL(project)
+        var excluded: Set<String> = []
+        while true {
+            guard let pick = MeshDispatchScorer.rank(
+                candidates: candidates, project: descriptor,
+                backend: nil, excluding: excluded, cloneURL: cloneURL).first
+            else {
+                return nil  // exhausted — the caller queues it (or reports failure)
+            }
+            if pick.hostID == castOriginID {
+                // Mesh picked "here" — the ordinary local start (a holder; never a clone).
+                if let sessionID = await startChat(
+                    in: project, message: message, model: model, effort: effort,
+                    auto: auto, reveal: reveal
+                ) {
+                    return (castOriginID, sessionID)
+                }
+                excluded.insert(pick.hostID)
+                continue
+            }
+            // A cloner pick: seed the repo onto the runner first, then dispatch into it. A clone
+            // failure/timeout cools the candidate down and falls through to the next.
+            let targetProjectID: ProjectID
+            if let held = pick.projectID {
+                targetProjectID = held
+            } else if let cloneURL,
+                      let cloned = await sendCreateProject(
+                        to: pick.hostID, gitURL: cloneURL,
+                        branch: project.defaultBranch.value, timeout: .seconds(180)) {
+                targetProjectID = cloned
+            } else {
+                excluded.insert(pick.hostID)
+                continue
+            }
+            let requestID = UUID().uuidString
+            let request = StartChatRequest(
+                projectID: targetProjectID, message: message, model: model, effort: effort,
+                auto: auto, requestID: requestID)
+            // One ack window, then one idempotent re-send to the SAME candidate — never a
+            // fresh requestID at a new host while the first could still be starting.
+            var outcome = await sendDispatch(request, to: pick.hostID, timeout: .seconds(10))
+            if outcome == nil {
+                outcome = await sendDispatch(request, to: pick.hostID, timeout: .seconds(5))
+            }
+            if let outcome, let sessionID = outcome.sessionID {
+                // Surface where it landed: refresh the peer's mirrored list, then open the row
+                // (remote routing in `openSessionID.didSet` handles a peer's session).
+                if let peerClient {
+                    _ = await peerClient.sendCommand(.listSessions, to: pick.hostID)
+                    _ = await peerClient.sendCommand(.listDashboard, to: pick.hostID)
+                }
+                if reveal { openSessionID = sessionID }
+                return (pick.hostID, sessionID)
+            }
+            if let failure = outcome?.error {
+                lastError = "\(meshPeers.first { $0.deviceID == pick.hostID }?.label ?? "Mesh host"): \(failure)"
+            }
+            excluded.insert(pick.hostID)
+        }
+    }
+
+    // MARK: Mesh messaging (the "messages" channel)
+
+    /// The tool bridge a new session's controller gets when agent messaging is enabled —
+    /// provenance is stamped here from the calling session's record, never from tool args.
+    func meshMessagingHandlers(for sessionID: SessionID) -> MeshMessagingHandlers? {
+        guard MeshMessagingSettings.enabled else { return nil }
+        return MeshMessagingHandlers(
+            send: { [weak self] request in
+                await self?.sendMeshMessage(from: sessionID, request: request)
+                    ?? "Nucleic is no longer available."
+            },
+            subscribe: { [weak self] topic in
+                await self?.subscribeMeshTopic(session: sessionID, topic: topic)
+                    ?? "Nucleic is no longer available."
+            },
+            waitForMessage: { [weak self] topic, timeoutSeconds in
+                await self?.waitForMeshMessage(
+                    session: sessionID, topic: topic, timeoutSeconds: timeoutSeconds)
+                    ?? "{\"error\": \"Nucleic is no longer available.\"}"
+            })
+    }
+
+    /// Block until a mesh message arrives for `sessionID` (optionally on `topic`) or the timeout
+    /// lapses, returning it as the tool result (`nucleic_wait_for_message`). A `topic` is
+    /// subscribed for the session first so the message reaches it. One waiter per session — a new
+    /// wait supersedes a pending one. Resolved by `deliverMeshMessages` on a match, by the timeout,
+    /// or by session teardown (`resolveMeshWaiters`).
+    func waitForMeshMessage(
+        session sessionID: SessionID, topic: String?, timeoutSeconds: Int?
+    ) async -> String {
+        guard MeshMessagingSettings.enabled else {
+            return "{\"error\": \"Mesh messaging is disabled in Settings.\"}"
+        }
+        let trimmedTopic = topic?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filterTopic = (trimmedTopic?.isEmpty == false) ? trimmedTopic : nil
+        if let filterTopic { meshTopicSubscriptions[sessionID, default: []].insert(filterTopic) }
+        // Supersede any pending waiter for this session (only one park at a time).
+        meshMessageWaiters.removeValue(forKey: sessionID)?
+            .continuation.resume(returning: "{\"superseded\": true}")
+        let seconds = min(max(timeoutSeconds ?? 300, 1), 3600)
+        return await withCheckedContinuation { continuation in
+            meshMessageWaiters[sessionID] = (filterTopic, continuation)
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(seconds))
+                self?.meshMessageWaiters.removeValue(forKey: sessionID)?
+                    .continuation.resume(returning: "{\"timedOut\": true}")
+            }
+        }
+    }
+
+    /// Resolve every pending mesh-message waiter (session teardown / server stop) so a parked
+    /// tool call never hangs a dying run.
+    func resolveMeshWaiters(reason: String) {
+        for (_, waiter) in meshMessageWaiters {
+            waiter.continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"\(reason)\"}")
+        }
+        meshMessageWaiters.removeAll()
+    }
+
+    /// Whether `sessionID` has a parked waiter that should intercept `message` (returning it as
+    /// the tool result) rather than have it injected as a user turn. Resumes + clears on a match.
+    private func deliverToMeshWaiter(_ message: MeshMessage, session sessionID: SessionID) -> Bool {
+        guard let waiter = meshMessageWaiters[sessionID] else { return false }
+        // A topic-scoped wait only catches messages on that topic; a nil-topic wait catches any.
+        if let want = waiter.topic, want != message.topic { return false }
+        meshMessageWaiters.removeValue(forKey: sessionID)
+        var payload: [String: String] = [
+            "from": message.fromSessionTitle.map { "\($0) on \(message.fromHostName)" }
+                ?? message.fromHostName,
+            "body": message.body,
+        ]
+        if let topic = message.topic { payload["topic"] = topic }
+        let json = (try? JSONSerialization.data(withJSONObject: payload))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{\"body\": \"\(message.body)\"}"
+        waiter.continuation.resume(returning: json)
+        return true
+    }
+
+    /// Publish one mesh message on behalf of a session (the `nucleic_send_message` handler).
+    /// Returns the agent-facing result text.
+    func sendMeshMessage(from sessionID: SessionID, request: MeshSendRequest) async -> String {
+        guard MeshMessagingSettings.enabled else { return "Mesh messaging is disabled in Settings." }
+        let body = request.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return "Nothing to send: `body` is empty." }
+        guard body.utf8.count <= MeshMessage.maxBodyBytes else {
+            return "Message too large (\(body.utf8.count) bytes; max \(MeshMessage.maxBodyBytes)). "
+                + "Send a summary and offer details on request."
+        }
+        let topic = request.topic?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var toHostID: String?
+        if let to = request.to?.trimmingCharacters(in: .whitespacesAndNewlines), !to.isEmpty {
+            guard let resolved = resolveMeshHost(named: to) else {
+                let known = ([syncHostName] + pairedDevices.filter(\.kind.canOwnSessions).map(\.label))
+                    .joined(separator: ", ")
+                return "No mesh host matches \"\(to)\". Known hosts: \(known)."
+            }
+            toHostID = resolved
+        }
+        switch (topic?.isEmpty == false, toHostID != nil) {
+        case (false, false):
+            return "Pass a destination: `topic`, or `to` (a host) with optional `session`."
+        case (true, true):
+            return "Pass exactly one destination: `topic` OR `to`/`session`, not both."
+        default: break
+        }
+        // Provenance from the HOST's own session record — tool args can't forge identity.
+        let title = await controllers[sessionID]?.snapshot.session.title
+        let message = MeshMessage(
+            fromSessionID: sessionID, fromSessionTitle: title, fromHostName: syncHostName,
+            topic: (topic?.isEmpty == false) ? topic : nil,
+            toHostID: toHostID,
+            toSessionID: request.sessionID.map(SessionID.init(rawValue:)),
+            body: body, at: now())
+        guard let payload = message.encodedCastPayload() else { return "Couldn't encode the message." }
+        let key = message.topic.map { "topic:\($0)" } ?? "host:\(toHostID ?? "")"
+        await publishCast(
+            channel: MeshCastChannel.messages, typeID: MeshMessage.typeID,
+            key: key, payload: payload)
+        if let topic = message.topic {
+            return "Broadcast on topic \"\(topic)\". Subscribed sessions across the mesh receive it as a user turn."
+        }
+        return "Sent. It will land in the target as a user turn (delivery is asynchronous and best-effort)."
+    }
+
+    /// Subscribe a session to a broadcast topic (the `nucleic_subscribe_topic` handler).
+    func subscribeMeshTopic(session sessionID: SessionID, topic: String) async -> String {
+        let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Pass a non-empty `topic`." }
+        meshTopicSubscriptions[sessionID, default: []].insert(trimmed)
+        return "Subscribed to \"\(trimmed)\" for this session's lifetime."
+    }
+
+    /// Resolve a host reference from tool args: this host's name, a paired host's label, or a
+    /// hostID (full or unambiguous prefix, 8+ chars).
+    private func resolveMeshHost(named reference: String) -> String? {
+        let needle = reference.lowercased()
+        if needle == syncHostName.lowercased() || needle == castOriginID.lowercased() {
+            return castOriginID
+        }
+        let hosts = pairedDevices.filter { $0.kind.canOwnSessions }
+        if let byLabel = hosts.first(where: { $0.label.lowercased() == needle }) {
+            return byLabel.deviceID
+        }
+        if needle.count >= 8 {
+            let byID = hosts.filter { $0.deviceID.lowercased().hasPrefix(needle) }
+            if byID.count == 1 { return byID[0].deviceID }
+        }
+        return nil
+    }
+
+    /// Deliver freshly stored mesh messages addressed to THIS host: a directed message to a
+    /// live session it owns, or a topic broadcast to sessions subscribed here. Injection is an
+    /// ordinary queued user turn — mid-turn it queues (the composer's existing semantics), and
+    /// it's transcript-visible, so every delivery is auditable. At-most-once per host: only
+    /// freshly inserted casts reach this (the ingest dedup), and a session never receives its
+    /// own message back.
+    private func deliverMeshMessages(_ casts: [WireCast]) {
+        guard MeshMessagingSettings.enabled else { return }
+        for cast in casts where cast.channel == MeshCastChannel.messages {
+            guard let message = MeshMessage.decode(cast) else { continue }
+            var targets: [SessionID] = []
+            if let toHostID = message.toHostID {
+                guard toHostID == castOriginID else { continue }  // directed elsewhere
+                if let toSession = message.toSessionID {
+                    targets = [toSession]
+                }
+                // Host-directed with no session id names a device, not a chat — nothing to
+                // inject into; dropped (a future device-level inbox could surface these).
+            } else if let topic = message.topic {
+                // Drop subscriptions whose session is gone, then deliver to the rest.
+                meshTopicSubscriptions = meshTopicSubscriptions.filter { controllers[$0.key] != nil }
+                targets = meshTopicSubscriptions
+                    .filter { $0.value.contains(topic) }
+                    .map(\.key)
+            }
+            for target in targets where target != message.fromSessionID {
+                // A session parked in `nucleic_wait_for_message` receives it as the tool result
+                // (returned to the blocked agent) rather than a queued user turn.
+                if deliverToMeshWaiter(message, session: target) { continue }
+                guard let controller = controllers[target] else { continue }
+                let header = message.fromSessionTitle.map {
+                    "[Mesh message from \"\($0)\" on \(message.fromHostName)]"
+                } ?? "[Mesh message from \(message.fromHostName)]"
+                Task {
+                    try? await controller.sendInput(AgentInput(text: "\(header)\n\(message.body)"))
+                }
+            }
+        }
+    }
+
+    /// Record one fleet-activity item (the "activity" stream channel): what just happened on
+    /// this host, broadcast mesh-wide so every Mac and phone renders one merged feed. Durable
+    /// via `publishCast` even while the sync server is down — late joiners replay it. The feed
+    /// never alerts (the existing notification/alarm paths stay the only alerting); it's a
+    /// passive history surface.
+    func recordFeedEvent(
+        _ kind: FeedEvent.Kind, session: Session, detail: String? = nil,
+        approvalID: ApprovalID? = nil,
+        counterpartHostID: String? = nil, counterpartHostName: String? = nil
+    ) {
+        let event = FeedEvent(
+            kind: kind, sessionID: session.id, sessionTitle: session.title,
+            projectName: projectsByID[session.projectID]?.name ?? "",
+            hostName: syncHostName, detail: detail, approvalID: approvalID,
+            counterpartHostID: counterpartHostID, counterpartHostName: counterpartHostName,
+            at: now())
+        guard let payload = event.encodedCastPayload() else { return }
+        Task {
+            await publishCast(
+                channel: MeshCastChannel.activity, typeID: FeedEvent.typeID, payload: payload)
+        }
+    }
+
+    /// The cursors this device's peer dials subscribe with — the tips of every (origin,
+    /// channel) it holds, own casts included (echo suppression on the serving side skips those
+    /// anyway; carrying them costs a few bytes and keeps the contract simple).
+    func castSubscribeCursors() async -> [CastCursor] {
+        await castTips().map {
+            CastCursor(originHostID: $0.originHostID, channel: $0.channel, afterSeq: $0.tipSeq)
+        }
+    }
+
+    /// The single ingest path for casts arriving from peer Macs/runners (mesh casting): store
+    /// idempotently, then re-broadcast ONLY the freshly inserted rows to this host's own
+    /// subscribers (phones, and peers dialed into us). The insert-nothing ⇒ re-broadcast-nothing
+    /// guard is what terminates gossip loops (the `MeshRosterMerge` convergence trick); the
+    /// origin's own casts never bounce back to it thanks to `deliver`'s echo suppression.
+    func ingestPeerCasts(_ event: PeerClient.PeerCastEvent, from deviceID: String) async {
+        guard let castStore else { return }
+        do {
+            switch event {
+            case .live(let casts):
+                let fresh = try await castStore.ingestCasts(casts)
+                if !fresh.isEmpty {
+                    broadcast(.casts(fresh))
+                    appendToActivityFeed(fresh)
+                    deliverMeshMessages(fresh)
+                    updateRunnerPresence(fresh)
+                }
+            case .catchUp(let batch):
+                if batch.reset {
+                    // Baseline replace for this (origin, channel): a state snapshot from a
+                    // fresher holder, or a stream re-baseline past a retention gap. Later
+                    // batches of the same catch-up arrive with reset == false and append.
+                    try await castStore.replaceCasts(
+                        origin: batch.originHostID, channel: batch.channel, with: batch.casts)
+                    if !batch.casts.isEmpty {
+                        broadcast(.casts(batch.casts))
+                        appendToActivityFeed(batch.casts)
+                        deliverMeshMessages(batch.casts)
+                        updateRunnerPresence(batch.casts)
+                    }
+                } else {
+                    let fresh = try await castStore.ingestCasts(batch.casts)
+                    if !fresh.isEmpty {
+                        broadcast(.casts(fresh))
+                        appendToActivityFeed(fresh)
+                        deliverMeshMessages(fresh)
+                        updateRunnerPresence(fresh)
+                    }
+                }
+            }
+        } catch {
+            castLog.error("peer cast ingest failed: \(error)")
+        }
+    }
+
+    /// Split a catch-up into ordered `CastCatchUp` batches (≤ `maxCastsPerBatch`), the last one
+    /// `complete: true`; an empty backlog still yields one empty complete batch so the cursor
+    /// advances. `reset` rides only the first batch (the receiver clears once, then appends).
+    static func chunkCastCatchUp(
+        origin: String, channel: String, mode: CastMode, casts: [WireCast],
+        tipSeq: UInt64, reset: Bool
+    ) -> [CastCatchUp] {
+        var batches: [CastCatchUp] = []
+        var index = 0
+        var start = casts.startIndex
+        repeat {
+            let end = casts.index(
+                start, offsetBy: CastCatchUp.maxCastsPerBatch, limitedBy: casts.endIndex)
+                ?? casts.endIndex
+            batches.append(CastCatchUp(
+                originHostID: origin, channel: channel, mode: mode, batchIndex: index,
+                casts: Array(casts[start..<end]), complete: end == casts.endIndex,
+                tipSeq: tipSeq, reset: reset && index == 0))
+            index += 1
+            start = end
+        } while start < casts.endIndex
+        return batches
     }
 }

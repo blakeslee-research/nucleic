@@ -68,9 +68,18 @@ public actor SyncClient {
         /// The outcome of this client's `createProject` (CLOUD_RUNTIME §4.3), keyed by its
         /// requestID — success (project id + name) or a human-readable failure.
         case projectCreated(WireProjectCreated)
-        /// The peer shared its runner-pool credential (ANTIMATTER_RUNNER item 4) — persist the
+        /// The peer shared its runner-pool credential (CARBON_RUNNER item 4) — persist the
         /// newest revision so this device manages the same pool.
         case runnerPoolCredential(WireRunnerPoolCredential)
+        /// The definitive outcome of a mesh-dispatched `startChat` this client sent (mesh
+        /// dispatch), correlated by its `requestID`.
+        case chatStarted(WireChatStarted)
+        /// A live batch of mesh casts (this client sent `castSubscribe`) — dedup on
+        /// `(originHostID, channel, castSeq)` and apply.
+        case casts(CastBatch)
+        /// Catch-up for one (origin, channel) of the cast feed — apply batches in order,
+        /// honoring `reset`, and advance the cursor to `tipSeq` on `complete`.
+        case castCatchUp(CastCatchUp)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -312,6 +321,9 @@ public actor SyncClient {
             case .credentialUpdate(let envelope): emit?.yield(.credentialUpdate(envelope))
             case .projectCreated(let outcome): emit?.yield(.projectCreated(outcome))
             case .runnerPoolCredential(let credential): emit?.yield(.runnerPoolCredential(credential))
+            case .chatStarted(let outcome): emit?.yield(.chatStarted(outcome))
+            case .casts(let batch): emit?.yield(.casts(batch))
+            case .castCatchUp(let catchUp): emit?.yield(.castCatchUp(catchUp))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

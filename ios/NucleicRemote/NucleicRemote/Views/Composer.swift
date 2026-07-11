@@ -18,6 +18,9 @@ struct StartChatComposer: View {
     /// project page's "+", so the chat always lands in that project.
     var lockedProject: WireProject? = nil
     @State private var projectID: ProjectID?
+    /// Mesh dispatch: run on the project's own Mac (false) or auto-route to the best eligible
+    /// mesh host (true). Shown only when a connected peer could actually take it.
+    @State private var runOnMesh = false
     @State private var autoOverride: Bool?
     @State private var model: String?
     @State private var effort = MobileEfforts.fallback
@@ -39,6 +42,11 @@ struct StartChatComposer: View {
         lockedProject ?? projects.first { $0.id == projectID }
     }
     private var controlled: Bool { selected?.isNucleicControlled ?? false }
+    /// Whether the "Run on: This Mac / Mesh" picker should appear for the current selection.
+    private var meshAvailable: Bool {
+        guard let id = selected?.id else { return false }
+        return store.meshDispatchAvailable(forProject: id)
+    }
     /// Auto-approve for the chat about to start: the user's choice off-control, but forced on for a
     /// Nucleic Control project. The host locks Auto on for those chats regardless of what the phone
     /// sends (they run autonomously — nvrsion needs it: see `AppStore.createSession`), so the
@@ -78,6 +86,23 @@ struct StartChatComposer: View {
                 .help(controlled
                     ? "Auto-approve is always on for Nucleic Control chats — they run autonomously."
                     : "Auto-approve safe actions; destructive ones still ask.")
+            }
+            // Mesh dispatch: when an eligible peer holds this repo, offer "Auto (Mesh)" so the
+            // chat routes to whichever host fits rather than always its own owner.
+            if meshAvailable {
+                Menu {
+                    Picker("Run on", selection: $runOnMesh) {
+                        Text("This Mac").tag(false)
+                        Text("Mesh (automatic)").tag(true)
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label(
+                        runOnMesh ? "Mesh" : "This Mac",
+                        systemImage: runOnMesh ? "antenna.radiowaves.left.and.right" : "desktopcomputer")
+                        .font(.caption)
+                        .foregroundStyle(Palette.accent)
+                }
             }
             HStack {
                 ModelMenu(model: $model, catalog: store.modelCatalog, backend: nil)
@@ -132,12 +157,20 @@ struct StartChatComposer: View {
                     .focused(focus)
                 Button {
                     if let project = selected {
-                        let branch = baseBranch.trimmingCharacters(in: .whitespaces)
-                        store.startChat(
-                            in: project.id, message: draft, model: model, effort: effort,
-                            baseBranch: branch.isEmpty ? nil : branch,
-                            useWorktree: useWorktree, auto: effectiveAuto,
-                            attachments: attachments.wireAttachments)
+                        if runOnMesh && meshAvailable {
+                            // Mesh dispatch: route to the best eligible host (attachments can't
+                            // ride a dispatch, same as a remote start).
+                            store.dispatchChatToMesh(
+                                projectID: project.id, message: draft, model: model,
+                                effort: effort, auto: effectiveAuto)
+                        } else {
+                            let branch = baseBranch.trimmingCharacters(in: .whitespaces)
+                            store.startChat(
+                                in: project.id, message: draft, model: model, effort: effort,
+                                baseBranch: branch.isEmpty ? nil : branch,
+                                useWorktree: useWorktree, auto: effectiveAuto,
+                                attachments: attachments.wireAttachments)
+                        }
                         draft = ""
                         attachments = []
                         attachmentsOverflowed = false

@@ -169,7 +169,7 @@ struct VMMonitorPanel: View {
         while !Task.isCancelled {
             // The floating PiP is showing this same guest, and the two capture over the identical (and
             // not-free) screenshot path. Drop the frame and stand down until it retracts.
-            if !isPictureInPicture, VMMonitorPiPState.shared.isVisible {
+            if !isPictureInPicture, let session, VMMonitorPiPState.shared.visibleSessionID == session.id {
                 frame = nil
                 workingInBackground = false
                 paused = false

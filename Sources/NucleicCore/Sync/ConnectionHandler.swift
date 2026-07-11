@@ -27,8 +27,17 @@ actor ConnectionHandler {
     /// "join"). Gates pushing `HostMsg.meshRoster` to it — an older client that never advertised
     /// it stays on the display-only `listPeers` path and would `.unknown`-drop a roster push.
     private var clientSyncsRoster = false
+    /// Whether the authenticated peer advertised `WireClientCapabilities.canCast` (mesh
+    /// casting). An old client would `.unknown`-drop a cast anyway; the gate saves the metered
+    /// relay bytes.
+    private var clientCasts = false
+    /// Set once the peer sent `castSubscribe` — live casts flow only after the subscribe, so
+    /// the catch-up pass and the live tail share one starting point.
+    private var castSubscribed = false
+    /// The channel filter from the subscribe; nil = every channel at the peer's scope.
+    private var castChannels: Set<String>?
     /// The intelligence-worker profile the peer advertised (`canProvideIntelligence` +
-    /// `intelligenceProfile`, ANTIMATTER_RUNNER §5) — non-nil registers it with the host's
+    /// `intelligenceProfile`, CARBON_RUNNER §5) — non-nil registers it with the host's
     /// mesh AFM queue. A capability bit without a profile (an older or minimal client) is
     /// synthesized from the peer kind: a Mac is desktop-class, anything else mobile.
     private var clientIntelligenceProfile: IntelligenceWorkerProfile?
@@ -242,7 +251,8 @@ actor ConnectionHandler {
         let peerKind = hello.kind
         self.peerKind = peerKind
         self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
-        // Offered AFM execution (ANTIMATTER_RUNNER §5): remember the worker profile so
+        self.clientCasts = hello.clientCaps?.canCast ?? false
+        // Offered AFM execution (CARBON_RUNNER §5): remember the worker profile so
         // `SyncHost.register` can enroll this device in the mesh intelligence queue.
         if hello.clientCaps?.canProvideIntelligence == true {
             self.clientIntelligenceProfile = hello.clientCaps?.intelligenceProfile
@@ -435,7 +445,14 @@ actor ConnectionHandler {
             await serveTranscriptFetch(req)
         case .startChat(let request):
             guard requireControl() else { return }
-            await guardedCall { try await self.bridge.startChat(request) }
+            if let requestID = request.requestID {
+                // Mesh dispatch: the requester needs a definitive, correlated outcome to drive
+                // its fallback chain — and idempotency per requestID (a retried request acks
+                // the existing session) is what makes timeout-retry double-start-proof.
+                send(.chatStarted(await bridge.startChatAcknowledged(request, requestID: requestID)))
+            } else {
+                await guardedCall { try await self.bridge.startChat(request) }
+            }
         case .captureTodo(let request):
             guard requireControl() else { return }
             await guardedCall { try await self.bridge.captureTodo(request) }
@@ -556,6 +573,11 @@ actor ConnectionHandler {
                 let message = (error as? WireError)?.message ?? "\(error)"
                 send(.projectCreated(WireProjectCreated(requestID: request.requestID, error: message)))
             }
+        case .castSubscribe(let sub):
+            // Read-only cast feed opt-in (mesh casting; scope ≥ view like `fetchDiff`, with
+            // per-channel minimums on top). Gated client-side on `WireCapabilities.canCast`.
+            // Serves the catch-up pass, then live casts flow through `deliver`.
+            await serveCastSubscribe(sub)
         }
     }
 
@@ -621,6 +643,34 @@ actor ConnectionHandler {
             throughSeq: events.last?.seq ?? req.afterSeq, headerJSON: headerJSON)))
     }
 
+    /// Answer a `castSubscribe` (mesh casting): record the subscription (live casts flow from
+    /// `deliver` after this), then serve one catch-up pass per (origin, channel) held — at the
+    /// peer's scope, honoring its channel filter and cursors. Batches interleave with live
+    /// `casts`; the client's identity-key dedup makes the overlap harmless (at-least-once
+    /// delivery, exactly-once apply).
+    private func serveCastSubscribe(_ sub: CastSubscribe) async {
+        guard sub.formatVersion <= CastFormat.version else { return }  // future format: inert
+        castSubscribed = true
+        castChannels = sub.channels.map(Set.init)
+        var cursors: [String: UInt64] = [:]
+        for cursor in sub.cursors {
+            cursors["\(cursor.originHostID)\u{1}\(cursor.channel)"] = cursor.afterSeq
+        }
+        for tip in await bridge.castTips() {
+            if let castChannels, !castChannels.contains(tip.channel) { continue }
+            guard grantedScope >= CastChannelRegistry.minimumScope(for: tip.channel) else { continue }
+            // Never serve a peer its own casts back — it is the authority for them.
+            guard tip.originHostID != deviceID else { continue }
+            let after = cursors["\(tip.originHostID)\u{1}\(tip.channel)"] ?? 0
+            for batch in await bridge.castCatchUp(
+                origin: tip.originHostID, channel: tip.channel, afterSeq: after
+            ) {
+                send(.castCatchUp(batch))
+                await Task.yield()  // don't starve other connections on a large backlog
+            }
+        }
+    }
+
     // MARK: - Broadcast fan-out (per-subscription + verbosity filtering, SYNC §5.5)
 
     func deliver(_ broadcast: HostBroadcast) {
@@ -661,6 +711,17 @@ actor ConnectionHandler {
             if grantedScope >= .control { send(.macPairRequested(req)) }
         case .macPairResolved(let deviceID, let approved):
             if grantedScope >= .control { send(.macPairResolved(deviceID, approved)) }
+        case .casts(let casts):
+            // Mesh casting: only subscribed, cast-capable clients; honor the channel filter +
+            // per-channel scope; and echo suppression — never send a peer casts it originated
+            // (it's the authority for them; the bounce would be pure waste).
+            guard clientCasts, castSubscribed else { return }
+            let filtered = casts.filter { cast in
+                cast.originHostID != deviceID
+                    && (castChannels?.contains(cast.channel) ?? true)
+                    && grantedScope >= CastChannelRegistry.minimumScope(for: cast.channel)
+            }
+            if !filtered.isEmpty { send(.casts(CastBatch(casts: filtered))) }
         }
     }
 
@@ -671,7 +732,7 @@ actor ConnectionHandler {
         send(.relayMembership(membership))
     }
 
-    /// Share the owner's runner-pool credential (ANTIMATTER_RUNNER item 4). Control scope
+    /// Share the owner's runner-pool credential (CARBON_RUNNER item 4). Control scope
     /// only — the credential grants pool management (provision/stop/cap), the same trust tier
     /// as the other control verbs. Called by `SyncHost` after registration.
     func deliverRunnerPoolCredential(_ credential: WireRunnerPoolCredential) {
@@ -679,7 +740,7 @@ actor ConnectionHandler {
         send(.runnerPoolCredential(credential))
     }
 
-    /// Ask this device for the credentials the runner lacks (ANTIMATTER_RUNNER §6). Approve
+    /// Ask this device for the credentials the runner lacks (CARBON_RUNNER §6). Approve
     /// scope — the same trust that lets a device answer approvals lets it be asked for (and
     /// volunteer) credentials; the reply only ever carries boxes sealed to the runner's key.
     /// Called by `SyncHost` after registration.
@@ -688,7 +749,7 @@ actor ConnectionHandler {
         send(.credentialNeeded(need))
     }
 
-    /// Enroll this connection in the host's mesh AFM queue (ANTIMATTER_RUNNER §5) when the
+    /// Enroll this connection in the host's mesh AFM queue (CARBON_RUNNER §5) when the
     /// peer offered execution at hello. Approve scope — the same trust bar as the other runner
     /// verbs, and a request's inputs are digests of the user's own sessions. Runs between the
     /// hello and the message loop; `withdrawIntelligenceWorker` (from `close()`) awaits the
@@ -723,14 +784,14 @@ actor ConnectionHandler {
         }
     }
 
-    /// Push one delegated intelligence job at this device (ANTIMATTER_RUNNER §5) — the mesh
+    /// Push one delegated intelligence job at this device (CARBON_RUNNER §5) — the mesh
     /// AFM queue's send leg. The device answers `ClientMsg.intelligenceResult` with the same id.
     func deliverIntelligenceRequest(_ request: WireIntelligenceRequest) {
         guard grantedScope >= .approve, session != nil else { return }
         send(.intelligenceRequest(request))
     }
 
-    /// Mirror a rotated credential back to this device (ANTIMATTER_RUNNER §6), sealed to that
+    /// Mirror a rotated credential back to this device (CARBON_RUNNER §6), sealed to that
     /// device's own sealing key — the cloud analogue of `syncClaudeLoginBack`. Approve scope,
     /// same as the need push. Called by `SyncHost` when the runner's credential changed.
     func deliverCredentialUpdate(_ envelope: SealedCredentialEnvelope) {

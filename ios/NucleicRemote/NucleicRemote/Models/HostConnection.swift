@@ -116,6 +116,17 @@ final class HostConnection {
         /// The outcome of a `createProject` this phone sent (CLOUD_RUNTIME §4.3), correlated by
         /// requestID — settle the Add Project sheet (the project row rides the dashboard push).
         var projectCreated: (WireProjectCreated) -> Void = { _ in }
+        /// The cursors this connection's `castSubscribe` carries (mesh casting) — the merged
+        /// ledger's tips across EVERY origin, so any connected Mac tops up any origin's gap.
+        var castCursors: () -> [CastCursor] = { [] }
+        /// A live batch of mesh casts from this host — RemoteStore applies it to the merged
+        /// ledger (identity dedup absorbs the same cast arriving via N Macs).
+        var castsReceived: ([WireCast]) -> Void = { _ in }
+        /// One catch-up batch for one (origin, channel) of the cast feed.
+        var castCatchUp: (CastCatchUp) -> Void = { _ in }
+        /// A mesh-dispatch ack from this host (mesh dispatch) — RemoteStore correlates it by
+        /// `requestID` to resume the waiting `dispatchChatToMesh`.
+        var chatStarted: (WireChatStarted) -> Void = { _ in }
     }
     private let callbacks: Callbacks
 
@@ -396,13 +407,15 @@ final class HostConnection {
             releaseChannel: BuildInfo.current.channel.releaseChannel,
             // Mesh "join": advertise roster gossip so a host pushes its group view — the phone
             // then auto-learns and connects to every Mac in the mesh, not just the one it scanned.
-            // Also offer this phone as a low-tier AFM executor (ANTIMATTER_RUNNER §5) when the
+            // Also offer this phone as a low-tier AFM executor (CARBON_RUNNER §5) when the
             // OS has Foundation Models — a runner host's mesh queue may place background work
             // here; the interactive tiers stay on desktop-class devices by the queue's rules.
             clientCaps: WireClientCapabilities(
                 mesh: 1, canSyncRoster: true,
                 canProvideIntelligence: PhoneIntelligenceExecutor.isSupported,
-                intelligenceProfile: PhoneIntelligenceExecutor.profile))
+                intelligenceProfile: PhoneIntelligenceExecutor.profile,
+                // Mesh casting: receive the activity feed / messages / runner presence.
+                canCast: true))
         self.client = client
         consume(client, pairingPayload: pairingPayload)
     }
@@ -504,6 +517,12 @@ final class HostConnection {
             callbacks.didUpdate()
             send(.listSessions)
             send(.listDashboard)
+            // Mesh casting: subscribe with the merged ledger's cursors (every origin we hold) —
+            // this host serves the gaps for its own casts AND any peer's casts it mirrors, so a
+            // phone converges even when a cast's origin is offline.
+            if welcome.capabilities.canCast {
+                send(.castSubscribe(CastSubscribe(cursors: callbacks.castCursors())))
+            }
             // Warm-resubscribe from what we already have, so a reconnect on a long transcript replays
             // only the gap rather than snapping back to the host's 200-event tail.
             if let id = openSessionID {
@@ -654,18 +673,28 @@ final class HostConnection {
             // resolves (success or failure). Correlation by requestID happens in RemoteStore.
             callbacks.projectCreated(outcome)
         case .intelligenceRequest(let request):
-            // A runner host delegated one AFM job here (docs/ANTIMATTER_RUNNER.md §5) — it only
+            // A runner host delegated one AFM job here (docs/CARBON_RUNNER.md §5) — it only
             // ever sends these after this app advertised `canProvideIntelligence`. Generate off
             // the event stream (a model call takes seconds) and answer with the same id.
             Task { [weak self] in
                 let result = await PhoneIntelligenceExecutor.execute(request)
                 self?.send(.intelligenceResult(result))
             }
+        case .chatStarted(let outcome):
+            // Mesh-dispatch ack — up to RemoteStore's requestID correlation map (the "Auto
+            // (Mesh)" composer destination awaits it).
+            callbacks.chatStarted(outcome)
+        case .casts(let batch):
+            // Live mesh casts — up to the merged ledger (identity dedup across N connections).
+            callbacks.castsReceived(batch.casts)
+        case .castCatchUp(let catchUp):
+            // One catch-up batch for one (origin, channel) — `reset` handling lives in the ledger.
+            callbacks.castCatchUp(catchUp)
         case .credentialNeeded, .credentialUpdate,
              // The owner's runner-pool credential (item 4) — inert until the phone grows a
              // pool-management surface; Macs are the managers today.
              .runnerPoolCredential:
-            // Antimatter runner credential verbs (docs/ANTIMATTER_RUNNER.md §6): a runner host
+            // Carbon runner credential verbs (docs/CARBON_RUNNER.md §6): a runner host
             // asking for / mirroring sealed credentials. Inert here until the phone-side vault
             // lands — and a host only sends these to clients that advertised the matching
             // `WireClientCapabilities`, which this app doesn't yet.

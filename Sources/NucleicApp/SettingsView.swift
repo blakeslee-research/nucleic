@@ -23,9 +23,9 @@ struct SettingsView: View {
     /// never collapses on its own when the window narrows (see `SidebarColumnController`). Paired with
     /// `.toolbar(removing: .sidebarToggle)` below, which drops the manual collapse button — together
     /// they make the sidebar impossible to hide.
-    // The main-app sidebar is 306pt; Settings needs 20% less width (244.8pt).
+    // The main-app sidebar is 306pt; Settings needs 30% less width (214.2pt).
     @State private var sidebarColumn = SidebarColumnController(
-        fixedWidth: SidebarColumnController.defaultFixedWidth * 0.8)
+        fixedWidth: SidebarColumnController.defaultFixedWidth * 0.7)
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
@@ -43,7 +43,7 @@ struct SettingsView: View {
                 sidebarSection(.environments)
                 sidebarSection(.connectivity)
             }
-            // Fixed sidebar width: 20% narrower than the main-app sidebar. Equal min/ideal/max sets the
+            // Fixed sidebar width: 30% narrower than the main-app sidebar. Equal min/ideal/max sets the
             // SwiftUI hint; the hard pin (non-draggable divider) is enforced in AppKit via
             // `sidebarColumn.fixedWidth`.
             .navigationSplitViewColumnWidth(
@@ -100,7 +100,7 @@ struct SettingsView: View {
         case .virtualMachines: MacVMSettingsTab()
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
-        case .antimatter: RemoteSettingsTab()
+        case .carbon: RemoteSettingsTab()
         }
     }
 }
@@ -118,7 +118,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case virtualMachines = 7
     case control = 8
     case git = 9
-    case antimatter = 10
+    case carbon = 10
     case usage = 11
 
     var id: Int { rawValue }
@@ -135,7 +135,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "Virtual Machines"
         case .control: "Control"
         case .git: "Git"
-        case .antimatter: "Antimatter"
+        case .carbon: "Carbon"
         case .usage: "Usage"
         }
     }
@@ -152,7 +152,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "desktopcomputer"
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
-        case .antimatter: "network"
+        case .carbon: "circle.dotted.and.circle"
         case .usage: "gauge.with.dots.needle.67percent"
         }
     }
@@ -182,7 +182,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .interface: [.general, .appearance, .notifications, .chats]
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines, .control]
-        case .connectivity: [.git, .antimatter]
+        case .connectivity: [.git, .carbon]
         }
     }
 }
@@ -1748,6 +1748,8 @@ private struct ControlSettingsTab: View {
 
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.controlByDefaultKey) private var controlByDefault = false
+    @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
+    @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(ContainerServiceSettings.nvrsionByDefaultKey) private var nvrsionByDefault = false
     @AppStorage(ContainerServiceSettings.controlContainerCPUsKey)
     private var controlCPUs = ContainerServiceSettings.defaultControlContainerCPUs
@@ -1805,6 +1807,12 @@ private struct ControlSettingsTab: View {
 
                 Toggle("Enable Nucleic Control on all projects", isOn: $controlByDefault)
                     .disabled(!containerServiceEnabled)
+                Toggle("Enable Autoship on new chats by default", isOn: $defaultAutoShip)
+                    .onChange(of: defaultAutoShip) { _, enabled in
+                        if enabled { defaultAuto = true }  // shipping implies autonomous
+                        store.defaultAuto = defaultAuto
+                        store.defaultAutoShip = enabled
+                    }
                 LearnMoreLink("What is Nucleic Control?", url: SupportURL.nucleicControl)
             }
 
@@ -1906,12 +1914,14 @@ private struct ControlSettingsTab: View {
                 Toggle("Trace shell commands", isOn: $commandTracing)
                     .disabled(!containerServiceEnabled)
 
-                Toggle("Automatically check for image updates", isOn: $autoCheckImageUpdates)
+                Toggle("Automatically update the sandbox image", isOn: $autoCheckImageUpdates)
                     .disabled(!containerServiceEnabled)
                     .onChange(of: autoCheckImageUpdates) { store.startImageUpdateChecksIfNeeded() }
                     .help("Periodically check the registry for a newer sandbox base image (a small "
-                        + "digest check, no download) and surface it in Maintenance so you can apply "
-                        + "it without waiting for an app update.")
+                        + "digest check, no download) and surface it in Maintenance. When on, the next "
+                        + "sandbox that starts also pulls a newer image automatically instead of "
+                        + "reusing the cached one — no waiting for an app update. A container already "
+                        + "running keeps its current image until it's re-created.")
             }
 
             Section("Maintenance") {
@@ -2003,7 +2013,10 @@ private struct ControlSettingsTab: View {
     private static func imageStatusLine(_ status: ImageUpdateStatus) -> String {
         switch status {
         case .updateAvailable:
-            return "Base image: a newer version is available — apply it with Force re-creation.\n\n"
+            return ContainerServiceSettings.autoCheckImageUpdates
+                ? "Base image: a newer version is available — the next sandbox to start picks it up "
+                    + "automatically, or apply it now with Update now / Force re-creation.\n\n"
+                : "Base image: a newer version is available — apply it with Update now / Force re-creation.\n\n"
         case .upToDate:
             return "Base image: up to date.\n\n"
         case .notInstalled:
@@ -2126,7 +2139,7 @@ private struct ChatSettingsTab: View {
     }
 }
 
-/// Defaults applied to new chats (model/effort/auto/autoship), synced to `AppStore` via
+/// Defaults applied to new chats (model/effort/auto), synced to `AppStore` via
 /// `pushDefaults()`. The default model also picks the backend (`BackendID.forModel`): a Claude
 /// SKU runs on Claude Code, a GPT SKU on Codex.
 private struct AgentsSettingsTab: View {
@@ -2138,7 +2151,6 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultOrchestraWorkerModelKey) private var defaultOrchestraWorkerModel = ModelCatalog.fallbackOrchestraWorkerModel
     @AppStorage(ModelCatalog.defaultOrchestraMaxWorkersKey) private var defaultOrchestraMaxWorkers = ModelCatalog.fallbackOrchestraMaxWorkers
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
-    @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
     @AppStorage(ExternalAgentIntegration.mcp.defaultsKey)
@@ -2168,7 +2180,6 @@ private struct AgentsSettingsTab: View {
                     ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
-                Toggle("Autoship new chats", isOn: $defaultAutoShip)
             }
 
             Section("Orchestra") {
@@ -2261,10 +2272,6 @@ private struct AgentsSettingsTab: View {
         .onChange(of: defaultOrchestraWorkerModel) { _, _ in pushDefaults() }
         .onChange(of: defaultOrchestraMaxWorkers) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
-        .onChange(of: defaultAutoShip) { _, _ in
-            if defaultAutoShip { defaultAuto = true }  // shipping implies autonomous
-            pushDefaults()
-        }
     }
 
     @ViewBuilder
@@ -2328,7 +2335,6 @@ private struct AgentsSettingsTab: View {
         store.defaultOrchestraWorkerModel = defaultOrchestraWorkerModel
         store.defaultOrchestraMaxConcurrentWorkers = defaultOrchestraMaxWorkers
         store.defaultAuto = defaultAuto
-        store.defaultAutoShip = defaultAutoShip
     }
 
     /// Toggle binding for one provider's status monitoring: reads/writes the live store set
@@ -2425,19 +2431,24 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// The "Antimatter" tab: the global Antimatter switch plus its mesh, transport, relay, and runner
+/// The "Carbon" tab: the global Carbon switch plus its mesh, transport, relay, and runner
 /// settings.
 private struct RemoteSettingsTab: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(AppStore.remoteEnabledDefaultsKey) private var antimatterEnabled = false
+    @AppStorage(AppStore.remoteEnabledDefaultsKey) private var carbonEnabled = false
+    // Mesh participation knobs — moved here from the Agents tab so every cloud/mesh setting
+    // lives on the Carbon tab. Both only take effect while the mesh (Carbon) is on, so they
+    // ride the same `carbonEnabled` gate as the rest of the pane.
+    @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
+    @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
 
     var body: some View {
         Form {
             Section {
-                Toggle("Antimatter", isOn: Binding(
-                    get: { antimatterEnabled },
+                Toggle("Carbon", isOn: Binding(
+                    get: { carbonEnabled },
                     set: { enabled in
-                        antimatterEnabled = enabled
+                        carbonEnabled = enabled
                         Task {
                             enabled
                                 ? await store.startSyncServer()
@@ -2447,9 +2458,29 @@ private struct RemoteSettingsTab: View {
                 ))
             }
 
-            RemoteAccessSection()
-                .disabled(!antimatterEnabled)
-                .opacity(antimatterEnabled ? 1 : 0.5)
+            Group {
+                Section("Mesh dispatch") {
+                    Toggle("Accept mesh-dispatched chats", isOn: $acceptsMeshDispatch)
+                    Text("Lets the composer's \"Mesh\" destination on your other Macs auto-route "
+                        + "new chats here when this host is the best fit.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
+                    Text("Lets agents send short messages to sessions on this Mac and your other "
+                        + "meshed Macs/runners (`nucleic_send_message`). Deliveries land as visible "
+                        + "user turns in the target chat. Applies to chats started after toggling.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .onChange(of: acceptsMeshDispatch) {
+                    // The presence card carries this flag — re-announce it mesh-wide.
+                    store.publishRunnerPresence()
+                }
+
+                RemoteAccessSection()
+            }
+            .disabled(!carbonEnabled)
+            .opacity(carbonEnabled ? 1 : 0.5)
         }
         .formStyle(.grouped)
     }

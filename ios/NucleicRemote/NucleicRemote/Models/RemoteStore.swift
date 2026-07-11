@@ -58,6 +58,150 @@ final class RemoteStore: ObservableObject {
     private var cachedSummaries: [WireSessionSummary] = SessionCache.loadSummaries()
     /// Debounced disk-write tasks for the offline cache (coalesce a burst of updates into one write).
     private var summaryPersistTask: Task<Void, Never>?
+
+    /// The merged mesh-cast ledger (mesh casting) — the activity feed / messages / runner
+    /// presence from every origin, deduped on cast identity across all connected Macs. Seeded
+    /// from disk at launch (renders offline, and its tips are the reconnect cursors), persisted
+    /// debounced on change. Feed/dispatch surfaces read projections of this.
+    @Published private(set) var castLedger: CastLedger = CastCache.loadLedger()
+    private var castPersistTask: Task<Void, Never>?
+
+    /// The merged fleet feed, oldest-first — the "activity" channel decoded across every origin.
+    /// Seeded from the ledger on appear (renders offline), appended by `applyCasts`.
+    @Published private(set) var activityFeed: [ActivityFeedItem] = []
+    /// When the user last viewed the feed — rows newer than this count as unread.
+    @Published private(set) var feedLastSeenAt: Date =
+        UserDefaults.standard.object(forKey: "nucleic.feed.lastSeenAt") as? Date ?? .distantPast
+    var feedUnreadCount: Int {
+        activityFeed.reduce(0) { $0 + ($1.event.at > feedLastSeenAt ? 1 : 0) }
+    }
+    func markFeedSeen() {
+        feedLastSeenAt = Date()
+        UserDefaults.standard.set(feedLastSeenAt, forKey: "nucleic.feed.lastSeenAt")
+    }
+
+    /// In-flight mesh dispatches awaiting their `chatStarted` ack, keyed by requestID.
+    private var chatStartedWaiters: [String: CheckedContinuation<WireChatStarted?, Never>] = [:]
+
+    /// The latest runner-presence card per host (mesh dispatch), decoded from the merged cast
+    /// ledger's `runner.presence` state channel — the dispatcher's candidate pool.
+    private var runnerPresenceByHost: [String: RunnerPresence] {
+        castLedger.stateValues(channel: MeshCastChannel.runnerPresence)
+            .compactMapValues { RunnerPresence.decode($0) }
+    }
+
+    /// Whether the composer should offer "Auto (Mesh)" for the project the phone has selected:
+    /// some connected host advertising `canAcknowledgeDispatch` (other than the project's own
+    /// owner) holds a matching repo. The descriptor comes from the owning host's presence card.
+    func meshDispatchAvailable(forProject projectID: ProjectID) -> Bool {
+        meshDispatchCandidates(forProject: projectID) != nil
+    }
+
+    /// Resolve the (descriptor, candidates) for a mesh dispatch, or nil when it isn't offerable.
+    private func meshDispatchCandidates(
+        forProject projectID: ProjectID
+    ) -> (descriptor: ProjectDescriptor, candidates: [MeshDispatchScorer.Candidate])? {
+        let presences = runnerPresenceByHost
+        // The chosen project belongs to one host; find its descriptor from that host's card.
+        guard let owner = connection(owningProject: projectID)?.hostID,
+              let descriptor = presences[owner]?.projects.first(where: { $0.projectID == projectID })
+        else { return nil }
+        var candidates: [MeshDispatchScorer.Candidate] = []
+        for (hostID, presence) in presences {
+            guard let conn = connections[hostID] else { continue }
+            candidates.append(MeshDispatchScorer.Candidate(
+                hostID: hostID, presence: presence,
+                live: conn.connectivity.isLive,
+                canAcknowledgeDispatch: conn.capabilities.canAcknowledgeDispatch))
+        }
+        // Offer only when at least one eligible host actually holds the repo.
+        guard !MeshDispatchScorer.rank(
+            candidates: candidates, project: descriptor, backend: nil).isEmpty
+        else { return nil }
+        return (descriptor, candidates)
+    }
+
+    /// Dispatch a new chat to the abstract **Mesh** destination from the phone: rank eligible
+    /// hosts by the shared scorer and try them in order, one at a time with a correlated,
+    /// idempotent ack (a timeout retries the same candidate once before moving on). On success
+    /// routes to the landed session. Mirrors `AppStore.dispatchChatToMesh`.
+    func dispatchChatToMesh(
+        projectID: ProjectID, message: String, model: String? = nil,
+        effort: String? = nil, auto: Bool? = nil
+    ) {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let (descriptor, candidates) =
+            meshDispatchCandidates(forProject: projectID) else { return }
+        Task { @MainActor in
+            var excluded: Set<String> = []
+            var tried = 0
+            while true {
+                guard let pick = MeshDispatchScorer.rank(
+                    candidates: candidates, project: descriptor,
+                    backend: nil, excluding: excluded).first
+                else {
+                    showError(tried == 0
+                        ? "No mesh runner can take this chat right now."
+                        : "No mesh runner could take this chat (\(tried) tried).", sessionID: nil)
+                    return
+                }
+                tried += 1
+                // The phone hands over no clone URL, so every pick is a holder (non-nil id).
+                guard let targetProjectID = pick.projectID,
+                      let conn = connections[pick.hostID], conn.connectivity.isLive else {
+                    excluded.insert(pick.hostID); continue
+                }
+                let requestID = UUID().uuidString
+                let request = StartChatRequest(
+                    projectID: targetProjectID, message: text, model: model, effort: effort,
+                    auto: auto, requestID: requestID)
+                var outcome = await sendDispatch(request, on: conn, timeout: .seconds(10))
+                if outcome == nil {
+                    outcome = await sendDispatch(request, on: conn, timeout: .seconds(5))
+                }
+                if let sessionID = outcome?.sessionID {
+                    // The session lives on the target host; refresh its list and route to it.
+                    conn.send(.listSessions)
+                    conn.send(.listDashboard)
+                    route(to: sessionID)
+                    return
+                }
+                if let failure = outcome?.error {
+                    showError("\(conn.hostName): \(failure)", sessionID: nil)
+                }
+                excluded.insert(pick.hostID)
+            }
+        }
+    }
+
+    private func sendDispatch(
+        _ request: StartChatRequest, on conn: HostConnection, timeout: Duration
+    ) async -> WireChatStarted? {
+        guard let requestID = request.requestID else { return nil }
+        conn.send(.startChat(request))
+        return await withCheckedContinuation { continuation in
+            chatStartedWaiters[requestID] = continuation
+            Task { @MainActor in
+                try? await Task.sleep(for: timeout)
+                self.chatStartedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+            }
+        }
+    }
+
+    /// Apply freshly received casts (live or catch-up) and persist if anything changed.
+    private func applyCasts(_ apply: (inout CastLedger) -> [WireCast]) {
+        var ledger = castLedger
+        let fresh = apply(&ledger)
+        guard !fresh.isEmpty else { return }
+        castLedger = ledger
+        activityFeed = ActivityFeedItem.merged(activityFeed, adding: fresh)
+        castPersistTask?.cancel()
+        castPersistTask = Task { [ledger] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            await CastCache.save(ledger)
+        }
+    }
     private var transcriptPersistTask: Task<Void, Never>?
     @Published private(set) var capabilities = WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: [])
     @Published private(set) var grantedScope: DeviceScope = .approve
@@ -122,7 +266,7 @@ final class RemoteStore: ObservableObject {
 
     /// "Add a project" (Projects tab): the phone asks a connected host advertising
     /// `canCreateProjects` to clone a git URL and register it (CLOUD_RUNTIME §4.3) — how a
-    /// fresh Antimatter runner gets its first project. The outcome arrives asynchronously as
+    /// fresh Carbon runner gets its first project. The outcome arrives asynchronously as
     /// `HostMsg.projectCreated`, correlated by the request id below; the project row itself
     /// rides the dashboard push.
     enum AddProjectState: Equatable {
@@ -460,6 +604,10 @@ final class RemoteStore: ObservableObject {
         if isPaired {
             // Show the saved chat history immediately, before any host connects.
             if sessions.isEmpty { sessions = cachedSummaries }
+            // …and the cached fleet feed (mesh casting) — live catch-up merges on top.
+            if activityFeed.isEmpty {
+                activityFeed = ActivityFeedItem.merged([], adding: castLedger.allCasts)
+            }
             // Assume connected while the first handshake completes, so launch doesn't open on a
             // grayed-out "Disconnected" shell for the second it takes to come up.
             beginOptimisticWindow()
@@ -924,6 +1072,21 @@ final class RemoteStore: ObservableObject {
             IdentityStore.savePairedHost(host)
             self.rebuildAggregate()
         }
+        cb.castCursors = { [weak self] in
+            // Mesh casting: subscribe with the MERGED ledger's tips (every origin), so this host
+            // serves only the gaps — including gaps for origins it merely mirrors.
+            self?.castLedger.cursors ?? []
+        }
+        cb.castsReceived = { [weak self] casts in
+            self?.applyCasts { $0.apply(casts) }
+        }
+        cb.castCatchUp = { [weak self] batch in
+            self?.applyCasts { $0.applyCatchUp(batch) }
+        }
+        cb.chatStarted = { [weak self] outcome in
+            // Mesh dispatch: resume the waiting `dispatchChatToMesh` by requestID.
+            self?.chatStartedWaiters.removeValue(forKey: outcome.requestID)?.resume(returning: outcome)
+        }
         cb.meshRosterChanged = { [weak self] in
             // Mesh "join": a Mac was learned or revoked via gossip. Reconnect to every paired Mac
             // (connecting the newcomer) and drop any that left — without switching the active host.
@@ -1318,6 +1481,9 @@ final class RemoteStore: ObservableObject {
         // No Mac left whose history to hold — drop the offline cache too.
         cachedSummaries = []
         SessionCache.clear()
+        castLedger = CastLedger()
+        activityFeed = []
+        CastCache.clear()
         sessions = []
         dashboard = .empty
         // Nothing left to dial — spin the embedded Tailscale node down if it was running.
@@ -1825,7 +1991,7 @@ final class RemoteStore: ObservableObject {
         // Never originated from here (connection-internal, or handled by dedicated loops).
         // `requestPairingCode`/`cancelPairingCode` are sent straight to the chosen host by
         // `requestPairingCode()`/`cancelPairingCode()`, not through this owner-routing switch.
-        // The runner verbs (intelligence results, credential mesh — ANTIMATTER_RUNNER §5–6) will
+        // The runner verbs (intelligence results, credential mesh — CARBON_RUNNER §5–6) will
         // ride their own executor/vault loops when the phone side lands; nothing routes them here.
         // `createProject` (CLOUD_RUNTIME §4.3) will go straight to a user-chosen host when the
         // phone grows that UI — a brand-new project has no owner to route by.
@@ -1833,7 +1999,10 @@ final class RemoteStore: ObservableObject {
              .registerLiveActivity, .endLiveActivity, .registerPushToStartToken, .setForeground,
              .transferOffer, .transferChunk, .transferCommit, .transferCancel, .fetchTranscript,
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
-             .intelligenceResult, .credentialManifest, .credentialProvision, .createProject:
+             .intelligenceResult, .credentialManifest, .credentialProvision, .createProject,
+             // Cast subscriptions are per-connection (each `HostConnection` subscribes on its
+             // own ready, with the merged ledger's cursors) — nothing routes them here.
+             .castSubscribe:
             break
         }
     }
@@ -2021,10 +2190,12 @@ final class RemoteStore: ObservableObject {
              // "Add a device" mint is handled directly against a live host, not via demoHandle;
              // the demo path short-circuits in `requestPairingCode()` with a stand-in code.
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
-             // Antimatter runner verbs (ANTIMATTER_RUNNER §5–6) — demo has no runner host.
+             // Carbon runner verbs (CARBON_RUNNER §5–6) — demo has no runner host.
              .intelligenceResult, .credentialManifest, .credentialProvision,
              // Remote project creation (CLOUD_RUNTIME §4.3) — demo has no host to clone on.
-             .createProject:
+             .createProject,
+             // Mesh casting (demo has no host to cast).
+             .castSubscribe:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }

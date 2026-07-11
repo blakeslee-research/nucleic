@@ -1,8 +1,8 @@
-// nucleic-runner Worker: the Antimatter runner control plane (docs/ANTIMATTER_RUNNER.md §8).
+// nucleic-runner Worker: the Carbon runner control plane (docs/CARBON_RUNNER.md §8).
 //
 // Auth model, two credentials:
 //   • pool credential `poolId.poolSecret` — minted at PoP enrollment (enroll.ts), held by the
-//     user's devices, presented by Settings ▸ Antimatter ▸ Runner. Grants pool management.
+//     user's devices, presented by Settings ▸ Carbon ▸ Runner. Grants pool management.
 //   • instance token — HMAC-signed (runnerToken.ts), injected into each container at boot,
 //     re-minted on every heartbeat. Grants exactly the pool-plumbing verbs a container needs.
 //   • RUNNER_ADMIN_SECRET is the operator override (inspection/revocation), like the relay's.
@@ -91,7 +91,7 @@ export default {
       return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
     }
 
-    // --- Relay presence → wake hook (docs/ANTIMATTER_RUNNER.md §3, item 3e) ---
+    // --- Relay presence → wake hook (docs/CARBON_RUNNER.md §3, item 3e) ---
     // The relay's Room DO calls this when a client connects to a room with no host present;
     // the room→pool mapping below is registered by host heartbeats (wake.ts).
     if (request.method === "POST" && pathname === "/v1/hook/wake") {
@@ -189,6 +189,7 @@ function makeDriver(env: Env): ContainerDriver {
         epoch: extraEnv.NUCLEIC_RUNNER_EPOCH ?? "0",
         instanceToken: extraEnv.NUCLEIC_RUNNER_INSTANCE_TOKEN ?? "",
         controlPlaneURL: "https://runner.nucleic.blakeslee.xyz",
+        intelligenceMode: extraEnv.NUCLEIC_RUNNER_INTELLIGENCE_MODE,
       });
       const res = await stub.fetch("https://container/start", {
         method: "POST",

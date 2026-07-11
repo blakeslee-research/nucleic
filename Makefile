@@ -190,7 +190,7 @@ edge-deploy: edge-build
 	cd $(EDGE_DIR) && npm run deploy
 
 # --- nucleic-runner cloud service (Cloudflare Worker; cloud/nucleic-runner) ---
-# The Antimatter runner control plane (docs/ANTIMATTER_RUNNER.md §8): pool enrollment,
+# The Carbon runner control plane (docs/CARBON_RUNNER.md §8): pool enrollment,
 # placement/load-balancing, the max-containers cap, container lifecycle.
 
 RUNNER_DIR := cloud/nucleic-runner

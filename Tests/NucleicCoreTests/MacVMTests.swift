@@ -552,6 +552,54 @@ import Testing
         // Only the live, local, non-archived done chat's VM is reclaimable.
         #expect(ranked == [MacVMManager.vmName(for: done.id)])
     }
+    @Test func pictureInPictureSelectsBackgroundVMOwner() {
+        let old = Date(timeIntervalSince1970: 1_000)
+        let new = Date(timeIntervalSince1970: 2_000)
+        let foreground = summary(id: "AAAAAAAA", status: .running, lastUser: new, updated: new)
+        let background = summary(id: "BBBBBBBB", status: .awaitingInput, lastUser: old, updated: old)
+        let running = [foreground, background].map { MacVMManager.vmName(for: $0.id) }
+
+        let selected = AppStore.pictureInPictureVMSessionID(
+            runningVMNames: running, openSessionID: foreground.id,
+            currentSessionID: nil, summaries: [foreground, background])
+
+        #expect(selected == background.id)
+    }
+
+    @Test func pictureInPictureKeepsOnlyOpenOwnerDormantUntilSessionSwitch() {
+        let at = Date(timeIntervalSince1970: 1_000)
+        let owner = summary(id: "AAAAAAAA", status: .running, lastUser: at, updated: at)
+        let running = [MacVMManager.linuxVMName(for: owner.id)]
+
+        let whileOpen = AppStore.pictureInPictureVMSessionID(
+            runningVMNames: running, openSessionID: owner.id,
+            currentSessionID: nil, summaries: [owner])
+        let afterSwitch = AppStore.pictureInPictureVMSessionID(
+            runningVMNames: running, openSessionID: SessionID(rawValue: "BBBBBBBB"),
+            currentSessionID: whileOpen, summaries: [owner])
+
+        #expect(whileOpen == owner.id)
+        #expect(afterSwitch == owner.id)
+    }
+
+    @Test func pictureInPictureKeepsCurrentBackgroundOwnerStable() {
+        let old = Date(timeIntervalSince1970: 1_000)
+        let new = Date(timeIntervalSince1970: 2_000)
+        let current = summary(id: "AAAAAAAA", status: .awaitingInput, lastUser: old, updated: old)
+        let newer = summary(id: "BBBBBBBB", status: .running, lastUser: new, updated: new)
+        let running = [
+            MacVMManager.vmName(for: current.id),
+            MacVMManager.linuxVMName(for: newer.id),
+        ]
+
+        let selected = AppStore.pictureInPictureVMSessionID(
+            runningVMNames: running, openSessionID: SessionID(rawValue: "CCCCCCCC"),
+            currentSessionID: current.id, summaries: [current, newer])
+
+        #expect(selected == current.id)
+    }
+
+
 
     // MARK: - Guidance
 
@@ -792,10 +840,23 @@ import Testing
         #expect(script.contains("touch \"$SHARE/STARTED\""))              // "running" sentinel
         #expect(script.contains("cat \"$SHARE/password\""))               // no typed password
         #expect(script.contains("provision-macos-guest.sh"))              // runs the provisioner
-        #expect(script.contains("agent ALL=(ALL) NOPASSWD: ALL"))         // primes sudo for the user
+        #expect(script.contains("agent ALL=(ALL) NOPASSWD: ALL"))         // grants durable sudo
+        #expect(script.contains("/etc/sudoers.d/nucleic-agent"))
+        #expect(!script.contains("rm -f /etc/sudoers.d/nucleic-agent"))   // survives base sealing
         #expect(script.contains("> \"$SHARE/STATUS\""))                   // writes the readback
         #expect(script.contains("shutdown -h now"))                       // powers off when done
         #expect(!script.contains("ssh"))                                  // never touches SSH
+    }
+
+    @Test func macOSGuestProvisionerKeepsPasswordlessSudo() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let provisioner = repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh")
+        let script = try String(contentsOf: provisioner, encoding: .utf8)
+        #expect(script.contains("@includedir /private/etc/sudoers.d"))
+        #expect(script.contains("ALL=(ALL) NOPASSWD: ALL"))
+        #expect(script.contains("/private/etc/sudoers.d/nucleic-agent"))
+        #expect(script.contains("chmod 0440 /private/etc/sudoers.d/nucleic-agent"))
     }
 
     @Test func randomPasswordIsHexAndLongEnough() {
@@ -852,6 +913,17 @@ import Testing
         #expect(lin == lin.lowercased())
         #expect(lin.hasSuffix(ContainerManager.channelSuffix))
         #expect(lin != mac)  // a session's Linux + macOS clones never collide
+    }
+
+    @Test func linuxDesktopAccountHasPasswordlessSudo() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let provisioner = repoRoot.appendingPathComponent(
+            "guest/linux-base/provision/provision-linux-guest.sh")
+        let script = try String(contentsOf: provisioner, encoding: .utf8)
+        #expect(script.contains("openssh-client sudo"))                   // sudo package is installed
+        #expect(script.contains("nucleic ALL=(ALL:ALL) NOPASSWD: ALL"))
+        #expect(script.contains("chmod 0440 /etc/sudoers.d/nucleic-agent"))
     }
 
     @Test func bundleCompletenessIsOSAware() throws {

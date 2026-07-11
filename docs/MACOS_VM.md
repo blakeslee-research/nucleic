@@ -274,7 +274,7 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 >    needs no guest software) and, after auto-login, types one short command to run a staged bootstrap
 >    script from a **read-write virtiofs share**. This is the only irreducible bootstrap step; vsock
 >    can't help until the agent exists.
-> 3. **Provision over VirtioFS** — the bootstrap primes passwordless sudo and runs
+> 3. **Provision over VirtioFS** — the bootstrap installs durable passwordless sudo for `agent` and runs
 >    `scripts/provision-macos-guest.sh` (dev toolchain + the embedded `NucleicVMAgent.app` + its
 >    LaunchAgent + the AX TCC grants for the optional semantic agent, written automatically), writes a
 >    `STATUS` readback to the share, and
@@ -326,6 +326,8 @@ is exactly why it's a more fluid experience than SSH-over-NAT.
 Provisioning bakes an auto-login **`agent`** account whose Aqua session runs the `NucleicVMAgent`
 LaunchAgent (vsock listener). Toolchain PATH is exported via `/etc/zshenv` so the agent's `/bin/zsh -c`
 exec resolves the toolchain without a login shell. The session repo is shared in over virtiofs (§6).
+The account has passwordless sudo via `/etc/sudoers.d/nucleic-agent`, allowing non-interactive agent
+turns to perform system-level work.
 No SSH key, no Remote Login (set `NUCLEIC_PROVISION_ENABLE_SSH=1` when provisioning to opt into the
 legacy sshd surface for manual debugging).
 

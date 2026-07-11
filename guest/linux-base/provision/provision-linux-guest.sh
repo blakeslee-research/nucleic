@@ -55,7 +55,7 @@ apt-get install -y --no-install-recommends \
 log "installing the dev toolchain"
 progress "Installing the dev toolchain"
 apt-get install -y --no-install-recommends \
-    build-essential git curl ca-certificates openssh-client \
+    build-essential git curl ca-certificates openssh-client sudo \
     python3 python3-pip python3-venv \
     python3-gi gir1.2-atspi-2.0 \
     nodejs npm \
@@ -90,6 +90,13 @@ log "creating the nucleic account"
 progress "Configuring the desktop session"
 useradd -m -s /bin/bash -G sudo,video,input,render nucleic 2>/dev/null || true
 echo 'nucleic:nucleic' | chpasswd
+
+# Agent turns and computer-use sessions are non-interactive, so membership in the sudo group alone
+# is insufficient: sudo must never stop for the lab password. Keep this as a narrow, auditable drop-in
+# instead of weakening the distro's sudo-group policy globally.
+install -d -m 0755 /etc/sudoers.d
+printf '%s\n' 'nucleic ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/nucleic-agent
+chmod 0440 /etc/sudoers.d/nucleic-agent
 
 # GDM auto-login straight into the GNOME Wayland session (no password prompt), so the host surface
 # sees a live desktop. WaylandEnable=true is GDM's default; we assert it so the session is never X11

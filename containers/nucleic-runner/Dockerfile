@@ -1,5 +1,5 @@
-# Nucleic runner image — the Antimatter runner's host-of-record container
-# (docs/ANTIMATTER_RUNNER.md §2, §9).
+# Nucleic runner image — the Carbon runner's host-of-record container
+# (docs/CARBON_RUNNER.md §2, §9).
 #
 # Layers `nucleicd` (the headless NucleicCore host) onto the sandbox image, so one container is
 # simultaneously the host-of-record AND the agent sandbox (`RunSpec.container = nil` — the

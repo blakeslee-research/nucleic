@@ -1,4 +1,4 @@
-// Runner instance tokens (docs/ANTIMATTER_RUNNER.md §8).
+// Runner instance tokens (docs/CARBON_RUNNER.md §8).
 //
 // A token authorizes *pool plumbing* — heartbeats, sandbox acquire/release — never content
 // (devices talk to the runner over the Noise-E2EE relay path; this control plane only ever sees

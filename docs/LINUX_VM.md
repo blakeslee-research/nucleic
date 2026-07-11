@@ -75,8 +75,10 @@ ship in `MacVMSettings`, so it builds with zero configuration — the latest LTS
    Mutter + `gdm3` auto-login + GTK4 apps) so the surface has a live screen, turns the **AT-SPI
    accessibility bus on** system-wide (`toolkit-accessibility`, the semantic agent's precondition), and
    installs the dev toolchain (build tools, git, node, python + the AT-SPI GI bindings) plus **Firefox**
-   (the real `.deb` from Mozilla's APT repo, not the Ubuntu snap) as a reference browser. It writes
-   `/var/lib/nucleic/provisioned`; the host waits on that over the agent, then powers off to seal the base.
+   (the real `.deb` from Mozilla's APT repo, not the Ubuntu snap) as a reference browser. It installs
+   a `/etc/sudoers.d/nucleic-agent` drop-in so the auto-login `nucleic` account has passwordless sudo,
+   then writes `/var/lib/nucleic/provisioned`; the host waits on that over the agent, then powers off
+   to seal the base.
 
 Session VMs are instant copy-on-write clones of the sealed base (`clonefile(2)` on the rootfs disk),
 exactly like the macOS path.
