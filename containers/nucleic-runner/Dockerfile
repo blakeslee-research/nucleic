@@ -22,13 +22,15 @@
 # relay, listens on it, and mints working pairing codes.
 #
 # ── Gates before this deploys to Cloudflare ──────────────────────────────────────────────────
-#   • The FROM base below (nucleic-sandbox) is **arm64-only today** — its CI must publish a
-#     linux/amd64 variant first (CLOUD_RUNTIME §3.2 names this exact work: "CI adds linux/amd64
-#     (Cloudflare requirement) alongside arm64 and smoke-tests each CLI per-arch").
+#   • The FROM base below (nucleic-sandbox) must ship a linux/amd64 variant — Cloudflare
+#     Containers run amd64 only. That landed with sandbox tag **v6**, the first multi-arch index
+#     (linux/amd64 + linux/arm64; sandbox-image.yml, CLOUD_RUNTIME §3.2). v5 was arm64-only, so
+#     the amd64 `RUN` layers here failed with exit 255 ("exec format" on the wrong-arch base) —
+#     keep this pinned at a multi-arch tag.
 #   • Push this image to a registry, then uncomment the wrangler `containers` block in
 #     cloud/nucleic-runner/wrangler.jsonc. The Worker + pool DO deploy and run without it, and a
 #     self-hosted box runs `nucleicd` natively with no container at all.
-FROM ghcr.io/abkslm/nucleic-sandbox:v5
+FROM ghcr.io/abkslm/nucleic-sandbox:v6
 
 COPY nucleicd /usr/local/bin/nucleicd
 
