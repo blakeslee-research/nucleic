@@ -247,6 +247,21 @@ public actor CodexAppServerBackend: AgentBackend {
                             sessionID: sid, task: call.task, files: call.files)
                         return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
                     }
+                    // Mesh messaging: `nucleic_send_message` / `nucleic_subscribe_topic` /
+                    // `nucleic_wait_for_message` over the "messages" cast channel — the same
+                    // host-mediated bridge Claude exposes, reached over the same `/mcp` endpoint.
+                    // Present only when the user enabled agent messaging in Settings
+                    // (`run.meshMessaging` non-nil); the host stamps sender provenance, so tool
+                    // args can't forge an identity. Cleaned up by `teardownTurn`'s `unregister`.
+                    if let mesh = run.meshMessaging {
+                        await server.registerMeshMessaging(
+                            token: token,
+                            send: { request in await mesh.send(request) },
+                            subscribe: { topic in await mesh.subscribe(topic) },
+                            waitForMessage: { topic, timeout in
+                                await mesh.waitForMessage(topic, timeout)
+                            })
+                    }
                     env.merge(
                         CommandInterceptor.hookEnv(
                             host: "127.0.0.1", port: ContainerSpec.controlBridgePort,

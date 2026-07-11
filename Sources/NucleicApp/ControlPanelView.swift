@@ -582,30 +582,56 @@ private struct ResourceMeter: View {
     }
 }
 
-/// One running per-session guest VM in the Control panel's Virtual Machines section: an identity row
-/// (status dot + the session's title, with the opaque VM name in the tooltip and the guest OS —
-/// "macOS"/"Linux" — as the subtext) trailed by an "Observe" button, over the CPU/RAM meters once a
-/// probe has landed. The dot carries status (amber while booting, green once running); "Observe"
-/// opens the session and hangs its live screen monitor off the chat. The button is hidden when the VM
-/// couldn't be mapped back to a live session (nothing to open).
+/// One per-session guest VM in the Control panel's Virtual Machines section: an identity row (status
+/// dot + the session's title, with the opaque VM name in the tooltip and the guest OS — "macOS"/"Linux"
+/// — as the subtext) trailed by an "Observe" button, over either the CPU/RAM meters (running) or a
+/// paused-state indicator (suspended/resuming). The dot carries lifecycle: amber while booting or
+/// resuming, green once running, purple when suspended — mirrored in the subtext and the readout below
+/// so a frozen guest never reads as a live one behind stale meters. "Observe" opens the session and
+/// hangs its live screen monitor off the chat; it's hidden when the VM couldn't be mapped back to a
+/// live session (nothing to open).
 private struct MacVMRow: View {
     @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let vm: ControlVMEntry
     let onObserve: () -> Void
     let onStop: () -> Void
 
+    /// Set true the instant Stop is tapped: it spins the icon and disables the button so the stop
+    /// signal fires exactly once. The row drops out of the snapshot once the guest is down, which tears
+    /// this view down and ends the spin — so it never needs clearing back to false.
+    @State private var stopping = false
+    /// Flipped once `stopping` begins to kick off the icon's continuous rotation.
+    @State private var spinning = false
+
     /// The row's subtext: the guest OS ("macOS"/"Linux"), with an activity note (a system-managed
-    /// VM's "Installing apps…") or the boot status folded in so that state isn't lost when the dot
+    /// VM's "Installing apps…") or the lifecycle status folded in so that state isn't lost when the dot
     /// alone carries it.
     private var subtitle: String {
         if let detail = vm.detail { return "\(vm.kindLabel) · \(detail)" }
-        return vm.booting ? "\(vm.kindLabel) · Booting…" : vm.kindLabel
+        switch vm.status {
+        case .running: return vm.kindLabel
+        case .booting: return "\(vm.kindLabel) · Booting…"
+        case .suspended: return "\(vm.kindLabel) · Suspended"
+        case .resuming: return "\(vm.kindLabel) · Resuming…"
+        }
+    }
+
+    /// The status dot's color: amber while coming up or thawing (transient), green when live, and the
+    /// palette's "paused" purple when frozen — so a suspended guest reads as inactive at a glance,
+    /// distinct from both a live and a still-booting one.
+    private var dotColor: Color {
+        switch vm.status {
+        case .booting, .resuming: return palette.attention
+        case .running: return palette.success
+        case .suspended: return palette.paused
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Circle().fill(vm.booting ? palette.attention : palette.success)
+                Circle().fill(dotColor)
                     .frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(vm.title).font(.callout).lineLimit(1).truncationMode(.middle)
@@ -621,24 +647,79 @@ private struct MacVMRow: View {
                 // A system-managed VM (the base-image maintenance boot) is driven by the app itself —
                 // no manual Stop, since tearing it down mid-op would corrupt the base disk.
                 if vm.stoppable {
-                    Button("Stop", systemImage: "stop.circle") { onStop() }
-                        .buttonStyle(.borderless).font(.caption).controlSize(.small)
-                        .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
+                    Button {
+                        guard !stopping else { return }
+                        stopping = true
+                        if !reduceMotion {
+                            withAnimation(.linear(duration: 0.8).repeatForever(autoreverses: false)) {
+                                spinning = true
+                            }
+                        }
+                        onStop()
+                    } label: {
+                        Label {
+                            Text("Stop")
+                        } icon: {
+                            Image(systemName: "stop.circle")
+                                .rotationEffect(.degrees(spinning ? 360 : 0))
+                        }
+                    }
+                    .buttonStyle(.borderless).font(.caption).controlSize(.small)
+                    .disabled(stopping)
+                    .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
                 }
             }
-            // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
-            if let usage = vm.usage {
-                VStack(spacing: 4) {
-                    ResourceMeter(label: "CPU", percent: usage.cpuPercent)
-                    ResourceMeter(
-                        label: "RAM", percent: usage.memoryPercent,
-                        detail: Self.memoryDetail(usage))
+            // Live meters for a running guest; a paused-state indicator (frozen in RAM / thawing) once
+            // the guest is suspended or resuming — where its CPU is stopped and a live meter would be
+            // stale. Booting shows neither: the dot + "Booting…" subtext already carry it.
+            switch vm.status {
+            case .running:
+                // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
+                if let usage = vm.usage {
+                    VStack(spacing: 4) {
+                        ResourceMeter(label: "CPU", percent: usage.cpuPercent)
+                        ResourceMeter(
+                            label: "RAM", percent: usage.memoryPercent,
+                            detail: Self.memoryDetail(usage))
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
+            case .suspended:
+                pausedIndicator(
+                    symbol: "pause.circle.fill", tint: palette.paused,
+                    text: "Suspended · frozen in RAM",
+                    help: "Frozen in RAM — CPU stopped, memory still held. Its chat thaws it on the next turn.")
+            case .resuming:
+                pausedIndicator(
+                    symbol: "play.circle.fill", tint: palette.attention, spinning: true,
+                    text: "Resuming…",
+                    help: "Thawing the suspended guest back to life.")
+            case .booting:
+                EmptyView()
             }
         }
+        .animation(.easeInOut(duration: 0.28), value: vm.status)
         .animation(.easeInOut(duration: 0.28), value: vm.usage != nil)
         .help(vm.name)
+    }
+
+    /// Replaces the CPU/RAM meters for a non-running guest: a state glyph (a spinner while resuming)
+    /// plus a short label, tinted to the state, filling the same slot the meters would. Keeps the row
+    /// honest — a frozen guest's meters would show its last live reading, not its true (stopped) load.
+    private func pausedIndicator(
+        symbol: String, tint: Color, spinning: Bool = false, text: String, help: String
+    ) -> some View {
+        HStack(spacing: 6) {
+            if spinning && !reduceMotion {
+                ProgressView().controlSize(.mini)
+            } else {
+                Image(systemName: symbol).font(.caption).foregroundStyle(tint)
+            }
+            Text(text).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+        .help(help)
     }
 
     /// "4.2 / 8.0 GB" — used vs. total for the RAM meter's tooltip (VM analogue of the container's).

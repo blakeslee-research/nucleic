@@ -11,11 +11,19 @@ public struct MacVMEntry: Sendable, Equatable {
     /// True while the guest is suspended (frozen in RAM). The live monitor lays a "Paused" overlay over
     /// the frozen still for a paused VM; defaults so the settings panel's existing call sites are unaffected.
     public let paused: Bool
-    public init(name: String, ipAddress: String?, os: GuestOS = .macOS, paused: Bool = false) {
+    /// True for the brief window while a suspended guest is thawing back — the resume call is in flight
+    /// but the guest isn't live yet. Lets the Control panel show "Resuming…" instead of a stale reading;
+    /// defaults so existing call sites are unaffected.
+    public let resuming: Bool
+    public init(
+        name: String, ipAddress: String?, os: GuestOS = .macOS,
+        paused: Bool = false, resuming: Bool = false
+    ) {
         self.name = name
         self.ipAddress = ipAddress
         self.os = os
         self.paused = paused
+        self.resuming = resuming
     }
 }
 

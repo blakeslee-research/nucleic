@@ -2441,6 +2441,7 @@ private struct RemoteSettingsTab: View {
     // ride the same `carbonEnabled` gate as the rest of the pane.
     @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
     @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
+    @State private var confirmReset = false
 
     var body: some View {
         Form {
@@ -2481,6 +2482,33 @@ private struct RemoteSettingsTab: View {
             }
             .disabled(!carbonEnabled)
             .opacity(carbonEnabled ? 1 : 0.5)
+
+            // Left outside the `carbonEnabled` gate on purpose — this is the escape hatch for
+            // when the mesh is stuck or Carbon won't come back up on its own, so it needs to
+            // work whether or not the toggle above currently reads "on".
+            Section {
+                Button(role: .destructive) {
+                    confirmReset = true
+                } label: {
+                    Label("Reset Carbon…", systemImage: "arrow.counterclockwise")
+                }
+            } footer: {
+                Text("Wipes this Mac's local mesh identity, paired devices, and relay credentials, "
+                    + "then turns Carbon off. For debugging, or when the mesh is stuck and nothing "
+                    + "else fixes it. Every paired device will need to re-pair afterward.")
+            }
+            .confirmationDialog(
+                "Reset Carbon?", isPresented: $confirmReset, titleVisibility: .visible
+            ) {
+                Button("Reset Carbon", role: .destructive) {
+                    Task { await store.resetCarbonMeshConfig() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This forgets every paired phone and Mac, deletes this Mac's mesh identity "
+                    + "and relay credentials, and turns Carbon off. Nothing else on this Mac is "
+                    + "affected. You can re-enable Carbon and re-pair devices anytime.")
+            }
         }
         .formStyle(.grouped)
     }

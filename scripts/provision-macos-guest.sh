@@ -16,7 +16,8 @@
 #   2. Authorizes Nucleic's host public key in ~agent/.ssh/authorized_keys.
 #   3. Installs the Xcode Command Line Tools (the minimum toolchain) and documents the FULL-Xcode
 #      path via `xcodes` (full Xcode + simulators need an Apple ID / manual download).
-#   4. Installs Homebrew + node, python, git, and common dev tools.
+#   4. Installs Homebrew + the major dev toolchains (node, python/pip, rust, go), build systems
+#      (cmake/make/pkg-config/autotools), git, and common CLI dev tools — baked into the base.
 #   5. CRITICAL: appends the toolchain PATH to /etc/zshenv so NON-login, non-interactive SSH shells
 #      (how the engine runs commands) can see node/npm/python/xcodebuild. .zprofile/.zshrc are NOT
 #      sourced by those shells; /etc/zshenv always is.
@@ -204,8 +205,29 @@ fi
 eval "$("$BREW" shellenv)"
 
 echo "  installing packages via brew …"
-# node → node/npm/npx; python → python3/pip3; git + common CLI dev tools. `brew install` is idempotent.
-"$BREW" install node python git jq ripgrep coreutils || true
+# Bake the MAJOR dev toolchains into the golden base so every session clone is born ready to build
+# JS/TS, Python, Rust, Go, and C/C++ projects without a first-run install. `brew install` is
+# idempotent, and one big install call lets Homebrew resolve/download in parallel.
+#   • Languages/runtimes:
+#       node   → node / npm / npx / corepack (JS/TS; corepack fronts yarn + pnpm)
+#       python → python3 / pip3 (the `pip` toolkit ships with the python formula)
+#       rust   → rustc / cargo / rustup (Rust toolchain; `rustup` manages channels/targets)
+#       go     → the Go toolchain (go build/test/mod)
+#   • Build systems + VCS: git, cmake, make (GNU make as `gmake`), pkg-config, autoconf, automake, libtool
+#   • Common CLI dev tools: jq, ripgrep, fd, fzf, tree, wget, curl, coreutils, gnu-sed, gh
+# Kept as one list so a single `brew install` maximizes Homebrew's parallel fetch; `|| true` so one
+# unbottled/failed formula never aborts the whole base build (the rest still install).
+"$BREW" install \
+  node python rust rustup go \
+  git cmake make pkg-config autoconf automake libtool \
+  jq ripgrep fd fzf tree wget curl coreutils gnu-sed gh \
+  || true
+
+# Rust: `rustup` needs a default toolchain selected before `rustc`/`cargo` resolve; do it here (idempotent,
+# offline-safe once the toolchain is present) so the base ships a working Rust out of the box.
+if command -v rustup >/dev/null 2>&1; then
+  rustup default stable 2>/dev/null || rustup toolchain install stable 2>/dev/null || true
+fi
 # OPTIONAL tooling for the FULL Xcode path (documented below): `xcodes` + `aria2` for fast, resumable
 # downloads. Purely best-effort — `xcodes` has no prebuilt bottle on beta macOS, so Homebrew would try
 # to build it from source and fail (harmless `make` error); we don't need it for the base to work.
@@ -257,7 +279,9 @@ fi
 sudo tee -a "$ZSHENV" >/dev/null <<EOF
 $MARKER
 # Added by scripts/provision-macos-guest.sh so Nucleic's non-login SSH zsh shells find the toolchain.
-export PATH="$BREW_PREFIX/bin:$BREW_PREFIX/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\$PATH"
+# Homebrew bin/sbin first, then the per-user toolchain bin dirs (\$HOME evaluated by the shell at runtime)
+# so \`cargo install\` (~/.cargo/bin) and \`go install\` (~/go/bin) binaries also resolve in agent shells.
+export PATH="$BREW_PREFIX/bin:$BREW_PREFIX/sbin:\$HOME/.cargo/bin:\$HOME/go/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\$PATH"
 $END_MARKER
 EOF
 echo "  ✓ PATH written to $ZSHENV (prefix: $BREW_PREFIX)."
