@@ -21,6 +21,12 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     static let fbWidth = 1920
     static let fbHeight = 1200
 
+    /// Where the agent-driven HID window is parked so it renders (ordered-in) without showing to the
+    /// user. Far off any plausible display arrangement; kept there by `pinnedOffScreen` +
+    /// `KeyableWindow.constrainFrameRect`, and re-asserted by `reparkOffScreenWindows` after a display
+    /// change.
+    private static let offScreenOrigin = NSPoint(x: -30_000, y: -30_000)
+
     private struct Entry {
         let window: KeyableWindow
         let view: VZVirtualMachineView
@@ -28,8 +34,47 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         var cursor: CGPoint
     }
     private var entries: [String: Entry] = [:]
+    // Set once at init and read once at deinit (to unregister); `nonisolated(unsafe)` lets the
+    // nonisolated deinit touch this non-Sendable token without a concurrency race.
+    private nonisolated(unsafe) var screenObserver: NSObjectProtocol?
 
-    init() {}
+    init() {
+        // Attaching or detaching a display makes the WindowServer relocate windows that lie entirely
+        // off all screens onto a live display — which would surface a borderless 1920×1200
+        // VZVirtualMachineView on the user's Mac (and, before the `ignoresMouseEvents` lock, let them
+        // click into the guest). Re-park + re-lock every agent-driven surface whenever the screen
+        // topology changes. See `reparkOffScreenWindows`.
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reparkOffScreenWindows() }
+        }
+    }
+
+    deinit {
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+    }
+
+    /// Re-assert the off-screen lockdown for every agent-driven surface after a display-topology change.
+    ///
+    /// The lockdown normally relies on the HID window sitting far off any display, but a display
+    /// connect/disconnect makes the WindowServer relocate off-screen windows onto a valid screen.
+    /// `pinnedOffScreen` + `KeyableWindow.constrainFrameRect` block that move up front; this observer is
+    /// the backstop that re-parks and re-locks anything that still slipped on-screen. Windows
+    /// deliberately on-screen for a consented hand-off (`pinnedOffScreen == false`) are left untouched.
+    private func reparkOffScreenWindows() {
+        for e in entries.values {
+            let w = e.window
+            guard w.pinnedOffScreen else { continue }
+            w.isKeyable = false
+            w.ignoresMouseEvents = true
+            e.view.capturesSystemKeys = false
+            if w.styleMask != [.borderless] { w.styleMask = [.borderless] }
+            w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
+            w.setFrameOrigin(Self.offScreenOrigin)
+            w.orderFrontRegardless()
+        }
+    }
 
     // MARK: - MacVMSurfaceHost
 
@@ -60,7 +105,16 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = view
         window.isReleasedWhenClosed = false
-        window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+        // Belt-and-suspenders input lock: while the agent drives, the window must NEVER accept the
+        // user's real mouse — even if the WindowServer relocates it onto a live display after a monitor
+        // is attached/detached. Real clicks pass through to whatever is beneath it; the agent's
+        // synthesized events are handed straight to the view (`sendEvent`/responder calls) and bypass
+        // hit-testing, so they're unaffected. Flipped off only for a consented interactive hand-off.
+        window.ignoresMouseEvents = true
+        // Keep AppKit from constraining this window onto a valid screen when the display topology
+        // changes (see `KeyableWindow.constrainFrameRect` and `reparkOffScreenWindows`).
+        window.pinnedOffScreen = true
+        window.setFrameOrigin(Self.offScreenOrigin)
         window.orderFrontRegardless()
         window.makeFirstResponder(view)
 
@@ -114,6 +168,11 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             // (unkeyable, no system-key capture), so the guest still can't take the user's input.
             e.view.capturesSystemKeys = interactive
             w.isKeyable = interactive
+            // On-screen for a consented hand-off, so it may leave its off-screen pin. The user may only
+            // click into the guest for an explicit `interactive` hand-off; a non-interactive show stays
+            // observe-only (mouse ignored), matching the key/system-key lock.
+            w.pinnedOffScreen = false
+            w.ignoresMouseEvents = !interactive
             w.styleMask = [.titled, .closable, .resizable, .miniaturizable]
             w.title = title
             w.setContentSize(NSSize(width: 1280, height: 800))
@@ -130,11 +189,13 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             // so it can never again become key or capture the user's keyboard while the agent drives.
             if w.isKeyWindow { w.resignKey() }
             w.isKeyable = false
+            w.ignoresMouseEvents = true
+            w.pinnedOffScreen = true
             e.view.capturesSystemKeys = false
             w.orderOut(nil)
             w.styleMask = [.borderless]
             w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
-            w.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+            w.setFrameOrigin(Self.offScreenOrigin)
             w.orderFrontRegardless()
         }
     }
@@ -344,7 +405,16 @@ private final class KeyableWindow: NSWindow {
     /// When `true`, the window may become key/main (on-screen, user-driven). `false` off-screen so the
     /// guest can never capture the user's keyboard while the agent has exclusive control.
     var isKeyable = false
+    /// When `true`, the window is deliberately parked off-screen (agent-driven) and must stay there.
+    /// AppKit calls `constrainFrameRect(_:to:)` to pull windows lying outside all displays back onto a
+    /// valid screen — notably when the display arrangement changes (a monitor is attached/detached).
+    /// Honoring that would surface the borderless VM view to the user, so while pinned we return the
+    /// requested frame unconstrained. Cleared only when the window is intentionally brought on-screen.
+    var pinnedOffScreen = false
     override var canBecomeKey: Bool { isKeyable }
     override var canBecomeMain: Bool { isKeyable }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        pinnedOffScreen ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+    }
 }
 #endif
