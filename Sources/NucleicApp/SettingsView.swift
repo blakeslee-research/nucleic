@@ -23,9 +23,9 @@ struct SettingsView: View {
     /// never collapses on its own when the window narrows (see `SidebarColumnController`). Paired with
     /// `.toolbar(removing: .sidebarToggle)` below, which drops the manual collapse button — together
     /// they make the sidebar impossible to hide.
-    // The main-app sidebar is 306pt; Settings needs 20% less width (244.8pt).
+    // The main-app sidebar is 306pt; Settings needs 30% less width (214.2pt).
     @State private var sidebarColumn = SidebarColumnController(
-        fixedWidth: SidebarColumnController.defaultFixedWidth * 0.8)
+        fixedWidth: SidebarColumnController.defaultFixedWidth * 0.7)
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
@@ -43,7 +43,7 @@ struct SettingsView: View {
                 sidebarSection(.environments)
                 sidebarSection(.connectivity)
             }
-            // Fixed sidebar width: 20% narrower than the main-app sidebar. Equal min/ideal/max sets the
+            // Fixed sidebar width: 30% narrower than the main-app sidebar. Equal min/ideal/max sets the
             // SwiftUI hint; the hard pin (non-draggable divider) is enforced in AppKit via
             // `sidebarColumn.fixedWidth`.
             .navigationSplitViewColumnWidth(
