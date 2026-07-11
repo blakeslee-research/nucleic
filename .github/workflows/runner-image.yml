@@ -164,5 +164,26 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          npx --yes wrangler@4.105.0 containers push "${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}"
-          npx --yes wrangler@4.105.0 containers push "${{ steps.ref.outputs.image }}:latest"
+          # `wrangler containers push` shells out to a docker push against
+          # registry.cloudflare.com; that push is occasionally flaky and can HANG on a stuck blob
+          # upload — the job then sits (output frozen right after "The push refers to repository")
+          # until the workflow's global timeout instead of erroring. Bound each attempt with
+          # `timeout` so a hang is killed, and retry: the push is idempotent (already-uploaded
+          # layers come back as "Layer already exists"), so a retry only finishes the stragglers.
+          push() {
+            local ref="$1" attempt
+            for attempt in 1 2 3; do
+              echo "::group::wrangler containers push ${ref} (attempt ${attempt}/3)"
+              if timeout 600 npx --yes wrangler@4.105.0 containers push "${ref}"; then
+                echo "::endgroup::"
+                return 0
+              fi
+              echo "::endgroup::"
+              echo "::warning::push of ${ref} failed or timed out (attempt ${attempt}/3); retrying"
+              sleep $((attempt * 15))
+            done
+            echo "::error::wrangler containers push failed for ${ref} after 3 attempts"
+            return 1
+          }
+          push "${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}"
+          push "${{ steps.ref.outputs.image }}:latest"
