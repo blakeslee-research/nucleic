@@ -205,6 +205,12 @@ extension MacVMEngine {
             .appendingPathComponent("nucleic-provision-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stageDir) }
+        // Surface the provisioning base as a system-managed VM in the Control panel's Virtual Machines
+        // section (mirrors the app/package-injection boots), so the running base is visible while it's
+        // being built — with a live activity note that tracks the provisioning phase. Cleared on every
+        // exit path. The row is otherwise absent for a base build, which reads as "nothing is happening"
+        // when a long provisioning pass (or a wedged one) is actually in flight.
+        defer { baseMaintenance = nil }
 
         try? fm.copyItem(
             at: scriptURL, to: stageDir.appendingPathComponent("provision-macos-guest.sh"))
@@ -273,6 +279,9 @@ extension MacVMEngine {
             mac: mac, mounts: [mount])
         let instance = MacVMInstance(
             configuration: config, label: Self.baseProvisionSurfaceName, mainQueue: true)
+        baseMaintenance = MacVMMaintenanceInfo(
+            name: Self.baseProvisionSurfaceName, os: .macOS,
+            activity: "Booting the base image…", booting: true)
         do {
             if declarativeFirstBoot, #available(macOS 27.0, *) {
                 try await instance.startWithProvisioning(
@@ -377,6 +386,10 @@ extension MacVMEngine {
                 ? (Self.lastProvisionLogLine(at: logURL) ?? "Running the provisioner in the guest…")
                 : "Waiting for the guest desktop, then launching the provisioner…"
             baseProgress = MacVMBaseProgress(phase: phase, fraction: nil, detail: detail)
+            // Keep the Control panel's "Base image" row in step with the build's live sub-step (the
+            // guest is up and no longer "booting" once the bootstrap has signalled STARTED).
+            baseMaintenance = MacVMMaintenanceInfo(
+                name: name, os: .macOS, activity: detail, booting: !running)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
         return nil

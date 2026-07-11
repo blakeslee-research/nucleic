@@ -796,15 +796,24 @@ public actor MacVMEngine {
 
     // MARK: - Background activity
 
-    private func syncBackgroundActivity() {
-        if !live.isEmpty, backgroundActivity == nil {
+    /// Hold the anti-nap assertion while **any** guest is running — a per-session `live` VM *or* the
+    /// transient base-image VM booted for a build/provision/Recovery/app-injection pass (`baseIsBusy`).
+    /// The base-maintenance VM never enters `live`, so gating on `live` alone left the whole base
+    /// build/provision pass unprotected: an auto-rebuild that fires at launch (e.g. right after an
+    /// update, while the relaunched app is still in the background) would get App-Napped, throttling the
+    /// main-queue provisioning VM and the HID that drives it — so the guest never reached a drivable
+    /// desktop and the build wedged at "Waiting for the guest desktop". Callers must re-run this whenever
+    /// `live` **or** a base-busy flag (`baseBuilding` / `baseAppInstalling` / `baseRecoveryActive`) changes.
+    func syncBackgroundActivity() {
+        let needed = !live.isEmpty || baseIsBusy
+        if needed, backgroundActivity == nil {
             backgroundActivity = ProcessInfo.processInfo.beginActivity(
                 options: [
                     .userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled,
                     .automaticTerminationDisabled,
                 ],
                 reason: "Nucleic macOS VM running")
-        } else if live.isEmpty, let activity = backgroundActivity {
+        } else if !needed, let activity = backgroundActivity {
             ProcessInfo.processInfo.endActivity(activity)
             backgroundActivity = nil
         }
