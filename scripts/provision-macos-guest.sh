@@ -704,6 +704,67 @@ if [ -f "$PKG_INSTALLER" ]; then
   /bin/bash "$PKG_INSTALLER" || echo "  ⚠ common-package install reported errors (continuing)." >&2
 fi
 
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# ── Phase 7⅞: FULL Xcode first-launch + Metal toolchain (bake into the base, not per-run) ───────────
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# If the operator baked a FULL Xcode into the base (staged as an "Included app" in Phase 7½, or dropped
+# in by a common package), finish its one-time setup HERE so every disposable session clone is born
+# build-ready. Without this, the first agent turn that builds a full-Xcode / Metal target pays for the
+# first-launch component install AND the Metal toolchain download itself — on EVERY clone, since clones
+# are thrown away. That's the "Xcode[-beta] needs its first-launch component install, then retry the
+# Metal toolchain download" churn this phase eliminates.
+#
+# Runs AFTER Phase 7½/7¾ (that's when Xcode.app lands) and is fully guarded + idempotent: no full Xcode
+# in /Applications ⇒ skip silently (CLT-only bases are unaffected). `run_timeout` bounds each step so a
+# wedged download can't stall the base build; failures never abort provisioning.
+echo "▸ [7⅞/8] Finalizing full Xcode (first-launch components + Metal toolchain), if present …"
+# Locate a FULL Xcode by BUNDLE, not by a fixed name — it may be "Xcode.app" (stable) or "Xcode-beta.app"
+# (beta channel), and the operator could stage either depending on their OS version/channel. Accept any
+# /Applications/Xcode*.app that carries a real xcodebuild; prefer stable, then beta, then any other.
+XCODE_APP=""
+for cand in /Applications/Xcode.app /Applications/Xcode-beta.app /Applications/Xcode*.app; do
+  if [ -x "$cand/Contents/Developer/usr/bin/xcodebuild" ]; then XCODE_APP="$cand"; break; fi
+done
+
+if [ -z "$XCODE_APP" ]; then
+  echo "  (no full Xcode in /Applications — skipping; the CLT-only base is unaffected.)"
+else
+  XCODE_DEVDIR="$XCODE_APP/Contents/Developer"
+  echo "  ▸ Using $XCODE_APP"
+  # Point the toolchain at full Xcode (overrides the CLT selected in Phase 3) so xcodebuild/xcrun and
+  # every agent shell resolve into it — and so first-launch/Metal act on THIS Xcode, not the CLT.
+  sudo /usr/bin/xcode-select -s "$XCODE_DEVDIR" 2>/dev/null \
+    && echo "    ✓ xcode-select → $XCODE_DEVDIR" \
+    || echo "    ⚠ could not xcode-select $XCODE_DEVDIR (continuing)." >&2
+  # Accept the license non-interactively (a fresh Xcode refuses to build until its license is accepted).
+  sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -license accept 2>/dev/null \
+    && echo "    ✓ Xcode license accepted" \
+    || echo "    ⚠ 'xcodebuild -license accept' reported an error (continuing)." >&2
+  # First-launch component install — the exact step the runtime message calls out. Installs Xcode's
+  # bundled packages (device support, dsym services, etc.). Bounded so it can't hang the base build.
+  echo "    installing first-launch components (xcodebuild -runFirstLaunch) …"
+  run_timeout 1200 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -runFirstLaunch 2>/dev/null \
+    && echo "    ✓ first-launch components installed" \
+    || echo "    ⚠ -runFirstLaunch reported an error/timeout (continuing)." >&2
+  # Pre-download the Metal toolchain. In Xcode 16+ it's a SEPARATE downloadable component
+  # (`-downloadComponent MetalToolchain`); older Xcodes bundle it and lack that verb. Probe first so a
+  # base that already has `metal` skips the (network) download and stays idempotent; then try the
+  # modern verb, falling back to the legacy `-downloadPlatform macOS`. Needs the guest's NAT network,
+  # which is up by this point (the common-packages phase above relies on it too).
+  if "$XCODE_DEVDIR/usr/bin/xcrun" --find metal >/dev/null 2>&1; then
+    echo "    ✓ Metal toolchain already present (xcrun found 'metal') — skipping download."
+  else
+    echo "    downloading the Metal toolchain …"
+    if run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent MetalToolchain 2>/dev/null; then
+      echo "    ✓ Metal toolchain downloaded (-downloadComponent)."
+    elif run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadPlatform macOS 2>/dev/null; then
+      echo "    ✓ Metal toolchain downloaded (-downloadPlatform macOS fallback)."
+    else
+      echo "    ⚠ Metal toolchain download failed/timed out — the first agent build may re-attempt it." >&2
+    fi
+  fi
+fi
+
 echo ""
 echo "────────────────────────────────────────────────────────────────────────────────────────────────"
 echo "✓ Provisioning complete. This guest is now Nucleic's golden base."

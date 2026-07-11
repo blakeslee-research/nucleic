@@ -25,7 +25,10 @@ extension MacVMEngine {
     //     /etc/zshenv PATH, so every clone is born build-ready for JS/Python/Rust/Go/C++.
     // v3: disable window restoration (so clones don't reopen the base build's `nucleic-bootstrap.sh`
     //     Terminal window) and bake in a LaunchAgent that clears NotificationCenter at login + every 60s.
-    public static let macOSProvisioningRecipe = 3
+    // v4: if a FULL Xcode (Xcode.app OR Xcode-beta.app) is baked into the base, finish its one-time
+    //     setup during provisioning — xcode-select it, accept the license, run `-runFirstLaunch`, and
+    //     pre-download the Metal toolchain — so clones don't pay first-launch + Metal on every run.
+    public static let macOSProvisioningRecipe = 4
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
