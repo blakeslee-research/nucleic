@@ -7,11 +7,11 @@ import NucleicCore
 /// a build running, a simulator, Setup Assistant, …). Works for either guest OS: a session runs at most
 /// one macOS *or* Linux VM at a time, and the monitor tracks whichever is up.
 ///
-/// It polls the VM's current framebuffer a couple of times a second over the same screen-capture path
-/// computer-use uses (the native in-guest agent's ScreenCaptureKit when present, else SSH
-/// `screencapture`) and renders the latest frame scaled to fit. It is **read-only**: it shows the
-/// screen, it doesn't drive it. When no VM is running for the chat — or the guest can't be captured —
-/// it shows a status placeholder rather than a stale image.
+/// It polls the VM's current framebuffer a couple of times a second, always host-side from the guest's
+/// display driver (the `VZVirtualMachineView` framebuffer — virtio-gpu on Linux, the Mac paravirtual
+/// display on macOS), never via in-guest `screencapture`, and renders the latest frame scaled to fit.
+/// It is **read-only**: it shows the screen, it doesn't drive it. When no VM is running for the chat —
+/// or the guest can't be captured — it shows a status placeholder rather than a stale image.
 struct VMMonitorPanel: View {
     let session: Session?
     /// True for the copy hosted inside ``VMMonitorPiPController``'s floating window. The docked copy

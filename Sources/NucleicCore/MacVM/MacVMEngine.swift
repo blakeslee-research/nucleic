@@ -49,9 +49,16 @@ public actor MacVMEngine {
         let memoryCeilingBytes: UInt64
         /// When the VM was started (for a coarse CPU estimate / uptime).
         let startedAt: Date
-        /// True when this VM was booted computer-use-capable (main queue + a host-side surface bound),
-        /// so the computer-use dispatch prefers the SIP-free host-IO path over SSH/agent.
+        /// True when the agent is allowed to **drive** this VM (`mac_vm_computer`): the computer-use
+        /// dispatch then routes HID injection through the host-side surface. Gates input only — capture
+        /// is governed by ``hasSurface`` — so a VM with computer use *off* still renders in the monitor
+        /// via its (always-bound) surface but can't be driven.
         var computerUse: Bool = false
+        /// True when a host-side ``MacVMSurfaceHost`` surface (`VZVirtualMachineView` framebuffer) is
+        /// bound to this VM. Bound for **every** VM the app boots (independent of ``computerUse``) so the
+        /// monitor always captures the guest screen from the host display driver, never via in-guest
+        /// `screencapture`. Requires the VM to run on the main queue (see the boot path).
+        var hasSurface: Bool = false
         /// True while the guest is paused (frozen in RAM) via ``MacVMEngine/suspend(name:)`` — a
         /// `mac_vm_control`/`linux_vm_control` `suspend`. Reuse (``ensureRunning``) transparently thaws
         /// it, so a suspended VM is invisible to the exec/computer-use paths.
@@ -322,8 +329,13 @@ public actor MacVMEngine {
             throw MacVMError.startFailed("configuration: \(error)")
         }
 
+        // A host-side surface (framebuffer capture + HID) must bind a `VZVirtualMachineView`, which
+        // requires the VM to live on the main queue. Bind one for every VM (not just computer-use ones)
+        // so the monitor always captures from the host display driver — hence main-queue whenever a
+        // surface host is present. Only a headless build with no surface host boots on a private queue.
+        let willAttachSurface = surfaceHost != nil
         let instance = MacVMInstance(
-            configuration: config, label: spec.name, mainQueue: spec.computerUse)
+            configuration: config, label: spec.name, mainQueue: willAttachSurface)
         do {
             try await instance.start()
         } catch {
@@ -334,13 +346,14 @@ public actor MacVMEngine {
         live[spec.name] = LiveVM(
             instance: instance, os: spec.os, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
             ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
-            computerUse: spec.computerUse)
+            computerUse: spec.computerUse, hasSurface: willAttachSurface)
         syncBackgroundActivity()
 
-        // Bind the host-side computer-use surface (framebuffer capture + HID) to this VM, so the
-        // agent can see/drive it with no in-guest software, no TCC, no SIP. Attaching right after
+        // Bind the host-side surface (framebuffer capture + HID) to every VM, so the monitor always
+        // captures the guest screen from the host display driver (no in-guest software, TCC, or SIP)
+        // and — when `computerUse` is on — the agent drives it the same way. Attaching right after
         // start (before SSH is even up) lets the surface render the boot/login screen too.
-        if spec.computerUse, let host = surfaceHost {
+        if let host = surfaceHost {
             await host.attach(
                 name: spec.name, virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
         }
@@ -387,7 +400,7 @@ public actor MacVMEngine {
         pauseFrames[name] = nil
         syncBackgroundActivity()
         signalSlotFreed()
-        if entry.computerUse { Task { await surfaceHost?.detach(name: name) } }
+        if entry.hasSurface { Task { await surfaceHost?.detach(name: name) } }
         #if arch(arm64)
         if case .available(let client) = entry.agent {
             Task { await client.close() }
@@ -510,7 +523,7 @@ public actor MacVMEngine {
     /// to this.
     public func stop(name: String) async {
         guard let entry = live[name] else { return }
-        if entry.computerUse { await surfaceHost?.detach(name: name) }
+        if entry.hasSurface { await surfaceHost?.detach(name: name) }
         #if arch(arm64)
         if case .available(let client) = entry.agent { await client.close() }
         await entry.instance.stop()
@@ -714,15 +727,23 @@ public actor MacVMEngine {
 
     // MARK: - Host-side computer-use surface (SIP-free framebuffer capture + HID injection)
 
-    /// Whether `name` has a bound host-side surface — a computer-use VM booted with the app's surface
-    /// injected. When true, the computer-use dispatch drives it host-side (no in-guest agent/TCC/SIP).
-    func hasComputerSurface(_ name: String) -> Bool {
-        surfaceHost != nil && (live[name]?.computerUse ?? false)
+    /// Whether `name` has a bound host-side surface at all — true for every VM the app boots (see the
+    /// boot path). Gates **capture** (the monitor's framebuffer grab); it does *not* imply the agent may
+    /// drive the guest — that's ``hasComputerSurface``.
+    func hasCaptureSurface(_ name: String) -> Bool {
+        surfaceHost != nil && (live[name]?.hasSurface ?? false)
     }
 
-    /// Host-side framebuffer capture (JPEG base64, 1920×1200) for a computer-use VM, or `nil`.
+    /// Whether the agent may **drive** `name` host-side — a bound surface *and* computer use allowed for
+    /// this VM. When true, the computer-use dispatch injects HID host-side (no in-guest agent/TCC/SIP).
+    func hasComputerSurface(_ name: String) -> Bool {
+        hasCaptureSurface(name) && (live[name]?.computerUse ?? false)
+    }
+
+    /// Host-side framebuffer capture (JPEG base64, 1920×1200) from the guest's display driver, or `nil`.
+    /// Keyed off ``hasCaptureSurface`` (not drive permission) so the monitor captures any running VM.
     func captureSurfaceBase64(name: String) async -> String? {
-        guard hasComputerSurface(name), let data = await surfaceHost?.capture(name: name) else {
+        guard hasCaptureSurface(name), let data = await surfaceHost?.capture(name: name) else {
             return nil
         }
         return data.base64EncodedString()
@@ -749,21 +770,17 @@ public actor MacVMEngine {
     }
 
     /// Current GUI framebuffer of the named guest as a base64 JPEG, for the live **VM monitor** panel.
-    /// Reuses the computer-use `screenshot` path — the native in-guest agent's ScreenCaptureKit capture
-    /// when present, else SSH `screencapture` in the console user's Aqua session — but with no lifecycle
-    /// effect, and returns `nil` (rather than throwing) when the VM isn't running or the capture is
-    /// empty/unavailable, so a passive monitor can poll it cheaply. Like computer-use, it needs a base
-    /// image provisioned for screen capture (Screen Recording TCC + auto-login); an unprovisioned guest
-    /// yields `nil` and the panel shows a "no signal" placeholder.
+    /// Captures **only** host-side, from the guest's display driver (the `VZVirtualMachineView`
+    /// framebuffer — virtio-gpu on Linux, the Mac paravirtual display on macOS) — never via in-guest
+    /// `screencapture`. No lifecycle effect; returns `nil` (rather than throwing) when the VM isn't
+    /// running or the framebuffer grab is empty/unavailable, so a passive monitor can poll it cheaply and
+    /// simply hold its last good frame on a miss (a macOS guest can transiently return a blank grab).
     public func captureScreen(name: String) async -> String? {
         guard let entry = live[name] else { return nil }
         // A suspended guest's CPU is frozen, so a live capture would hang: serve the still grabbed the
         // moment it was paused — what the monitor shows under its "Paused" overlay.
         if entry.paused { return pauseFrames[name] }
-        return try? await performComputerAction(
-            name: name, action: "screenshot", x: nil, y: nil, text: nil,
-            scrollDirection: nil, scrollAmount: nil, durationMs: nil
-        ).imageBase64
+        return await captureSurfaceBase64(name: name)
     }
 
     /// On app launch, reconcile on-disk clone bundles: keep only the active sessions' clones and drop
