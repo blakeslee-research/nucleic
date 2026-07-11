@@ -4,10 +4,11 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// Settings ▸ Antimatter ▸ "Mesh" section (host side, UX_IOS §7): runs the sync server and pairs
-/// devices. "Enable meshing service" starts the listener; "Add device…" shows the pairing QR a
-/// phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are folded in via
-/// `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were merged.
+/// Settings ▸ Antimatter ▸ "Mesh" section (host side, UX_IOS §7): pairs devices while the
+/// Antimatter-wide switch owns the required meshing-service lifecycle. "Add device…" shows the
+/// pairing QR a phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are
+/// folded in via `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were
+/// merged.
 struct RemoteAccessSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairing = false
@@ -19,21 +20,6 @@ struct RemoteAccessSection: View {
 
     var body: some View {
         Section("Mesh") {
-            // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
-            // browser login can take minutes) instead of snapping back; toggling off
-            // mid-start is honored at the start's commit point.
-            Toggle("Enable meshing service", isOn: Binding(
-                get: { store.syncRunning || store.syncStartInFlight },
-                set: { on in
-                    // Remember the choice so a relaunch (notably a Sparkle auto-update) restores it —
-                    // `syncRunning` is in-memory only. Recorded here, from the user's action, rather
-                    // than inside start/stopSyncServer, so the `restartIfRunning` bounces a transport
-                    // or relay change triggers never clear the intent.
-                    UserDefaults.standard.set(on, forKey: AppStore.remoteEnabledDefaultsKey)
-                    Task { on ? await store.startSyncServer() : await store.stopSyncServer() }
-                }
-            ))
-
             // Shown while remote access is on *or* mid-(re)start — a connection-method
             // change bounces the server, and gating on `syncRunning` alone made the whole
             // pairing UI blink out during the restart. `beginPairing` needs the live host,
