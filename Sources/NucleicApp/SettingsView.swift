@@ -1748,6 +1748,8 @@ private struct ControlSettingsTab: View {
 
     @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.controlByDefaultKey) private var controlByDefault = false
+    @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
+    @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(ContainerServiceSettings.nvrsionByDefaultKey) private var nvrsionByDefault = false
     @AppStorage(ContainerServiceSettings.controlContainerCPUsKey)
     private var controlCPUs = ContainerServiceSettings.defaultControlContainerCPUs
@@ -1805,6 +1807,12 @@ private struct ControlSettingsTab: View {
 
                 Toggle("Enable Nucleic Control on all projects", isOn: $controlByDefault)
                     .disabled(!containerServiceEnabled)
+                Toggle("Enable Autoship on new chats by default", isOn: $defaultAutoShip)
+                    .onChange(of: defaultAutoShip) { _, enabled in
+                        if enabled { defaultAuto = true }  // shipping implies autonomous
+                        store.defaultAuto = defaultAuto
+                        store.defaultAutoShip = enabled
+                    }
                 LearnMoreLink("What is Nucleic Control?", url: SupportURL.nucleicControl)
             }
 
@@ -2131,7 +2139,7 @@ private struct ChatSettingsTab: View {
     }
 }
 
-/// Defaults applied to new chats (model/effort/auto/autoship), synced to `AppStore` via
+/// Defaults applied to new chats (model/effort/auto), synced to `AppStore` via
 /// `pushDefaults()`. The default model also picks the backend (`BackendID.forModel`): a Claude
 /// SKU runs on Claude Code, a GPT SKU on Codex.
 private struct AgentsSettingsTab: View {
@@ -2143,7 +2151,6 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultOrchestraWorkerModelKey) private var defaultOrchestraWorkerModel = ModelCatalog.fallbackOrchestraWorkerModel
     @AppStorage(ModelCatalog.defaultOrchestraMaxWorkersKey) private var defaultOrchestraMaxWorkers = ModelCatalog.fallbackOrchestraMaxWorkers
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
-    @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
     @AppStorage(ExternalAgentIntegration.mcp.defaultsKey)
@@ -2173,7 +2180,6 @@ private struct AgentsSettingsTab: View {
                     ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
-                Toggle("Autoship new chats", isOn: $defaultAutoShip)
             }
 
             Section("Orchestra") {
@@ -2266,10 +2272,6 @@ private struct AgentsSettingsTab: View {
         .onChange(of: defaultOrchestraWorkerModel) { _, _ in pushDefaults() }
         .onChange(of: defaultOrchestraMaxWorkers) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
-        .onChange(of: defaultAutoShip) { _, _ in
-            if defaultAutoShip { defaultAuto = true }  // shipping implies autonomous
-            pushDefaults()
-        }
     }
 
     @ViewBuilder
@@ -2333,7 +2335,6 @@ private struct AgentsSettingsTab: View {
         store.defaultOrchestraWorkerModel = defaultOrchestraWorkerModel
         store.defaultOrchestraMaxConcurrentWorkers = defaultOrchestraMaxWorkers
         store.defaultAuto = defaultAuto
-        store.defaultAutoShip = defaultAutoShip
     }
 
     /// Toggle binding for one provider's status monitoring: reads/writes the live store set
