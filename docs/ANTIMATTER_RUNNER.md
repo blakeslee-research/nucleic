@@ -16,7 +16,10 @@
 > and both image-publish CI workflows are authored. What remains is purely operational: run
 > the two CI workflows, uncomment the `containers` block, and deploy with the secrets
 > (`RUNNER_TOKEN_SECRET`, `RUNNER_ADMIN_SECRET`, `RUNNER_WAKE_SECRET` ×2 + `RUNNER_WAKE_URL`).
-> Then Settings→pool (item 4). §11 is the handoff brief for whoever picks this up.
+> **Settings→pool (item 4) is wired**: `RunnerPoolClient` PoP-enrolls, provisions, pushes the
+> knobs, lists instances, and pulls the one-shot pairing code from the Settings pane; only
+> mesh-riding the pool credential remains of it. Next up: the credential mesh device side
+> (item 5). §11 is the handoff brief for whoever picks this up.
 >
 > The Antimatter Runner is a headless Nucleic host a user can dispatch agents onto *as if it
 > were a macOS host*. It joins the user's Antimatter mesh as `PeerKind.cloud`, speaks the
@@ -44,7 +47,7 @@
 | `nucleicd` headless host daemon | `Sources/nucleicd/` | Runs on **macOS** (self-host rung) and **Linux** — the CLOUD_RUNTIME Phase-2 port landed (§9). Boot-verified on aarch64-glibc and on **x86_64** (fully-static musl cross-build via `scripts/build-nucleicd-linux.sh`, run under qemu): enrolls with the production relay via PoP, `listening on: relay`, mints working pairing codes, clean SIGTERM shutdown, pool heartbeats with epoch fencing (409 → exit 75) |
 | Linux protocol conformance | `swift test --filter NucleicProtocolTests` on Linux | All 162 tests green under swift-crypto — Noise handshake vectors, relay-enrollment PoP (byte-pinned against the Worker), sealed boxes. The CLOUD_RUNTIME go/no-go, answered **go** |
 | Runner container image | `containers/nucleic-runner/` | Dockerfile ships the static amd64 `nucleicd`; proven build recipe scripted (`scripts/build-nucleicd-linux.sh`) |
-| Settings ▸ Antimatter ▸ Runner UI | `RunnerSection` in `Sources/NucleicApp/RemoteAccessView.swift` + `RunnerSettings` in `Sources/NucleicCore/Project.swift` | Stepper + policy picker implemented; values persist locally (**not yet pushed to the pool** — §0.2 item 4) |
+| Settings ▸ Antimatter ▸ Runner UI, wired to the pool (item 4) | `RunnerSection` in `Sources/NucleicApp/RemoteAccessView.swift` → `AppStore.runnerPoolClient()` → `RunnerPoolClient` (`Sources/NucleicCore/Sync/RunnerPoolClient.swift`); PoP enroll via `RunnerEnrollment` (NucleicProtocol, context `nucleic-runner-enroll-v1:`) | Implemented: knob changes debounce-push `PATCH /settings`, Provision/Refresh drive `/provision` + `/status` (per-instance list), the one-shot pairing code surfaces after provision. Proof byte-pinned against the Worker beside the relay vectors (RelayEnrollmentTests — 169 protocol tests green on Linux); credential in Keychain (Darwin) / 0600 file (Linux) with the 401-re-enroll retry. Mesh-riding the pool credential remains (item 4 note) |
 | Project seeding — both layers of the former dispatch gap | `NUCLEIC_RUNNER_PROJECTS` boot seeding in `Sources/nucleicd/Nucleicd.swift`; `ClientMsg.createProject` (`WireCreateProjectRequest` in `RunnerMessages.swift`, gated on `WireCapabilities.canCreateProjects`) → `SyncHostBridge.createProject` → `AppStore.addClonedProject` (controlled clone; `branch` supported), answered by `HostMsg.projectCreated` correlated on `requestID` | Implemented + tested (wire round-trip/legacy tests; iOS switches handled). Idempotent by normalized origin remote (`AppStore.projectMatching(remote:)`) — a reboot or client retry never stacks `repo-2` clones. Boot-smoke-verified on Linux |
 | Phone-initiated project creation (CLOUD_RUNTIME §6) | iOS `ProjectsView` Add Project sheet → `RemoteStore.createProject` (host picker over live hosts advertising `canCreateProjects`; `addProject` state settled by the correlated `projectCreated` reply) | Implemented; iOS builds. The project row itself arrives via the dashboard push |
 | Loopback control endpoint (item 3d) | `Sources/nucleicd/ControlEndpoint.swift`: `GET /pairing` (one-shot mint → serve → burn, then 410) + `GET /health` on `127.0.0.1:9200`; auto-on in pool mode, `NUCLEIC_RUNNER_CONTROL_PORT` opts a self-host in | Implemented; curl-verified on Linux (ok / payload / 410 / 404 / clean shutdown). This is what the Worker's `GET /v1/pool/pairing` proxy reaches |
@@ -92,10 +95,18 @@
      host socket — an ordinary Mac's room just 404s at the runner Worker. Unit-tested (3
      tests: request shape + throttle, unconfigured no-op, unreachable-hook swallow). *Deploy
      gate: set `RUNNER_WAKE_SECRET` on both Workers + `RUNNER_WAKE_URL` on the edge.*
-4. **Wire Settings → pool.** A small `RunnerPoolClient` in NucleicCore: PoP enroll (mirror
-   `RelayAccess`), `POST /provision`, `PATCH /settings` on knob changes, `GET /status` for a
-   runner list in the UI. The pool credential should then ride the mesh to other devices like
-   relay memberships do.
+4. **Wire Settings → pool — done except mesh-riding the credential.**
+   `RunnerPoolClient` (NucleicCore) mirrors `RelayAccess`: PoP enroll under the
+   `nucleic-runner-enroll-v1:` context (`RunnerEnrollment` in NucleicProtocol, byte-pinned
+   against the Worker next to the relay vectors), Keychain/0600-file credential with the
+   single 401-re-enroll retry, `provision`/`wake`/`stopAll`, debounce-pushed
+   `PATCH /settings` on knob changes, `GET /status` decoded into `RunnerPoolStatus`, and the
+   `GET /v1/pool/pairing` proxy pull. `RunnerSection` (Settings ▸ Antimatter ▸ Runner) now
+   drives it: Provision/Refresh buttons, the per-instance status list, the one-shot pairing
+   code row, and knob changes ride to the pool automatically. **Remaining:** the pool
+   credential should ride the mesh to the owner's other devices like relay memberships do
+   (today only the enrolling Mac holds it; any device can still PoP-enroll itself, which
+   rotates the secret).
 5. **Credential mesh, device side.** The wire types + crypto are done; build the vault, the
    `credentialNeeded`/`credentialProvision`/`credentialUpdate` handlers (Mac first), the
    refresh-lease loop (`CredentialRefreshLease.merged` is implemented + tested), and the

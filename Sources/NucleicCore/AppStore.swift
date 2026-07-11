@@ -7347,6 +7347,19 @@ public final class AppStore: ConflictArbiter {
         return try? await relayAccess.mintMembership(deviceID: deviceID)
     }
 
+    /// The Settings→pool client (docs/ANTIMATTER_RUNNER.md §0.2 item 4): PoP-enrolls this Mac's
+    /// runner pool and drives provision / knob pushes / the status list. Lazily built, and
+    /// rebuilt when the dev control-URL override changes so the Settings field takes effect
+    /// without a relaunch.
+    private var runnerPool: RunnerPoolClient?
+    public func runnerPoolClient() -> RunnerPoolClient {
+        let base = RunnerPoolClient.resolveBaseURL()
+        if let runnerPool, runnerPool.baseURL == base { return runnerPool }
+        let client = RunnerPoolClient(identity: HostIdentityStore.loadOrCreate(), baseURL: base)
+        runnerPool = client
+        return client
+    }
+
     /// Bring the embedded Tailscale node up and bind the sync listener to it on the fixed
     /// tailnet port. The node may already be registered — the user can turn the Tailnet
     /// method on before remote access, which brings it up early — so `bringUpTailnetNode`
