@@ -68,6 +68,9 @@ public actor SyncClient {
         /// The outcome of this client's `createProject` (CLOUD_RUNTIME §4.3), keyed by its
         /// requestID — success (project id + name) or a human-readable failure.
         case projectCreated(WireProjectCreated)
+        /// The peer shared its runner-pool credential (ANTIMATTER_RUNNER item 4) — persist the
+        /// newest revision so this device manages the same pool.
+        case runnerPoolCredential(WireRunnerPoolCredential)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -308,6 +311,7 @@ public actor SyncClient {
             case .credentialNeeded(let need): emit?.yield(.credentialNeeded(need))
             case .credentialUpdate(let envelope): emit?.yield(.credentialUpdate(envelope))
             case .projectCreated(let outcome): emit?.yield(.projectCreated(outcome))
+            case .runnerPoolCredential(let credential): emit?.yield(.runnerPoolCredential(credential))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

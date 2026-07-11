@@ -217,9 +217,6 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var linuxVMComputerAllowed = false
     /// Name of the Linux VM the current session booted (for the `finished` callback).
     private var activeLinuxVMName: String?
-    /// Set when the user picks "Allow for this session" on a `linux_container` prompt, so further
-    /// container ops run without re-prompting.
-    private var linuxContainerSessionGranted = false
     /// The throwaway containers this session created via `linux_container`, keyed by logical name,
     /// so `list` can enumerate them and `exec` can re-ensure one that idle-stopped between calls.
     private var agentContainerSpecs: [String: ContainerSpec] = [:]
@@ -1207,13 +1204,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             nativeType: nil)
     }
 
-    /// Narrate a `mac_vm_control` / `linux_vm_control` power-state transition into the transcript, so a
-    /// suspend / shutdown / restart / kill shows up in chat the way the "Booting the … VM …" note does
-    /// for a cold start. Progress-style (trailing "…") and emitted just before the (possibly slow)
-    /// engine op runs; the tool reply still carries the settled-state message the agent reads. Callers
-    /// gate this on the VM actually being in a state the op will change, so a no-op isn't narrated.
-    private func announceVMTransition(_ text: String, icon: String) {
-        // `narratesTool` marks this as the pretty stand-in for the `*_vm_control` tool card, so the
+    /// Narrate a `mac_vm_control` / `linux_vm_control` / `linux_container` lifecycle transition into the
+    /// transcript, so a suspend / shutdown / restart / kill (VMs) or a create / stop / remove
+    /// (containers) shows up in chat the way the "Booting the … VM …" note does for a cold start.
+    /// Progress-style (trailing "…") and emitted just before the (possibly slow) engine op runs; the
+    /// tool reply still carries the settled-state message the agent reads. Callers gate this on the
+    /// resource actually being in a state the op will change, so a no-op isn't narrated.
+    private func announceLifecycleTransition(_ text: String, icon: String) {
+        // `narratesTool` marks this as the pretty stand-in for the lifecycle tool's card, so the
         // transcript drops that redundant card and shows only this line (TranscriptProjection).
         emit(.note(NoteEvent(text: text, icon: icon, narratesTool: true)), nativeType: nil)
     }
@@ -1719,7 +1717,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         case "stop":
             // Narrate an actual shutdown; stopping an already-down VM changes nothing.
             if await manager.isRunning(name: vmName) {
-                announceVMTransition("Shutting down the \(label) VM…", icon: "power")
+                announceLifecycleTransition("Shutting down the \(label) VM…", icon: "power")
             }
             await manager.stop(name: vmName)
             return .ok(
@@ -1730,7 +1728,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Narrate only when there's a live, un-paused VM to freeze (a suspended VM still reads as
             // running, so exclude the already-paused case).
             if await manager.isRunning(name: vmName), await !manager.isPaused(name: vmName) {
-                announceVMTransition("Suspending the \(label) VM…", icon: "pause.circle")
+                announceLifecycleTransition("Suspending the \(label) VM…", icon: "pause.circle")
             }
             let paused = await manager.suspend(name: vmName)
             return paused
@@ -1743,7 +1741,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         case "resume":
             // Narrate only when there's a suspended VM to thaw.
             if await manager.isPaused(name: vmName) {
-                announceVMTransition("Resuming the \(label) VM…", icon: "play.circle")
+                announceLifecycleTransition("Resuming the \(label) VM…", icon: "play.circle")
             }
             let resumed = await manager.resume(name: vmName)
             // An explicit thaw re-opens the guest's live screen — surface the monitor link, same as the
@@ -1758,14 +1756,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return .denied(
                     message: "No \(label) VM exists yet to restart — run a command to boot one first.")
             }
-            announceVMTransition("Restarting the \(label) VM…", icon: "arrow.clockwise")
+            announceLifecycleTransition("Restarting the \(label) VM…", icon: "arrow.clockwise")
             await manager.restart(name: vmName)
             return .ok(state: "running", message: "Restarted the \(label) VM.")
 
         case "kill", "remove":
             // Narrate only when there's a clone to delete.
             if await manager.exists(name: vmName) {
-                announceVMTransition("Killing the \(label) VM…", icon: "trash")
+                announceLifecycleTransition("Killing the \(label) VM…", icon: "trash")
             }
             let removed = await manager.remove(name: vmName)
             return .ok(
@@ -1781,10 +1779,12 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// Handle a `linux_container` call: the agent manages its own throwaway Linux containers. `list` is
-    /// a free query; `create`/`exec`/`stop`/`remove` are approval-gated (reuse the host_exec reason
-    /// gate). Containers run under a session-scoped `nucleic-scr-<short>-…` name; the idle timer stops
-    /// them and launch-time disk GC reaps their clones, so a forgotten container costs nothing durable.
+    /// Handle a `linux_container` call: the agent manages its own throwaway Linux containers. Every
+    /// operation is authorized by ownership rather than a host-style approval: names are resolved only
+    /// through this backend session's private `agentContainerSpecs` map, so the agent cannot address a
+    /// host resource, its enclosing sandbox, or another session's container. Containers run under a
+    /// session-scoped `nucleic-scr-<short>-…` name; the idle timer stops them and launch-time disk GC
+    /// reaps their clones, so a forgotten container costs nothing durable.
     private func handleLinuxContainerCall(
         _ call: MCPApprovalServer.ContainerToolCall, defaultImage: String, hostWorktree: String
     ) async -> MCPApprovalServer.ContainerToolReply {
@@ -1796,7 +1796,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
         let op = call.op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        // `list` is a read-only query — no approval.
+        // The map is the ownership boundary. Even a guessed physical name is rejected unless this
+        // session created it, which makes create/exec/stop/remove safe without host approval.
         if op == "list" {
             let names = agentContainerSpecs.keys.sorted()
             return .ok(
@@ -1809,50 +1810,6 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(
                 message: "Unknown op '\(call.op)'. Use create, exec, stop, remove, or list.")
         }
-        // Gate the mutating ops behind a reason + approval (like host_exec / mac_vm_exec).
-        guard HostExecPolicy.isAcceptableReason(call.reason) else {
-            return .denied(message: HostExecPolicy.missingReasonMessage())
-        }
-        if !autoApprove, !linuxContainerSessionGranted {
-            let title: String
-            switch op {
-            case "create": title = "Create Linux container" + (call.image.map { " (\($0))" } ?? "")
-            case "exec": title = "Run in Linux container: \(Self.oneLine(call.command ?? ""))"
-            case "stop": title = "Stop Linux container \(call.name ?? "")"
-            default: title = "Remove Linux container \(call.name ?? "")"
-            }
-            let request = ApprovalRequest(
-                id: .generate(),
-                sessionID: sid,
-                toolCallID: nil,
-                toolName: MCPApprovalServer.qualifiedLinuxContainerToolName,
-                input: .object([
-                    "op": .string(op),
-                    "name": .string(call.name ?? ""),
-                    "image": .string(call.image ?? ""),
-                    "command": .string(call.command ?? ""),
-                    "reason": .string(call.reason),
-                ]),
-                title: title,
-                risk: .hostExec,
-                createdAt: configuration.now())
-            emit(.approvalRequested(request), nativeType: "mcp/tools/call")
-            let resolved = await approvals.waitForDecision(request)
-            emit(.approvalResolved(resolved), nativeType: nil)
-            switch resolved.decision {
-            case .deny(let reason):
-                return .denied(message: reason ?? "The user denied the container op.")
-            case .cancelRun:
-                interruptRequested = true
-                handle?.sendSignal(SIGINT)
-                return .denied(message: "The user cancelled the run.")
-            case .allowAlways:
-                linuxContainerSessionGranted = true
-            case .allow:
-                break
-            }
-        }
-
         switch op {
         case "create":
             let logical = agentContainerName(for: sid, label: call.name)
@@ -1862,6 +1819,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                         + "it first.")
             }
             let image = call.image.flatMap { $0.isEmpty ? nil : $0 } ?? defaultImage
+            // Narrate the (possibly slow — an image pull can take a while) create so it reads in chat
+            // the way "Booting the … VM…" does for a cold VM start; the settled reply the agent reads
+            // still carries the container's name.
+            announceLifecycleTransition(
+                "Creating the Linux container from \(image)…", icon: "shippingbox")
             let spec = ContainerSpec(
                 name: logical,
                 image: image,
@@ -1894,6 +1856,17 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return .denied(message: "Provide a `command` to exec.")
             }
             do {
+                // Narrate a cold restart — an idle-stopped container has to be started again before
+                // the command runs — the way "Booting the … VM…" does for a VM exec. A warm reuse is
+                // instant and needs no note. Plain note (not `narratesTool`): unlike the lifecycle
+                // ops, an `exec` keeps its tool card (it shows the command + output), so this line
+                // sits alongside it rather than replacing it.
+                if await !manager.isRunning(name: logical) {
+                    emit(
+                        .note(NoteEvent(
+                            text: "Starting the Linux container \(logical)…", icon: "hourglass")),
+                        nativeType: nil)
+                }
                 _ = try await manager.ensureRunning(spec)  // restart it if it idle-stopped
                 defer { Task { await manager.finished(name: logical) } }
                 let handle = try await manager.exec(
@@ -1911,6 +1884,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             else {
                 return .denied(message: "Unknown container. Check `list` for the name.")
             }
+            announceLifecycleTransition("Stopping the Linux container \(logical)…", icon: "stop.circle")
             await manager.stopAgentContainer(name: logical)
             return .ok(
                 name: logical, names: agentContainerSpecs.keys.sorted(),
@@ -1922,6 +1896,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             else {
                 return .denied(message: "Unknown container. Check `list` for the name.")
             }
+            announceLifecycleTransition("Removing the Linux container \(logical)…", icon: "trash")
             let removed = await manager.removeAgentContainer(name: logical)
             agentContainerSpecs[logical] = nil
             return .ok(

@@ -91,6 +91,99 @@ import Crypto
         #expect(try roundTrip(request).kind.rawValue == "someFutureKind")
     }
 
+    // MARK: Mesh AFM queue vocabulary (item 6)
+
+    @Test func intelligenceRequestPriorityRoundTripsAndDefaultsNil() throws {
+        let request = WireIntelligenceRequest(
+            id: "r", kind: .sessionName, inputs: ["fix the login button"],
+            deadlineSeconds: 20, priority: .interactive)
+        #expect(try roundTrip(request).priority == .interactive)
+
+        // A request from a build that predates the field reads as no priority (⇒ background).
+        let legacy = Data(#"{"id":"r","kind":"classifyTurn","inputs":["done"]}"#.utf8)
+        let decoded = try JSONDecoder().decode(WireIntelligenceRequest.self, from: legacy)
+        #expect(decoded.priority == nil)
+    }
+
+    @Test func priorityRanksAndMobileRule() {
+        // Ordering: interactive > bashSummary > completion > background.
+        #expect(IntelligencePriority.interactive.rank > IntelligencePriority.bashSummary.rank)
+        #expect(IntelligencePriority.bashSummary.rank > IntelligencePriority.completion.rank)
+        #expect(IntelligencePriority.completion.rank > IntelligencePriority.background.rank)
+        // The two highest tiers need desktop-class tok/s — never an iPhone/iPad.
+        #expect(!IntelligencePriority.interactive.allowsMobileExecution)
+        #expect(!IntelligencePriority.bashSummary.allowsMobileExecution)
+        #expect(IntelligencePriority.completion.allowsMobileExecution)
+        #expect(IntelligencePriority.background.allowsMobileExecution)
+        // An unknown tier reads as background: lowest rank, mobile-allowed.
+        let future = IntelligencePriority(rawValue: "someFutureTier")
+        #expect(future.rank == IntelligencePriority.background.rank)
+        #expect(future.allowsMobileExecution)
+    }
+
+    @Test func clientCapabilitiesIntelligenceProfileRoundTrips() throws {
+        let caps = WireClientCapabilities(
+            mesh: 1, canProvideIntelligence: true,
+            intelligenceProfile: IntelligenceWorkerProfile(
+                deviceClass: .desktop, chip: "Apple M4 Pro"))
+        let back = try roundTrip(caps)
+        #expect(back.intelligenceProfile?.deviceClass == .desktop)
+        #expect(back.intelligenceProfile?.chip == "Apple M4 Pro")
+
+        // Omitted profile (an older client) decodes nil, not a throw.
+        let legacy = Data(#"{"mesh":1,"canProvideIntelligence":true}"#.utf8)
+        let decoded = try JSONDecoder().decode(WireClientCapabilities.self, from: legacy)
+        #expect(decoded.canProvideIntelligence)
+        #expect(decoded.intelligenceProfile == nil)
+    }
+
+    @Test func appleSiliconHierarchy() {
+        func rank(_ brand: String) -> Int { AppleSiliconChip.rank(brand: brand) }
+        // Every M outranks every A (LLM decoding is bandwidth-bound; M-class memory wins).
+        #expect(rank("Apple M1") > rank("Apple A18 Pro"))
+        // Within the M series the tier dominates: an M1 Ultra's bandwidth beats an M4 base's.
+        #expect(rank("Apple M1 Ultra") > rank("Apple M4 Pro"))
+        #expect(rank("Apple M4 Max") > rank("Apple M4 Pro"))
+        #expect(rank("Apple M4 Pro") > rank("Apple M4"))
+        // Generation breaks ties within a tier.
+        #expect(rank("Apple M4 Pro") > rank("Apple M1 Pro"))
+        #expect(rank("Apple M4") > rank("Apple M1"))
+        // A-series ranks by generation; "Pro" nudges up. "Apple"/"Max" must not parse as A/M.
+        #expect(rank("Apple A18 Pro") > rank("Apple A18"))
+        #expect(rank("Apple A18") > rank("Apple A15 Bionic"))
+        // Intel/unknown/empty rank 0 — only ever chosen when nothing better is connected.
+        #expect(rank("Intel(R) Core(TM) i9") == 0)
+        #expect(rank("") == 0)
+    }
+
+    @Test func delegateTemplatesCoverEveryKnownKindAndRejectUnknown() {
+        let known: [IntelligenceRequestKind] = [
+            .classifyTurn, .sessionName, .summarizeSession, .summarizeTodos, .summarizeTodo,
+            .triageTodos, .summarizeBashCommand, .mergeBashSummaries, .summarizeToolFamily,
+            .updateTrunkSummary, .auditHostExecReason,
+        ]
+        for kind in known {
+            let request = WireIntelligenceRequest(id: "r", kind: kind, inputs: ["a", "b"])
+            #expect(IntelligenceDelegate.job(for: request) != nil, "no template for \(kind.rawValue)")
+        }
+        let future = WireIntelligenceRequest(
+            id: "r", kind: IntelligenceRequestKind(rawValue: "someFutureKind"), inputs: [])
+        #expect(IntelligenceDelegate.job(for: future) == nil)
+    }
+
+    @Test func sessionNameTemplateRoutesOnContext() throws {
+        // Without a digest: the few-shot first-message template; with one: the rename template
+        // grounded in what the agent actually did.
+        let fresh = WireIntelligenceRequest(id: "r", kind: .sessionName, inputs: ["fix login"])
+        let renamed = WireIntelligenceRequest(
+            id: "r", kind: .sessionName, inputs: ["continue"], context: "edited auth.swift")
+        let freshJob = try #require(IntelligenceDelegate.job(for: fresh))
+        let renameJob = try #require(IntelligenceDelegate.job(for: renamed))
+        #expect(freshJob.prompt.contains("fix login"))
+        #expect(renameJob.prompt.contains("edited auth.swift"))
+        #expect(freshJob.instructions != renameJob.instructions)
+    }
+
     @Test func credentialVerbsRoundTripThroughEnvelope() throws {
         let need = WireCredentialNeed(
             kinds: [.claudeOAuth, .githubToken], sealingPublicKey: Data(repeating: 7, count: 32))
@@ -153,6 +246,20 @@ import Crypto
         #expect(request.requestID == nil)
     }
 
+    @Test func runnerPoolCredentialRoundTripsThroughEnvelope() throws {
+        let credential = WireRunnerPoolCredential(
+            poolID: String(repeating: "f", count: 64), secret: "s3cret",
+            url: "https://runner.dev.example", updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        #expect(try roundTrip(HostMsg.runnerPoolCredential(credential)) == .runnerPoolCredential(credential))
+
+        // URL omitted (the production control plane) must decode, not throw.
+        let minimal = Data(
+            #"{"poolId":"abc","secret":"s","updatedAt":700000000}"#.utf8)
+        let decoded = try JSONDecoder().decode(WireRunnerPoolCredential.self, from: minimal)
+        #expect(decoded.url == nil)
+        #expect(decoded.poolID == "abc")
+    }
+
     @Test func projectCreatedRoundTripsThroughEnvelope() throws {
         let success = WireProjectCreated(
             requestID: "req-1", projectID: ProjectID(rawValue: UUID().uuidString), name: "Proj")
@@ -172,6 +279,23 @@ import Crypto
         let legacy = Data(#"{"records":[]}"#.utf8)
         let manifest = try JSONDecoder().decode(CredentialManifest.self, from: legacy)
         #expect(manifest.leases.isEmpty)
+        // …and predates the device sealing key → nil, not a throw (item 5).
+        #expect(manifest.sealingPublicKey == nil)
+    }
+
+    @Test func manifestCarriesDeviceSealingKey() throws {
+        // The device's sealing key rides the manifest so a runner can mirror a rotation back
+        // (`credentialUpdate`). Round-trips through the envelope.
+        let manifest = CredentialManifest(
+            records: [CredentialRecordDescriptor(
+                kind: .claudeOAuth, updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                provenanceDeviceID: "dev-a")],
+            sealingPublicKey: Data(repeating: 9, count: 32))
+        let back = try roundTrip(ClientMsg.credentialManifest(manifest))
+        #expect(back == .credentialManifest(manifest))
+        if case .credentialManifest(let m) = back {
+            #expect(m.sealingPublicKey == Data(repeating: 9, count: 32))
+        }
     }
 
     // MARK: Sealed boxes

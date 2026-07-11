@@ -63,6 +63,10 @@ public actor MacVMEngine {
     let storageRoot: URL
     /// Live VMs keyed by logical name. Empty at launch (nothing survives the app process).
     var live: [String: LiveVM] = [:]
+    /// Frozen screen (base64 JPEG) grabbed the instant each VM was suspended, keyed by name. A paused
+    /// guest's CPU is stopped, so a fresh capture would hang — the live monitor serves this still under
+    /// its "Paused" overlay instead. Cleared when the VM resumes or stops.
+    private var pauseFrames: [String: String] = [:]
     /// In-flight boots keyed by name, so concurrent `ensureRunning` for the SAME name join the one
     /// boot instead of racing into a second `VZVirtualMachine` on the same writable disk. Also counted
     /// toward the concurrency ceiling so a burst of distinct-name boots can't overshoot it.
@@ -376,6 +380,7 @@ public actor MacVMEngine {
     private func handleGuestStopped(_ name: String) {
         guard let entry = live[name] else { return }
         live[name] = nil
+        pauseFrames[name] = nil
         syncBackgroundActivity()
         signalSlotFreed()
         if entry.computerUse { Task { await surfaceHost?.detach(name: name) } }
@@ -507,6 +512,7 @@ public actor MacVMEngine {
         await entry.instance.stop()
         #endif
         live[name] = nil
+        pauseFrames[name] = nil
         syncBackgroundActivity()
         signalSlotFreed()  // a slot just freed — wake a boot parked on the admission queue
     }
@@ -545,6 +551,13 @@ public actor MacVMEngine {
     public func suspend(name: String) async -> Bool {
         #if arch(arm64)
         guard let entry = live[name] else { return false }
+        // Grab the guest's current screen *before* freezing it: once paused its CPU is stopped, so a
+        // live capture would hang — the monitor needs this still to show under the "Paused" overlay.
+        // Best-effort; a miss just leaves the monitor on its last good frame. Skip if already paused
+        // (keep the frame we froze on the way in the first time).
+        if !entry.paused, let frame = await captureScreen(name: name) {
+            pauseFrames[name] = frame
+        }
         let ok = await entry.instance.pause()
         if ok { live[name]?.paused = true }
         return ok
@@ -560,7 +573,10 @@ public actor MacVMEngine {
         #if arch(arm64)
         guard let entry = live[name] else { return false }
         let ok = await entry.instance.resume()
-        if ok { live[name]?.paused = false }
+        if ok {
+            live[name]?.paused = false
+            pauseFrames[name] = nil  // guest is live again; drop the frozen still
+        }
         return ok
         #else
         return false
@@ -609,7 +625,7 @@ public actor MacVMEngine {
     /// each guest's OS so the Control panel's Virtual Machines section can label it macOS vs. Linux.
     public func runningVMs() async -> [MacVMEntry] {
         live.map { name, vm in
-            MacVMEntry(name: name, ipAddress: vm.ipAddress, os: vm.os)
+            MacVMEntry(name: name, ipAddress: vm.ipAddress, os: vm.os, paused: vm.paused)
         }
     }
 
@@ -730,7 +746,10 @@ public actor MacVMEngine {
     /// image provisioned for screen capture (Screen Recording TCC + auto-login); an unprovisioned guest
     /// yields `nil` and the panel shows a "no signal" placeholder.
     public func captureScreen(name: String) async -> String? {
-        guard live[name] != nil else { return nil }
+        guard let entry = live[name] else { return nil }
+        // A suspended guest's CPU is frozen, so a live capture would hang: serve the still grabbed the
+        // moment it was paused — what the monitor shows under its "Paused" overlay.
+        if entry.paused { return pauseFrames[name] }
         return try? await performComputerAction(
             name: name, action: "screenshot", x: nil, y: nil, text: nil,
             scrollDirection: nil, scrollAmount: nil, durationMs: nil

@@ -28,17 +28,20 @@ final class AFMRequestQueueTests: XCTestCase {
         async let b: Void = queue.run(priority: .interactive) { await order.append("interactive") }
         async let c: Void = queue.run(priority: .completion) { await order.append("completion") }
         async let d: Void = queue.run(priority: .bashSummary) { await order.append("bashSummary") }
+        async let e: Void = queue.run(priority: .turnClassification) { await order.append("turnClassification") }
 
         // Give them a beat to actually suspend in the queue before we release.
         try? await Task.sleep(for: .milliseconds(50))
         await gate.open()
 
-        _ = await (a, b, c, d)
+        _ = await (a, b, c, d, e)
         await blocker.value
 
-        // Bash summaries sit just below a live chat name and above session wrap-up.
+        // A live chat name (interactive) leads, then turn classification — it gates the
+        // sidebar's Done/Awaiting state and whether an autoship turn ships, so it outranks
+        // the Bash-summary folds — then those, then the session summary, then backlog work.
         let seen = await order.values
-        XCTAssertEqual(seen, ["interactive", "bashSummary", "completion", "background"])
+        XCTAssertEqual(seen, ["interactive", "turnClassification", "bashSummary", "completion", "background"])
     }
 
     /// `maxConcurrent` is honored: with a cap of 1 the queue never runs two operations at
@@ -318,6 +321,54 @@ final class AFMRequestQueueTests: XCTestCase {
         // The most recent run is first; the oldest 10 have been dropped.
         XCTAssertEqual(snap.history.first?.label, "req-59")
         XCTAssertEqual(snap.history.last?.label, "req-10")
+    }
+
+    /// An operation that finishes within the deadline returns its own result — the timeout
+    /// wrapper is transparent on the fast path.
+    func testTimeoutReturnsResultWhenOperationFinishesInTime() async {
+        let value = await withTimeout(5) { () -> String? in "quick" }
+        XCTAssertEqual(value, "quick")
+    }
+
+    /// An operation that never returns is abandoned at the deadline: `withTimeout` yields nil
+    /// instead of hanging, so the caller can fall back to its heuristic. Guarded by an outer
+    /// task timeout so a regression (awaiting the hung operation) fails fast instead of hanging
+    /// the whole suite.
+    func testTimeoutAbandonsAnOperationThatNeverReturns() async {
+        let gate = Gate()  // never opened — the operation suspends forever
+        let value = await withTimeout(0.05) { () -> String? in
+            await gate.wait()
+            return "never"
+        }
+        XCTAssertNil(value, "a hung operation must time out to nil, not block")
+    }
+
+    /// The point of the timeout: a request whose operation never returns must not hold the
+    /// queue's single slot forever. Bounded by ``withTimeout``, the wedged request frees its
+    /// slot at the deadline, so a request queued behind it still runs — the queue can't wedge.
+    func testTimeoutFreesTheSlotForLaterRequests() async {
+        let queue = AFMRequestQueue(maxConcurrent: 1)
+        let stuck = Gate()  // never opens
+
+        // A wedged request holds the only slot, but its operation is bounded.
+        let wedged = Task {
+            await queue.run(priority: .turnClassification) {
+                await withTimeout(0.05) { () -> String? in
+                    await stuck.wait()
+                    return "never"
+                }
+            }
+        }
+        // Queue a follower behind it; it can only run once the wedged request frees the slot.
+        let ran = Recorder()
+        let follower = Task {
+            await queue.run(priority: .background) { await ran.append("follower") }
+        }
+
+        _ = await wedged.value
+        await follower.value
+        let seen = await ran.values
+        XCTAssertEqual(seen, ["follower"], "a timed-out request must release its slot so the queue keeps moving")
     }
 }
 

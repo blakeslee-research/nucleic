@@ -99,7 +99,7 @@ public actor RelayAccess {
         let staticKeyB64 = RelayEnrollment.staticKeyEncoding(identity.staticPublicKey)
         let challenge = try await postJSON(
             "/v1/relay/enroll/challenge", body: ["staticKey": staticKeyB64],
-            or: Error.enrollFailed("challenge request"))
+            label: "challenge request")
         guard let challengeID = challenge["challengeId"] as? String,
               let ephB64 = challenge["ephemeralPublicKey"] as? String,
               let ephemeralPublicKey = Data(base64URLNoPad: ephB64)
@@ -111,7 +111,7 @@ public actor RelayAccess {
         let enrolled = try await postJSON(
             "/v1/relay/enroll",
             body: ["challengeId": challengeID, "proof": proof.base64URLNoPadEncoded],
-            or: Error.enrollFailed("proof rejected"))
+            label: "proof rejected")
         guard let hostID = enrolled["hostId"] as? String,
               let secret = enrolled["hostSecret"] as? String,
               let roomID = enrolled["roomId"] as? String, roomID == identity.hostID
@@ -144,18 +144,36 @@ public actor RelayAccess {
             roomID: roomID, token: token, url: urlOverride, exp: json["exp"] as? Double)
     }
 
+    /// POST `body` as JSON and decode the JSON reply. On failure the thrown `enrollFailed`
+    /// carries the *specific* cause — transport error (the URLSession/libcurl leg, which is the
+    /// weak point in a fully-static musl build), a non-200 status (relay reachable but rejecting),
+    /// or a malformed body — prefixed by `label` so a Settings status row / the runner's boot log
+    /// says which step and why, not just an opaque "challenge request".
     private func postJSON(
-        _ path: String, body: [String: String], or error: Error
+        _ path: String, body: [String: String], label: String
     ) async throws -> [String: Any] {
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
         request.httpMethod = "POST"
         request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, response) = try? await session.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { throw error }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw Error.enrollFailed("\(label): transport error: \(error)")
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw Error.enrollFailed("\(label): non-HTTP response")
+        }
+        guard http.statusCode == 200 else {
+            let snippet = String(data: data, encoding: .utf8)?.prefix(200) ?? ""
+            throw Error.enrollFailed("\(label): HTTP \(http.statusCode) \(snippet)")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw Error.enrollFailed("\(label): malformed response body")
+        }
         return json
     }
 }

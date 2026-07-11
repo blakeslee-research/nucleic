@@ -697,4 +697,60 @@ import Testing
             Issue.record("expected the orphan narration note to stay standalone"); return
         }
     }
+
+    private func containerEvent(_ seq: UInt64, _ id: String, _ op: String) -> AgentEvent {
+        makeEvent(seq: seq, kind: .toolCallCompleted(
+            ToolCall(
+                toolCallID: id,
+                name: MCPApprovalServer.qualifiedLinuxContainerToolName,
+                input: ["op": .string(op)])))
+    }
+
+    /// A `linux_container` lifecycle op the backend narrates ("Creating the Linux container…") drops
+    /// its generic tool card in favor of that pretty inline line, just like a `*_vm_control` op.
+    @Test func narratedContainerLifecycleCardDropsInFavorOfItsNote() {
+        let (items, _) = TranscriptProjection.items([
+            containerEvent(0, "c1", "create"),
+            narrationNote(1, "Creating the Linux container…"),
+        ], worktreeRoot: nil)
+        #expect(items.count == 1)
+        guard case .event(let event) = items[0], case .note(let note) = event.kind,
+              note.narratesTool, note.text == "Creating the Linux container…" else {
+            Issue.record("expected only the container narration note to remain"); return
+        }
+    }
+
+    /// A `linux_container exec` carries no narration note (it shows the command + output), so its card
+    /// survives even though `linux_container` is a narrated tool — the suppression is note-driven.
+    @Test func unnarratedContainerExecCardIsKept() {
+        let (items, _) = TranscriptProjection.items([
+            containerEvent(0, "c1", "exec"),
+        ], worktreeRoot: nil)
+        #expect(items.count == 1)
+        guard case .tool(_, let call, _, _, _) = items[0],
+              call.name == MCPApprovalServer.qualifiedLinuxContainerToolName else {
+            Issue.record("expected the un-narrated container exec card to remain"); return
+        }
+    }
+
+    /// An `exec` cold-start emits a *plain* progress note ("Starting the Linux container…", not
+    /// `narratesTool`), so — unlike the lifecycle ops — the exec card is kept and the note sits
+    /// alongside it, the way a VM exec's "Booting the … VM…" line does.
+    @Test func containerExecColdStartNoteKeepsItsExecCard() {
+        let coldStart = makeEvent(seq: 1, kind: .note(
+            NoteEvent(text: "Starting the Linux container box…", icon: "hourglass")))
+        let (items, _) = TranscriptProjection.items([
+            containerEvent(0, "c1", "exec"),
+            coldStart,
+        ], worktreeRoot: nil)
+        #expect(items.count == 2)
+        guard case .tool(_, let call, _, _, _) = items[0],
+              call.name == MCPApprovalServer.qualifiedLinuxContainerToolName else {
+            Issue.record("expected the exec card to survive the plain cold-start note"); return
+        }
+        guard case .event(let event) = items[1], case .note(let note) = event.kind,
+              !note.narratesTool, note.text == "Starting the Linux container box…" else {
+            Issue.record("expected the plain cold-start note to stay standalone"); return
+        }
+    }
 }

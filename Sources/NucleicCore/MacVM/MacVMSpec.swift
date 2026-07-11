@@ -296,6 +296,18 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     /// the mere absence of the key.
     public var provisioningRecipe: Int?
 
+    /// Absolute host paths of the user "Included apps" (`.app` bundles) that were staged into THIS
+    /// base's `/Applications`. Recorded so that when a from-scratch rebuild **replaces** this base
+    /// (`buildBaseImage` reinstalls macOS into a new bundle), the apps the user had installed here are
+    /// carried forward into the new base automatically — even ones since dropped from the live
+    /// "Included apps" list (e.g. a source bundle moved so ``MacVMSettings/bundledAppPaths`` filtered it
+    /// out). Empty on a base built before this tracking existed. Best-effort at re-install time: a
+    /// carried path whose source no longer exists on the host is simply skipped.
+    public var installedAppPaths: [String]
+    /// Ids of the "Common packages" (``MacVMPackage``) installed into THIS base, recorded for the same
+    /// carry-forward-on-rebuild reason as ``installedAppPaths``.
+    public var installedPackageIDs: [String]
+
     /// Computer use (screenshot + click/type/scroll) works host-side on ANY installed base — no
     /// provisioning, no SIP. So "computer-use-ready" is simply "installed".
     public var computerUseReady: Bool { installed }
@@ -304,7 +316,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         installed: Bool = false, accountProvisioned: Bool = false, provisioned: Bool = false,
         agentInstalled: Bool = false, sipDisabled: Bool = false, axAgentReady: Bool = false,
         osVersion: String? = nil, buildVersion: String? = nil, os: GuestOS = .macOS,
-        provisioningRecipe: Int? = nil
+        provisioningRecipe: Int? = nil, installedAppPaths: [String] = [],
+        installedPackageIDs: [String] = []
     ) {
         self.installed = installed
         self.accountProvisioned = accountProvisioned
@@ -316,6 +329,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         self.buildVersion = buildVersion
         self.os = os
         self.provisioningRecipe = provisioningRecipe
+        self.installedAppPaths = installedAppPaths
+        self.installedPackageIDs = installedPackageIDs
     }
 
     /// Parse from a decoded `bundle.json` dictionary, defaulting any keys an older base predates.
@@ -331,7 +346,9 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             osVersion: json["osVersion"] as? String,
             buildVersion: json["buildVersion"] as? String,
             os: (json["os"] as? String).flatMap(GuestOS.init(rawValue:)) ?? .macOS,
-            provisioningRecipe: json["provisioningRecipe"] as? Int)
+            provisioningRecipe: json["provisioningRecipe"] as? Int,
+            installedAppPaths: json["installedAppPaths"] as? [String] ?? [],
+            installedPackageIDs: json["installedPackageIDs"] as? [String] ?? [])
     }
 
     /// Serialize back to the `bundle.json` dictionary shape (JSON-safe values only).
@@ -345,6 +362,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         if let osVersion { d["osVersion"] = osVersion }
         if let buildVersion { d["buildVersion"] = buildVersion }
         if let provisioningRecipe { d["provisioningRecipe"] = provisioningRecipe }
+        if !installedAppPaths.isEmpty { d["installedAppPaths"] = installedAppPaths }
+        if !installedPackageIDs.isEmpty { d["installedPackageIDs"] = installedPackageIDs }
         return d
     }
 

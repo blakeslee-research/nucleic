@@ -25,12 +25,16 @@ public actor RunnerPoolClient {
     public static let defaultBaseURL = URL(string: "https://runner.nucleic.blakeslee.xyz")!
 
     /// Resolve the control-plane base URL: the dev/self-host override (Settings field, stored
-    /// under `RunnerSettings.controlURLKey`) or production.
+    /// under `RunnerSettings.controlURLKey`), then the URL a mesh-shared credential carries
+    /// (the pool lives where its owner enrolled it — item 4), then production.
     public static func resolveBaseURL() -> URL {
-        guard let override = RunnerSettings.controlURL, let url = URL(string: override) else {
-            return defaultBaseURL
+        if let override = RunnerSettings.controlURL, let url = URL(string: override) {
+            return url
         }
-        return url
+        if let shared = RunnerPoolCredentialStore.load()?.url, let url = URL(string: shared) {
+            return url
+        }
+        return defaultBaseURL
     }
 
     public let baseURL: URL
@@ -60,8 +64,12 @@ public actor RunnerPoolClient {
         }
     }
 
-    /// This device's pool — the same string as its `DeviceIdentity.hostID`.
-    public nonisolated var poolID: String { identity.hostID }
+    /// The pool this client manages: the stored credential's pool when one exists — possibly a
+    /// credential another mesh device enrolled and shared (item 4) — else this device's own
+    /// (`DeviceIdentity.hostID`, what a fresh enrollment would create).
+    public var poolID: String {
+        credential?.poolID ?? identity.hostID
+    }
 
     // MARK: - Pool management (the Settings surface)
 
@@ -162,17 +170,30 @@ public actor RunnerPoolClient {
               let secret = enrolled["poolSecret"] as? String
         else { throw Error.enrollFailed("malformed enrollment response") }
 
-        let fresh = RunnerPoolCredential(poolID: poolID, secret: secret)
+        let fresh = RunnerPoolCredential(
+            poolID: poolID, secret: secret,
+            url: baseURL == Self.defaultBaseURL ? nil : baseURL.absoluteString,
+            updatedAt: Date())
         RunnerPoolCredentialStore.save(fresh)
         credential = fresh
         lastEnrollAttempt = nil
         return fresh
     }
 
+    /// Adopt a credential shared over the mesh (item 4) — already merged (newest `updatedAt`
+    /// wins) and persisted by the app; this just swaps the in-memory copy so in-flight clients
+    /// use it without a rebuild.
+    public func adopt(_ credential: RunnerPoolCredential) {
+        self.credential = credential
+    }
+
     // MARK: - Plumbing
 
     /// One authenticated round-trip, with the single 401-re-enroll retry every authed verb
-    /// shares (a lapsed/rotated credential is recoverable by possession alone).
+    /// shares. Re-enrollment is only attempted for this device's OWN pool — possession of the
+    /// static key recovers that one. A 401 on a *shared* credential (another device's pool,
+    /// item 4) means it was rotated elsewhere; re-enrolling here would silently create THIS
+    /// device's pool and point the UI at the wrong one, so surface it instead.
     private func authed(
         _ method: String, _ path: String, body: [String: Any]? = nil
     ) async throws -> [String: Any] {
@@ -180,6 +201,10 @@ public actor RunnerPoolClient {
         do {
             return try await perform(method, path, body: body, bearer: credential.bearer)
         } catch Error.requestFailed(let why) where why.contains("status 401") {
+            guard credential.poolID == identity.hostID else {
+                throw Error.requestFailed(
+                    "the shared pool credential was rotated — re-share it from the Mac that owns the pool")
+            }
             self.credential = nil
             let fresh = try await enroll()
             return try await perform(method, path, body: body, bearer: fresh.bearer)
@@ -260,16 +285,45 @@ public struct RunnerPoolStatus: Decodable, Sendable, Equatable {
 
 /// The pool credential (`poolId` + secret) minted by PoP enrollment, presented as
 /// `Bearer <poolId>.<poolSecret>` to every /v1/pool/* route. Separate Keychain account from
-/// the relay-room credential — different service, different lifecycle.
-struct RunnerPoolCredential: Sendable {
-    let poolID: String
-    let secret: String
+/// the relay-room credential — different service, different lifecycle. `updatedAt` is the
+/// mesh-merge key (item 4): a shared revision replaces this one only when newer.
+public struct RunnerPoolCredential: Sendable, Codable {
+    public let poolID: String
+    public let secret: String
+    /// Control-plane base URL override (dev/self-host); nil ⇒ production.
+    public let url: String?
+    public let updatedAt: Date
+
+    public init(poolID: String, secret: String, url: String? = nil, updatedAt: Date) {
+        self.poolID = poolID
+        self.secret = secret
+        self.url = url
+        self.updatedAt = updatedAt
+    }
 
     var bearer: String { "\(poolID).\(secret)" }
 }
 
-enum RunnerPoolCredentialStore {
+public enum RunnerPoolCredentialStore {
     private static let account = "com.nucleic.host.runner-pool-credential"
+
+    /// Serialized record. Earlier builds stored the bare `poolId.secret` bearer string —
+    /// tolerated on load (updatedAt ⇒ distantPast, so any shared revision supersedes it).
+    private static func decode(_ data: Data) -> RunnerPoolCredential? {
+        if let credential = try? JSONDecoder().decode(RunnerPoolCredential.self, from: data) {
+            return credential
+        }
+        guard let joined = String(data: data, encoding: .utf8),
+              let dot = joined.firstIndex(of: "."), !joined.contains("{")
+        else { return nil }
+        return RunnerPoolCredential(
+            poolID: String(joined[..<dot]), secret: String(joined[joined.index(after: dot)...]),
+            updatedAt: .distantPast)
+    }
+
+    private static func encode(_ credential: RunnerPoolCredential) -> Data {
+        (try? JSONEncoder().encode(credential)) ?? Data()
+    }
 
     #if canImport(Security)
     private static var identity: [String: Any] {
@@ -279,33 +333,25 @@ enum RunnerPoolCredentialStore {
         ]
     }
 
-    static func load() -> RunnerPoolCredential? {
-        guard let data = KeychainOwnedAccess.copyData(identity),
-              let joined = String(data: data, encoding: .utf8),
-              let dot = joined.firstIndex(of: ".")
-        else { return nil }
-        return RunnerPoolCredential(
-            poolID: String(joined[..<dot]), secret: String(joined[joined.index(after: dot)...]))
+    public static func load() -> RunnerPoolCredential? {
+        guard let data = KeychainOwnedAccess.copyData(identity) else { return nil }
+        return decode(data)
     }
 
-    static func save(_ credential: RunnerPoolCredential) {
+    public static func save(_ credential: RunnerPoolCredential) {
         var base = identity
-        base[kSecValueData as String] = Data(credential.bearer.utf8)
+        base[kSecValueData as String] = encode(credential)
         KeychainOwnedAccess.set(base)
     }
     #else
     // Linux: the 0600-file secret store (CLOUD_RUNTIME §3.1's Keychain seam).
-    static func load() -> RunnerPoolCredential? {
-        guard let data = LinuxSecretStore.read(account: account),
-              let joined = String(data: data, encoding: .utf8),
-              let dot = joined.firstIndex(of: ".")
-        else { return nil }
-        return RunnerPoolCredential(
-            poolID: String(joined[..<dot]), secret: String(joined[joined.index(after: dot)...]))
+    public static func load() -> RunnerPoolCredential? {
+        guard let data = LinuxSecretStore.read(account: account) else { return nil }
+        return decode(data)
     }
 
-    static func save(_ credential: RunnerPoolCredential) {
-        LinuxSecretStore.write(account: account, data: Data(credential.bearer.utf8))
+    public static func save(_ credential: RunnerPoolCredential) {
+        LinuxSecretStore.write(account: account, data: encode(credential))
     }
     #endif
 }

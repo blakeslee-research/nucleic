@@ -86,7 +86,7 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     }
 }
 
-/// "Ultra-glassy" mode (Settings → Appearance). Off by default. When on, the detail pane
+/// Full Glass mode (Settings → Appearance). Off by default. When on, the detail pane
 /// stops being a flat slab and picks up the same glass the sidebar wears, so the two columns
 /// share one continuous material instead of a material meeting a painted wall.
 enum UltraGlass {
@@ -118,7 +118,7 @@ struct WindowGlassBackground: NSViewRepresentable {
 }
 
 /// The fill behind the detail pane and behind the regions stacked inside it. Normally a flat
-/// `AppTheme.background` everywhere. In Ultra-glassy mode the pane's outermost layer becomes
+/// `AppTheme.background` everywhere. In Full Glass mode the pane's outermost layer becomes
 /// `WindowGlassBackground` under a near-opaque wash of that same theme color, and every inner layer
 /// drops to `.clear` so the single sheet of glass reads through all of them. The inner layers can't
 /// each paint their own wash: alpha compounds, and two or three stacked washes converge back on the

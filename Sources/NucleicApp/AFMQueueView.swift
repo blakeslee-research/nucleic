@@ -413,6 +413,8 @@ private struct AFMRequestRow: View {
         switch request.priority {
         case .interactive:
             "User-facing work you're waiting on right now — it preempts queued background work."
+        case .turnClassification:
+            "Deciding whether a finished turn is done or awaiting you — gates the sidebar's Done/Awaiting state and whether an autoship turn ships, so it runs ahead of command summaries."
         case .bashSummary:
             "Summarizing command output for a running turn — runs ahead of background backlog work."
         case .completion:
@@ -464,6 +466,7 @@ private struct PriorityBadge: View {
     private var tint: Color {
         switch priority {
         case .interactive: palette.accent
+        case .turnClassification: palette.success
         case .bashSummary: palette.active
         case .completion: palette.success
         case .background: .secondary

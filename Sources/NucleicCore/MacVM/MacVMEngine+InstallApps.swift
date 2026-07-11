@@ -27,6 +27,48 @@ extension MacVMEngine {
         }
     }
 
+    /// Concatenate `a` then `b`, dropping exact-string duplicates while preserving first-seen order.
+    /// Used to union a live Settings selection (apps/packages) with the set carried forward from a base
+    /// being replaced, so the settings order wins and a value present in both appears once.
+    static func orderedUnion(_ a: [String], _ b: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for value in a + b where seen.insert(value).inserted { out.append(value) }
+        return out
+    }
+
+    /// Keep the first path for each distinct `.app` **leaf name** (e.g. `Foo.app`), dropping later
+    /// paths that would land on the same `/Applications/<leaf>`. Both the base staging (build time) and
+    /// the streaming injector key the destination on the leaf, so two source paths sharing a leaf would
+    /// otherwise collide; de-duping here keeps the first (Settings-order) one.
+    static func dedupedByLeaf(_ paths: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for path in paths where seen.insert(URL(fileURLWithPath: path).lastPathComponent).inserted {
+            out.append(path)
+        }
+        return out
+    }
+
+    /// Fold app host paths just injected into `bundle` at runtime (``installAppsIntoBase``) into its
+    /// recorded ``MacVMBaseStatus/installedAppPaths``, so a later from-scratch rebuild that replaces
+    /// this base carries them forward. Union preserves the existing order; new paths append.
+    func recordBaseInstalledApps(_ bundle: MacVMBundle, appPaths: [String]) {
+        guard !appPaths.isEmpty else { return }
+        var status = readBaseStatus(bundle)
+        status.installedAppPaths = Self.orderedUnion(status.installedAppPaths, appPaths)
+        writeBaseStatus(bundle, status)
+    }
+
+    /// The package-injection twin of ``recordBaseInstalledApps(_:appPaths:)`` — folds package ids just
+    /// installed into `bundle` (``installPackagesIntoBase``) into ``MacVMBaseStatus/installedPackageIDs``.
+    func recordBaseInstalledPackages(_ bundle: MacVMBundle, packageIDs: [String]) {
+        guard !packageIDs.isEmpty else { return }
+        var status = readBaseStatus(bundle)
+        status.installedPackageIDs = Self.orderedUnion(status.installedPackageIDs, packageIDs)
+        writeBaseStatus(bundle, status)
+    }
+
     /// Copy each `.app` in `appPaths` into the named **running** guest's `/Applications`, replacing any
     /// existing copy and stripping quarantine. Returns the bundle names that landed. Throws
     /// ``MacVMError/notRunning(_:)`` if the VM isn't live, or ``MacVMError/appInstallFailed(_:)`` on a
@@ -116,6 +158,9 @@ extension MacVMEngine {
                         + "powered off — try again.")
             }
             await shutdownBaseGuest(instance)  // clean power-off so the disk quiesces before re-cloning
+            // Remember these apps live in the base now, so a later rebuild that replaces it carries
+            // them forward even if they're no longer in the "Included apps" list.
+            recordBaseInstalledApps(base, appPaths: apps)
             return installed
         } catch {
             await instance.stop()  // force power-off on any failure; the base disk is unchanged on error

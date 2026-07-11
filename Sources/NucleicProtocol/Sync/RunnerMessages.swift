@@ -47,19 +47,27 @@ public struct WireIntelligenceRequest: Sendable, Codable, Equatable {
     public let context: String?
     /// How long the host will wait before falling back to heuristics. Advisory.
     public let deadlineSeconds: Double?
+    /// How urgent this job is (`IntelligencePriority`) — drives the mesh queue's ordering and
+    /// its device-class placement gate (the two highest tiers never run on an iPhone/iPad), and
+    /// the executor's slot on its local AFM queue. Omitted ⇒ background.
+    public let priority: IntelligencePriority?
 
     public init(
         id: String, kind: IntelligenceRequestKind, inputs: [String],
-        context: String? = nil, deadlineSeconds: Double? = nil
+        context: String? = nil, deadlineSeconds: Double? = nil,
+        priority: IntelligencePriority? = nil
     ) {
         self.id = id
         self.kind = kind
         self.inputs = inputs
         self.context = context
         self.deadlineSeconds = deadlineSeconds
+        self.priority = priority
     }
 
-    private enum CodingKeys: String, CodingKey { case id, kind, inputs, context, deadlineSeconds }
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, inputs, context, deadlineSeconds, priority
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decode(String.self, forKey: .id)
@@ -67,6 +75,7 @@ public struct WireIntelligenceRequest: Sendable, Codable, Equatable {
         self.inputs = try c.decodeIfPresent([String].self, forKey: .inputs) ?? []
         self.context = try c.decodeIfPresent(String.self, forKey: .context)
         self.deadlineSeconds = try c.decodeIfPresent(Double.self, forKey: .deadlineSeconds)
+        self.priority = try c.decodeIfPresent(IntelligencePriority.self, forKey: .priority)
     }
 }
 
@@ -162,6 +171,39 @@ public struct WireProjectCreated: Sendable, Codable, Equatable {
     }
 }
 
+// MARK: - Pool credential on the mesh (docs/ANTIMATTER_RUNNER.md §8, §0.2 item 4)
+
+/// The owner's runner-pool credential riding the mesh: pushed post-hello to control-scope
+/// peers (`HostMsg.runnerPoolCredential`) the way relay memberships are, so every trusted
+/// device manages the SAME pool — rather than PoP-enrolling its own, which rotates the secret
+/// out from under whoever shared it. Receivers converge on `updatedAt` (newest wins), the
+/// mesh's usual monotonic-merge discipline.
+public struct WireRunnerPoolCredential: Sendable, Codable, Equatable {
+    /// `sha256(enrolling device's static key)` — which pool this credential manages.
+    public let poolID: String
+    public let secret: String
+    /// Control-plane base URL override (dev/self-host); nil ⇒ production.
+    public let url: String?
+    /// When this revision was minted (enrollment/rotation time) — the merge key.
+    public let updatedAt: Date
+
+    public init(poolID: String, secret: String, url: String? = nil, updatedAt: Date) {
+        self.poolID = poolID
+        self.secret = secret
+        self.url = url
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey { case poolID = "poolId", secret, url, updatedAt }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.poolID = try c.decode(String.self, forKey: .poolID)
+        self.secret = try c.decode(String.self, forKey: .secret)
+        self.url = try c.decodeIfPresent(String.self, forKey: .url)
+        self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+    }
+}
+
 // MARK: - Credential mesh
 
 /// What a mirrored credential record is (docs/ANTIMATTER_RUNNER.md §6). Raw-string-backed so
@@ -249,17 +291,28 @@ public struct CredentialRefreshLease: Sendable, Codable, Equatable {
 public struct CredentialManifest: Sendable, Codable, Equatable {
     public let records: [CredentialRecordDescriptor]
     public let leases: [CredentialRefreshLease]
+    /// This device's own credential-sealing X25519 public key (32 bytes), so a runner that
+    /// rotates a token can seal the new revision *back* to this device (`HostMsg.credentialUpdate`
+    /// — the cloud analogue of `syncClaudeLoginBack`). Distinct from the Noise identity, like the
+    /// runner's own sealing key. Optional (decode-defaulted) — a device that only ever *provides*
+    /// credentials, never receiving updates, may omit it.
+    public let sealingPublicKey: Data?
 
-    public init(records: [CredentialRecordDescriptor] = [], leases: [CredentialRefreshLease] = []) {
+    public init(
+        records: [CredentialRecordDescriptor] = [], leases: [CredentialRefreshLease] = [],
+        sealingPublicKey: Data? = nil
+    ) {
         self.records = records
         self.leases = leases
+        self.sealingPublicKey = sealingPublicKey
     }
 
-    private enum CodingKeys: String, CodingKey { case records, leases }
+    private enum CodingKeys: String, CodingKey { case records, leases, sealingPublicKey }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.records = try c.decodeIfPresent([CredentialRecordDescriptor].self, forKey: .records) ?? []
         self.leases = try c.decodeIfPresent([CredentialRefreshLease].self, forKey: .leases) ?? []
+        self.sealingPublicKey = try c.decodeIfPresent(Data.self, forKey: .sealingPublicKey)
     }
 }
 

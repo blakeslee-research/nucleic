@@ -90,6 +90,14 @@ enum IntelligenceChoice: String, CaseIterable, Identifiable {
 /// on-device or Private Cloud Compute model per the user's setting and falling
 /// back to the local heuristic when the model is off / unavailable / errors.
 struct AppleIntelligenceProvider: IntelligenceProviding {
+    /// Ceiling on a single model generation, after which the call is abandoned and the caller
+    /// falls back to its heuristic (see ``runQueued``). A small on-device prompt answers in
+    /// seconds and a cold model load in tens of seconds, so this only ever trips on a genuinely
+    /// wedged generation — where releasing the shared queue's one slot matters more than the
+    /// stuck result. Without it a single stuck `respond` stalls every later soft-AI request,
+    /// including the turn classification autoship waits on, so autoship silently stops firing.
+    private static let modelCallTimeout: TimeInterval = 60
+
     func summarize(session: Session, events: [AgentEvent]) async -> String {
         let digest = HeuristicSummary.sessionDigest(events)
         guard events.contains(where: { if case .userText = $0.kind { return true } else { return false } })
@@ -228,8 +236,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             back from the user.
             If you are genuinely unsure, answer DONE.
             """
-        // Turn classification (awaiting vs. done) — completion-tier session wrap-up.
-        if let raw = await generate(priority: .completion, label: "Turn status", instructions: instructions, prompt: tail) {
+        // Turn classification (awaiting vs. done) — its own tier above Bash-summary folds:
+        // it gates the sidebar's Done/Awaiting state and whether an autoship turn ships, so a
+        // burst of collapsed-command summaries must not delay it (AFMRequestQueue.Priority).
+        if let raw = await generate(priority: .turnClassification, label: "Turn status", instructions: instructions, prompt: tail) {
             let upper = raw.uppercased()
             if upper.contains("AWAIT") { return .awaitingInput }
             if upper.contains("DONE") { return .completed }
@@ -456,11 +466,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     }
 
     /// The first non-empty line of a model reply, stripped of leading list/bullet markers
-    /// — the single glanceable line these collapsed summaries want.
+    /// — the single glanceable line these collapsed summaries want (shared with the
+    /// delegated providers).
     private func firstLine(of raw: String) -> String {
-        raw.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
-            .first { !$0.isEmpty } ?? ""
+        HeuristicTitle.firstModelLine(of: raw)
     }
 
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
@@ -529,15 +538,21 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         _ queue: AFMRequestQueue, priority: AFMRequestQueue.Priority, coalesceKey: String?,
         label: String, prompt: String,
         resultText: (@Sendable (T?) -> String?)? = nil,
-        _ operation: @Sendable () async -> T?
+        _ operation: @escaping @Sendable () async -> T?
     ) async -> T? {
+        // Bound every model generation: a single `respond` that never returns would otherwise
+        // hold the queue's one on-device slot forever, silently stalling every later request
+        // behind it — including the turn classification autoship waits on. A timed-out call
+        // yields nil, exactly the "no result" each caller already handles by falling back to
+        // its heuristic; the abandoned generation finishes detached without holding the slot.
+        let bounded: @Sendable () async -> T? = { await withTimeout(Self.modelCallTimeout, operation) }
         if let coalesceKey {
             return await queue.runCoalescing(priority: priority, coalesceKey: coalesceKey,
                                              label: label, detail: prompt,
-                                             resultText: resultText, operation) ?? nil
+                                             resultText: resultText, bounded) ?? nil
         }
         return await queue.run(priority: priority, label: label, detail: prompt,
-                               resultText: resultText, operation)
+                               resultText: resultText, bounded)
     }
 
     #if canImport(FoundationModels)
@@ -613,32 +628,21 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     }
     #endif
 
-    /// Clean up a small model's raw title output. It frequently continues the inline
-    /// few-shot, so we keep only the first line and strip the "Title:"/"Request:"
-    /// scaffolding, surrounding quotes, and ragged whitespace it echoes back — while
-    /// preserving interior apostrophes ("Don't", "User's") and truncating on a word
-    /// boundary. Returns nil if nothing usable remains.
+    /// Clean up a small model's raw title output — shared with the delegated providers, whose
+    /// executors run the same title templates (moved to `HeuristicTitle.sanitizeModelTitle`).
     static func sanitizeName(_ raw: String) -> String? {
-        // First non-empty line only — the model's title sits on one line; anything after
-        // a newline is the few-shot pattern continuing.
-        var name = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-        // Drop a "Request: …" continuation that landed on the title's own line.
-        if let r = name.range(of: "Request:", options: .caseInsensitive) {
-            name = String(name[..<r.lowerBound])
-        }
-        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Drop a leading "Title:" label the model sometimes repeats before its answer.
-        if let r = name.range(of: "Title:", options: [.caseInsensitive, .anchored]) {
-            name = String(name[r.upperBound...]).trimmingCharacters(in: .whitespaces)
-        }
-        // Wrapping quotes/backticks never belong in a title; an apostrophe mid-word does,
-        // so only trim quote characters from the ends rather than stripping them globally.
-        for quote in ["\"", "“", "”", "`"] { name = name.replacingOccurrences(of: quote, with: "") }
-        name = name.trimmingCharacters(in: CharacterSet(charactersIn: " '"))
-        // Collapse any internal whitespace runs the stripping left behind.
-        name = name.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ")
-        name = HeuristicTitle.clip(name)
-        return name.isEmpty ? nil : name
+        HeuristicTitle.sanitizeModelTitle(raw)
+    }
+
+    /// The delegated-intelligence primitive (ANTIMATTER_RUNNER §5): a mesh host shipped a
+    /// pre-rendered `IntelligenceDelegate` template — generate it on this Mac's model at the
+    /// wire-carried priority, alongside the Mac's own soft-AI work.
+    func generateText(
+        instructions: String, prompt: String, priority: AFMRequestQueue.Priority
+    ) async -> String? {
+        await generate(
+            priority: priority, label: "Mesh intelligence",
+            instructions: instructions, prompt: prompt)
     }
 
     func sessionName(fromFirstMessage message: String, context digest: String) async -> String? {

@@ -78,6 +78,11 @@ public actor PeerClient {
         /// (docs/ANTIMATTER_RUNNER.md §3). Defaults to `.mac` so every existing caller is
         /// unchanged; a peer pins this device with the kind it claims here.
         public var selfKind: PeerKind
+        /// This device's intelligence-worker profile (ANTIMATTER_RUNNER §5), advertised as
+        /// `canProvideIntelligence` + `intelligenceProfile` on every dial when non-nil — how a
+        /// Mac offers its Apple Foundation Models to a runner peer's mesh AFM queue. Nil (the
+        /// default) never advertises.
+        public var intelligenceProfile: IntelligenceWorkerProfile?
         /// Reconnect backoff cap. Attempts grow 1.5 s per consecutive failure up to this.
         public var maxReconnectDelay: Duration
         /// How long a peer with no known addresses waits before re-checking the store.
@@ -86,6 +91,7 @@ public actor PeerClient {
         public init(
             deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
             selfKind: PeerKind = .mac,
+            intelligenceProfile: IntelligenceWorkerProfile? = nil,
             maxReconnectDelay: Duration = .seconds(30),
             idleRecheckDelay: Duration = .seconds(30)
         ) {
@@ -93,8 +99,17 @@ public actor PeerClient {
             self.deviceLabel = deviceLabel
             self.releaseChannel = releaseChannel
             self.selfKind = selfKind
+            self.intelligenceProfile = intelligenceProfile
             self.maxReconnectDelay = maxReconnectDelay
             self.idleRecheckDelay = idleRecheckDelay
+        }
+
+        /// The `WireClientCapabilities` every dial advertises (pair + reconnect share it).
+        var clientCaps: WireClientCapabilities {
+            WireClientCapabilities(
+                mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true,
+                canProvideIntelligence: intelligenceProfile != nil,
+                intelligenceProfile: intelligenceProfile)
         }
     }
 
@@ -209,6 +224,23 @@ public actor PeerClient {
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
     private var mergeRoster: (@Sendable (MeshRosterPush, String) async -> Void)?
+    /// Where a runner-pool credential a peer shares lands (ANTIMATTER_RUNNER item 4). Set by the
+    /// app to route into `AppStore.mergeRunnerPoolCredential` (newest `updatedAt` wins). Nil in
+    /// tests/minimal hosts → dropped.
+    private var mergePoolCredential: (@Sendable (WireRunnerPoolCredential) async -> Void)?
+    // Credential mesh, device side (ANTIMATTER_RUNNER §6, item 5). All nil in tests/minimal
+    // hosts → no credentials offered.
+    /// This device's manifest (what it can provide + its sealing key), pushed to a runner peer.
+    private var credentialManifest: (@Sendable () async -> CredentialManifest?)?
+    /// Seal the kinds this device holds to a runner's key, answering its `credentialNeeded`.
+    private var sealCredentials: (@Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?)?
+    /// Land a credential a runner mirrored back (`credentialUpdate`) into this device's vault.
+    private var landCredentialUpdate: (@Sendable (SealedCredentialEnvelope) async -> Void)?
+    /// Execute a delegated intelligence job a runner peer pushes (ANTIMATTER_RUNNER §5) — set
+    /// by the app to render the shared template on this device's provider. Nil in tests/minimal
+    /// hosts → answered with an error result so the peer falls back to heuristics immediately.
+    private var intelligenceExecutor:
+        (@Sendable (WireIntelligenceRequest) async -> WireIntelligenceResult)?
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
@@ -266,6 +298,35 @@ public actor PeerClient {
     /// Route rosters gossiped by peer Macs into the app's single merge path (mesh "join").
     public func setMeshRosterHandler(_ handler: @escaping @Sendable (MeshRosterPush, String) async -> Void) {
         mergeRoster = handler
+    }
+
+    /// Route runner-pool credentials shared by peer Macs into the app's merge path
+    /// (ANTIMATTER_RUNNER item 4).
+    public func setRunnerPoolCredentialHandler(
+        _ handler: @escaping @Sendable (WireRunnerPoolCredential) async -> Void
+    ) {
+        mergePoolCredential = handler
+    }
+
+    /// Wire the credential-mesh device handlers (ANTIMATTER_RUNNER §6, item 5): the manifest a
+    /// runner is told, the sealing responder for its `credentialNeeded`, and the landing of a
+    /// `credentialUpdate` it mirrors back. All route into `AppStore`'s `CredentialProvider`.
+    public func setCredentialHandlers(
+        manifest: @escaping @Sendable () async -> CredentialManifest?,
+        seal: @escaping @Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?,
+        landUpdate: @escaping @Sendable (SealedCredentialEnvelope) async -> Void
+    ) {
+        credentialManifest = manifest
+        sealCredentials = seal
+        landCredentialUpdate = landUpdate
+    }
+
+    /// Route a peer's delegated intelligence requests (ANTIMATTER_RUNNER §5) into this
+    /// device's provider (`IntelligenceDelegateExecutor` over `AppStore.intelligence`).
+    public func setIntelligenceExecutor(
+        _ handler: @escaping @Sendable (WireIntelligenceRequest) async -> WireIntelligenceResult
+    ) {
+        intelligenceExecutor = handler
     }
 
     /// Push a fresh roster to every connected peer Mac that speaks roster gossip (mesh "join").
@@ -503,8 +564,7 @@ public actor PeerClient {
                 scopeClaim: .control,
                 releaseChannel: config.releaseChannel,
                 deviceKind: config.selfKind.rawValue,
-                clientCaps: WireClientCapabilities(
-                    mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true),
+                clientCaps: config.clientCaps,
                 addresses: localAddresses)
             let events = await client.start()
             // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while the
@@ -637,8 +697,7 @@ public actor PeerClient {
                     scopeClaim: .control,
                     releaseChannel: config.releaseChannel,
                     deviceKind: config.selfKind.rawValue,
-                    clientCaps: WireClientCapabilities(
-                    mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true),
+                    clientCaps: config.clientCaps,
                     addresses: localAddresses)
                 if await consume(client: client, deviceID: deviceID, transport: endpoint.transport) {
                     sawSession = true
@@ -715,10 +774,42 @@ public actor PeerClient {
                 // connected client, incl. peers).
                 await client.send(.listSessions)
                 await client.send(.listDashboard)
+                // Credential mesh (ANTIMATTER_RUNNER §6): if the peer ingests sealed credentials
+                // (a runner), tell it what we can provide so it knows what to ask for. The peer
+                // answers with `credentialNeeded`, which we seal + provision below.
+                if welcome.capabilities.canReceiveSealedCredentials,
+                   let manifest = await credentialManifest?() {
+                    await client.send(.credentialManifest(manifest))
+                }
+            case .credentialNeeded(let need):
+                // A runner lacks credentials — seal each kind we hold to its key and provision.
+                // Nil provider (no credentials here / feature off) simply doesn't answer.
+                if let envelope = await sealCredentials?(need) {
+                    await client.send(.credentialProvision(envelope))
+                }
+            case .credentialUpdate(let envelope):
+                // A runner rotated a credential (its CLI refreshed during a turn) and mirrored it
+                // back, sealed to our key — reconcile into our source of truth (newest wins).
+                await landCredentialUpdate?(envelope)
+            case .intelligenceRequest(let request):
+                // A runner peer delegated one AFM job here (ANTIMATTER_RUNNER §5). Generate off
+                // the event loop — a model call takes seconds and must not stall this stream —
+                // and answer with the same id. No executor wired (tests/minimal hosts) answers
+                // an error so the peer falls back to heuristics instead of waiting its deadline.
+                let executor = intelligenceExecutor
+                Task {
+                    let result = await executor?(request)
+                        ?? WireIntelligenceResult(id: request.id, error: "no local model available")
+                    await client.send(.intelligenceResult(result))
+                }
             case .relayMembership(let membership):
                 // The peer issued us admission to its relay room — persist it so a later reconnect
                 // can dial that stable room when the peer's LAN port has gone stale (mesh healing).
                 await persistRelayMembership(membership, for: deviceID)
+            case .runnerPoolCredential(let credential):
+                // The peer shared the owner's runner-pool credential (ANTIMATTER_RUNNER item 4) —
+                // merge it (newest updatedAt wins) so this Mac manages the same pool.
+                await mergePoolCredential?(credential)
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
             case .meshRoster(let push):

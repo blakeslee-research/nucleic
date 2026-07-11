@@ -233,9 +233,8 @@ private struct AppearanceSettingsTab: View {
             }
 
             Section("Materials") {
-                Toggle("Ultra-glassy mode", isOn: $ultraGlass)
-                Text("Backs the main pane with the sidebar's glass instead of a flat fill, "
-                     + "tinted nearly opaque in the current theme color.")
+                Toggle("Full Glass", isOn: $ultraGlass)
+                Text("Full Glass mode replaces most opaque surfaces with the system glass material.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -2426,12 +2425,31 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// The "Antimatter" tab: the meshing service, device pairing, and the sibling Macs meshed with
-/// this one (host side).
+/// The "Antimatter" tab: the global Antimatter switch plus its mesh, transport, relay, and runner
+/// settings.
 private struct RemoteSettingsTab: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage(AppStore.remoteEnabledDefaultsKey) private var antimatterEnabled = false
+
     var body: some View {
         Form {
+            Section {
+                Toggle("Antimatter", isOn: Binding(
+                    get: { antimatterEnabled },
+                    set: { enabled in
+                        antimatterEnabled = enabled
+                        Task {
+                            enabled
+                                ? await store.startSyncServer()
+                                : await store.stopSyncServer()
+                        }
+                    }
+                ))
+            }
+
             RemoteAccessSection()
+                .disabled(!antimatterEnabled)
+                .opacity(antimatterEnabled ? 1 : 0.5)
         }
         .formStyle(.grouped)
     }

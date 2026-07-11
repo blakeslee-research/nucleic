@@ -396,7 +396,13 @@ final class HostConnection {
             releaseChannel: BuildInfo.current.channel.releaseChannel,
             // Mesh "join": advertise roster gossip so a host pushes its group view — the phone
             // then auto-learns and connects to every Mac in the mesh, not just the one it scanned.
-            clientCaps: WireClientCapabilities(mesh: 1, canSyncRoster: true))
+            // Also offer this phone as a low-tier AFM executor (ANTIMATTER_RUNNER §5) when the
+            // OS has Foundation Models — a runner host's mesh queue may place background work
+            // here; the interactive tiers stay on desktop-class devices by the queue's rules.
+            clientCaps: WireClientCapabilities(
+                mesh: 1, canSyncRoster: true,
+                canProvideIntelligence: PhoneIntelligenceExecutor.isSupported,
+                intelligenceProfile: PhoneIntelligenceExecutor.profile))
         self.client = client
         consume(client, pairingPayload: pairingPayload)
     }
@@ -647,11 +653,22 @@ final class HostConnection {
             // The host settled a createProject we sent — hand it up so the Add Project sheet
             // resolves (success or failure). Correlation by requestID happens in RemoteStore.
             callbacks.projectCreated(outcome)
-        case .intelligenceRequest, .credentialNeeded, .credentialUpdate:
-            // Antimatter runner verbs (docs/ANTIMATTER_RUNNER.md §5–6): a runner host delegating
-            // intelligence work or asking for / mirroring sealed credentials. Inert here until the
-            // phone-side executor/vault land — and a host only sends these to clients that
-            // advertised the matching `WireClientCapabilities`, which this app doesn't yet.
+        case .intelligenceRequest(let request):
+            // A runner host delegated one AFM job here (docs/ANTIMATTER_RUNNER.md §5) — it only
+            // ever sends these after this app advertised `canProvideIntelligence`. Generate off
+            // the event stream (a model call takes seconds) and answer with the same id.
+            Task { [weak self] in
+                let result = await PhoneIntelligenceExecutor.execute(request)
+                self?.send(.intelligenceResult(result))
+            }
+        case .credentialNeeded, .credentialUpdate,
+             // The owner's runner-pool credential (item 4) — inert until the phone grows a
+             // pool-management surface; Macs are the managers today.
+             .runnerPoolCredential:
+            // Antimatter runner credential verbs (docs/ANTIMATTER_RUNNER.md §6): a runner host
+            // asking for / mirroring sealed credentials. Inert here until the phone-side vault
+            // lands — and a host only sends these to clients that advertised the matching
+            // `WireClientCapabilities`, which this app doesn't yet.
             break
         case .wireError(let error):
             if error.code == .channelMismatch {

@@ -878,6 +878,39 @@ public enum MacVMSettings {
         defaults.set(ids, forKey: selectedPackagesKey)
     }
 
+    /// Apps/packages recorded from a base that's being **deleted** so the *next* base build can carry
+    /// them forward into the replacement — the durable stash behind "an OS-version update (delete +
+    /// reinstall) doesn't lose the apps the user had installed" (docs/MACOS_VM.md §9.1). The engine
+    /// writes these in `deleteBaseImage` from the outgoing base's `bundle.json`, unions them with the
+    /// live Settings selection when provisioning the new base, and clears them once that succeeds.
+    /// (A no-delete "Rebuild" carries the apps straight from the surviving base's own `bundle.json`, so
+    /// these keys stay empty on that path.)
+    public static let pendingBaseCarryAppsKey = "nucleic.macvm.pendingBaseCarryApps"
+    public static let pendingBaseCarryPackagesKey = "nucleic.macvm.pendingBaseCarryPackages"
+
+    public static var pendingBaseCarryApps: [String] {
+        defaults.stringArray(forKey: pendingBaseCarryAppsKey) ?? []
+    }
+    public static var pendingBaseCarryPackages: [String] {
+        defaults.stringArray(forKey: pendingBaseCarryPackagesKey) ?? []
+    }
+
+    /// Record what a base being deleted had installed, for the next build to restore. An empty/empty
+    /// pair clears the stash (nothing to carry).
+    public static func setPendingBaseCarry(apps: [String], packages: [String]) {
+        if apps.isEmpty { defaults.removeObject(forKey: pendingBaseCarryAppsKey) }
+        else { defaults.set(apps, forKey: pendingBaseCarryAppsKey) }
+        if packages.isEmpty { defaults.removeObject(forKey: pendingBaseCarryPackagesKey) }
+        else { defaults.set(packages, forKey: pendingBaseCarryPackagesKey) }
+    }
+
+    /// Clear the carry stash once the replacement base has been provisioned with it (the new base's
+    /// own `bundle.json` now records the set, so the stash has done its job).
+    public static func clearPendingBaseCarry() {
+        defaults.removeObject(forKey: pendingBaseCarryAppsKey)
+        defaults.removeObject(forKey: pendingBaseCarryPackagesKey)
+    }
+
     private static func resource(_ key: String, default fallback: Int) -> Int {
         let v = defaults.integer(forKey: key)
         return v > 0 ? v : fallback
@@ -1070,6 +1103,29 @@ public enum RunnerSettings {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
     }
+
+    /// How a runner replaces Apple Foundation Models (docs/ANTIMATTER_RUNNER.md §5, item 6).
+    /// Persisted under ``intelligenceModeKey``; `NUCLEIC_RUNNER_INTELLIGENCE_MODE` overrides it
+    /// per boot (the container path, where env is the config surface).
+    public static let intelligenceModeKey = "nucleic.runner.intelligenceMode"
+
+    /// The configured intelligence mode. Unset ⇒ ``RunnerIntelligenceMode/mesh`` — free (no
+    /// agent tokens), private (E2EE to the user's own devices), and it degrades to heuristics
+    /// by itself when no capable device is connected.
+    public static var intelligenceMode: RunnerIntelligenceMode {
+        RunnerIntelligenceMode(rawValue: defaults.string(forKey: intelligenceModeKey) ?? "")
+            ?? .mesh
+    }
+}
+
+/// The runner's `IntelligenceProviding` choice (ANTIMATTER_RUNNER §5): `agent` runs a small
+/// SKU of the user's authenticated agent behind strict templates, `mesh` delegates to
+/// Apple-Intelligence-capable devices on the mesh, `heuristic` skips models entirely. Modes
+/// 1–2 always terminate in the heuristic fallback when they can't serve.
+public enum RunnerIntelligenceMode: String, CaseIterable, Sendable {
+    case agent
+    case mesh
+    case heuristic
 }
 
 /// A registered git repository plus per-project configuration.

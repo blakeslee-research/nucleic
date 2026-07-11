@@ -4,10 +4,11 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// Settings ▸ Antimatter ▸ "Mesh" section (host side, UX_IOS §7): runs the sync server and pairs
-/// devices. "Enable meshing service" starts the listener; "Add device…" shows the pairing QR a
-/// phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are folded in via
-/// `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were merged.
+/// Settings ▸ Antimatter ▸ "Mesh" section (host side, UX_IOS §7): pairs devices while the
+/// Antimatter-wide switch owns the required meshing-service lifecycle. "Add device…" shows the
+/// pairing QR a phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are
+/// folded in via `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were
+/// merged.
 struct RemoteAccessSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairing = false
@@ -19,21 +20,6 @@ struct RemoteAccessSection: View {
 
     var body: some View {
         Section("Mesh") {
-            // `syncStartInFlight` keeps the toggle ON through a slow tailnet start (a
-            // browser login can take minutes) instead of snapping back; toggling off
-            // mid-start is honored at the start's commit point.
-            Toggle("Enable meshing service", isOn: Binding(
-                get: { store.syncRunning || store.syncStartInFlight },
-                set: { on in
-                    // Remember the choice so a relaunch (notably a Sparkle auto-update) restores it —
-                    // `syncRunning` is in-memory only. Recorded here, from the user's action, rather
-                    // than inside start/stopSyncServer, so the `restartIfRunning` bounces a transport
-                    // or relay change triggers never clear the intent.
-                    UserDefaults.standard.set(on, forKey: AppStore.remoteEnabledDefaultsKey)
-                    Task { on ? await store.startSyncServer() : await store.stopSyncServer() }
-                }
-            ))
-
             // Shown while remote access is on *or* mid-(re)start — a connection-method
             // change bounces the server, and gating on `syncRunning` alone made the whole
             // pairing UI blink out during the restart. `beginPairing` needs the live host,
@@ -122,6 +108,9 @@ private struct RunnerSection: View {
     @State private var poolBusy = false
     @State private var pairingCode: String?
     @State private var settingsPush: Task<Void, Never>?
+    /// Which credential kinds this Mac can hand a runner (ANTIMATTER_RUNNER §6, item 5) —
+    /// computed off `onAppear`/refresh (it touches the Keychain), not per frame.
+    @State private var sharedCredentials: [CredentialKind] = []
 
     private var isDevBuild: Bool { BuildInfo.current.channel == .local }
 
@@ -195,11 +184,56 @@ private struct RunnerSection: View {
                         .lineLimit(2)
                         .truncationMode(.middle)
                 }
+
+                // Credential mesh (ANTIMATTER_RUNNER §6): what this Mac hands a runner when it
+                // asks. Read-only — a runner requests these over the E2EE mesh; the relay and
+                // control plane only ever see ciphertext.
+                Divider()
+                Text("Credentials shared with runners")
+                    .font(.callout.weight(.medium))
+                if sharedCredentials.isEmpty {
+                    Text("No shareable credentials found on this Mac. Sign in to Claude (or add "
+                        + "a GitHub token / API key) and they'll be offered to a runner securely.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(sharedCredentials, id: \.rawValue) { kind in
+                        HStack(spacing: 8) {
+                            Image(systemName: "key.fill").foregroundStyle(.secondary)
+                            Text(Self.credentialLabel(kind))
+                            Spacer()
+                            Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                        }
+                        .font(.caption)
+                    }
+                    Text("Sealed to the runner's key on request — never exposed to the relay.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
             }
         }
         // Knob changes ride to the pool debounced; the DO re-clamps server-side.
         .onChange(of: maxContainers) { _, _ in pushKnobs() }
         .onChange(of: balancerPolicy) { _, _ in pushKnobs() }
+        .onChange(of: runnerEnabled) { _, on in if on { refreshSharedCredentials() } }
+        .onAppear { if runnerEnabled { refreshSharedCredentials() } }
+    }
+
+    private func refreshSharedCredentials() {
+        sharedCredentials = store.credentialKindsSharedWithRunners()
+    }
+
+    /// A friendly label for a credential kind in the shared list.
+    private static func credentialLabel(_ kind: CredentialKind) -> String {
+        switch kind {
+        case .claudeOAuth: return "Claude login"
+        case .codexAuth: return "Codex login"
+        case .grokConfig: return "Grok config"
+        case .githubToken: return "GitHub token"
+        case .anthropicAPIKey: return "Anthropic API key"
+        case .openAIAPIKey: return "OpenAI API key"
+        case .xaiAPIKey: return "xAI API key"
+        default: return kind.rawValue
+        }
     }
 
     private func provision() {

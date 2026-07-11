@@ -128,20 +128,27 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// (docs/ANTIMATTER_RUNNER.md §5). A host only pushes requests to devices that set this.
     /// Omitted ⇒ `false`.
     public let canProvideIntelligence: Bool
+    /// How this device rates as an intelligence worker (device class + Apple Silicon chip) —
+    /// the mesh queue's placement gate and power-bias key. Meaningful only alongside
+    /// `canProvideIntelligence`; omitted ⇒ scheduled as an unranked mobile device.
+    public let intelligenceProfile: IntelligenceWorkerProfile?
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
-        canSyncRoster: Bool = false, canProvideIntelligence: Bool = false
+        canSyncRoster: Bool = false, canProvideIntelligence: Bool = false,
+        intelligenceProfile: IntelligenceWorkerProfile? = nil
     ) {
         self.mesh = mesh
         self.canHost = canHost
         self.canRunAgents = canRunAgents
         self.canSyncRoster = canSyncRoster
         self.canProvideIntelligence = canProvideIntelligence
+        self.intelligenceProfile = intelligenceProfile
     }
 
     private enum CodingKeys: String, CodingKey {
         case mesh, canHost, canRunAgents, canSyncRoster, canProvideIntelligence
+        case intelligenceProfile
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -151,6 +158,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canSyncRoster = try c.decodeIfPresent(Bool.self, forKey: .canSyncRoster) ?? false
         self.canProvideIntelligence =
             try c.decodeIfPresent(Bool.self, forKey: .canProvideIntelligence) ?? false
+        self.intelligenceProfile =
+            try c.decodeIfPresent(IntelligenceWorkerProfile.self, forKey: .intelligenceProfile)
     }
 }
 

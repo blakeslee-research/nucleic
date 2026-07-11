@@ -8,10 +8,14 @@ public struct MacVMEntry: Sendable, Equatable {
     public let ipAddress: String?
     /// Which guest OS this VM boots — surfaced as the Control panel VM row's "macOS"/"Linux" subtext.
     public let os: GuestOS
-    public init(name: String, ipAddress: String?, os: GuestOS = .macOS) {
+    /// True while the guest is suspended (frozen in RAM). The live monitor lays a "Paused" overlay over
+    /// the frozen still for a paused VM; defaults so the settings panel's existing call sites are unaffected.
+    public let paused: Bool
+    public init(name: String, ipAddress: String?, os: GuestOS = .macOS, paused: Bool = false) {
         self.name = name
         self.ipAddress = ipAddress
         self.os = os
+        self.paused = paused
     }
 }
 

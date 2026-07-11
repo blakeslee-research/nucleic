@@ -71,6 +71,15 @@ public protocol IntelligenceProviding: Sendable {
     /// default (`.notChecked` — fail toward caution, never a spoofable "trusted"); the model-backed
     /// provider overrides it.
     func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit
+    /// Run one raw text generation on this provider's model — the primitive a mesh-delegated
+    /// intelligence request executes through (docs/ANTIMATTER_RUNNER.md §5): the delegating host
+    /// ships a pre-rendered `IntelligenceDelegate` template and this device just generates.
+    /// `priority` slots the work on the local AFM queue alongside the device's own soft-AI work.
+    /// Has a nil default (no model — the executor answers with an error so the host falls back
+    /// to heuristics immediately); the model-backed provider overrides it.
+    func generateText(
+        instructions: String, prompt: String, priority: AFMRequestQueue.Priority
+    ) async -> String?
 }
 
 /// Which tool-call families the AI rewrites in the collapsed block. Read families are
@@ -147,6 +156,15 @@ extension IntelligenceProviding {
     public func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit {
         .notChecked
     }
+
+    /// Default: no model to generate with — the delegated-intelligence executor answers with an
+    /// error result and the delegating host falls back to its own heuristics (see
+    /// `summarizeTodos` for why this is both a requirement and an extension default).
+    public func generateText(
+        instructions: String, prompt: String, priority: AFMRequestQueue.Priority
+    ) async -> String? {
+        nil
+    }
 }
 
 /// Decides — without a model — whether an agent's final reply ends by asking the
@@ -214,6 +232,44 @@ public enum HeuristicTitle {
             if !onWordBoundary.isEmpty { return String(onWordBoundary) }
         }
         return hard.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Clean up a small model's raw title output. It frequently continues an inline few-shot,
+    /// so we keep only the first line and strip the "Title:"/"Request:" scaffolding, surrounding
+    /// quotes, and ragged whitespace it echoes back — while preserving interior apostrophes
+    /// ("Don't", "User's") and truncating on a word boundary. Returns nil if nothing usable
+    /// remains. Shared by the AFM provider and the delegated (mesh/agent) providers, whose
+    /// executors run the same title templates.
+    public static func sanitizeModelTitle(_ raw: String) -> String? {
+        // First non-empty line only — the model's title sits on one line; anything after
+        // a newline is the few-shot pattern continuing.
+        var name = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        // Drop a "Request: …" continuation that landed on the title's own line.
+        if let r = name.range(of: "Request:", options: .caseInsensitive) {
+            name = String(name[..<r.lowerBound])
+        }
+        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Drop a leading "Title:" label the model sometimes repeats before its answer.
+        if let r = name.range(of: "Title:", options: [.caseInsensitive, .anchored]) {
+            name = String(name[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+        // Wrapping quotes/backticks never belong in a title; an apostrophe mid-word does,
+        // so only trim quote characters from the ends rather than stripping them globally.
+        for quote in ["\"", "“", "”", "`"] { name = name.replacingOccurrences(of: quote, with: "") }
+        name = name.trimmingCharacters(in: CharacterSet(charactersIn: " '"))
+        // Collapse any internal whitespace runs the stripping left behind.
+        name = name.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ")
+        name = clip(name)
+        return name.isEmpty ? nil : name
+    }
+
+    /// The first non-empty line of a model reply, stripped of leading list/bullet markers —
+    /// the single glanceable line the collapsed summaries want. Shared by the AFM provider and
+    /// the delegated (mesh/agent) providers so the marker set can't drift between them.
+    public static func firstModelLine(of raw: String) -> String {
+        raw.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
+            .first { !$0.isEmpty } ?? ""
     }
 
     /// Whether a model-produced string is plausibly a title (vs. a refusal/answer/gibberish).

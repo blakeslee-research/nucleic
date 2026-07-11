@@ -1348,7 +1348,7 @@ extension SessionStatus {
 
 /// Clears the host window's opaque backing so the behind-window glass materials blur the
 /// desktop instead of the window's own content. The sidebar is always material-backed; the
-/// detail pane joins it only in Ultra-glassy mode (see `DetailSurface`), and otherwise keeps
+/// detail pane joins it only in Full Glass mode (see `DetailSurface`), and otherwise keeps
 /// an opaque `AppTheme.background` fill of its own. Matches the Settings window, which is
 /// non-opaque for the same reason.
 private struct WindowTranslucencyConfigurator: NSViewRepresentable {
