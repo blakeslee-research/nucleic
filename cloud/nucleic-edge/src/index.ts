@@ -115,6 +115,9 @@ async function handleRelay(request: Request, env: Env, url: URL): Promise<Respon
   const headers = new Headers(request.headers);
   headers.set("x-nucleic-role", v.claims.role);
   headers.set("x-nucleic-device", v.claims.deviceId);
+  // The room's *name* — a DO can't recover it from its own id, and the presence→wake hook
+  // (docs/ANTIMATTER_RUNNER.md §3) needs the roomId to name the runner pool's room.
+  headers.set("x-nucleic-room", v.claims.roomId);
   return stub.fetch(new Request(url.toString(), { method: request.method, headers, body: request.body }));
 }
 

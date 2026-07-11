@@ -65,6 +65,76 @@ function ws(role: "host" | "client", deviceId: string): FakeWS {
   return w;
 }
 
+// MARK: - Runner wake (relay presence → pool wake, ANTIMATTER_RUNNER §3)
+
+function roomWithEnv(state: FakeState, env: Record<string, string>): Room {
+  return new Room(state as unknown as DurableObjectState, env as never);
+}
+
+const RUNNER_ROOM = "a".repeat(64);
+
+test("runner wake fires once with the bearer + roomId, then throttles", async () => {
+  const r = roomWithEnv(new FakeState(), {
+    RUNNER_WAKE_URL: "https://runner/v1/hook/wake",
+    RUNNER_WAKE_SECRET: "s3cret",
+  });
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const fetcher = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(url), init: init ?? {} });
+    return new Response("ok");
+  }) as typeof fetch;
+
+  assert.equal(await r.maybeWakeRunner(RUNNER_ROOM, 1_000, fetcher), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://runner/v1/hook/wake");
+  const headers = calls[0].init.headers as Record<string, string>;
+  assert.equal(headers.authorization, "Bearer s3cret");
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), { roomId: RUNNER_ROOM });
+
+  // Inside the 30s window: suppressed (a reconnect storm must not hammer the hook)…
+  assert.equal(await r.maybeWakeRunner(RUNNER_ROOM, 20_000, fetcher), false);
+  assert.equal(calls.length, 1);
+  // …after it: fires again.
+  assert.equal(await r.maybeWakeRunner(RUNNER_ROOM, 40_000, fetcher), true);
+  assert.equal(calls.length, 2);
+});
+
+test("runner wake is a no-op when unconfigured or the roomId is missing", async () => {
+  const fetcher = (async () => {
+    throw new Error("must not be called");
+  }) as unknown as typeof fetch;
+  // No env at all (an ordinary relay deploy).
+  assert.equal(await roomWithEnv(new FakeState(), {}).maybeWakeRunner(RUNNER_ROOM, 0, fetcher), false);
+  // URL without secret, secret without URL, missing roomId.
+  assert.equal(
+    await roomWithEnv(new FakeState(), { RUNNER_WAKE_URL: "https://r" }).maybeWakeRunner(RUNNER_ROOM, 0, fetcher),
+    false,
+  );
+  assert.equal(
+    await roomWithEnv(new FakeState(), { RUNNER_WAKE_SECRET: "s" }).maybeWakeRunner(RUNNER_ROOM, 0, fetcher),
+    false,
+  );
+  assert.equal(
+    await roomWithEnv(new FakeState(), {
+      RUNNER_WAKE_URL: "https://r",
+      RUNNER_WAKE_SECRET: "s",
+    }).maybeWakeRunner(null, 0, fetcher),
+    false,
+  );
+});
+
+test("runner wake swallows an unreachable control plane", async () => {
+  const r = roomWithEnv(new FakeState(), {
+    RUNNER_WAKE_URL: "https://runner/v1/hook/wake",
+    RUNNER_WAKE_SECRET: "s3cret",
+  });
+  const fetcher = (async () => {
+    throw new Error("connect refused");
+  }) as unknown as typeof fetch;
+  // Still counts as an attempt (throttled) and never throws into the connect path.
+  assert.equal(await r.maybeWakeRunner(RUNNER_ROOM, 0, fetcher), true);
+});
+
 test("client→host frame is delivered to the host with a sender tag prepended", async () => {
   const state = new FakeState();
   const host = ws("host", "host-dev");

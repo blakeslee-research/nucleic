@@ -37,13 +37,52 @@ public enum RelayEnrollment {
         ephemeralPublicKey: Data,
         staticKeyB64: String
     ) throws -> Data {
-        let ephPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephemeralPublicKey)
-        let shared = try staticKey.sharedSecretFromKeyAgreement(with: ephPub)
-        let sharedBytes = shared.withUnsafeBytes { Data($0) }
-        let message = Data((proofContext + staticKeyB64).utf8)
-        let mac = HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: sharedBytes))
-        return Data(mac)
+        try enrollmentPoP(
+            context: proofContext, staticKey: staticKey,
+            ephemeralPublicKey: ephemeralPublicKey, staticKeyB64: staticKeyB64)
     }
+}
+
+/// Client side of runner-pool proof-of-possession enrollment (docs/ANTIMATTER_RUNNER.md §8).
+/// The exact algorithm the relay uses (`RelayEnrollment` above; Worker counterpart
+/// `cloud/nucleic-runner/src/enroll.ts`) with a **different proof context**, so a proof captured
+/// for one service can never be replayed against the other. `poolId = sha256(static public key)`
+/// — the provisioning device's `hostID` — comes back from the Worker; the byte-level contract is
+/// pinned by `RunnerEnrollmentTests` the way the relay's is.
+public enum RunnerEnrollment {
+    /// Byte-identical to `PROOF_CONTEXT` in cloud/nucleic-runner/src/enroll.ts.
+    static let proofContext = "nucleic-runner-enroll-v1:"
+
+    /// Same wire encoding as the relay's (one identity, one spelling).
+    public static func staticKeyEncoding(_ staticPublicKey: Data) -> String {
+        base64URLNoPad(staticPublicKey)
+    }
+
+    public static func proof(
+        staticKey: Curve25519.KeyAgreement.PrivateKey,
+        ephemeralPublicKey: Data,
+        staticKeyB64: String
+    ) throws -> Data {
+        try enrollmentPoP(
+            context: proofContext, staticKey: staticKey,
+            ephemeralPublicKey: ephemeralPublicKey, staticKeyB64: staticKeyB64)
+    }
+}
+
+/// The shared PoP computation both enrollments use: `HMAC-SHA256(X25519(staticPriv, ephPub),
+/// context + staticKeyB64)`. The context string is the only thing that differs per service.
+private func enrollmentPoP(
+    context: String,
+    staticKey: Curve25519.KeyAgreement.PrivateKey,
+    ephemeralPublicKey: Data,
+    staticKeyB64: String
+) throws -> Data {
+    let ephPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephemeralPublicKey)
+    let shared = try staticKey.sharedSecretFromKeyAgreement(with: ephPub)
+    let sharedBytes = shared.withUnsafeBytes { Data($0) }
+    let message = Data((context + staticKeyB64).utf8)
+    let mac = HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: sharedBytes))
+    return Data(mac)
 }
 
 /// base64url without padding, matching Node's `Buffer.toString("base64url")` and the Worker's

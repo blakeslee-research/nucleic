@@ -106,6 +106,7 @@ struct RemoteAccessSection: View {
 /// (`nucleic.macvm.maxConcurrent`): a fan-out of sessions past it runs in-place in the host
 /// container rather than failing.
 private struct RunnerSection: View {
+    @Environment(AppStore.self) private var store
     @AppStorage(RunnerSettings.serviceEnabledKey) private var runnerEnabled = false
     @AppStorage(RunnerSettings.maxContainersKey) private var maxContainers = RunnerSettings
         .defaultMaxContainers
@@ -113,6 +114,14 @@ private struct RunnerSection: View {
         .leastSessions.rawValue
     // Dev/self-host override; empty ⇒ the production control plane.
     @AppStorage(RunnerSettings.controlURLKey) private var controlURL = ""
+
+    // Live pool state (ANTIMATTER_RUNNER §0.2 item 4): fetched on demand from the control
+    // plane through `AppStore.runnerPoolClient()`; knob changes push debounced PATCHes.
+    @State private var poolStatus: RunnerPoolStatus?
+    @State private var poolError: String?
+    @State private var poolBusy = false
+    @State private var pairingCode: String?
+    @State private var settingsPush: Task<Void, Never>?
 
     private var isDevBuild: Bool { BuildInfo.current.channel == .local }
 
@@ -144,6 +153,97 @@ private struct RunnerSection: View {
                         prompt: Text("https://runner.nucleic.blakeslee.xyz"))
                         .autocorrectionDisabled()
                 }
+
+                HStack {
+                    Button("Provision runner") { provision() }
+                        .disabled(poolBusy)
+                    Button("Refresh") { Task { await refreshStatus() } }
+                        .disabled(poolBusy)
+                    if poolBusy { ProgressView().controlSize(.small) }
+                }
+
+                if let poolError {
+                    Text(poolError).font(.caption).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let status = poolStatus {
+                    if status.instances.isEmpty {
+                        Text("No containers yet — Provision boots the host container.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(status.instances) { instance in
+                        HStack {
+                            Image(systemName: instance.tier == 0 ? "shippingbox.fill" : "shippingbox")
+                                .foregroundStyle(instance.state == "ready" && !instance.stale ? .green : .secondary)
+                            Text(instance.instanceId).font(.callout.monospaced())
+                            Text(instance.stale ? "stale" : instance.state)
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(instance.sessions) session\(instance.sessions == 1 ? "" : "s")")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if let pairingCode {
+                    // The freshly provisioned runner's one-shot join code: pair any mesh device
+                    // with it (the runner then gossips to the rest). Served exactly once per boot.
+                    Text(pairingCode)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+            }
+        }
+        // Knob changes ride to the pool debounced; the DO re-clamps server-side.
+        .onChange(of: maxContainers) { _, _ in pushKnobs() }
+        .onChange(of: balancerPolicy) { _, _ in pushKnobs() }
+    }
+
+    private func provision() {
+        poolBusy = true
+        poolError = nil
+        Task {
+            defer { poolBusy = false }
+            do {
+                let client = store.runnerPoolClient()
+                try await client.provision()
+                // Best-effort: the one-shot pairing payload of the container we just booted.
+                // 409/410 (not running yet / already served) just leaves the row hidden.
+                pairingCode = try? await client.pairingCode()
+                await refreshStatus()
+            } catch {
+                poolError = error.localizedDescription
+            }
+        }
+    }
+
+    private func refreshStatus() async {
+        do {
+            poolStatus = try await store.runnerPoolClient().status()
+            poolError = nil
+        } catch {
+            poolError = error.localizedDescription
+        }
+    }
+
+    /// Debounced Settings push — a stepper spins through values fast; only the settled one
+    /// ships. Fire-and-forget: a failure surfaces in the error row, and the DO's clamp makes
+    /// a lost update harmless (the next push carries the full knob state).
+    private func pushKnobs() {
+        settingsPush?.cancel()
+        settingsPush = Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            do {
+                try await store.runnerPoolClient().pushSettings(
+                    maxContainers: maxContainers,
+                    balancerPolicy: RunnerBalancerPolicy(rawValue: balancerPolicy))
+                poolError = nil
+            } catch {
+                poolError = error.localizedDescription
             }
         }
     }

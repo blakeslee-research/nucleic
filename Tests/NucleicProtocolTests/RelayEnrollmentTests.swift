@@ -54,4 +54,28 @@ import Crypto
         // string as its hostID so the room it advertises is the room it enrolled for.
         #expect(DeviceIdentity.hostID(ofStaticKey: hex(staticPubHex)) == expectedRoomID)
     }
+
+    // MARK: - Runner-pool enrollment (docs/ANTIMATTER_RUNNER.md §8)
+
+    // Same key material, the runner Worker's context ("nucleic-runner-enroll-v1:"). Vector
+    // produced by the identical X25519+HMAC computation cloud/nucleic-runner/src/enroll.ts
+    // runs (cross-checked: the relay-context value from the same computation reproduces
+    // `expectedProofHex` above byte-for-byte).
+    private let expectedRunnerProofHex = "718a5efaae22ddea90990398a75bdf67bc368ae4128ffce3eb06f7ee6cdc74bc"
+
+    @Test func runnerProofMatchesTheWorkerVector() throws {
+        let staticKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: hex(staticPrivHex))
+        let proof = try RunnerEnrollment.proof(
+            staticKey: staticKey,
+            ephemeralPublicKey: hex(ephPubHex),
+            staticKeyB64: expectedStaticKeyB64)
+        #expect(proof == hex(expectedRunnerProofHex))
+        // The two services' proofs must differ — the context string is the anti-replay boundary.
+        #expect(proof != hex(expectedProofHex))
+    }
+
+    @Test func runnerStaticKeyEncodingMatchesTheRelay() {
+        // One identity, one spelling: both enrollments send the identical staticKey string.
+        #expect(RunnerEnrollment.staticKeyEncoding(hex(staticPubHex)) == expectedStaticKeyB64)
+    }
 }
