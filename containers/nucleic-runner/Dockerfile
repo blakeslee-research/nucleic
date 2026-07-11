@@ -39,6 +39,30 @@ FROM ghcr.io/abkslm/nucleic-sandbox:v6
 
 COPY nucleicd /usr/local/bin/nucleicd
 
+# Reachability transport, split by who operates the runner (WITH_TAILSCALE build arg):
+#   • Nucleic-hosted (default, WITH_TAILSCALE=0): reachable ONLY over Nucleic's own relay infra
+#     (nucleicd listens relay-only), so no tailscale is installed — it would be dead weight the
+#     cloud runner never uses. This is the image CI builds + pushes to Cloudflare
+#     (.github/workflows/runner-image.yml).
+#   • Self-hosted (WITH_TAILSCALE=1, built + tagged separately — e.g. `:self-hosted`): an operator
+#     may want the container reachable over THEIR tailnet, so we install the OS-level tailscale
+#     package here. (nucleicd's own Tailnet transport is TailscaleKit, which is Darwin-only and has
+#     no Linux build, so on Linux "tailscale" can only mean the system daemon — the operator brings
+#     a TS_AUTHKEY and runs `tailscaled` + `tailscale up` alongside the daemon.) See
+#     containers/nucleic-runner/README.md "Self-hosted variant".
+ARG WITH_TAILSCALE=0
+RUN if [ "$WITH_TAILSCALE" = "1" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends curl ca-certificates \
+        && curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg \
+            -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
+        && curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.tailscale-keyring.list \
+            -o /etc/apt/sources.list.d/tailscale.list \
+        && apt-get update \
+        && apt-get install -y --no-install-recommends tailscale \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 # The runner's store lives on the container's own (ephemeral) disk; durable state rides git
 # remotes + checkpoints per CLOUD_RUNTIME §3.5. Fixed path so checkpoint tooling can find it.
 ENV NUCLEIC_RUNNER_DATA_DIR=/var/lib/nucleic-runner

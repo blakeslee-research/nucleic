@@ -38,9 +38,14 @@ let (appProductName, channelDefine): (String, String) = {
 // `nucleicd` runner host compiles for Linux with the Apple-only surface gated out — no SwiftUI
 // app or spikes, no Apple containerization (the cloud container IS the sandbox;
 // `RunSpec.container` stays nil), CryptoKit backed by swift-crypto inside NucleicProtocol.
-// `#if os(Linux)` here runs at manifest-evaluation time on the build machine. The Apple-only
+// `#if os(Linux)` here runs at manifest-evaluation time on the build machine. Most Apple-only
 // *package dependencies* stay declared on Linux so dependency resolution (and Package.resolved)
-// is identical on every platform; their products are simply never linked there.
+// is identical on every platform; their products are simply never linked there. The exception is
+// Sparkle: SwiftPM clones EVERY declared package during resolution regardless of platform
+// conditions on its products, and Sparkle is a large repo the Linux runner-container build can
+// never use (its only consumer, NucleicApp, isn't built here). So it's dropped from the Linux
+// dependency list below (`onLinux ? [] : [...]`) to keep the `nucleicd` cross-build lean —
+// Package.resolved parity is worth less than not fetching a heavy, unusable dependency.
 #if os(Linux)
 let onLinux = true
 #else
@@ -206,12 +211,16 @@ let package = Package(
         // holds only within a minor version); to bump, re-vendor the new commit and re-apply the
         // patch. All framework calls are centralized in `ContainerEngine`/`MemoryBalloon`.
         .package(path: "third_party/containerization"),
+    ] + (onLinux ? [] : [
         // Sparkle — in-app auto-update for the directly-distributed (non-App-Store) macOS
         // builds. macOS-only and used ONLY by the NucleicApp executable target, so the iOS
         // resolution of the package graph never compiles it. Updates are delivered as signed,
         // notarized DMGs described by a per-channel appcast (see BUILD.md "Auto-update").
+        // Excluded from the Linux graph (see the manifest note above): NucleicApp isn't built for
+        // the runner container, and leaving it declared makes `swift build --product nucleicd`
+        // clone Sparkle's large repo during resolution for a target that can never use it.
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.0"),
-    ],
+    ]),
     targets: [
         // Pure, platform-agnostic: identifiers, the AgentEvent model, the sync wire
         // protocol (ClientMsg/HostMsg), CBOR framing, and the Noise SecureChannel.

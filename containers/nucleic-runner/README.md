@@ -28,6 +28,24 @@ aarch64 (glibc) and **x86_64** (the fully-static musl build, run under qemu).
   wrangler containers push registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner:v1
   ```
 
+## Self-hosted variant (tailscale)
+
+The image ships in two flavours, chosen by the `WITH_TAILSCALE` build arg:
+
+- **Nucleic-hosted (default, `WITH_TAILSCALE=0`)** — what CI builds and pushes to Cloudflare.
+  These runners are reachable **only over Nucleic's relay infra** (`nucleicd` listens relay-only),
+  so no tailscale is installed; it would be dead weight the cloud runner never uses.
+- **Self-hosted (`WITH_TAILSCALE=1`)** — for an operator who wants the container reachable over
+  **their own tailnet**. This installs the OS-level `tailscale` package. Build + tag it separately:
+  ```sh
+  docker build --platform linux/amd64 --build-arg WITH_TAILSCALE=1 \
+    -t nucleic-runner:self-hosted containers/nucleic-runner
+  ```
+  `nucleicd`'s own Tailnet transport (`TailscaleKit`) is Darwin-only with no Linux build, so on
+  Linux "tailscale" means the **system daemon**: the operator supplies a `TS_AUTHKEY` and runs
+  `tailscaled` + `tailscale up` alongside `nucleicd` (nothing starts it automatically — the default
+  entrypoint is just the daemon). A Mac self-host needs no container at all — see **Building** above.
+
 ## Registry — Cloudflare's managed registry (not GHCR)
 
 The image the `containers` block deploys lives in **Cloudflare's own managed registry**
