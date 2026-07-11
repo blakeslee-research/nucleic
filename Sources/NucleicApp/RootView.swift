@@ -59,6 +59,7 @@ struct RootView: View {
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
+    @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
 
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
@@ -228,10 +229,9 @@ struct RootView: View {
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
             .sheet(item: $convertingProject) { ConvertToControlSheet(project: $0) }
         }
-        // Pin the unified toolbar's glass so it always renders its material. Left to the
-        // automatic scroll-edge behavior it intermittently dropped to a flat, unblurred
-        // fill (showing the BuildBanner color flat beneath it) until a resize or sidebar
-        // toggle forced it to re-materialize; pinning `.visible` keeps the glass on.
+        // Pin the unified toolbar's background so it never falls through to the clear
+        // host window. Full Glass keeps the system toolbar material; with Full Glass off,
+        // explicitly paint the opaque app surface to match the detail pane below it.
         // Keep the on-device-model activity light live the whole time the window is up,
         // so the toolbar reflects soft-AI work running in any session, not just the open one.
         .task { await afmActivity.run() }
@@ -249,7 +249,7 @@ struct RootView: View {
             syncPictureInPictureMonitor()
         }
         .onChange(of: panels.hasVMMonitor) { syncPictureInPictureMonitor() }
-        .toolbarBackground(.visible, for: .windowToolbar)
+        .modifier(WindowToolbarSurface(fullGlass: ultraGlass))
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
         .background { ToolbarGlassKeeper() }
@@ -1343,6 +1343,21 @@ extension SessionStatus {
     func label(disposition: TurnDisposition?) -> String {
         if self == .awaitingInput, disposition == .completed { return "Done" }
         return displayName
+    }
+}
+
+private struct WindowToolbarSurface: ViewModifier {
+    let fullGlass: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if fullGlass {
+            content.toolbarBackground(.visible, for: .windowToolbar)
+        } else {
+            content
+                .toolbarBackground(AppTheme.background, for: .windowToolbar)
+                .toolbarBackground(.visible, for: .windowToolbar)
+        }
     }
 }
 
