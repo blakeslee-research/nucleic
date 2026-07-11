@@ -209,6 +209,10 @@ public actor PeerClient {
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
     private var mergeRoster: (@Sendable (MeshRosterPush, String) async -> Void)?
+    /// Where a runner-pool credential a peer shares lands (ANTIMATTER_RUNNER item 4). Set by the
+    /// app to route into `AppStore.mergeRunnerPoolCredential` (newest `updatedAt` wins). Nil in
+    /// tests/minimal hosts → dropped.
+    private var mergePoolCredential: (@Sendable (WireRunnerPoolCredential) async -> Void)?
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
@@ -266,6 +270,14 @@ public actor PeerClient {
     /// Route rosters gossiped by peer Macs into the app's single merge path (mesh "join").
     public func setMeshRosterHandler(_ handler: @escaping @Sendable (MeshRosterPush, String) async -> Void) {
         mergeRoster = handler
+    }
+
+    /// Route runner-pool credentials shared by peer Macs into the app's merge path
+    /// (ANTIMATTER_RUNNER item 4).
+    public func setRunnerPoolCredentialHandler(
+        _ handler: @escaping @Sendable (WireRunnerPoolCredential) async -> Void
+    ) {
+        mergePoolCredential = handler
     }
 
     /// Push a fresh roster to every connected peer Mac that speaks roster gossip (mesh "join").
@@ -719,6 +731,10 @@ public actor PeerClient {
                 // The peer issued us admission to its relay room — persist it so a later reconnect
                 // can dial that stable room when the peer's LAN port has gone stale (mesh healing).
                 await persistRelayMembership(membership, for: deviceID)
+            case .runnerPoolCredential(let credential):
+                // The peer shared the owner's runner-pool credential (ANTIMATTER_RUNNER item 4) —
+                // merge it (newest updatedAt wins) so this Mac manages the same pool.
+                await mergePoolCredential?(credential)
             case .peerList(let peers):
                 setPresence(deviceID) { $0.remotePeers = peers }
             case .meshRoster(let push):

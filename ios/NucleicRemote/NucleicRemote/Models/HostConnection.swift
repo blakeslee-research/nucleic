@@ -647,7 +647,10 @@ final class HostConnection {
             // The host settled a createProject we sent — hand it up so the Add Project sheet
             // resolves (success or failure). Correlation by requestID happens in RemoteStore.
             callbacks.projectCreated(outcome)
-        case .intelligenceRequest, .credentialNeeded, .credentialUpdate:
+        case .intelligenceRequest, .credentialNeeded, .credentialUpdate,
+             // The owner's runner-pool credential (item 4) — inert until the phone grows a
+             // pool-management surface; Macs are the managers today.
+             .runnerPoolCredential:
             // Antimatter runner verbs (docs/ANTIMATTER_RUNNER.md §5–6): a runner host delegating
             // intelligence work or asking for / mirroring sealed credentials. Inert here until the
             // phone-side executor/vault land — and a host only sends these to clients that

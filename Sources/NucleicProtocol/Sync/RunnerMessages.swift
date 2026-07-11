@@ -162,6 +162,39 @@ public struct WireProjectCreated: Sendable, Codable, Equatable {
     }
 }
 
+// MARK: - Pool credential on the mesh (docs/ANTIMATTER_RUNNER.md §8, §0.2 item 4)
+
+/// The owner's runner-pool credential riding the mesh: pushed post-hello to control-scope
+/// peers (`HostMsg.runnerPoolCredential`) the way relay memberships are, so every trusted
+/// device manages the SAME pool — rather than PoP-enrolling its own, which rotates the secret
+/// out from under whoever shared it. Receivers converge on `updatedAt` (newest wins), the
+/// mesh's usual monotonic-merge discipline.
+public struct WireRunnerPoolCredential: Sendable, Codable, Equatable {
+    /// `sha256(enrolling device's static key)` — which pool this credential manages.
+    public let poolID: String
+    public let secret: String
+    /// Control-plane base URL override (dev/self-host); nil ⇒ production.
+    public let url: String?
+    /// When this revision was minted (enrollment/rotation time) — the merge key.
+    public let updatedAt: Date
+
+    public init(poolID: String, secret: String, url: String? = nil, updatedAt: Date) {
+        self.poolID = poolID
+        self.secret = secret
+        self.url = url
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey { case poolID = "poolId", secret, url, updatedAt }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.poolID = try c.decode(String.self, forKey: .poolID)
+        self.secret = try c.decode(String.self, forKey: .secret)
+        self.url = try c.decodeIfPresent(String.self, forKey: .url)
+        self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+    }
+}
+
 // MARK: - Credential mesh
 
 /// What a mirrored credential record is (docs/ANTIMATTER_RUNNER.md §6). Raw-string-backed so

@@ -652,6 +652,23 @@ actor ConnectionHandler {
         send(.relayMembership(membership))
     }
 
+    /// Share the owner's runner-pool credential (ANTIMATTER_RUNNER item 4). Control scope
+    /// only — the credential grants pool management (provision/stop/cap), the same trust tier
+    /// as the other control verbs. Called by `SyncHost` after registration.
+    func deliverRunnerPoolCredential(_ credential: WireRunnerPoolCredential) {
+        guard grantedScope >= .control, session != nil else { return }
+        send(.runnerPoolCredential(credential))
+    }
+
+    /// Ask this device for the credentials the runner lacks (ANTIMATTER_RUNNER §6). Approve
+    /// scope — the same trust that lets a device answer approvals lets it be asked for (and
+    /// volunteer) credentials; the reply only ever carries boxes sealed to the runner's key.
+    /// Called by `SyncHost` after registration.
+    func deliverCredentialNeed(_ need: WireCredentialNeed) {
+        guard grantedScope >= .approve, session != nil else { return }
+        send(.credentialNeeded(need))
+    }
+
     /// Push the current mesh roster to this client (mesh "join"), when membership changed while it
     /// was connected. A no-op for a client that didn't advertise `canSyncRoster` (it stays on the
     /// display-only `listPeers` path). Called by `SyncHost` fanout.

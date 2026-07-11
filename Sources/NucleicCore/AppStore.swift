@@ -7360,6 +7360,61 @@ public final class AppStore: ConflictArbiter {
         return client
     }
 
+    /// The runner-pool credential this device holds, for the post-hello mesh push
+    /// (`HostMsg.runnerPoolCredential` — ANTIMATTER_RUNNER item 4).
+    public func runnerPoolCredential() async -> WireRunnerPoolCredential? {
+        guard let credential = RunnerPoolCredentialStore.load() else { return nil }
+        return WireRunnerPoolCredential(
+            poolID: credential.poolID, secret: credential.secret,
+            url: credential.url, updatedAt: credential.updatedAt)
+    }
+
+    /// The runner's credential-mesh receiving half (ANTIMATTER_RUNNER §6, item 5): set by
+    /// nucleicd at boot; nil on a cockpit Mac. Gates `canReceiveSealedCredentials`, the
+    /// post-hello `credentialNeeded` push, and the landing of provisioned records.
+    public var runnerCredentialVault: RunnerCredentialVault?
+
+    /// What this host asks connected devices for (`HostMsg.credentialNeeded`): the missing
+    /// kinds + the sealing key. Nil when there's no vault (a Mac) or nothing is missing.
+    public func credentialNeed() async -> WireCredentialNeed? {
+        guard let vault = runnerCredentialVault else { return nil }
+        let missing = vault.missingKinds()
+        guard !missing.isEmpty else { return nil }
+        let key = vault.sealingPublicKey
+        guard !key.isEmpty else { return nil }
+        return WireCredentialNeed(kinds: missing, sealingPublicKey: key)
+    }
+
+    /// Land credential records a device sealed to this runner's key (ANTIMATTER_RUNNER §6).
+    /// A record that fails to open (sealed to a stale key, replayed AAD) or has no landing
+    /// path is skipped — the rest still land; the device re-answers a future `credentialNeeded`.
+    public func receiveCredentialProvision(
+        _ envelope: SealedCredentialEnvelope, from deviceID: String
+    ) async {
+        guard let vault = runnerCredentialVault else { return }
+        for record in envelope.records {
+            do {
+                let path = try vault.land(record)
+                print("nucleicd: credential \(record.kind.rawValue) landed at \(path) (from \(deviceID.prefix(8)))")
+            } catch {
+                print("nucleicd: credential \(record.kind.rawValue) failed to land: \(error)")
+            }
+        }
+    }
+
+    /// Merge a runner-pool credential shared over the mesh (item 4): newest `updatedAt` wins —
+    /// a rotation (re-enroll) invalidates older secrets, so freshest is always the live one.
+    /// Persists and hands the revision to any in-flight client so it takes effect immediately.
+    public func mergeRunnerPoolCredential(_ incoming: WireRunnerPoolCredential) async {
+        let current = RunnerPoolCredentialStore.load()
+        guard incoming.updatedAt > (current?.updatedAt ?? .distantPast) else { return }
+        let credential = RunnerPoolCredential(
+            poolID: incoming.poolID, secret: incoming.secret,
+            url: incoming.url, updatedAt: incoming.updatedAt)
+        RunnerPoolCredentialStore.save(credential)
+        await runnerPool?.adopt(credential)
+    }
+
     /// Bring the embedded Tailscale node up and bind the sync listener to it on the fixed
     /// tailnet port. The node may already be registered — the user can turn the Tailnet
     /// method on before remote access, which brings it up early — so `bringUpTailnetNode`
@@ -7503,6 +7558,10 @@ public final class AppStore: ConflictArbiter {
         // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
         await client.setMeshRosterHandler { [weak self] push, deviceID in
             await self?.mergeMeshRoster(push, from: deviceID)
+        }
+        // Adopt a runner-pool credential a peer shares (ANTIMATTER_RUNNER item 4), newest wins.
+        await client.setRunnerPoolCredentialHandler { [weak self] credential in
+            await self?.mergeRunnerPoolCredential(credential)
         }
         // Do all the actor hops on the *local* client first, before publishing it, so a stop
         // landing in these awaits can't observe (or race) a half-installed peerClient.
@@ -7924,6 +7983,10 @@ extension AppStore: SyncHostBridge {
             canPushToStartLiveActivity: true,
             canMintPairingCode: true,
             canReceiveForegroundState: true,
+            // Sealed-credential ingestion (ANTIMATTER_RUNNER §6): only a host with a runner
+            // vault (nucleicd sets one at boot) — a cockpit Mac neither asks for nor lands
+            // mesh credentials today.
+            canReceiveSealedCredentials: runnerCredentialVault != nil,
             // Clone-and-register (CLOUD_RUNTIME §4.3): the same `addClonedProject` the Mac's
             // own "clone" sheet uses, so any AppStore-backed host — cockpit or runner — can be
             // seeded with a project from a device.

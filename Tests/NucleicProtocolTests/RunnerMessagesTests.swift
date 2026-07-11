@@ -153,6 +153,20 @@ import Crypto
         #expect(request.requestID == nil)
     }
 
+    @Test func runnerPoolCredentialRoundTripsThroughEnvelope() throws {
+        let credential = WireRunnerPoolCredential(
+            poolID: String(repeating: "f", count: 64), secret: "s3cret",
+            url: "https://runner.dev.example", updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        #expect(try roundTrip(HostMsg.runnerPoolCredential(credential)) == .runnerPoolCredential(credential))
+
+        // URL omitted (the production control plane) must decode, not throw.
+        let minimal = Data(
+            #"{"poolId":"abc","secret":"s","updatedAt":700000000}"#.utf8)
+        let decoded = try JSONDecoder().decode(WireRunnerPoolCredential.self, from: minimal)
+        #expect(decoded.url == nil)
+        #expect(decoded.poolID == "abc")
+    }
+
     @Test func projectCreatedRoundTripsThroughEnvelope() throws {
         let success = WireProjectCreated(
             requestID: "req-1", projectID: ProjectID(rawValue: UUID().uuidString), name: "Proj")
