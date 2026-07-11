@@ -233,9 +233,8 @@ private struct AppearanceSettingsTab: View {
             }
 
             Section("Materials") {
-                Toggle("Ultra-glassy mode", isOn: $ultraGlass)
-                Text("Backs the main pane with the sidebar's glass instead of a flat fill, "
-                     + "tinted nearly opaque in the current theme color.")
+                Toggle("Full Glass", isOn: $ultraGlass)
+                Text("Full Glass mode replaces most opaque surfaces with the system glass material.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

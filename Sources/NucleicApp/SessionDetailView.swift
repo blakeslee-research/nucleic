@@ -816,6 +816,7 @@ struct SessionDetailView: View {
             .buttonStyle(.plain).help("Rename chat")
         }
         .padding(12)
+        .background(DetailSurface(layer: .inner))
     }
 
     private func summaryCardView() -> some View {
