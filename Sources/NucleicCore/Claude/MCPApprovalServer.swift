@@ -325,8 +325,9 @@ public actor MCPApprovalServer {
     /// lightest rung of isolation below a VM. One tool, multiple `op`s: `create` brings up a fresh
     /// container from an image (defaulting to the agent's own sandbox image) and returns its `name`;
     /// `exec` runs a shell `command` inside a named container; `stop`/`remove` tear it down; `list`
-    /// enumerates the containers this session created. The `create`/`exec`/`stop`/`remove` ops are
-    /// approval-gated (like `host_exec`/`mac_vm_exec`); `list` is a read-only query.
+    /// enumerates the containers this session created. All operations are authorized by session
+    /// ownership: the handler only resolves names from the calling session's private container map,
+    /// so none of these operations can target a host resource or another session's container.
     public struct ContainerToolCall: Sendable {
         /// One of: `create`, `exec`, `stop`, `remove`, `list`.
         public let op: String
@@ -339,7 +340,8 @@ public actor MCPApprovalServer {
         public let command: String?
         /// For `exec`: the working directory inside the container; nil → the image default.
         public let workdir: String?
-        /// The agent's stated justification, surfaced on the approval card as an *unverified claim*.
+        /// Legacy caller-supplied context. Kept wire-compatible with older clients; agent-owned
+        /// container operations do not require a justification or a separate approval.
         public let reason: String
         public init(
             op: String, name: String? = nil, image: String? = nil, command: String? = nil,
@@ -2019,8 +2021,9 @@ public actor MCPApprovalServer {
                                 + "sandbox image; optional `name` label) and returns its `name`; `exec` runs "
                                 + "a `command` (optional `workdir`) in the named container; `stop` and "
                                 + "`remove` tear it down; `list` returns the containers you created. "
-                                + "`create`/`exec`/`stop`/`remove` need user approval (pass `reason`); `list` "
-                                + "is a free query. Returns {ok, name, names, message} or, for `exec`, "
+                                + "Every operation is limited to containers created by this session, so "
+                                + "no separate approval is required. Returns {ok, name, names, message} "
+                                + "or, for `exec`, "
                                 + "{exit_code, stdout, stderr}."),
                         "inputSchema": .object([
                             "type": .string("object"),
@@ -2053,9 +2056,7 @@ public actor MCPApprovalServer {
                                 "reason": .object([
                                     "type": .string("string"),
                                     "description": .string(
-                                        "Why you need this container op. Required for "
-                                            + "create/exec/stop/remove; empty or vague reasons are "
-                                            + "rejected."),
+                                        "Optional legacy context for the container operation."),
                                 ]),
                             ]),
                             "required": .array([.string("op")]),
