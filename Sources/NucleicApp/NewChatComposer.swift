@@ -42,6 +42,9 @@ struct NewChatComposer: View {
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
     @State private var useWorktree = true
+    /// Mesh dispatch: run the new chat here (false) or auto-route it to the best eligible
+    /// host on the mesh (true). Shown only when a connected peer could actually take it.
+    @State private var runOnMesh = false
     /// Chat mode: when on, this composer starts an ephemeral, out-of-project (Scratch) chat instead
     /// of a project chat — the project/branch/worktree/ship/attach affordances are hidden and the
     /// chat opens in its own popup window. Toggled by the "Ephemeral" button.
@@ -169,6 +172,31 @@ struct NewChatComposer: View {
                         .help(useWorktree
                             ? "Run on an isolated worktree branched from \(effectiveBranch)."
                             : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
+                    }
+                    // Mesh dispatch: a local project held by an eligible connected peer can run
+                    // "wherever fits" — the dispatcher ranks candidates (this Mac included) and
+                    // routes with an acknowledged, idempotent start. Hidden when no peer could
+                    // take it (the common single-Mac case), so the composer stays uncluttered.
+                    if !isRemoteProject, let project = selectedProject,
+                       store.meshDispatchAvailable(for: project) {
+                        Menu {
+                            Picker("Run on", selection: $runOnMesh) {
+                                Text("This Mac").tag(false)
+                                Text("Mesh (automatic)").tag(true)
+                            }
+                            .pickerStyle(.inline)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: runOnMesh
+                                    ? "antenna.radiowaves.left.and.right" : "desktopcomputer")
+                                Text(runOnMesh ? "Mesh" : "This Mac")
+                                Image(systemName: "chevron.down").font(.caption2)
+                            }
+                        }
+                        .menuStyle(.button)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("Where the new chat runs: this Mac, or auto-routed to the best host on your mesh.")
                     }
                 }
                 Spacer()
@@ -617,6 +645,26 @@ struct NewChatComposer: View {
             Task {
                 await store.startRemoteChat(
                     in: summary, message: text, model: model, effort: effort, auto: auto)
+            }
+            if floating { dismiss() }
+            return
+        }
+        // Mesh destination: hand the start to the dispatcher, which ranks eligible hosts
+        // (this Mac included) and routes with an acknowledged, idempotent start. Attachments
+        // can't ride a dispatch (same wire limits as a remote start) — say so, keep them staged.
+        if runOnMesh, let project = selectedProject, store.meshDispatchAvailable(for: project) {
+            guard !trimmed.isEmpty else { return }
+            draft = ""
+            if !attachments.isEmpty {
+                store.lastError = "Attachments can't ride a mesh dispatch yet — the chat started without them."
+            }
+            let text = SingularityPreparation.prepare(trimmed)
+            let model = effectiveModel
+            let effort = effectiveEffort
+            let auto = effectiveAuto
+            Task {
+                await store.dispatchChatToMesh(
+                    project: project, message: text, model: model, effort: effort, auto: auto)
             }
             if floating { dismiss() }
             return

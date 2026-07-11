@@ -300,6 +300,68 @@ import NucleicProtocol
         await a.host.stop()
     }
 
+    /// Mesh casting over a real PeerClient↔SyncHost pair: the dial subscribes with the
+    /// provider's cursors (covering every held origin), the host's catch-up batches and live
+    /// casts route into the ingest handler, tagged with the peer's deviceID.
+    @Test func subscribesToPeerCastsAndRoutesThemToTheHandler() async throws {
+        actor CastSink {
+            private(set) var events: [(PeerClient.PeerCastEvent, String)] = []
+            func record(_ e: PeerClient.PeerCastEvent, _ from: String) { events.append((e, from)) }
+        }
+        let originC = String(repeating: "cc", count: 32)
+        let catchUp = CastCatchUp(
+            originHostID: originC, channel: "activity", mode: .stream, batchIndex: 0,
+            casts: [WireCast(
+                originHostID: originC, channel: "activity", castSeq: 3, mode: .stream,
+                typeID: "t.v1", payload: Data([3]), sentAt: Date(timeIntervalSince1970: 1))],
+            complete: true, tipSeq: 3)
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canCast: true),
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        await bridge.setCastCatchUp(
+            tips: [CastTip(originHostID: originC, channel: "activity", mode: .stream, tipSeq: 3, floorSeq: 1)],
+            batches: ["\(originC)/activity": [catchUp]])
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, _) = makePeerClient(dialer: dialer)
+        let sink = CastSink()
+        await b.setCastHandlers(
+            cursors: {
+                [CastCursor(originHostID: originC, channel: "activity", afterSeq: 2)]
+            },
+            ingest: { event, from in await sink.record(event, from) })
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)).qrString())
+
+        // The catch-up batch arrived, tagged with A's deviceID, and A saw B's cursor.
+        let received = await poll { await sink.events }
+        guard case .catchUp(let got) = received.first?.0 else {
+            Issue.record("no catch-up routed"); return
+        }
+        #expect(got == catchUp)
+        #expect(received.first?.1 == a.identity.hostID)
+        let requests = await poll { await bridge.castCatchUpRequests }
+        #expect(requests.first?.afterSeq == 2)
+
+        // A live cast pushed by A lands too.
+        let live = WireCast(
+            originHostID: originC, channel: "activity", castSeq: 4, mode: .stream,
+            typeID: "t.v1", payload: Data([4]), sentAt: Date(timeIntervalSince1970: 2))
+        await bridge.push(.casts([live]))
+        let all = await poll {
+            (await sink.events).filter { if case .live = $0.0 { return true } else { return false } }
+        }
+        guard case .live(let liveCasts) = all.first?.0 else {
+            Issue.record("no live cast routed"); return
+        }
+        #expect(liveCasts == [live])
+
+        await b.stop()
+        await a.host.stop()
+    }
+
     /// Mesh session sync: a peer's session list mirrors into presence on connect, stays live via the
     /// host's `.sessionUpdated` broadcasts, and leaves the view when the peer is forgotten.
     @Test func mirrorsPeerSessionsAndClearsOnLeave() async throws {

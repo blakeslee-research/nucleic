@@ -221,6 +221,9 @@ struct NucleicApp: App {
                     // abandoned locks now; a tombstoned source's commit finishes when its peer
                     // reconnects (via `meshPeersChanged`).
                     await store.recoverInterruptedTransfers()
+                    // Seed the fleet activity feed from the durable cast table (mesh casting) —
+                    // items published while the app was closed render immediately.
+                    await store.seedActivityFeed()
                     await store.loadTodos()
                     await reconcileDefaultModel()
                     store.startQuotaPolling()

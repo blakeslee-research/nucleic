@@ -116,6 +116,14 @@ final class HostConnection {
         /// The outcome of a `createProject` this phone sent (CLOUD_RUNTIME §4.3), correlated by
         /// requestID — settle the Add Project sheet (the project row rides the dashboard push).
         var projectCreated: (WireProjectCreated) -> Void = { _ in }
+        /// The cursors this connection's `castSubscribe` carries (mesh casting) — the merged
+        /// ledger's tips across EVERY origin, so any connected Mac tops up any origin's gap.
+        var castCursors: () -> [CastCursor] = { [] }
+        /// A live batch of mesh casts from this host — RemoteStore applies it to the merged
+        /// ledger (identity dedup absorbs the same cast arriving via N Macs).
+        var castsReceived: ([WireCast]) -> Void = { _ in }
+        /// One catch-up batch for one (origin, channel) of the cast feed.
+        var castCatchUp: (CastCatchUp) -> Void = { _ in }
     }
     private let callbacks: Callbacks
 
@@ -402,7 +410,9 @@ final class HostConnection {
             clientCaps: WireClientCapabilities(
                 mesh: 1, canSyncRoster: true,
                 canProvideIntelligence: PhoneIntelligenceExecutor.isSupported,
-                intelligenceProfile: PhoneIntelligenceExecutor.profile))
+                intelligenceProfile: PhoneIntelligenceExecutor.profile,
+                // Mesh casting: receive the activity feed / messages / runner presence.
+                canCast: true))
         self.client = client
         consume(client, pairingPayload: pairingPayload)
     }
@@ -504,6 +514,12 @@ final class HostConnection {
             callbacks.didUpdate()
             send(.listSessions)
             send(.listDashboard)
+            // Mesh casting: subscribe with the merged ledger's cursors (every origin we hold) —
+            // this host serves the gaps for its own casts AND any peer's casts it mirrors, so a
+            // phone converges even when a cast's origin is offline.
+            if welcome.capabilities.canCast {
+                send(.castSubscribe(CastSubscribe(cursors: callbacks.castCursors())))
+            }
             // Warm-resubscribe from what we already have, so a reconnect on a long transcript replays
             // only the gap rather than snapping back to the host's 200-event tail.
             if let id = openSessionID {
@@ -661,6 +677,16 @@ final class HostConnection {
                 let result = await PhoneIntelligenceExecutor.execute(request)
                 self?.send(.intelligenceResult(result))
             }
+        case .chatStarted:
+            // Mesh-dispatch ack — the phone doesn't drive mesh dispatch yet (the Mac composer
+            // does); inert until the iOS "Auto (Mesh)" destination lands.
+            break
+        case .casts(let batch):
+            // Live mesh casts — up to the merged ledger (identity dedup across N connections).
+            callbacks.castsReceived(batch.casts)
+        case .castCatchUp(let catchUp):
+            // One catch-up batch for one (origin, channel) — `reset` handling lives in the ledger.
+            callbacks.castCatchUp(catchUp)
         case .credentialNeeded, .credentialUpdate,
              // The owner's runner-pool credential (item 4) — inert until the phone grows a
              // pool-management surface; Macs are the managers today.

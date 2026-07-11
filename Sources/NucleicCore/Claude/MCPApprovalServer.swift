@@ -553,6 +553,11 @@ public actor MCPApprovalServer {
     public typealias OrchestraReplyToWorkerServerHandler = @Sendable (OrchestraReplyToWorkerCall) async -> OrchestraReplyResult
     /// Worker-side: `nucleic_ask_supervisor` — routes a question to the supervisor and blocks for the reply.
     public typealias OrchestraAskSupervisorServerHandler = @Sendable (OrchestraAskSupervisorCall) async -> OrchestraAskSupervisorResult
+    /// Mesh messaging: `nucleic_send_message` — publish an app-level message onto the mesh
+    /// (host-mediated; provenance is stamped host-side). Returns the tool's result text.
+    public typealias MeshSendMessageHandler = @Sendable (MeshSendRequest) async -> String
+    /// Mesh messaging: `nucleic_subscribe_topic` — subscribe this session to a broadcast topic.
+    public typealias MeshSubscribeTopicHandler = @Sendable (String) async -> String
     public typealias VMControlHandler = @Sendable (VMControlCall) async -> VMControlReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
@@ -630,6 +635,12 @@ public actor MCPApprovalServer {
     /// Worker asks its supervisor and blocks for the reply.
     public static let orchestraAskSupervisorToolName = "nucleic_ask_supervisor"
     public static let qualifiedOrchestraAskSupervisorToolName = "mcp__nucleic__nucleic_ask_supervisor"
+    /// Mesh messaging (mesh casting "messages" channel): send a message to a session/topic.
+    public static let meshSendMessageToolName = "nucleic_send_message"
+    public static let qualifiedMeshSendMessageToolName = "mcp__nucleic__nucleic_send_message"
+    /// Mesh messaging: subscribe this session to a broadcast topic.
+    public static let meshSubscribeTopicToolName = "nucleic_subscribe_topic"
+    public static let qualifiedMeshSubscribeTopicToolName = "mcp__nucleic__nucleic_subscribe_topic"
 
     #if canImport(Network)
     private var listener: NWListener?
@@ -665,6 +676,8 @@ public actor MCPApprovalServer {
     private var orchestraSuperviseHandlers: [String: OrchestraSuperviseServerHandler] = [:]
     private var orchestraReplyToWorkerHandlers: [String: OrchestraReplyToWorkerServerHandler] = [:]
     private var orchestraAskSupervisorHandlers: [String: OrchestraAskSupervisorServerHandler] = [:]
+    private var meshSendMessageHandlers: [String: MeshSendMessageHandler] = [:]
+    private var meshSubscribeTopicHandlers: [String: MeshSubscribeTopicHandler] = [:]
     private var macVMControlHandlers: [String: VMControlHandler] = [:]
     private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
@@ -1203,6 +1216,18 @@ public actor MCPApprovalServer {
         orchestraAskSupervisorHandlers[token] = handler
     }
 
+    /// Register the mesh-messaging handlers — advertises `nucleic_send_message` /
+    /// `nucleic_subscribe_topic` and routes them to the host's mediated publish path
+    /// (mesh casting "messages" channel). Registered only when agent messaging is enabled.
+    public func registerMeshMessaging(
+        token: String,
+        send: @escaping MeshSendMessageHandler,
+        subscribe: @escaping MeshSubscribeTopicHandler
+    ) {
+        meshSendMessageHandlers[token] = send
+        meshSubscribeTopicHandlers[token] = subscribe
+    }
+
     /// Register the per-session `mac_vm_control` handler — advertises the tool and routes the agent's
     /// macOS-VM lifecycle ops (status/stop/suspend/resume/restart/kill) to the VM manager.
     public func registerMacVMControl(token: String, handler: @escaping VMControlHandler) {
@@ -1290,6 +1315,8 @@ public actor MCPApprovalServer {
         orchestraSuperviseHandlers.removeValue(forKey: token)
         orchestraReplyToWorkerHandlers.removeValue(forKey: token)
         orchestraAskSupervisorHandlers.removeValue(forKey: token)
+        meshSendMessageHandlers.removeValue(forKey: token)
+        meshSubscribeTopicHandlers.removeValue(forKey: token)
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
@@ -2205,6 +2232,64 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Mesh messaging — advertised only when the user enabled agent messaging in Settings.
+            if meshSendMessageHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.meshSendMessageToolName),
+                        "description": .string(
+                            "Send a short app-level message to another Nucleic session or device "
+                                + "on this user's mesh (their other Macs/runners), or broadcast it "
+                                + "on a topic. Use it to coordinate with agent sessions running "
+                                + "elsewhere — hand off findings, signal readiness, request "
+                                + "artifacts. Pass exactly one destination: `topic` (delivered to "
+                                + "sessions subscribed via nucleic_subscribe_topic), or `to` (a "
+                                + "host's name or id) with optional `session` (a session id on "
+                                + "that host). `body` is markdown text (max 16 KiB). Delivery is "
+                                + "asynchronous and best-effort: the message lands as a user turn "
+                                + "in the target session's transcript, attributed to this session. "
+                                + "Your identity is attached by Nucleic automatically and cannot "
+                                + "be spoofed via arguments."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "to": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Destination host name or id."),
+                                ]),
+                                "session": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Target session id on that host."),
+                                ]),
+                                "topic": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Broadcast topic (instead of to/session)."),
+                                ]),
+                                "body": .object(["type": .string("string")]),
+                            ]),
+                            "required": .array([.string("body")]),
+                        ]),
+                    ]))
+            }
+            if meshSubscribeTopicHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.meshSubscribeTopicToolName),
+                        "description": .string(
+                            "Subscribe this session to a mesh message topic. Messages other "
+                                + "sessions/devices broadcast on that topic (nucleic_send_message "
+                                + "with `topic`) are then delivered into this session as user "
+                                + "turns. The subscription lasts for this session's lifetime. "
+                                + "Pass `topic`."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "topic": .object(["type": .string("string")]),
+                            ]),
+                            "required": .array([.string("topic")]),
+                        ]),
+                    ]))
+            }
             // Only advertise mac_vm_control when this session can use the macOS VM (exec or computer).
             if macVMControlHandlers[token] != nil {
                 tools.append(Self.vmControlToolSchema(
@@ -2447,6 +2532,26 @@ public actor MCPApprovalServer {
                 // the AppStore side resumes it with an `.unavailable` answer).
                 let reply = await askHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.meshSendMessageToolName:
+                guard let sendHandler = meshSendMessageHandlers[token] else {
+                    return toolResult(
+                        id: id, text: "Mesh messaging is not enabled on this Mac.")
+                }
+                let request = MeshSendRequest(
+                    to: arguments?["to"]?.stringValue,
+                    sessionID: arguments?["session"]?.stringValue,
+                    topic: arguments?["topic"]?.stringValue,
+                    body: arguments?["body"]?.stringValue ?? "")
+                return toolResult(id: id, text: await sendHandler(request))
+
+            case Self.meshSubscribeTopicToolName:
+                guard let subscribeHandler = meshSubscribeTopicHandlers[token] else {
+                    return toolResult(
+                        id: id, text: "Mesh messaging is not enabled on this Mac.")
+                }
+                let topic = arguments?["topic"]?.stringValue ?? ""
+                return toolResult(id: id, text: await subscribeHandler(topic))
 
             case Self.macVMControlToolName:
                 let call = VMControlCall(op: arguments?["op"]?.stringValue ?? "")

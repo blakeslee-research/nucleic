@@ -444,6 +444,11 @@ public struct RunSpec: Sendable {
     /// Worker-side Orchestra handler: exposes `nucleic_ask_supervisor`. Present *only* for a
     /// machine-spawned worker run — its presence is what tells the backend this run is a worker.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
+    /// Mesh messaging tool bridge (mesh casting "messages" channel). When present, the backend
+    /// exposes `nucleic_send_message` + `nucleic_subscribe_topic` so this session can exchange
+    /// app-level messages with sessions/devices across the mesh, host-mediated (provenance is
+    /// stamped host-side). Present only when the user enabled agent messaging in Settings.
+    public let meshMessaging: MeshMessagingHandlers?
     public let mcpConfigPath: URL?
     public let appendSystemPrompt: String?
     public let extraEnv: [String: String]
@@ -471,6 +476,7 @@ public struct RunSpec: Sendable {
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
+        meshMessaging: MeshMessagingHandlers? = nil,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
         extraEnv: [String: String] = [:],
@@ -497,6 +503,7 @@ public struct RunSpec: Sendable {
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
+        self.meshMessaging = meshMessaging
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
         self.extraEnv = extraEnv
@@ -544,6 +551,9 @@ public struct ResumeSpec: Sendable {
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
     /// Worker-side ask handler for this resumed turn (present only for worker sessions). See `RunSpec`.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
+    /// Mesh messaging tool bridge for this resumed turn, re-applied each turn (the CLI doesn't
+    /// persist `--allowedTools` across `--resume`). See `RunSpec.meshMessaging`.
+    public let meshMessaging: MeshMessagingHandlers?
     /// Re-applied every resumed turn (the CLI doesn't persist it across `--resume`), so
     /// environment guidance like the sandbox build instructions stays in effect. See `RunSpec`.
     public let appendSystemPrompt: String?
@@ -561,6 +571,7 @@ public struct ResumeSpec: Sendable {
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
+        meshMessaging: MeshMessagingHandlers? = nil,
         appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
@@ -584,6 +595,7 @@ public struct ResumeSpec: Sendable {
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
+        self.meshMessaging = meshMessaging
         self.appendSystemPrompt = appendSystemPrompt
     }
 }

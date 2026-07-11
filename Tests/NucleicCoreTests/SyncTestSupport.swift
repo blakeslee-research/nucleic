@@ -214,6 +214,36 @@ actor FakeSyncBridge: SyncHostBridge {
     func push(_ broadcast: HostBroadcast) { broadcastContinuation?.yield(broadcast) }
     func setFailApproval(_ error: WireError?) { failApprovalWith = error }
     func setDashboard(_ snapshot: DashboardSnapshot) { dashboard = snapshot }
+
+    // Mesh dispatch instrumentation: idempotent per requestID, like the real bridge.
+    private var dispatchSessions: [String: SessionID] = [:]
+    private(set) var acknowledgedDispatchIDs: [String] = []
+    func startChatAcknowledged(
+        _ request: StartChatRequest, requestID: String
+    ) async -> WireChatStarted {
+        acknowledgedDispatchIDs.append(requestID)
+        if let existing = dispatchSessions[requestID] {
+            return WireChatStarted(requestID: requestID, sessionID: existing)
+        }
+        let sessionID = SessionID(rawValue: "dispatched-\(dispatchSessions.count + 1)")
+        dispatchSessions[requestID] = sessionID
+        startedChats.append(request)
+        return WireChatStarted(requestID: requestID, sessionID: sessionID)
+    }
+
+    // Mesh casting instrumentation.
+    private var castTipsToServe: [CastTip] = []
+    private var castCatchUpToServe: [String: [CastCatchUp]] = [:]
+    private(set) var castCatchUpRequests: [(origin: String, channel: String, afterSeq: UInt64)] = []
+    func setCastCatchUp(tips: [CastTip], batches: [String: [CastCatchUp]]) {
+        castTipsToServe = tips
+        castCatchUpToServe = batches
+    }
+    func castTips() async -> [CastTip] { castTipsToServe }
+    func castCatchUp(origin: String, channel: String, afterSeq: UInt64) async -> [CastCatchUp] {
+        castCatchUpRequests.append((origin, channel, afterSeq))
+        return castCatchUpToServe["\(origin)/\(channel)"] ?? []
+    }
 }
 
 /// Routes `PeerClient` dials to in-memory hosts by hostname — the dial-side companion to
@@ -296,6 +326,12 @@ actor EventRecorder {
             pendingPredicate = predicate
             continuation = cont
         }
+    }
+
+    /// Whether any already-buffered event matches — a non-blocking probe for "this event must
+    /// NOT have arrived" assertions (drive a ping/pong round-trip first to flush the pipe).
+    func hasBuffered(_ predicate: @escaping @Sendable (SyncClient.Event) -> Bool) -> Bool {
+        buffer.contains(where: predicate)
     }
 }
 

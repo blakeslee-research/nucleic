@@ -198,11 +198,17 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// Files/images attached to the opening message, carried as bytes for the host to materialize
     /// into the new session's working tree (see `AttachmentMaterializer`). Empty for a plain chat.
     public let attachments: [WireAttachment]
+    /// Mesh-dispatch correlation id. When present, a host advertising
+    /// `WireCapabilities.canAcknowledgeDispatch` answers with `HostMsg.chatStarted` carrying the
+    /// same id — and treats a REPEATED id as the same dispatch (ack the existing session, start
+    /// nothing), which is what makes timeout-retry safe. Optional/additive: an older host
+    /// ignores it (and simply never acks — such hosts aren't Mesh candidates).
+    public let requestID: String?
 
     public init(
         projectID: ProjectID, message: String, model: String? = nil, effort: String? = nil,
         baseBranch: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
-        attachments: [WireAttachment] = []
+        attachments: [WireAttachment] = [], requestID: String? = nil
     ) {
         self.projectID = projectID
         self.message = message
@@ -212,10 +218,12 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.useWorktree = useWorktree
         self.auto = auto
         self.attachments = attachments
+        self.requestID = requestID
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
+        case requestID
     }
 
     public init(from decoder: Decoder) throws {
@@ -229,6 +237,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         auto = try c.decodeIfPresent(Bool.self, forKey: .auto)
         // Older senders omit `attachments` — default to none rather than failing to decode.
         attachments = try c.decodeIfPresent([WireAttachment].self, forKey: .attachments) ?? []
+        requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -243,6 +252,22 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         // Only emit the key when there's something to send, so a plain chat stays byte-identical
         // to the pre-attachment wire form.
         if !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
+        try c.encodeIfPresent(requestID, forKey: .requestID)
+    }
+}
+
+/// The definitive outcome of a mesh-dispatched `startChat` (mesh dispatch), correlated by the
+/// request's `requestID`: the created (or already-created — idempotent retry) session id, or a
+/// human-readable failure. Sent only to the requester.
+public struct WireChatStarted: Sendable, Codable, Equatable {
+    public let requestID: String
+    public let sessionID: SessionID?
+    public let error: String?
+
+    public init(requestID: String, sessionID: SessionID? = nil, error: String? = nil) {
+        self.requestID = requestID
+        self.sessionID = sessionID
+        self.error = error
     }
 }
 

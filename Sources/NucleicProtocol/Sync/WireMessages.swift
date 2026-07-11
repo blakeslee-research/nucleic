@@ -200,6 +200,16 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// client must not send it unless this is set; an older host throws on the unknown tag
     /// (same gating contract as `canReceiveSealedCredentials`). Omitted ⇒ `false`.
     public let canCreateProjects: Bool
+    /// Whether this host serves mesh casts (`CastMessages.swift`) — it accepts
+    /// `ClientMsg.castSubscribe` and pushes `HostMsg.casts`/`castCatchUp` to subscribers. A
+    /// client must not send `castSubscribe` unless this is set; an older host throws on the
+    /// unknown tag (same gating contract as `canSyncTranscripts`). Omitted ⇒ `false`.
+    public let canCast: Bool
+    /// Whether this host acknowledges a `startChat` that carries a `requestID` with
+    /// `HostMsg.chatStarted` (idempotent per id) — the mesh-dispatch contract. A dispatcher only
+    /// treats hosts advertising this as Mesh candidates; an older host stays manually
+    /// targetable but is never auto-routed to. Omitted ⇒ `false`.
+    public let canAcknowledgeDispatch: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -209,7 +219,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canPushLiveActivity: Bool = false, canPushToStartLiveActivity: Bool = false,
         canMintPairingCode: Bool = false, canReceiveForegroundState: Bool = false,
         canDelegateIntelligence: Bool = false, canReceiveSealedCredentials: Bool = false,
-        canCreateProjects: Bool = false
+        canCreateProjects: Bool = false, canCast: Bool = false,
+        canAcknowledgeDispatch: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -226,6 +237,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canDelegateIntelligence = canDelegateIntelligence
         self.canReceiveSealedCredentials = canReceiveSealedCredentials
         self.canCreateProjects = canCreateProjects
+        self.canCast = canCast
+        self.canAcknowledgeDispatch = canAcknowledgeDispatch
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -235,6 +248,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canReceiveForegroundState
         case canDelegateIntelligence, canReceiveSealedCredentials
         case canCreateProjects
+        case canCast, canAcknowledgeDispatch
     }
 
     public init(from decoder: Decoder) throws {
@@ -265,6 +279,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveSealedCredentials) ?? false
         self.canCreateProjects =
             try c.decodeIfPresent(Bool.self, forKey: .canCreateProjects) ?? false
+        self.canCast = try c.decodeIfPresent(Bool.self, forKey: .canCast) ?? false
+        self.canAcknowledgeDispatch =
+            try c.decodeIfPresent(Bool.self, forKey: .canAcknowledgeDispatch) ?? false
     }
 }
 

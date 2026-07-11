@@ -168,6 +168,11 @@ struct RootView: View {
                     }
                     .help("Add a project")
                 }
+                ToolbarItem {
+                    // Fleet activity (mesh casting): the merged cross-host feed with an
+                    // unread badge; rows deep-link to their session, local or remote.
+                    ActivityFeedBell()
+                }
             }
         } detail: {
             VStack(spacing: 0) {

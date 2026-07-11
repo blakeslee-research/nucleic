@@ -43,6 +43,10 @@ public actor SessionController {
     /// machine-spawned worker session, so its presence is what marks this run as a worker (it drives
     /// both the worker briefing and the tool). See `orchestraRole`.
     private let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
+    /// Mesh messaging tool bridge (mesh casting) — exposed as `nucleic_send_message` /
+    /// `nucleic_subscribe_topic` on every run when supplied (the app supplies it only while the
+    /// Settings toggle is on).
+    private let meshMessagingHandlers: MeshMessagingHandlers?
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
@@ -73,6 +77,7 @@ public actor SessionController {
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
+        meshMessagingHandlers: MeshMessagingHandlers? = nil,
         initialHistory: [AgentEvent] = [],
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -89,6 +94,7 @@ public actor SessionController {
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
+        self.meshMessagingHandlers = meshMessagingHandlers
         self.history = initialHistory  // replayed transcript for a resumed session
         self.now = now
     }
@@ -997,6 +1003,7 @@ public actor SessionController {
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+            meshMessaging: meshMessagingHandlers,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
@@ -1024,6 +1031,7 @@ public actor SessionController {
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+            meshMessaging: meshMessagingHandlers,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
@@ -1173,6 +1181,7 @@ public actor SessionController {
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+                meshMessaging: meshMessagingHandlers,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
         } else {
@@ -1193,6 +1202,7 @@ public actor SessionController {
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+                meshMessaging: meshMessagingHandlers,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }

@@ -5,7 +5,9 @@ import GRDB
 /// an in-memory queue for tests. Named to avoid clashing with GRDB's own
 /// `Database` type used inside the read/write closures.
 public final class GRDBMetadataStore: SessionMetadataStore {
-    private let writer: any DatabaseWriter
+    /// Internal (not private) so same-module extensions in sibling files — e.g. the cast table
+    /// (`GRDBMetadataStore+Cast.swift`) — share the one connection/migration lifecycle.
+    let writer: any DatabaseWriter
 
     /// Opens (and migrates) the store. `path == nil` → an in-memory queue (tests);
     /// a path → a WAL-mode `DatabasePool` under `Application Support/Nucleic`.
@@ -250,6 +252,30 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // before this column existed (its direct-parent tag still lists it) — so existing rows
             // migrate untouched. See `Session.rootSpawnedBySessionID`.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN root_spawned_by_session_id TEXT;")
+        }
+        migrator.registerMigration("v27-cast") { db in
+            // Mesh casting (CastMessages.swift): one table for casts this host published
+            // (origin_host_id == its own HostID) AND casts mirrored from peers. The PRIMARY KEY
+            // *is* the mesh-wide cast identity, so idempotent ingest is INSERT OR IGNORE and
+            // dedup needs no extra bookkeeping. State channels are compacted at write time
+            // (older rows with the same key deleted); stream channels are retention-swept.
+            try db.execute(sql: """
+                CREATE TABLE cast_event (
+                  origin_host_id TEXT NOT NULL,
+                  channel        TEXT NOT NULL,
+                  cast_seq       INTEGER NOT NULL,
+                  mode           TEXT NOT NULL,
+                  key            TEXT,
+                  type_id        TEXT NOT NULL,
+                  payload        BLOB NOT NULL,
+                  deleted        INTEGER NOT NULL DEFAULT 0,
+                  sent_at        DATETIME NOT NULL,
+                  received_at    DATETIME NOT NULL,
+                  PRIMARY KEY (origin_host_id, channel, cast_seq)
+                );
+                """)
+            try db.execute(sql:
+                "CREATE INDEX idx_cast_state_key ON cast_event(origin_host_id, channel, key);")
         }
         return migrator
     }

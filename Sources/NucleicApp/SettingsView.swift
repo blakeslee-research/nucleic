@@ -2161,6 +2161,8 @@ private struct AgentsSettingsTab: View {
     private var externalPluginModels = ExternalAgentIntegration.plugins.defaultModelSelection
     @AppStorage(ACPAgent.genericExecutableDefaultsKey) private var genericACPExecutable = ""
     @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
+    @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
+    @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -2180,6 +2182,24 @@ private struct AgentsSettingsTab: View {
                     ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
+            }
+
+            Section("Mesh") {
+                Toggle("Accept mesh-dispatched chats", isOn: $acceptsMeshDispatch)
+                Text("Lets the composer's \"Mesh\" destination on your other Macs auto-route "
+                    + "new chats here when this host is the best fit.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
+                Text("Lets agents send short messages to sessions on this Mac and your other "
+                    + "meshed Macs/runners (`nucleic_send_message`). Deliveries land as visible "
+                    + "user turns in the target chat. Applies to chats started after toggling.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .onChange(of: acceptsMeshDispatch) {
+                // The presence card carries this flag — re-announce it mesh-wide.
+                store.publishRunnerPresence()
             }
 
             Section("Orchestra") {

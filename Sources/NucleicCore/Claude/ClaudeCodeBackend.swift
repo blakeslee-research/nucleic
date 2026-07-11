@@ -273,6 +273,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
+            meshMessaging: resume.meshMessaging,
             appendSystemPrompt: resume.appendSystemPrompt)
         return makeStream(run: run, resumeArgs: args)
     }
@@ -559,6 +560,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                     await askSupervisor(call.question)
                 }
             }
+            // Mesh messaging bridge: `nucleic_send_message` + `nucleic_subscribe_topic` (mesh
+            // casting "messages" channel). Present only when the user enabled agent messaging in
+            // Settings; the host stamps sender provenance, so tool args can't forge an identity.
+            if let mesh = run.meshMessaging {
+                await server.registerMeshMessaging(
+                    token: token,
+                    send: { request in await mesh.send(request) },
+                    subscribe: { topic in await mesh.subscribe(topic) })
+            }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
@@ -682,6 +692,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Worker-side ask tool — pre-allowed for a machine-spawned worker.
             if run.orchestraAskSupervisorHandler != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName)
+            }
+            // Mesh messaging tools — pre-allowed (sending text within the user's own mesh is
+            // benign; the Settings toggle is the gate, and the body size is capped host-side).
+            if run.meshMessaging != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedMeshSendMessageToolName)
+                allowedTools.append(MCPApprovalServer.qualifiedMeshSubscribeTopicToolName)
             }
             if !allowedTools.isEmpty {
                 args += ["--allowedTools", allowedTools.joined(separator: ",")]

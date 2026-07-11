@@ -136,6 +136,13 @@ public enum ClientMsg: Sendable, Equatable {
     /// throws on the unknown tag. Failure comes back as `HostMsg.error`; success surfaces via
     /// the dashboard broadcast carrying the new project.
     case createProject(WireCreateProjectRequest)
+
+    /// Subscribe to the host's cast feed (mesh casting, `CastMessages.swift`): live `casts`
+    /// fanout plus a `castCatchUp` pass over every (origin, channel) the host holds at this
+    /// device's scope, resumed from the carried cursors. Read-only (scope ≥ view, per-channel
+    /// minimums on top). Send only when the host advertised `WireCapabilities.canCast`; an
+    /// older host throws on the unknown tag.
+    case castSubscribe(CastSubscribe)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -242,6 +249,20 @@ public enum HostMsg: Sendable, Equatable {
     /// with the usual `SyncClient.Event` caveat.
     case runnerPoolCredential(WireRunnerPoolCredential)
 
+    /// The definitive outcome of a mesh-dispatched `startChat` (correlated by `requestID`) —
+    /// sent only to the requester, and idempotent per id (a retried request acks the same
+    /// session). Safe as a new tag (`.unknown` fallback), but a dispatcher ALSO needs the
+    /// `SyncClient.Event.chatStarted` case + `messageLoop` branch.
+    case chatStarted(WireChatStarted)
+
+    /// A live batch of casts (mesh casting) — pushed to subscribed clients that advertised
+    /// `WireClientCapabilities.canCast`. Safe as a new tag (`.unknown` fallback), but a client
+    /// that acts on it ALSO needs the `SyncClient.Event.casts` case + `messageLoop` branch.
+    case casts(CastBatch)
+    /// Catch-up for one (origin, channel) of the subscriber's cast feed — ordered batches, then
+    /// `complete: true` with the holder's tip. Same forward-compat notes as `casts`.
+    case castCatchUp(CastCatchUp)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -276,6 +297,10 @@ private enum EnvelopeKey: String, CodingKey {
     case projectCreated
     // Runner-pool credential on the mesh (ANTIMATTER_RUNNER §0.2 item 4).
     case poolCredential
+    // Mesh casting (CastMessages.swift).
+    case castSub, castBatch, castCatchUp
+    // Mesh dispatch.
+    case chatStarted
 }
 
 extension ClientMsg: Codable {
@@ -392,6 +417,8 @@ extension ClientMsg: Codable {
                 try c.decode(SealedCredentialEnvelope.self, forKey: .credentials))
         case "createProject":
             self = .createProject(try c.decode(WireCreateProjectRequest.self, forKey: .request))
+        case "castSubscribe":
+            self = .castSubscribe(try c.decode(CastSubscribe.self, forKey: .castSub))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -534,6 +561,9 @@ extension ClientMsg: Codable {
         case .createProject(let request):
             try c.encode("createProject", forKey: .t)
             try c.encode(request, forKey: .request)
+        case .castSubscribe(let sub):
+            try c.encode("castSubscribe", forKey: .t)
+            try c.encode(sub, forKey: .castSub)
         }
     }
 }
@@ -592,6 +622,12 @@ extension HostMsg: Codable {
         case "runnerPoolCredential":
             self = .runnerPoolCredential(
                 try c.decode(WireRunnerPoolCredential.self, forKey: .poolCredential))
+        case "chatStarted":
+            self = .chatStarted(try c.decode(WireChatStarted.self, forKey: .chatStarted))
+        case "casts":
+            self = .casts(try c.decode(CastBatch.self, forKey: .castBatch))
+        case "castCatchUp":
+            self = .castCatchUp(try c.decode(CastCatchUp.self, forKey: .castCatchUp))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -670,6 +706,15 @@ extension HostMsg: Codable {
         case .runnerPoolCredential(let credential):
             try c.encode("runnerPoolCredential", forKey: .t)
             try c.encode(credential, forKey: .poolCredential)
+        case .chatStarted(let outcome):
+            try c.encode("chatStarted", forKey: .t)
+            try c.encode(outcome, forKey: .chatStarted)
+        case .casts(let batch):
+            try c.encode("casts", forKey: .t)
+            try c.encode(batch, forKey: .castBatch)
+        case .castCatchUp(let catchUp):
+            try c.encode("castCatchUp", forKey: .t)
+            try c.encode(catchUp, forKey: .castCatchUp)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

@@ -197,6 +197,28 @@ public protocol SyncHostBridge: Sendable {
     /// bridges that don't create projects keep compiling — they just shouldn't advertise
     /// `canCreateProjects`.
     func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated
+
+    // MARK: Mesh casting (CastMessages.swift)
+    // Both defaulted empty so bridges that don't cast keep compiling — they just shouldn't
+    // advertise `canCast`.
+
+    /// Every (origin, channel) this host holds casts for — owned publishes AND mirrored peers'
+    /// casts — so `ConnectionHandler` can serve a `castSubscribe` catch-up pass over all of them.
+    func castTips() async -> [CastTip]
+
+    /// The catch-up reply for one (origin, channel) at the given cursor, pre-chunked into
+    /// ordered `CastCatchUp` batches (≤ `CastCatchUp.maxCastsPerBatch` each, last one
+    /// `complete: true`). State channels return the compacted snapshot (`reset: true`); stream
+    /// channels the gap `(afterSeq, tip]`, or a reset when the cursor fell below the retention
+    /// floor.
+    func castCatchUp(origin: String, channel: String, afterSeq: UInt64) async -> [CastCatchUp]
+
+    /// Mesh dispatch: start a chat and answer with a correlated, definitive outcome —
+    /// idempotent per `requestID` (a repeated id acks the already-created session and starts
+    /// nothing, so the dispatcher's timeout-retry can never double-start). Defaulted to a
+    /// failure outcome so bridges that don't dispatch keep compiling — they just shouldn't
+    /// advertise `canAcknowledgeDispatch`.
+    func startChatAcknowledged(_ request: StartChatRequest, requestID: String) async -> WireChatStarted
 }
 
 extension SyncHostBridge {
@@ -250,6 +272,15 @@ extension SyncHostBridge {
     public func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
         throw WireError(code: .unsupported, message: "This host can't create projects.")
     }
+
+    public func castTips() async -> [CastTip] { [] }
+    public func castCatchUp(origin: String, channel: String, afterSeq: UInt64) async -> [CastCatchUp] { [] }
+
+    public func startChatAcknowledged(
+        _ request: StartChatRequest, requestID: String
+    ) async -> WireChatStarted {
+        WireChatStarted(requestID: requestID, error: "This host can't accept mesh dispatches.")
+    }
 }
 
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's
@@ -278,4 +309,8 @@ public enum HostBroadcast: Sendable {
     case macPairRequested(WireMacPairRequest)
     /// The pending Mac-pair was answered/withdrawn — clients dismiss the forwarded prompt.
     case macPairResolved(deviceID: String, approved: Bool)
+    /// A batch of mesh casts to fan out (mesh casting) — a local publish, or the freshly
+    /// inserted subset of a peer's casts being re-forwarded. Per-connection filtering (client
+    /// opt-in, channel scope, echo suppression) happens in `ConnectionHandler.deliver`.
+    case casts([WireCast])
 }

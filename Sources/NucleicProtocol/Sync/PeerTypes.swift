@@ -132,11 +132,16 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// the mesh queue's placement gate and power-bias key. Meaningful only alongside
     /// `canProvideIntelligence`; omitted ⇒ scheduled as an unranked mobile device.
     public let intelligenceProfile: IntelligenceWorkerProfile?
+    /// Whether this device consumes mesh casts (`CastMessages.swift`) — the host only pushes
+    /// `HostMsg.casts`/`castCatchUp` to clients that set this (the `.unknown` fallback already
+    /// protects old clients; this bit saves the metered relay bytes). Omitted ⇒ `false`.
+    public let canCast: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
         canSyncRoster: Bool = false, canProvideIntelligence: Bool = false,
-        intelligenceProfile: IntelligenceWorkerProfile? = nil
+        intelligenceProfile: IntelligenceWorkerProfile? = nil,
+        canCast: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -144,11 +149,13 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canSyncRoster = canSyncRoster
         self.canProvideIntelligence = canProvideIntelligence
         self.intelligenceProfile = intelligenceProfile
+        self.canCast = canCast
     }
 
     private enum CodingKeys: String, CodingKey {
         case mesh, canHost, canRunAgents, canSyncRoster, canProvideIntelligence
         case intelligenceProfile
+        case canCast
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -160,6 +167,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canProvideIntelligence) ?? false
         self.intelligenceProfile =
             try c.decodeIfPresent(IntelligenceWorkerProfile.self, forKey: .intelligenceProfile)
+        self.canCast = try c.decodeIfPresent(Bool.self, forKey: .canCast) ?? false
     }
 }
 
