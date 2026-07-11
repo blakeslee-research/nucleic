@@ -24,6 +24,11 @@ extension MacVMEngine {
         var agentInstalled: Bool     // NucleicVMAgent.app + LaunchAgent present in the guest
         var sipDisabled: Bool        // SIP off (⇒ the AX agent's TCC grants could be written)
         var axAgentReady: Bool       // AX agent installed AND its TCC grants are in place
+        // The user apps / common packages actually staged into the base this pass (settings ∪ any
+        // carried forward from a base being replaced) — recorded into `bundle.json` so a later rebuild
+        // carries them forward in turn. Default empty for the early boot-failure return.
+        var installedAppPaths: [String] = []
+        var installedPackageIDs: [String] = []
     }
 
     /// Parsed readback of the `CODE=… SIP=… APP=… LA=… TCC=…` line the guest bootstrap writes to the
@@ -125,8 +130,14 @@ extension MacVMEngine {
     ///
     /// `declarativeFirstBoot` (macOS 27 fresh install) makes this the first boot after restore, so it
     /// carries `VZMacGuestProvisioningOptions` to create the `agent` account + auto-login.
+    ///
+    /// `carryAppPaths` / `carryPackageIDs` are the user apps / packages recorded on the base being
+    /// (re)provisioned — the same base on a reentrant re-provision, or the *old* base a from-scratch
+    /// rebuild is replacing. They're unioned with the current Settings selections when staging so apps
+    /// the user had installed here survive a rebuild that replaces the base (docs/MACOS_VM.md §9.1).
     func provisionAndFinalize(
-        bundle: MacVMBundle, base: MacVMBaseStatus, declarativeFirstBoot: Bool
+        bundle: MacVMBundle, base: MacVMBaseStatus, declarativeFirstBoot: Bool,
+        carryAppPaths: [String] = [], carryPackageIDs: [String] = []
     ) async throws {
         baseProgress = MacVMBaseProgress(
             phase: declarativeFirstBoot ? .firstBootSetup : .provisioning, fraction: nil)
@@ -135,7 +146,8 @@ extension MacVMEngine {
             // (exec + computer-use ride it). Its AX *TCC grants* remain SIP-gated and are the only part
             // `MacVMSettings.axAgentEnabled` affects downstream (see `axAgentReady`).
             let result = try await provisionBase(
-                bundle: bundle, installAgent: true, declarativeFirstBoot: declarativeFirstBoot)
+                bundle: bundle, installAgent: true, declarativeFirstBoot: declarativeFirstBoot,
+                carryAppPaths: carryAppPaths, carryPackageIDs: carryPackageIDs)
             var status = base
             // Reaching a shell + running the bootstrap means the account exists and auto-login works.
             status.accountProvisioned = status.accountProvisioned || declarativeFirstBoot
@@ -146,6 +158,10 @@ extension MacVMEngine {
             // Stamp the recipe this pass provisioned under, so a later app update that bumps the recipe
             // can detect this base as stale and force a re-provision (MacVMEngine+Reprovision).
             status.provisioningRecipe = Self.macOSProvisioningRecipe
+            // Record what was actually staged (Settings ∪ carried-forward), so the NEXT rebuild that
+            // replaces this base can carry these apps/packages forward in turn.
+            status.installedAppPaths = result.installedAppPaths
+            status.installedPackageIDs = result.installedPackageIDs
             writeBaseStatus(bundle, status)
             baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
         } catch {
@@ -168,7 +184,8 @@ extension MacVMEngine {
     /// completes with partial results (SIP on ⇒ no TCC grants) returns partial flags, so the base is
     /// still published exec-ready.
     func provisionBase(
-        bundle: MacVMBundle, installAgent: Bool, declarativeFirstBoot: Bool
+        bundle: MacVMBundle, installAgent: Bool, declarativeFirstBoot: Bool,
+        carryAppPaths: [String] = [], carryPackageIDs: [String] = []
     ) async throws -> ProvisionResult {
         let user = MacVMSettings.sshUser
         let password = try resolveAgentPassword()
@@ -208,7 +225,14 @@ extension MacVMEngine {
         // Stage any user-picked `.app` bundles (Settings → "Included apps") into a `user-apps/`
         // subdir of the share; the provisioner copies each into the guest's `/Applications`. Best
         // effort per bundle — a copy that fails (bad/huge bundle) just doesn't make it into the base.
-        let userApps = MacVMSettings.bundledAppPaths
+        //
+        // The set is the current Settings selection UNIONED with `carryAppPaths` — the apps recorded on
+        // the base being replaced/reprovisioned — so an app the user had installed here but has since
+        // dropped from the "Included apps" list survives a rebuild (docs/MACOS_VM.md §9.1). Filtered to
+        // bundles that still exist on the host (`existingAppBundles`); a vanished source is dropped, and
+        // deduped by leaf name so a carried path and a settings path for the same app don't double-stage.
+        let userApps = Self.dedupedByLeaf(
+            Self.existingAppBundles(Self.orderedUnion(MacVMSettings.bundledAppPaths, carryAppPaths)))
         if !userApps.isEmpty {
             let userAppsDir = stageDir.appendingPathComponent("user-apps", isDirectory: true)
             try? fm.createDirectory(at: userAppsDir, withIntermediateDirectories: true)
@@ -222,8 +246,15 @@ extension MacVMEngine {
         // Stage the guest-side installer for any operator-selected "Common packages" (Settings) as
         // `install-packages.sh`; the provisioner runs it near the end and each package fetches +
         // installs itself in the guest (e.g. the latest Chrome, over the guest's NAT network). Nothing
-        // selected → no file, and the provisioner skips the phase.
-        if let pkgShell = MacVMPackage.installShell(forIDs: MacVMSettings.selectedPackageIDs) {
+        // selected → no file, and the provisioner skips the phase. Like the apps above, the id set is
+        // the Settings selection unioned with `carryPackageIDs` carried from the base being replaced, so
+        // a package installed here survives a rebuild even if since deselected. `installShell` filters
+        // the union to installable catalog ids.
+        let installablePkgIDs = Set(MacVMPackage.catalog.filter { $0.isInstallable }.map { $0.id })
+        // The installable subset we're staging — recorded into `bundle.json` for carry-forward.
+        let stagedPackageIDs = Self.orderedUnion(MacVMSettings.selectedPackageIDs, carryPackageIDs)
+            .filter { installablePkgIDs.contains($0) }
+        if let pkgShell = MacVMPackage.installShell(forIDs: stagedPackageIDs) {
             try? pkgShell.write(
                 to: stageDir.appendingPathComponent("install-packages.sh"),
                 atomically: true, encoding: .utf8)
@@ -286,7 +317,8 @@ extension MacVMEngine {
         let axAgentReady = agentInstalled && flags.sipDisabled && flags.tccCount >= 3
         return ProvisionResult(
             provisioned: provisioned, agentInstalled: agentInstalled,
-            sipDisabled: flags.sipDisabled, axAgentReady: axAgentReady)
+            sipDisabled: flags.sipDisabled, axAgentReady: axAgentReady,
+            installedAppPaths: userApps, installedPackageIDs: stagedPackageIDs)
     }
 
     /// The staged bootstrap's filename on the share.

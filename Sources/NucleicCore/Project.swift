@@ -878,6 +878,39 @@ public enum MacVMSettings {
         defaults.set(ids, forKey: selectedPackagesKey)
     }
 
+    /// Apps/packages recorded from a base that's being **deleted** so the *next* base build can carry
+    /// them forward into the replacement — the durable stash behind "an OS-version update (delete +
+    /// reinstall) doesn't lose the apps the user had installed" (docs/MACOS_VM.md §9.1). The engine
+    /// writes these in `deleteBaseImage` from the outgoing base's `bundle.json`, unions them with the
+    /// live Settings selection when provisioning the new base, and clears them once that succeeds.
+    /// (A no-delete "Rebuild" carries the apps straight from the surviving base's own `bundle.json`, so
+    /// these keys stay empty on that path.)
+    public static let pendingBaseCarryAppsKey = "nucleic.macvm.pendingBaseCarryApps"
+    public static let pendingBaseCarryPackagesKey = "nucleic.macvm.pendingBaseCarryPackages"
+
+    public static var pendingBaseCarryApps: [String] {
+        defaults.stringArray(forKey: pendingBaseCarryAppsKey) ?? []
+    }
+    public static var pendingBaseCarryPackages: [String] {
+        defaults.stringArray(forKey: pendingBaseCarryPackagesKey) ?? []
+    }
+
+    /// Record what a base being deleted had installed, for the next build to restore. An empty/empty
+    /// pair clears the stash (nothing to carry).
+    public static func setPendingBaseCarry(apps: [String], packages: [String]) {
+        if apps.isEmpty { defaults.removeObject(forKey: pendingBaseCarryAppsKey) }
+        else { defaults.set(apps, forKey: pendingBaseCarryAppsKey) }
+        if packages.isEmpty { defaults.removeObject(forKey: pendingBaseCarryPackagesKey) }
+        else { defaults.set(packages, forKey: pendingBaseCarryPackagesKey) }
+    }
+
+    /// Clear the carry stash once the replacement base has been provisioned with it (the new base's
+    /// own `bundle.json` now records the set, so the stash has done its job).
+    public static func clearPendingBaseCarry() {
+        defaults.removeObject(forKey: pendingBaseCarryAppsKey)
+        defaults.removeObject(forKey: pendingBaseCarryPackagesKey)
+    }
+
     private static func resource(_ key: String, default fallback: Int) -> Int {
         let v = defaults.integer(forKey: key)
         return v > 0 ? v : fallback

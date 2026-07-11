@@ -102,6 +102,9 @@ extension MacVMEngine {
                         + "been powered off — try again.")
             }
             await shutdownBaseGuest(instance)  // clean power-off so the disk quiesces before re-cloning
+            // Remember these packages live in the base now, so a later rebuild that replaces it carries
+            // them forward even if they're no longer selected under "Common packages".
+            recordBaseInstalledPackages(base, packageIDs: installed)
             return installed
         } catch {
             await instance.stop()  // force power-off on any failure; the base disk is unchanged on error

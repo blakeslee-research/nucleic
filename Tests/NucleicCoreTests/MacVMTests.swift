@@ -286,10 +286,13 @@ import Testing
     @Test func baseStatusJSONRoundTripsAndDefaultsMissingKeys() {
         let full = MacVMBaseStatus(
             installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true,
-            sipDisabled: true, axAgentReady: true, osVersion: "27.0", buildVersion: "26A1")
+            sipDisabled: true, axAgentReady: true, osVersion: "27.0", buildVersion: "26A1",
+            installedAppPaths: ["/Apps/Foo.app", "/Apps/Bar.app"], installedPackageIDs: ["chrome"])
         // Round-trip through the dictionary the bundle.json is (de)serialized as.
         let back = MacVMBaseStatus(json: full.dictionary)
         #expect(back == full)
+        #expect(back.installedAppPaths == ["/Apps/Foo.app", "/Apps/Bar.app"])
+        #expect(back.installedPackageIDs == ["chrome"])
         // Computer use is host-side, so "ready" == installed (no provisioning / SIP).
         #expect(MacVMBaseStatus(installed: true).computerUseReady)
         #expect(!MacVMBaseStatus().computerUseReady)
@@ -298,6 +301,51 @@ import Testing
         #expect(legacy.installed)
         #expect(legacy.axAgentReady)
         #expect(legacy.osVersion == "26.0")
+    }
+
+    @Test func baseStatusDefaultsInstalledAppsPackagesEmptyForOlderBundle() {
+        // A bundle.json predating the carry-forward keys reads back as empty (not nil / crash), and a
+        // status with no recorded apps omits the keys from the dictionary (keeps old JSON clean).
+        let old = MacVMBaseStatus(json: ["installed": true, "provisioned": true])
+        #expect(old.installedAppPaths.isEmpty)
+        #expect(old.installedPackageIDs.isEmpty)
+        #expect(MacVMBaseStatus(installed: true).dictionary["installedAppPaths"] == nil)
+        #expect(MacVMBaseStatus(installed: true).dictionary["installedPackageIDs"] == nil)
+    }
+
+    @Test func orderedUnionDedupesPreservingFirstSeenOrder() {
+        // Settings selection wins order; a value in both appears once; new carried values append.
+        #expect(
+            MacVMEngine.orderedUnion(["a", "b"], ["b", "c"]) == ["a", "b", "c"])
+        #expect(MacVMEngine.orderedUnion([], ["x"]) == ["x"])
+        #expect(MacVMEngine.orderedUnion(["x"], []) == ["x"])
+        #expect(MacVMEngine.orderedUnion(["a", "a"], ["a"]) == ["a"])
+    }
+
+    @Test func dedupedByLeafKeepsFirstPathPerAppName() {
+        // Two source paths for the same `Foo.app` collapse to the first; distinct leaves both survive.
+        #expect(
+            MacVMEngine.dedupedByLeaf(["/one/Foo.app", "/two/Foo.app", "/three/Bar.app"])
+                == ["/one/Foo.app", "/three/Bar.app"])
+    }
+
+    @Test func pendingBaseCarryPersistsSetAndClears() async throws {
+        let suite = UserDefaults(suiteName: "macvm-carry-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.pendingBaseCarryApps.isEmpty)
+            #expect(MacVMSettings.pendingBaseCarryPackages.isEmpty)
+            // A base being deleted stashes its recorded set for the next build to restore.
+            MacVMSettings.setPendingBaseCarry(apps: ["/Apps/Foo.app"], packages: ["chrome"])
+            #expect(MacVMSettings.pendingBaseCarryApps == ["/Apps/Foo.app"])
+            #expect(MacVMSettings.pendingBaseCarryPackages == ["chrome"])
+            // A successful replacement build clears it (the new base's bundle.json now holds the set).
+            MacVMSettings.clearPendingBaseCarry()
+            #expect(MacVMSettings.pendingBaseCarryApps.isEmpty)
+            #expect(MacVMSettings.pendingBaseCarryPackages.isEmpty)
+            // An empty stash write removes the keys rather than persisting empty arrays.
+            MacVMSettings.setPendingBaseCarry(apps: [], packages: [])
+            #expect(suite.object(forKey: MacVMSettings.pendingBaseCarryAppsKey) == nil)
+        }
     }
 
     @Test func baseStatusSummaryReflectsReadiness() {

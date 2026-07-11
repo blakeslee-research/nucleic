@@ -138,6 +138,15 @@ extension MacVMEngine {
                     ? "a base image build is in progress — wait for it to finish, then delete."
                     : "the base is open in a Recovery window — close it first.")
         }
+        // Before wiping the bundle (and its `bundle.json`), stash the apps/packages the user had
+        // installed into it so the next build restores them into the replacement base — an OS-version
+        // update is a delete-then-reinstall, and the on-disk record is gone by the time that build runs
+        // (docs/MACOS_VM.md §9.1). The current "Included apps" / "Common packages" settings are re-staged
+        // regardless; this preserves the extras that had dropped off those lists.
+        let outgoing = readBaseStatus(MacVMBundle(root: builtBaseDir))
+        MacVMSettings.setPendingBaseCarry(
+            apps: outgoing.installedAppPaths, packages: outgoing.installedPackageIDs)
+
         let fm = FileManager.default
         try? fm.removeItem(at: builtBaseDir)
         if includingRestoreImages { try? fm.removeItem(at: restoreDir) }
@@ -377,9 +386,17 @@ extension MacVMEngine {
                         + "setup first (docs/MACOS_VM.md §4).")
             }
             // Reentrant re-provision: the account already exists, so this is a normal boot (no
-            // declarative first-boot options).
+            // declarative first-boot options). Carry this base's own recorded apps/packages forward so
+            // re-provisioning re-stages anything the user installed here that's since been dropped from
+            // the live Settings list. (A carry stash from an aborted delete is folded in too, then
+            // cleared once the pass succeeds.)
             try await provisionAndFinalize(
-                bundle: existingBase, base: status, declarativeFirstBoot: false)
+                bundle: existingBase, base: status, declarativeFirstBoot: false,
+                carryAppPaths: Self.orderedUnion(
+                    status.installedAppPaths, MacVMSettings.pendingBaseCarryApps),
+                carryPackageIDs: Self.orderedUnion(
+                    status.installedPackageIDs, MacVMSettings.pendingBaseCarryPackages))
+            MacVMSettings.clearPendingBaseCarry()
             return
         }
 
@@ -414,7 +431,9 @@ extension MacVMEngine {
         // AFTER the catch, so its (non-install) errors aren't wrapped with the install-failure hint.
         // `declarativeFirstBoot` is true for a macOS-27 guest: the provisioning boot IS the first boot
         // after restore, so it carries `VZMacGuestProvisioningOptions` to create the `agent` account.
-        var provisionTarget: (bundle: MacVMBundle, status: MacVMBaseStatus, declarativeFirstBoot: Bool)?
+        var provisionTarget:
+            (bundle: MacVMBundle, status: MacVMBaseStatus, declarativeFirstBoot: Bool,
+             carryApps: [String], carryPackages: [String])?
 
         do {
             try createInstallPlatform(into: tmpBundle, requirements: requirements)
@@ -437,6 +456,18 @@ extension MacVMEngine {
             }
             await instance.stop()
 
+            // This build REPLACES whatever base was at `builtBaseDir`. Recover the apps/packages the
+            // user had installed into the old base so the provisioning pass below re-installs them into
+            // the new base automatically — even ones since dropped from the live Settings list
+            // (docs/MACOS_VM.md §9.1). Source: the old bundle's `bundle.json` if it's still on disk
+            // (an in-place reinstall), unioned with the carry stash written by `deleteBaseImage` (the
+            // OS-version-update path, where the bundle was already removed). Empty on a first-ever build.
+            let priorBase = readBaseStatus(MacVMBundle(root: builtBaseDir))
+            let carryApps = Self.orderedUnion(
+                priorBase.installedAppPaths, MacVMSettings.pendingBaseCarryApps)
+            let carryPackages = Self.orderedUnion(
+                priorBase.installedPackageIDs, MacVMSettings.pendingBaseCarryPackages)
+
             // Publish the clean install FIRST (so a later provisioning failure can't discard the
             // multi-GB install), then provision it in place. `accountProvisioned` starts false and is
             // set true by the provisioning pass once the declarative first boot has created the account.
@@ -451,7 +482,8 @@ extension MacVMEngine {
                 // macOS 27 guest: the provisioning boot is the first boot after restore and carries
                 // `VZMacGuestProvisioningOptions` to create the `agent` account + auto-login (no Remote
                 // Login — the control plane is vsock). See `provisionBase` (docs/MACOS_VM.md §4.4).
-                provisionTarget = (MacVMBundle(root: builtBaseDir), installedStatus, true)
+                provisionTarget = (
+                    MacVMBundle(root: builtBaseDir), installedStatus, true, carryApps, carryPackages)
             } else {
                 // Unsupported (pre-27) guest: no unattended account-creation path — declarative
                 // provisioning is macOS 27+, and we don't drive Setup Assistant. Leave the installed
@@ -480,7 +512,11 @@ extension MacVMEngine {
         if let target = provisionTarget {
             try await provisionAndFinalize(
                 bundle: target.bundle, base: target.status,
-                declarativeFirstBoot: target.declarativeFirstBoot)
+                declarativeFirstBoot: target.declarativeFirstBoot,
+                carryAppPaths: target.carryApps, carryPackageIDs: target.carryPackages)
+            // The replacement base's `bundle.json` now records the carried set, so the delete-time
+            // stash has done its job — clear it (a provisioning failure above leaves it for a retry).
+            MacVMSettings.clearPendingBaseCarry()
         }
     }
 

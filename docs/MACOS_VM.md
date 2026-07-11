@@ -479,6 +479,16 @@ Both also install **after the fact** without a full rebuild, via the same Settin
 session clone ("Install/Copy to running VMs") or into the **golden base** ("Import" — boot writable →
 install → power off clean, so future clones inherit it).
 
+**Carry-forward across a base replacement.** Whatever apps/packages actually land in the base — staged
+at build time *or* injected after the fact — are recorded in its `bundle.json`
+(`MacVMBaseStatus.installedAppPaths` / `installedPackageIDs`). When a from-scratch rebuild **replaces**
+the base (a new OS install into a fresh bundle, which removes the old `builtBaseDir`), `buildBaseImage`
+reads the old base's recorded set *before* removing it and hands it to the provisioning pass, which
+stages the **union** of the live Settings selection and the carried set. So an app the user had in the
+old base survives the update automatically even if it's since been dropped from the "Included apps" list
+(e.g. its source bundle moved, so `bundledAppPaths` filtered it out). Best-effort: a carried app whose
+source `.app` no longer exists on the host is skipped, exactly as at first install.
+
 ---
 
 ## 10. Lifecycle
