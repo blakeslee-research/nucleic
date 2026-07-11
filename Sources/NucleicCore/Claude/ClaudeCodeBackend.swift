@@ -1900,6 +1900,17 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return .denied(message: "Provide a `command` to exec.")
             }
             do {
+                // Narrate a cold restart — an idle-stopped container has to be started again before
+                // the command runs — the way "Booting the … VM…" does for a VM exec. A warm reuse is
+                // instant and needs no note. Plain note (not `narratesTool`): unlike the lifecycle
+                // ops, an `exec` keeps its tool card (it shows the command + output), so this line
+                // sits alongside it rather than replacing it.
+                if await !manager.isRunning(name: logical) {
+                    emit(
+                        .note(NoteEvent(
+                            text: "Starting the Linux container \(logical)…", icon: "hourglass")),
+                        nativeType: nil)
+                }
                 _ = try await manager.ensureRunning(spec)  // restart it if it idle-stopped
                 defer { Task { await manager.finished(name: logical) } }
                 let handle = try await manager.exec(
