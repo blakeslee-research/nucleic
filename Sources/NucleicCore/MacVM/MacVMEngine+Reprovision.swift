@@ -23,7 +23,9 @@ extension MacVMEngine {
     // v2: Phase 4 bakes the major dev toolchains into the base — Rust (rustc/cargo/rustup), Go, plus
     //     cmake/make/pkg-config + more common CLI tools — and adds ~/.cargo/bin & ~/go/bin to the
     //     /etc/zshenv PATH, so every clone is born build-ready for JS/Python/Rust/Go/C++.
-    public static let macOSProvisioningRecipe = 2
+    // v3: disable window restoration (so clones don't reopen the base build's `nucleic-bootstrap.sh`
+    //     Terminal window) and bake in a LaunchAgent that clears NotificationCenter at login + every 60s.
+    public static let macOSProvisioningRecipe = 3
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
