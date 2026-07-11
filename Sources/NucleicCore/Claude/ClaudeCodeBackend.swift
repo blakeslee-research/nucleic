@@ -567,7 +567,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerMeshMessaging(
                     token: token,
                     send: { request in await mesh.send(request) },
-                    subscribe: { topic in await mesh.subscribe(topic) })
+                    subscribe: { topic in await mesh.subscribe(topic) },
+                    waitForMessage: { topic, timeout in await mesh.waitForMessage(topic, timeout) })
             }
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
@@ -698,6 +699,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.meshMessaging != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedMeshSendMessageToolName)
                 allowedTools.append(MCPApprovalServer.qualifiedMeshSubscribeTopicToolName)
+                allowedTools.append(MCPApprovalServer.qualifiedMeshWaitForMessageToolName)
             }
             if !allowedTools.isEmpty {
                 args += ["--allowedTools", allowedTools.joined(separator: ",")]

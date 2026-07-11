@@ -80,6 +80,114 @@ final class RemoteStore: ObservableObject {
         UserDefaults.standard.set(feedLastSeenAt, forKey: "nucleic.feed.lastSeenAt")
     }
 
+    /// In-flight mesh dispatches awaiting their `chatStarted` ack, keyed by requestID.
+    private var chatStartedWaiters: [String: CheckedContinuation<WireChatStarted?, Never>] = [:]
+
+    /// The latest runner-presence card per host (mesh dispatch), decoded from the merged cast
+    /// ledger's `runner.presence` state channel — the dispatcher's candidate pool.
+    private var runnerPresenceByHost: [String: RunnerPresence] {
+        castLedger.stateValues(channel: MeshCastChannel.runnerPresence)
+            .compactMapValues { RunnerPresence.decode($0) }
+    }
+
+    /// Whether the composer should offer "Auto (Mesh)" for the project the phone has selected:
+    /// some connected host advertising `canAcknowledgeDispatch` (other than the project's own
+    /// owner) holds a matching repo. The descriptor comes from the owning host's presence card.
+    func meshDispatchAvailable(forProject projectID: ProjectID) -> Bool {
+        meshDispatchCandidates(forProject: projectID) != nil
+    }
+
+    /// Resolve the (descriptor, candidates) for a mesh dispatch, or nil when it isn't offerable.
+    private func meshDispatchCandidates(
+        forProject projectID: ProjectID
+    ) -> (descriptor: ProjectDescriptor, candidates: [MeshDispatchScorer.Candidate])? {
+        let presences = runnerPresenceByHost
+        // The chosen project belongs to one host; find its descriptor from that host's card.
+        guard let owner = connection(owningProject: projectID)?.hostID,
+              let descriptor = presences[owner]?.projects.first(where: { $0.projectID == projectID })
+        else { return nil }
+        var candidates: [MeshDispatchScorer.Candidate] = []
+        for (hostID, presence) in presences {
+            guard let conn = connections[hostID] else { continue }
+            candidates.append(MeshDispatchScorer.Candidate(
+                hostID: hostID, presence: presence,
+                live: conn.connectivity.isLive,
+                canAcknowledgeDispatch: conn.capabilities.canAcknowledgeDispatch))
+        }
+        // Offer only when at least one eligible host actually holds the repo.
+        guard !MeshDispatchScorer.rank(
+            candidates: candidates, project: descriptor, backend: nil).isEmpty
+        else { return nil }
+        return (descriptor, candidates)
+    }
+
+    /// Dispatch a new chat to the abstract **Mesh** destination from the phone: rank eligible
+    /// hosts by the shared scorer and try them in order, one at a time with a correlated,
+    /// idempotent ack (a timeout retries the same candidate once before moving on). On success
+    /// routes to the landed session. Mirrors `AppStore.dispatchChatToMesh`.
+    func dispatchChatToMesh(
+        projectID: ProjectID, message: String, model: String? = nil,
+        effort: String? = nil, auto: Bool? = nil
+    ) {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let (descriptor, candidates) =
+            meshDispatchCandidates(forProject: projectID) else { return }
+        Task { @MainActor in
+            var excluded: Set<String> = []
+            var tried = 0
+            while true {
+                guard let pick = MeshDispatchScorer.rank(
+                    candidates: candidates, project: descriptor,
+                    backend: nil, excluding: excluded).first
+                else {
+                    showError(tried == 0
+                        ? "No mesh runner can take this chat right now."
+                        : "No mesh runner could take this chat (\(tried) tried).", sessionID: nil)
+                    return
+                }
+                tried += 1
+                // The phone hands over no clone URL, so every pick is a holder (non-nil id).
+                guard let targetProjectID = pick.projectID,
+                      let conn = connections[pick.hostID], conn.connectivity.isLive else {
+                    excluded.insert(pick.hostID); continue
+                }
+                let requestID = UUID().uuidString
+                let request = StartChatRequest(
+                    projectID: targetProjectID, message: text, model: model, effort: effort,
+                    auto: auto, requestID: requestID)
+                var outcome = await sendDispatch(request, on: conn, timeout: .seconds(10))
+                if outcome == nil {
+                    outcome = await sendDispatch(request, on: conn, timeout: .seconds(5))
+                }
+                if let sessionID = outcome?.sessionID {
+                    // The session lives on the target host; refresh its list and route to it.
+                    conn.send(.listSessions)
+                    conn.send(.listDashboard)
+                    route(to: sessionID)
+                    return
+                }
+                if let failure = outcome?.error {
+                    showError("\(conn.hostName): \(failure)", sessionID: nil)
+                }
+                excluded.insert(pick.hostID)
+            }
+        }
+    }
+
+    private func sendDispatch(
+        _ request: StartChatRequest, on conn: HostConnection, timeout: Duration
+    ) async -> WireChatStarted? {
+        guard let requestID = request.requestID else { return nil }
+        conn.send(.startChat(request))
+        return await withCheckedContinuation { continuation in
+            chatStartedWaiters[requestID] = continuation
+            Task { @MainActor in
+                try? await Task.sleep(for: timeout)
+                self.chatStartedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+            }
+        }
+    }
+
     /// Apply freshly received casts (live or catch-up) and persist if anything changed.
     private func applyCasts(_ apply: (inout CastLedger) -> [WireCast]) {
         var ledger = castLedger
@@ -974,6 +1082,10 @@ final class RemoteStore: ObservableObject {
         }
         cb.castCatchUp = { [weak self] batch in
             self?.applyCasts { $0.applyCatchUp(batch) }
+        }
+        cb.chatStarted = { [weak self] outcome in
+            // Mesh dispatch: resume the waiting `dispatchChatToMesh` by requestID.
+            self?.chatStartedWaiters.removeValue(forKey: outcome.requestID)?.resume(returning: outcome)
         }
         cb.meshRosterChanged = { [weak self] in
             // Mesh "join": a Mac was learned or revoked via gossip. Reconnect to every paired Mac

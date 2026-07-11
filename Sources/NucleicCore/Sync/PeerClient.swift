@@ -266,6 +266,9 @@ public actor PeerClient {
     /// Where a peer's `chatStarted` dispatch acks land (mesh dispatch) — the app correlates by
     /// requestID. Nil in tests/minimal hosts → dropped.
     private var chatStartedHandler: (@Sendable (WireChatStarted) async -> Void)?
+    /// Where a peer's `projectCreated` outcome lands (mesh dispatch dispatch-time cloning) — the
+    /// app correlates by requestID. Nil in tests/minimal hosts → dropped.
+    private var projectCreatedHandler: (@Sendable (WireProjectCreated) async -> Void)?
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
@@ -359,6 +362,13 @@ public actor PeerClient {
         _ handler: @escaping @Sendable (WireChatStarted) async -> Void
     ) {
         chatStartedHandler = handler
+    }
+
+    /// Route peers' `projectCreated` outcomes (dispatch-time cloning) to the app's map.
+    public func setProjectCreatedHandler(
+        _ handler: @escaping @Sendable (WireProjectCreated) async -> Void
+    ) {
+        projectCreatedHandler = handler
     }
 
     /// Route peers' mesh casts into the app's single ingest path, and supply the cursors each
@@ -863,6 +873,9 @@ public actor PeerClient {
             case .chatStarted(let outcome):
                 // A dispatch ack (mesh dispatch) — up to the app's requestID correlation map.
                 await chatStartedHandler?(outcome)
+            case .projectCreated(let outcome):
+                // A dispatch-time clone outcome — up to the app's requestID correlation map.
+                await projectCreatedHandler?(outcome)
             case .casts(let batch):
                 // Live mesh casts from the peer — ingest (dedup) + re-broadcast fresh rows.
                 await castHandler?(.live(batch.casts), deviceID)

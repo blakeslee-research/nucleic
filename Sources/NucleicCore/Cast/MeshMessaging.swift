@@ -52,17 +52,23 @@ public struct MeshSendRequest: Sendable {
     }
 }
 
-/// The per-run tool bridge threaded AppStore → SessionController → backend → MCP server.
-/// Both closures return the tool's result text (agent-facing prose/JSON).
+/// The per-run tool bridge threaded AppStore → SessionController → backend → MCP server. Each
+/// closure returns the tool's result text (agent-facing prose/JSON).
 public struct MeshMessagingHandlers: Sendable {
     public let send: @Sendable (MeshSendRequest) async -> String
     public let subscribe: @Sendable (String) async -> String
+    /// `nucleic_wait_for_message`: block until a message arrives for this session (optionally on
+    /// a given topic) or the timeout lapses, then return it as the tool result instead of it
+    /// being injected as a user turn. `(topic, timeoutSeconds)`.
+    public let waitForMessage: @Sendable (String?, Int?) async -> String
 
     public init(
         send: @escaping @Sendable (MeshSendRequest) async -> String,
-        subscribe: @escaping @Sendable (String) async -> String
+        subscribe: @escaping @Sendable (String) async -> String,
+        waitForMessage: @escaping @Sendable (String?, Int?) async -> String
     ) {
         self.send = send
         self.subscribe = subscribe
+        self.waitForMessage = waitForMessage
     }
 }

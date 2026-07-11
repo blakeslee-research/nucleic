@@ -961,6 +961,9 @@ public final class AppStore: ConflictArbiter {
     /// session-scoped by design: coordination state that dies with the session, not durable
     /// mail. Entries for gone sessions are dropped lazily at delivery.
     var meshTopicSubscriptions: [SessionID: Set<String>] = [:]
+    /// Sessions parked in `nucleic_wait_for_message` — a matching delivery resumes the waiter
+    /// (returned as the tool result) instead of injecting a user turn. One waiter per session.
+    var meshMessageWaiters: [SessionID: (topic: String?, continuation: CheckedContinuation<String, Never>)] = [:]
     /// Mesh-dispatch idempotency (the double-start killer): requestID → the session it
     /// created, TTL'd in `startChatAcknowledged`. A retried dispatch acks the same session.
     var recentDispatches: [String: (sessionID: SessionID, at: Date)] = [:]
@@ -974,6 +977,13 @@ public final class AppStore: ConflictArbiter {
     var projectDescriptorCache: [ProjectID: ProjectDescriptor] = [:]
     /// In-flight mesh dispatches awaiting their `chatStarted` ack, keyed by requestID.
     var chatStartedWaiters: [String: CheckedContinuation<WireChatStarted?, Never>] = [:]
+    /// In-flight dispatch-time clones awaiting their `projectCreated` outcome, keyed by requestID.
+    var projectCreatedWaiters: [String: CheckedContinuation<WireProjectCreated?, Never>] = [:]
+    /// The count of chats parked in the durable mesh-dispatch queue (mesh dispatch), for a
+    /// Settings/UI "N queued" affordance. Refreshed after enqueue/reconcile.
+    public internal(set) var queuedMeshDispatchCount = 0
+    /// Single-flight guard for `retryQueuedMeshDispatches`.
+    var reconcilingDispatches = false
     /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
     /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
     /// fingerprint is stable across launches and matches the one peers see for this host, so
@@ -2308,6 +2318,11 @@ public final class AppStore: ConflictArbiter {
         }
         do {
             try await database.deleteProject(id: id)
+            // Drop any chats parked in the durable mesh-dispatch queue for this project (mesh
+            // dispatch) — the repo they'd run is gone.
+            try? await meshDispatchStore?.removeMeshDispatches(projectID: id)
+            await refreshQueuedDispatchCount()
+            projectDescriptorCache[id] = nil
             // A Nucleic Control repo lives entirely inside `~/.nucleic/control/` — Nucleic owns
             // that tree, so deleting the project removes its directory and everything under it
             // (the `.nucleic/worktrees` checkouts included). Re-check the canonical path is
@@ -7916,6 +7931,10 @@ public final class AppStore: ConflictArbiter {
         await client.setChatStartedHandler { [weak self] outcome in
             await self?.handleChatStarted(outcome)
         }
+        // Dispatch-time cloning: route peers' `projectCreated` outcomes likewise.
+        await client.setProjectCreatedHandler { [weak self] outcome in
+            await self?.handleProjectCreated(outcome)
+        }
         // Do all the actor hops on the *local* client first, before publishing it, so a stop
         // landing in these awaits can't observe (or race) a half-installed peerClient.
         await client.setLocalAddresses(await currentLocalAddresses())
@@ -8438,6 +8457,8 @@ extension AppStore: SyncHostBridge {
         // A peer (re)connecting is our chance to finish a transfer a crash left tombstoned (mesh P5).
         // Fire-and-forget + single-flight, so it doesn't stall the mesh refresh or double up.
         Task { [weak self] in await self?.recoverInterruptedTransfers() }
+        // …and to place any chats parked in the durable mesh-dispatch queue on a freed runner.
+        Task { [weak self] in await self?.retryQueuedMeshDispatches() }
     }
 
     // MARK: Mesh "join" — roster gossip
@@ -9272,6 +9293,10 @@ extension AppStore: SyncHostBridge {
         guard let controller = controllers[id] else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
+        // Unblock a `nucleic_wait_for_message` parked in this session so the interrupt takes
+        // effect instead of the tool sitting out its timeout.
+        meshMessageWaiters.removeValue(forKey: id)?
+            .continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"interrupted\"}")
         await controller.interrupt()
     }
 
@@ -9449,6 +9474,7 @@ extension AppStore: SyncHostBridge {
             }
         }
         activityFeed = ActivityFeedItem.merged(activityFeed, adding: casts)
+        await refreshQueuedDispatchCount()
     }
 
     /// Fold freshly stored casts into the in-memory feed (identity-deduped, capped).
@@ -9534,15 +9560,61 @@ extension AppStore: SyncHostBridge {
 
     /// Fold fresh presence casts into the dispatcher's candidate pool (latest per host).
     private func updateRunnerPresence(_ casts: [WireCast]) {
+        var changed = false
         for cast in casts where cast.channel == MeshCastChannel.runnerPresence {
             guard let key = cast.key, let presence = RunnerPresence.decode(cast) else { continue }
             runnerPresenceByHost[key] = presence
+            changed = true
+        }
+        // A runner's presence just changed (came online / freed capacity / added a project) — a
+        // chance to place a parked dispatch. Fire-and-forget + single-flight.
+        if changed, queuedMeshDispatchCount > 0 {
+            Task { [weak self] in await self?.retryQueuedMeshDispatches() }
         }
     }
 
     /// A peer's `chatStarted` dispatch ack arrived — resume the matching waiter.
     func handleChatStarted(_ outcome: WireChatStarted) {
         chatStartedWaiters.removeValue(forKey: outcome.requestID)?.resume(returning: outcome)
+    }
+
+    /// A peer's `projectCreated` outcome arrived (dispatch-time clone) — resume the waiter.
+    func handleProjectCreated(_ outcome: WireProjectCreated) {
+        guard let requestID = outcome.requestID else { return }
+        projectCreatedWaiters.removeValue(forKey: requestID)?.resume(returning: outcome)
+    }
+
+    /// The cloneable origin URL for a local project (dispatch-time cloning). `git remote get-url
+    /// origin` — the real URL (creds intact for the runner to clone with), not the normalized
+    /// identity. Nil for a repo with no origin remote (a purely local repo can't be cloned onto
+    /// a runner — that host is simply not a cloner candidate).
+    func projectCloneURL(_ project: Project) async -> String? {
+        let url = try? await GitRunner().checked(["remote", "get-url", "origin"], in: project.rootPath)
+        let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    /// Ask `hostID` to clone `gitURL` and register it, awaiting the correlated `projectCreated`
+    /// (nil on timeout / unreachable / failure). The new project's id is used for the follow-up
+    /// `startChat`. Long timeout — a clone of a real repo can take a while.
+    private func sendCreateProject(
+        to hostID: String, gitURL: String, branch: String?, timeout: Duration
+    ) async -> ProjectID? {
+        guard let peerClient else { return nil }
+        let requestID = UUID().uuidString
+        let request = WireCreateProjectRequest(gitURL: gitURL, branch: branch, requestID: requestID)
+        guard await peerClient.sendCommand(.createProject(request), to: hostID) else { return nil }
+        let outcome: WireProjectCreated? = await withCheckedContinuation { continuation in
+            projectCreatedWaiters[requestID] = continuation
+            Task { [weak self] in
+                try? await Task.sleep(for: timeout)
+                self?.projectCreatedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+            }
+        }
+        if let error = outcome?.error {
+            lastError = "\(meshPeers.first { $0.deviceID == hostID }?.label ?? "Mesh host"): \(error)"
+        }
+        return outcome?.projectID
     }
 
     /// Send one dispatch to `hostID` and await its correlated ack (nil = timed out /
@@ -9561,11 +9633,14 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    /// Dispatch a new chat to the abstract **Mesh** destination: rank the eligible runners
-    /// (self included) by the shared scorer and try them in order — one at a time, each with a
-    /// correlated ack; a timeout retries the SAME candidate once (idempotent server-side)
-    /// before cooling it down and moving on. Returns the landing (host, session) or nil after
-    /// exhausting candidates (surfaced via `lastError`).
+    /// The durable dispatch queue, when the store provides one.
+    private var meshDispatchStore: (any MeshDispatchPersisting)? { database as? MeshDispatchPersisting }
+
+    /// Dispatch a new chat to the abstract **Mesh** destination. Ranks eligible runners (self
+    /// included), routes with a correlated idempotent ack + timeout-retry + candidate fallback,
+    /// and **queues the chat durably when no runner is free right now** — it starts
+    /// automatically when one comes online (`retryQueuedMeshDispatches`). Returns the landing
+    /// (host, session), or nil when it was queued / the project couldn't be identified.
     @discardableResult
     public func dispatchChatToMesh(
         project: Project, message: String, model: String? = nil, effort: String? = nil,
@@ -9574,8 +9649,68 @@ extension AppStore: SyncHostBridge {
         let descriptors = await projectDescriptors()
         guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
             lastError = "Mesh dispatch: couldn't identify this project's repository."
-            return nil
+            return nil  // permanent — never queued
         }
+        if let landed = await attemptMeshDispatch(
+            project: project, descriptor: descriptor, message: message,
+            model: model, effort: effort, auto: auto, reveal: true) {
+            return landed
+        }
+        // Transient: no runner free now — park it durably and retry when one appears.
+        await enqueueMeshDispatch(
+            project: project, message: message, model: model, effort: effort, auto: auto)
+        lastError = "No mesh runner is free right now — the chat is queued and starts when one comes online."
+        return nil
+    }
+
+    /// Enqueue a mesh dispatch for later retry (durable queue).
+    private func enqueueMeshDispatch(
+        project: Project, message: String, model: String?, effort: String?, auto: Bool?
+    ) async {
+        guard let store = meshDispatchStore else { return }
+        try? await store.enqueueMeshDispatch(MeshDispatchRecord(
+            id: UUID().uuidString, projectID: project.id, message: message,
+            model: model, effort: effort, auto: auto, createdAt: now()))
+        await refreshQueuedDispatchCount()
+    }
+
+    /// Retry every parked mesh dispatch (durable queue) — driven when a runner's presence
+    /// changes or a peer connects. Single-flight; a dispatch that places is removed, others stay.
+    public func retryQueuedMeshDispatches() async {
+        guard let store = meshDispatchStore, !reconcilingDispatches else { return }
+        reconcilingDispatches = true
+        defer { reconcilingDispatches = false }
+        let queued = (try? await store.queuedMeshDispatches()) ?? []
+        for record in queued {
+            guard let project = projectsByID[record.projectID], !project.isArchived else {
+                try? await store.removeMeshDispatch(id: record.id)  // project gone — drop it
+                continue
+            }
+            let descriptors = await projectDescriptors()
+            guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
+                continue
+            }
+            // Reveal only in the interactive path — a background retry must not yank the user's view.
+            if await attemptMeshDispatch(
+                project: project, descriptor: descriptor, message: record.message,
+                model: record.model, effort: record.effort, auto: record.auto, reveal: false) != nil {
+                try? await store.removeMeshDispatch(id: record.id)
+            }
+        }
+        await refreshQueuedDispatchCount()
+    }
+
+    private func refreshQueuedDispatchCount() async {
+        queuedMeshDispatchCount = ((try? await meshDispatchStore?.queuedMeshDispatches()) ?? []).count
+    }
+
+    /// One placement attempt: rank candidates and try them in order (clone-first when a cloner is
+    /// picked). Returns the landing, or nil when nothing could take it (the caller decides whether
+    /// to queue). Never queues; never emits the "no runner" error itself.
+    private func attemptMeshDispatch(
+        project: Project, descriptor: ProjectDescriptor, message: String,
+        model: String?, effort: String?, auto: Bool?, reveal: Bool
+    ) async -> (hostID: String, sessionID: SessionID)? {
         var candidates: [MeshDispatchScorer.Candidate] = []
         if let local = await localRunnerPresence() {
             candidates.append(MeshDispatchScorer.Candidate(
@@ -9588,32 +9723,45 @@ extension AppStore: SyncHostBridge {
                 live: peer?.connected ?? false,
                 canAcknowledgeDispatch: peer?.canAcknowledgeDispatch ?? false))
         }
+        // Dispatch-time cloning: a runner that doesn't hold the repo but can create projects is
+        // an eligible (lower-ranked) candidate when the repo has a cloneable origin.
+        let cloneURL = await projectCloneURL(project)
         var excluded: Set<String> = []
-        var tried = 0
         while true {
             guard let pick = MeshDispatchScorer.rank(
                 candidates: candidates, project: descriptor,
-                backend: nil, excluding: excluded).first
+                backend: nil, excluding: excluded, cloneURL: cloneURL).first
             else {
-                lastError = tried == 0
-                    ? "No mesh runner can take this chat right now — no eligible host holds this project."
-                    : "No mesh runner could take this chat (\(tried) tried)."
-                return nil
+                return nil  // exhausted — the caller queues it (or reports failure)
             }
-            tried += 1
             if pick.hostID == castOriginID {
-                // Mesh picked "here" — the ordinary local start.
+                // Mesh picked "here" — the ordinary local start (a holder; never a clone).
                 if let sessionID = await startChat(
-                    in: project, message: message, model: model, effort: effort, auto: auto
+                    in: project, message: message, model: model, effort: effort,
+                    auto: auto, reveal: reveal
                 ) {
                     return (castOriginID, sessionID)
                 }
                 excluded.insert(pick.hostID)
                 continue
             }
+            // A cloner pick: seed the repo onto the runner first, then dispatch into it. A clone
+            // failure/timeout cools the candidate down and falls through to the next.
+            let targetProjectID: ProjectID
+            if let held = pick.projectID {
+                targetProjectID = held
+            } else if let cloneURL,
+                      let cloned = await sendCreateProject(
+                        to: pick.hostID, gitURL: cloneURL,
+                        branch: project.defaultBranch.value, timeout: .seconds(180)) {
+                targetProjectID = cloned
+            } else {
+                excluded.insert(pick.hostID)
+                continue
+            }
             let requestID = UUID().uuidString
             let request = StartChatRequest(
-                projectID: pick.projectID, message: message, model: model, effort: effort,
+                projectID: targetProjectID, message: message, model: model, effort: effort,
                 auto: auto, requestID: requestID)
             // One ack window, then one idempotent re-send to the SAME candidate — never a
             // fresh requestID at a new host while the first could still be starting.
@@ -9628,7 +9776,7 @@ extension AppStore: SyncHostBridge {
                     _ = await peerClient.sendCommand(.listSessions, to: pick.hostID)
                     _ = await peerClient.sendCommand(.listDashboard, to: pick.hostID)
                 }
-                openSessionID = sessionID
+                if reveal { openSessionID = sessionID }
                 return (pick.hostID, sessionID)
             }
             if let failure = outcome?.error {
@@ -9652,7 +9800,68 @@ extension AppStore: SyncHostBridge {
             subscribe: { [weak self] topic in
                 await self?.subscribeMeshTopic(session: sessionID, topic: topic)
                     ?? "Nucleic is no longer available."
+            },
+            waitForMessage: { [weak self] topic, timeoutSeconds in
+                await self?.waitForMeshMessage(
+                    session: sessionID, topic: topic, timeoutSeconds: timeoutSeconds)
+                    ?? "{\"error\": \"Nucleic is no longer available.\"}"
             })
+    }
+
+    /// Block until a mesh message arrives for `sessionID` (optionally on `topic`) or the timeout
+    /// lapses, returning it as the tool result (`nucleic_wait_for_message`). A `topic` is
+    /// subscribed for the session first so the message reaches it. One waiter per session — a new
+    /// wait supersedes a pending one. Resolved by `deliverMeshMessages` on a match, by the timeout,
+    /// or by session teardown (`resolveMeshWaiters`).
+    func waitForMeshMessage(
+        session sessionID: SessionID, topic: String?, timeoutSeconds: Int?
+    ) async -> String {
+        guard MeshMessagingSettings.enabled else {
+            return "{\"error\": \"Mesh messaging is disabled in Settings.\"}"
+        }
+        let trimmedTopic = topic?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filterTopic = (trimmedTopic?.isEmpty == false) ? trimmedTopic : nil
+        if let filterTopic { meshTopicSubscriptions[sessionID, default: []].insert(filterTopic) }
+        // Supersede any pending waiter for this session (only one park at a time).
+        meshMessageWaiters.removeValue(forKey: sessionID)?
+            .continuation.resume(returning: "{\"superseded\": true}")
+        let seconds = min(max(timeoutSeconds ?? 300, 1), 3600)
+        return await withCheckedContinuation { continuation in
+            meshMessageWaiters[sessionID] = (filterTopic, continuation)
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(seconds))
+                self?.meshMessageWaiters.removeValue(forKey: sessionID)?
+                    .continuation.resume(returning: "{\"timedOut\": true}")
+            }
+        }
+    }
+
+    /// Resolve every pending mesh-message waiter (session teardown / server stop) so a parked
+    /// tool call never hangs a dying run.
+    func resolveMeshWaiters(reason: String) {
+        for (_, waiter) in meshMessageWaiters {
+            waiter.continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"\(reason)\"}")
+        }
+        meshMessageWaiters.removeAll()
+    }
+
+    /// Whether `sessionID` has a parked waiter that should intercept `message` (returning it as
+    /// the tool result) rather than have it injected as a user turn. Resumes + clears on a match.
+    private func deliverToMeshWaiter(_ message: MeshMessage, session sessionID: SessionID) -> Bool {
+        guard let waiter = meshMessageWaiters[sessionID] else { return false }
+        // A topic-scoped wait only catches messages on that topic; a nil-topic wait catches any.
+        if let want = waiter.topic, want != message.topic { return false }
+        meshMessageWaiters.removeValue(forKey: sessionID)
+        var payload: [String: String] = [
+            "from": message.fromSessionTitle.map { "\($0) on \(message.fromHostName)" }
+                ?? message.fromHostName,
+            "body": message.body,
+        ]
+        if let topic = message.topic { payload["topic"] = topic }
+        let json = (try? JSONSerialization.data(withJSONObject: payload))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{\"body\": \"\(message.body)\"}"
+        waiter.continuation.resume(returning: json)
+        return true
     }
 
     /// Publish one mesh message on behalf of a session (the `nucleic_send_message` handler).
@@ -9753,6 +9962,9 @@ extension AppStore: SyncHostBridge {
                     .map(\.key)
             }
             for target in targets where target != message.fromSessionID {
+                // A session parked in `nucleic_wait_for_message` receives it as the tool result
+                // (returned to the blocked agent) rather than a queued user turn.
+                if deliverToMeshWaiter(message, session: target) { continue }
                 guard let controller = controllers[target] else { continue }
                 let header = message.fromSessionTitle.map {
                     "[Mesh message from \"\($0)\" on \(message.fromHostName)]"

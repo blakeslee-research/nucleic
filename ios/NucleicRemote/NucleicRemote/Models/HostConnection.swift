@@ -124,6 +124,9 @@ final class HostConnection {
         var castsReceived: ([WireCast]) -> Void = { _ in }
         /// One catch-up batch for one (origin, channel) of the cast feed.
         var castCatchUp: (CastCatchUp) -> Void = { _ in }
+        /// A mesh-dispatch ack from this host (mesh dispatch) — RemoteStore correlates it by
+        /// `requestID` to resume the waiting `dispatchChatToMesh`.
+        var chatStarted: (WireChatStarted) -> Void = { _ in }
     }
     private let callbacks: Callbacks
 
@@ -677,10 +680,10 @@ final class HostConnection {
                 let result = await PhoneIntelligenceExecutor.execute(request)
                 self?.send(.intelligenceResult(result))
             }
-        case .chatStarted:
-            // Mesh-dispatch ack — the phone doesn't drive mesh dispatch yet (the Mac composer
-            // does); inert until the iOS "Auto (Mesh)" destination lands.
-            break
+        case .chatStarted(let outcome):
+            // Mesh-dispatch ack — up to RemoteStore's requestID correlation map (the "Auto
+            // (Mesh)" composer destination awaits it).
+            callbacks.chatStarted(outcome)
         case .casts(let batch):
             // Live mesh casts — up to the merged ledger (identity dedup across N connections).
             callbacks.castsReceived(batch.casts)

@@ -11,7 +11,7 @@ import Testing
     private func presence(
         name: String, kind: PeerKind = .mac, accepts: Bool = true, active: Int = 0,
         cap: Int? = nil, backends: [BackendID] = [], holdsRepo: Bool = true,
-        projectID: String = UUID().uuidString
+        canCreate: Bool = false, projectID: String = UUID().uuidString
     ) -> RunnerPresence {
         RunnerPresence(
             hostName: name, kind: kind, canRunAgents: true, acceptsMeshDispatch: accepts,
@@ -20,6 +20,7 @@ import Testing
                 projectID: ProjectID(rawValue: projectID), name: "demo",
                 rootCommitSHA: "root-sha", normalizedRemote: "github.com/x/demo",
                 defaultBranch: "main")] : [],
+            canCreateProjects: canCreate,
             updatedAt: Date(timeIntervalSince1970: 1))
     }
 
@@ -72,6 +73,27 @@ import Testing
             candidates: [candidate("peer", presence(name: "p", projectID: "p-remote"))],
             project: repo, backend: nil)
         #expect(picks.first?.projectID == ProjectID(rawValue: "p-remote"))
+    }
+
+    @Test func clonersAreEligibleOnlyWithACloneURLAndRankAfterHolders() {
+        let holder = candidate("holder", presence(name: "h", active: 5))  // busy holder
+        let cloner = candidate("cloner", presence(name: "c", active: 0, holdsRepo: false, canCreate: true))
+        // No clone URL ⇒ holders only, the cloner is invisible even though it's idle.
+        #expect(MeshDispatchScorer.rank(
+            candidates: [holder, cloner], project: repo, backend: nil).map(\.hostID) == ["holder"])
+        // With a clone URL ⇒ the cloner joins, but always ranked AFTER the holder (a clone is a
+        // cost); the cloner pick names no projectID (must clone first).
+        let picks = MeshDispatchScorer.rank(
+            candidates: [holder, cloner], project: repo, backend: nil,
+            cloneURL: "https://github.com/x/demo.git")
+        #expect(picks.map(\.hostID) == ["holder", "cloner"])
+        #expect(picks.last?.mustClone == true)
+        #expect(picks.first?.mustClone == false)
+        // A non-holder WITHOUT canCreateProjects never becomes a cloner.
+        let incapable = candidate("plain", presence(name: "p", holdsRepo: false, canCreate: false))
+        #expect(MeshDispatchScorer.rank(
+            candidates: [incapable], project: repo, backend: nil,
+            cloneURL: "https://github.com/x/demo.git").isEmpty)
     }
 
     @Test func backendFilterAppliesOnlyWhenReported() {

@@ -102,6 +102,61 @@ struct MeshMessagingTests {
         })
     }
 
+    @Test func waitForMessageReturnsTheMessageInsteadOfInjecting() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        MeshMessagingSettings.enabled = true
+        defer { UserDefaults.standard.removeObject(forKey: MeshMessagingSettings.enabledKey) }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let waiter = try await store.createSession(
+            in: store.project(projectID)!, title: "waiter", prompt: "go")
+        let sender = try await store.createSession(
+            in: store.project(projectID)!, title: "sender bee", prompt: "go")
+        await waitForAsync {
+            let a = await store.liveSnapshot(waiter)?.session.status == .awaitingInput
+            let b = await store.liveSnapshot(sender)?.session.status == .awaitingInput
+            return a && b
+        }
+
+        // Park the waiter on a topic (subscribes it), then broadcast from the sender.
+        async let parked = store.waitForMeshMessage(
+            session: waiter, topic: "handoff", timeoutSeconds: 30)
+        // Give the park a beat to register before broadcasting.
+        try await Task.sleep(for: .milliseconds(50))
+        _ = await store.sendMeshMessage(
+            from: sender,
+            request: MeshSendRequest(to: nil, sessionID: nil, topic: "handoff", body: "take it"))
+
+        let result = await parked
+        #expect(result.contains("take it"))
+        #expect(result.contains("sender bee"))
+        // It was returned to the waiter, NOT injected as a user turn.
+        let waiterEvents = await store.liveTranscript(waiter)
+        #expect(!waiterEvents.contains {
+            if case .userText(let chunk) = $0.kind {
+                return chunk.text.contains("[Mesh message")
+            }
+            return false
+        })
+    }
+
+    @Test func waitForMessageTimesOut() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        MeshMessagingSettings.enabled = true
+        defer { UserDefaults.standard.removeObject(forKey: MeshMessagingSettings.enabledKey) }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let session = try await store.createSession(
+            in: store.project(projectID)!, title: "lonely", prompt: "go")
+        // A 1-second timeout with nobody sending returns {timedOut:true}.
+        let result = await store.waitForMeshMessage(session: session, topic: nil, timeoutSeconds: 1)
+        #expect(result.contains("timedOut"))
+    }
+
     @Test func messagingIsInertWhenDisabled() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

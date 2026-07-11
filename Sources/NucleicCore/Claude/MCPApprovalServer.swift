@@ -558,6 +558,9 @@ public actor MCPApprovalServer {
     public typealias MeshSendMessageHandler = @Sendable (MeshSendRequest) async -> String
     /// Mesh messaging: `nucleic_subscribe_topic` — subscribe this session to a broadcast topic.
     public typealias MeshSubscribeTopicHandler = @Sendable (String) async -> String
+    /// Mesh messaging: `nucleic_wait_for_message` — block until a message arrives for this
+    /// session (optionally on a topic) or the timeout lapses. `(topic, timeoutSeconds)`.
+    public typealias MeshWaitForMessageHandler = @Sendable (String?, Int?) async -> String
     public typealias VMControlHandler = @Sendable (VMControlCall) async -> VMControlReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
@@ -641,6 +644,9 @@ public actor MCPApprovalServer {
     /// Mesh messaging: subscribe this session to a broadcast topic.
     public static let meshSubscribeTopicToolName = "nucleic_subscribe_topic"
     public static let qualifiedMeshSubscribeTopicToolName = "mcp__nucleic__nucleic_subscribe_topic"
+    /// Mesh messaging: block for the next inbound message.
+    public static let meshWaitForMessageToolName = "nucleic_wait_for_message"
+    public static let qualifiedMeshWaitForMessageToolName = "mcp__nucleic__nucleic_wait_for_message"
 
     #if canImport(Network)
     private var listener: NWListener?
@@ -678,6 +684,7 @@ public actor MCPApprovalServer {
     private var orchestraAskSupervisorHandlers: [String: OrchestraAskSupervisorServerHandler] = [:]
     private var meshSendMessageHandlers: [String: MeshSendMessageHandler] = [:]
     private var meshSubscribeTopicHandlers: [String: MeshSubscribeTopicHandler] = [:]
+    private var meshWaitForMessageHandlers: [String: MeshWaitForMessageHandler] = [:]
     private var macVMControlHandlers: [String: VMControlHandler] = [:]
     private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
@@ -1222,10 +1229,12 @@ public actor MCPApprovalServer {
     public func registerMeshMessaging(
         token: String,
         send: @escaping MeshSendMessageHandler,
-        subscribe: @escaping MeshSubscribeTopicHandler
+        subscribe: @escaping MeshSubscribeTopicHandler,
+        waitForMessage: @escaping MeshWaitForMessageHandler
     ) {
         meshSendMessageHandlers[token] = send
         meshSubscribeTopicHandlers[token] = subscribe
+        meshWaitForMessageHandlers[token] = waitForMessage
     }
 
     /// Register the per-session `mac_vm_control` handler — advertises the tool and routes the agent's
@@ -1317,6 +1326,7 @@ public actor MCPApprovalServer {
         orchestraAskSupervisorHandlers.removeValue(forKey: token)
         meshSendMessageHandlers.removeValue(forKey: token)
         meshSubscribeTopicHandlers.removeValue(forKey: token)
+        meshWaitForMessageHandlers.removeValue(forKey: token)
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
@@ -2290,6 +2300,29 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            if meshWaitForMessageHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.meshWaitForMessageToolName),
+                        "description": .string(
+                            "BLOCK until a mesh message arrives for this session, then return it. "
+                                + "Use this to coordinate with agent sessions elsewhere on the mesh "
+                                + "— wait for another session to hand off a result or signal "
+                                + "readiness before you continue. Pass an optional `topic` (waits "
+                                + "for the next message broadcast on it — and subscribes you to it) "
+                                + "and an optional `timeout_seconds` (default 300, max 3600). "
+                                + "Returns {from, topic, body} on a message, {timedOut:true} if "
+                                + "nothing arrived, or {unavailable:true} if the session ended. Do "
+                                + "NOT poll in a tight loop; one call blocks efficiently."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "topic": .object(["type": .string("string")]),
+                                "timeout_seconds": .object(["type": .string("integer")]),
+                            ]),
+                        ]),
+                    ]))
+            }
             // Only advertise mac_vm_control when this session can use the macOS VM (exec or computer).
             if macVMControlHandlers[token] != nil {
                 tools.append(Self.vmControlToolSchema(
@@ -2552,6 +2585,14 @@ public actor MCPApprovalServer {
                 }
                 let topic = arguments?["topic"]?.stringValue ?? ""
                 return toolResult(id: id, text: await subscribeHandler(topic))
+
+            case Self.meshWaitForMessageToolName:
+                guard let waitHandler = meshWaitForMessageHandlers[token] else {
+                    return toolResult(id: id, text: "Mesh messaging is not enabled on this Mac.")
+                }
+                let topic = arguments?["topic"]?.stringValue
+                let timeout = arguments?["timeout_seconds"]?.intValue
+                return toolResult(id: id, text: await waitHandler(topic, timeout))
 
             case Self.macVMControlToolName:
                 let call = VMControlCall(op: arguments?["op"]?.stringValue ?? "")

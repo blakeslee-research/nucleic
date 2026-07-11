@@ -277,6 +277,23 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(sql:
                 "CREATE INDEX idx_cast_state_key ON cast_event(origin_host_id, channel, key);")
         }
+        migrator.registerMigration("v28-mesh-dispatch") { db in
+            // Durable mesh-dispatch queue (mesh dispatch): a chat the user asked to run on the
+            // mesh when no runner was free is parked here on the DISPATCHING host and retried
+            // when one comes online. The dispatching host is the single driver (no cross-device
+            // claim race). `project_id` is this host's own project id; `id` is the row/dispatch id.
+            try db.execute(sql: """
+                CREATE TABLE mesh_dispatch (
+                  id         TEXT PRIMARY KEY,
+                  project_id TEXT NOT NULL,
+                  message    TEXT NOT NULL,
+                  model      TEXT,
+                  effort     TEXT,
+                  auto       INTEGER,
+                  created_at DATETIME NOT NULL
+                );
+                """)
+        }
         return migrator
     }
 
