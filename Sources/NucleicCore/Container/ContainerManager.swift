@@ -262,6 +262,14 @@ public actor ContainerManager {
         finishBookkeeping(name)
     }
 
+    /// Whether the named container is currently **live** (running) in this process, as opposed to
+    /// idle-stopped with only its on-disk clone kept. Lets the `linux_container exec` handler tell a
+    /// cold restart (worth narrating) from a warm reuse, mirroring `MacVMManager.isRunning`. Maps the
+    /// logical name to physical at the engine boundary like every other method; no lifecycle effect.
+    public func isRunning(name: String) async -> Bool {
+        await engine.isRunning(physical(name))
+    }
+
     /// Stop a throwaway container the agent created via `linux_container` (keeps its clone on disk so
     /// a later `exec` can restart it). Clears its activity bookkeeping so no idle timer lingers.
     public func stopAgentContainer(name: String) async {
