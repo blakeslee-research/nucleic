@@ -214,6 +214,10 @@ enum RelayRoomCredentialStore {
         base[kSecValueData as String] = Data(credential.bearer.utf8)
         KeychainOwnedAccess.set(base)
     }
+
+    static func clear() {
+        KeychainOwnedAccess.remove(identity)
+    }
     #else
     // Linux (runner): the room credential lives in the 0600-file secret store (CLOUD_RUNTIME
     // §3.1's Keychain seam), checkpointed with the rest of the runner's state.
@@ -228,6 +232,10 @@ enum RelayRoomCredentialStore {
 
     static func save(_ credential: RelayRoomCredential) {
         LinuxSecretStore.write(account: account, data: Data(credential.bearer.utf8))
+    }
+
+    static func clear() {
+        LinuxSecretStore.remove(account: account)
     }
     #endif
 }

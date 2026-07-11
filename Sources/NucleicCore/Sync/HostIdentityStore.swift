@@ -26,6 +26,13 @@ public enum HostIdentityStore {
         KeychainOwnedAccess.set(add)
         return identity
     }
+
+    /// Drop the stored identity so the next `loadOrCreate()` mints a fresh keypair/`hostID` —
+    /// the "reset Carbon" path. Every device paired against the old identity stops matching its
+    /// pin regardless (the reset also forgets the pairings), so this is safe to call standalone.
+    public static func reset() {
+        KeychainOwnedAccess.remove(identity)
+    }
 }
 #else
 
@@ -44,6 +51,11 @@ public enum HostIdentityStore {
         let identity = DeviceIdentity()
         LinuxSecretStore.write(account: account, data: identity.exportRaw())
         return identity
+    }
+
+    /// Drop the stored identity so the next `loadOrCreate()` mints a fresh keypair/`hostID`.
+    public static func reset() {
+        LinuxSecretStore.remove(account: account)
     }
 }
 #endif

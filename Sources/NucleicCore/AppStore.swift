@@ -8204,6 +8204,29 @@ public final class AppStore: ConflictArbiter {
         inboundConnectedDeviceIDs = await syncHost?.connectedDeviceIDs() ?? []
     }
 
+    /// Settings ▸ Carbon ▸ "Reset Carbon…": wipe every trace of this Mac's local mesh config —
+    /// the debugging escape hatch when the mesh is stuck in a state no single revoke/leave fixes.
+    /// Broader than `leaveMesh()` (which only forgets sibling Macs): this forgets paired phones
+    /// too and mints a fresh host identity, so it's the one action that recovers from a corrupted
+    /// pairing store or a stale identity a peer refuses to talk to. Leaves Carbon off afterward —
+    /// every existing pairing QR/relay room is invalidated regardless of what's kept, so a clean
+    /// re-enable (fresh identity, empty roster) is safer than silently restarting.
+    public func resetCarbonMeshConfig() async {
+        await stopSyncServer()
+        for device in pairedDevices {
+            await mirrorStore.removeSource(device.deviceID)
+            try? await castStore?.removeCasts(origin: device.deviceID)
+        }
+        pairedDevices = []
+        let pairedDeviceStoreURL = transcriptsDir.deletingLastPathComponent()
+            .appendingPathComponent("paired-devices.json")
+        try? FileManager.default.removeItem(at: pairedDeviceStoreURL)
+        HostIdentityStore.reset()
+        RelayRoomCredentialStore.clear()
+        syncHostID = nil
+        UserDefaults.standard.set(false, forKey: Self.remoteEnabledDefaultsKey)
+    }
+
     /// Collects per-transport start failures from `CompositeSyncListener`, which reports on
     /// the sync host's executor mid-`start` — the commit point reads the snapshot back on
     /// the main actor instead of racing observable state.
