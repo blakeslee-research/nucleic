@@ -107,11 +107,30 @@ public actor ClaudeCodeBackend: AgentBackend {
         "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0",
     ]
 
+    /// `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` — separate from the wall-clock `MCP_TOOL_TIMEOUT` above, the
+    /// CLI (v2.1.187+) also aborts an MCP tool call that produces NO response and NO progress
+    /// notification for an *idle* window: 5 minutes for HTTP/SSE/WebSocket servers, 30 minutes for
+    /// stdio servers. Our approval server is a streamable-HTTP MCP server, so its window is 5 minutes.
+    ///
+    /// The gated calls it serves (`approve`, `AskUserQuestion`, …) are exactly the case this kills:
+    /// they suspend awaiting a human and emit no progress in the meantime, so a human who takes longer
+    /// than 5 minutes to answer would see the call aborted even though `MCP_TOOL_TIMEOUT` is pinned to
+    /// Node's max. We pin the idle timeout to `0` (disable the check) for the same reason we pin that
+    /// wall-clock timeout high — a human-in-the-loop call legitimately suspends indefinitely, bounded
+    /// instead by the user's Stop and the container idle timeout. An explicit ``RunSpec/extraEnv`` still
+    /// wins (merged after, at both spawn sites).
+    static let mcpToolIdleTimeoutEnv: [String: String] = [
+        "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "0",
+    ]
+
     /// The full environment pinned onto every spawned `claude` (host spawn or container exec): the MCP
-    /// timeouts plus the background-wait ceiling. Both spawn sites start from this and then merge
-    /// ``RunSpec/extraEnv`` (and, host-side, the Managed Git env) on top, so a per-run override wins.
+    /// timeouts (connection, tool wall-clock, and tool idle) plus the background-wait ceiling. Both
+    /// spawn sites start from this and then merge ``RunSpec/extraEnv`` (and, host-side, the Managed Git
+    /// env) on top, so a per-run override wins.
     static var pinnedChildEnv: [String: String] {
-        mcpTimeoutEnv.merging(printBackgroundWaitEnv) { _, new in new }
+        mcpTimeoutEnv
+            .merging(printBackgroundWaitEnv) { _, new in new }
+            .merging(mcpToolIdleTimeoutEnv) { _, new in new }
     }
 
     /// How long a *containerized* run may produce NO stdout before it's declared a stalled spawn.
