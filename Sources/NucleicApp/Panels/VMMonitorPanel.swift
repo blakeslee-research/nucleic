@@ -27,7 +27,7 @@ struct VMMonitorPanel: View {
     /// frozen-looking frame doesn't read as a hang. Only meaningful while a live frame is showing.
     @State private var workingInBackground = false
     /// The guest is suspended (frozen in RAM) via a `mac_vm_control`/`linux_vm_control` `suspend`. Its
-    /// screen is a still grabbed the instant it paused; we lay a light-gray "Paused" overlay over it so
+    /// screen is a still grabbed the instant it paused; we lay a dark "Paused" overlay over it so
     /// the frozen frame reads as deliberately stopped, not hung. Only meaningful over a live frame.
     @State private var paused = false
     /// In-flight white flashes, one per click. This monitor is read-only, so a click that lands on the
@@ -57,15 +57,19 @@ struct VMMonitorPanel: View {
             // placeholder reads as an "off" display when nothing's live.
             Color.black
             if let frame {
-                Image(nsImage: frame)
-                    .resizable()
-                    .interpolation(.medium)
-                    .aspectRatio(contentMode: .fit)
-                // A suspended guest shows the still it froze on; a headless-busy guest shows a live-but-
-                // static screen. Either way the frame doesn't move, so label why: "Paused" (deliberately
-                // stopped) takes precedence over "Working in the background…" (busy over SSH).
-                if paused { pausedOverlay }
-                else if workingInBackground { backgroundWorkingOverlay }
+                // Frame + overlays share one aspect-fitted stage so any overlay covers only the letterboxed
+                // display output, not the black bars around it.
+                ZStack {
+                    Image(nsImage: frame)
+                        .resizable()
+                        .interpolation(.medium)
+                    // A suspended guest shows the still it froze on; a headless-busy guest shows a live-but-
+                    // static screen. Either way the frame doesn't move, so label why: "Paused" (deliberately
+                    // stopped) takes precedence over "Working in the background…" (busy over SSH).
+                    if paused { pausedOverlay }
+                    else if workingInBackground { backgroundWorkingOverlay }
+                }
+                .aspectRatio(frame.size.width / frame.size.height, contentMode: .fit)
             } else {
                 placeholder
             }
@@ -132,23 +136,25 @@ struct VMMonitorPanel: View {
         .allowsHitTesting(false)  // read-only monitor: never intercept clicks
     }
 
-    /// The "Paused" state over a suspended guest's frozen still: a light-gray wash to mute the frame
-    /// (it's stopped, not live) plus a pause glyph and the word "Paused". The frame underneath is the
-    /// screenshot captured the instant the VM was suspended.
+    /// The "Paused" state over a suspended guest's frozen still: a much-darker-gray, almost-black wash to
+    /// mute the frame (it's stopped, not live) plus a white pause glyph and the word "Paused". The frame
+    /// underneath is the screenshot captured the instant the VM was suspended.
     private var pausedOverlay: some View {
         ZStack {
-            // Light gray, not the black background-working scrim — "paused/inactive", not "off/dark".
-            Color(white: 0.85).opacity(0.55)
+            // A much-darker-gray, almost-black wash — opaque enough to clearly read as "paused/inactive"
+            // while still letting the frozen frame show through underneath.
+            Color(white: 0.08).opacity(0.72)
             VStack(spacing: 10) {
                 Image(systemName: "pause.circle.fill")
                     .font(.system(size: 40, weight: .semibold))
                 Text("Paused")
                     .font(.title3.weight(.semibold))
             }
-            .foregroundStyle(.black.opacity(0.65))
+            .foregroundStyle(.white)  // white glyph + label for contrast on the dark wash
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .environment(\.colorScheme, .dark)  // keep the badge's material dark so the white text reads
         }
         .transition(.opacity)
         .allowsHitTesting(false)  // read-only monitor: never intercept clicks
