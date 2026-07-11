@@ -177,6 +177,19 @@ struct Nucleicd {
             }
         }
 
+        // Credential mirror-back sweep (ANTIMATTER_RUNNER §6, item 5): a session's CLI refreshes
+        // the OAuth token in place during a turn; this periodically pushes any rotation back to
+        // the devices that shared their sealing key, sealed per-device — so the group's Keychain
+        // stays coherent (the `syncClaudeLoginBack` analogue). Digest-gated, so an unchanged
+        // credential is a no-op. Only meaningful with the vault (always set above).
+        let mirror = Task { [weak store] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled else { break }
+                await store?.mirrorRefreshedCredentials()
+            }
+        }
+
         // Run until the supervisor says stop. SIGTERM (pool stop / container sleep) gets a
         // clean shutdown so transcripts flush and the relay socket closes politely.
         let (terminated, termination) = AsyncStream<Void>.makeStream()
@@ -191,6 +204,7 @@ struct Nucleicd {
 
         log("shutting down")
         heartbeats?.cancel()
+        mirror.cancel()
         controlEndpoint?.stop()
         await store.stopSyncServer()
         exit(0)

@@ -7395,11 +7395,92 @@ public final class AppStore: ConflictArbiter {
         for record in envelope.records {
             do {
                 let path = try vault.land(record)
+                credentialMirrorDigests[record.kind] = vault.digest(for: record.kind)  // seed: don't mirror what we just got
                 print("nucleicd: credential \(record.kind.rawValue) landed at \(path) (from \(deviceID.prefix(8)))")
             } catch {
                 print("nucleicd: credential \(record.kind.rawValue) failed to land: \(error)")
             }
         }
+    }
+
+    /// Devices that shared a `CredentialManifest` (ANTIMATTER_RUNNER §6): their sealing key (so
+    /// the runner can mirror a rotation back) and the refresh leases they gossiped. Runner side.
+    private struct DeviceCredentialRecord {
+        var sealingKey: Data?
+        var leases: [CredentialRefreshLease]
+    }
+    private var deviceCredentialManifests: [String: DeviceCredentialRecord] = [:]
+    /// Per-kind digest of the credential last mirrored back, so only an actual rotation pushes
+    /// a `credentialUpdate` (a device's Keychain isn't re-written every sweep).
+    private var credentialMirrorDigests: [CredentialKind: String] = [:]
+
+    /// A device told the runner what it holds + its sealing key (`ClientMsg.credentialManifest`).
+    /// Record it so the runner can mirror a refreshed credential back, and fold its leases into
+    /// the group view. Runner side; a no-op on a Mac cockpit (no vault).
+    public func receiveCredentialManifest(
+        _ manifest: CredentialManifest, from deviceID: String
+    ) async {
+        guard runnerCredentialVault != nil else { return }
+        deviceCredentialManifests[deviceID] = DeviceCredentialRecord(
+            sealingKey: manifest.sealingPublicKey, leases: manifest.leases)
+    }
+
+    /// The elected refresher for `kind` across the group (ANTIMATTER_RUNNER §6): arbitrate every
+    /// device's gossiped leases with `CredentialRefreshLease.merged` (stable — earliest live
+    /// claim wins), so at most one device advances a rotating refresh token. Nil ⇒ no live lease
+    /// (the runner's own session CLI is then the de-facto refresher, and newest-wins mirror-back
+    /// keeps devices coherent).
+    public func credentialRefreshHolder(for kind: CredentialKind, now: Date = Date()) -> String? {
+        var winner: CredentialRefreshLease?
+        for record in deviceCredentialManifests.values {
+            for lease in record.leases where lease.kind == kind {
+                winner = CredentialRefreshLease.merged(winner, lease, at: now)
+            }
+        }
+        return winner?.holderDeviceID
+    }
+
+    /// Mirror any credential the runner's session CLI *refreshed* this turn back to connected
+    /// devices, sealed to each device's key (ANTIMATTER_RUNNER §6 — the `syncClaudeLoginBack`
+    /// analogue). Gated on a digest change per kind, so an unchanged credential never re-writes
+    /// a device's Keychain. Runner side; driven by a periodic sweep in nucleicd.
+    public func mirrorRefreshedCredentials() async {
+        guard let vault = runnerCredentialVault, let host = syncHost else { return }
+        // Which kinds changed since the last mirror.
+        var changed: [CredentialKind] = []
+        for kind in RunnerCredentialVault.mirrorableKinds {
+            guard let digest = vault.digest(for: kind) else { continue }
+            if digest != credentialMirrorDigests[kind] {
+                changed.append(kind)
+                credentialMirrorDigests[kind] = digest
+            }
+        }
+        guard !changed.isEmpty else { return }
+        let connected = await host.connectedDeviceIDs()
+        for deviceID in connected {
+            guard let key = deviceCredentialManifests[deviceID]?.sealingKey,
+                  let envelope = vault.mirrorBackEnvelope(for: changed, toSealingKey: key)
+            else { continue }
+            await host.pushCredentialUpdate(to: deviceID, envelope)
+            print("nucleicd: mirrored \(changed.map(\.rawValue).joined(separator: ", ")) → device \(deviceID.prefix(8))")
+        }
+    }
+
+    /// The credential kinds this Mac can currently provide to a runner over the mesh
+    /// (ANTIMATTER_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
+    /// answered with. Drives the Settings "shared with runners" list. Reads the local
+    /// Keychain/stores, so call it off a UI refresh, not per frame.
+    public func credentialKindsSharedWithRunners() -> [CredentialKind] {
+        let deviceID = syncHostID ?? HostIdentityStore.loadOrCreate().hostID
+        return CredentialProvider(deviceID: deviceID).manifest().records.map(\.kind)
+    }
+
+    /// A runner mirrored a rotated credential back and it was written into this Mac's source of
+    /// truth (`credentialUpdate` — ANTIMATTER_RUNNER §6). Log for now; a future slice refreshes
+    /// any live sandbox seeding. Hop to the actor so callers can be nonisolated closures.
+    private func noteCredentialUpdateLanded(_ kinds: [CredentialKind]) {
+        lastError = nil  // touch the actor; no user-facing surface yet
+        print("nucleic: credential update landed from runner: \(kinds.map(\.rawValue).joined(separator: ", "))")
     }
 
     /// Merge a runner-pool credential shared over the mesh (item 4): newest `updatedAt` wins —
@@ -7563,6 +7644,23 @@ public final class AppStore: ConflictArbiter {
         await client.setRunnerPoolCredentialHandler { [weak self] credential in
             await self?.mergeRunnerPoolCredential(credential)
         }
+        // Credential mesh, device side (ANTIMATTER_RUNNER §6, item 5): answer a runner peer's
+        // requests from this Mac's own Keychain/store credentials, and land a mirrored-back
+        // rotation. Reads happen on the credential provider (host id = provenance).
+        let credentialDeviceID = identity.hostID
+        await client.setCredentialHandlers(
+            manifest: {
+                CredentialProvider(deviceID: credentialDeviceID).manifest()
+            },
+            seal: { need in
+                CredentialProvider(deviceID: credentialDeviceID).sealedEnvelope(for: need)
+            },
+            landUpdate: { [weak self] envelope in
+                let landed = CredentialProvider(deviceID: credentialDeviceID).landUpdate(envelope)
+                if !landed.isEmpty {
+                    await self?.noteCredentialUpdateLanded(landed)
+                }
+            })
         // Do all the actor hops on the *local* client first, before publishing it, so a stop
         // landing in these awaits can't observe (or race) a half-installed peerClient.
         await client.setLocalAddresses(await currentLocalAddresses())

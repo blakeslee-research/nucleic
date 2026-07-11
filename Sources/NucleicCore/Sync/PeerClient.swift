@@ -213,6 +213,14 @@ public actor PeerClient {
     /// app to route into `AppStore.mergeRunnerPoolCredential` (newest `updatedAt` wins). Nil in
     /// tests/minimal hosts → dropped.
     private var mergePoolCredential: (@Sendable (WireRunnerPoolCredential) async -> Void)?
+    // Credential mesh, device side (ANTIMATTER_RUNNER §6, item 5). All nil in tests/minimal
+    // hosts → no credentials offered.
+    /// This device's manifest (what it can provide + its sealing key), pushed to a runner peer.
+    private var credentialManifest: (@Sendable () async -> CredentialManifest?)?
+    /// Seal the kinds this device holds to a runner's key, answering its `credentialNeeded`.
+    private var sealCredentials: (@Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?)?
+    /// Land a credential a runner mirrored back (`credentialUpdate`) into this device's vault.
+    private var landCredentialUpdate: (@Sendable (SealedCredentialEnvelope) async -> Void)?
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
@@ -278,6 +286,19 @@ public actor PeerClient {
         _ handler: @escaping @Sendable (WireRunnerPoolCredential) async -> Void
     ) {
         mergePoolCredential = handler
+    }
+
+    /// Wire the credential-mesh device handlers (ANTIMATTER_RUNNER §6, item 5): the manifest a
+    /// runner is told, the sealing responder for its `credentialNeeded`, and the landing of a
+    /// `credentialUpdate` it mirrors back. All route into `AppStore`'s `CredentialProvider`.
+    public func setCredentialHandlers(
+        manifest: @escaping @Sendable () async -> CredentialManifest?,
+        seal: @escaping @Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?,
+        landUpdate: @escaping @Sendable (SealedCredentialEnvelope) async -> Void
+    ) {
+        credentialManifest = manifest
+        sealCredentials = seal
+        landCredentialUpdate = landUpdate
     }
 
     /// Push a fresh roster to every connected peer Mac that speaks roster gossip (mesh "join").
@@ -727,6 +748,23 @@ public actor PeerClient {
                 // connected client, incl. peers).
                 await client.send(.listSessions)
                 await client.send(.listDashboard)
+                // Credential mesh (ANTIMATTER_RUNNER §6): if the peer ingests sealed credentials
+                // (a runner), tell it what we can provide so it knows what to ask for. The peer
+                // answers with `credentialNeeded`, which we seal + provision below.
+                if welcome.capabilities.canReceiveSealedCredentials,
+                   let manifest = await credentialManifest?() {
+                    await client.send(.credentialManifest(manifest))
+                }
+            case .credentialNeeded(let need):
+                // A runner lacks credentials — seal each kind we hold to its key and provision.
+                // Nil provider (no credentials here / feature off) simply doesn't answer.
+                if let envelope = await sealCredentials?(need) {
+                    await client.send(.credentialProvision(envelope))
+                }
+            case .credentialUpdate(let envelope):
+                // A runner rotated a credential (its CLI refreshed during a turn) and mirrored it
+                // back, sealed to our key — reconcile into our source of truth (newest wins).
+                await landCredentialUpdate?(envelope)
             case .relayMembership(let membership):
                 // The peer issued us admission to its relay room — persist it so a later reconnect
                 // can dial that stable room when the peer's LAN port has gone stale (mesh healing).
