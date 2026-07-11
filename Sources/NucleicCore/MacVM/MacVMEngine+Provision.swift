@@ -422,8 +422,16 @@ extension MacVMEngine {
         await pause(1.0)
         await surface.send(name: name, .key(chord: "return"))
         await pause(3.0)  // Terminal cold-launch
+        // Terminal has just taken keyboard focus, and the FIRST synthesized keystroke after a focus
+        // change is intermittently dropped by the guest — which turns "/bin/bash …" into "bin/bash …"
+        // ("command not found", re-typed every retry until a keystroke finally lands). Guard the leading
+        // slash two ways: (1) a throwaway warm-up keystroke absorbs a dropped first key before the real
+        // command, and (2) the command itself leads with a space, so if a key is still dropped it costs
+        // that harmless space rather than the slash (bash ignores leading whitespace before a command).
+        await surface.send(name: name, .text(" "))
+        await pause(0.5)
         // Run the staged bootstrap from the share.
-        let command = "/bin/bash '/Volumes/My Shared Files/nucleic-provision/\(bootstrapScriptName)'"
+        let command = " /bin/bash '/Volumes/My Shared Files/nucleic-provision/\(bootstrapScriptName)'"
         await surface.send(name: name, .text(command))
         await surface.send(name: name, .key(chord: "return"))
     }
