@@ -792,10 +792,23 @@ import Testing
         #expect(script.contains("touch \"$SHARE/STARTED\""))              // "running" sentinel
         #expect(script.contains("cat \"$SHARE/password\""))               // no typed password
         #expect(script.contains("provision-macos-guest.sh"))              // runs the provisioner
-        #expect(script.contains("agent ALL=(ALL) NOPASSWD: ALL"))         // primes sudo for the user
+        #expect(script.contains("agent ALL=(ALL) NOPASSWD: ALL"))         // grants durable sudo
+        #expect(script.contains("/etc/sudoers.d/nucleic-agent"))
+        #expect(!script.contains("rm -f /etc/sudoers.d/nucleic-agent"))   // survives base sealing
         #expect(script.contains("> \"$SHARE/STATUS\""))                   // writes the readback
         #expect(script.contains("shutdown -h now"))                       // powers off when done
         #expect(!script.contains("ssh"))                                  // never touches SSH
+    }
+
+    @Test func macOSGuestProvisionerKeepsPasswordlessSudo() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let provisioner = repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh")
+        let script = try String(contentsOf: provisioner, encoding: .utf8)
+        #expect(script.contains("@includedir /private/etc/sudoers.d"))
+        #expect(script.contains("ALL=(ALL) NOPASSWD: ALL"))
+        #expect(script.contains("/private/etc/sudoers.d/nucleic-agent"))
+        #expect(script.contains("chmod 0440 /private/etc/sudoers.d/nucleic-agent"))
     }
 
     @Test func randomPasswordIsHexAndLongEnough() {
@@ -852,6 +865,17 @@ import Testing
         #expect(lin == lin.lowercased())
         #expect(lin.hasSuffix(ContainerManager.channelSuffix))
         #expect(lin != mac)  // a session's Linux + macOS clones never collide
+    }
+
+    @Test func linuxDesktopAccountHasPasswordlessSudo() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let provisioner = repoRoot.appendingPathComponent(
+            "guest/linux-base/provision/provision-linux-guest.sh")
+        let script = try String(contentsOf: provisioner, encoding: .utf8)
+        #expect(script.contains("openssh-client sudo"))                   // sudo package is installed
+        #expect(script.contains("nucleic ALL=(ALL:ALL) NOPASSWD: ALL"))
+        #expect(script.contains("chmod 0440 /etc/sudoers.d/nucleic-agent"))
     }
 
     @Test func bundleCompletenessIsOSAware() throws {

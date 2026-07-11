@@ -417,8 +417,9 @@ extension MacVMEngine {
 
     /// The host-composed bootstrap the guest runs (via HID) — network-free: it primes passwordless
     /// sudo, runs the provisioner, writes a `CODE=… SIP=… APP=… LA=… TCC=…` readback to `STATUS` on
-    /// the share, removes the sudo drop-in, and powers off. Reads the account password from the staged
-    /// `password` file (no password typing). The `STARTED` sentinel tells the host to stop re-typing.
+    /// the share, leaves the sudo drop-in installed for agent turns, and powers off. Reads the account
+    /// password from the staged `password` file (no password typing). The `STARTED` sentinel tells the
+    /// host to stop re-typing.
     static func provisionBootstrapScript(user: String) -> String {
         let plist = "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
         let tccDB = "/Library/Application Support/com.apple.TCC/TCC.db"
@@ -431,8 +432,9 @@ extension MacVMEngine {
         SHARE="/Volumes/My Shared Files/nucleic-provision"
         touch "$SHARE/STARTED" 2>/dev/null || true
         PW="$(cat "$SHARE/password")"
-        # Prime passwordless sudo so the multi-minute toolchain install can't stall on a tty/timestamp.
-        printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/nucleic-provision; chmod 0440 /etc/sudoers.d/nucleic-provision' 2>/dev/null
+        # Install durable passwordless sudo for the agent account. Provisioning and later agent turns
+        # are both non-interactive, so neither can satisfy a password prompt.
+        printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/nucleic-agent; chmod 0440 /etc/sudoers.d/nucleic-agent' 2>/dev/null
         NUCLEIC_AGENT_PW="$PW" NUCLEIC_PROVISION_NO_SHUTDOWN=1 /bin/bash "$SHARE/provision-macos-guest.sh" "" "$PW" > "$SHARE/provision.log" 2>&1
         CODE=$?
         SIP=$(csrutil status 2>/dev/null | grep -qi disabled && echo 1 || echo 0)
@@ -441,7 +443,6 @@ extension MacVMEngine {
         TCC=$(sudo sqlite3 "\(tccDB)" "\(tccQuery)" 2>/dev/null || echo 0)
         printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s\\n' "$CODE" "$SIP" "$APP" "$LA" "$TCC" > "$SHARE/STATUS"
         sync
-        sudo rm -f /etc/sudoers.d/nucleic-provision
         sudo shutdown -h now
         """
     }
