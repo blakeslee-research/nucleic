@@ -9,8 +9,9 @@ import NucleicCore
 @Observable
 final class VMMonitorPiPState {
     static let shared = VMMonitorPiPState()
-    private(set) var isVisible = false
-    fileprivate func set(_ visible: Bool) { isVisible = visible }
+    private(set) var visibleSessionID: SessionID?
+    
+    fileprivate func setVisibleSession(_ sessionID: SessionID?) { visibleSessionID = sessionID }
     private init() {}
 }
 
@@ -58,7 +59,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
                 shownSession = session.id
             }
             if !panel.isVisible { panel.orderFrontRegardless() }
-            VMMonitorPiPState.shared.set(true)
+            VMMonitorPiPState.shared.setVisibleSession(session.id)
             return
         }
 
@@ -91,7 +92,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
         self.panel = panel
         self.shownSession = session.id
-        VMMonitorPiPState.shared.set(true)
+        VMMonitorPiPState.shared.setVisibleSession(session.id)
     }
 
     /// Retract the PiP (the open chat has no VM, the docked monitor took over, or the setting was turned
@@ -101,13 +102,13 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
         panel?.orderOut(nil)
         shownSession = nil
         dismissedSession = nil
-        VMMonitorPiPState.shared.set(false)
+        VMMonitorPiPState.shared.setVisibleSession(nil)
     }
 
     /// The ⌘W close sticks for the current chat's VM until the user switches chats.
     func windowWillClose(_ notification: Notification) {
         dismissedSession = shownSession
-        VMMonitorPiPState.shared.set(false)
+        VMMonitorPiPState.shared.setVisibleSession(nil)
     }
 
     private func hostingView(for session: Session, store: AppStore) -> NSHostingView<some View> {

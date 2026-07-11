@@ -7,10 +7,13 @@ import NucleicCore
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var showingAddProject = false
-    /// Whether the open chat's VM is up, sampled by `watchAutoVMMonitor`. Cached so the cheap triggers
-    /// that also gate the Picture-in-Picture monitor — Nucleic activating, the docked monitor being
-    /// closed — can re-decide immediately instead of waiting out the loop's 2-second tick.
+    /// Whether the open chat's VM is up, sampled by `watchAutoVMMonitor`. Cached so docked-monitor
+    /// triggers can re-decide immediately instead of waiting out the loop's 2-second tick.
     @State private var openSessionHasVM = false
+    /// The session whose running guest is assigned to the single PiP window. This is intentionally
+    /// independent of openSession: it remains cached while its owner is selected (and the PiP is
+    /// hidden), then appears immediately when the user switches to another session.
+    @State private var pictureInPictureVMSession: Session?
     /// Which of the three things the sidebar's top region shows — recent chats (default),
     /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
     @State private var sidebarMode: SidebarMode = .recents
@@ -249,6 +252,7 @@ struct RootView: View {
             syncPictureInPictureMonitor()
         }
         .onChange(of: panels.hasVMMonitor) { syncPictureInPictureMonitor() }
+        .onChange(of: store.openSessionID) { syncPictureInPictureMonitor() }
         .modifier(WindowToolbarSurface(fullGlass: ultraGlass))
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
@@ -567,8 +571,24 @@ struct RootView: View {
                 lastSessionID = store.openSessionID
                 panels.resetVMMonitorDismissal()
             }
-            let hasVM = await openSessionHasRunningVM()
+            let running = await store.runningMacVMs()
+            let runningNames = running.map(\.name)
+            let hasVM = openSessionHasRunningVM(in: runningNames)
             openSessionHasVM = hasVM
+            let pipSessionID = AppStore.pictureInPictureVMSessionID(
+                runningVMNames: runningNames,
+                openSessionID: store.openSessionID,
+                currentSessionID: pictureInPictureVMSession?.id,
+                summaries: store.summaries)
+            if pipSessionID != pictureInPictureVMSession?.id {
+                if pipSessionID == store.openSessionID {
+                    pictureInPictureVMSession = store.openSession
+                } else if let pipSessionID {
+                    pictureInPictureVMSession = await store.liveSnapshot(pipSessionID)?.session
+                } else {
+                    pictureInPictureVMSession = nil
+                }
+            }
             // The docked, in-column monitor (off by default). `autoRevealVMMonitor` respects a monitor
             // the user closed by hand, so the close button isn't fighting this loop.
             if MacVMSettings.autoOpenVMMonitors, hasVM {
@@ -585,15 +605,14 @@ struct RootView: View {
     /// follow-the-chat rule as the docked monitor, but hovering above every other window instead of
     /// docking. Read-only, so it never captures the host's mouse or keyboard.
     ///
-    /// It yields to the docked monitor: while a VM Monitor panel is placed *and* Nucleic is the active
-    /// app, the user is already looking at that guest in the main window, so a floating copy of the same
-    /// screen is only clutter. Send Nucleic to the back (or close the panel) and the PiP takes over —
-    /// which is the case it exists for. The docked panel stops capturing while the PiP is up, so exactly
-    /// one of the two ever polls the guest.
+    /// It yields whenever its owning session is open: that guest is already available in the active
+    /// chat, while PiP exists to keep a background session's guest visible. Switching away floats the
+    /// cached owner immediately; switching back retracts it. A docked monitor for a different, active
+    /// session can remain live alongside the PiP.
     private func syncPictureInPictureMonitor() {
-        let dockedMonitorInForeground = panels.hasVMMonitor && NSApp.isActive
-        guard MacVMSettings.pictureInPictureVMMonitors, openSessionHasVM, !dockedMonitorInForeground,
-              let session = store.openSession
+        guard MacVMSettings.pictureInPictureVMMonitors,
+              let session = pictureInPictureVMSession,
+              session.id != store.openSessionID
         else {
             VMMonitorPiPController.shared.hide()
             return
@@ -603,11 +622,10 @@ struct RootView: View {
 
     /// Whether the currently open chat has a macOS or Linux VM running right now — the gate for the
     /// auto-opened monitor. False with no chat open (the monitor auto-closes at Home).
-    private func openSessionHasRunningVM() async -> Bool {
+    private func openSessionHasRunningVM(in runningNames: [String]) -> Bool {
         guard let sessionID = store.openSessionID else { return false }
         let names = [MacVMManager.vmName(for: sessionID), MacVMManager.linuxVMName(for: sessionID)]
-        let running = await store.runningMacVMs()
-        return running.contains { names.contains($0.name) }
+        return runningNames.contains { names.contains($0) }
     }
 
     /// Below this sidebar width, the trailing swipe shows Archive only (no Delete),

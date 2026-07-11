@@ -552,6 +552,54 @@ import Testing
         // Only the live, local, non-archived done chat's VM is reclaimable.
         #expect(ranked == [MacVMManager.vmName(for: done.id)])
     }
+    @Test func pictureInPictureSelectsBackgroundVMOwner() {
+        let old = Date(timeIntervalSince1970: 1_000)
+        let new = Date(timeIntervalSince1970: 2_000)
+        let foreground = summary(id: "AAAAAAAA", status: .running, lastUser: new, updated: new)
+        let background = summary(id: "BBBBBBBB", status: .awaitingInput, lastUser: old, updated: old)
+        let running = [foreground, background].map { MacVMManager.vmName(for: $0.id) }
+
+        let selected = AppStore.pictureInPictureVMSessionID(
+            runningVMNames: running, openSessionID: foreground.id,
+            currentSessionID: nil, summaries: [foreground, background])
+
+        #expect(selected == background.id)
+    }
+
+    @Test func pictureInPictureKeepsOnlyOpenOwnerDormantUntilSessionSwitch() {
+        let at = Date(timeIntervalSince1970: 1_000)
+        let owner = summary(id: "AAAAAAAA", status: .running, lastUser: at, updated: at)
+        let running = [MacVMManager.linuxVMName(for: owner.id)]
+
+        let whileOpen = AppStore.pictureInPictureVMSessionID(
+            runningVMNames: running, openSessionID: owner.id,
+            currentSessionID: nil, summaries: [owner])
+        let afterSwitch = AppStore.pictureInPictureVMSessionID(
+            runningVMNames: running, openSessionID: SessionID(rawValue: "BBBBBBBB"),
+            currentSessionID: whileOpen, summaries: [owner])
+
+        #expect(whileOpen == owner.id)
+        #expect(afterSwitch == owner.id)
+    }
+
+    @Test func pictureInPictureKeepsCurrentBackgroundOwnerStable() {
+        let old = Date(timeIntervalSince1970: 1_000)
+        let new = Date(timeIntervalSince1970: 2_000)
+        let current = summary(id: "AAAAAAAA", status: .awaitingInput, lastUser: old, updated: old)
+        let newer = summary(id: "BBBBBBBB", status: .running, lastUser: new, updated: new)
+        let running = [
+            MacVMManager.vmName(for: current.id),
+            MacVMManager.linuxVMName(for: newer.id),
+        ]
+
+        let selected = AppStore.pictureInPictureVMSessionID(
+            runningVMNames: running, openSessionID: SessionID(rawValue: "CCCCCCCC"),
+            currentSessionID: current.id, summaries: [current, newer])
+
+        #expect(selected == current.id)
+    }
+
+
 
     // MARK: - Guidance
 

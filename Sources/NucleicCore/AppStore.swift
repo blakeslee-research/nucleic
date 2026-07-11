@@ -1913,6 +1913,43 @@ public final class AppStore: ConflictArbiter {
         return candidates.sorted { $0.lastUsed < $1.lastUsed }.map(\.name)
     }
 
+    /// Pick the session whose running guest should occupy the single floating VM monitor. The open
+    /// session is deliberately excluded while any background owner exists: its guest belongs in the
+    /// in-chat monitor, while Picture in Picture exists to keep a different session's guest visible.
+    ///
+    /// Keep the currently floated owner when possible so several background VMs do not make the PiP
+    /// jump between screens on every poll. Otherwise prefer a working session, then the most recently
+    /// updated one. When the open session owns the only running VM, return it as a dormant selection;
+    /// RootView keeps it cached (but hidden) so switching away can float it immediately.
+    public nonisolated static func pictureInPictureVMSessionID(
+        runningVMNames: [String], openSessionID: SessionID?, currentSessionID: SessionID?,
+        summaries: [SessionSummary]
+    ) -> SessionID? {
+        let running = Set(runningVMNames)
+        let local = summaries.filter { summary in
+            summary.hostID == nil && !summary.archived && (
+                running.contains(MacVMManager.vmName(for: summary.id)) ||
+                running.contains(MacVMManager.linuxVMName(for: summary.id)))
+        }
+        if let currentSessionID,
+           currentSessionID != openSessionID,
+           local.contains(where: { $0.id == currentSessionID }) {
+            return currentSessionID
+        }
+        if let background = local
+            .filter({ $0.id != openSessionID })
+            .sorted(by: {
+                if $0.status.hasTurnInFlight != $1.status.hasTurnInFlight {
+                    return $0.status.hasTurnInFlight
+                }
+                return $0.updatedAt > $1.updatedAt
+            })
+            .first {
+            return background.id
+        }
+        return local.contains(where: { $0.id == openSessionID }) ? openSessionID : nil
+    }
+
     /// The one-time base-image build progress (download / install / provision), for the panel's bar.
     /// `nil` when nothing is building. No-op → `nil` when no manager is wired.
     public func macVMBaseProgress() async -> MacVMBaseProgress? {
