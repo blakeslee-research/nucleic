@@ -1,6 +1,6 @@
-// RunnerPool Durable Object (docs/ANTIMATTER_RUNNER.md §7–8): one per runner pool. Owns the
+// RunnerPool Durable Object (docs/CARBON_RUNNER.md §7–8): one per runner pool. Owns the
 // container-instance registry, the placement decision (the load balancer), the max-containers
-// cap the user sets in Settings ▸ Antimatter ▸ Runner, epoch fencing, and idle reaping.
+// cap the user sets in Settings ▸ Carbon ▸ Runner, epoch fencing, and idle reaping.
 //
 // Shape notes:
 //   • The DO is a plain class over structural interfaces (storage/alarm), so the whole thing is
@@ -8,11 +8,11 @@
 //   • Placement is a pure function (`placeSandbox`), tested exhaustively on its own.
 //   • Containers are driven through the RUNNER_CONTAINERS namespace via `ContainerDriver`, an
 //     injected seam so tests never need the Containers runtime — and so a self-hosted supervisor
-//     (docker/podman) can implement the same five calls (docs/ANTIMATTER_RUNNER.md §8).
+//     (docker/podman) can implement the same five calls (docs/CARBON_RUNNER.md §8).
 
 export type BalancerPolicy = "least-sessions" | "round-robin";
 
-/** How a runner replaces Apple Foundation Models (docs/ANTIMATTER_RUNNER.md §5, item 6).
+/** How a runner replaces Apple Foundation Models (docs/CARBON_RUNNER.md §5, item 6).
  * Mirrors Swift's `RunnerIntelligenceMode` (keep in lockstep). Reaches the container as
  * `NUCLEIC_RUNNER_INTELLIGENCE_MODE` on its next boot — a settings change never restarts a
  * running container; the scale-to-zero lifecycle re-boots it soon enough. */
@@ -76,7 +76,7 @@ export interface InstanceRecord {
   lastSeenAt: number;
   /** Last moment the instance had ≥1 session (ms) — drives idle reaping. */
   lastActiveAt: number;
-  /** Sandbox tier (docs/ANTIMATTER_RUNNER.md §4): 0 = in-place, 1 = lightweight session
+  /** Sandbox tier (docs/CARBON_RUNNER.md §4): 0 = in-place, 1 = lightweight session
    * container. Tier 2 (desktop VM) is future; carrying the field now keeps the API stable. */
   tier: 0 | 1;
 }
@@ -411,7 +411,7 @@ export class RunnerPoolCore {
 
   /** Alarm: reap idle session sandboxes (zero sessions past the idle timeout) and any sandbox
    * over a lowered cap. The host container is never reaped here — its sleep policy is the
-   * relay-presence lifecycle (docs/ANTIMATTER_RUNNER.md §7). */
+   * relay-presence lifecycle (docs/CARBON_RUNNER.md §7). */
   async alarm(): Promise<void> {
     const [settings, instances] = await Promise.all([this.settings(), this.instances()]);
     const now = this.now();

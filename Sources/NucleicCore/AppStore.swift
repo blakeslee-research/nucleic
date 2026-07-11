@@ -906,8 +906,8 @@ public final class AppStore: ConflictArbiter {
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac"
 
-    /// This host's mesh kind (docs/ANTIMATTER_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
-    /// when running headless as an Antimatter runner (`nucleicd` sets this before starting the
+    /// This host's mesh kind (docs/CARBON_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
+    /// when running headless as an Carbon runner (`nucleicd` sets this before starting the
     /// sync server). Advertised in `Welcome.hostKind` (direct pairings) and the outbound
     /// `Hello.deviceKind` the peer dialer sends, so peers pin this device with the right kind.
     public var meshSelfKind: PeerKind = .mac
@@ -918,7 +918,7 @@ public final class AppStore: ConflictArbiter {
     /// The child listeners behind `syncListener` (a composite on tailnet), kept for the
     /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
     /// (The LAN listener is Network.framework — absent on a Linux runner, which listens
-    /// relay/tailnet-first; docs/ANTIMATTER_RUNNER.md §9.)
+    /// relay/tailnet-first; docs/CARBON_RUNNER.md §9.)
     #if canImport(Network)
     private var syncLANListener: LANListener?
     #endif
@@ -7548,7 +7548,7 @@ public final class AppStore: ConflictArbiter {
         return try? await relayAccess.mintMembership(deviceID: deviceID)
     }
 
-    /// The Settings→pool client (docs/ANTIMATTER_RUNNER.md §0.2 item 4): PoP-enrolls this Mac's
+    /// The Settings→pool client (docs/CARBON_RUNNER.md §0.2 item 4): PoP-enrolls this Mac's
     /// runner pool and drives provision / knob pushes / the status list. Lazily built, and
     /// rebuilt when the dev control-URL override changes so the Settings field takes effect
     /// without a relaunch.
@@ -7562,7 +7562,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The runner-pool credential this device holds, for the post-hello mesh push
-    /// (`HostMsg.runnerPoolCredential` — ANTIMATTER_RUNNER item 4).
+    /// (`HostMsg.runnerPoolCredential` — CARBON_RUNNER item 4).
     public func runnerPoolCredential() async -> WireRunnerPoolCredential? {
         guard let credential = RunnerPoolCredentialStore.load() else { return nil }
         return WireRunnerPoolCredential(
@@ -7570,12 +7570,12 @@ public final class AppStore: ConflictArbiter {
             url: credential.url, updatedAt: credential.updatedAt)
     }
 
-    /// The runner's credential-mesh receiving half (ANTIMATTER_RUNNER §6, item 5): set by
+    /// The runner's credential-mesh receiving half (CARBON_RUNNER §6, item 5): set by
     /// nucleicd at boot; nil on a cockpit Mac. Gates `canReceiveSealedCredentials`, the
     /// post-hello `credentialNeeded` push, and the landing of provisioned records.
     public var runnerCredentialVault: RunnerCredentialVault?
 
-    // MARK: Intelligence delegation (ANTIMATTER_RUNNER §5, item 6)
+    // MARK: Intelligence delegation (CARBON_RUNNER §5, item 6)
 
     /// The mesh-wide AFM queue: connected devices that advertised `canProvideIntelligence`
     /// register as workers, and the mesh-mode provider (`DelegatedIntelligenceProvider.mesh`)
@@ -7606,7 +7606,7 @@ public final class AppStore: ConflictArbiter {
         return WireCredentialNeed(kinds: missing, sealingPublicKey: key)
     }
 
-    /// A connected device offered AFM execution (ANTIMATTER_RUNNER §5) — enroll it in the mesh
+    /// A connected device offered AFM execution (CARBON_RUNNER §5) — enroll it in the mesh
     /// intelligence queue. Harmless on a host that never delegates (nothing ever submits).
     public func intelligenceWorkerConnected(
         deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile,
@@ -7630,7 +7630,7 @@ public final class AppStore: ConflictArbiter {
         await meshIntelligence.receiveResult(result, from: deviceID)
     }
 
-    /// Land credential records a device sealed to this runner's key (ANTIMATTER_RUNNER §6).
+    /// Land credential records a device sealed to this runner's key (CARBON_RUNNER §6).
     /// A record that fails to open (sealed to a stale key, replayed AAD) or has no landing
     /// path is skipped — the rest still land; the device re-answers a future `credentialNeeded`.
     public func receiveCredentialProvision(
@@ -7648,7 +7648,7 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Devices that shared a `CredentialManifest` (ANTIMATTER_RUNNER §6): their sealing key (so
+    /// Devices that shared a `CredentialManifest` (CARBON_RUNNER §6): their sealing key (so
     /// the runner can mirror a rotation back) and the refresh leases they gossiped. Runner side.
     private struct DeviceCredentialRecord {
         var sealingKey: Data?
@@ -7670,7 +7670,7 @@ public final class AppStore: ConflictArbiter {
             sealingKey: manifest.sealingPublicKey, leases: manifest.leases)
     }
 
-    /// The elected refresher for `kind` across the group (ANTIMATTER_RUNNER §6): arbitrate every
+    /// The elected refresher for `kind` across the group (CARBON_RUNNER §6): arbitrate every
     /// device's gossiped leases with `CredentialRefreshLease.merged` (stable — earliest live
     /// claim wins), so at most one device advances a rotating refresh token. Nil ⇒ no live lease
     /// (the runner's own session CLI is then the de-facto refresher, and newest-wins mirror-back
@@ -7686,7 +7686,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Mirror any credential the runner's session CLI *refreshed* this turn back to connected
-    /// devices, sealed to each device's key (ANTIMATTER_RUNNER §6 — the `syncClaudeLoginBack`
+    /// devices, sealed to each device's key (CARBON_RUNNER §6 — the `syncClaudeLoginBack`
     /// analogue). Gated on a digest change per kind, so an unchanged credential never re-writes
     /// a device's Keychain. Runner side; driven by a periodic sweep in nucleicd.
     public func mirrorRefreshedCredentials() async {
@@ -7712,7 +7712,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The credential kinds this Mac can currently provide to a runner over the mesh
-    /// (ANTIMATTER_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
+    /// (CARBON_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
     /// answered with. Drives the Settings "shared with runners" list. Reads the local
     /// Keychain/stores, so call it off a UI refresh, not per frame.
     public func credentialKindsSharedWithRunners() -> [CredentialKind] {
@@ -7721,7 +7721,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// A runner mirrored a rotated credential back and it was written into this Mac's source of
-    /// truth (`credentialUpdate` — ANTIMATTER_RUNNER §6). Log for now; a future slice refreshes
+    /// truth (`credentialUpdate` — CARBON_RUNNER §6). Log for now; a future slice refreshes
     /// any live sandbox seeding. Hop to the actor so callers can be nonisolated closures.
     private func noteCredentialUpdateLanded(_ kinds: [CredentialKind]) {
         lastError = nil  // touch the actor; no user-facing surface yet
@@ -7878,9 +7878,9 @@ public final class AppStore: ConflictArbiter {
                 deviceID: identity.hostID, deviceLabel: syncHostName,
                 releaseChannel: releaseChannel,
                 // Advertise this device's mesh kind on outbound dials — `.cloud` for a runner
-                // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/ANTIMATTER_RUNNER.md §3).
+                // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/CARBON_RUNNER.md §3).
                 selfKind: meshSelfKind,
-                // Offer this device as an AFM executor to peers it dials (ANTIMATTER_RUNNER §5)
+                // Offer this device as an AFM executor to peers it dials (CARBON_RUNNER §5)
                 // — how a Mac serves a runner's mesh intelligence queue. Nil ⇒ never advertised.
                 intelligenceProfile: meshIntelligenceProfile),
             discovery: discovery)
@@ -7888,11 +7888,11 @@ public final class AppStore: ConflictArbiter {
         await client.setMeshRosterHandler { [weak self] push, deviceID in
             await self?.mergeMeshRoster(push, from: deviceID)
         }
-        // Adopt a runner-pool credential a peer shares (ANTIMATTER_RUNNER item 4), newest wins.
+        // Adopt a runner-pool credential a peer shares (CARBON_RUNNER item 4), newest wins.
         await client.setRunnerPoolCredentialHandler { [weak self] credential in
             await self?.mergeRunnerPoolCredential(credential)
         }
-        // Credential mesh, device side (ANTIMATTER_RUNNER §6, item 5): answer a runner peer's
+        // Credential mesh, device side (CARBON_RUNNER §6, item 5): answer a runner peer's
         // requests from this Mac's own Keychain/store credentials, and land a mirrored-back
         // rotation. Reads happen on the credential provider (host id = provenance).
         let credentialDeviceID = identity.hostID
@@ -7909,7 +7909,7 @@ public final class AppStore: ConflictArbiter {
                     await self?.noteCredentialUpdateLanded(landed)
                 }
             })
-        // Execute delegated intelligence jobs a runner peer pushes (ANTIMATTER_RUNNER §5):
+        // Execute delegated intelligence jobs a runner peer pushes (CARBON_RUNNER §5):
         // render the shared template on this Mac's provider (AFM in the app; the heuristic
         // default answers with an error result, so the runner falls back immediately).
         await client.setIntelligenceExecutor { [weak self] request in
@@ -8339,7 +8339,7 @@ extension AppStore: SyncHostBridge {
     }
 
     /// This host's mesh kind, stamped into `Welcome.hostKind` so a device pairing directly with
-    /// it pins the right kind (docs/ANTIMATTER_RUNNER.md §3). `.mac` for the cockpit; nucleicd
+    /// it pins the right kind (docs/CARBON_RUNNER.md §3). `.mac` for the cockpit; nucleicd
     /// sets `meshSelfKind = .cloud`.
     public var hostKind: PeerKind { meshSelfKind }
 
@@ -8360,10 +8360,10 @@ extension AppStore: SyncHostBridge {
             canPushToStartLiveActivity: true,
             canMintPairingCode: true,
             canReceiveForegroundState: true,
-            // Sealed-credential ingestion (ANTIMATTER_RUNNER §6): only a host with a runner
+            // Sealed-credential ingestion (CARBON_RUNNER §6): only a host with a runner
             // vault (nucleicd sets one at boot) — a cockpit Mac neither asks for nor lands
             // mesh credentials today.
-            // Intelligence delegation (ANTIMATTER_RUNNER §5): a runner in mesh mode solicits
+            // Intelligence delegation (CARBON_RUNNER §5): a runner in mesh mode solicits
             // `intelligenceResult`s; a client never sends one at a host that didn't advertise
             // this (an older host throws on the unknown tag).
             canDelegateIntelligence: delegatesIntelligence,
@@ -8666,7 +8666,7 @@ extension AppStore: SyncHostBridge {
     /// Peers this session could be moved to right now: connected session-owning peers (a sibling
     /// Mac or a cloud runner) that advertised the transfer capability. Feeds the "Move to …"
     /// picker. `canOwnSessions` (not `== .mac`) so a runner is a valid destination
-    /// (docs/ANTIMATTER_RUNNER.md §3).
+    /// (docs/CARBON_RUNNER.md §3).
     public func transferDestinations() -> [PeerClient.PeerPresence] {
         meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind.canOwnSessions }
     }

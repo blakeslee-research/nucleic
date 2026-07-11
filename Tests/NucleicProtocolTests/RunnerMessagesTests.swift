@@ -9,7 +9,7 @@ import Crypto
 
 @testable import NucleicProtocol
 
-/// Wire + crypto contracts for the Antimatter runner (docs/ANTIMATTER_RUNNER.md §5–6):
+/// Wire + crypto contracts for the Carbon runner (docs/CARBON_RUNNER.md §5–6):
 /// intelligence delegation, the sealed credential mesh, and the refresh-lease arbitration.
 @Suite struct RunnerMessagesTests {
     private func roundTrip<T: Codable & Equatable>(_ value: T) throws -> T {

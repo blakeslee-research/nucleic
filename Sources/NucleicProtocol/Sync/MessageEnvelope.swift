@@ -242,7 +242,7 @@ public enum HostMsg: Sendable, Equatable {
     /// `SyncClient.Event.projectCreated` case + `messageLoop` branch.
     case projectCreated(WireProjectCreated)
 
-    /// The owner's runner-pool credential riding the mesh (ANTIMATTER_RUNNER §0.2 item 4),
+    /// The owner's runner-pool credential riding the mesh (CARBON_RUNNER §0.2 item 4),
     /// pushed post-hello to control-scope peers the way `relayMembership` is — so every trusted
     /// device manages the SAME pool instead of PoP-enrolling its own (which rotates the secret).
     /// Receivers merge on `updatedAt` (newest wins). Safe as a new tag (`.unknown` fallback),
@@ -291,11 +291,11 @@ private enum EnvelopeKey: String, CodingKey {
     case qr
     // Forwarded Mac-pair approval (approve a Mac join from the phone).
     case macPairRequest, deviceID, approved
-    // Antimatter runner: intelligence delegation + credential mesh (docs/ANTIMATTER_RUNNER.md).
+    // Carbon runner: intelligence delegation + credential mesh (docs/CARBON_RUNNER.md).
     case intelligence, intelligenceResult, credentialNeed, credentials, manifest
     // Remote project creation (CLOUD_RUNTIME §4.3).
     case projectCreated
-    // Runner-pool credential on the mesh (ANTIMATTER_RUNNER §0.2 item 4).
+    // Runner-pool credential on the mesh (CARBON_RUNNER §0.2 item 4).
     case poolCredential
     // Mesh casting (CastMessages.swift).
     case castSub, castBatch, castCatchUp

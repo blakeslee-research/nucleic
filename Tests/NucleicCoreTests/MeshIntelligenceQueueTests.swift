@@ -4,7 +4,7 @@ import Testing
 
 @testable import NucleicCore
 
-/// Scheduling contracts of the mesh-wide AFM queue (docs/ANTIMATTER_RUNNER.md §5, item 6):
+/// Scheduling contracts of the mesh-wide AFM queue (docs/CARBON_RUNNER.md §5, item 6):
 /// priority→device-class placement, the Apple Silicon power bias, cross-device parallelism,
 /// deadlines, disconnect re-dispatch, and result correlation.
 @Suite struct MeshIntelligenceQueueTests {

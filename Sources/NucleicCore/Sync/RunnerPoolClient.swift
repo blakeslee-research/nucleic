@@ -8,7 +8,7 @@ import Security
 import FoundationNetworking
 #endif
 
-/// Settings → pool: the client side of the runner control plane (docs/ANTIMATTER_RUNNER.md §7–8,
+/// Settings → pool: the client side of the runner control plane (docs/CARBON_RUNNER.md §7–8,
 /// §0.2 item 4). Mirrors `RelayAccess` exactly: an X25519 proof-of-possession enrollment binds
 /// this Mac to *its* pool (`poolId = sha256(static public key)` — the same string as its
 /// `hostID`/relay roomId), the minted `poolId.poolSecret` credential lives in the login Keychain,
@@ -108,7 +108,7 @@ public actor RunnerPoolClient {
     /// Push the Settings knobs. The DO re-clamps server-side (`clampSettings` — same 1…16
     /// bounds as `RunnerSettings.maxContainersRange`; keep them in lockstep), so a stale client
     /// can't exceed the cap. `intelligenceMode` reaches a container as
-    /// `NUCLEIC_RUNNER_INTELLIGENCE_MODE` on its next boot (ANTIMATTER_RUNNER §5, item 6).
+    /// `NUCLEIC_RUNNER_INTELLIGENCE_MODE` on its next boot (CARBON_RUNNER §5, item 6).
     public func pushSettings(
         maxContainers: Int? = nil, balancerPolicy: RunnerBalancerPolicy? = nil,
         idleTimeoutSeconds: Int? = nil, intelligenceMode: RunnerIntelligenceMode? = nil
@@ -259,7 +259,7 @@ public struct RunnerPoolStatus: Decodable, Sendable, Equatable {
         public let maxContainers: Int
         public let balancerPolicy: String
         public let idleTimeoutSeconds: Int
-        /// "mesh" | "agent" | "heuristic" (ANTIMATTER_RUNNER §5); nil from a Worker that
+        /// "mesh" | "agent" | "heuristic" (CARBON_RUNNER §5); nil from a Worker that
         /// predates the knob.
         public let intelligenceMode: String?
     }

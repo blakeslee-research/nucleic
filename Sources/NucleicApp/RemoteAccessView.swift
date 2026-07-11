@@ -4,8 +4,8 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// Settings ▸ Antimatter ▸ "Mesh" section (host side, UX_IOS §7): pairs devices while the
-/// Antimatter-wide switch owns the required meshing-service lifecycle. "Add device…" shows the
+/// Settings ▸ Carbon ▸ "Mesh" section (host side, UX_IOS §7): pairs devices while the
+/// Carbon-wide switch owns the required meshing-service lifecycle. "Add device…" shows the
 /// pairing QR a phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are
 /// folded in via `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were
 /// merged.
@@ -84,7 +84,7 @@ struct RemoteAccessSection: View {
     }
 }
 
-/// Settings ▸ Antimatter ▸ Runner (docs/ANTIMATTER_RUNNER.md §7): the Antimatter runner is a
+/// Settings ▸ Carbon ▸ Carbon Cloud (docs/CARBON_RUNNER.md §7): the Carbon Cloud runner is a
 /// headless cloud (or self-hosted) host you dispatch agents onto through the same mesh as a
 /// sibling Mac. This section configures the runner *pool* — the **max containers** cap and the
 /// **load balancer** policy — which the app pushes to the runner control plane (and which the
@@ -103,22 +103,22 @@ private struct RunnerSection: View {
     // Dev/self-host override; empty ⇒ the production control plane.
     @AppStorage(RunnerSettings.controlURLKey) private var controlURL = ""
 
-    // Live pool state (ANTIMATTER_RUNNER §0.2 item 4): fetched on demand from the control
+    // Live pool state (CARBON_RUNNER §0.2 item 4): fetched on demand from the control
     // plane through `AppStore.runnerPoolClient()`; knob changes push debounced PATCHes.
     @State private var poolStatus: RunnerPoolStatus?
     @State private var poolError: String?
     @State private var poolBusy = false
     @State private var pairingCode: String?
     @State private var settingsPush: Task<Void, Never>?
-    /// Which credential kinds this Mac can hand a runner (ANTIMATTER_RUNNER §6, item 5) —
+    /// Which credential kinds this Mac can hand a runner (CARBON_RUNNER §6, item 5) —
     /// computed off `onAppear`/refresh (it touches the Keychain), not per frame.
     @State private var sharedCredentials: [CredentialKind] = []
 
     private var isDevBuild: Bool { BuildInfo.current.channel == .local }
 
     var body: some View {
-        Section("Runner") {
-            Toggle("Enable runner", isOn: $runnerEnabled)
+        Section("Carbon Cloud") {
+            Toggle("Enable Carbon Cloud", isOn: $runnerEnabled)
 
             if runnerEnabled {
                 Stepper(
@@ -138,7 +138,7 @@ private struct RunnerSection: View {
                         .tag(RunnerBalancerPolicy.roundRobin.rawValue)
                 }
 
-                // ANTIMATTER_RUNNER §5, item 6: how the runner replaces Apple Foundation
+                // CARBON_RUNNER §5, item 6: how the runner replaces Apple Foundation
                 // Models. Rides the same debounced settings push; the container picks it up on
                 // its next boot as NUCLEIC_RUNNER_INTELLIGENCE_MODE.
                 Picker("Runner intelligence", selection: $intelligenceMode) {
@@ -203,7 +203,7 @@ private struct RunnerSection: View {
                         .truncationMode(.middle)
                 }
 
-                // Credential mesh (ANTIMATTER_RUNNER §6): what this Mac hands a runner when it
+                // Credential mesh (CARBON_RUNNER §6): what this Mac hands a runner when it
                 // asks. Read-only — a runner requests these over the E2EE mesh; the relay and
                 // control plane only ever see ciphertext.
                 Divider()

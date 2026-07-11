@@ -125,7 +125,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// Whether this device can execute delegated intelligence requests on its local Apple
     /// Foundation Models (`HostMsg.intelligenceRequest` → `ClientMsg.intelligenceResult`) — an
     /// AFM-capable Mac/iPhone standing in for the models a cloud runner doesn't have
-    /// (docs/ANTIMATTER_RUNNER.md §5). A host only pushes requests to devices that set this.
+    /// (docs/CARBON_RUNNER.md §5). A host only pushes requests to devices that set this.
     /// Omitted ⇒ `false`.
     public let canProvideIntelligence: Bool
     /// How this device rates as an intelligence worker (device class + Apple Silicon chip) —

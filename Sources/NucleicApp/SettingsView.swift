@@ -100,7 +100,7 @@ struct SettingsView: View {
         case .virtualMachines: MacVMSettingsTab()
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
-        case .antimatter: RemoteSettingsTab()
+        case .carbon: RemoteSettingsTab()
         }
     }
 }
@@ -118,7 +118,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case virtualMachines = 7
     case control = 8
     case git = 9
-    case antimatter = 10
+    case carbon = 10
     case usage = 11
 
     var id: Int { rawValue }
@@ -135,7 +135,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "Virtual Machines"
         case .control: "Control"
         case .git: "Git"
-        case .antimatter: "Antimatter"
+        case .carbon: "Carbon"
         case .usage: "Usage"
         }
     }
@@ -152,7 +152,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "desktopcomputer"
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
-        case .antimatter: "network"
+        case .carbon: "circle.dotted.and.circle"
         case .usage: "gauge.with.dots.needle.67percent"
         }
     }
@@ -182,7 +182,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .interface: [.general, .appearance, .notifications, .chats]
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines, .control]
-        case .connectivity: [.git, .antimatter]
+        case .connectivity: [.git, .carbon]
         }
     }
 }
@@ -2161,8 +2161,6 @@ private struct AgentsSettingsTab: View {
     private var externalPluginModels = ExternalAgentIntegration.plugins.defaultModelSelection
     @AppStorage(ACPAgent.genericExecutableDefaultsKey) private var genericACPExecutable = ""
     @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
-    @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
-    @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -2182,24 +2180,6 @@ private struct AgentsSettingsTab: View {
                     ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
-            }
-
-            Section("Mesh") {
-                Toggle("Accept mesh-dispatched chats", isOn: $acceptsMeshDispatch)
-                Text("Lets the composer's \"Mesh\" destination on your other Macs auto-route "
-                    + "new chats here when this host is the best fit.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
-                Text("Lets agents send short messages to sessions on this Mac and your other "
-                    + "meshed Macs/runners (`nucleic_send_message`). Deliveries land as visible "
-                    + "user turns in the target chat. Applies to chats started after toggling.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .onChange(of: acceptsMeshDispatch) {
-                // The presence card carries this flag — re-announce it mesh-wide.
-                store.publishRunnerPresence()
             }
 
             Section("Orchestra") {
@@ -2451,19 +2431,24 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// The "Antimatter" tab: the global Antimatter switch plus its mesh, transport, relay, and runner
+/// The "Carbon" tab: the global Carbon switch plus its mesh, transport, relay, and runner
 /// settings.
 private struct RemoteSettingsTab: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(AppStore.remoteEnabledDefaultsKey) private var antimatterEnabled = false
+    @AppStorage(AppStore.remoteEnabledDefaultsKey) private var carbonEnabled = false
+    // Mesh participation knobs — moved here from the Agents tab so every cloud/mesh setting
+    // lives on the Carbon tab. Both only take effect while the mesh (Carbon) is on, so they
+    // ride the same `carbonEnabled` gate as the rest of the pane.
+    @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
+    @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
 
     var body: some View {
         Form {
             Section {
-                Toggle("Antimatter", isOn: Binding(
-                    get: { antimatterEnabled },
+                Toggle("Carbon", isOn: Binding(
+                    get: { carbonEnabled },
                     set: { enabled in
-                        antimatterEnabled = enabled
+                        carbonEnabled = enabled
                         Task {
                             enabled
                                 ? await store.startSyncServer()
@@ -2473,9 +2458,29 @@ private struct RemoteSettingsTab: View {
                 ))
             }
 
-            RemoteAccessSection()
-                .disabled(!antimatterEnabled)
-                .opacity(antimatterEnabled ? 1 : 0.5)
+            Group {
+                Section("Mesh dispatch") {
+                    Toggle("Accept mesh-dispatched chats", isOn: $acceptsMeshDispatch)
+                    Text("Lets the composer's \"Mesh\" destination on your other Macs auto-route "
+                        + "new chats here when this host is the best fit.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
+                    Text("Lets agents send short messages to sessions on this Mac and your other "
+                        + "meshed Macs/runners (`nucleic_send_message`). Deliveries land as visible "
+                        + "user turns in the target chat. Applies to chats started after toggling.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .onChange(of: acceptsMeshDispatch) {
+                    // The presence card carries this flag — re-announce it mesh-wide.
+                    store.publishRunnerPresence()
+                }
+
+                RemoteAccessSection()
+            }
+            .disabled(!carbonEnabled)
+            .opacity(carbonEnabled ? 1 : 0.5)
         }
         .formStyle(.grouped)
     }

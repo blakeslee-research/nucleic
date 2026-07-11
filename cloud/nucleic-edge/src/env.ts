@@ -33,7 +33,7 @@ export interface Env {
   /** From address for the owner notification (must be on a Cloudflare Email-enabled domain). */
   TESTER_FROM_ADDRESS?: string;
 
-  // --- Antimatter runner wake hook (docs/ANTIMATTER_RUNNER.md §3) ---
+  // --- Carbon runner wake hook (docs/CARBON_RUNNER.md §3) ---
   /** The runner control plane's wake endpoint (e.g.
    * `https://runner.nucleic.blakeslee.xyz/v1/hook/wake`). When set (with the secret below), a
    * client connecting to a room with **no host present** nudges the runner Worker, which wakes

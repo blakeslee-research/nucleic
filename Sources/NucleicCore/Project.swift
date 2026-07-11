@@ -439,7 +439,7 @@ public enum ContainerServiceSettings {
     /// Whether the container service is enabled app-wide.
     ///
     /// Always false on Linux: the Apple-containerization service exists only on macOS, and on a
-    /// runner the surrounding container IS the sandbox (docs/ANTIMATTER_RUNNER.md §4 tier 0) —
+    /// runner the surrounding container IS the sandbox (docs/CARBON_RUNNER.md §4 tier 0) —
     /// sessions run in place (`RunSpec.container == nil`) and tier-1 isolation arrives through
     /// the RunnerPool acquire seam, not this switch. Without this gate, a controlled project
     /// (the runner's default project shape) would pin the service on via
@@ -1035,7 +1035,7 @@ public enum MacVMSettings {
 }
 
 /// How the runner pool's load balancer places a new session sandbox
-/// (docs/ANTIMATTER_RUNNER.md §7). Raw-string-backed so a future policy round-trips through an
+/// (docs/CARBON_RUNNER.md §7). Raw-string-backed so a future policy round-trips through an
 /// older client's Settings without throwing. Mirrors the `BalancerPolicy` union in
 /// `cloud/nucleic-runner/src/pool.ts`.
 public struct RunnerBalancerPolicy: RawRepresentable, Sendable, Equatable, Hashable {
@@ -1056,8 +1056,8 @@ public struct RunnerBalancerPolicy: RawRepresentable, Sendable, Equatable, Hasha
     }
 }
 
-/// Antimatter runner settings (docs/ANTIMATTER_RUNNER.md §7): the **max containers** cap and the
-/// **load balancer** policy the user sets in Settings ▸ Antimatter ▸ Runner. These configure the
+/// Carbon runner settings (docs/CARBON_RUNNER.md §7): the **max containers** cap and the
+/// **load balancer** policy the user sets in Settings ▸ Carbon ▸ Runner. These configure the
 /// runner *pool* (the Mac pushes them to the control plane via `PATCH /v1/pool/settings`, which
 /// clamps them server-side too); they mirror the macOS VM cap pattern (`MacVMSettings`
 /// maxConcurrent + `MacVMManager.ensureRunning` enforcement) onto the cloud pool.
@@ -1108,7 +1108,7 @@ public enum RunnerSettings {
         return v.isEmpty ? nil : v
     }
 
-    /// How a runner replaces Apple Foundation Models (docs/ANTIMATTER_RUNNER.md §5, item 6).
+    /// How a runner replaces Apple Foundation Models (docs/CARBON_RUNNER.md §5, item 6).
     /// Persisted under ``intelligenceModeKey``; `NUCLEIC_RUNNER_INTELLIGENCE_MODE` overrides it
     /// per boot (the container path, where env is the config surface).
     public static let intelligenceModeKey = "nucleic.runner.intelligenceMode"
@@ -1122,7 +1122,7 @@ public enum RunnerSettings {
     }
 }
 
-/// The runner's `IntelligenceProviding` choice (ANTIMATTER_RUNNER §5): `agent` runs a small
+/// The runner's `IntelligenceProviding` choice (CARBON_RUNNER §5): `agent` runs a small
 /// SKU of the user's authenticated agent behind strict templates, `mesh` delegates to
 /// Apple-Intelligence-capable devices on the mesh, `heuristic` skips models entirely. Modes
 /// 1–2 always terminate in the heuristic fallback when they can't serve. Mirrors the

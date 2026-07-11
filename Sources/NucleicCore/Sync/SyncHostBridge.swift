@@ -12,7 +12,7 @@ public protocol SyncHostBridge: Sendable {
     var capabilities: WireCapabilities { get async }
     /// What kind of host this is (`PeerKind`), stamped into `Welcome.hostKind` so a device
     /// pairing directly with it pins the right kind. Defaulted `.mac`; a runner's bridge returns
-    /// `.cloud` (docs/ANTIMATTER_RUNNER.md §3).
+    /// `.cloud` (docs/CARBON_RUNNER.md §3).
     var hostKind: PeerKind { get async }
     /// The model/effort catalog the phone's pickers mirror (SYNC §5.2), sent in `Welcome`.
     var modelCatalog: WireModelCatalog { get async }
@@ -149,8 +149,8 @@ public protocol SyncHostBridge: Sendable {
     /// The source abandoned the transfer; discard any staged data.
     func receiveTransferCancel(_ transferID: String) async
 
-    // MARK: Antimatter runner — intelligence delegation + credential mesh
-    // (docs/ANTIMATTER_RUNNER.md §5–6.) All defaulted no-op: a Mac host today neither delegates
+    // MARK: Carbon runner — intelligence delegation + credential mesh
+    // (docs/CARBON_RUNNER.md §5–6.) All defaulted no-op: a Mac host today neither delegates
     // intelligence nor ingests mesh credentials — it just doesn't advertise
     // `canDelegateIntelligence` / `canReceiveSealedCredentials`. A runner host's bridge overrides
     // these.
@@ -160,7 +160,7 @@ public protocol SyncHostBridge: Sendable {
     func receiveIntelligenceResult(_ result: WireIntelligenceResult, from deviceID: String) async
 
     /// A connected device advertised `canProvideIntelligence` — enroll it as a worker in this
-    /// host's mesh AFM queue (ANTIMATTER_RUNNER §5). `connectionID` scopes the registration to
+    /// host's mesh AFM queue (CARBON_RUNNER §5). `connectionID` scopes the registration to
     /// one connection so a superseded socket's teardown can't unregister its replacement;
     /// `send` pushes one `HostMsg.intelligenceRequest` at the device. Defaulted no-op — a host
     /// that never delegates just ignores the offer.
@@ -183,7 +183,7 @@ public protocol SyncHostBridge: Sendable {
     /// approve-scope peers. Defaulted nil — a Mac host lacks nothing over the mesh.
     func credentialNeed() async -> WireCredentialNeed?
 
-    /// The runner-pool credential this device holds (ANTIMATTER_RUNNER §0.2 item 4), pushed
+    /// The runner-pool credential this device holds (CARBON_RUNNER §0.2 item 4), pushed
     /// post-hello to control-scope peers the way relay memberships are — so every trusted mesh
     /// device manages the same pool instead of PoP-enrolling its own (which rotates the secret
     /// out from under the sharer). Defaulted nil for bridges that hold none.

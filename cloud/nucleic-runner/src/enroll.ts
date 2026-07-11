@@ -1,4 +1,4 @@
-// Runner pool enrollment with proof-of-possession (docs/ANTIMATTER_RUNNER.md §8).
+// Runner pool enrollment with proof-of-possession (docs/CARBON_RUNNER.md §8).
 //
 // **Why this exists.** A pool is addressed by `poolId = sha256(provisioning device's static
 // public key)` — the same identity string the relay uses for that device's room (its `HostID`).

@@ -41,7 +41,7 @@ private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) 
 }
 #endif
 
-/// The runner's loopback control endpoint (docs/ANTIMATTER_RUNNER.md §0.2 item 3d, §11.3): a
+/// The runner's loopback control endpoint (docs/CARBON_RUNNER.md §0.2 item 3d, §11.3): a
 /// tiny HTTP listener on `127.0.0.1:<port>` (default 9200 — `NUCLEICD_CONTROL_PORT` in
 /// cloud/nucleic-runner/src/container.ts) that the `RunnerContainer` DO proxies into. Never
 /// exposed beyond loopback; inside Cloudflare Containers it is only reachable through the
