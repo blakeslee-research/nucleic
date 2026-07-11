@@ -26,6 +26,10 @@ struct VMMonitorPanel: View {
     /// screen is static but it's busy. Drives the translucent "Working in the background…" overlay so a
     /// frozen-looking frame doesn't read as a hang. Only meaningful while a live frame is showing.
     @State private var workingInBackground = false
+    /// The guest is suspended (frozen in RAM) via a `mac_vm_control`/`linux_vm_control` `suspend`. Its
+    /// screen is a still grabbed the instant it paused; we lay a light-gray "Paused" overlay over it so
+    /// the frozen frame reads as deliberately stopped, not hung. Only meaningful over a live frame.
+    @State private var paused = false
     /// In-flight white flashes, one per click. This monitor is read-only, so a click that lands on the
     /// guest screen does nothing — flashing the whole screen tells the user they're tapping on glass and
     /// their input isn't reaching the VM. Each flash self-removes when its animation finishes.
@@ -57,9 +61,11 @@ struct VMMonitorPanel: View {
                     .resizable()
                     .interpolation(.medium)
                     .aspectRatio(contentMode: .fit)
-                // The guest is doing headless work over SSH, so its screen sits frozen: lay a translucent
-                // scrim + label over it so the still frame reads as "busy in the background", not hung.
-                if workingInBackground { backgroundWorkingOverlay }
+                // A suspended guest shows the still it froze on; a headless-busy guest shows a live-but-
+                // static screen. Either way the frame doesn't move, so label why: "Paused" (deliberately
+                // stopped) takes precedence over "Working in the background…" (busy over SSH).
+                if paused { pausedOverlay }
+                else if workingInBackground { backgroundWorkingOverlay }
             } else {
                 placeholder
             }
@@ -71,6 +77,7 @@ struct VMMonitorPanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(.easeInOut(duration: 0.25), value: workingInBackground)
+        .animation(.easeInOut(duration: 0.25), value: paused)
         // The monitor is look-only: a click never reaches the guest. Register taps ourselves purely to
         // flash the screen white, telling the user they're tapping on glass and their input isn't landing.
         // Only while a live frame is up — a placeholder ("no VM running") has nothing to mistake for an
@@ -125,12 +132,35 @@ struct VMMonitorPanel: View {
         .allowsHitTesting(false)  // read-only monitor: never intercept clicks
     }
 
+    /// The "Paused" state over a suspended guest's frozen still: a light-gray wash to mute the frame
+    /// (it's stopped, not live) plus a pause glyph and the word "Paused". The frame underneath is the
+    /// screenshot captured the instant the VM was suspended.
+    private var pausedOverlay: some View {
+        ZStack {
+            // Light gray, not the black background-working scrim — "paused/inactive", not "off/dark".
+            Color(white: 0.85).opacity(0.55)
+            VStack(spacing: 10) {
+                Image(systemName: "pause.circle.fill")
+                    .font(.system(size: 40, weight: .semibold))
+                Text("Paused")
+                    .font(.title3.weight(.semibold))
+            }
+            .foregroundStyle(.black.opacity(0.65))
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .transition(.opacity)
+        .allowsHitTesting(false)  // read-only monitor: never intercept clicks
+    }
+
     /// Poll the VM's state + screen while the panel is on screen. Keeps the last good frame across a
     /// single failed capture (a transient SSH hiccup shouldn't blank the monitor); only a stopped VM
     /// clears it.
     private func poll() async {
         frame = nil
         workingInBackground = false
+        paused = false
         let candidates = candidateVMNames
         guard !candidates.isEmpty, store.macVMSupported else {
             status = .idle
@@ -142,6 +172,7 @@ struct VMMonitorPanel: View {
             if !isPictureInPicture, VMMonitorPiPState.shared.isVisible {
                 frame = nil
                 workingInBackground = false
+                paused = false
                 status = .handedToPiP
                 try? await Task.sleep(for: .milliseconds(500))
                 continue
@@ -159,17 +190,22 @@ struct VMMonitorPanel: View {
                     status = entry.ipAddress == nil ? .booting : .noSignal
                 }
                 // else: keep showing the last good frame despite this capture miss.
-                // Only meaningful over a live frame; recompute each tick so it tracks the agent's work.
-                workingInBackground = frame != nil
+                // A suspended guest serves the still it froze on: label it "Paused" and don't ask about
+                // background work (its CPU is stopped). Otherwise, over a live frame, track the agent's
+                // headless SSH work. Recompute each tick so both flags follow the VM's real state.
+                paused = frame != nil && entry.paused
+                workingInBackground = frame != nil && !paused
                     ? await store.macVMWorkingInBackground(name: entry.name)
                     : false
             } else {
                 frame = nil
                 status = .notRunning
                 workingInBackground = false
+                paused = false
             }
-            // Refresh briskly while live; back off when there's nothing to show.
-            try? await Task.sleep(for: .milliseconds(status == .live ? 1200 : 2000))
+            // Refresh briskly while a live frame is actually changing; back off when there's nothing new
+            // to show — a paused guest's still never moves, so poll it as lazily as an empty monitor.
+            try? await Task.sleep(for: .milliseconds(status == .live && !paused ? 1200 : 2000))
         }
     }
 
