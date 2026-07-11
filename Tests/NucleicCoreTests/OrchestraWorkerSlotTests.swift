@@ -251,4 +251,107 @@ struct OrchestraWorkerSlotTests {
         await waitFor { store.orchestraWorkersRunning == 0 }
         #expect(store.orchestraWorkersRunning == 0)  // the slot came back
     }
+
+    // MARK: - The blocking subagent path (non-Orchestra, Control projects)
+
+    /// The non-Orchestra managed subagent is **blocking**: `runBlockingSubagent` runs the worker to
+    /// completion and returns its final reply inline (a drop-in for native Task), then archives the
+    /// worker session (nothing resumes it) while keeping its `spawnedBy` link so it rolls up under the
+    /// parent in the Subagents panel.
+    @Test func blockingSubagentRunsToCompletionAndReturnsFinalReply() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in
+            ScriptedBackend { e, _ in
+                e.emit(.assistantText(
+                    TextChunk(messageID: "m1", text: "Found the bug in Foo.swift.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "chat", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        let result = await store.runBlockingSubagent(
+            OrchestraSubagentRequest(task: "hunt", prompt: "find the bug"),
+            parent: parent, project: project)
+
+        guard case .completed(let workerID, let title, _, let output) = result else {
+            Issue.record("expected .completed, got \(result)")
+            return
+        }
+        #expect(output == "Found the bug in Foo.swift.")  // the worker's report, returned inline
+        #expect(title == "hunt")
+        #expect(store.summaries.contains { $0.id == workerID })  // it ran as a real observed session
+        #expect(store.summaries.first { $0.id == workerID }?.spawnedBySessionID == parentID)
+        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        #expect(store.summaries.first { $0.id == workerID }?.archived == true)
+    }
+
+    /// An empty prompt is refused rather than spawning an empty worker.
+    @Test func blockingSubagentDeniesEmptyPrompt() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "chat", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        let result = await store.runBlockingSubagent(
+            OrchestraSubagentRequest(task: "noop", prompt: "   "),
+            parent: parent, project: project)
+        guard case .denied = result else {
+            Issue.record("expected .denied, got \(result)")
+            return
+        }
+    }
+
+    /// Enforcement gate: on a Nucleic Control project, an ordinary (non-Orchestra) chat's run exposes
+    /// the blocking subagent spawner — so native Task/Agent is denied toward `nucleic_subagent` — while
+    /// the non-blocking Orchestra spawner stays absent (this isn't a supervisor).
+    @Test func controlProjectExposesBlockingSubagentSpawnerNotOrchestra() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let backends = LockedBox([SessionID: ScriptedBackend]())
+        let store = makeStore(repo: repo) { session in
+            let backend = ScriptedBackend { e, _ in
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+            backends.set(backends.get().merging([session.id: backend]) { _, new in new })
+            return backend
+        }
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        #expect(project.isNucleicControlled)
+        let id = try await store.createSession(in: project, title: "chat", prompt: "go")
+        await waitFor { backends.get()[id]?.lastRun != nil }
+        let run = try #require(backends.get()[id]?.lastRun)
+        #expect(run.blockingSubagentSpawner != nil)
+        #expect(run.orchestraSubagentSpawner == nil)
+    }
+
+    /// Off Nucleic Control, native Task/Agent stay untouched — no blocking spawner is exposed, so
+    /// enforcement is scoped to Control projects.
+    @Test func nonControlProjectDoesNotExposeBlockingSubagentSpawner() async throws {
+        let repo = try await GitTestRepo()  // plain temp dir → not under the control base
+        defer { repo.cleanup() }
+        let backends = LockedBox([SessionID: ScriptedBackend]())
+        let store = makeStore(repo: repo) { session in
+            let backend = ScriptedBackend { e, _ in
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+            backends.set(backends.get().merging([session.id: backend]) { _, new in new })
+            return backend
+        }
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        #expect(!project.isNucleicControlled)
+        let id = try await store.createSession(in: project, title: "chat", prompt: "go")
+        await waitFor { backends.get()[id]?.lastRun != nil }
+        let run = try #require(backends.get()[id]?.lastRun)
+        #expect(run.blockingSubagentSpawner == nil)
+    }
 }

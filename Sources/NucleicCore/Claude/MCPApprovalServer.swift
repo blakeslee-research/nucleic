@@ -2063,26 +2063,43 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
-            // Only advertise nucleic_subagent when Orchestra is active for this session.
+            // Advertise nucleic_subagent whenever a subagent handler is registered — for an Orchestra
+            // supervisor (non-blocking, driven via nucleic_supervise) or for a Control-project blocking
+            // subagent run. The two are told apart by whether a `supervise` handler is registered: only
+            // the supervisor has one, so its absence means this is the blocking (Task-drop-in) shape,
+            // which gets a matching description.
             if orchestraSubagentHandlers[token] != nil {
+                let isSupervisor = orchestraSuperviseHandlers[token] != nil
+                let description = isSupervisor
+                    ? ("Spawn a Nucleic-managed worker subagent for Orchestra. Use this instead "
+                        + "of native Task/Agent tools: Nucleic creates an ordinary observed "
+                        + "session for the worker, applies the user's configured worker model, "
+                        + "and routes it through Nucleic Control/sandboxing, tracking its "
+                        + "transcript and approvals. NON-BLOCKING: it returns as soon as the "
+                        + "worker starts, with a `worker_id` to track it — it does NOT wait "
+                        + "for the worker to finish. Pass `task`: a short label, and `prompt`: "
+                        + "the complete self-contained instructions the worker should execute. "
+                        + "For independent subtasks, issue multiple calls in one message to fan "
+                        + "out (bounded by the user's worker cap). After dispatching, call "
+                        + "`nucleic_supervise` to receive worker questions and results, and "
+                        + "`nucleic_reply_to_worker` to answer questions. Returns "
+                        + "{ok, worker_id, status:\"running\", title, model} or "
+                        + "{denied:true, message}.")
+                    : ("Spawn a Nucleic-managed worker subagent to carry out a delegated subtask. "
+                        + "Use this instead of the native Task/Agent tools (which are disabled): "
+                        + "Nucleic runs the worker as an ordinary observed session — shown in the "
+                        + "Subagents panel with its own transcript and approvals — using the "
+                        + "configured worker model. BLOCKING: the call runs the worker to completion "
+                        + "and returns its final report inline, so use it exactly like a Task "
+                        + "subagent. Pass `task`: a short label, and `prompt`: the complete, "
+                        + "self-contained instructions the worker should execute. For independent "
+                        + "subtasks, issue multiple calls in one message to run them in parallel. "
+                        + "Returns {ok, worker_id, status:\"completed\", title, model, output} or "
+                        + "{denied:true, message}.")
                 tools.append(
                     .object([
                         "name": .string(Self.orchestraSubagentToolName),
-                        "description": .string(
-                            "Spawn a Nucleic-managed worker subagent for Orchestra. Use this instead "
-                                + "of native Task/Agent tools: Nucleic creates an ordinary observed "
-                                + "session for the worker, applies the user's configured worker model, "
-                                + "and routes it through Nucleic Control/sandboxing, tracking its "
-                                + "transcript and approvals. NON-BLOCKING: it returns as soon as the "
-                                + "worker starts, with a `worker_id` to track it — it does NOT wait "
-                                + "for the worker to finish. Pass `task`: a short label, and `prompt`: "
-                                + "the complete self-contained instructions the worker should execute. "
-                                + "For independent subtasks, issue multiple calls in one message to fan "
-                                + "out (bounded by the user's worker cap). After dispatching, call "
-                                + "`nucleic_supervise` to receive worker questions and results, and "
-                                + "`nucleic_reply_to_worker` to answer questions. Returns "
-                                + "{ok, worker_id, status:\"running\", title, model} or "
-                                + "{denied:true, message}."),
+                        "description": .string(description),
                         // Claude Code executes an MCP tool call concurrently with its siblings only
                         // when the tool advertises `readOnlyHint` (its MCP adapter maps
                         // isConcurrencySafe directly to that annotation; there is no separate

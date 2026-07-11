@@ -5113,6 +5113,15 @@ public final class AppStore: ConflictArbiter {
             }
             return await self.spawnOrchestraSubagent(request, parent: session, project: project)
         }
+        // Blocking subagent spawner: the non-Orchestra counterpart, exposed on Control-project runs
+        // that aren't an active supervisor (`SessionController.activeBlockingSubagentSpawner`). Runs
+        // the worker to completion and returns its final reply inline — a drop-in for native Task.
+        let blockingSubagentSpawner: OrchestraSubagentSpawner = { [weak self] request in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available to spawn a subagent.")
+            }
+            return await self.runBlockingSubagent(request, parent: session, project: project)
+        }
         let superviseHandler: OrchestraSuperviseHandler = { [weak self] in
             guard let self else { return OrchestraSuperviseResult(events: [], remainingRunning: 0) }
             return await self.superviseOrchestra(supervisor: sessionID)
@@ -5143,6 +5152,7 @@ public final class AppStore: ConflictArbiter {
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
             orchestraSubagentSpawner: subagentSpawner,
+            blockingSubagentSpawner: blockingSubagentSpawner,
             orchestraSuperviseHandler: superviseHandler,
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
             orchestraAskSupervisorHandler: askSupervisorHandler, now: now)
@@ -5370,6 +5380,71 @@ public final class AppStore: ConflictArbiter {
         await coordinator.complete(
             workerID: workerID, model: snapshot.session.model,
             output: output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+    }
+
+    /// Run one **blocking** managed subagent to completion and return its final reply, the
+    /// non-Orchestra counterpart of `spawnOrchestraSubagent` used on Control projects. Unlike the
+    /// Orchestra spawn (non-blocking, driven by a supervise loop), this awaits the whole worker turn
+    /// so the `nucleic_subagent` tool call returns the worker's report inline — a drop-in for the
+    /// provider-native `Task`/`Agent` subagent, which Nucleic blocks so the worker is an observed
+    /// session (sidebar-hidden, surfaced in the Subagents panel like an Orchestra worker).
+    ///
+    /// The worker runs at the configured worker model (`defaultOrchestraWorkerModel ?? parent.model`)
+    /// and inherits the parent's effort. It does NOT take an Orchestra concurrency slot: a blocking
+    /// parent holds no slot to deadlock against its child, and nested subagents (a worker spawning its
+    /// own) must be free to descend. Claude bounds concurrent tool calls, so a parent's parallel fan-out
+    /// is naturally capped. This runs on the MCP handler's task, which is cancelled if the parent's turn
+    /// ends — that interrupts the worker (its report would have nowhere to go).
+    func runBlockingSubagent(
+        _ request: OrchestraSubagentRequest, parent: Session, project: Project
+    ) async -> OrchestraSubagentResult {
+        let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else {
+            return .denied(message: "Subagent prompt is required.")
+        }
+        let workerModel = defaultOrchestraWorkerModel ?? parent.model
+        let title = Self.orchestraWorkerTitle(for: request.task)
+        let workerID: SessionID
+        do {
+            workerID = try await createSession(
+                in: project, title: title, prompt: prompt,
+                model: workerModel, effort: parent.effort,
+                useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
+                spawnedBy: parent.id, startRun: false)
+        } catch {
+            return .denied(message: "Subagent session could not be created: \(error)")
+        }
+        guard let controller = controllers[workerID] else {
+            return .denied(message: "Subagent session was created but its controller is unavailable.")
+        }
+        await controller.start(prompt: AgentInput(text: prompt))
+        // Block until the worker's turn ends. If the parent's run ends first, our handler task is
+        // cancelled — interrupt the worker rather than run on for a report nobody will read.
+        await withTaskCancellationHandler {
+            await controller.join()
+        } onCancel: {
+            Task { await controller.interrupt() }
+        }
+        let snapshot = await controller.snapshot
+        let events = await controller.transcriptSoFar()
+        // Nothing resumes a subagent session (each spawn is fresh), so archive it now — it otherwise
+        // rests at `.awaitingInput` and counts as an active chat forever, holding its sandbox. Spared
+        // only when it's the chat the user has open (peeking via the Subagents panel).
+        if workerID != openSessionID { await setSessionArchived(workerID, true) }
+        if Task.isCancelled {
+            return .denied(message: "The parent run ended; the subagent was interrupted.")
+        }
+        let lastError = events.reversed().compactMap { event -> AgentError? in
+            if case .error(let error) = event.kind { return error }
+            return nil
+        }.first
+        if let lastError {
+            return .denied(message: lastError.message)
+        }
+        let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .completed(
+            workerID: workerID, title: title, model: snapshot.session.model,
+            output: output?.isEmpty == false ? output! : "Subagent completed without a final reply.")
     }
 
     /// Supervisor side (`nucleic_supervise`): block until this supervisor's workers report events,
