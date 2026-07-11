@@ -19,16 +19,20 @@ public actor AFMRequestQueue {
         /// Background backlog work the user isn't actively watching: backlog triage,
         /// to-do gisting, and the non-Bash collapsed tool-call summaries (Grep/Glob folds).
         case background = 0
-        /// Wrapping up a session: classifying whether a finished turn awaits the user,
-        /// and writing its glanceable summary card.
+        /// Writing a completed session's glanceable summary card as it wraps up.
         case completion = 1
         /// Collapsed Bash tool-call summaries (the map/reduce gist of a run's commands):
-        /// they fold into a line the user reads in the open transcript, so they outrank
-        /// session wrap-up — but still yield to a live chat name.
+        /// they fold into a line the user reads in the open transcript, so they outrank the
+        /// session summary card — but still yield to turn classification and a live chat name.
         case bashSummary = 2
+        /// Classifying whether a finished turn is done or awaits the user. It gates the
+        /// sidebar's Done/Awaiting state and, for an autoship session, whether the finished
+        /// turn ships — so it must not sit behind a burst of Bash-summary folds while a
+        /// completed turn waits to be shipped. Outranks everything but a live chat name.
+        case turnClassification = 3
         /// Directly tied to a fresh user action and visible immediately: naming a chat
         /// from its first message.
-        case interactive = 3
+        case interactive = 4
 
         public static func < (lhs: Priority, rhs: Priority) -> Bool {
             lhs.rawValue < rhs.rawValue
@@ -40,6 +44,7 @@ public actor AFMRequestQueue {
             case .background: "Background"
             case .completion: "Completion"
             case .bashSummary: "Bash summary"
+            case .turnClassification: "Turn status"
             case .interactive: "Interactive"
             }
         }
@@ -396,5 +401,60 @@ public actor AFMRequestQueue {
         let waiting = ordered.map(request)
         let history = historyEntries.reversed().map(request)  // most-recent first
         return Snapshot(running: running, waiting: waiting, history: history, frozen: frozen)
+    }
+}
+
+/// Runs `operation`, returning its result, or `nil` if it hasn't produced one within
+/// `seconds`. On timeout the operation is **abandoned** — left running detached rather
+/// than awaited — so a call that never returns can't hold its caller past the deadline.
+///
+/// This exists because an on-device Foundation Models generation (``LanguageModelSession``
+/// `respond`) is not cancellable mid-flight and, on rare occasions, never returns. Since
+/// every soft-AI request serializes through the one-slot ``AFMRequestQueue/shared``, a
+/// single wedged generation would otherwise hold that slot forever and silently stall every
+/// later request behind it — including the turn classification autoship waits on before it
+/// can ship, so autoship would quietly stop firing for the rest of the run with no error.
+/// Bounding each generation lets the stuck call be abandoned, the slot released, and the
+/// caller fall back to its deterministic heuristic: model providers already treat `nil` as
+/// "no result", so a timeout degrades to the heuristic instead of wedging the queue.
+///
+/// The abandoned operation keeps running to completion (it can't be cancelled); only its
+/// result is discarded. A `seconds` of zero or less is treated as "no timeout" so a caller
+/// can opt out.
+public func withTimeout<T: Sendable>(
+    _ seconds: TimeInterval, _ operation: @escaping @Sendable () async -> T?
+) async -> T? {
+    guard seconds > 0 else { return await operation() }
+    // Serializes the single continuation resume: whichever child finishes first claims it;
+    // the loser's later attempt is dropped and its value discarded.
+    let gate = TimeoutResumeGate()
+    return await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
+        let sleeper = Task {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            if gate.claim() { continuation.resume(returning: nil) }
+        }
+        Task {
+            let value = await operation()
+            if gate.claim() {
+                sleeper.cancel()  // operation won — stop the timer promptly
+                continuation.resume(returning: value)
+            }
+        }
+    }
+}
+
+/// One-shot guard for ``withTimeout``'s continuation: the first of the two racing child
+/// tasks to `claim()` wins and resumes the continuation; the loser's later `claim()` returns
+/// false and is dropped. A tiny lock-guarded flag rather than an actor, so the racing tasks
+/// can check it synchronously without another suspension. (A type can't be nested in a
+/// generic function, so it lives at file scope.)
+private final class TimeoutResumeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }

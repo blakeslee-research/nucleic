@@ -90,6 +90,14 @@ enum IntelligenceChoice: String, CaseIterable, Identifiable {
 /// on-device or Private Cloud Compute model per the user's setting and falling
 /// back to the local heuristic when the model is off / unavailable / errors.
 struct AppleIntelligenceProvider: IntelligenceProviding {
+    /// Ceiling on a single model generation, after which the call is abandoned and the caller
+    /// falls back to its heuristic (see ``runQueued``). A small on-device prompt answers in
+    /// seconds and a cold model load in tens of seconds, so this only ever trips on a genuinely
+    /// wedged generation — where releasing the shared queue's one slot matters more than the
+    /// stuck result. Without it a single stuck `respond` stalls every later soft-AI request,
+    /// including the turn classification autoship waits on, so autoship silently stops firing.
+    private static let modelCallTimeout: TimeInterval = 60
+
     func summarize(session: Session, events: [AgentEvent]) async -> String {
         let digest = HeuristicSummary.sessionDigest(events)
         guard events.contains(where: { if case .userText = $0.kind { return true } else { return false } })
@@ -228,8 +236,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             back from the user.
             If you are genuinely unsure, answer DONE.
             """
-        // Turn classification (awaiting vs. done) — completion-tier session wrap-up.
-        if let raw = await generate(priority: .completion, label: "Turn status", instructions: instructions, prompt: tail) {
+        // Turn classification (awaiting vs. done) — its own tier above Bash-summary folds:
+        // it gates the sidebar's Done/Awaiting state and whether an autoship turn ships, so a
+        // burst of collapsed-command summaries must not delay it (AFMRequestQueue.Priority).
+        if let raw = await generate(priority: .turnClassification, label: "Turn status", instructions: instructions, prompt: tail) {
             let upper = raw.uppercased()
             if upper.contains("AWAIT") { return .awaitingInput }
             if upper.contains("DONE") { return .completed }
@@ -528,15 +538,21 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         _ queue: AFMRequestQueue, priority: AFMRequestQueue.Priority, coalesceKey: String?,
         label: String, prompt: String,
         resultText: (@Sendable (T?) -> String?)? = nil,
-        _ operation: @Sendable () async -> T?
+        _ operation: @escaping @Sendable () async -> T?
     ) async -> T? {
+        // Bound every model generation: a single `respond` that never returns would otherwise
+        // hold the queue's one on-device slot forever, silently stalling every later request
+        // behind it — including the turn classification autoship waits on. A timed-out call
+        // yields nil, exactly the "no result" each caller already handles by falling back to
+        // its heuristic; the abandoned generation finishes detached without holding the slot.
+        let bounded: @Sendable () async -> T? = { await withTimeout(Self.modelCallTimeout, operation) }
         if let coalesceKey {
             return await queue.runCoalescing(priority: priority, coalesceKey: coalesceKey,
                                              label: label, detail: prompt,
-                                             resultText: resultText, operation) ?? nil
+                                             resultText: resultText, bounded) ?? nil
         }
         return await queue.run(priority: priority, label: label, detail: prompt,
-                               resultText: resultText, operation)
+                               resultText: resultText, bounded)
     }
 
     #if canImport(FoundationModels)
