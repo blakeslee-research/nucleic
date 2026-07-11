@@ -456,11 +456,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     }
 
     /// The first non-empty line of a model reply, stripped of leading list/bullet markers
-    /// — the single glanceable line these collapsed summaries want.
+    /// — the single glanceable line these collapsed summaries want (shared with the
+    /// delegated providers).
     private func firstLine(of raw: String) -> String {
-        raw.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
-            .first { !$0.isEmpty } ?? ""
+        HeuristicTitle.firstModelLine(of: raw)
     }
 
     /// Runs one prompt through the selected Foundation Models model. Returns nil if
@@ -613,32 +612,21 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     }
     #endif
 
-    /// Clean up a small model's raw title output. It frequently continues the inline
-    /// few-shot, so we keep only the first line and strip the "Title:"/"Request:"
-    /// scaffolding, surrounding quotes, and ragged whitespace it echoes back — while
-    /// preserving interior apostrophes ("Don't", "User's") and truncating on a word
-    /// boundary. Returns nil if nothing usable remains.
+    /// Clean up a small model's raw title output — shared with the delegated providers, whose
+    /// executors run the same title templates (moved to `HeuristicTitle.sanitizeModelTitle`).
     static func sanitizeName(_ raw: String) -> String? {
-        // First non-empty line only — the model's title sits on one line; anything after
-        // a newline is the few-shot pattern continuing.
-        var name = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-        // Drop a "Request: …" continuation that landed on the title's own line.
-        if let r = name.range(of: "Request:", options: .caseInsensitive) {
-            name = String(name[..<r.lowerBound])
-        }
-        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Drop a leading "Title:" label the model sometimes repeats before its answer.
-        if let r = name.range(of: "Title:", options: [.caseInsensitive, .anchored]) {
-            name = String(name[r.upperBound...]).trimmingCharacters(in: .whitespaces)
-        }
-        // Wrapping quotes/backticks never belong in a title; an apostrophe mid-word does,
-        // so only trim quote characters from the ends rather than stripping them globally.
-        for quote in ["\"", "“", "”", "`"] { name = name.replacingOccurrences(of: quote, with: "") }
-        name = name.trimmingCharacters(in: CharacterSet(charactersIn: " '"))
-        // Collapse any internal whitespace runs the stripping left behind.
-        name = name.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ")
-        name = HeuristicTitle.clip(name)
-        return name.isEmpty ? nil : name
+        HeuristicTitle.sanitizeModelTitle(raw)
+    }
+
+    /// The delegated-intelligence primitive (ANTIMATTER_RUNNER §5): a mesh host shipped a
+    /// pre-rendered `IntelligenceDelegate` template — generate it on this Mac's model at the
+    /// wire-carried priority, alongside the Mac's own soft-AI work.
+    func generateText(
+        instructions: String, prompt: String, priority: AFMRequestQueue.Priority
+    ) async -> String? {
+        await generate(
+            priority: priority, label: "Mesh intelligence",
+            instructions: instructions, prompt: prompt)
     }
 
     func sessionName(fromFirstMessage message: String, context digest: String) async -> String? {

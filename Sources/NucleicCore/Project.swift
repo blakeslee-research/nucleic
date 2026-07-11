@@ -1070,6 +1070,29 @@ public enum RunnerSettings {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
     }
+
+    /// How a runner replaces Apple Foundation Models (docs/ANTIMATTER_RUNNER.md §5, item 6).
+    /// Persisted under ``intelligenceModeKey``; `NUCLEIC_RUNNER_INTELLIGENCE_MODE` overrides it
+    /// per boot (the container path, where env is the config surface).
+    public static let intelligenceModeKey = "nucleic.runner.intelligenceMode"
+
+    /// The configured intelligence mode. Unset ⇒ ``RunnerIntelligenceMode/mesh`` — free (no
+    /// agent tokens), private (E2EE to the user's own devices), and it degrades to heuristics
+    /// by itself when no capable device is connected.
+    public static var intelligenceMode: RunnerIntelligenceMode {
+        RunnerIntelligenceMode(rawValue: defaults.string(forKey: intelligenceModeKey) ?? "")
+            ?? .mesh
+    }
+}
+
+/// The runner's `IntelligenceProviding` choice (ANTIMATTER_RUNNER §5): `agent` runs a small
+/// SKU of the user's authenticated agent behind strict templates, `mesh` delegates to
+/// Apple-Intelligence-capable devices on the mesh, `heuristic` skips models entirely. Modes
+/// 1–2 always terminate in the heuristic fallback when they can't serve.
+public enum RunnerIntelligenceMode: String, CaseIterable, Sendable {
+    case agent
+    case mesh
+    case heuristic
 }
 
 /// A registered git repository plus per-project configuration.

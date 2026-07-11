@@ -231,6 +231,7 @@ public actor ContainerManager {
     }
 
     public func finished(name: String) {}
+    public func isRunning(name: String) async -> Bool { false }
     public func stopAgentContainer(name: String) async {}
     public func removeAgentContainer(name: String) async -> Bool { false }
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? { nil }

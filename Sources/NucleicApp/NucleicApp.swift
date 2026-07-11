@@ -121,6 +121,15 @@ struct NucleicApp: App {
                 }
             }
             store.intelligence = AppleIntelligenceProvider()
+            // Offer this Mac as a mesh intelligence executor (ANTIMATTER_RUNNER §5): a runner
+            // peer's AFM queue may place delegated work here. Desktop class — eligible for
+            // every priority tier — with the chip name driving the queue's power bias. Only
+            // where Foundation Models exist; if the model is off/unavailable at request time
+            // the executor answers an error and the runner falls back to heuristics.
+            if #available(macOS 26, *) {
+                store.meshIntelligenceProfile = IntelligenceWorkerProfile(
+                    deviceClass: .desktop, chip: DeviceCapability.chipName)
+            }
             // Play a macOS system sound when a chat finishes (Funk) or starts needing the
             // user (Pop). The handler honors the per-cue toggles in Settings ▸ Chats; the
             // store fires only on live transitions, so launch/resume stay silent.

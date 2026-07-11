@@ -27,6 +27,16 @@ actor ConnectionHandler {
     /// "join"). Gates pushing `HostMsg.meshRoster` to it — an older client that never advertised
     /// it stays on the display-only `listPeers` path and would `.unknown`-drop a roster push.
     private var clientSyncsRoster = false
+    /// The intelligence-worker profile the peer advertised (`canProvideIntelligence` +
+    /// `intelligenceProfile`, ANTIMATTER_RUNNER §5) — non-nil registers it with the host's
+    /// mesh AFM queue. A capability bit without a profile (an older or minimal client) is
+    /// synthesized from the peer kind: a Mac is desktop-class, anything else mobile.
+    private var clientIntelligenceProfile: IntelligenceWorkerProfile?
+    /// The in-flight enrollment of this connection as a mesh AFM worker, nil when the peer
+    /// never offered execution. `close()` awaits it before withdrawing, so the enroll/withdraw
+    /// pair can never invert — a fast connect→drop must not leave a ghost worker the queue
+    /// keeps placing jobs on.
+    private var intelligenceWorkerRegistration: Task<Void, Never>?
     private var subscriptions: [SessionID: Verbosity] = [:]
     private var closed = false
 
@@ -114,6 +124,7 @@ actor ConnectionHandler {
             self.session = secure
             try await helloWelcome()
             await host?.register(self, deviceID: deviceID)
+            registerIntelligenceWorkerIfOffered()
             try await messageLoop()
         } catch let error as WireError {
             sendIfPossible(.error(error))
@@ -127,6 +138,7 @@ actor ConnectionHandler {
         guard !closed else { return }
         closed = true
         livenessTask?.cancel(); livenessTask = nil
+        withdrawIntelligenceWorker()
         await host?.unregister(self, deviceID: deviceID)
         connection.close()
     }
@@ -230,6 +242,13 @@ actor ConnectionHandler {
         let peerKind = hello.kind
         self.peerKind = peerKind
         self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
+        // Offered AFM execution (ANTIMATTER_RUNNER §5): remember the worker profile so
+        // `SyncHost.register` can enroll this device in the mesh intelligence queue.
+        if hello.clientCaps?.canProvideIntelligence == true {
+            self.clientIntelligenceProfile = hello.clientCaps?.intelligenceProfile
+                ?? IntelligenceWorkerProfile(
+                    deviceClass: peerKind.canOwnSessions ? .desktop : .mobile)
+        }
         let peerCaps = PeerCapabilities(
             canHost: hello.clientCaps?.canHost ?? false,
             canRunAgents: hello.clientCaps?.canRunAgents ?? false)
@@ -667,6 +686,48 @@ actor ConnectionHandler {
     func deliverCredentialNeed(_ need: WireCredentialNeed) {
         guard grantedScope >= .approve, session != nil else { return }
         send(.credentialNeeded(need))
+    }
+
+    /// Enroll this connection in the host's mesh AFM queue (ANTIMATTER_RUNNER §5) when the
+    /// peer offered execution at hello. Approve scope — the same trust bar as the other runner
+    /// verbs, and a request's inputs are digests of the user's own sessions. Runs between the
+    /// hello and the message loop; `withdrawIntelligenceWorker` (from `close()`) awaits the
+    /// enrollment before withdrawing, so the pair is ordered even against an immediate drop.
+    private func registerIntelligenceWorkerIfOffered() {
+        guard !closed, intelligenceWorkerRegistration == nil, grantedScope >= .approve,
+              let profile = clientIntelligenceProfile, !deviceID.isEmpty
+        else { return }
+        let deviceID = self.deviceID
+        let connectionID = id.uuidString
+        intelligenceWorkerRegistration = Task { [weak self, bridge] in
+            await bridge.intelligenceWorkerConnected(
+                deviceID: deviceID, connectionID: connectionID, profile: profile,
+                send: { [weak self] request in
+                    await self?.deliverIntelligenceRequest(request)
+                })
+        }
+    }
+
+    /// Withdraw this connection's worker enrollment on teardown. Keyed by the handler id, so a
+    /// superseded (deduped) connection's close can't unregister its live replacement; ordered
+    /// behind the enrollment task so the withdraw can never land first and leave a ghost.
+    private func withdrawIntelligenceWorker() {
+        guard let registration = intelligenceWorkerRegistration else { return }
+        intelligenceWorkerRegistration = nil
+        let deviceID = self.deviceID
+        let connectionID = id.uuidString
+        Task { [bridge] in
+            await registration.value
+            await bridge.intelligenceWorkerDisconnected(
+                deviceID: deviceID, connectionID: connectionID)
+        }
+    }
+
+    /// Push one delegated intelligence job at this device (ANTIMATTER_RUNNER §5) — the mesh
+    /// AFM queue's send leg. The device answers `ClientMsg.intelligenceResult` with the same id.
+    func deliverIntelligenceRequest(_ request: WireIntelligenceRequest) {
+        guard grantedScope >= .approve, session != nil else { return }
+        send(.intelligenceRequest(request))
     }
 
     /// Mirror a rotated credential back to this device (ANTIMATTER_RUNNER §6), sealed to that

@@ -7374,6 +7374,26 @@ public final class AppStore: ConflictArbiter {
     /// post-hello `credentialNeeded` push, and the landing of provisioned records.
     public var runnerCredentialVault: RunnerCredentialVault?
 
+    // MARK: Intelligence delegation (ANTIMATTER_RUNNER §5, item 6)
+
+    /// The mesh-wide AFM queue: connected devices that advertised `canProvideIntelligence`
+    /// register as workers, and the mesh-mode provider (`DelegatedIntelligenceProvider.mesh`)
+    /// submits jobs here. Idle on a host that never delegates — workers still register, which
+    /// costs a dictionary entry and nothing else.
+    public let meshIntelligence = MeshIntelligenceQueue()
+
+    /// Whether this host delegates intelligence work to the mesh — set by nucleicd when
+    /// `nucleic.runner.intelligenceMode == mesh`. Advertises `canDelegateIntelligence`, the
+    /// flag a client checks before ever answering with `intelligenceResult` (an older host
+    /// throws on the unknown `ClientMsg` tag).
+    public var delegatesIntelligence = false
+
+    /// This device's own intelligence-worker profile, advertised on outbound peer dials
+    /// (`WireClientCapabilities.intelligenceProfile`). Set by the macOS app when Apple
+    /// Foundation Models exist on this OS; nil (never advertised) elsewhere — including on a
+    /// runner, which is exactly the host that *asks*.
+    public var meshIntelligenceProfile: IntelligenceWorkerProfile?
+
     /// What this host asks connected devices for (`HostMsg.credentialNeeded`): the missing
     /// kinds + the sealing key. Nil when there's no vault (a Mac) or nothing is missing.
     public func credentialNeed() async -> WireCredentialNeed? {
@@ -7383,6 +7403,30 @@ public final class AppStore: ConflictArbiter {
         let key = vault.sealingPublicKey
         guard !key.isEmpty else { return nil }
         return WireCredentialNeed(kinds: missing, sealingPublicKey: key)
+    }
+
+    /// A connected device offered AFM execution (ANTIMATTER_RUNNER §5) — enroll it in the mesh
+    /// intelligence queue. Harmless on a host that never delegates (nothing ever submits).
+    public func intelligenceWorkerConnected(
+        deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile,
+        send: @escaping @Sendable (WireIntelligenceRequest) async -> Void
+    ) async {
+        await meshIntelligence.registerWorker(
+            deviceID: deviceID, connectionID: connectionID, profile: profile, send: send)
+    }
+
+    /// The worker's registering connection closed — withdraw it (matched on connectionID, so a
+    /// deduped stale socket can't unregister its live replacement).
+    public func intelligenceWorkerDisconnected(deviceID: String, connectionID: String) async {
+        await meshIntelligence.unregisterWorker(deviceID: deviceID, connectionID: connectionID)
+    }
+
+    /// A worker answered a delegated intelligence job (`ClientMsg.intelligenceResult`) — the
+    /// queue correlates by request id and drops stale/unknown ids.
+    public func receiveIntelligenceResult(
+        _ result: WireIntelligenceResult, from deviceID: String
+    ) async {
+        await meshIntelligence.receiveResult(result, from: deviceID)
     }
 
     /// Land credential records a device sealed to this runner's key (ANTIMATTER_RUNNER §6).
@@ -7634,7 +7678,10 @@ public final class AppStore: ConflictArbiter {
                 releaseChannel: releaseChannel,
                 // Advertise this device's mesh kind on outbound dials — `.cloud` for a runner
                 // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/ANTIMATTER_RUNNER.md §3).
-                selfKind: meshSelfKind),
+                selfKind: meshSelfKind,
+                // Offer this device as an AFM executor to peers it dials (ANTIMATTER_RUNNER §5)
+                // — how a Mac serves a runner's mesh intelligence queue. Nil ⇒ never advertised.
+                intelligenceProfile: meshIntelligenceProfile),
             discovery: discovery)
         // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
         await client.setMeshRosterHandler { [weak self] push, deviceID in
@@ -7661,6 +7708,14 @@ public final class AppStore: ConflictArbiter {
                     await self?.noteCredentialUpdateLanded(landed)
                 }
             })
+        // Execute delegated intelligence jobs a runner peer pushes (ANTIMATTER_RUNNER §5):
+        // render the shared template on this Mac's provider (AFM in the app; the heuristic
+        // default answers with an error result, so the runner falls back immediately).
+        await client.setIntelligenceExecutor { [weak self] request in
+            let provider: any IntelligenceProviding =
+                await self?.intelligence ?? HeuristicIntelligence()
+            return await IntelligenceDelegateExecutor.execute(request, provider: provider)
+        }
         // Do all the actor hops on the *local* client first, before publishing it, so a stop
         // landing in these awaits can't observe (or race) a half-installed peerClient.
         await client.setLocalAddresses(await currentLocalAddresses())
@@ -8084,6 +8139,10 @@ extension AppStore: SyncHostBridge {
             // Sealed-credential ingestion (ANTIMATTER_RUNNER §6): only a host with a runner
             // vault (nucleicd sets one at boot) — a cockpit Mac neither asks for nor lands
             // mesh credentials today.
+            // Intelligence delegation (ANTIMATTER_RUNNER §5): a runner in mesh mode solicits
+            // `intelligenceResult`s; a client never sends one at a host that didn't advertise
+            // this (an older host throws on the unknown tag).
+            canDelegateIntelligence: delegatesIntelligence,
             canReceiveSealedCredentials: runnerCredentialVault != nil,
             // Clone-and-register (CLOUD_RUNTIME §4.3): the same `addClonedProject` the Mac's
             // own "clone" sheet uses, so any AppStore-backed host — cockpit or runner — can be

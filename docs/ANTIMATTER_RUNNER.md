@@ -169,8 +169,20 @@
    - **Fully done.** Gotcha encoded in `RunnerCredentialVault.processHome`: on Linux
      `homeDirectoryForCurrentUser` reads passwd and ignores an overridden `HOME`, landing files
      where no CLI looks — resolve `$HOME` from the environment.
-6. **Intelligence executor, device side** (AFM behind `canProvideIntelligence`) + the runner's
-   `AgentIntelligenceProvider` and `nucleic.runner.intelligenceMode` plumbing (§5).
+6. ~~**Intelligence executor, device side** (AFM behind `canProvideIntelligence`) + the runner's
+   `AgentIntelligenceProvider` and `nucleic.runner.intelligenceMode` plumbing (§5).~~ **Done,
+   generalized into a mesh-wide AFM queue** (design + file map in §5). Landed: the host-side
+   `MeshIntelligenceQueue` (priority-ordered, parallel across devices, top tiers desktop-only,
+   Apple-Silicon power bias), `DelegatedIntelligenceProvider` (`mesh` + `agent` modes over the
+   shared `IntelligenceDelegate` templates, heuristics as guardrails, fail-closed audit),
+   executors on BOTH device platforms (macOS `PeerClient` → `AppleIntelligenceProvider
+   .generateText`; iOS `PhoneIntelligenceExecutor` on FoundationModels), the wire additions
+   (`WireIntelligenceRequest.priority`, `WireClientCapabilities.intelligenceProfile`), and
+   nucleicd's `NUCLEIC_RUNNER_INTELLIGENCE_MODE` / `nucleic.runner.intelligenceMode` selection
+   (default `mesh`). **Remaining:** a Settings picker for the mode (today: defaults key + env),
+   plumbing the knob through the pool control plane to container env, and an E2E smoke on a
+   live runner (unit + integration suites are green; `nucleic-smoke` doesn't yet advertise
+   `canProvideIntelligence`).
 7. **Tier-1 sandboxes in nucleicd** — a `RunnerSandboxProvider` seam calling
    `/v1/pool/sandbox/acquire`/`release` (pool side is done + tested; `at_capacity` must fall
    back to tier-0 in-place, never fail a dispatch).
@@ -284,30 +296,63 @@ T2 with a typed "unsupported on this provider" the UI can explain; a self-host p
 T2 to a desktop VM. Agent-facing tools stay identical (`linux_container` now; `linux_vm_*`
 when tier 2 exists), so sessions are portable between a Mac host and a runner.
 
-## 5. Intelligence: replacing Apple Foundation Models in the cloud
+## 5. Intelligence: replacing Apple Foundation Models in the cloud — **implemented (item 6)**
 
 `IntelligenceProviding` (12 methods — summaries, naming, turn classification, triage, bash
 map/reduce, trunk-summary folds, host-exec reason audits) is the seam; AFMs are app-side only.
-The runner offers **the user's choice** of replacement (`nucleic.runner.intelligenceMode`):
+The runner offers **the user's choice** of replacement (`nucleic.runner.intelligenceMode`,
+env-overridable via `NUCLEIC_RUNNER_INTELLIGENCE_MODE`; default `mesh`):
 
-1. **`agent`** — an `AgentIntelligenceProvider` backed by one of the user's authenticated
-   agents (the credential mesh already puts Claude/Codex/Grok credentials on the runner): a
-   small/cheap SKU, strict prompt templates, heuristics as validation guardrails (reusing
-   `HeuristicSummary.echoesCommands` / `.isGrounded` the way `AppleIntelligenceProvider` does).
-2. **`mesh`** — delegate to an Apple-Intelligence-capable device in the mesh. A Mac/iPhone
-   advertising `WireClientCapabilities.canProvideIntelligence` receives
-   `HostMsg.intelligenceRequest` (kind + inputs, content-minimal), runs it on its local
-   `AFMRequestQueue` (background priority), replies `ClientMsg.intelligenceResult`. The runner
-   applies per-kind timeouts and falls through when no capable device is connected. (Wire
-   types land in this slice; the device-side executor rides the existing AFM queue.)
+1. **`agent`** — `DelegatedIntelligenceProvider.agent(...)` (the doc's
+   `AgentIntelligenceProvider`) backed by one of the user's authenticated agents (the
+   credential mesh already puts Claude credentials on the runner): a one-shot `claude -p
+   --model <SKU> --output-format text` per call (default SKU `haiku`, override
+   `NUCLEIC_RUNNER_INTELLIGENCE_MODEL`), serialized through a private `AFMRequestQueue`,
+   SIGKILLed at the tier's deadline, over the same strict templates and guardrails as mesh
+   mode (`AgentCLIIntelligenceBackend` in `Sources/NucleicCore/DelegatedIntelligence.swift`).
+2. **`mesh`** — the **mesh-wide AFM queue** (`MeshIntelligenceQueue`,
+   `Sources/NucleicCore/Sync/MeshIntelligence.swift`): the host submits jobs; every connected
+   device that advertised `WireClientCapabilities.canProvideIntelligence` (+ its
+   `intelligenceProfile {deviceClass, chip}`) is a registered worker, and jobs run **in
+   parallel across devices** (one in flight per worker — the device-side AFM queue is serial
+   anyway). Scheduling:
+   - **Priority tiers ride the wire** (`WireIntelligenceRequest.priority`:
+     `interactive` > `bashSummary` > `completion` > `background`, mirroring
+     `AFMRequestQueue.Priority`). Jobs dispatch highest-tier-first, and the tier also sets the
+     executor's slot on its local AFM queue and the submit deadline (20/30/45/90 s).
+   - **Device-class restriction**: the two top tiers need desktop-class tok/s, so
+     `IntelligencePriority.allowsMobileExecution` keeps them off iPhones/iPads —
+     `completion`/`background` may run there.
+   - **Apple-Silicon power bias**: each job takes the most powerful *idle* eligible worker by
+     `AppleSiliconChip.rank` (every M > every A; within M the tier dominates — Ultra > Max >
+     Pro > base, LLM decoding being bandwidth-bound — generation breaking ties), so the
+     hottest work always lands on the strongest chip currently free.
+   - Deadlines, worker-disconnect re-dispatch (one retry), stale-result correlation, and a
+     no-eligible-worker fast-fail all resolve nil → the caller's heuristic fallback.
+   Executors render the request through the **shared templates**
+   (`IntelligenceDelegate` in `Sources/NucleicProtocol/Sync/IntelligenceDelegation.swift` —
+   kept in lockstep with `AppleIntelligenceProvider`'s prompts): macOS via `PeerClient` →
+   `IntelligenceDelegateExecutor` → `AppleIntelligenceProvider.generateText` (the app
+   advertises a `desktop` profile + `DeviceCapability.chipName` on macOS 26+); iOS via
+   `PhoneIntelligenceExecutor` (FoundationModels on iOS 26, `mobile` profile + SoC name).
+   Registration flows through hello → `ConnectionHandler` → `SyncHost.register` →
+   `SyncHostBridge.intelligenceWorkerConnected` (connection-ID-guarded against the dedup race)
+   into `AppStore.meshIntelligence`; answers route back via `receiveIntelligenceResult`.
 3. **`heuristic`** — `HeuristicIntelligence`, the same model-free fallback the Mac uses with
-   AI off. Always the terminal fallback of modes 1–2; `auditHostExecReason` stays fail-closed
-   (`.notChecked`) whenever no model path is available.
+   AI off. Always the terminal fallback of modes 1–2 (guardrails reuse
+   `HeuristicSummary.echoesCommands` / `.isGrounded`; a model title still passes
+   `HeuristicTitle.sanitizeModelTitle` + `looksLikeTitle`); `auditHostExecReason` stays
+   fail-closed — no model path ⇒ `.notChecked`, a garbled verdict token ⇒ `.unclear`.
 
 Delegation is capability-gated both directions: the host advertises
-`WireCapabilities.canDelegateIntelligence` (so a client never sends an unsolicited result at a
-host that would choke on the unknown `ClientMsg` tag), and only clients advertising
-`canProvideIntelligence` are asked.
+`WireCapabilities.canDelegateIntelligence` (set by nucleicd in mesh mode via
+`AppStore.delegatesIntelligence`, so a client never sends an unsolicited result at a host that
+would choke on the unknown `ClientMsg` tag), and only clients advertising
+`canProvideIntelligence` are asked. Tests: `RunnerMessagesTests` (wire + chip hierarchy +
+template coverage), `MeshIntelligenceQueueTests` (scheduling contracts),
+`DelegatedIntelligenceTests` (encoding/parsing/guardrails/executor), and
+`SyncHostTests.intelligenceWorkerRegistersAndRoundTripsAJob` (hello → registration → push →
+result, end to end over the real Noise/CBOR pipe).
 
 ## 6. The credential mesh
 

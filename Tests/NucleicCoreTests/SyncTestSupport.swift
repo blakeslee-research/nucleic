@@ -183,6 +183,31 @@ actor FakeSyncBridge: SyncHostBridge {
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws { sessionAutoShips.append((id, autoShip)) }
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws { sessionShipBranches.append((id, branch)) }
 
+    // Intelligence delegation instrumentation (ANTIMATTER_RUNNER §5, item 6).
+    private(set) var intelligenceWorkers:
+        [(deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile)] = []
+    private(set) var intelligenceWorkerDisconnects: [(deviceID: String, connectionID: String)] = []
+    private(set) var intelligenceResults: [(result: WireIntelligenceResult, from: String)] = []
+    private var intelligenceSends: [String: @Sendable (WireIntelligenceRequest) async -> Void] = [:]
+
+    func intelligenceWorkerConnected(
+        deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile,
+        send: @escaping @Sendable (WireIntelligenceRequest) async -> Void
+    ) async {
+        intelligenceWorkers.append((deviceID, connectionID, profile))
+        intelligenceSends[deviceID] = send
+    }
+    func intelligenceWorkerDisconnected(deviceID: String, connectionID: String) async {
+        intelligenceWorkerDisconnects.append((deviceID, connectionID))
+    }
+    func receiveIntelligenceResult(_ result: WireIntelligenceResult, from deviceID: String) async {
+        intelligenceResults.append((result, deviceID))
+    }
+    /// Drive a registered worker's send leg the way the mesh queue would.
+    func pushIntelligenceRequest(_ request: WireIntelligenceRequest, to deviceID: String) async {
+        await intelligenceSends[deviceID]?(request)
+    }
+
     func broadcasts() -> AsyncStream<HostBroadcast> {
         AsyncStream { continuation in broadcastContinuation = continuation }
     }

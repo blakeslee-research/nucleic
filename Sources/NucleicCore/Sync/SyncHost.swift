@@ -205,6 +205,10 @@ public actor SyncHost {
             guard let need = await bridge.credentialNeed() else { return }
             await handler?.deliverCredentialNeed(need)
         }
+        // (A device offering AFM execution enrolls itself in the mesh intelligence queue from
+        // its own ConnectionHandler — see `registerIntelligenceWorkerIfOffered` — because only
+        // the handler's actor ordering can guarantee enroll-before-withdraw on a fast
+        // connect→drop; two independent Tasks here could invert and leave a ghost worker.)
     }
 
     /// Mirror a rotated credential back to one connected device (ANTIMATTER_RUNNER §6, item 5) —

@@ -92,6 +92,69 @@ import NucleicProtocol
         await host.stop()
     }
 
+    @Test func intelligenceWorkerRegistersAndRoundTripsAJob() async throws {
+        // A client advertising `canProvideIntelligence` + a profile must be enrolled with the
+        // bridge (→ the mesh AFM queue), receive a pushed `intelligenceRequest` through its
+        // registration's send leg, and its `intelligenceResult` must land back at the bridge
+        // tagged with its deviceID (ANTIMATTER_RUNNER §5, item 6).
+        let bridge = FakeSyncBridge(sessions: [])
+        let hostIdentity = DeviceIdentity()
+        let host = SyncHost(
+            identity: hostIdentity, bridge: bridge, store: InMemoryPairedDeviceStore())
+        let (clientCh, serverCh) = MemoryChannel.pair()
+        try await host.start(listener: OneShotListener(serverCh))
+        let payload = await host.beginPairing()
+        let client = SyncClient(
+            channel: clientCh, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: "mac-worker",
+            deviceLabel: "Worker Mac",
+            clientCaps: WireClientCapabilities(
+                mesh: 1, canProvideIntelligence: true,
+                intelligenceProfile: IntelligenceWorkerProfile(
+                    deviceClass: .desktop, chip: "Apple M4 Pro")))
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        // Registration reaches the bridge with the advertised profile.
+        let workers = await poll { await bridge.intelligenceWorkers }
+        #expect(workers.first?.deviceID == "mac-worker")
+        #expect(workers.first?.profile.deviceClass == .desktop)
+        #expect(workers.first?.profile.chip == "Apple M4 Pro")
+
+        // Push a job through the registration's send leg → the client sees the request…
+        let request = WireIntelligenceRequest(
+            id: "job-1", kind: .classifyTurn, inputs: ["all done"],
+            deadlineSeconds: 5, priority: .completion)
+        await bridge.pushIntelligenceRequest(request, to: "mac-worker")
+        let event = await recorder.waitFor {
+            if case .intelligenceRequest = $0 { return true } else { return false }
+        }
+        guard case .intelligenceRequest(let received) = event else {
+            Issue.record("no intelligenceRequest"); return
+        }
+        #expect(received == request)
+
+        // …and its answer lands back at the bridge, tagged with the worker's deviceID.
+        await client.send(.intelligenceResult(
+            WireIntelligenceResult(id: "job-1", outputs: ["DONE"])))
+        let results = await poll { await bridge.intelligenceResults }
+        #expect(results.first?.result.id == "job-1")
+        #expect(results.first?.result.outputs == ["DONE"])
+        #expect(results.first?.from == "mac-worker")
+        await host.stop()
+    }
+
+    @Test func clientWithoutIntelligenceCapabilityNeverRegisters() async throws {
+        let bridge = FakeSyncBridge(sessions: [])
+        let (host, _, _, recorder, _) = try await makePaired(bridge: bridge)
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+        // Give registration side-effects a beat, then confirm none happened for this client.
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(await bridge.intelligenceWorkers.isEmpty)
+        await host.stop()
+    }
+
     @Test func pairsAndWelcomesWithControlScope() async throws {
         let bridge = FakeSyncBridge(sessions: [summary("s1")])
         let (host, _, _, recorder, phone) = try await makePaired(bridge: bridge)

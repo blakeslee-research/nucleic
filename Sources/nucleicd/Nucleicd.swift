@@ -33,6 +33,11 @@ import FoundationNetworking
 ///   NUCLEIC_RUNNER_POOL_ID         owning pool
 ///   NUCLEIC_RUNNER_EPOCH           fencing epoch stamped at boot (heartbeats carry it; a 409
 ///                                  means this instance is a zombie and must exit)
+///   NUCLEIC_RUNNER_INTELLIGENCE_MODE   how soft-AI runs (ANTIMATTER_RUNNER §5): "mesh"
+///                                  (default — delegate to AFM-capable mesh devices), "agent"
+///                                  (one-shot `claude -p` on a small SKU), or "heuristic".
+///                                  Overrides the `nucleic.runner.intelligenceMode` default
+///   NUCLEIC_RUNNER_INTELLIGENCE_MODEL  the agent mode's model SKU (default "haiku")
 ///   NUCLEIC_RUNNER_CONTROL_PORT    loopback control endpoint port (default 9200). The endpoint
 ///                                  (GET /pairing one-shot + GET /health) starts automatically
 ///                                  in pool/container mode; setting this env starts it on a
@@ -90,6 +95,27 @@ struct Nucleicd {
         let missing = vault.missingKinds()
         if !missing.isEmpty {
             log("credentials missing: \(missing.map(\.rawValue).joined(separator: ", ")) — will ask connecting devices")
+        }
+
+        // Intelligence (ANTIMATTER_RUNNER §5, item 6): replace the AFMs a headless Linux host
+        // doesn't have with the user's choice. `mesh` (the default) delegates onto the
+        // mesh-wide AFM queue — connected Apple-Intelligence devices execute, the highest
+        // tiers restricted to desktop-class ones and biased toward the strongest chip; `agent`
+        // runs a small SKU of the user's own agent (the credential mesh put its login here);
+        // `heuristic` skips models. Every mode terminates in the heuristic fallback.
+        let intelligenceMode = env["NUCLEIC_RUNNER_INTELLIGENCE_MODE"]
+            .flatMap(RunnerIntelligenceMode.init(rawValue:)) ?? RunnerSettings.intelligenceMode
+        switch intelligenceMode {
+        case .agent:
+            let model = env["NUCLEIC_RUNNER_INTELLIGENCE_MODEL"] ?? "haiku"
+            store.intelligence = DelegatedIntelligenceProvider.agent(model: model)
+            log("intelligence: agent (claude, model \(model))")
+        case .mesh:
+            store.intelligence = DelegatedIntelligenceProvider.mesh(queue: store.meshIntelligence)
+            store.delegatesIntelligence = true  // advertise `canDelegateIntelligence`
+            log("intelligence: mesh-delegated (AFM-capable devices execute)")
+        case .heuristic:
+            log("intelligence: heuristics only")
         }
 
         // The same startup choreography as the cockpit's `.task`, minus UI concerns.

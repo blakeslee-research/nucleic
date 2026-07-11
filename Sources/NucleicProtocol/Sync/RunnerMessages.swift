@@ -47,19 +47,27 @@ public struct WireIntelligenceRequest: Sendable, Codable, Equatable {
     public let context: String?
     /// How long the host will wait before falling back to heuristics. Advisory.
     public let deadlineSeconds: Double?
+    /// How urgent this job is (`IntelligencePriority`) — drives the mesh queue's ordering and
+    /// its device-class placement gate (the two highest tiers never run on an iPhone/iPad), and
+    /// the executor's slot on its local AFM queue. Omitted ⇒ background.
+    public let priority: IntelligencePriority?
 
     public init(
         id: String, kind: IntelligenceRequestKind, inputs: [String],
-        context: String? = nil, deadlineSeconds: Double? = nil
+        context: String? = nil, deadlineSeconds: Double? = nil,
+        priority: IntelligencePriority? = nil
     ) {
         self.id = id
         self.kind = kind
         self.inputs = inputs
         self.context = context
         self.deadlineSeconds = deadlineSeconds
+        self.priority = priority
     }
 
-    private enum CodingKeys: String, CodingKey { case id, kind, inputs, context, deadlineSeconds }
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, inputs, context, deadlineSeconds, priority
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decode(String.self, forKey: .id)
@@ -67,6 +75,7 @@ public struct WireIntelligenceRequest: Sendable, Codable, Equatable {
         self.inputs = try c.decodeIfPresent([String].self, forKey: .inputs) ?? []
         self.context = try c.decodeIfPresent(String.self, forKey: .context)
         self.deadlineSeconds = try c.decodeIfPresent(Double.self, forKey: .deadlineSeconds)
+        self.priority = try c.decodeIfPresent(IntelligencePriority.self, forKey: .priority)
     }
 }
 

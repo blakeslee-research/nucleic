@@ -158,6 +158,19 @@ public protocol SyncHostBridge: Sendable {
     /// The answer to a delegated intelligence call this host pushed
     /// (`HostMsg.intelligenceRequest`). Correlate by `result.id`; drop stale/unknown ids.
     func receiveIntelligenceResult(_ result: WireIntelligenceResult, from deviceID: String) async
+
+    /// A connected device advertised `canProvideIntelligence` — enroll it as a worker in this
+    /// host's mesh AFM queue (ANTIMATTER_RUNNER §5). `connectionID` scopes the registration to
+    /// one connection so a superseded socket's teardown can't unregister its replacement;
+    /// `send` pushes one `HostMsg.intelligenceRequest` at the device. Defaulted no-op — a host
+    /// that never delegates just ignores the offer.
+    func intelligenceWorkerConnected(
+        deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile,
+        send: @escaping @Sendable (WireIntelligenceRequest) async -> Void
+    ) async
+    /// The registering connection closed — withdraw the worker (matched on `connectionID`).
+    /// Defaulted no-op.
+    func intelligenceWorkerDisconnected(deviceID: String, connectionID: String) async
     /// A device's credential manifest — descriptors + refresh leases, never secret bytes. Merge
     /// per kind on `updatedAt`; arbitrate leases with `CredentialRefreshLease.merged`.
     func receiveCredentialManifest(_ manifest: CredentialManifest, from deviceID: String) async
@@ -218,6 +231,11 @@ extension SyncHostBridge {
     public func receiveIntelligenceResult(
         _ result: WireIntelligenceResult, from deviceID: String
     ) async {}
+    public func intelligenceWorkerConnected(
+        deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile,
+        send: @escaping @Sendable (WireIntelligenceRequest) async -> Void
+    ) async {}
+    public func intelligenceWorkerDisconnected(deviceID: String, connectionID: String) async {}
     public func receiveCredentialManifest(
         _ manifest: CredentialManifest, from deviceID: String
     ) async {}
