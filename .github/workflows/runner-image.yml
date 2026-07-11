@@ -68,10 +68,23 @@ jobs:
         run: |
           chmod +x containers/nucleic-runner/nucleicd
           file containers/nucleic-runner/nucleicd
+          # Don't let `set -e` abort before we've printed the log: capture the exit code, then
+          # decide. `timeout` returns 124 when it had to kill a still-running daemon (the healthy
+          # case — nucleicd runs forever); a clean SIGTERM shutdown returns 0. Any other code is a
+          # boot failure whose reason is in the log below.
+          set +e
           NUCLEIC_RUNNER_DATA_DIR=/tmp/rd-smoke NUCLEIC_RUNNER_NAME=CI \
             timeout --signal=TERM 25 containers/nucleic-runner/nucleicd --print-pairing \
-            > /tmp/smoke.log 2>&1 || test $? -eq 124
+            > /tmp/smoke.log 2>&1
+          code=$?
+          set -e
+          echo "----- nucleicd exited with $code -----"
           cat /tmp/smoke.log
+          echo "--------------------------------------"
+          if [ "$code" -ne 124 ] && [ "$code" -ne 0 ]; then
+            echo "::error::nucleicd exited early (code $code) on boot — see smoke.log above"
+            exit 1
+          fi
           grep -q 'listening on: relay' /tmp/smoke.log
           grep -q 'nucleic://pair' /tmp/smoke.log
 
