@@ -72,11 +72,21 @@ jobs:
           # does it answer? Isolates a runner-network/relay problem from a Swift-binary (static-musl
           # URLSession/libcurl) problem — the daemon's own enroll POST goes through URLSession.
           echo "----- relay egress probe (curl) -----"
-          curl -sS -m 15 -o /tmp/relay.out -w 'HTTP %{http_code} in %{time_total}s\n' \
+          # A well-formed 32-byte base64url static key so a healthy relay returns 200 (a real
+          # challenge), not a validation 422. We only care whether we reach the WORKER at all
+          # (any HTTP status) vs. a Cloudflare edge bot-challenge ("Just a moment" 403).
+          probe_key=$(head -c 32 /dev/zero | base64 -w0 | tr '+/' '-_' | tr -d '=')
+          probe_code=$(curl -sS -m 15 -o /tmp/relay.out -w '%{http_code}' \
             -X POST https://relay.nucleic.blakeslee.xyz/v1/relay/enroll/challenge \
-            -H 'content-type: application/json' -d '{"staticKey":"probe"}' \
-            || echo "curl failed: exit $?"
-          head -c 400 /tmp/relay.out 2>/dev/null; echo
+            -H 'content-type: application/json' -d "{\"staticKey\":\"$probe_key\"}" || echo 000)
+          if grep -qi 'just a moment' /tmp/relay.out; then
+            echo "relay BLOCKED by Cloudflare bot challenge (edge, HTTP $probe_code) — enrollment will fail"
+          elif [ "$probe_code" = 000 ]; then
+            echo "relay UNREACHABLE from this runner (curl failed)"
+          else
+            echo "relay reachable — Worker responded HTTP $probe_code (200 = healthy; 4xx = reached the Worker); ingress OK"
+          fi
+          head -c 300 /tmp/relay.out 2>/dev/null; echo
           echo "-------------------------------------"
           # Don't let `set -e` abort before we've printed the log: capture the exit code, then
           # decide. `timeout` returns 124 when it had to kill a still-running daemon (the healthy
