@@ -200,7 +200,12 @@ struct RootView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(DetailSurface())
+            // Extend the pane's fill through the safe area so the title-bar region above
+            // the content is backed too — mirroring the sidebar's glass. Without this the
+            // detail glass stops at the safe-area inset, leaving the strip under the unified
+            // toolbar (where the header sits) over the bare non-opaque window: in Full Glass
+            // the header then read as low-opacity desktop with no blur instead of the glass.
+            .background { DetailSurface().ignoresSafeArea() }
             // Transient error bubble (e.g. "Autoship failed: …"). Scoped to the detail
             // pane so it centers over the chat interface, not the full window width.
             .overlay(alignment: .bottom) {
