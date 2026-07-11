@@ -13,6 +13,12 @@ import AppKit
 /// revealed, the app reactivating — we reproduce that relayout by nudging the window
 /// frame a pixel and immediately back. The two `setFrame` calls coalesce within one
 /// runloop pass, so there's no visible jump, but the toolbar re-composites its glass.
+///
+/// The nudge is debounced until the window is geometrically stable, and any resize in
+/// flight (a drag-resize or the animation of a double-click *zoom*) defers it. That
+/// matters because the non-animated `setFrame` would otherwise cancel a running zoom
+/// and snap the window back to its pre-zoom size — and a real resize is itself the
+/// relayout we're faking, so nudging during one is redundant anyway.
 struct ToolbarGlassKeeper: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
@@ -34,6 +40,11 @@ struct ToolbarGlassKeeper: NSViewRepresentable {
     final class Coordinator {
         private weak var window: NSWindow?
         private var observers: [NSObjectProtocol] = []
+        /// A reveal/reactivation asked for a nudge; cleared once it's applied. Kept as a
+        /// flag (not applied inline) so a concurrent resize can defer it — see below.
+        private var repairPending = false
+        /// The debounced apply, cancelled/rescheduled while frames are still in flight.
+        private var settleWorkItem: DispatchWorkItem?
 
         /// Idempotent: registers once for the window's reveal / app-reactivation events.
         func attach(to window: NSWindow?) {
@@ -46,18 +57,59 @@ struct ToolbarGlassKeeper: NSViewRepresentable {
                 center.addObserver(
                     forName: NSWindow.didChangeOcclusionStateNotification,
                     object: window, queue: .main
-                ) { [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() } },
+                ) { [weak self] _ in MainActor.assumeIsolated { self?.requestRepair() } },
                 // Reactivating the app after it sat in the background is the other
                 // common trigger.
                 center.addObserver(
                     forName: NSApplication.didBecomeActiveNotification,
                     object: nil, queue: .main
-                ) { [weak self] _ in MainActor.assumeIsolated { self?.repairIfVisible() } },
+                ) { [weak self] _ in MainActor.assumeIsolated { self?.requestRepair() } },
+                // A resize — a drag-resize or, crucially, each step of a double-click
+                // *zoom* animation — is itself the relayout that cures the glass, so the
+                // nudge is redundant during one and, worse, its non-animated `setFrame`
+                // would cancel an in-flight zoom and snap the window back to its pre-zoom
+                // size. So a resize only defers an already-pending nudge until the frame
+                // settles; it never starts one.
+                center.addObserver(
+                    forName: NSWindow.didResizeNotification,
+                    object: window, queue: .main
+                ) { [weak self] _ in MainActor.assumeIsolated { self?.deferPendingRepair() } },
             ]
         }
 
-        private func repairIfVisible() {
-            guard let window, window.occlusionState.contains(.visible) else { return }
+        /// Reveal / reactivation: mark a nudge wanted and (re)arm the debounce.
+        private func requestRepair() {
+            repairPending = true
+            scheduleSettle()
+        }
+
+        /// Resize step: only push an *already-pending* nudge past the resize so it lands
+        /// once the window is stable — never fire mid-zoom.
+        private func deferPendingRepair() {
+            guard repairPending else { return }
+            scheduleSettle()
+        }
+
+        private func scheduleSettle() {
+            settleWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated { self?.applyRepairIfPending() }
+            }
+            settleWorkItem = work
+            // Long enough to bridge the ~16ms gaps between an animated zoom's resize
+            // steps, so a running zoom keeps re-deferring this until it truly ends.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+        }
+
+        private func applyRepairIfPending() {
+            guard repairPending else { return }
+            guard let window, window.occlusionState.contains(.visible) else {
+                repairPending = false
+                return
+            }
+            // Still resizing (a drag hasn't been let go) — wait for stability.
+            if window.inLiveResize { scheduleSettle(); return }
+            repairPending = false
             let frame = window.frame
             guard frame.height > 2 else { return }
             // Shrink by a pixel (anchored at the top edge — AppKit's origin is
