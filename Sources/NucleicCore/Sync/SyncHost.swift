@@ -207,6 +207,13 @@ public actor SyncHost {
         }
     }
 
+    /// Mirror a rotated credential back to one connected device (ANTIMATTER_RUNNER §6, item 5) —
+    /// the runner's CLI refreshed a token this turn; push the new revision, sealed to that
+    /// device's key, so its Keychain converges. No-op when the device isn't currently connected.
+    public func pushCredentialUpdate(to deviceID: String, _ envelope: SealedCredentialEnvelope) async {
+        await handlersByDevice[deviceID]?.deliverCredentialUpdate(envelope)
+    }
+
     func unregister(_ handler: ConnectionHandler, deviceID: String) {
         handlers.remove(handler)
         // Whether this device still has a *current* live handler: a reconnect may have already

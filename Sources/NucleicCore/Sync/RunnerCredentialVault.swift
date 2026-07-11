@@ -138,6 +138,51 @@ public struct RunnerCredentialVault: Sendable {
         else { return }
         setenv("GITHUB_TOKEN", token, 1)
     }
+
+    // MARK: - Mirror-back (runner → device, the syncClaudeLoginBack analogue)
+
+    /// The kinds whose in-place refresh the runner mirrors back to devices. `claude-oauth`
+    /// rotates (~daily, refresh-token roll); `github-token` doesn't refresh, so it's excluded
+    /// (a device change flows the other way, device→runner). Grows with the landing map.
+    public static let mirrorableKinds: [CredentialKind] = [.claudeOAuth]
+
+    /// The current on-disk plaintext for a kind the runner holds — what a session's CLI may have
+    /// *refreshed* in place during a turn. Nil when absent.
+    public func currentPlaintext(for kind: CredentialKind) -> Data? {
+        switch kind {
+        case .claudeOAuth: return try? Data(contentsOf: claudeOAuthPath)
+        case .githubToken: return try? Data(contentsOf: githubTokenPath)
+        default: return nil
+        }
+    }
+
+    /// A content digest of the credential the runner holds for `kind` — the change signal that
+    /// gates a mirror-back push (only rotated credentials propagate, so a device's Keychain isn't
+    /// re-written every sweep). Nil when the runner holds none.
+    public func digest(for kind: CredentialKind) -> String? {
+        guard let data = currentPlaintext(for: kind) else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Seal the runner's current credentials for `kinds` to a device's sealing key — the
+    /// `credentialUpdate` envelope mirrored back after a refresh. Kind string is the AAD.
+    /// Nil when nothing is held for any requested kind.
+    public func mirrorBackEnvelope(
+        for kinds: [CredentialKind], toSealingKey deviceKey: Data
+    ) -> SealedCredentialEnvelope? {
+        var records: [SealedCredentialRecord] = []
+        for kind in kinds {
+            guard let plaintext = currentPlaintext(for: kind) else { continue }
+            let updatedAt = Date()
+            let stub = SealedCredentialRecord(
+                kind: kind, updatedAt: updatedAt,
+                box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+            guard let box = try? SealedCredentialBox.seal(
+                plaintext, to: deviceKey, additionalData: stub.additionalData) else { continue }
+            records.append(SealedCredentialRecord(kind: kind, updatedAt: updatedAt, box: box))
+        }
+        return records.isEmpty ? nil : SealedCredentialEnvelope(records: records)
+    }
 }
 
 /// Sealing-key persistence: Keychain on Darwin (a self-hosted Mac runner), the 0600-file

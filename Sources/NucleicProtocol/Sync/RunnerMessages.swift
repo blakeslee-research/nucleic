@@ -282,17 +282,28 @@ public struct CredentialRefreshLease: Sendable, Codable, Equatable {
 public struct CredentialManifest: Sendable, Codable, Equatable {
     public let records: [CredentialRecordDescriptor]
     public let leases: [CredentialRefreshLease]
+    /// This device's own credential-sealing X25519 public key (32 bytes), so a runner that
+    /// rotates a token can seal the new revision *back* to this device (`HostMsg.credentialUpdate`
+    /// — the cloud analogue of `syncClaudeLoginBack`). Distinct from the Noise identity, like the
+    /// runner's own sealing key. Optional (decode-defaulted) — a device that only ever *provides*
+    /// credentials, never receiving updates, may omit it.
+    public let sealingPublicKey: Data?
 
-    public init(records: [CredentialRecordDescriptor] = [], leases: [CredentialRefreshLease] = []) {
+    public init(
+        records: [CredentialRecordDescriptor] = [], leases: [CredentialRefreshLease] = [],
+        sealingPublicKey: Data? = nil
+    ) {
         self.records = records
         self.leases = leases
+        self.sealingPublicKey = sealingPublicKey
     }
 
-    private enum CodingKeys: String, CodingKey { case records, leases }
+    private enum CodingKeys: String, CodingKey { case records, leases, sealingPublicKey }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.records = try c.decodeIfPresent([CredentialRecordDescriptor].self, forKey: .records) ?? []
         self.leases = try c.decodeIfPresent([CredentialRefreshLease].self, forKey: .leases) ?? []
+        self.sealingPublicKey = try c.decodeIfPresent(Data.self, forKey: .sealingPublicKey)
     }
 }
 

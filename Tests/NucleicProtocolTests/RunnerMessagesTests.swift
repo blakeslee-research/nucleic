@@ -186,6 +186,23 @@ import Crypto
         let legacy = Data(#"{"records":[]}"#.utf8)
         let manifest = try JSONDecoder().decode(CredentialManifest.self, from: legacy)
         #expect(manifest.leases.isEmpty)
+        // …and predates the device sealing key → nil, not a throw (item 5).
+        #expect(manifest.sealingPublicKey == nil)
+    }
+
+    @Test func manifestCarriesDeviceSealingKey() throws {
+        // The device's sealing key rides the manifest so a runner can mirror a rotation back
+        // (`credentialUpdate`). Round-trips through the envelope.
+        let manifest = CredentialManifest(
+            records: [CredentialRecordDescriptor(
+                kind: .claudeOAuth, updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                provenanceDeviceID: "dev-a")],
+            sealingPublicKey: Data(repeating: 9, count: 32))
+        let back = try roundTrip(ClientMsg.credentialManifest(manifest))
+        #expect(back == .credentialManifest(manifest))
+        if case .credentialManifest(let m) = back {
+            #expect(m.sealingPublicKey == Data(repeating: 9, count: 32))
+        }
     }
 
     // MARK: Sealed boxes

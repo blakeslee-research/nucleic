@@ -669,6 +669,14 @@ actor ConnectionHandler {
         send(.credentialNeeded(need))
     }
 
+    /// Mirror a rotated credential back to this device (ANTIMATTER_RUNNER §6), sealed to that
+    /// device's own sealing key — the cloud analogue of `syncClaudeLoginBack`. Approve scope,
+    /// same as the need push. Called by `SyncHost` when the runner's credential changed.
+    func deliverCredentialUpdate(_ envelope: SealedCredentialEnvelope) {
+        guard grantedScope >= .approve, session != nil else { return }
+        send(.credentialUpdate(envelope))
+    }
+
     /// Push the current mesh roster to this client (mesh "join"), when membership changed while it
     /// was connected. A no-op for a client that didn't advertise `canSyncRoster` (it stays on the
     /// display-only `listPeers` path). Called by `SyncHost` fanout.
