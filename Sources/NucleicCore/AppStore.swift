@@ -6244,17 +6244,26 @@ public final class AppStore: ConflictArbiter {
         // A finished turn is the first point where the agent's actions can sharpen a
         // weak first-message title; attempt the one-time post-run rename.
         if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
-        // Orchestra supervisor turn ended: dissolve this turn's live worker channel. A supervisor's
-        // `nucleic_supervise`/`nucleic_reply_to_worker` tools live only for the turn (the CLI
-        // re-applies `--allowedTools` each turn), so the coordinator that backs them must end with
-        // the turn too. `teardownOrchestra` force-drains — it answers any worker still parked in
-        // `nucleic_ask_supervisor` with "supervisor unavailable" and interrupts any worker still
-        // running — so no worker outlives, or hangs waiting on, a supervisor whose turn is over,
-        // regardless of whether the model finished its supervise loop. A clean completion (workers
-        // already done) is a cheap no-op. Only supervisors own a coordinator, so this is inert for
-        // ordinary sessions and for workers. A follow-up supervisor turn builds a fresh coordinator.
-        if case .runFinished = event.kind, orchestraCoordinators[sessionID] != nil {
-            await teardownOrchestra(supervisor: sessionID)
+        // Orchestra supervisor turn ended. A model occasionally returns prose such as "waiting for
+        // the workers" instead of keeping its blocking `nucleic_supervise` call alive. Previously we
+        // tore the coordinator down here, which cancelled the workers and destroyed the very event
+        // the supervisor claimed it was waiting for — a permanent lost wake-up. On a clean turn end,
+        // keep the channel and queue an automatic follow-up whenever live workers or undrained
+        // terminal events remain. `sendInput` sees the controller's closing `runTask` and queues the
+        // continuation; `finishRun` starts it as soon as the stream actually closes, with all
+        // Orchestra tools re-applied. Stop/error/max-turn endings still tear down immediately, as does
+        // a clean turn that really drained its workers.
+        if case .runFinished(let finished) = event.kind,
+           let coordinator = orchestraCoordinators[sessionID] {
+            if finished.outcome == .completed, await coordinator.needsSupervision() {
+                let prompt = "[Nucleic automatic continuation] Worker activity is still pending. "
+                    + "Continue the supervise loop now: call `nucleic_supervise`, handle every event, "
+                    + "and do not finish until it reports that no workers remain running and you have "
+                    + "incorporated their results."
+                try? await controller.sendInput(AgentInput(text: prompt))
+            } else {
+                await teardownOrchestra(supervisor: sessionID)
+            }
         }
         let snapshot = await controller.snapshot
         // An agent error is often the first sign of a provider-side incident (an api_retry/overload

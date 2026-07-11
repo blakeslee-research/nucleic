@@ -149,6 +149,15 @@ actor OrchestraWorkerCoordinator {
         return OrchestraSuperviseResult(events: drained, remainingRunning: runningCount())
     }
 
+    /// Whether the supervisor still has something to receive from this channel. This includes both
+    /// live workers and terminal events that arrived after the supervisor's last `nucleic_supervise`
+    /// call. The latter is important: once the final worker completes `runningCount()` is zero, but
+    /// its result still has to wake a follow-up supervisor turn instead of being discarded at the
+    /// preceding turn boundary.
+    func needsSupervision() -> Bool {
+        !handles.isEmpty || !pendingEvents.isEmpty
+    }
+
     // MARK: Teardown
 
     /// End the channel: refuse further work, answer every parked question "unavailable", wake every
