@@ -235,6 +235,13 @@ public enum HostMsg: Sendable, Equatable {
     /// `SyncClient.Event.projectCreated` case + `messageLoop` branch.
     case projectCreated(WireProjectCreated)
 
+    /// The owner's runner-pool credential riding the mesh (ANTIMATTER_RUNNER §0.2 item 4),
+    /// pushed post-hello to control-scope peers the way `relayMembership` is — so every trusted
+    /// device manages the SAME pool instead of PoP-enrolling its own (which rotates the secret).
+    /// Receivers merge on `updatedAt` (newest wins). Safe as a new tag (`.unknown` fallback),
+    /// with the usual `SyncClient.Event` caveat.
+    case runnerPoolCredential(WireRunnerPoolCredential)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -267,6 +274,8 @@ private enum EnvelopeKey: String, CodingKey {
     case intelligence, intelligenceResult, credentialNeed, credentials, manifest
     // Remote project creation (CLOUD_RUNTIME §4.3).
     case projectCreated
+    // Runner-pool credential on the mesh (ANTIMATTER_RUNNER §0.2 item 4).
+    case poolCredential
 }
 
 extension ClientMsg: Codable {
@@ -580,6 +589,9 @@ extension HostMsg: Codable {
                 try c.decode(SealedCredentialEnvelope.self, forKey: .credentials))
         case "projectCreated":
             self = .projectCreated(try c.decode(WireProjectCreated.self, forKey: .projectCreated))
+        case "runnerPoolCredential":
+            self = .runnerPoolCredential(
+                try c.decode(WireRunnerPoolCredential.self, forKey: .poolCredential))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -655,6 +667,9 @@ extension HostMsg: Codable {
         case .projectCreated(let outcome):
             try c.encode("projectCreated", forKey: .t)
             try c.encode(outcome, forKey: .projectCreated)
+        case .runnerPoolCredential(let credential):
+            try c.encode("runnerPoolCredential", forKey: .t)
+            try c.encode(credential, forKey: .poolCredential)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

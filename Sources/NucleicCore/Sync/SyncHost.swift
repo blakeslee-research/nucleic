@@ -191,6 +191,13 @@ public actor SyncHost {
                 await handler?.deliverRelayMembership(membership)
             }
         }
+        // Share the runner-pool credential the same way (ANTIMATTER_RUNNER item 4): pushed on
+        // every connect so trusted devices converge on the newest revision (the handler gates
+        // on control scope). Best-effort, off the hello path.
+        Task { [weak handler, bridge] in
+            guard let credential = await bridge.runnerPoolCredential() else { return }
+            await handler?.deliverRunnerPoolCredential(credential)
+        }
     }
 
     func unregister(_ handler: ConnectionHandler, deviceID: String) {

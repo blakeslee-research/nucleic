@@ -7360,6 +7360,28 @@ public final class AppStore: ConflictArbiter {
         return client
     }
 
+    /// The runner-pool credential this device holds, for the post-hello mesh push
+    /// (`HostMsg.runnerPoolCredential` — ANTIMATTER_RUNNER item 4).
+    public func runnerPoolCredential() async -> WireRunnerPoolCredential? {
+        guard let credential = RunnerPoolCredentialStore.load() else { return nil }
+        return WireRunnerPoolCredential(
+            poolID: credential.poolID, secret: credential.secret,
+            url: credential.url, updatedAt: credential.updatedAt)
+    }
+
+    /// Merge a runner-pool credential shared over the mesh (item 4): newest `updatedAt` wins —
+    /// a rotation (re-enroll) invalidates older secrets, so freshest is always the live one.
+    /// Persists and hands the revision to any in-flight client so it takes effect immediately.
+    public func mergeRunnerPoolCredential(_ incoming: WireRunnerPoolCredential) async {
+        let current = RunnerPoolCredentialStore.load()
+        guard incoming.updatedAt > (current?.updatedAt ?? .distantPast) else { return }
+        let credential = RunnerPoolCredential(
+            poolID: incoming.poolID, secret: incoming.secret,
+            url: incoming.url, updatedAt: incoming.updatedAt)
+        RunnerPoolCredentialStore.save(credential)
+        await runnerPool?.adopt(credential)
+    }
+
     /// Bring the embedded Tailscale node up and bind the sync listener to it on the fixed
     /// tailnet port. The node may already be registered — the user can turn the Tailnet
     /// method on before remote access, which brings it up early — so `bringUpTailnetNode`
@@ -7503,6 +7525,10 @@ public final class AppStore: ConflictArbiter {
         // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
         await client.setMeshRosterHandler { [weak self] push, deviceID in
             await self?.mergeMeshRoster(push, from: deviceID)
+        }
+        // Adopt a runner-pool credential a peer shares (ANTIMATTER_RUNNER item 4), newest wins.
+        await client.setRunnerPoolCredentialHandler { [weak self] credential in
+            await self?.mergeRunnerPoolCredential(credential)
         }
         // Do all the actor hops on the *local* client first, before publishing it, so a stop
         // landing in these awaits can't observe (or race) a half-installed peerClient.
