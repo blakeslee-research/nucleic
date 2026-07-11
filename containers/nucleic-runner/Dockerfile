@@ -27,9 +27,14 @@
 #     (linux/amd64 + linux/arm64; sandbox-image.yml, CLOUD_RUNTIME §3.2). v5 was arm64-only, so
 #     the amd64 `RUN` layers here failed with exit 255 ("exec format" on the wrong-arch base) —
 #     keep this pinned at a multi-arch tag.
-#   • Push this image to a registry, then uncomment the wrangler `containers` block in
-#     cloud/nucleic-runner/wrangler.jsonc. The Worker + pool DO deploy and run without it, and a
-#     self-hosted box runs `nucleicd` natively with no container at all.
+#   • Push this image to **Cloudflare's managed registry** (`registry.cloudflare.com/<ACCOUNT_ID>/
+#     nucleic-runner`) — NOT GHCR, which Wrangler/Cloudflare Containers can't pull without extra
+#     `wrangler containers registries configure` + credentials. `wrangler containers push` handles
+#     auth (CLOUDFLARE_API_TOKEN) and Cloudflare pulls it at deploy with no further config;
+#     .github/workflows/runner-image.yml does this in CI. Then the wrangler `containers` block in
+#     cloud/nucleic-runner/wrangler.jsonc references it. The Worker + pool DO deploy and run without
+#     it, and a self-hosted box runs `nucleicd` natively with no container at all.
+#     (The FROM base below stays on GHCR — it's pulled only at build time, by Docker in CI.)
 FROM ghcr.io/abkslm/nucleic-sandbox:v6
 
 COPY nucleicd /usr/local/bin/nucleicd

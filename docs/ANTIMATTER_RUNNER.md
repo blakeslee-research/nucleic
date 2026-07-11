@@ -13,9 +13,12 @@
 > client answered over the wire — completed end to end on Linux (`nucleic-smoke`, §11.1).
 > **Cloudflare container enablement (item 3) is code-complete**: the loopback `:9200` pairing
 > endpoint is live (curl-verified), the presence→wake hook is built + tested on both Workers,
-> and both image-publish CI workflows are authored. What remains is purely operational: run
-> the two CI workflows, uncomment the `containers` block, and deploy with the secrets
-> (`RUNNER_TOKEN_SECRET`, `RUNNER_ADMIN_SECRET`, `RUNNER_WAKE_SECRET` ×2 + `RUNNER_WAKE_URL`).
+> and both image-publish CI workflows are authored (the runner image now publishes to
+> Cloudflare's own managed registry, not GHCR). What remains is purely operational: set the
+> `CLOUDFLARE_API_TOKEN` repo secret and run the two CI workflows (the `containers` block is now
+> active, pinned to `registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner:v1`), then deploy with
+> the secrets (`RUNNER_TOKEN_SECRET`, `RUNNER_ADMIN_SECRET`, `RUNNER_WAKE_SECRET` ×2 +
+> `RUNNER_WAKE_URL`).
 > **Settings→pool (item 4) is wired**: `RunnerPoolClient` PoP-enrolls, provisions, pushes the
 > knobs, lists instances, and pulls the one-shot pairing code from the Settings pane; only
 > mesh-riding the pool credential remains of it. Next up: the credential mesh device side
@@ -52,7 +55,7 @@
 | Phone-initiated project creation (CLOUD_RUNTIME §6) | iOS `ProjectsView` Add Project sheet → `RemoteStore.createProject` (host picker over live hosts advertising `canCreateProjects`; `addProject` state settled by the correlated `projectCreated` reply) | Implemented; iOS builds. The project row itself arrives via the dashboard push |
 | Loopback control endpoint (item 3d) | `Sources/nucleicd/ControlEndpoint.swift`: `GET /pairing` (one-shot mint → serve → burn, then 410) + `GET /health` on `127.0.0.1:9200`; auto-on in pool mode, `NUCLEIC_RUNNER_CONTROL_PORT` opts a self-host in | Implemented; curl-verified on Linux (ok / payload / 410 / 404 / clean shutdown). This is what the Worker's `GET /v1/pool/pairing` proxy reaches |
 | Presence→wake hook, both sides (item 3e) | Runner: `cloud/nucleic-runner/src/wake.ts` (+ index.ts route `POST /v1/hook/wake`, env `RUNNER_WAKE_SECRET`); nucleicd heartbeats carry `roomId`, the Worker refreshes `room:<roomId>` → poolId in KV. Edge: `handleRelay` stamps `x-nucleic-room`; `Room.maybeWakeRunner` nudges the hook on client-connect-without-host (30s throttle, fire-and-forget) | Implemented + unit-tested both sides (runner 40 green; edge 66 green; both typecheck + dry-run clean). Deploy gate: `RUNNER_WAKE_SECRET` on both Workers, `RUNNER_WAKE_URL` var on the edge |
-| Image-publish CI (items 3a/3b) | `.github/workflows/sandbox-image.yml` (now multi-arch arm64+amd64) and new `.github/workflows/runner-image.yml` (static amd64 nucleicd → boot smoke vs the deployed relay → push `ghcr.io/abkslm/nucleic-runner`) | Authored; must run once on a CI branch before the wrangler `containers` block (now registry-image, uncomment-ready) goes live |
+| Image-publish CI (items 3a/3b) | `.github/workflows/sandbox-image.yml` (now multi-arch arm64+amd64, GHCR) and `.github/workflows/runner-image.yml` (static amd64 nucleicd → boot smoke vs the deployed relay → `wrangler containers push` to **Cloudflare's managed registry** `registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner`, NOT GHCR — Wrangler/Containers can't pull GHCR without extra config) | Authored; runner-image.yml needs the `CLOUDFLARE_API_TOKEN` CI secret and must run once to publish before the (now active) wrangler `containers` block deploys |
 | **First real agent turns on a Linux runner** (was §0.2 item 2) | `nucleic-smoke` (`Sources/nucleic-smoke/`, NucleicProtocol-only executable) plays the iPhone programmatically: pair from the `--print-pairing` code, dial the **deployed production relay**, `startChat`, stream events, answer approvals | Verified end to end on Linux (glibc container): real `claude` turns ran Bash/Write/Read in a fresh worktree of the seeded controlled project and completed (`awaitingInput`); a destructive `rm` surfaced an approval even under Control-project auto mode (RiskClassifier) and the client's allow over the relay resumed the turn. Required fix: `ContainerServiceSettings.serviceEnabled` is hard-false on Linux (tier-0 in-place; the stub `ContainerManager` otherwise killed every dispatch because controlled projects pin the service on) |
 | Darwin regression | host + xcodebuild | NucleicApp/nucleicd/NucleicCore build; 162 protocol + 100+ core sync/transfer tests pass; iOS app builds — all re-verified after every port wave |
 
@@ -76,12 +79,17 @@
    - (a) ~~arm64-only base~~ **CI authored**: `sandbox-image.yml` now publishes the
      `nucleic-sandbox` multi-arch index (arm64 + amd64, same `v6` tag). *Gate: the workflow
      must actually run on a CI branch and the per-CLI `--version` checks pass on amd64.*
-   - (b) ~~build + push runner image~~ **CI authored**: new `runner-image.yml` cross-builds
-     the static amd64 `nucleicd`, boot-smokes it against the deployed relay, and pushes
-     `ghcr.io/abkslm/nucleic-runner:v1`. *Gate: same — must run once.*
-   - (c) `wrangler.jsonc` carries the uncomment-ready registry-image `containers` block (plus
-     `wrangler containers registries configure ghcr.io` if the package stays private).
-     Uncomment + `make runner-deploy` after (a)+(b) publish.
+   - (b) ~~build + push runner image~~ **CI authored**: `runner-image.yml` cross-builds the
+     static amd64 `nucleicd`, boot-smokes it against the deployed relay, and `wrangler
+     containers push`es it to **Cloudflare's managed registry**
+     `registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner:{v1,latest}` (GHCR isn't a valid
+     Cloudflare Containers pull source). *Gate: needs the `CLOUDFLARE_API_TOKEN` repo secret and
+     must run once.*
+   - (c) `wrangler.jsonc` carries the **active** `containers` block pinned to
+     `registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner:v1`. The managed registry needs no
+     `wrangler containers registries configure` and no pull credentials — Cloudflare pulls it
+     directly. `make runner-deploy` after (a)+(b) publish (deploying before the image is pushed
+     404s on a missing image).
    - (d) ~~loopback pairing endpoint~~ **Done**: `nucleicd` serves `GET /pairing` (one-shot:
      mint → serve → burn, then 410) + `GET /health` on `127.0.0.1:9200`
      (`Sources/nucleicd/ControlEndpoint.swift`), on automatically in pool mode and via

@@ -23,13 +23,27 @@ aarch64 (glibc) and **x86_64** (the fully-static musl build, run under qemu).
   ```sh
   docker run --rm -v "$PWD":/src -w /src swift:6.3-bookworm scripts/build-nucleicd-linux.sh
   cp .build/x86_64-swift-linux-musl/release/nucleicd containers/nucleic-runner/
-  docker build --platform linux/amd64 -t nucleic-runner containers/nucleic-runner
+  docker build --platform linux/amd64 \
+    -t registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner:v1 containers/nucleic-runner
+  wrangler containers push registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner:v1
   ```
 
-Two gates before this image deploys to Cloudflare: the `nucleic-sandbox` **base image is
-arm64-only today** and needs its linux/amd64 CI variant (the exact work CLOUD_RUNTIME §3.2
-names), and the built image must be pushed to a registry — then uncomment the `containers`
-block in [`cloud/nucleic-runner/wrangler.jsonc`](../../cloud/nucleic-runner/wrangler.jsonc).
+## Registry — Cloudflare's managed registry (not GHCR)
+
+The image the `containers` block deploys lives in **Cloudflare's own managed registry**
+(`registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner`), not GHCR: Cloudflare Containers /
+Wrangler don't support GHCR as a pull source, and any external registry needs an extra
+`wrangler containers registries configure` + pull credentials. The managed registry needs
+none of that — `wrangler containers push` authenticates with the account's
+`CLOUDFLARE_API_TOKEN` and Cloudflare pulls it at deploy time with no further config.
+`.github/workflows/runner-image.yml` does the build + push in CI (below); the base
+`nucleic-sandbox` image stays on GHCR because it's only pulled at *build* time (by Docker in
+CI), never by Cloudflare.
+
+One gate before this image deploys to Cloudflare: `runner-image.yml` must run once (on a
+`main`/`dev` push or via `workflow_dispatch`) to publish
+`registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner:v1` — the `containers` block in
+[`cloud/nucleic-runner/wrangler.jsonc`](../../cloud/nucleic-runner/wrangler.jsonc) references it.
 The rest of the runner stack (Worker + pool DO) deploys and is tested without it.
 
 ## Runtime contract
