@@ -29,6 +29,9 @@ export function buildContainerEnv(base: {
   instanceToken: string;
   controlPlaneURL: string;
   relayURL?: string;
+  /** How nucleicd replaces AFMs (ANTIMATTER_RUNNER §5, item 6): "mesh" | "agent" |
+   * "heuristic", from the pool settings. Omitted ⇒ nucleicd's own default (mesh). */
+  intelligenceMode?: string;
 }): Record<string, string> {
   const env: Record<string, string> = {
     NUCLEIC_RUNNER_POOL_ID: base.poolId,
@@ -38,6 +41,7 @@ export function buildContainerEnv(base: {
     NUCLEIC_RUNNER_CONTROL_URL: base.controlPlaneURL,
   };
   if (base.relayURL) env.NUCLEIC_RELAY_URL = base.relayURL;
+  if (base.intelligenceMode) env.NUCLEIC_RUNNER_INTELLIGENCE_MODE = base.intelligenceMode;
   return env;
 }
 

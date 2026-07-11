@@ -10,6 +10,7 @@ test("buildContainerEnv carries the full instance contract", () => {
     instanceToken: "tok",
     controlPlaneURL: "https://runner.example",
     relayURL: "https://relay.example",
+    intelligenceMode: "agent",
   });
   assert.deepEqual(env, {
     NUCLEIC_RUNNER_POOL_ID: "p1",
@@ -18,10 +19,11 @@ test("buildContainerEnv carries the full instance contract", () => {
     NUCLEIC_RUNNER_INSTANCE_TOKEN: "tok",
     NUCLEIC_RUNNER_CONTROL_URL: "https://runner.example",
     NUCLEIC_RELAY_URL: "https://relay.example",
+    NUCLEIC_RUNNER_INTELLIGENCE_MODE: "agent",
   });
 });
 
-test("relay URL is optional (production default lives in nucleicd)", () => {
+test("relay URL and intelligence mode are optional (defaults live in nucleicd)", () => {
   const env = buildContainerEnv({
     poolId: "p1",
     instanceId: "host",
@@ -30,6 +32,7 @@ test("relay URL is optional (production default lives in nucleicd)", () => {
     controlPlaneURL: "https://runner.example",
   });
   assert.equal("NUCLEIC_RELAY_URL" in env, false);
+  assert.equal("NUCLEIC_RUNNER_INTELLIGENCE_MODE" in env, false);
 });
 
 test("nucleicd control port is pinned (pairing proxy contract)", () => {

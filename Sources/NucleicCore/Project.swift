@@ -1121,11 +1121,20 @@ public enum RunnerSettings {
 /// The runner's `IntelligenceProviding` choice (ANTIMATTER_RUNNER §5): `agent` runs a small
 /// SKU of the user's authenticated agent behind strict templates, `mesh` delegates to
 /// Apple-Intelligence-capable devices on the mesh, `heuristic` skips models entirely. Modes
-/// 1–2 always terminate in the heuristic fallback when they can't serve.
+/// 1–2 always terminate in the heuristic fallback when they can't serve. Mirrors the
+/// `IntelligenceMode` union in `cloud/nucleic-runner/src/pool.ts` (keep in lockstep).
 public enum RunnerIntelligenceMode: String, CaseIterable, Sendable {
     case agent
     case mesh
     case heuristic
+
+    public var displayName: String {
+        switch self {
+        case .agent: return "Agent (small model)"
+        case .mesh: return "Your devices (Apple Intelligence)"
+        case .heuristic: return "Off (heuristics only)"
+        }
+    }
 }
 
 /// A registered git repository plus per-project configuration.

@@ -189,6 +189,7 @@ function makeDriver(env: Env): ContainerDriver {
         epoch: extraEnv.NUCLEIC_RUNNER_EPOCH ?? "0",
         instanceToken: extraEnv.NUCLEIC_RUNNER_INSTANCE_TOKEN ?? "",
         controlPlaneURL: "https://runner.nucleic.blakeslee.xyz",
+        intelligenceMode: extraEnv.NUCLEIC_RUNNER_INTELLIGENCE_MODE,
       });
       const res = await stub.fetch("https://container/start", {
         method: "POST",

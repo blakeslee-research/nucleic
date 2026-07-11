@@ -12,6 +12,12 @@
 
 export type BalancerPolicy = "least-sessions" | "round-robin";
 
+/** How a runner replaces Apple Foundation Models (docs/ANTIMATTER_RUNNER.md §5, item 6).
+ * Mirrors Swift's `RunnerIntelligenceMode` (keep in lockstep). Reaches the container as
+ * `NUCLEIC_RUNNER_INTELLIGENCE_MODE` on its next boot — a settings change never restarts a
+ * running container; the scale-to-zero lifecycle re-boots it soon enough. */
+export type IntelligenceMode = "mesh" | "agent" | "heuristic";
+
 export interface PoolSettings {
   /** Total containers the pool may run at once, host-of-record included. 1 ⇒ tier-0 only:
    * every session runs in place inside the host container. Mirrors `nucleic.macvm.maxConcurrent`. */
@@ -19,12 +25,14 @@ export interface PoolSettings {
   balancerPolicy: BalancerPolicy;
   /** Session sandboxes idle (zero sessions) longer than this are reaped by the alarm. */
   idleTimeoutSeconds: number;
+  intelligenceMode: IntelligenceMode;
 }
 
 export const DEFAULT_SETTINGS: PoolSettings = {
   maxContainers: 4,
   balancerPolicy: "least-sessions",
   idleTimeoutSeconds: 600,
+  intelligenceMode: "mesh",
 };
 
 export const MAX_CONTAINERS_RANGE = { min: 1, max: 16 } as const;
@@ -42,6 +50,14 @@ export function clampSettings(current: PoolSettings, patch: Partial<PoolSettings
   }
   if (patch && typeof patch.idleTimeoutSeconds === "number" && Number.isFinite(patch.idleTimeoutSeconds)) {
     next.idleTimeoutSeconds = Math.min(IDLE_TIMEOUT_RANGE.max, Math.max(IDLE_TIMEOUT_RANGE.min, Math.floor(patch.idleTimeoutSeconds)));
+  }
+  if (
+    patch &&
+    (patch.intelligenceMode === "mesh" ||
+      patch.intelligenceMode === "agent" ||
+      patch.intelligenceMode === "heuristic")
+  ) {
+    next.intelligenceMode = patch.intelligenceMode;
   }
   return next;
 }
@@ -169,7 +185,10 @@ export class RunnerPoolCore {
   }
 
   private async settings(): Promise<PoolSettings> {
-    return (await this.state.storage.get<PoolSettings>(K_SETTINGS)) ?? { ...DEFAULT_SETTINGS };
+    // Merge over defaults so a record persisted before a field existed (e.g. an older pool
+    // predating `intelligenceMode`) reads the default rather than `undefined`.
+    const stored = await this.state.storage.get<Partial<PoolSettings>>(K_SETTINGS);
+    return { ...DEFAULT_SETTINGS, ...(stored ?? {}) };
   }
 
   private async instances(): Promise<InstanceRecord[]> {
@@ -257,6 +276,7 @@ export class RunnerPoolCore {
     if (existing && existing.state !== "stopped") {
       return json({ instanceId: "host", epoch: existing.epoch, alreadyRunning: true });
     }
+    const settings = await this.settings();
     const epoch = await this.bumpEpoch();
     const token = await this.deps.mintInstanceToken(this.poolId, "host");
     await this.deps.driver.start(this.poolId, "host", {
@@ -264,6 +284,7 @@ export class RunnerPoolCore {
       NUCLEIC_RUNNER_INSTANCE_ID: "host",
       NUCLEIC_RUNNER_EPOCH: String(epoch),
       NUCLEIC_RUNNER_INSTANCE_TOKEN: token,
+      NUCLEIC_RUNNER_INTELLIGENCE_MODE: settings.intelligenceMode,
     });
     const now = this.now();
     const record: InstanceRecord = {
@@ -321,6 +342,7 @@ export class RunnerPoolCore {
           NUCLEIC_RUNNER_INSTANCE_ID: placement.instanceId,
           NUCLEIC_RUNNER_EPOCH: String(epoch),
           NUCLEIC_RUNNER_INSTANCE_TOKEN: token,
+          NUCLEIC_RUNNER_INTELLIGENCE_MODE: settings.intelligenceMode,
         });
         const now = this.now();
         const record: InstanceRecord = {

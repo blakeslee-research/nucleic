@@ -98,6 +98,8 @@ private struct RunnerSection: View {
         .defaultMaxContainers
     @AppStorage(RunnerSettings.balancerPolicyKey) private var balancerPolicy = RunnerBalancerPolicy
         .leastSessions.rawValue
+    @AppStorage(RunnerSettings.intelligenceModeKey) private var intelligenceMode =
+        RunnerIntelligenceMode.mesh.rawValue
     // Dev/self-host override; empty ⇒ the production control plane.
     @AppStorage(RunnerSettings.controlURLKey) private var controlURL = ""
 
@@ -135,6 +137,22 @@ private struct RunnerSection: View {
                     Text(RunnerBalancerPolicy.roundRobin.displayName)
                         .tag(RunnerBalancerPolicy.roundRobin.rawValue)
                 }
+
+                // ANTIMATTER_RUNNER §5, item 6: how the runner replaces Apple Foundation
+                // Models. Rides the same debounced settings push; the container picks it up on
+                // its next boot as NUCLEIC_RUNNER_INTELLIGENCE_MODE.
+                Picker("Runner intelligence", selection: $intelligenceMode) {
+                    ForEach(RunnerIntelligenceMode.allCases, id: \.rawValue) { mode in
+                        Text(mode.displayName).tag(mode.rawValue)
+                    }
+                }
+                Text(
+                    "How the runner names chats and writes summaries. “Your devices” delegates "
+                    + "to this Mac / your iPhone over the mesh (background work may run on the "
+                    + "phone; time-sensitive work stays on Macs); “Agent” spends a small model's "
+                    + "tokens on the runner itself. Applies when the runner container next boots.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if isDevBuild {
                     TextField(
@@ -214,6 +232,7 @@ private struct RunnerSection: View {
         // Knob changes ride to the pool debounced; the DO re-clamps server-side.
         .onChange(of: maxContainers) { _, _ in pushKnobs() }
         .onChange(of: balancerPolicy) { _, _ in pushKnobs() }
+        .onChange(of: intelligenceMode) { _, _ in pushKnobs() }
         .onChange(of: runnerEnabled) { _, on in if on { refreshSharedCredentials() } }
         .onAppear { if runnerEnabled { refreshSharedCredentials() } }
     }
@@ -274,7 +293,8 @@ private struct RunnerSection: View {
             do {
                 try await store.runnerPoolClient().pushSettings(
                     maxContainers: maxContainers,
-                    balancerPolicy: RunnerBalancerPolicy(rawValue: balancerPolicy))
+                    balancerPolicy: RunnerBalancerPolicy(rawValue: balancerPolicy),
+                    intelligenceMode: RunnerIntelligenceMode(rawValue: intelligenceMode))
                 poolError = nil
             } catch {
                 poolError = error.localizedDescription
