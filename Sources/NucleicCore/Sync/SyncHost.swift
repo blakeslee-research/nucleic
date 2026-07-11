@@ -198,6 +198,13 @@ public actor SyncHost {
             guard let credential = await bridge.runnerPoolCredential() else { return }
             await handler?.deliverRunnerPoolCredential(credential)
         }
+        // A runner missing credentials asks each connecting device (ANTIMATTER_RUNNER §6):
+        // kinds + the sealing key; a holder answers `credentialProvision`, sealed to that key.
+        // Nil on a Mac host or once the runner has everything. Best-effort, off the hello path.
+        Task { [weak handler, bridge] in
+            guard let need = await bridge.credentialNeed() else { return }
+            await handler?.deliverCredentialNeed(need)
+        }
     }
 
     func unregister(_ handler: ConnectionHandler, deviceID: String) {

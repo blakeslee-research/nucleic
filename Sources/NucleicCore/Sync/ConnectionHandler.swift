@@ -660,6 +660,15 @@ actor ConnectionHandler {
         send(.runnerPoolCredential(credential))
     }
 
+    /// Ask this device for the credentials the runner lacks (ANTIMATTER_RUNNER §6). Approve
+    /// scope — the same trust that lets a device answer approvals lets it be asked for (and
+    /// volunteer) credentials; the reply only ever carries boxes sealed to the runner's key.
+    /// Called by `SyncHost` after registration.
+    func deliverCredentialNeed(_ need: WireCredentialNeed) {
+        guard grantedScope >= .approve, session != nil else { return }
+        send(.credentialNeeded(need))
+    }
+
     /// Push the current mesh roster to this client (mesh "join"), when membership changed while it
     /// was connected. A no-op for a client that didn't advertise `canSyncRoster` (it stays on the
     /// display-only `listPeers` path). Called by `SyncHost` fanout.

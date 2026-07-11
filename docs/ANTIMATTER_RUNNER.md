@@ -19,10 +19,14 @@
 > active, pinned to `registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner:v1`), then deploy with
 > the secrets (`RUNNER_TOKEN_SECRET`, `RUNNER_ADMIN_SECRET`, `RUNNER_WAKE_SECRET` ×2 +
 > `RUNNER_WAKE_URL`).
-> **Settings→pool (item 4) is wired**: `RunnerPoolClient` PoP-enrolls, provisions, pushes the
-> knobs, lists instances, and pulls the one-shot pairing code from the Settings pane; only
-> mesh-riding the pool credential remains of it. Next up: the credential mesh device side
-> (item 5). §11 is the handoff brief for whoever picks this up.
+> **Settings→pool (item 4) is complete**: `RunnerPoolClient` PoP-enrolls, provisions, pushes
+> the knobs, lists instances, pulls the one-shot pairing code — and the pool credential now
+> rides the mesh to control-scope peers like relay memberships do. **The credential mesh's
+> runner half (item 5) is live and proven end to end**: a fresh runner asks connecting
+> devices for the credentials it lacks, sealed records land as 0600 files, and a real
+> `claude` turn authenticated with a mesh-provisioned OAuth credential over the production
+> relay. Remaining of item 5: the Mac-side vault/capture, manifest mirroring, more kinds,
+> and the refresh-lease loop. §11 is the handoff brief for whoever picks this up.
 >
 > The Antimatter Runner is a headless Nucleic host a user can dispatch agents onto *as if it
 > were a macOS host*. It joins the user's Antimatter mesh as `PeerKind.cloud`, speaks the
@@ -54,6 +58,8 @@
 | Project seeding — both layers of the former dispatch gap | `NUCLEIC_RUNNER_PROJECTS` boot seeding in `Sources/nucleicd/Nucleicd.swift`; `ClientMsg.createProject` (`WireCreateProjectRequest` in `RunnerMessages.swift`, gated on `WireCapabilities.canCreateProjects`) → `SyncHostBridge.createProject` → `AppStore.addClonedProject` (controlled clone; `branch` supported), answered by `HostMsg.projectCreated` correlated on `requestID` | Implemented + tested (wire round-trip/legacy tests; iOS switches handled). Idempotent by normalized origin remote (`AppStore.projectMatching(remote:)`) — a reboot or client retry never stacks `repo-2` clones. Boot-smoke-verified on Linux |
 | Phone-initiated project creation (CLOUD_RUNTIME §6) | iOS `ProjectsView` Add Project sheet → `RemoteStore.createProject` (host picker over live hosts advertising `canCreateProjects`; `addProject` state settled by the correlated `projectCreated` reply) | Implemented; iOS builds. The project row itself arrives via the dashboard push |
 | Loopback control endpoint (item 3d) | `Sources/nucleicd/ControlEndpoint.swift`: `GET /pairing` (one-shot mint → serve → burn, then 410) + `GET /health` on `127.0.0.1:9200`; auto-on in pool mode, `NUCLEIC_RUNNER_CONTROL_PORT` opts a self-host in | Implemented; curl-verified on Linux (ok / payload / 410 / 404 / clean shutdown). This is what the Worker's `GET /v1/pool/pairing` proxy reaches |
+| Pool credential rides the mesh (item 4 tail) | `HostMsg.runnerPoolCredential` (`WireRunnerPoolCredential`) pushed post-hello via `SyncHost.register` → control-scope `ConnectionHandler` gate → defaulted `SyncHostBridge.runnerPoolCredential`; `PeerClient` routes into `AppStore.mergeRunnerPoolCredential` (updatedAt-monotonic); JSON credential store (legacy dot-form tolerated) | Implemented + wire-tested; a shared credential drives the owner's pool + control-plane URL, and only the OWN pool auto-re-enrolls on 401 |
+| Credential mesh, runner half (item 5) | `RunnerCredentialVault` (sealing keypair + missing-kinds inventory + 0600 landing map) set by nucleicd at boot; `SyncHostBridge.credentialNeed` → post-hello `credentialNeeded` push (approve scope); `AppStore.receiveCredentialProvision` opens kind-bound boxes and lands them; `nucleic-smoke` answers as the holding device | **E2E-verified over the production relay**: runner asked for claude-oauth + github-token, sealed records landed 0600 under the runner's HOME, GITHUB_TOKEN exported, and a real claude turn authenticated with the landed OAuth credential |
 | Presence→wake hook, both sides (item 3e) | Runner: `cloud/nucleic-runner/src/wake.ts` (+ index.ts route `POST /v1/hook/wake`, env `RUNNER_WAKE_SECRET`); nucleicd heartbeats carry `roomId`, the Worker refreshes `room:<roomId>` → poolId in KV. Edge: `handleRelay` stamps `x-nucleic-room`; `Room.maybeWakeRunner` nudges the hook on client-connect-without-host (30s throttle, fire-and-forget) | Implemented + unit-tested both sides (runner 40 green; edge 66 green; both typecheck + dry-run clean). Deploy gate: `RUNNER_WAKE_SECRET` on both Workers, `RUNNER_WAKE_URL` var on the edge |
 | Image-publish CI (items 3a/3b) | `.github/workflows/sandbox-image.yml` (now multi-arch arm64+amd64, GHCR) and `.github/workflows/runner-image.yml` (static amd64 nucleicd → boot smoke vs the deployed relay → `wrangler containers push` to **Cloudflare's managed registry** `registry.cloudflare.com/<ACCOUNT_ID>/nucleic-runner`, NOT GHCR — Wrangler/Containers can't pull GHCR without extra config) | Authored; runner-image.yml needs the `CLOUDFLARE_API_TOKEN` CI secret and must run once to publish before the (now active) wrangler `containers` block deploys |
 | **First real agent turns on a Linux runner** (was §0.2 item 2) | `nucleic-smoke` (`Sources/nucleic-smoke/`, NucleicProtocol-only executable) plays the iPhone programmatically: pair from the `--print-pairing` code, dial the **deployed production relay**, `startChat`, stream events, answer approvals | Verified end to end on Linux (glibc container): real `claude` turns ran Bash/Write/Read in a fresh worktree of the seeded controlled project and completed (`awaitingInput`); a destructive `rm` surfaced an approval even under Control-project auto mode (RiskClassifier) and the client's allow over the relay resumed the turn. Required fix: `ContainerServiceSettings.serviceEnabled` is hard-false on Linux (tier-0 in-place; the stub `ContainerManager` otherwise killed every dispatch because controlled projects pin the service on) |
@@ -103,22 +109,36 @@
      host socket — an ordinary Mac's room just 404s at the runner Worker. Unit-tested (3
      tests: request shape + throttle, unconfigured no-op, unreachable-hook swallow). *Deploy
      gate: set `RUNNER_WAKE_SECRET` on both Workers + `RUNNER_WAKE_URL` on the edge.*
-4. **Wire Settings → pool — done except mesh-riding the credential.**
-   `RunnerPoolClient` (NucleicCore) mirrors `RelayAccess`: PoP enroll under the
-   `nucleic-runner-enroll-v1:` context (`RunnerEnrollment` in NucleicProtocol, byte-pinned
-   against the Worker next to the relay vectors), Keychain/0600-file credential with the
-   single 401-re-enroll retry, `provision`/`wake`/`stopAll`, debounce-pushed
-   `PATCH /settings` on knob changes, `GET /status` decoded into `RunnerPoolStatus`, and the
-   `GET /v1/pool/pairing` proxy pull. `RunnerSection` (Settings ▸ Antimatter ▸ Runner) now
-   drives it: Provision/Refresh buttons, the per-instance status list, the one-shot pairing
-   code row, and knob changes ride to the pool automatically. **Remaining:** the pool
-   credential should ride the mesh to the owner's other devices like relay memberships do
-   (today only the enrolling Mac holds it; any device can still PoP-enroll itself, which
-   rotates the secret).
-5. **Credential mesh, device side.** The wire types + crypto are done; build the vault, the
-   `credentialNeeded`/`credentialProvision`/`credentialUpdate` handlers (Mac first), the
-   refresh-lease loop (`CredentialRefreshLease.merged` is implemented + tested), and the
-   runner-side landing of records into files/env (§6).
+4. ~~**Wire Settings → pool.**~~ **Done, including the mesh ride.** `RunnerPoolClient`
+   (NucleicCore) mirrors `RelayAccess`: PoP enroll under the `nucleic-runner-enroll-v1:`
+   context (`RunnerEnrollment` in NucleicProtocol, byte-pinned against the Worker next to the
+   relay vectors), Keychain/0600-file credential, `provision`/`wake`/`stopAll`,
+   debounce-pushed `PATCH /settings`, `GET /status` → `RunnerPoolStatus`, and the
+   `GET /v1/pool/pairing` proxy pull; `RunnerSection` drives it all from Settings. The
+   credential **rides the mesh** like relay memberships: `HostMsg.runnerPoolCredential` is
+   pushed post-hello to control-scope peers; receivers merge on `updatedAt` (newest wins —
+   `AppStore.mergeRunnerPoolCredential`), so every trusted Mac manages the SAME pool. A
+   client holding a *shared* credential manages that pool (and its control-plane URL) and
+   only auto-re-enrolls on 401 for its OWN pool — a rotated shared credential says
+   "re-share from the owning Mac" instead of silently creating the wrong pool.
+5. **Credential mesh, device side — the runner half is done and proven end to end.**
+   Landed: `RunnerCredentialVault` (NucleicCore) — the sealing keypair (minted first boot,
+   secret-store-persisted, distinct from the Noise identity), the missing-kinds inventory,
+   and 0600-file landing (`claude-oauth` → `~/.claude/.credentials.json`; `github-token` →
+   `~/.nucleic/github-token` + `GITHUB_TOKEN` env, re-exported at boot). nucleicd sets the
+   vault, which flips `canReceiveSealedCredentials` on; `HostMsg.credentialNeeded` is pushed
+   post-hello to approve-scope peers (`SyncHostBridge.credentialNeed`), and
+   `receiveCredentialProvision` opens each box (kind-bound AAD) and lands it. **E2E-verified
+   on Linux over the production relay**: a fresh-HOME runner asked for both kinds,
+   `nucleic-smoke` (playing the holding device) sealed + provisioned them, they landed 0600,
+   and a real `claude` turn authenticated with the landed OAuth credential — the item-2
+   "copied files" interim is retired. **Remaining (the device half):** the Mac's
+   Keychain-backed capture + vault, manifest mirroring across devices
+   (`credentialManifest`), `credentialUpdate` handling, more kinds (codex/grok/API keys),
+   and the refresh-lease loop (`CredentialRefreshLease.merged` is implemented + tested; the
+   loop isn't). Gotcha for that work: resolve `$HOME` from the environment
+   (`RunnerCredentialVault.processHome`) — on Linux `homeDirectoryForCurrentUser` reads
+   passwd and ignores an overridden `HOME`, landing files where no CLI looks.
 6. **Intelligence executor, device side** (AFM behind `canProvideIntelligence`) + the runner's
    `AgentIntelligenceProvider` and `nucleic.runner.intelligenceMode` plumbing (§5).
 7. **Tier-1 sandboxes in nucleicd** — a `RunnerSandboxProvider` seam calling

@@ -98,6 +98,16 @@ struct Smoke {
             case .ready(let welcome):
                 log("paired: host “\(welcome.host.hostName)” (\(welcome.hostKind ?? "mac")) "
                     + "scope=\(welcome.grantedScope) canCreateProjects=\(welcome.capabilities.canCreateProjects)")
+                // Credential settling (ANTIMATTER_RUNNER §6): a host that ingests sealed
+                // credentials pushes its `credentialNeeded` right after registration. Delay the
+                // dashboard pull so that push is consumed (and answered) BEFORE the dashboard
+                // arrives and triggers `startChat` — the turn then runs on the credentials we
+                // just provisioned, which is exactly what the E2E proves. The events queue
+                // while we sleep; ordering stays deterministic.
+                if welcome.capabilities.canReceiveSealedCredentials {
+                    log("host ingests sealed credentials — pausing for its credentialNeeded")
+                    try? await Task.sleep(for: .seconds(3))
+                }
                 await client.send(.listDashboard)
             case .dashboard(let dashboard):
                 guard !startedChat else { break }
@@ -150,6 +160,13 @@ struct Smoke {
                 }
             case .approvalRequested(let approval):
                 answer(approval, client: client, deny: options.deny, count: &approvalsAnswered)
+            case .credentialNeeded(let need):
+                // The runner lacks credentials (ANTIMATTER_RUNNER §6) — play the holding
+                // device: read the local files, seal each requested kind to the runner's key,
+                // and provision. This is how a real device answers; here it's the E2E harness.
+                await provideCredentials(need, client: client)
+                // Give the landing a beat before the (still-queued) dashboard triggers the chat.
+                try? await Task.sleep(for: .seconds(1))
             case .wireError(let error):
                 log("wire error: \(error.code) — \(error.message)")
             case .failed(let message):
@@ -162,6 +179,41 @@ struct Smoke {
                 break
             }
         }
+    }
+
+    /// Answer a `credentialNeeded`: seal every requested kind we can satisfy from this
+    /// machine's own files to the runner's sealing key (AAD = the kind string, so a box can't
+    /// be replayed as another kind) and send one provision envelope.
+    private static func provideCredentials(_ need: WireCredentialNeed, client: SyncClient) async {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var records: [SealedCredentialRecord] = []
+        for kind in need.kinds {
+            let plaintext: Data?
+            switch kind {
+            case .claudeOAuth:
+                plaintext = try? Data(contentsOf: home.appendingPathComponent(".claude/.credentials.json"))
+            case .githubToken:
+                plaintext = ProcessInfo.processInfo.environment["GITHUB_TOKEN"].map { Data($0.utf8) }
+            default:
+                plaintext = nil
+            }
+            guard let plaintext else {
+                log("credential \(kind.rawValue): not held here — skipping")
+                continue
+            }
+            do {
+                let box = try SealedCredentialBox.seal(
+                    plaintext, to: need.sealingPublicKey,
+                    additionalData: Data(kind.rawValue.utf8))
+                records.append(SealedCredentialRecord(kind: kind, updatedAt: Date(), box: box))
+                log("credential \(kind.rawValue): sealed to the runner's key")
+            } catch {
+                log("credential \(kind.rawValue): seal failed: \(error)")
+            }
+        }
+        guard !records.isEmpty else { return }
+        await client.send(.credentialProvision(SealedCredentialEnvelope(records: records)))
+        log("provisioned \(records.count) credential(s) over the wire")
     }
 
     private static func answer(

@@ -80,6 +80,18 @@ struct Nucleicd {
         // (icon/label) and the transfer picker treats it correctly (ANTIMATTER_RUNNER §3).
         store.meshSelfKind = .cloud
 
+        // The credential-mesh receiving half (ANTIMATTER_RUNNER §6, item 5): a sealing keypair
+        // (minted on first boot, persisted in the secret store) + the landing map. With it set,
+        // the host advertises `canReceiveSealedCredentials`, asks connecting devices for the
+        // kinds it's missing, and lands sealed records as 0600 files the CLIs read directly.
+        let vault = RunnerCredentialVault.loadOrCreate()
+        vault.exportPersistedTokens()  // a github token landed on a prior boot → back into env
+        store.runnerCredentialVault = vault
+        let missing = vault.missingKinds()
+        if !missing.isEmpty {
+            log("credentials missing: \(missing.map(\.rawValue).joined(separator: ", ")) — will ask connecting devices")
+        }
+
         // The same startup choreography as the cockpit's `.task`, minus UI concerns.
         await store.activateConflictArbitration()
         await store.loadProjects()

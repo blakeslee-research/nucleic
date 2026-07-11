@@ -165,6 +165,11 @@ public protocol SyncHostBridge: Sendable {
     /// `HostMsg.credentialNeeded`, or a proactive push after a device-side refresh).
     func receiveCredentialProvision(_ envelope: SealedCredentialEnvelope, from deviceID: String) async
 
+    /// What this host wants from connected devices (`HostMsg.credentialNeeded`, runner §6):
+    /// the missing credential kinds + the X25519 key to seal them to. Pushed post-hello to
+    /// approve-scope peers. Defaulted nil — a Mac host lacks nothing over the mesh.
+    func credentialNeed() async -> WireCredentialNeed?
+
     /// The runner-pool credential this device holds (ANTIMATTER_RUNNER §0.2 item 4), pushed
     /// post-hello to control-scope peers the way relay memberships are — so every trusted mesh
     /// device manages the same pool instead of PoP-enrolling its own (which rotates the secret
@@ -221,6 +226,8 @@ extension SyncHostBridge {
     ) async {}
 
     public func runnerPoolCredential() async -> WireRunnerPoolCredential? { nil }
+
+    public func credentialNeed() async -> WireCredentialNeed? { nil }
 
     public func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
         throw WireError(code: .unsupported, message: "This host can't create projects.")
