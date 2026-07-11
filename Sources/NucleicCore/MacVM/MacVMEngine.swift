@@ -56,6 +56,10 @@ public actor MacVMEngine {
         /// `mac_vm_control`/`linux_vm_control` `suspend`. Reuse (``ensureRunning``) transparently thaws
         /// it, so a suspended VM is invisible to the exec/computer-use paths.
         var paused: Bool = false
+        /// True only while a thaw is in flight — set as ``MacVMEngine/resume(name:)`` begins and cleared
+        /// when it returns. `resume` awaits the VZ call (a suspension point on the engine actor), so a
+        /// concurrent ``runningVMs()`` snapshot can observe this window and render "Resuming…".
+        var resuming: Bool = false
     }
 
     /// On-disk root for engine artifacts: the cached restore image, the agent-account credential, the
@@ -572,7 +576,11 @@ public actor MacVMEngine {
     public func resume(name: String) async -> Bool {
         #if arch(arm64)
         guard let entry = live[name] else { return false }
+        // Mark the thaw in flight so a snapshot taken during the (awaited) VZ resume shows "Resuming…"
+        // rather than the frozen guest's stale meters. Cleared unconditionally once the call returns.
+        live[name]?.resuming = true
         let ok = await entry.instance.resume()
+        live[name]?.resuming = false
         if ok {
             live[name]?.paused = false
             pauseFrames[name] = nil  // guest is live again; drop the frozen still
@@ -625,7 +633,9 @@ public actor MacVMEngine {
     /// each guest's OS so the Control panel's Virtual Machines section can label it macOS vs. Linux.
     public func runningVMs() async -> [MacVMEntry] {
         live.map { name, vm in
-            MacVMEntry(name: name, ipAddress: vm.ipAddress, os: vm.os, paused: vm.paused)
+            MacVMEntry(
+                name: name, ipAddress: vm.ipAddress, os: vm.os,
+                paused: vm.paused, resuming: vm.resuming)
         }
     }
 

@@ -4695,13 +4695,23 @@ public final class AppStore: ConflictArbiter {
             macVMUsageProbes = macVMUsageProbes.filter { liveNames.contains($0) }
             for entry in running {
                 let mapped = sessionByVMName[entry.name]
+                // Suspend/resume take priority over the boot check: a paused (or thawing) guest has an
+                // IP but isn't a live, meter-worthy VM. A running guest is one that's up and reachable.
+                let status: ControlVMStatus
+                if entry.resuming { status = .resuming }
+                else if entry.paused { status = .suspended }
+                else if entry.ipAddress == nil { status = .booting }
+                else { status = .running }
                 vms.append(ControlVMEntry(
                     sessionID: mapped?.id, name: entry.name,
                     title: mapped?.title ?? (entry.os == .linux ? "Linux VM" : "macOS VM"),
                     os: entry.os,
-                    booting: entry.ipAddress == nil,
-                    usage: macVMUsageSamples[entry.name]))
-                refreshMacVMUsageInBackground(name: entry.name)
+                    status: status,
+                    // A suspended/resuming guest's CPU is frozen, so its last sample is stale — drop it
+                    // so the row shows the paused-state indicator instead of a misleading live meter.
+                    usage: status == .running ? macVMUsageSamples[entry.name] : nil))
+                // No point probing a frozen guest (its SSH won't answer); only refresh live ones.
+                if status == .running { refreshMacVMUsageInBackground(name: entry.name) }
             }
             vms.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
             // The transient base-image VM booted to inject user apps (Settings → Import) is
@@ -4711,7 +4721,8 @@ public final class AppStore: ConflictArbiter {
             if let m = await macVMManager.baseMaintenanceVM() {
                 vms.append(ControlVMEntry(
                     sessionID: nil, name: m.name, title: "Base image", os: m.os,
-                    booting: m.booting, usage: nil, detail: m.activity, stoppable: false))
+                    status: m.booting ? .booting : .running,
+                    usage: nil, detail: m.activity, stoppable: false))
             }
         }
 

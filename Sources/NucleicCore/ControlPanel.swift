@@ -287,6 +287,22 @@ public struct ControlContainerInfo: Sendable, Equatable {
 /// can map it back to a live session — the id the "Observe" button needs to open that chat's live VM
 /// monitor. VMs are a Control-adjacent resource (one per session, host-side), so the cross-session
 /// Control panel surfaces their status and load alongside the shared container.
+/// The coarse lifecycle of a guest VM as the Control panel's resource monitor renders it. `booting`
+/// and `running` are the two live states the status dot already distinguished; `suspended` (frozen in
+/// RAM, CPU stopped) and `resuming` (thawing back) are the paused-lifecycle states the monitor now
+/// surfaces so a frozen guest doesn't masquerade as a live one behind stale CPU/RAM meters.
+public enum ControlVMStatus: Sendable, Equatable {
+    /// Up but not yet reachable (no NAT IP) — the amber "still coming up" dot.
+    case booting
+    /// Live and reachable — green dot, live CPU/RAM meters.
+    case running
+    /// Frozen in RAM via a `suspend` (idle timer or `mac_vm_control`/`linux_vm_control`). CPU is
+    /// stopped, so the meters are replaced by a "Suspended" indicator; the RAM is still held.
+    case suspended
+    /// Thawing back from a suspend right now (resume in flight) — shown as "Resuming…".
+    case resuming
+}
+
 public struct ControlVMEntry: Identifiable, Sendable, Equatable {
     /// The session this VM belongs to, when it maps to a live controller — drives "Observe". `nil`
     /// for a running VM whose session isn't loaded (still listed, just not observable from here).
@@ -297,8 +313,10 @@ public struct ControlVMEntry: Identifiable, Sendable, Equatable {
     public let title: String
     /// Which guest OS this VM boots — rendered as the row's "macOS"/"Linux" subtext.
     public let os: GuestOS
-    /// The guest is up but hasn't got a NAT IP yet (still booting) — vs. running and SSH-reachable.
-    public let booting: Bool
+    /// Where this guest sits in its lifecycle — booting, running, suspended (frozen in RAM), or
+    /// resuming (thawing back). Drives the row's status dot, subtext, and whether the live meters or a
+    /// paused-state indicator is shown.
+    public let status: ControlVMStatus
     /// Live CPU/RAM of the running guest, best-effort. `nil` until the first probe lands (or when a
     /// probe fails), so the meters appear once there's a real reading rather than showing zeros.
     public let usage: MacVMResourceSample?
@@ -322,14 +340,14 @@ public struct ControlVMEntry: Identifiable, Sendable, Equatable {
     }
 
     public init(
-        sessionID: SessionID?, name: String, title: String, os: GuestOS, booting: Bool,
+        sessionID: SessionID?, name: String, title: String, os: GuestOS, status: ControlVMStatus,
         usage: MacVMResourceSample?, detail: String? = nil, stoppable: Bool = true
     ) {
         self.sessionID = sessionID
         self.name = name
         self.title = title
         self.os = os
-        self.booting = booting
+        self.status = status
         self.usage = usage
         self.detail = detail
         self.stoppable = stoppable
