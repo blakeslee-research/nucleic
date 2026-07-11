@@ -38,7 +38,7 @@
 	"containers": [
 	// 	{
 			"class_name": "RunnerContainer",
- 			"image": "ghcr.io/abkslm/nucleic-runner:v1",
+ 			"image": "ghcr.io/abkslm/nucleic-runner:latest",
 	 		"max_instances": 16,
 	 		"instance_type": "standard"
 	 	}
