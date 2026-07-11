@@ -179,10 +179,16 @@
    .generateText`; iOS `PhoneIntelligenceExecutor` on FoundationModels), the wire additions
    (`WireIntelligenceRequest.priority`, `WireClientCapabilities.intelligenceProfile`), and
    nucleicd's `NUCLEIC_RUNNER_INTELLIGENCE_MODE` / `nucleic.runner.intelligenceMode` selection
-   (default `mesh`). **Remaining:** a Settings picker for the mode (today: defaults key + env),
-   plumbing the knob through the pool control plane to container env, and an E2E smoke on a
-   live runner (unit + integration suites are green; `nucleic-smoke` doesn't yet advertise
-   `canProvideIntelligence`).
+   (default `mesh`). The tail is done too: Settings ▸ Antimatter ▸ Runner has the mode picker
+   (rides the debounced `PATCH /settings` push), the pool control plane carries
+   `intelligenceMode` in `PoolSettings` (server-clamped to the three modes; older stored
+   records read the default) and injects `NUCLEIC_RUNNER_INTELLIGENCE_MODE` into every
+   container boot (host + sandboxes), and `nucleic-smoke` plays an intelligence worker
+   (`canProvideIntelligence`, desktop profile, canned answers; `--expect-intelligence` PASSes
+   on the round trip). **E2E-verified over the production relay**: a Linux nucleicd in mesh
+   mode delegated the chat-naming job (interactive tier → the desktop-class worker), the smoke
+   answered a canned title, and the session came back renamed with it — with the agent turn
+   itself dying (no `claude` in the container), proving naming never blocks on a dead turn.
 7. **Tier-1 sandboxes in nucleicd** — a `RunnerSandboxProvider` seam calling
    `/v1/pool/sandbox/acquire`/`release` (pool side is done + tested; `at_capacity` must fall
    back to tier-0 in-place, never fail a dispatch).
@@ -352,7 +358,11 @@ would choke on the unknown `ClientMsg` tag), and only clients advertising
 template coverage), `MeshIntelligenceQueueTests` (scheduling contracts),
 `DelegatedIntelligenceTests` (encoding/parsing/guardrails/executor), and
 `SyncHostTests.intelligenceWorkerRegistersAndRoundTripsAJob` (hello → registration → push →
-result, end to end over the real Noise/CBOR pipe).
+result, end to end over the real Noise/CBOR pipe). Live E2E: boot nucleicd with
+`NUCLEIC_RUNNER_INTELLIGENCE_MODE=mesh` + a seeded project and run
+`nucleic-smoke '<pairing>' --expect-intelligence` — it advertises the worker capability,
+serves the delegated `sessionName` job with a canned title, and PASSes when the
+`sessionUpdated` comes back carrying it (verified over the production relay on Linux).
 
 ## 6. The credential mesh
 
