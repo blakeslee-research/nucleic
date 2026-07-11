@@ -259,12 +259,16 @@ public enum TranscriptProjection {
     }
 
     /// The tools whose calls the backend also narrates as a pretty inline note (a
-    /// `NoteEvent.narratesTool` line — e.g. `mac_vm_control` → "Shutting down the macOS VM…"). Their
-    /// generic tool card just repeats the call, so `dropNarratedToolCards` removes it in favor of the
-    /// friendly line. Names are fully qualified, matching the `ToolCall.name` the MCP tools carry.
+    /// `NoteEvent.narratesTool` line — e.g. `mac_vm_control` → "Shutting down the macOS VM…", or
+    /// `linux_container` → "Creating the Linux container…"). Their generic tool card just repeats the
+    /// call, so `dropNarratedToolCards` removes it in favor of the friendly line. The `linux_container`
+    /// tool carries multiple ops under one name, but only its lifecycle ops (create/stop/remove) emit a
+    /// narration note — an `exec` card, which shows the command and its output, has no note and so is
+    /// never dropped. Names are fully qualified, matching the `ToolCall.name` the MCP tools carry.
     private static let narratedToolNames: Set<String> = [
         MCPApprovalServer.qualifiedMacVMControlToolName,
         MCPApprovalServer.qualifiedLinuxVMControlToolName,
+        MCPApprovalServer.qualifiedLinuxContainerToolName,
     ]
 
     /// Drop the generic tool card for a VM-control call the backend also narrated as a pretty inline
