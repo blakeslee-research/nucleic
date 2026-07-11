@@ -113,7 +113,21 @@ extension ContainerEngine {
     /// the toolchain + Claude Code live in the published image, so users need no build tools.
     private func ensureCachedRootfs(imageRef: String) async throws -> URL {
         let cacheURL = rootfsCacheURL(for: imageRef)
-        if FileManager.default.fileExists(atPath: cacheURL.path) { return cacheURL }
+        if FileManager.default.fileExists(atPath: cacheURL.path) {
+            // Auto-update on request: with the setting on, a freshly-requested sandbox picks up a
+            // newer image rather than reusing the cached one. Compare the recorded manifest digest
+            // against the registry's current digest (a cheap HEAD, no layer download); on a mismatch
+            // discard the stale cache and fall through to re-pull the current image. Any check
+            // failure (offline, auth, no recorded digest) leaves the cache in place — a sandbox that
+            // could otherwise start must never be blocked on an update check.
+            if ContainerServiceSettings.autoCheckImageUpdates,
+                await cachedRootfsIsStale(imageRef: imageRef)
+            {
+                await discardCachedRootfs(imageRef: imageRef)
+            } else {
+                return cacheURL
+            }
+        }
         try FileManager.default.createDirectory(at: rootfsDir, withIntermediateDirectories: true)
 
         // The dominant first-run download — surface it to the Control panel + chat for the whole
@@ -227,11 +241,31 @@ extension ContainerEngine {
     /// layers, but the superseded blobs would linger on disk; evicting reclaims that space and makes
     /// "fresh pull" unambiguous. Mirrors the old `removeDefaultImage` used by "Force re-creation".
     public func removeDefaultRootfs() async {
-        try? FileManager.default.removeItem(at: rootfsCacheURL(for: ProjectSandbox.defaultImage))
-        try? FileManager.default.removeItem(at: rootfsDigestURL(for: ProjectSandbox.defaultImage))
+        await discardCachedRootfs(imageRef: ProjectSandbox.defaultImage)
+    }
+
+    /// Delete the cached ext4 rootfs and its digest sidecar for `imageRef`, and evict the image from
+    /// the content-addressed store (with a blob GC), so the next `ensureCachedRootfs` re-resolves and
+    /// re-pulls the current digest from the registry rather than serving locally-cached blobs. Shared
+    /// by ``removeDefaultRootfs`` (Force re-creation) and the auto-update-on-request path.
+    private func discardCachedRootfs(imageRef: String) async {
+        try? FileManager.default.removeItem(at: rootfsCacheURL(for: imageRef))
+        try? FileManager.default.removeItem(at: rootfsDigestURL(for: imageRef))
         if let store = try? sharedImageStore() {
-            try? await store.delete(reference: ProjectSandbox.defaultImage, performCleanup: true)
+            try? await store.delete(reference: imageRef, performCleanup: true)
         }
+    }
+
+    /// Whether the cached rootfs for `imageRef` is superseded by a newer image on the registry, used
+    /// to gate the auto-update-on-request re-pull. Compares the digest recorded at unpack time against
+    /// a fresh registry HEAD. Returns `false` (keep the cache) when there's no recorded digest to
+    /// compare against or the registry can't be reached — availability beats freshness, so an
+    /// unreachable registry or an untracked cache never blocks a sandbox that could otherwise start.
+    private func cachedRootfsIsStale(imageRef: String) async -> Bool {
+        guard let localDigest = recordedRootfsDigest(for: imageRef),
+            let remoteDigest = try? await remoteImageDigest(for: imageRef)
+        else { return false }
+        return remoteDigest != localDigest
     }
 
     /// Remove cached rootfs files for superseded versions of the default image — the leftovers after

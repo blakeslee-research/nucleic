@@ -563,11 +563,15 @@ public enum ContainerServiceSettings {
         defaults.bool(forKey: commandTracingEnabledKey)
     }
 
-    /// Whether the app periodically checks the registry for a newer sandbox **base image** than the
-    /// one it has unpacked (a cheap manifest-digest HEAD, `ContainerEngine.checkDefaultImageUpdate`),
-    /// so a refreshed image re-pushed to the pinned tag can be surfaced — and applied via Force
-    /// re-creation — without waiting for an app release. **Default on**; unset reads as `true`. The
-    /// check only resolves a digest (no download) and only runs while the container service is on.
+    /// Whether the app keeps the sandbox **base image** up to date automatically. Two effects, both
+    /// gated on this and the container service being on: (1) a periodic registry check (a cheap
+    /// manifest-digest HEAD, `ContainerEngine.checkDefaultImageUpdate`) that surfaces a newer image in
+    /// Maintenance, and (2) auto-update on request — when a sandbox is next started and the registry
+    /// serves a newer digest than the cached rootfs, `ContainerEngine.ensureCachedRootfs` discards the
+    /// stale cache and pulls the new image instead of reusing the current one. Together they let a
+    /// refreshed image re-pushed to the pinned tag reach running sandboxes without an app release.
+    /// **Default on**; unset reads as `true`. An already-running container keeps its image until it's
+    /// re-created; a check/pull failure (offline, auth) leaves the cache in place.
     public static let autoCheckImageUpdatesKey = "nucleic.container.autoCheckImageUpdates"
 
     public static var autoCheckImageUpdates: Bool {

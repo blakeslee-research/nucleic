@@ -1906,12 +1906,14 @@ private struct ControlSettingsTab: View {
                 Toggle("Trace shell commands", isOn: $commandTracing)
                     .disabled(!containerServiceEnabled)
 
-                Toggle("Automatically check for image updates", isOn: $autoCheckImageUpdates)
+                Toggle("Automatically update the sandbox image", isOn: $autoCheckImageUpdates)
                     .disabled(!containerServiceEnabled)
                     .onChange(of: autoCheckImageUpdates) { store.startImageUpdateChecksIfNeeded() }
                     .help("Periodically check the registry for a newer sandbox base image (a small "
-                        + "digest check, no download) and surface it in Maintenance so you can apply "
-                        + "it without waiting for an app update.")
+                        + "digest check, no download) and surface it in Maintenance. When on, the next "
+                        + "sandbox that starts also pulls a newer image automatically instead of "
+                        + "reusing the cached one — no waiting for an app update. A container already "
+                        + "running keeps its current image until it's re-created.")
             }
 
             Section("Maintenance") {
@@ -2003,7 +2005,10 @@ private struct ControlSettingsTab: View {
     private static func imageStatusLine(_ status: ImageUpdateStatus) -> String {
         switch status {
         case .updateAvailable:
-            return "Base image: a newer version is available — apply it with Force re-creation.\n\n"
+            return ContainerServiceSettings.autoCheckImageUpdates
+                ? "Base image: a newer version is available — the next sandbox to start picks it up "
+                    + "automatically, or apply it now with Update now / Force re-creation.\n\n"
+                : "Base image: a newer version is available — apply it with Update now / Force re-creation.\n\n"
         case .upToDate:
             return "Base image: up to date.\n\n"
         case .notInstalled:
