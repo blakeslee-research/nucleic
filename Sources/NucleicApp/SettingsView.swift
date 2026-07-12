@@ -2511,8 +2511,17 @@ private struct RemoteSettingsTab: View {
 
             // Left outside the `carbonEnabled` gate on purpose — this is the escape hatch for
             // when the mesh is stuck or Carbon won't come back up on its own, so it needs to
-            // work whether or not the toggle above currently reads "on".
+            // work whether or not the toggle above currently reads "on". The viewer sits with
+            // it for the same reason: diagnosing a stuck mesh is exactly when you need it.
             Section {
+                Button {
+                    CarbonMeshViewerWindowController.shared.open(store: store)
+                } label: {
+                    Label("Open Carbon Mesh Viewer", systemImage: "waveform.path.ecg")
+                }
+                Text("Live mesh state, host health, and an event log of dispatch, rebalance, "
+                    + "and transfer decisions — for observing Carbon and diagnosing issues.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button(role: .destructive) {
                     confirmReset = true
                 } label: {

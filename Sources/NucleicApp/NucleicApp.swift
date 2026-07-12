@@ -272,6 +272,15 @@ struct NucleicApp: App {
                 }
                 .keyboardShortcut("t", modifiers: .command)
             }
+            // The Carbon mesh diagnostics window (docs/CARBON_QUEUE.md): live mesh state,
+            // health, and the structural event log. Lives in the Window menu — it's an
+            // auxiliary observability surface, not a document.
+            CommandGroup(before: .windowList) {
+                Button("Carbon Mesh Viewer") {
+                    CarbonMeshViewerWindowController.shared.open(store: store)
+                }
+                .keyboardShortcut("m", modifiers: [.command, .option])
+            }
         }
         Settings {
             SettingsView().environment(store).environmentObject(updater)

@@ -1062,6 +1062,11 @@ public final class AppStore: ConflictArbiter {
     private var lastGossipedRoster: MeshRosterPush?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
     public private(set) var meshPeers: [PeerClient.PeerPresence] = []
+    /// The Carbon mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
+    /// of structural mesh events (peer churn, presence folds, dispatch/rebalance decisions,
+    /// transfer phases) the Carbon Mesh Viewer window renders live. Fed by `meshDiag` at the
+    /// mesh choke points; every record also lands on the "mesh" unified-logging category.
+    public let meshDiagnostics = MeshDiagnosticsLog()
 
     /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
     /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
@@ -7677,6 +7682,8 @@ public final class AppStore: ConflictArbiter {
                 syncActiveTransports = Set(transports).subtracting(failed.keys)
                 syncTransportHealth = health
                 syncRunning = true
+                meshDiag(.peer, "mesh service started",
+                    detail: syncActiveTransports.map(\.label).sorted().joined(separator: ", "))
                 await refreshPairedDevices()
                 await startPeerClient(identity: identity, store: store, host: host)
             } catch {
@@ -8010,6 +8017,7 @@ public final class AppStore: ConflictArbiter {
         relayAccess = nil
         syncActiveTransports = []
         syncTransportHealth = [:]
+        if syncRunning { meshDiag(.peer, "mesh service stopped") }
         syncRunning = false
         pairingQR = nil
         if hadTailnet {
@@ -8127,6 +8135,7 @@ public final class AppStore: ConflictArbiter {
         peerPresenceTask = Task { [weak self] in
             for await peers in presenceStream {
                 guard let self, !Task.isCancelled else { break }
+                self.recordMeshPeerChanges(from: self.meshPeers, to: peers)
                 self.meshPeers = peers
                 await self.reconcileTranscriptSync()
             }
@@ -8742,6 +8751,7 @@ extension AppStore: SyncHostBridge {
         isRecoveringTransfers = true
         defer { isRecoveringTransfers = false }
         guard let locks = try? await database.allActiveTransfers(), !locks.isEmpty else { return }
+        meshDiag(.transfer, "recovering \(locks.count) interrupted transfer(s)")
         var hadOrphanedInboundStaging = false
         for lock in locks {
             switch (lock.direction, lock.state) {
@@ -8846,6 +8856,7 @@ extension AppStore: SyncHostBridge {
         let summary = SessionSummary(session, pendingApprovalCount: 0)
         upsertSummary(summary)
         broadcast(.sessionUpdated(wireSummary(for: session)))
+        meshDiag(.transfer, "transfer in: \"\(session.title)\" activated here")
         // Fleet activity feed: the session arrived here from its source Mac.
         recordFeedEvent(
             .transferredIn, session: session,
@@ -8854,15 +8865,20 @@ extension AppStore: SyncHostBridge {
     }
 
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
-        await transferImporter().receiveOffer(offer, from: deviceID)
+        meshDiag(.transfer, "transfer in: offer from \(meshHostLabel(deviceID))",
+            detail: "id \(offer.transferID.prefix(8))")
+        return await transferImporter().receiveOffer(offer, from: deviceID)
     }
     public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
         await transferImporter().receiveChunk(chunk)
     }
     public func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
-        await transferImporter().receiveCommit(transferID)
+        meshDiag(.transfer, "transfer in: commit received", detail: "id \(transferID.prefix(8))")
+        return await transferImporter().receiveCommit(transferID)
     }
     public func receiveTransferCancel(_ transferID: String) async {
+        meshDiag(.transfer, level: .warning, "transfer in: cancelled by source",
+            detail: "id \(transferID.prefix(8))")
         await transferImporter().receiveCancel(transferID)
     }
 
@@ -8968,6 +8984,8 @@ extension AppStore: SyncHostBridge {
             throw SessionTransferError.rejected(.internalError, message: "Couldn't package the session: \(error)")
         }
 
+        meshDiag(.transfer,
+            "transfer out: \"\(session.title)\" → \(meshHostLabel(peerDeviceID))")
         let coordinator = SessionTransferCoordinator(
             session: session, project: project, worktree: worktree,
             destinationDeviceID: peerDeviceID, package: package, channel: channel,
@@ -8978,13 +8996,20 @@ extension AppStore: SyncHostBridge {
             // Past the tombstone: the session is durably moved. Shut the (already-detached) source
             // controller down for good, regardless of the missing ack — the destination will
             // activate on the redelivered commit. The DB tombstone + transfer lock survive.
+            meshDiag(.transfer, level: .warning,
+                "transfer out: \"\(session.title)\" committed but unconfirmed — recovery finishes it")
             await close()
             await finalizeMovedTeardown(id, controller: controller)
             throw SessionTransferError.committedButUnconfirmed
         } catch {
+            meshDiag(.transfer, level: .error,
+                "transfer out: \"\(session.title)\" failed pre-tombstone — session stays",
+                detail: "\(error)")
             await close(); restore()  // pre-tombstone failure — the session lives here again
             throw error
         }
+        meshDiag(.transfer,
+            "transfer out: \"\(session.title)\" committed to \(meshHostLabel(peerDeviceID))")
         await close()
         await finalizeMovedTeardown(id, controller: controller)
     }
@@ -9602,8 +9627,14 @@ extension AppStore: SyncHostBridge {
             deliverMeshMessages([cast])
             updateRunnerPresence([cast])
             updateComposerTyping([cast])
+            // Diagnostics: typing casts are throttled-per-keystroke and would flood the log;
+            // the viewer shows live typing through `composerTypingBySession` instead.
+            if channel != MeshCastChannel.composerTyping {
+                meshDiag(.cast, "cast → \(channel) #\(cast.castSeq)")
+            }
         } catch {
             castLog.error("cast publish failed on \(channel, privacy: .public): \(error)")
+            meshDiag(.cast, level: .error, "cast publish failed on \(channel)", detail: "\(error)")
         }
     }
 
@@ -9774,8 +9805,18 @@ extension AppStore: SyncHostBridge {
         var changed = false
         for cast in casts where cast.channel == MeshCastChannel.runnerPresence {
             guard let key = cast.key, let presence = RunnerPresence.decode(cast) else { continue }
+            let previous = runnerPresenceByHost[key]
             runnerPresenceByHost[key] = presence
             changed = true
+            // Diagnostics: a re-fold of an identical card (catch-up replay) isn't a change.
+            if previous != presence {
+                let cap = presence.maxConcurrent.map(String.init) ?? "∞"
+                meshDiag(.presence,
+                    "presence: \(meshHostLabel(key)) \(presence.activeSessionCount)/\(cap) active",
+                    detail: "dispatch \(presence.acceptsMeshDispatch ? "on" : "off")"
+                        + " · \(presence.projects.count) project(s)"
+                        + (presence.canCreateProjects ? " · can clone" : ""))
+            }
         }
         // A runner's presence just changed (came online / freed capacity / added a project) — a
         // chance to place a parked dispatch. Fire-and-forget + single-flight.
@@ -10008,8 +10049,11 @@ extension AppStore: SyncHostBridge {
         let descriptors = await projectDescriptors()
         guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
             lastError = "Carbon dispatch: couldn't identify this project's repository."
+            meshDiag(.dispatch, level: .error,
+                "dispatch failed: repository unidentifiable", detail: project.name)
             return nil  // permanent — never queued
         }
+        meshDiag(.dispatch, "Carbon dispatch: new chat in \(project.name)")
         if let landed = await attemptMeshDispatch(
             project: project, descriptor: descriptor, message: message,
             model: model, effort: effort, auto: auto, reveal: true) {
@@ -10019,6 +10063,8 @@ extension AppStore: SyncHostBridge {
         await enqueueMeshDispatch(
             project: project, message: message, model: model, effort: effort, auto: auto)
         lastError = "No Carbon host is free right now — the chat is queued and starts when one comes online."
+        meshDiag(.dispatch, level: .warning,
+            "no Carbon host free — chat parked durably", detail: project.name)
         return nil
     }
 
@@ -10040,9 +10086,13 @@ extension AppStore: SyncHostBridge {
         reconcilingDispatches = true
         defer { reconcilingDispatches = false }
         let queued = (try? await store.queuedMeshDispatches()) ?? []
+        if !queued.isEmpty {
+            meshDiag(.dispatch, "retrying \(queued.count) parked dispatch(es)")
+        }
         for record in queued {
             guard let project = projectsByID[record.projectID], !project.isArchived else {
                 try? await store.removeMeshDispatch(id: record.id)  // project gone — drop it
+                meshDiag(.dispatch, level: .warning, "parked dispatch dropped — project gone")
                 continue
             }
             let descriptors = await projectDescriptors()
@@ -10054,6 +10104,7 @@ extension AppStore: SyncHostBridge {
                 project: project, descriptor: descriptor, message: record.message,
                 model: record.model, effort: record.effort, auto: record.auto, reveal: false) != nil {
                 try? await store.removeMeshDispatch(id: record.id)
+                meshDiag(.dispatch, "parked dispatch placed", detail: project.name)
             }
         }
         await refreshQueuedDispatchCount()
@@ -10092,8 +10143,14 @@ extension AppStore: SyncHostBridge {
                 candidates: candidates, project: descriptor,
                 backend: nil, excluding: excluded, cloneURL: cloneURL).first
             else {
+                meshDiag(.dispatch, level: .warning,
+                    "dispatch unplaced: no eligible host",
+                    detail: "\(candidates.count) candidate(s) known"
+                        + (excluded.isEmpty ? "" : ", \(excluded.count) declined"))
                 return nil  // exhausted — the caller queues it (or reports failure)
             }
+            meshDiag(.dispatch,
+                "dispatch → \(meshHostLabel(pick.hostID))\(pick.mustClone ? " (clone-first)" : "")")
             // A cloner pick: seed the repo onto the runner first, then dispatch into it. A clone
             // failure/timeout cools the candidate down and falls through to the next.
             let targetProjectID: ProjectID
@@ -10105,6 +10162,8 @@ extension AppStore: SyncHostBridge {
                         branch: project.defaultBranch.value, timeout: .seconds(180)) {
                 targetProjectID = cloned
             } else {
+                meshDiag(.dispatch, level: .warning,
+                    "clone on \(meshHostLabel(pick.hostID)) failed — trying next candidate")
                 excluded.insert(pick.hostID)
                 continue
             }
@@ -10125,11 +10184,19 @@ extension AppStore: SyncHostBridge {
                     _ = await peerClient.sendCommand(.listSessions, to: pick.hostID)
                     _ = await peerClient.sendCommand(.listDashboard, to: pick.hostID)
                 }
+                meshDiag(.dispatch, "chat started on \(meshHostLabel(pick.hostID))",
+                    detail: "session \(sessionID.short)")
                 if reveal { openSessionID = sessionID }
                 return (pick.hostID, sessionID)
             }
             if let failure = outcome?.error {
                 lastError = "\(meshPeers.first { $0.deviceID == pick.hostID }?.label ?? "Mesh host"): \(failure)"
+                meshDiag(.dispatch, level: .warning,
+                    "\(meshHostLabel(pick.hostID)) declined dispatch — trying next candidate",
+                    detail: failure)
+            } else {
+                meshDiag(.dispatch, level: .warning,
+                    "no ack from \(meshHostLabel(pick.hostID)) — trying next candidate")
             }
             excluded.insert(pick.hostID)
         }
@@ -10206,19 +10273,87 @@ extension AppStore: SyncHostBridge {
         }
         guard let pick = MeshDispatchScorer.rebalanceTarget(
             current: local, candidates: candidates, project: descriptor)
-        else { return }
+        else {
+            meshDiag(.rebalance, "\"\(session.title)\" stays here (no better host)",
+                detail: "local load "
+                    + String(format: "%.2f", MeshDispatchScorer.loadRatio(local))
+                    + " · \(candidates.count) candidate(s)")
+            return
+        }
 
+        meshDiag(.rebalance, "rebalancing \"\(session.title)\" → \(meshHostLabel(pick.hostID))")
         carbonRebalanceLastAttempt[id] = now()
         carbonRebalancingSessions.insert(id)
         defer { carbonRebalancingSessions.remove(id) }
         do {
             try await moveSession(id, to: pick.hostID)
+            meshDiag(.rebalance, "\"\(session.title)\" moved to \(meshHostLabel(pick.hostID))")
         } catch SessionTransferError.committedButUnconfirmed {
             // Durably moved; only the ack is missing — recovery finishes it. Not a failure.
+            meshDiag(.rebalance,
+                "\"\(session.title)\" moved to \(meshHostLabel(pick.hostID)) (ack pending)")
         } catch {
             // A background rebalance never alarms the user — the session simply stays here and
             // the cooldown keeps it from thrashing against a host that just rejected it.
+            meshDiag(.rebalance, level: .warning,
+                "rebalance of \"\(session.title)\" failed — staying here", detail: "\(error)")
         }
+    }
+
+    // MARK: Carbon mesh diagnostics (MeshDiagnostics.swift)
+
+    /// Record one structural event on the mesh-diagnostics log (and the "mesh" unified-logging
+    /// category). Structural metadata only — never prompt/draft/message content.
+    func meshDiag(
+        _ category: MeshDiagnosticsEvent.Category, level: MeshDiagnosticsEvent.Level = .info,
+        _ message: String, detail: String? = nil
+    ) {
+        meshDiagnostics.record(category, level: level, message, detail: detail, at: now())
+    }
+
+    /// A friendly display label for a mesh host id, for diagnostics rows/log lines: this host's
+    /// own name, a paired peer's label, the presence card's host name, or a short id prefix.
+    public func meshHostLabel(_ hostID: String) -> String {
+        if hostID == castOriginID { return syncHostName }
+        if let peer = meshPeers.first(where: { $0.deviceID == hostID }), !peer.label.isEmpty {
+            return peer.label
+        }
+        if let name = runnerPresenceByHost[hostID]?.hostName, !name.isEmpty { return name }
+        return String(hostID.prefix(8))
+    }
+
+    /// The chats parked in the durable mesh-dispatch queue, for the viewer's queue section.
+    /// (The message body stays out of the UI — the viewer shows project/date/model only.)
+    public func queuedMeshDispatchRecords() async -> [MeshDispatchRecord] {
+        guard let store = meshDispatchStore else { return [] }
+        return (try? await store.queuedMeshDispatches()) ?? []
+    }
+
+    /// Every in-flight transfer lock (both directions), for the viewer's transfers section.
+    public func activeTransferDiagnostics() async -> [SessionTransferLock] {
+        (try? await database.allActiveTransfers()) ?? []
+    }
+
+    /// Every Carbon-managed session on this host plus its rebalance bookkeeping, for the
+    /// viewer's Carbon sessions section.
+    public func carbonSessionDiagnostics() async -> [CarbonSessionDiagnostic] {
+        var out: [CarbonSessionDiagnostic] = []
+        for (id, controller) in controllers {
+            let session = await controller.snapshot.session
+            guard let origin = session.carbonOriginDeviceID, !session.archived else { continue }
+            let last = carbonRebalanceLastAttempt[id]
+            let remaining = last.map {
+                max(0, Self.carbonRebalanceCooldown - now().timeIntervalSince($0))
+            } ?? 0
+            out.append(CarbonSessionDiagnostic(
+                sessionID: id, title: session.title,
+                projectName: projectsByID[session.projectID]?.name ?? "",
+                originDeviceID: origin, status: session.status,
+                isRebalancing: carbonRebalancingSessions.contains(id)
+                    || transferringSessions.contains(id),
+                lastRebalanceAttempt: last, cooldownRemaining: remaining))
+        }
+        return out.sorted { $0.title < $1.title }
     }
 
     // MARK: Mesh messaging (the "messages" channel)
@@ -10460,6 +10595,7 @@ extension AppStore: SyncHostBridge {
                     deliverMeshMessages(fresh)
                     updateRunnerPresence(fresh)
                     updateComposerTyping(fresh)
+                    recordCastIngest(fresh, from: deviceID, catchUp: false)
                 }
             case .catchUp(let batch):
                 if batch.reset {
@@ -10474,6 +10610,7 @@ extension AppStore: SyncHostBridge {
                         deliverMeshMessages(batch.casts)
                         updateRunnerPresence(batch.casts)
                         updateComposerTyping(batch.casts)
+                        recordCastIngest(batch.casts, from: deviceID, catchUp: true)
                     }
                 } else {
                     let fresh = try await castStore.ingestCasts(batch.casts)
@@ -10483,12 +10620,53 @@ extension AppStore: SyncHostBridge {
                         deliverMeshMessages(fresh)
                         updateRunnerPresence(fresh)
                         updateComposerTyping(fresh)
+                        recordCastIngest(fresh, from: deviceID, catchUp: true)
                     }
                 }
             }
         } catch {
             castLog.error("peer cast ingest failed: \(error)")
+            meshDiag(.cast, level: .error,
+                "peer cast ingest failed from \(meshHostLabel(deviceID))", detail: "\(error)")
         }
+    }
+
+    /// Diagnostics: the peer-presence deltas worth a log row — connects (with the transport the
+    /// dial landed on), disconnects (with the dialer's last error, when it kept one), and a live
+    /// connection re-forming over a different transport (Wi-Fi ⇄ tailnet ⇄ relay).
+    private func recordMeshPeerChanges(
+        from old: [PeerClient.PeerPresence], to new: [PeerClient.PeerPresence]
+    ) {
+        let oldByID = Dictionary(old.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
+        for peer in new {
+            let label = peer.label.isEmpty ? String(peer.deviceID.prefix(8)) : peer.label
+            let before = oldByID[peer.deviceID]
+            if peer.connected, before?.connected != true {
+                meshDiag(.peer,
+                    "peer connected: \(label) via \(peer.transport?.label ?? "unknown transport")")
+            } else if !peer.connected, before?.connected == true {
+                meshDiag(.peer, level: .warning,
+                    "peer disconnected: \(label)", detail: peer.lastError)
+            } else if peer.connected, let before, before.connected,
+                      before.transport != peer.transport {
+                meshDiag(.peer,
+                    "peer \(label) switched to \(peer.transport?.label ?? "unknown transport")")
+            }
+        }
+    }
+
+    /// Diagnostics: summarize one ingest fan-out as a single log row ("casts ⇐ Studio —
+    /// activity×3, runner.presence×1"). Typing casts are skipped (throttled per keystroke —
+    /// they'd flood the log; the viewer shows live typing via `composerTypingBySession`).
+    private func recordCastIngest(_ casts: [WireCast], from deviceID: String, catchUp: Bool) {
+        let visible = casts.filter { $0.channel != MeshCastChannel.composerTyping }
+        guard !visible.isEmpty else { return }
+        let byChannel = Dictionary(grouping: visible, by: \.channel)
+            .map { "\($0.key)×\($0.value.count)" }
+            .sorted().joined(separator: ", ")
+        meshDiag(.cast,
+            "casts ⇐ \(meshHostLabel(deviceID))\(catchUp ? " (catch-up)" : "")",
+            detail: byChannel)
     }
 
     /// Split a catch-up into ordered `CastCatchUp` batches (≤ `maxCastsPerBatch`), the last one
