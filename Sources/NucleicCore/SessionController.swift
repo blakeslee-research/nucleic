@@ -168,8 +168,7 @@ public actor SessionController {
     /// doesn't hand every session a real Mac. The per-agent-VM safe alternative to the shared-host
     /// `host_exec` for Mac-only builds/tests (docs/MACOS_VM.md).
     private var allowsMacVMExec: Bool {
-        guard MacVMSettings.exposeByDefault, MacVMManager.isSupported else { return false }
-        return isSandboxed
+        MacVMSettings.exposeByDefault && MacVMManager.isSupported
     }
 
     /// Computer-use opt-in: exposes the `mac_vm_computer` tool (GUI screenshots + mouse/keyboard over
@@ -178,8 +177,7 @@ public actor SessionController {
     /// computer-use needs a base image provisioned for the GUI (auto-login, cliclick, TCC). See
     /// docs/MACOS_VM.md.
     private var allowsMacVMComputer: Bool {
-        guard MacVMSettings.computerUseByDefault, MacVMManager.isSupported else { return false }
-        return isSandboxed
+        MacVMSettings.computerUseByDefault && MacVMManager.isSupported
     }
 
     /// Linux-VM opt-in: exposes `linux_vm_exec` (an isolated per-session Linux VM) when the user has
@@ -188,23 +186,20 @@ public actor SessionController {
     /// faster-booting rung between the container and a macOS VM — for GUI/desktop dev a container can't
     /// do. See docs/LINUX_VM.md.
     private var allowsLinuxVMExec: Bool {
-        guard MacVMSettings.linuxExposeByDefault, MacVMManager.isSupported else { return false }
-        return isSandboxed
+        MacVMSettings.linuxExposeByDefault && MacVMManager.isSupported
     }
 
     /// Linux-VM computer-use opt-in: exposes `linux_vm_computer` (GUI screenshots + mouse/keyboard over
     /// the session's Linux VM) when the user has opted in (`MacVMSettings.linuxComputerUseByDefault`),
     /// the session is sandboxed, and the host can run the VM runtime.
     private var allowsLinuxVMComputer: Bool {
-        guard MacVMSettings.linuxComputerUseByDefault, MacVMManager.isSupported else { return false }
-        return isSandboxed
+        MacVMSettings.linuxComputerUseByDefault && MacVMManager.isSupported
     }
 
-    /// Agent-container opt-in: exposes `linux_container` (the agent spins up its own throwaway Linux
-    /// containers for lightweight work) whenever the session is sandboxed and the user hasn't disabled
-    /// it (`ContainerServiceSettings.agentContainersEnabled`). The lightest rung — no VM required.
+    /// Agent-container opt-in for every provider when the container service and agent-created
+    /// containers are enabled. This is the lightest isolated rung; no VM is required.
     private var allowsAgentContainers: Bool {
-        ContainerServiceSettings.agentContainersEnabled && isSandboxed
+        ContainerServiceSettings.serviceEnabled && ContainerServiceSettings.agentContainersEnabled
     }
 
     /// Whether this session's `claude` runs inside a container (the same gate `containerSpec()`
@@ -219,13 +214,16 @@ public actor SessionController {
         return true
     }
 
-    /// System-prompt guidance appended to a sandboxed run so the agent knows how to build, run,
-    /// and test in the container — and, critically, that the Swift/Xcode toolchain is NOT in the
-    /// container but on the host, reachable via `host_exec`. Without it an agent that tries
-    /// `swift build` just hits "command not found" with no idea the host escape hatch exists.
-    /// `nil` for host runs (toolchain already present).
+    /// Provider-neutral environment guidance. Sandboxed runs get full build routing; host runs get
+    /// the enabled Nucleic VM/container inventory without falsely describing a Linux sandbox.
     private var environmentSystemPrompt: String? {
-        guard isSandboxed else { return nil }
+        if !isSandboxed {
+            return Self.hostPlatformGuidance(
+                allowMacVMExec: allowsMacVMExec, allowMacVMComputer: allowsMacVMComputer,
+                allowLinuxVMExec: allowsLinuxVMExec,
+                allowLinuxVMComputer: allowsLinuxVMComputer,
+                allowAgentContainers: allowsAgentContainers)
+        }
         return Self.sandboxBuildGuidance(
             allowHostExec: allowsHostExec, allowMacVMExec: allowsMacVMExec,
             allowMacVMComputer: allowsMacVMComputer,
@@ -333,6 +331,32 @@ public actor SessionController {
         return Self.nvrsionVersionControlGuidance(
             base: project.defaultBranch.value,
             trunkBranch: project.nvrsion?.trunkBranch ?? ProjectNvrsion.defaultTrunkBranch)
+    }
+
+    /// Provider-neutral tool guidance for agents running directly on the host.
+    static func hostPlatformGuidance(
+        allowMacVMExec: Bool, allowMacVMComputer: Bool,
+        allowLinuxVMExec: Bool, allowLinuxVMComputer: Bool,
+        allowAgentContainers: Bool
+    ) -> String? {
+        var tools: [String] = []
+        if allowMacVMExec { tools.append("mac_vm_exec") }
+        if allowMacVMComputer {
+            tools += ["mac_vm_computer", "mac_vm_computer_batch",
+                      "mac_vm_request_operator", "mac_vm_clear_notifications"]
+        }
+        if allowMacVMExec || allowMacVMComputer { tools.append("mac_vm_control") }
+        if allowLinuxVMExec { tools.append("linux_vm_exec") }
+        if allowLinuxVMComputer {
+            tools += ["linux_vm_computer", "linux_vm_computer_batch"]
+        }
+        if allowLinuxVMExec || allowLinuxVMComputer { tools.append("linux_vm_control") }
+        if allowAgentContainers { tools.append("linux_container") }
+        guard !tools.isEmpty else { return nil }
+        return "Nucleic platform tools available to this agent: " + tools.joined(separator: ", ")
+            + ". These tools are provider-neutral and use Nucleic's own approval and lifecycle UI. "
+            + "Prefer the lightest suitable environment: the current host, then a disposable Linux "
+            + "container, then a Linux VM, and a macOS VM only for isolated Mac/Xcode work."
     }
 
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be

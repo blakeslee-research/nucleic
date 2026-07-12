@@ -78,9 +78,10 @@ struct NucleicApp: App {
                     // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS §2).
                     // Joins the lock/arbitration system via the conflict coordinator (file-change
                     // approvals acquire locks; the interceptor releases on merge); execs in its
-                    // control container on the vsock control-plane path. (host_exec stays Claude-only.)
+                    // control container and receives the same platform MCP tools as Claude.
                     return CodexAppServerBackend(
                         containerManager: containerManager,
+                        macVMManager: macVMManager,
                         conflictCoordinator: conflictCoordinator,
                         approvalServerRegistry: approvalServerRegistry)
                 case .codexExec:
@@ -117,6 +118,7 @@ struct NucleicApp: App {
                         configuration: .init(agent: agent),
                         conflictCoordinator: conflictCoordinator,
                         containerManager: containerManager,
+                        macVMManager: macVMManager,
                         approvalServerRegistry: approvalServerRegistry)
                 }
             }

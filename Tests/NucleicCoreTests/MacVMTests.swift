@@ -641,6 +641,23 @@ import Testing
 
     // MARK: - Guidance
 
+    @Test func hostGuidanceAdvertisesOnlyEnabledProviderNeutralTools() {
+        #expect(SessionController.hostPlatformGuidance(
+            allowMacVMExec: false, allowMacVMComputer: false,
+            allowLinuxVMExec: false, allowLinuxVMComputer: false,
+            allowAgentContainers: false) == nil)
+        let text = SessionController.hostPlatformGuidance(
+            allowMacVMExec: true, allowMacVMComputer: true,
+            allowLinuxVMExec: true, allowLinuxVMComputer: true,
+            allowAgentContainers: true)
+        #expect(text?.contains("mac_vm_exec") == true)
+        #expect(text?.contains("mac_vm_computer") == true)
+        #expect(text?.contains("linux_vm_exec") == true)
+        #expect(text?.contains("linux_container") == true)
+        #expect(text?.contains("provider-neutral") == true)
+        #expect(text?.contains("host_exec") == false)
+    }
+
     @Test func macVMGuidanceOnlyWhenEnabled() {
         let off = SessionController.sandboxBuildGuidance(allowHostExec: true, allowMacVMExec: false)
         let on = SessionController.sandboxBuildGuidance(allowHostExec: true, allowMacVMExec: true)
