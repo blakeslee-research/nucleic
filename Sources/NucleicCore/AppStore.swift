@@ -4349,8 +4349,22 @@ public final class AppStore: ConflictArbiter {
                 await lockManager.releaseAll(sid); continue
             }
             let session = await controller.snapshot.session
-            if session.status.isTerminal || session.archived {
-                lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived)) session=\(sid.rawValue, privacy: .public)")
+            // Favorites are never auto-archived (`sweepAutoArchive`), so they never trip the
+            // `archived` branch below — a lock on their unmerged/un-landed work would otherwise
+            // hold forever with no automatic release path. Mirror the archive sweep's own
+            // staleness test (same idle interval) so a favorited-but-done chat still gets the
+            // same "give up and force release" backstop, without being archived itself.
+            let sessionIsCompleted: Bool = {
+                switch session.status {
+                case .finished: return true
+                case .awaitingInput: return session.lastTurnDisposition == .completed
+                default: return false
+                }
+            }()
+            let staleFavorite = session.favorite && sessionIsCompleted
+                && (autoArchiveIdleInterval.map { session.updatedAt <= now().addingTimeInterval(-$0) } ?? false)
+            if session.status.isTerminal || session.archived || staleFavorite {
+                lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived) staleFavorite=\(staleFavorite)) session=\(sid.rawValue, privacy: .public)")
                 await lockManager.releaseAll(sid); continue
             }
             // Worktree-less sessions edit the branch directly; their commit-based release is a
@@ -6403,22 +6417,33 @@ public final class AppStore: ConflictArbiter {
 
     /// One auto-archive pass. Archives every chat that is *done* — a finished run, or
     /// an interactive chat whose last turn was classified `.completed` — and that has
-    /// sat untouched longer than `autoArchiveIdleInterval`. Favorites and the chat
-    /// you currently have open are spared, and anything that still needs you (a turn
-    /// that ended asking a question, a pending approval, or a turn not yet classified)
-    /// is deliberately left alone so nothing requiring a reply gets buried.
+    /// sat untouched longer than `autoArchiveIdleInterval`. The chat you currently have
+    /// open is spared, and anything that still needs you (a turn that ended asking a
+    /// question, a pending approval, or a turn not yet classified) is deliberately left
+    /// alone so nothing requiring a reply gets buried.
+    ///
+    /// Favorites are spared the archive itself (they stay pinned and visible), but a
+    /// stale favorite can still be sitting on locks for work that never merged — with
+    /// no other automatic release path, since `reconcileLocks`'s lifecycle branch
+    /// normally waits for `archived == true`. So a stale favorite gets its locks
+    /// released quietly here instead, leaving it un-archived. (`reconcileLocks` also
+    /// runs this same staleness check independently, so this isn't the only backstop.)
     func sweepAutoArchive() async {
         guard let interval = autoArchiveIdleInterval else { return }
         let cutoff = now().addingTimeInterval(-interval)
         let stale = summaries.filter { summary in
-            summary.isCompleted && !summary.archived && !summary.favorite
+            summary.isCompleted && !summary.archived
                 && summary.id != openSessionID && summary.updatedAt <= cutoff
                 // Ephemeral (Scratch) chats have their own discard-on-close lifecycle — never
                 // auto-archive them (they don't live in the sidebar this sweep tidies).
                 && summary.projectID != Self.ephemeralProjectID
         }
         for summary in stale {
-            await setSessionArchived(summary.id, true)
+            if summary.favorite {
+                await lockManager.releaseAll(summary.id)
+            } else {
+                await setSessionArchived(summary.id, true)
+            }
         }
     }
 
