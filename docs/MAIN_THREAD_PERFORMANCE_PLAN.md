@@ -1,0 +1,198 @@
+# Main-Thread Performance Plan
+
+## Objective
+
+Keep the macOS desktop UI responsive while several sessions and virtual machines are active. The
+target is frame-time stability, not merely low aggregate CPU usage: background work must not create
+long or continuous slices on the main actor.
+
+## Completed foundation
+
+The first VM-specific changes landed on `dev` in merge commit `a3cff9613`:
+
+- VM boot now registers a host surface without immediately creating a `VZVirtualMachineView`,
+  off-screen `NSWindow`, or WindowServer render workload.
+- Capture, HID, and operator viewing materialize the AppKit surface on demand.
+- An inactive, off-screen surface is released after a five-second grace period while retaining the VM
+  registration and cursor state for later reactivation.
+- All VM framebuffer captures share one global 30-grab-per-second budget. A single monitor retains its
+  current cadence; multiple monitors divide the budget instead of multiplying synchronous
+  `cacheDisplay` calls.
+- The merge preserved `dev`'s queued mouse-gesture implementation, which avoids blocking in AppKit's
+  mouse-tracking loop.
+
+## Remaining work, in order
+
+### 1. Verify and instrument the VM surface lifecycle
+
+Before expanding the concurrency changes, establish that the new lifecycle is correct and quantify
+its effect.
+
+- Build the macOS app and run the full Swift test suite.
+- Add debug counters or signposts for registered surfaces, materialized surfaces, framebuffer grabs,
+  and main-thread capture duration.
+- Add coverage for these transitions:
+  - headless VM boot: registered, no AppKit surface;
+  - first monitor capture: surface materializes and produces a nonblank frame;
+  - monitor disappears: surface releases after the grace period;
+  - later capture or HID action: surface rematerializes;
+  - operator-assist window: never reaped while on screen;
+  - VM stop/restart during activation or capture: no stale view survives;
+  - suspended VM: frozen frame remains available without keeping a live surface.
+- Manually compare UI frame pacing with zero, one, and several VMs, both with PiP hidden and visible.
+
+Acceptance criteria:
+
+- A VM used only by `mac_vm_exec` has no materialized `VZVirtualMachineView` after the grace period.
+- Aggregate `cacheDisplay` frequency never exceeds the global budget.
+- Computer-use input, diagnostic viewing, PiP, suspension, and resume continue to work.
+- No surface-related main-actor slice exceeds one display-frame budget under normal capture.
+
+### 2. Move per-session event reduction off the main actor
+
+`AppStore.observe` currently creates one task per session from an `@MainActor` context. Every event
+from every active session therefore enters the same serialized `ingestUI` path, even when the session
+is in the background.
+
+Implement a `SessionUIProjector` actor (one per session, or an equivalently isolated keyed service):
+
+1. Subscribe to the `SessionController` stream outside `AppStore`'s main-actor executor.
+2. Reduce raw events into a small `Sendable` UI delta containing only changed summary fields and any
+   open-session transcript tail.
+3. Publish immediately for semantic boundaries:
+   - approval requested or resolved;
+   - user question;
+   - error;
+   - run/session status transition;
+   - terminal event.
+4. Coalesce ordinary streaming text, thinking, usage, and progress events:
+   - open session: target 10–12 UI commits per second;
+   - background session: target 2–4 commits per second;
+   - always flush the latest pending delta before a terminal event.
+5. Apply the resulting batch in one short main-actor transaction.
+
+Keep canonical transcript writing, event order, sync delivery, conflict arbitration, and persistence
+semantics unchanged. UI coalescing must never discard canonical events.
+
+Required tests:
+
+- event order and terminal flush;
+- immediate approval/error delivery during a streaming burst;
+- cancellation and session deletion with a pending batch;
+- several sessions projecting concurrently without cross-session state leakage;
+- open-session switching while old-session work is in flight;
+- equivalence of final summaries before and after coalescing.
+
+### 3. Stop invalidating the whole sidebar for every event
+
+`SessionController` advances `lastSeq` and `updatedAt` for each canonical event. Reconstructing and
+writing the full `SessionSummary` consequently invalidates the observable summaries collection during
+ordinary token streaming.
+
+- Separate canonical event freshness from sidebar-visible activity fields.
+- Publish sidebar ordering timestamps only for meaningful user-visible activity, not every text delta.
+- Replace repeated linear `firstIndex` summary updates with an ID-keyed index or stable per-session row
+  models.
+- Batch summary mutations from step 2 so one scheduler turn produces one observable update.
+- Ensure recents ordering, unread completion, approvals, favorites, archive state, and mesh summaries
+  still update immediately when their visible value changes.
+
+Acceptance criterion: a background session streaming prose must not cause full-sidebar recomputation at
+token cadence.
+
+### 4. Incrementalize macOS transcript projection
+
+The open chat currently pulls and reassigns full history, then performs an O(n) projection whenever the
+transcript version changes. Port the stable-prefix incremental projection already implemented for iOS.
+
+- Seal completed turns and immutable tool/message groups.
+- Re-project only the live tail for each streaming delta.
+- Keep late lock-note folding correct across the sealed/live boundary.
+- Move pure projection work to a non-main actor and return immutable projected segments to SwiftUI.
+- Preserve a full-fold fallback when stream identity changes, history shrinks, or a sealed identifier is
+  referenced unexpectedly.
+- Add prefix-by-prefix equivalence tests against `TranscriptProjection.items` for representative
+  Claude, Codex, ACP, subagent, approval, error, and lock streams.
+
+After projection is incremental, measure eager `VStack` layout separately. If settled rows still
+dominate frame time, introduce segmented virtualization or cached row heights without regressing
+initial bottom anchoring.
+
+### 5. Bound main-actor VM text injection
+
+Literal VM typing currently synthesizes every character in one main-actor call.
+
+- Route long text through the guest agent or pasteboard path when available.
+- For synthesized input, send bounded chunks and yield between them.
+- Keep key chords and short text on the low-latency direct path.
+- Add cancellation handling so a stopped computer-use action does not continue typing.
+
+Acceptance criterion: typing a large payload must not block host scrolling or keystrokes for the
+duration of the payload.
+
+### 6. Parallelize noncritical startup work
+
+Keep project and session hydration ordered, then split independent work from the first-paint path.
+
+- After sessions are installed, run activity-feed seeding, todo loading, and provider probing
+  concurrently where their data dependencies allow it.
+- Run container reconciliation and VM-disk reconciliation concurrently.
+- Defer stale-base checks, orphan cleanup, and other maintenance until after the first window paint.
+- Keep commands gated until any required lock/nvrsion reconciliation is complete rather than blocking
+  unrelated UI hydration.
+- Batch reconstructed controller installation and summary publication on the main actor.
+
+Add a startup signpost spanning process launch to first interactive frame, plus separate spans for
+hydration and deferred maintenance.
+
+### 7. Replace polling with change streams
+
+- Publish VM registry changes from `MacVMManager`/`MacVMEngine` through an `AsyncStream` and replace the
+  two-second `RootView.watchAutoVMMonitor` poll.
+- Reuse the same stream for settings and Control-panel VM lists where possible.
+- Keep a low-frequency reconciliation poll only as a defensive backstop.
+- Avoid assigning observable state when the derived value is unchanged.
+
+### 8. Batch high-volume process output
+
+`BuildRunRunner` appends output to main-actor observable state one line at a time.
+
+- Drain and decode output off-main.
+- Publish bounded batches on a short cadence or at process completion.
+- Preserve stdout/stderr identity and the existing maximum-line cap.
+- Apply the same pattern to any other live console that publishes per-line observable mutations.
+
+### 9. Measure against frame-time acceptance criteria
+
+Add signposts around:
+
+- `AppStore.ingestUI` and the replacement projector/commit phases;
+- sidebar summary commits;
+- open-transcript projection and row layout;
+- VM surface activation/release;
+- `cacheDisplay`, encoding, and decode;
+- VM HID and long-text injection;
+- startup hydration and maintenance.
+
+Exercise at least these scenarios:
+
+1. One foreground session streaming a long response.
+2. Four background sessions streaming concurrently.
+3. Two or more running VMs with monitors hidden.
+4. Two or more visible VM monitors/PiP cards.
+5. A long transcript streaming while background sessions and VMs are active.
+6. Long VM text injection while scrolling and typing in the host app.
+
+Track p50, p95, and maximum main-thread slice duration, dropped frames, event-to-visible latency for
+approvals, and aggregate framebuffer grabs. Optimize for p95/max frame time rather than total CPU.
+
+## Guardrails
+
+- AppKit and SwiftUI mutations remain on the main actor; move reduction and pure computation, not UI
+  object access.
+- Canonical event durability and ordering remain lossless even when UI updates are coalesced.
+- Approval, question, error, and terminal state must never wait behind a cosmetic throttle window.
+- Do not introduce an unbounded task, continuation, frame, or event queue.
+- Every cross-actor result must be `Sendable` or an explicitly reviewed single-owner handoff.
+- Preserve `dev`'s queued mouse-gesture path; synchronous `window.sendEvent` for down/up sequences can
+  reintroduce the AppKit tracking-loop deadlock.
