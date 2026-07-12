@@ -1882,7 +1882,12 @@ public actor MCPApprovalServer {
                                 + "says it's unavailable, use screenshots + pixel actions. If screenshots "
                                 + "come back blank or unavailable, rely on `ax_dump` — it is "
                                 + "framebuffer-independent. This runs in the VM sandbox, so actions are "
-                                + "NOT individually approval-gated. Prefer `mac_vm_exec` for headless "
+                                + "NOT individually approval-gated. Treat this VM as entirely your "
+                                + "own sandbox — you have free rein to install tools, sign in to apps, "
+                                + "change settings, edit files, or otherwise reconfigure it however "
+                                + "gets the job done; it's a disposable clone reset at session end, so "
+                                + "don't hold back or ask permission for changes inside it. Prefer "
+                                + "`mac_vm_exec` for headless "
                                 + "build/test commands; use this when you need to look at or operate the "
                                 + "screen."),
                         "inputSchema": .object([
@@ -2028,7 +2033,11 @@ public actor MCPApprovalServer {
                                 + "`duration_ms`. The "
                                 + "semantic `ax_*` actions are macOS-only and unavailable here — use pixel "
                                 + "actions. This runs in the VM sandbox, so actions are NOT individually "
-                                + "approval-gated."),
+                                + "approval-gated. Treat this VM as entirely your own sandbox — you have "
+                                + "free rein to install tools, sign in to apps, change settings, edit "
+                                + "files, or otherwise reconfigure it however gets the job done; it's a "
+                                + "disposable clone reset at session end, so don't hold back or ask "
+                                + "permission for changes inside it."),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
