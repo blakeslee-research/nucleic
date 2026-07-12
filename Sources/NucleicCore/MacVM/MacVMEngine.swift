@@ -51,13 +51,13 @@ public actor MacVMEngine {
         let startedAt: Date
         /// True when the agent is allowed to **drive** this VM (`mac_vm_computer`): the computer-use
         /// dispatch then routes HID injection through the host-side surface. Gates input only — capture
-        /// is governed by ``hasSurface`` — so a VM with computer use *off* still renders in the monitor
-        /// via its (always-bound) surface but can't be driven.
+        /// is governed by ``hasSurface`` — so a VM with computer use *off* can still render in the
+        /// monitor through a demand-activated surface but can't be driven.
         var computerUse: Bool = false
-        /// True when a host-side ``MacVMSurfaceHost`` surface (`VZVirtualMachineView` framebuffer) is
-        /// bound to this VM. Bound for **every** VM the app boots (independent of ``computerUse``) so the
-        /// monitor always captures the guest screen from the host display driver, never via in-guest
-        /// `screencapture`. Requires the VM to run on the main queue (see the boot path).
+        /// True when this VM is registered with a host-side ``MacVMSurfaceHost``. Registration is
+        /// available for every VM the app boots (independent of ``computerUse``), but the app-layer host
+        /// materializes its `VZVirtualMachineView` only while capture/input/viewing is active. This keeps
+        /// headless guests off the AppKit render path while preserving host-driver monitor capture.
         var hasSurface: Bool = false
         /// True while the guest is paused (frozen in RAM) via ``MacVMEngine/suspend(name:)`` — a
         /// `mac_vm_control`/`linux_vm_control` `suspend`. Reuse (``ensureRunning``) transparently thaws
@@ -379,11 +379,11 @@ public actor MacVMEngine {
         let canSaveState = (try? config.validateSaveRestoreSupport()) != nil
 
         // The VM always boots on its own dedicated background queue (see `MacVMInstance.init`); the
-        // main thread is never used for guest I/O, even for displayed VMs. A host-side surface
-        // (framebuffer capture + HID) is bound for every VM whenever a surface host is present, so the
-        // monitor can always capture from the host display driver — this is independent of the VM's
-        // queue: the `VZVirtualMachineView` is touched on the main thread, the VM runs off it.
-        let willAttachSurface = surfaceHost != nil
+        // main thread is never used for guest I/O, even for displayed VMs. A host-side surface capability
+        // is registered for every VM whenever a surface host is present, so capture/HID can materialize
+        // a `VZVirtualMachineView` on demand. Registration itself creates no AppKit objects; the concrete
+        // host keeps headless VMs off the main-thread render path.
+        let willRegisterSurface = surfaceHost != nil
         let instance = MacVMInstance(configuration: config, label: spec.name)
         do {
             // Resume-from-disk vs cold boot: if a prior suspend-to-disk left a saved-state file in the
@@ -414,7 +414,7 @@ public actor MacVMEngine {
         live[spec.name] = LiveVM(
             instance: instance, os: spec.os, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
             ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
-            computerUse: spec.computerUse, hasSurface: willAttachSurface, canSaveState: canSaveState)
+            computerUse: spec.computerUse, hasSurface: willRegisterSurface, canSaveState: canSaveState)
         // The guest is live again — it's no longer disk-suspended, and its frozen still is stale. Drop
         // its saved-state reaper (nothing left to reap).
         diskSuspended[spec.name] = nil
@@ -422,10 +422,9 @@ public actor MacVMEngine {
         cancelDiskSuspendReaper(spec.name)
         syncBackgroundActivity()
 
-        // Bind the host-side surface (framebuffer capture + HID) to every VM, so the monitor always
-        // captures the guest screen from the host display driver (no in-guest software, TCC, or SIP)
-        // and — when `computerUse` is on — the agent drives it the same way. Attaching right after
-        // start (before SSH is even up) lets the surface render the boot/login screen too.
+        // Register the VM with the host-side surface capability. The app host retains the VM reference
+        // without constructing a view/window until a monitor, computer-use action, or operator viewer
+        // actually needs it; capture remains host-driver based with no in-guest software, TCC, or SIP.
         if let host = surfaceHost {
             await host.attach(
                 name: spec.name, virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
@@ -894,8 +893,9 @@ public actor MacVMEngine {
 
     // MARK: - Host-side computer-use surface (SIP-free framebuffer capture + HID injection)
 
-    /// Whether `name` has a bound host-side surface at all — true for every VM the app boots (see the
-    /// boot path). Gates **capture** (the monitor's framebuffer grab); it does *not* imply the agent may
+    /// Whether `name` is registered with the host-side surface capability — true for every VM the app
+    /// boots when a host is installed. The concrete AppKit view remains lazy. Gates **capture** (the
+    /// monitor's framebuffer grab); it does *not* imply the agent may
     /// drive the guest — that's ``hasComputerSurface``.
     func hasCaptureSurface(_ name: String) -> Bool {
         surfaceHost != nil && (live[name]?.hasSurface ?? false)

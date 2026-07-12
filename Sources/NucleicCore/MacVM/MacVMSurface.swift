@@ -1,9 +1,10 @@
 import Foundation
 
 /// **Host-side computer-use surface** for a macOS guest (docs/MACOS_VM.md §12). A computer-use VM is
-/// booted on the main queue with a `VZVirtualMachineView` bound to it; Nucleic then captures the
-/// guest **framebuffer** and injects **keyboard/mouse HID** entirely host-side, through Apple's
-/// Virtualization virtual display + virtual input devices. The guest grants **nothing** — no TCC, no
+/// registered with a main-actor `VZVirtualMachineView` host; Nucleic materializes that view on demand,
+/// then captures the guest **framebuffer** and injects **keyboard/mouse HID** entirely host-side
+/// through Apple's Virtualization virtual display + virtual input devices. The guest grants **nothing**
+/// — no TCC, no
 /// SIP — because these are ordinary virtual hardware, not in-guest automation.
 ///
 /// The concrete implementation (`MacVMComputerSurface`) lives in the app layer (it needs AppKit /
@@ -12,9 +13,10 @@ import Foundation
 /// screenshots `capture` returns (the engine normalizes captures to that size, matching the existing
 /// computer-use coordinate contract).
 public protocol MacVMSurfaceHost: AnyObject, Sendable {
-    /// Bind a fresh `VZVirtualMachineView` to the (main-queue) VM `name`. `virtualMachine` boxes the
-    /// non-`Sendable` `VZVirtualMachine` for the actor→main hop; the surface casts it back on the main
-    /// actor where it's safe to touch.
+    /// Register the VM `name` with the host surface. Implementations may bind a view eagerly or retain
+    /// the VM and materialize the AppKit surface on first capture/input/viewing demand. `virtualMachine`
+    /// boxes the non-`Sendable` `VZVirtualMachine` for the actor→main hop; the surface casts it back on
+    /// the main actor where it's safe to touch.
     func attach(name: String, virtualMachine: UncheckedSendableBox<AnyObject>) async
     /// Release the surface for `name` (VM stopped / removed). Idempotent.
     func detach(name: String) async
