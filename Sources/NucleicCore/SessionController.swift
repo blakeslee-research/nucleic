@@ -954,6 +954,14 @@ public actor SessionController {
         // clobbering it with a stale snapshot. No-op when the file is absent/older (LOGIN SYNC).
         ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: path)
         guard let json = readKeychainCredentials(), !json.isEmpty else { return }
+        // Non-destructive: never clobber a container login that's fresher than the Keychain. The
+        // sandboxed `claude` refreshes (and rotates) its OAuth token in place; if that rotation
+        // couldn't write back to the Claude-owned Keychain item (a failed external `SecItemUpdate`),
+        // the container file is the only valid lineage — overwriting it with the Keychain's stale,
+        // now-revoked token would strand the sandbox at "Not logged in" within a token cycle. Only
+        // seed/refresh from the Keychain when it's at least as fresh (LOGIN SYNC).
+        let existing = try? String(contentsOfFile: path, encoding: .utf8)
+        guard ClaudeLoginKeychain.shouldExport(keychain: json, toExistingFile: existing) else { return }
         guard (try? json.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { return }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
     }

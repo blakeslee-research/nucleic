@@ -82,4 +82,44 @@ struct ClaudeLoginKeychainTests {
         #expect(!ClaudeLoginKeychain.shouldWriteBack(candidate: candidate, current: nil))
         #expect(!ClaudeLoginKeychain.shouldWriteBack(candidate: candidate, current: "not json"))
     }
+
+    // MARK: - Non-destructive export decision
+
+    @Test func exportsWhenNoExistingContainerFile() {
+        // First seed (or a since-deleted file): always write the Keychain login in.
+        #expect(ClaudeLoginKeychain.shouldExport(keychain: Self.login(expiresAt: 2_000), toExistingFile: nil))
+    }
+
+    @Test func exportsWhenExistingFileIsInvalidOrUnparseable() {
+        let keychain = Self.login(expiresAt: 2_000)
+        // A truncated/half-written container file is repaired from the Keychain, not preserved.
+        #expect(ClaudeLoginKeychain.shouldExport(
+            keychain: keychain, toExistingFile: #"{"claudeAiOauth":{"accessToken":"a"}}"#))
+        #expect(ClaudeLoginKeychain.shouldExport(keychain: keychain, toExistingFile: "not json"))
+    }
+
+    @Test func exportsWhenKeychainIsNewerOrEqual() {
+        // Host (or another session) rotated the token: the Keychain is fresher, so push it in.
+        #expect(ClaudeLoginKeychain.shouldExport(
+            keychain: Self.login(expiresAt: 3_000, refresh: "rotated"),
+            toExistingFile: Self.login(expiresAt: 2_000, refresh: "old")))
+        // Equal expiry re-exports harmlessly (same lineage) — matches the write-back's equality rule.
+        #expect(ClaudeLoginKeychain.shouldExport(
+            keychain: Self.login(expiresAt: 2_000), toExistingFile: Self.login(expiresAt: 2_000)))
+    }
+
+    @Test func preservesStrictlyFresherContainerFile() {
+        // The core fix: the sandbox refreshed in place but the write-back to the Claude-owned
+        // Keychain didn't land, so the file is strictly newer. Exporting the stale Keychain token
+        // would strand the sandbox — keep the file.
+        #expect(!ClaudeLoginKeychain.shouldExport(
+            keychain: Self.login(expiresAt: 1_000, refresh: "revoked"),
+            toExistingFile: Self.login(expiresAt: 2_000, refresh: "live")))
+    }
+
+    @Test func exportsWhenKeychainIsUnparseable() {
+        // Can't prove the file is fresher, so fall through to the legacy overwrite behavior.
+        #expect(ClaudeLoginKeychain.shouldExport(
+            keychain: "not json", toExistingFile: Self.login(expiresAt: 2_000)))
+    }
 }

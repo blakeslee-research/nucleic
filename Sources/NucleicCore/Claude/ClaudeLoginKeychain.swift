@@ -79,6 +79,31 @@ public enum ClaudeLoginKeychain {
         return candExp > curExp
     }
 
+    // MARK: - Reconciliation (export)
+
+    /// Whether the Keychain login should overwrite the sandbox's *existing* `.credentials.json`
+    /// at turn-start export. The I/O-free core of the non-destructive-export rule (the mirror of
+    /// ``shouldWriteBack``), so it's unit-tested without touching a real Keychain.
+    ///
+    /// The container's per-session file is the live copy the sandboxed `claude` refreshes **in
+    /// place** as its short-lived access token expires — rotating the shared refresh token. That
+    /// rotation is meant to flow back through the Keychain (``writeBackIfNewer(fromContainerFile:)``),
+    /// but the `Claude Code-credentials` item is owned by Claude, so an external `SecItemUpdate` can
+    /// silently fail to land. When it does, the container file holds the ONLY valid refresh-token
+    /// lineage, and a stale Keychain still carries the *previous, now-revoked* one. Blindly exporting
+    /// then would clobber the sandbox's good login with a dead token and strand it at "Not logged in"
+    /// on the next turn — the ~daily re-login this guard exists to stop.
+    ///
+    /// So overwrite only when there is no valid existing file (first seed, or a truncated one to
+    /// repair), or the Keychain login is at least as fresh (`expiresAt`) as the container's. A
+    /// strictly-newer container file is kept. An unparseable Keychain value falls through to
+    /// `true` — the legacy behavior, since we can't prove the file is fresher.
+    public static func shouldExport(keychain: String, toExistingFile existing: String?) -> Bool {
+        guard let existing, isValidLogin(existing), let fileExp = expiresAt(existing) else { return true }
+        guard let keyExp = expiresAt(keychain) else { return true }
+        return keyExp >= fileExp
+    }
+
     // MARK: - Pure parsing
 
     /// The `claudeAiOauth.expiresAt` (milliseconds since epoch) from a credentials JSON string, or
