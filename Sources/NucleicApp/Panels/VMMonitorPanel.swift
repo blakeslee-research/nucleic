@@ -65,8 +65,14 @@ struct VMMonitorPanel: View {
     var body: some View {
         ZStack {
             // A black stage, like a physical monitor: the guest screen sits letterboxed in it, and the
-            // placeholder reads as an "off" display when nothing's live.
-            Color.black
+            // placeholder reads as an "off" display when nothing's live. The floating PiP omits this
+            // behind a live frame so its edges are the guest image itself: the window is exactly the
+            // guest's 16:10, so any sub-point gap in the aspect-fit would otherwise leak a thin black
+            // outline around all four sides. Dropping the backdrop lets that hairline fall through to
+            // the transparent window instead — an entirely frameless PiP.
+            if !(isPictureInPicture && frame != nil) {
+                Color.black
+            }
             if let frame {
                 // Frame + overlays share one aspect-fitted stage so any overlay covers only the letterboxed
                 // display output, not the black bars around it.
