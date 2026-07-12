@@ -30,6 +30,12 @@ public struct MacVMBundle: Sendable, Equatable {
     public var diskImageURL: URL { root.appendingPathComponent("Disk.img") }
     public var macAddressURL: URL { root.appendingPathComponent("MACAddress") }
     public var metadataURL: URL { root.appendingPathComponent("bundle.json") }
+    /// The saved runtime state (full guest RAM + device state) written by a **suspend-to-disk**
+    /// (`VZVirtualMachine.saveMachineState(to:)`), consumed by the next boot's
+    /// `restoreMachineState(from:)`. Present only while the VM is suspended to disk; deleted the
+    /// instant it's restored (the writable disk diverges once the guest runs again) or the clone is
+    /// removed. OS-agnostic: a macOS and a Linux clone both use the same filename.
+    public var savedStateURL: URL { root.appendingPathComponent("SavedState.vzvmsave") }
 
     // Linux-guest artifacts (`VZLinuxBootLoader` boots an external kernel + initrd; there is no
     // in-disk bootloader). The kernel is an *uncompressed* arm64 `Image`; the cmdline is persisted so

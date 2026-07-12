@@ -684,11 +684,14 @@ private struct MacVMRow: View {
                     }
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-            case .suspended:
+            case .suspended(let toDisk):
                 pausedIndicator(
                     symbol: "pause.circle.fill", tint: palette.paused,
-                    text: "Suspended · frozen in RAM",
-                    help: "Frozen in RAM — CPU stopped, memory still held. Its chat thaws it on the next turn.")
+                    text: toDisk ? "Suspended · saved to disk" : "Suspended · frozen in RAM",
+                    help: toDisk
+                        ? "State saved to disk — its RAM and VM slot are freed so another VM can run. "
+                            + "Its chat restores it on the next turn."
+                        : "Frozen in RAM — CPU stopped, memory still held. Its chat thaws it on the next turn.")
             case .resuming:
                 pausedIndicator(
                     symbol: "play.circle.fill", tint: palette.attention, spinning: true,

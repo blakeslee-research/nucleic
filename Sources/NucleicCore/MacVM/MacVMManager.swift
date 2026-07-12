@@ -8,22 +8,29 @@ public struct MacVMEntry: Sendable, Equatable {
     public let ipAddress: String?
     /// Which guest OS this VM boots — surfaced as the Control panel VM row's "macOS"/"Linux" subtext.
     public let os: GuestOS
-    /// True while the guest is suspended (frozen in RAM). The live monitor lays a "Paused" overlay over
-    /// the frozen still for a paused VM; defaults so the settings panel's existing call sites are unaffected.
+    /// True while the guest is suspended — either RAM-paused or suspended-to-disk. The live monitor lays
+    /// a "Suspended" overlay over the frozen still; defaults so the settings panel's existing call sites
+    /// are unaffected.
     public let paused: Bool
     /// True for the brief window while a suspended guest is thawing back — the resume call is in flight
     /// but the guest isn't live yet. Lets the Control panel show "Resuming…" instead of a stale reading;
     /// defaults so existing call sites are unaffected.
     public let resuming: Bool
+    /// True when this VM is **suspended to disk** (its runtime state saved, its host RAM and concurrency
+    /// slot released) rather than merely RAM-paused. Both report `paused == true`; this distinguishes the
+    /// two for a UI that wants to say "Suspended (disk)" vs. "Paused". Defaults so existing call sites
+    /// are unaffected.
+    public let suspendedToDisk: Bool
     public init(
         name: String, ipAddress: String?, os: GuestOS = .macOS,
-        paused: Bool = false, resuming: Bool = false
+        paused: Bool = false, resuming: Bool = false, suspendedToDisk: Bool = false
     ) {
         self.name = name
         self.ipAddress = ipAddress
         self.os = os
         self.paused = paused
         self.resuming = resuming
+        self.suspendedToDisk = suspendedToDisk
     }
 }
 
@@ -214,11 +221,13 @@ public actor MacVMManager {
         }
     }
 
-    /// Pause any running guest(s) owned by a chat that just reached Done, while preserving the idle
-    /// timer already armed by `finished`. A follow-up transparently resumes the guest through
-    /// `ensureRunning`; if there is no follow-up, the unchanged timer still stops it at the current
-    /// TTL. If completion races the final VM operation's bookkeeping, defer the pause until that
-    /// operation calls `finished` instead of freezing work that is technically still active.
+    /// Suspend any running guest(s) owned by a chat that just reached Done, while preserving the idle
+    /// timer already armed by `finished`. Suspend now saves to disk and **frees the concurrency slot**,
+    /// so a Done chat's VM stops blocking other agents the moment it goes idle (the key win here). A
+    /// follow-up transparently resumes the guest through `ensureRunning`; if there is no follow-up, the
+    /// unchanged timer still stops it (deleting the saved state) at the current TTL. If completion races
+    /// the final VM operation's bookkeeping, defer the suspend until that operation calls `finished`
+    /// instead of freezing work that is technically still active.
     public func suspendIfIdle(_ session: SessionID) async {
         for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
             if (active[name] ?? 0) > 0 {
@@ -240,10 +249,11 @@ public actor MacVMManager {
         }
     }
 
-    /// Pausing crosses into the engine actor and then into Virtualization, so this manager actor can
-    /// accept a new `ensureRunning` while the pause is in flight. If that happened, thaw the guest
+    /// Suspending crosses into the engine actor and then into Virtualization, so this manager actor can
+    /// accept a new `ensureRunning` while the suspend is in flight. If that happened, resume the guest
     /// again before returning. If the follow-up starts just after this check, the engine already
-    /// records the VM as paused and its own `ensureRunning` fast path performs the transparent resume.
+    /// records the VM as suspended and its own `ensureRunning` path performs the transparent resume
+    /// (restoring from disk when it was suspended to disk).
     private func suspendUnlessReactivated(_ name: String) async {
         let suspended = await engine.suspend(name: name)
         if suspended, (active[name] ?? 0) > 0 {
@@ -296,10 +306,12 @@ public actor MacVMManager {
             name: name, timeout: TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds))
     }
 
-    /// Suspend (freeze) the named VM in place: keeps its RAM but pauses CPU; ``resume(name:)`` thaws it
-    /// instantly, as does the next exec/computer-use call (reuse transparently resumes). Disarms the
-    /// idle timer so a suspended VM isn't stopped out from under the agent. Returns whether it paused
-    /// (`false` when it wasn't running).
+    /// Suspend the named VM, **freeing its concurrency slot** so another VM can boot in its place: the
+    /// engine saves the guest's runtime state to disk and releases its RAM + slot (degrading to a plain
+    /// RAM-pause only when the guest's config can't be saved). ``resume(name:)`` — or the next
+    /// exec/computer-use call (reuse transparently resumes) — reconstructs it from the saved state.
+    /// Disarms the idle timer so a suspended VM isn't stopped out from under the agent. Returns whether
+    /// it suspended (`false` when it wasn't running).
     @discardableResult
     public func suspend(name: String) async -> Bool {
         cancelIdleTimer(name)
@@ -307,7 +319,9 @@ public actor MacVMManager {
         return await engine.suspend(name: name)
     }
 
-    /// Resume (thaw) a suspended VM. Returns whether it resumed (`false` when it wasn't suspended).
+    /// Resume a suspended VM. A disk-suspended VM is reconstructed from its saved state (re-acquiring a
+    /// concurrency slot, so it may queue/evict like a boot); a RAM-paused VM thaws instantly. Returns
+    /// whether it resumed (`false` when it wasn't suspended).
     @discardableResult
     public func resume(name: String) async -> Bool {
         await engine.resume(name: name)
