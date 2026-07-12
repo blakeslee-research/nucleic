@@ -179,6 +179,60 @@ import NucleicProtocol
         listener.stop()
     }
 
+    /// One transient failure at launch must not sideline the relay until restart (the first
+    /// connect races LAN/tailnet bring-up by design): connect() throws, but start() keeps
+    /// redialing, the listener comes up on a later attempt, and statusChanged reports the
+    /// recovery so the Settings row un-freezes.
+    @Test func initialConnectFailureRedialsFromStart() async throws {
+        struct Flaky: Error {}
+        let socket = FakeRoomSocket()
+        let attempts = Counter()
+        let statuses = StatusBox()
+        let listener = RelayListener(
+            dial: {
+                if attempts.next() == 1 { throw Flaky() }
+                return socket
+            },
+            retryDelay: { _ in .milliseconds(5) })
+        listener.statusChanged = { statuses.add($0) }
+
+        await #expect(throws: Flaky.self) { try await listener.connect() }
+        #expect(!listener.isConnected)
+        let accepted = try listener.start()
+
+        for _ in 0..<200 where !listener.isConnected {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(listener.isConnected)
+
+        // The recovered socket is live end-to-end: demux still yields channels and frames.
+        socket.push(.binary(framed(Data([4]), from: "phone-D")))
+        let channel = await firstChannel(accepted)
+        #expect(channel != nil)
+        var frames = channel!.frames().makeAsyncIterator()
+        #expect(await frames.next() == Data([4]))
+        #expect(statuses.last == .some(nil))  // the reconnect was reported
+
+        listener.stop()
+    }
+
+    final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func next() -> Int {
+            lock.lock(); defer { lock.unlock() }
+            value += 1
+            return value
+        }
+    }
+
+    final class StatusBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var statuses: [String?] = []
+        func add(_ s: String?) { lock.lock(); statuses.append(s); lock.unlock() }
+        var last: String?? { lock.lock(); defer { lock.unlock() }; return statuses.last }
+    }
+
     final class AcceptBox: @unchecked Sendable {
         private let lock = NSLock()
         private var channels: [any FrameChannel] = []

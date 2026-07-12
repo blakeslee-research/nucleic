@@ -13,15 +13,21 @@ import NucleicProtocol
 /// identical bytes on every transport.
 ///
 /// Lifecycle: `connect()` (async — mints the host membership, trades it for a connection
-/// token, opens + verifies the socket) must succeed before the listener joins the composite;
-/// a later socket drop closes every virtual channel (their `ConnectionHandler`s wind down and
-/// clients see the room lose its host via presence) and redials with capped backoff.
-/// Presence broadcasts reap channels for departed devices — the room socket outlives any one
-/// peer, so nothing else would ever finish a dead channel's stream.
+/// token, opens + verifies the socket) is attempted once up front so the common healthy case
+/// commits with accurate status — but its failure no longer writes the method off until the
+/// next restart: `start()` on an unconnected listener keeps redialing with capped backoff
+/// (the first connect races LAN/tailnet bring-up and login-time network churn by design, and
+/// losing that race is transient). A later socket drop closes every virtual channel (their
+/// `ConnectionHandler`s wind down and clients see the room lose its host via presence) and
+/// redials the same way. `statusChanged` reports each failed dial and the eventual
+/// (re)connect so the Settings status row tracks reality instead of freezing on the first
+/// error. Presence broadcasts reap channels for departed devices — the room socket outlives
+/// any one peer, so nothing else would ever finish a dead channel's stream.
 public final class RelayListener: SyncListener, @unchecked Sendable {
     public typealias Dial = @Sendable () async throws -> any RelayRoomSocket
 
     private let dial: Dial
+    private let retryDelay: @Sendable (Int) -> Duration
     private let lock = NSLock()
     private var socket: (any RelayRoomSocket)?
     private var channels: [Data: RelayRoomChannel] = [:]
@@ -29,9 +35,22 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
     private var pumpTask: Task<Void, Never>?
     private var stopped = false
 
-    public init(dial: @escaping Dial) {
+    /// Live room-socket health: a failure description per failed (re)dial, nil on each
+    /// (re)connect. Fires from the redial task — hop actors as needed. Set it before
+    /// `connect()`/`start()`; it is not synchronized for later mutation.
+    public var statusChanged: (@Sendable (String?) -> Void)?
+
+    public init(
+        dial: @escaping Dial,
+        retryDelay: @escaping @Sendable (Int) -> Duration = { .seconds(min(Double($0) * 2, 30)) }
+    ) {
         self.dial = dial
+        self.retryDelay = retryDelay
     }
+
+    /// Whether the room socket is currently up (the start commit point reads this to
+    /// resolve races between a late first connect and the health-row snapshot).
+    public var isConnected: Bool { locked { socket != nil } }
 
     /// Run `body` under the listener lock. Synchronous on purpose — `NSLock.lock` is
     /// unavailable from async contexts, so every async path funnels its state access here.
@@ -52,12 +71,14 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
     public func start() throws -> AsyncStream<any FrameChannel> {
         lock.lock()
         defer { lock.unlock() }
-        guard let socket else {
-            throw SyncTransportError.listenerFailed("relay listener started before connect()")
-        }
         let (stream, continuation) = AsyncStream<any FrameChannel>.makeStream()
         self.continuation = continuation
-        pump(socket)
+        if let socket {
+            pump(socket)
+        } else {
+            // connect() failed (or was never called): self-heal instead of starting dead.
+            redial()
+        }
         return stream
     }
 
@@ -131,8 +152,7 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
     }
 
     /// The room socket dropped: every relayed connection is gone. Close their channels and
-    /// redial with capped backoff (re-minting tokens each attempt — connection tokens live
-    /// two minutes).
+    /// redial.
     private func socketDied() {
         lock.lock()
         let wasStopped = stopped
@@ -146,14 +166,21 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
         dead?.close()
         for channel in open { channel.finish() }
         guard !wasStopped else { return }
+        statusChanged?(RelayAPI.Error.socketClosed.errorDescription ?? "The relay connection closed.")
+        redial()
+    }
 
+    /// Dial until a fresh room socket is up (capped backoff, re-minting tokens each attempt
+    /// — connection tokens live two minutes), then pump it. Shared by the launch path (the
+    /// first connect lost its race with LAN/tailnet bring-up or network churn) and a room
+    /// socket dying mid-run.
+    private func redial() {
         Task { [weak self] in
             var attempt = 0
             while let self {
                 if self.locked({ self.stopped }) { return }
                 attempt += 1
-                let backoff = min(Double(attempt) * 2, 30)
-                try? await Task.sleep(for: .seconds(backoff))
+                try? await Task.sleep(for: self.retryDelay(attempt))
                 do {
                     let socket = try await self.dial()
                     let stillWanted = self.locked {
@@ -165,8 +192,10 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
                         return
                     }
                     self.pump(socket)
+                    self.statusChanged?(nil)
                     return
                 } catch {
+                    self.statusChanged?(error.localizedDescription)
                     continue
                 }
             }

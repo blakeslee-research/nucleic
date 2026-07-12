@@ -7658,10 +7658,10 @@ public final class AppStore: ConflictArbiter {
             // the room WebSocket, each individually bounded) overlap the tailnet/LAN bring-up
             // below instead of serializing after them — an unreachable relay must cost the
             // start at most its own deadline, never hold LAN/tailnet hostage.
-            var relayStart: Task<(RelayAccess, RelayListener), any Error>?
+            var relayStart: Task<(RelayAccess, RelayListener, String?), Never>?
             if enabled.contains(.relay) {
                 relayStart = Task { [identity] in
-                    try await self.startRelayListener(identity: identity)
+                    await self.startRelayListener(identity: identity)
                 }
             }
 
@@ -7692,15 +7692,14 @@ public final class AppStore: ConflictArbiter {
             }
             #endif
             if let relayStart {
-                do {
-                    let (access, relayListener) = try await relayStart.value
-                    relayAccess = access
-                    syncRelayListener = relayListener
-                    children.append((.relay, relayListener))
-                } catch {
-                    relayAccess = nil
-                    health[.relay] = "Relay: \(error.localizedDescription)"
-                }
+                // The listener joins the composite even when its first connect failed — it
+                // keeps redialing from start() (launch-time churn is transient) and reports
+                // through relayStatusChanged; only the status row records the miss.
+                let (access, relayListener, initialFailure) = await relayStart.value
+                relayAccess = access
+                syncRelayListener = relayListener
+                children.append((.relay, relayListener))
+                if let initialFailure { health[.relay] = initialFailure }
             }
             guard !children.isEmpty else {
                 syncTransportHealth = health
@@ -7760,7 +7759,18 @@ public final class AppStore: ConflictArbiter {
                 for (transport, message) in failed {
                     health[transport] = "\(transport.label): \(message)"
                 }
-                syncActiveTransports = Set(transports).subtracting(failed.keys)
+                var inactive = Set(failed.keys)
+                // The relay's first connect may have lost its launch race (it keeps
+                // redialing) — or won it between the miss and this commit, in which case
+                // the recovery callback was already superseded by this snapshot.
+                if let relayListener = syncRelayListener, health[.relay] != nil {
+                    if relayListener.isConnected {
+                        health[.relay] = nil
+                    } else {
+                        inactive.insert(.relay)
+                    }
+                }
+                syncActiveTransports = Set(transports).subtracting(inactive)
                 syncTransportHealth = health
                 syncRunning = true
                 meshDiag(.peer, "mesh service started",
@@ -7777,10 +7787,13 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Enroll with the Nucleic Private Relay (X25519 proof-of-possession, mesh P2) and open
-    /// this Mac's room socket. Throwing here — relay unreachable, enrollment rejected —
-    /// degrades the method to a Settings status row; the returned listener redials on later
-    /// drops by itself.
-    private func startRelayListener(identity: DeviceIdentity) async throws -> (RelayAccess, RelayListener) {
+    /// this Mac's room socket. The first connect is awaited so the healthy case commits
+    /// green immediately — but a miss (relay unreachable, launch-time network churn: the
+    /// dial deliberately races LAN/tailnet bring-up) comes back as the status-row string
+    /// instead of a throw, and the listener still joins the composite and keeps redialing
+    /// from `start()`. One launch-time blip used to brand the relay "Not reachable" until
+    /// the next restart, with the very next dial attempt never coming.
+    private func startRelayListener(identity: DeviceIdentity) async -> (RelayAccess, RelayListener, String?) {
         let access = RelayAccess(identity: identity)
         let hostDeviceID = identity.hostID
         let listener = RelayListener(dial: {
@@ -7790,8 +7803,34 @@ public final class AppStore: ConflictArbiter {
             return try await RelayWebSocket.connect(
                 url: RelayAPI.webSocketURL(base: base, connectionToken: token))
         })
-        try await listener.connect()
-        return (access, listener)
+        listener.statusChanged = { [weak self, weak listener] failure in
+            Task { @MainActor [weak self] in
+                // Identity-checked so a stopped listener's in-flight dial can't stomp the
+                // row of its replacement from a later start pass.
+                guard let self, let listener, self.syncRelayListener === listener else { return }
+                self.relayStatusChanged(failure)
+            }
+        }
+        do {
+            try await listener.connect()
+            return (access, listener, nil)
+        } catch {
+            return (access, listener, "Relay: \(error.localizedDescription) Retrying…")
+        }
+    }
+
+    /// Live relay room-socket health from `RelayListener`'s redial loop: each failed dial
+    /// refreshes the Settings status row, and a (re)connect clears it and restores the
+    /// method to the active set.
+    private func relayStatusChanged(_ failure: String?) {
+        if let failure {
+            syncTransportHealth[.relay] = "Relay: \(failure) Retrying…"
+            syncActiveTransports.remove(.relay)
+        } else {
+            syncTransportHealth[.relay] = nil
+            syncActiveTransports.insert(.relay)
+            meshDiag(.peer, "relay room socket connected")
+        }
     }
 
     /// Mint a device's relay membership (the `SyncHost` post-hello push and the pairing QR).
