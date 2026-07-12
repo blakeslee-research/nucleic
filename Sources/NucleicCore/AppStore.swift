@@ -2226,6 +2226,15 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.isWorkingInBackground(name: name)
     }
 
+    /// A rolling tail of the named per-session VM's recent `mac_vm_exec` output — stdout, stderr, and the
+    /// `$ command` echoes — newest last. The live monitor renders this in a console under the guest screen
+    /// while ``macVMWorkingInBackground(name:)`` holds, so a headless-busy guest shows *what* it's running
+    /// rather than just a frozen frame. Empty when the service isn't wired or the VM has run nothing.
+    public func macVMBackgroundLog(name: String) async -> [MacVMLogLine] {
+        guard let macVMManager else { return [] }
+        return await macVMManager.backgroundLog(name: name)
+    }
+
     /// Show or hide the **operator-assist viewer** for the named session VM — the live, interactive
     /// guest window the user drives by hand when the agent calls `mac_vm_request_operator`. `visible:
     /// true` brings it on-screen (over which the walkthrough popup floats); `false` returns it

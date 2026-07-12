@@ -122,6 +122,22 @@ public actor MacVMEngine {
     /// Last spec seen per name, so `restart` (which only has a name) can recreate from disk.
     var lastSpec: [String: MacVMSpec] = [:]
 
+    /// A small rolling tail of each running guest's most recent `mac_vm_exec` output (stdout, stderr, and
+    /// the `$ command` echoes), keyed by name. Fed line-by-line from ``run(name:command:workdir:env:)`` as
+    /// a command streams, so the live monitor can show what a headless-busy guest is doing under its static
+    /// screen. Bounded to the last ``maxBackgroundLogLines`` lines; cleared when the VM stops. This is a
+    /// display convenience, not the command result — the full (capped) output still returns to the tool.
+    private var backgroundLogLines: [String: [MacVMLogLine]] = [:]
+    /// Per-VM monotonic line counter backing ``MacVMLogLine/id``, so ids stay stable as the window rolls
+    /// (dropping the oldest lines never renumbers the survivors).
+    private var backgroundLogSeq: [String: Int] = [:]
+    /// How many lines of background output to retain per guest — enough for a useful scrolling tail
+    /// without unbounded growth on a chatty build.
+    private static let maxBackgroundLogLines = 300
+    /// Hard cap on a single retained line's length, so one pathological multi-MB "line" (e.g. a base64
+    /// blob echoed with no newlines) can't balloon the buffer. Overflow is clipped with an ellipsis.
+    private static let maxBackgroundLogLineLength = 2000
+
     /// Admission/eviction policy for the concurrent-VM ceiling, injected by the app layer (`AppStore` —
     /// the only layer that knows chat state). Given the names of the VMs currently occupying slots, it
     /// returns those whose owning chat is *done* (no turn in flight — the brief idle-hold window a chat
@@ -541,10 +557,13 @@ public actor MacVMEngine {
         name: String, command: String, workdir: String?, env: [String: String] = [:]
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         let handle = try await execHandle(name: name, workdir: workdir, env: env, remoteBody: command)
-        // Drain both streams concurrently, then await exit — a big build must not deadlock on a full
-        // stderr pipe while we read stdout (or vice versa).
-        async let out = Self.collect(handle.stdoutLines)
-        async let err = Self.collect(handle.stderrLines)
+        // Echo the command into the guest's background-output tail, then drain both streams concurrently
+        // — tapping each line into that same tail as it arrives so the live monitor can show the running
+        // command's output under its static screen. Concurrent drain avoids deadlocking on a full stderr
+        // pipe while we read stdout (or vice versa); the exit is awaited after.
+        appendBackgroundLog(name: name, kind: .command, text: Self.commandMarker(command))
+        async let out = collectTapping(handle.stdoutLines, name: name, kind: .stdout)
+        async let err = collectTapping(handle.stderrLines, name: name, kind: .stderr)
         let stdout = await out
         let stderr = await err
         let code = await handle.wait()
@@ -601,6 +620,7 @@ public actor MacVMEngine {
         if let suspended = diskSuspended.removeValue(forKey: name) {
             try? FileManager.default.removeItem(at: suspended.bundle.savedStateURL)
             pauseFrames[name] = nil
+            clearBackgroundLog(name: name)
             return
         }
         guard let entry = live[name] else { return }
@@ -611,6 +631,7 @@ public actor MacVMEngine {
         #endif
         live[name] = nil
         pauseFrames[name] = nil
+        clearBackgroundLog(name: name)
         syncBackgroundActivity()
         signalSlotFreed()  // a slot just freed — wake a boot parked on the admission queue
     }
@@ -1067,6 +1088,75 @@ public actor MacVMEngine {
     /// POSIX single-quote a string for safe interpolation into a shell command.
     static func shQuote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    // MARK: - Background-output log (live monitor tail)
+
+    /// Newest-last snapshot of the named guest's recent `mac_vm_exec` output. Empty when the VM has run
+    /// nothing (or has stopped). Read by the app layer for the monitor's under-screen console.
+    func backgroundLog(name: String) -> [MacVMLogLine] {
+        backgroundLogLines[name] ?? []
+    }
+
+    /// Append one line to a guest's rolling background-output tail, assigning it the next per-VM id and
+    /// evicting the oldest lines past ``maxBackgroundLogLines``. Over-long lines are clipped so a single
+    /// runaway line can't defeat the ring's bound.
+    private func appendBackgroundLog(name: String, kind: MacVMLogLine.Kind, text: String) {
+        let clipped = text.count > Self.maxBackgroundLogLineLength
+            ? String(text.prefix(Self.maxBackgroundLogLineLength)) + "…"
+            : text
+        let id = backgroundLogSeq[name, default: 0]
+        backgroundLogSeq[name] = id + 1
+        var lines = backgroundLogLines[name] ?? []
+        lines.append(MacVMLogLine(id: id, kind: kind, text: clipped))
+        if lines.count > Self.maxBackgroundLogLines {
+            lines.removeFirst(lines.count - Self.maxBackgroundLogLines)
+        }
+        backgroundLogLines[name] = lines
+    }
+
+    /// Drop a guest's retained background output — on teardown, so a rebooted clone starts clean.
+    private func clearBackgroundLog(name: String) {
+        backgroundLogLines[name] = nil
+        backgroundLogSeq[name] = nil
+    }
+
+    /// The `$ <command>` echo written when an exec starts: the command's first line, trimmed, so a
+    /// multi-line heredoc reads as one marker rather than flooding the tail.
+    private static func commandMarker(_ command: String) -> String {
+        let firstLine = command.split(
+            separator: "\n", maxSplits: 1, omittingEmptySubsequences: false
+        ).first.map(String.init) ?? command
+        return "$ " + firstLine.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Drain a line stream exactly like ``collect`` (same cap + truncation marker) while *also* mirroring
+    /// each line into the guest's rolling background-output tail as it arrives — so the live monitor shows
+    /// a running command's output in near-real-time, not only once it finishes. Actor-isolated (unlike
+    /// static ``collect``) so it can touch the ring; the per-line `await` on the stream releases the actor
+    /// between lines, so the stdout and stderr drains still interleave and neither blocks the other.
+    private func collectTapping(
+        _ stream: AsyncThrowingStream<Data, Error>, name: String, kind: MacVMLogLine.Kind,
+        cap: Int = 64 * 1024
+    ) async -> String {
+        var lines: [String] = []
+        var bytes = 0
+        var truncated = false
+        do {
+            for try await line in stream {
+                let text = String(decoding: line, as: UTF8.self)
+                appendBackgroundLog(name: name, kind: kind, text: text)
+                if bytes < cap {
+                    lines.append(text)
+                    bytes += line.count + 1
+                } else {
+                    truncated = true
+                }
+            }
+        } catch { /* stream ended on error — return what we have */ }
+        var out = lines.joined(separator: "\n")
+        if truncated { out += "\n…[output truncated at \(cap / 1024) KB]" }
+        return out
     }
 
     /// Drain an async line stream into one newline-joined string, capped so a runaway build log

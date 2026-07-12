@@ -376,6 +376,14 @@ public actor MacVMManager {
         return Date().timeIntervalSince(last) < Self.backgroundExecLinger
     }
 
+    /// A rolling tail of the named VM's recent `mac_vm_exec` output (stdout, stderr, and `$ command`
+    /// echoes), newest last. The live monitor shows this in a console under the guest screen while
+    /// ``isWorkingInBackground(name:)`` holds, so the user can see *what* a headless-busy guest is doing.
+    /// Empty when the VM has run nothing or has stopped. No lifecycle effect.
+    public func backgroundLog(name: String) async -> [MacVMLogLine] {
+        await engine.backgroundLog(name: name)
+    }
+
     /// The macOS VMs currently running this process, for the settings panel.
     public func runningVMs() async -> [MacVMEntry] {
         await engine.runningVMs()
