@@ -578,6 +578,18 @@ actor ConnectionHandler {
             // per-channel minimums on top). Gated client-side on `WireCapabilities.canCast`.
             // Serves the catch-up pass, then live casts flow through `deliver`.
             await serveCastSubscribe(sub)
+        case .composerTyping(let typing):
+            // Live composer streaming: the device reports its draft and this host republishes
+            // it on the `composer.typing` cast channel, stamped with the authenticated sender's
+            // identity (a client can't cast — its host is the relay). Approve scope: the same
+            // trust that lets the device send input lets it stream a draft. Gated client-side on
+            // `WireCapabilities.canStreamComposer`.
+            guard grantedScope >= .approve else {
+                send(.error(WireError(
+                    code: .unauthorized, message: "scope too low", sessionID: typing.sessionID)))
+                return
+            }
+            await bridge.receiveComposerTyping(typing, from: deviceID)
         }
     }
 

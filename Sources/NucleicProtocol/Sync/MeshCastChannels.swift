@@ -16,6 +16,10 @@ public enum MeshCastChannel {
     public static let messages = "messages"
     /// Runner eligibility/capacity for mesh dispatch, latest per host. State (key = hostID).
     public static let runnerPresence = "runner.presence"
+    /// Live composer text for a session — who is typing a follow-up right now, and what.
+    /// State (key = sessionID): the latest typer per session; a tombstone clears the key
+    /// (sent / went idle), unlocking every watcher's composer.
+    public static let composerTyping = "composer.typing"
 }
 
 /// Per-channel policy for mesh casting: how a channel converges, who may read it, and how much
@@ -60,6 +64,10 @@ public enum CastChannelRegistry {
             return CastChannelPolicy(mode: .stream, maxEvents: 200, maxAge: 24 * 3600)
         case MeshCastChannel.runnerPresence:
             return CastChannelPolicy(mode: .state)
+        case MeshCastChannel.composerTyping:
+            // Casts are signals: the streamed draft is truncated at publish time
+            // (`ComposerTypingState.maxTextChars`), so the cap stays small.
+            return CastChannelPolicy(mode: .state, maxPayloadBytes: 16 * 1024)
         default:
             return CastChannelPolicy(mode: nil)
         }
@@ -348,5 +356,100 @@ public struct RunnerPresence: CastPayload, Equatable {
         self.canCreateProjects =
             try c.decodeIfPresent(Bool.self, forKey: .canCreateProjects) ?? false
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
+    }
+}
+
+// MARK: - Live composer typing ("composer.typing", state, key = sessionID)
+
+/// One device's live composer draft for a session (`typeID` `"nucleic.composer.typing.v1"`):
+/// published (throttled) while the user types a follow-up, tombstoned when they send or go
+/// idle. Watchers render `text` live and *lock their own composer* for the session while the
+/// entry is fresh — one typer per session at a time (hence key = sessionID, not per device).
+///
+/// The publishing HOST stamps `deviceID`/`deviceName`: a Mac typer publishes as itself; a
+/// phone's typing rides `ClientMsg.composerTyping` and the session's host republishes it on the
+/// phone's behalf (casts are HostMsg-only), stamping the authenticated connection's identity —
+/// a client can't forge who is typing.
+///
+/// Liveness is dual-guarded: the typer's side tombstones after `idleTimeout` without
+/// keystrokes, and every watcher *also* expires an entry `staleTimeout` after `at` — so a typer
+/// that vanishes mid-word (crash, dropped socket) can never leave composers locked mesh-wide.
+public struct ComposerTypingState: CastPayload, Equatable {
+    public static let typeID = "nucleic.composer.typing.v1"
+
+    /// Typing ends after this long without a keystroke: the typer's device (or the host
+    /// relaying a phone) publishes the tombstone that unlocks every watcher.
+    public static let idleTimeout: TimeInterval = 5
+    /// Watcher-side expiry for an entry that never got its tombstone: `idleTimeout` plus slack
+    /// for one publish interval and transit, so a healthy typer is always tombstoned first.
+    public static let staleTimeout: TimeInterval = idleTimeout + 3
+    /// Publish-time throttle: at most one cast per interval while typing (trailing edge kept,
+    /// so watchers always converge on the final text).
+    public static let minPublishInterval: TimeInterval = 0.25
+    /// Publish-time cap on the streamed draft — a live preview, not a transfer. Truncated,
+    /// never dropped, so a long draft still locks watchers.
+    public static let maxTextChars = 2000
+
+    public let sessionID: SessionID
+    /// The typing device (its hostID / paired deviceID) — watchers compare against their own
+    /// identity so the typer never locks itself.
+    public let deviceID: String
+    /// The typer's friendly name at publish time ("Blake's iPhone", "Studio").
+    public let deviceName: String
+    /// The draft so far, truncated to `maxTextChars`.
+    public let text: String
+    public let at: Date
+
+    public init(
+        sessionID: SessionID, deviceID: String, deviceName: String, text: String, at: Date
+    ) {
+        self.sessionID = sessionID
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+        self.text = String(text.prefix(Self.maxTextChars))
+        self.at = at
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionID, deviceID, deviceName, text, at
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionID = try c.decode(SessionID.self, forKey: .sessionID)
+        self.deviceID = try c.decodeIfPresent(String.self, forKey: .deviceID) ?? ""
+        self.deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.at = try c.decodeIfPresent(Date.self, forKey: .at) ?? .distantPast
+    }
+
+    /// Whether this entry still locks watchers at `now` (watcher-side crash guard).
+    public func isFresh(at now: Date) -> Bool {
+        now.timeIntervalSince(at) < Self.staleTimeout
+    }
+}
+
+/// The client→host report riding `ClientMsg.composerTyping`: what this device's composer for
+/// `sessionID` holds right now. `active: false` (send / cleared / went idle) asks the host to
+/// tombstone the session's typing entry. The host stamps the sender's identity from the
+/// authenticated connection — the struct deliberately carries none.
+public struct WireComposerTyping: Sendable, Codable, Equatable {
+    public let sessionID: SessionID
+    /// The draft so far; ignored when `active` is false.
+    public let text: String
+    /// True while typing continues; false ends it (send or idle).
+    public let active: Bool
+
+    public init(sessionID: SessionID, text: String, active: Bool) {
+        self.sessionID = sessionID
+        self.text = text
+        self.active = active
+    }
+
+    private enum CodingKeys: String, CodingKey { case sessionID, text, active }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionID = try c.decode(SessionID.self, forKey: .sessionID)
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
     }
 }

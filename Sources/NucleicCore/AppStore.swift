@@ -972,6 +972,23 @@ public final class AppStore: ConflictArbiter {
     public internal(set) var runnerPresenceByHost: [String: RunnerPresence] = [:]
     /// Debounce for `publishRunnerPresence` (presence publishes on change, never as a heartbeat).
     var presencePublishTask: Task<Void, Never>?
+    /// The live remote typer per session (mesh composer streaming) — folded from
+    /// `composer.typing` casts, *other* devices only (this device's own entries are skipped, so
+    /// a typer never locks itself). Views lock the session's composer and render the streamed
+    /// draft while an entry is present; expiry-guarded locally so a typer that vanished without
+    /// its tombstone can't leave the composer locked.
+    public internal(set) var composerTypingBySession: [SessionID: ComposerTypingState] = [:]
+    /// Composer-streaming publisher bookkeeping, keyed by session: the throttle's in-flight
+    /// trailing-edge publish, the last publish time, the newest not-yet-published draft, the
+    /// idle-stop timer, and which device the session's current entry was published for (this
+    /// Mac itself, or the client it relays — the tombstone must name the same device).
+    var composerPublishTasks: [SessionID: Task<Void, Never>] = [:]
+    var composerLastPublishAt: [SessionID: Date] = [:]
+    var composerPendingText: [SessionID: String] = [:]
+    var composerIdleTasks: [SessionID: Task<Void, Never>] = [:]
+    var composerPublishedDevice: [SessionID: (deviceID: String, deviceName: String)] = [:]
+    /// Watcher-side expiry timers for `composerTypingBySession` (the crash guard).
+    var composerRemoteExpiryTasks: [SessionID: Task<Void, Never>] = [:]
     /// Cached repo-identity descriptors (root commit / normalized remote are stable; probing is
     /// a git round-trip we don't want on every presence publish).
     var projectDescriptorCache: [ProjectID: ProjectDescriptor] = [:]
@@ -8467,6 +8484,9 @@ extension AppStore: SyncHostBridge {
             // Mesh casting: served whenever the metadata store persists casts (GRDB v27) —
             // both the cockpit Mac and nucleicd run that store.
             canCast: database is any CastPersisting,
+            // Live composer streaming rides the cast machinery, so it's available exactly
+            // when casting is.
+            canStreamComposer: database is any CastPersisting,
             // Mesh dispatch: this host answers `startChat(requestID:)` with a correlated,
             // idempotent `chatStarted` (whether it *accepts* is the Settings toggle, checked
             // per request — the capability is the protocol contract, not the policy).
@@ -9485,6 +9505,7 @@ extension AppStore: SyncHostBridge {
             appendToActivityFeed([cast])
             deliverMeshMessages([cast])
             updateRunnerPresence([cast])
+            updateComposerTyping([cast])
         } catch {
             castLog.error("cast publish failed on \(channel, privacy: .public): \(error)")
         }
@@ -9662,6 +9683,148 @@ extension AppStore: SyncHostBridge {
         // chance to place a parked dispatch. Fire-and-forget + single-flight.
         if changed, queuedMeshDispatchCount > 0 {
             Task { [weak self] in await self?.retryQueuedMeshDispatches() }
+        }
+    }
+
+    // MARK: Live composer streaming (the "composer.typing" state channel)
+
+    /// A session composer's draft changed on THIS Mac — stream it to the mesh (throttled) and
+    /// (re)arm the idle stop. An emptied field ends the typing immediately (the tombstone
+    /// unlocks every watcher) rather than streaming an empty draft.
+    public func composerDraftChanged(_ sessionID: SessionID, text: String) {
+        guard !text.isEmpty else { composerDraftEnded(sessionID); return }
+        streamComposerText(sessionID, text: text, deviceID: castOriginID, deviceName: syncHostName)
+    }
+
+    /// Typing in THIS Mac's composer finished — sent, cleared, or the chat closed.
+    public func composerDraftEnded(_ sessionID: SessionID) {
+        endComposerTyping(sessionID, deviceID: castOriginID)
+    }
+
+    /// A client's live composer report (`ClientMsg.composerTyping`) — republish it on the
+    /// client's behalf, stamped with the authenticated connection's identity (a client can't
+    /// cast, and can't forge who is typing). The idle stop is armed here too, so a phone that
+    /// vanishes mid-word still gets its entry tombstoned for the whole mesh.
+    public func receiveComposerTyping(_ typing: WireComposerTyping, from deviceID: String) async {
+        guard typing.active, !typing.text.isEmpty else {
+            endComposerTyping(typing.sessionID, deviceID: deviceID)
+            return
+        }
+        let label = pairedDevices.first { $0.deviceID == deviceID }?.label
+        let name = label.flatMap { $0.isEmpty ? nil : $0 } ?? "another device"
+        streamComposerText(typing.sessionID, text: typing.text, deviceID: deviceID, deviceName: name)
+    }
+
+    /// Publisher core: remember the newest draft + whose it is, arm the idle stop, and flush
+    /// through the throttle — immediately when the window is clear, else as one trailing
+    /// publish when it closes (watchers always converge on the final text).
+    private func streamComposerText(
+        _ sessionID: SessionID, text: String, deviceID: String, deviceName: String
+    ) {
+        // A different device took over the session's key (a race — composers lock while
+        // someone types, so takeover is exceptional; last writer wins): drop the previous
+        // holder's pending state so its trailing publish can't resurrect stale text.
+        if let held = composerPublishedDevice[sessionID], held.deviceID != deviceID {
+            composerPublishTasks[sessionID]?.cancel()
+            composerPublishTasks[sessionID] = nil
+            composerPendingText[sessionID] = nil
+        }
+        composerPublishedDevice[sessionID] = (deviceID, deviceName)
+        composerPendingText[sessionID] = text
+        scheduleComposerIdleStop(sessionID, deviceID: deviceID)
+        guard composerPublishTasks[sessionID] == nil else { return }  // trailing edge armed
+        let elapsed = now().timeIntervalSince(composerLastPublishAt[sessionID] ?? .distantPast)
+        let delay = max(0, ComposerTypingState.minPublishInterval - elapsed)
+        composerPublishTasks[sessionID] = Task { [weak self] in
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            guard !Task.isCancelled else { return }
+            await self?.flushComposerDraft(sessionID)
+        }
+    }
+
+    /// One throttle-window flush: publish the newest pending draft as the session's state entry.
+    private func flushComposerDraft(_ sessionID: SessionID) async {
+        composerPublishTasks[sessionID] = nil
+        guard let text = composerPendingText.removeValue(forKey: sessionID),
+              let device = composerPublishedDevice[sessionID] else { return }
+        composerLastPublishAt[sessionID] = now()
+        let state = ComposerTypingState(
+            sessionID: sessionID, deviceID: device.deviceID, deviceName: device.deviceName,
+            text: text, at: now())
+        guard let payload = state.encodedCastPayload() else { return }
+        await publishCast(
+            channel: MeshCastChannel.composerTyping, typeID: ComposerTypingState.typeID,
+            key: sessionID.rawValue, payload: payload)
+    }
+
+    /// End a device's typing for a session (send / cleared / idle / relay said stop): drop the
+    /// publisher bookkeeping and — if anything was actually published — tombstone the state
+    /// entry so every watcher unlocks. Device-guarded: an end from a device that no longer
+    /// holds the session's entry (a stale race loser) clears nothing.
+    private func endComposerTyping(_ sessionID: SessionID, deviceID: String) {
+        guard let held = composerPublishedDevice[sessionID], held.deviceID == deviceID else { return }
+        composerPublishTasks[sessionID]?.cancel()
+        composerPublishTasks[sessionID] = nil
+        composerPendingText[sessionID] = nil
+        composerIdleTasks[sessionID]?.cancel()
+        composerIdleTasks[sessionID] = nil
+        composerPublishedDevice[sessionID] = nil
+        guard composerLastPublishAt.removeValue(forKey: sessionID) != nil else { return }
+        let tombstone = ComposerTypingState(
+            sessionID: sessionID, deviceID: held.deviceID, deviceName: held.deviceName,
+            text: "", at: now())
+        guard let payload = tombstone.encodedCastPayload() else { return }
+        Task { [weak self] in
+            await self?.publishCast(
+                channel: MeshCastChannel.composerTyping, typeID: ComposerTypingState.typeID,
+                key: sessionID.rawValue, payload: payload, deleted: true)
+        }
+    }
+
+    /// Re-arm the typer-side idle stop: `idleTimeout` with no fresh draft ends the typing.
+    private func scheduleComposerIdleStop(_ sessionID: SessionID, deviceID: String) {
+        composerIdleTasks[sessionID]?.cancel()
+        composerIdleTasks[sessionID] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(ComposerTypingState.idleTimeout))
+            guard !Task.isCancelled else { return }
+            self?.endComposerTyping(sessionID, deviceID: deviceID)
+        }
+    }
+
+    /// Fold composer-typing casts into the watcher projection: fresh entries from other devices
+    /// lock (and render into) the session's composer; tombstones — and local expiry, for a
+    /// typer that vanished without one — unlock it.
+    private func updateComposerTyping(_ casts: [WireCast]) {
+        for cast in casts where cast.channel == MeshCastChannel.composerTyping {
+            guard let state = ComposerTypingState.decode(cast) else { continue }
+            if cast.deleted {
+                guard composerTypingBySession[state.sessionID]?.deviceID == state.deviceID
+                else { continue }
+                composerTypingBySession[state.sessionID] = nil
+                composerRemoteExpiryTasks[state.sessionID]?.cancel()
+                composerRemoteExpiryTasks[state.sessionID] = nil
+                continue
+            }
+            // Own typing (echoed back through the local publish fold) never locks this
+            // composer; an entry already past its window (a catch-up replay) never locks at all.
+            guard state.deviceID != castOriginID, state.isFresh(at: now()) else { continue }
+            composerTypingBySession[state.sessionID] = state
+            scheduleComposerRemoteExpiry(state.sessionID, publishedAt: state.at)
+        }
+    }
+
+    /// Arm (or re-arm) the watcher-side expiry for a session's typing entry.
+    private func scheduleComposerRemoteExpiry(_ sessionID: SessionID, publishedAt: Date) {
+        composerRemoteExpiryTasks[sessionID]?.cancel()
+        let deadline = publishedAt.addingTimeInterval(ComposerTypingState.staleTimeout)
+        let delay = max(0, deadline.timeIntervalSince(now()))
+        composerRemoteExpiryTasks[sessionID] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            guard let entry = self.composerTypingBySession[sessionID],
+                  !entry.isFresh(at: self.now()) else { return }
+            self.composerTypingBySession[sessionID] = nil
+            self.composerRemoteExpiryTasks[sessionID] = nil
         }
     }
 
@@ -10116,6 +10279,7 @@ extension AppStore: SyncHostBridge {
                     appendToActivityFeed(fresh)
                     deliverMeshMessages(fresh)
                     updateRunnerPresence(fresh)
+                    updateComposerTyping(fresh)
                 }
             case .catchUp(let batch):
                 if batch.reset {
@@ -10129,6 +10293,7 @@ extension AppStore: SyncHostBridge {
                         appendToActivityFeed(batch.casts)
                         deliverMeshMessages(batch.casts)
                         updateRunnerPresence(batch.casts)
+                        updateComposerTyping(batch.casts)
                     }
                 } else {
                     let fresh = try await castStore.ingestCasts(batch.casts)
@@ -10137,6 +10302,7 @@ extension AppStore: SyncHostBridge {
                         appendToActivityFeed(fresh)
                         deliverMeshMessages(fresh)
                         updateRunnerPresence(fresh)
+                        updateComposerTyping(fresh)
                     }
                 }
             }
