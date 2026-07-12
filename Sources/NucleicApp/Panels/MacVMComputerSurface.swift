@@ -287,23 +287,34 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         let view = e.view, window = e.window
         switch input {
         case let .move(x, y):
-            postMouse(.mouseMoved, at: guestPoint(x, y), window: window, view: view)
+            await postMouseSequence(
+                [.init(type: .mouseMoved, point: guestPoint(x, y))], window: window)
             e.cursor = CGPoint(x: x, y: y)
 
         case let .click(x, y, button, count):
             let p = guestPoint(x, y)
-            postMouse(.mouseMoved, at: p, window: window, view: view)
             let (down, up): (NSEvent.EventType, NSEvent.EventType) =
                 button == .right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
-            postMouse(down, at: p, window: window, view: view, clickCount: count)
-            postMouse(up, at: p, window: window, view: view, clickCount: count)
+            var steps = [MouseStep(type: .mouseMoved, point: p)]
+            // A double click is two complete gestures whose second pair carries clickCount=2. Sending
+            // one pair marked as count 2 skips the first click and is not AppKit's double-click shape.
+            for click in 1...max(1, count) {
+                steps.append(MouseStep(type: down, point: p, clickCount: click))
+                steps.append(MouseStep(type: up, point: p, clickCount: click))
+            }
+            await postMouseSequence(steps, window: window)
             e.cursor = CGPoint(x: x, y: y)
 
         case let .drag(fromX, fromY, toX, toY):
             let from = guestPoint(fromX, fromY), to = guestPoint(toX, toY)
-            postMouse(.leftMouseDown, at: from, window: window, view: view)
-            postMouse(.leftMouseDragged, at: to, window: window, view: view)
-            postMouse(.leftMouseUp, at: to, window: window, view: view)
+            await postMouseSequence(
+                [
+                    .init(type: .mouseMoved, point: from),
+                    .init(type: .leftMouseDown, point: from),
+                    .init(type: .leftMouseDragged, point: to),
+                    .init(type: .leftMouseUp, point: to),
+                ],
+                window: window)
             e.cursor = CGPoint(x: toX, y: toY)
 
         case let .scroll(_, _, dx, dy):
@@ -327,15 +338,33 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         NSPoint(x: CGFloat(x), y: CGFloat(Self.fbHeight - y))
     }
 
-    private func postMouse(
-        _ type: NSEvent.EventType, at p: NSPoint, window: NSWindow, view: NSView, clickCount: Int = 1
-    ) {
-        guard let e = NSEvent.mouseEvent(
-            with: type, location: p, modifierFlags: [],
-            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-            context: nil, eventNumber: 0, clickCount: clickCount, pressure: type.isMouseDown ? 1 : 0)
-        else { return }
-        window.sendEvent(e)
+    private struct MouseStep {
+        let type: NSEvent.EventType
+        let point: NSPoint
+        var clickCount = 1
+    }
+
+    /// Queue a COMPLETE mouse gesture through AppKit rather than synchronously calling
+    /// `window.sendEvent` for each piece. `VZVirtualMachineView.mouseDown(with:)` may enter AppKit's
+    /// mouse-tracking loop and wait for the matching mouse-up/drag event. With synchronous dispatch the
+    /// down call therefore never returned, the following up call was never reached, and the main actor
+    /// (including the VM monitor and MCP reply) wedged. Posting the entire sequence first lets that
+    /// tracking loop consume its release event normally.
+    private func postMouseSequence(_ steps: [MouseStep], window: NSWindow) async {
+        var posted = false
+        for step in steps {
+            guard let event = NSEvent.mouseEvent(
+                with: step.type, location: step.point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: step.clickCount,
+                pressure: step.type.isMouseDown ? 1 : 0)
+            else { continue }
+            NSApp.postEvent(event, atStart: false)
+            posted = true
+        }
+        // `send` is awaited immediately before framebuffer capture. Suspend the main actor briefly so
+        // NSApplication can drain the queued gesture and the returned screenshot reflects the action.
+        if posted { try? await Task.sleep(for: .milliseconds(20)) }
     }
 
     private func postScroll(dx: Int, dy: Int, view: NSView) {

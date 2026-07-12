@@ -735,6 +735,11 @@ import Testing
 
     // MARK: - Computer-use command builders
 
+    @Test func hostSurfaceComputerActionsHaveAFiniteTimeout() {
+        #expect(MacVMEngine.surfaceComputerActionTimeoutSeconds > 0)
+        #expect(MacVMEngine.surfaceComputerActionTimeoutSeconds <= 30)
+    }
+
     @Test func asuserWrapsForAquaSession() {
         #expect(MacVMEngine.asuser("/usr/sbin/screencapture -x")
             == "launchctl asuser $(id -u) /usr/sbin/screencapture -x")
