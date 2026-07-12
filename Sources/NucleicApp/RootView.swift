@@ -527,6 +527,10 @@ struct RootView: View {
         // full-bleed — only the scrollable content is padded.
         .safeAreaPadding(.horizontal, 5)
         .scrollContentBackground(.hidden)
+        // Kill the list's elastic overscroll: the top rubber-band bounce is a relayout that
+        // makes the unified toolbar's Liquid Glass momentarily re-sample the BuildBanner beneath
+        // it, flashing the toolbar buttons the banner tint on scroll-up (see the configurator).
+        .background { SidebarScrollElasticityConfigurator() }
     }
 
     /// A hidden, non-interactive recent-session row used only to measure one card's height
