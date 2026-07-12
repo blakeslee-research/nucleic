@@ -153,6 +153,27 @@ import Testing
                     ToolInputDelta(toolCallID: "toolu_99", partialJSON: #"{"command":"#))))
     }
 
+    /// The authoritative whole-message event for Write contains the entire file as one JSON
+    /// string. Keep a multi-byte, multi-megabyte payload exact so neither byte-oriented framing nor
+    /// String/JSON decoding can silently impose a text-length limit.
+    @Test(.timeLimit(.minutes(1))) func multiMegabyteWriteInputIsPreservedExactly() throws {
+        let content = String(repeating: "é", count: 1_000_000)  // 1M scalars, 2M UTF-8 bytes
+        let line =
+            #"{"type":"assistant","message":{"id":"m-large","role":"assistant","content":[{"type":"tool_use","id":"toolu-large","name":"Write","input":{"file_path":"/tmp/large.txt","content":""#
+            + content
+            + #""}}]},"session_id":"s"}"#
+
+        let kinds = ClaudeStreamDecoder().decode(line: Data(line.utf8)).map(\.kind)
+        let completed = kinds.compactMap { kind -> ToolCall? in
+            guard case .toolCallCompleted(let call) = kind else { return nil }
+            return call
+        }
+        let call = try #require(completed.first)
+        #expect(call.name == "Write")
+        #expect(call.input["file_path"]?.stringValue == "/tmp/large.txt")
+        #expect(call.input["content"]?.stringValue == content)
+    }
+
     @Test func unknownEventBecomesRawNotCrash() {
         let decoder = ClaudeStreamDecoder()
         let unknown = #"{"type":"hologram","payload":{"v":2}}"#

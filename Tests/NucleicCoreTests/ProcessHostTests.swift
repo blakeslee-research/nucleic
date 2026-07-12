@@ -4,6 +4,28 @@ import Testing
 @testable import NucleicCore
 
 @Suite struct ProcessHostTests {
+    /// A large Write arrives as one newline-free JSON object split across many pipe reads. Framing
+    /// must inspect each byte once rather than rescanning the growing prefix after every chunk.
+    /// Keep this direct (rather than relying on OS pipe chunk sizes) so the regression reliably
+    /// exercises thousands of boundaries, then prove the delimiter and following event stay intact.
+    @Test(.timeLimit(.minutes(1))) func lineSplitterHandlesMultiMegabyteWriteIncrementally() throws {
+        let splitter = LineSplitter()
+        let chunk = Data(repeating: UInt8(ascii: "W"), count: 1_024)
+        let chunkCount = 4_096  // 4 MiB spread across 4,096 native-stream chunks
+
+        for _ in 0..<chunkCount {
+            #expect(splitter.push(chunk).isEmpty)
+        }
+
+        let lines = splitter.push(Data("\nnext-event\n".utf8))
+        try #require(lines.count == 2)
+        #expect(lines[0].count == chunk.count * chunkCount)
+        #expect(lines[0].first == UInt8(ascii: "W"))
+        #expect(lines[0].last == UInt8(ascii: "W"))
+        #expect(String(decoding: lines[1], as: UTF8.self) == "next-event")
+        #expect(splitter.drain() == nil)
+    }
+
     /// A stdout line far larger than the OS pipe buffer must arrive intact, and the
     /// line after it must still be delivered. This is the regression behind a big
     /// tool-result truncating mid-line — which dropped everything the agent streamed
