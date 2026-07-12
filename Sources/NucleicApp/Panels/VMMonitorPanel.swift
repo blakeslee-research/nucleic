@@ -250,21 +250,22 @@ struct VMMonitorPanel: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// A partially-transparent layer over the live frame telling the user the guest is busy even though
-    /// its screen isn't moving — shown while a `mac_vm_exec` command runs without any computer-use action
-    /// driving the UI. Dims the frozen frame just enough to read as inactive without hiding it.
+    /// A dark layer over the live frame telling the user the guest is busy even though its screen isn't
+    /// moving — shown while a `mac_vm_exec` command runs without any computer-use action driving the UI.
+    /// It deliberately matches the paused overlay so both inactive-looking monitor states read alike.
     private var backgroundWorkingOverlay: some View {
         ZStack {
-            Color.black.opacity(0.45)
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
+            Color(white: 0.08).opacity(0.72)
+            VStack(spacing: 10) {
+                Image(systemName: "apple.terminal.circle.fill")
+                    .font(.system(size: 40, weight: .semibold))
                 Text("Working in the background…")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.white)
+                    .font(.title3.weight(.semibold))
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial, in: Capsule())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .environment(\.colorScheme, .dark)
         }
         .transition(.opacity)
