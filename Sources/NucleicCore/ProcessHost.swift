@@ -268,6 +268,12 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
 final class LineSplitter: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = Data()
+    /// Number of bytes at the front of `buffer` already inspected for a newline. A native
+    /// stream-json event can be several megabytes when a Write tool carries a large file, and
+    /// pipe reads deliver that one line in many small chunks. Restarting the search at byte zero
+    /// for every chunk makes framing quadratic in the tool input's length and can wedge the decode
+    /// loop even though no bytes were lost.
+    private var scannedCount = 0
 
     /// Append a chunk; return every complete line it produced (newline stripped, CR-trimmed).
     func push(_ chunk: Data) -> [Data] {
@@ -275,14 +281,23 @@ final class LineSplitter: @unchecked Sendable {
         buffer.append(chunk)
         var lines: [Data] = []
         var start = buffer.startIndex
-        while let newline = buffer[start...].firstIndex(of: 0x0A) {
+        // Everything before `scannedCount` was proven newline-free by an earlier push. Begin at
+        // the first newly appended byte; after finding a newline, scan the remainder normally.
+        var searchStart = buffer.index(
+            buffer.startIndex, offsetBy: min(scannedCount, buffer.count))
+        while searchStart < buffer.endIndex,
+              let newline = buffer[searchStart...].firstIndex(of: 0x0A) {
             var line = Data(buffer[start..<newline])
             if line.last == 0x0D { line.removeLast() }
             lines.append(line)
             start = buffer.index(after: newline)
+            searchStart = start
         }
         // Rebase the unconsumed remainder so indices stay zero-based.
         buffer = start == buffer.startIndex ? buffer : Data(buffer[start...])
+        // The entire remainder has now been searched. The next push only needs to inspect bytes
+        // appended after it, making total scan work linear in the stream size.
+        scannedCount = buffer.count
         return lines
     }
 
@@ -290,7 +305,10 @@ final class LineSplitter: @unchecked Sendable {
     func drain() -> Data? {
         lock.lock(); defer { lock.unlock() }
         guard !buffer.isEmpty else { return nil }
-        defer { buffer.removeAll() }
+        defer {
+            buffer.removeAll()
+            scannedCount = 0
+        }
         return buffer
     }
 }
