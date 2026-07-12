@@ -100,10 +100,13 @@ public actor SessionTransferCoordinator {
         await channel.send(.transferOffer(package.offer))
         let accept = try await expectAccept()
 
-        // 2. Build the bundle against what the destination has, then stream every item.
+        // 2. Build the bundle against what the destination has, then stream every item — except
+        //    the ones the destination already holds whole (`alreadyHaveItems`, e.g. a transcript
+        //    it adopted from its mesh mirror): those it staged itself, so streaming them would
+        //    only re-send bytes the mesh already synced.
         _ = try await package.buildBundle(haveSHAs: accept.haveSHAs)
         try await store.updateTransferState(transferID: package.transferID, to: .streaming, at: now)
-        for kind in package.streamOrder {
+        for kind in package.streamOrder where !accept.alreadyHaveItems.contains(kind) {
             try await streamItem(kind, resumeFrom: accept.resumeFrom[kind] ?? 0)
         }
 

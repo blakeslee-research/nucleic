@@ -62,6 +62,19 @@ public protocol TransferImportEnvironment: Sendable {
     ) -> URL?
     /// Activate a freshly-imported session: build its controller and broadcast its arrival.
     func didActivateTransferredSession(_ session: Session) async
+    /// The local mesh-synced mirror of `sessionID`'s transcript, when this device holds one that
+    /// is **complete through `minSeq`** (full-transcript mesh sync keeps active sessions
+    /// mirrored on every Mac). A non-nil URL lets the importer adopt the mirror instead of
+    /// having the source stream the transcript — the "the mesh already synced it" fast path for
+    /// between-turn Carbon moves. Return nil when unmirrored or behind; the transcript then
+    /// rides the ordinary chunk stream. Default: nil (hosts without a mirror store).
+    func mirroredTranscript(sessionID: SessionID, from deviceID: String, minSeq: UInt64) async -> URL?
+}
+
+extension TransferImportEnvironment {
+    public func mirroredTranscript(
+        sessionID: SessionID, from deviceID: String, minSeq: UInt64
+    ) async -> URL? { nil }
 }
 
 /// A concrete `TransferImportEnvironment` the app builds by passing its transcripts dir plus two
@@ -72,15 +85,18 @@ public struct StandardTransferImportEnvironment: TransferImportEnvironment {
     public let transcriptsDir: URL
     private let resolve: @Sendable (ProjectDescriptor) async -> Project?
     private let activate: @Sendable (Session) async -> Void
+    private let mirror: (@Sendable (SessionID, String, UInt64) async -> URL?)?
 
     public init(
         transcriptsDir: URL,
         resolveProject: @escaping @Sendable (ProjectDescriptor) async -> Project?,
-        didActivate: @escaping @Sendable (Session) async -> Void
+        didActivate: @escaping @Sendable (Session) async -> Void,
+        mirroredTranscript: (@Sendable (SessionID, String, UInt64) async -> URL?)? = nil
     ) {
         self.transcriptsDir = transcriptsDir
         self.resolve = resolveProject
         self.activate = didActivate
+        self.mirror = mirroredTranscript
     }
 
     public func resolveProject(_ descriptor: ProjectDescriptor) async -> Project? {
@@ -89,6 +105,12 @@ public struct StandardTransferImportEnvironment: TransferImportEnvironment {
 
     public func didActivateTransferredSession(_ session: Session) async {
         await activate(session)
+    }
+
+    public func mirroredTranscript(
+        sessionID: SessionID, from deviceID: String, minSeq: UInt64
+    ) async -> URL? {
+        await mirror?(sessionID, deviceID, minSeq)
     }
 
     public func nativeTranscriptDestination(

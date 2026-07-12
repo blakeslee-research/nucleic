@@ -204,11 +204,19 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// nothing), which is what makes timeout-retry safe. Optional/additive: an older host
     /// ignores it (and simply never acks — such hosts aren't Mesh candidates).
     public let requestID: String?
+    /// Carbon (mesh work queue): the device this chat was dispatched FROM when the user chose
+    /// the "Carbon" run target. Non-nil ⇒ the session is *Carbon-managed*: the owning host keeps
+    /// it on the optimal mesh host between turns (rebalancing via session transfer), and neither
+    /// dispatch nor rebalancing may ever place it on this device — "Carbon" means "anywhere on
+    /// the mesh but here". Optional/additive: an older host ignores it and simply runs the chat
+    /// unmanaged.
+    public let carbonOriginDeviceID: String?
 
     public init(
         projectID: ProjectID, message: String, model: String? = nil, effort: String? = nil,
         baseBranch: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
-        attachments: [WireAttachment] = [], requestID: String? = nil
+        attachments: [WireAttachment] = [], requestID: String? = nil,
+        carbonOriginDeviceID: String? = nil
     ) {
         self.projectID = projectID
         self.message = message
@@ -219,11 +227,12 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.auto = auto
         self.attachments = attachments
         self.requestID = requestID
+        self.carbonOriginDeviceID = carbonOriginDeviceID
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
-        case requestID
+        case requestID, carbonOriginDeviceID
     }
 
     public init(from decoder: Decoder) throws {
@@ -238,6 +247,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         // Older senders omit `attachments` — default to none rather than failing to decode.
         attachments = try c.decodeIfPresent([WireAttachment].self, forKey: .attachments) ?? []
         requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
+        carbonOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .carbonOriginDeviceID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -253,6 +263,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         // to the pre-attachment wire form.
         if !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
         try c.encodeIfPresent(requestID, forKey: .requestID)
+        try c.encodeIfPresent(carbonOriginDeviceID, forKey: .carbonOriginDeviceID)
     }
 }
 

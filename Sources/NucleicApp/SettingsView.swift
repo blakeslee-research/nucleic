@@ -2485,10 +2485,11 @@ private struct RemoteSettingsTab: View {
             }
 
             Group {
-                Section("Mesh dispatch") {
-                    Toggle("Accept mesh-dispatched chats", isOn: $acceptsMeshDispatch)
-                    Text("Lets the composer's \"Mesh\" destination on your other Macs auto-route "
-                        + "new chats here when this host is the best fit.")
+                Section("Carbon dispatch") {
+                    Toggle("Accept Carbon-dispatched chats", isOn: $acceptsMeshDispatch)
+                    Text("Lets the composer's \"Carbon\" destination on your other devices "
+                        + "auto-route new chats here when this host is the best fit — and lets "
+                        + "idle Carbon chats move here between turns when this host frees up.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)

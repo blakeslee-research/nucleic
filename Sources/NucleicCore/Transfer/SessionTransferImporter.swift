@@ -117,6 +117,9 @@ public actor SessionTransferImporter {
         }
         let entry = Staging(offer: offer, project: project, sourceDeviceID: deviceID, dir: dir)
         staging[offer.transferID] = entry
+        // Mesh-mirror fast path: adopt the transcript from the local full-transcript mirror when
+        // it's current, so the source only streams the git bundle (the Carbon between-turn move).
+        await adoptMirroredTranscript(entry)
         return [.transferAccept(await accept(for: entry))]
     }
 
@@ -127,7 +130,35 @@ public actor SessionTransferImporter {
         for kind in entry.expected { resume[kind] = entry.received[kind] ?? 0 }
         return TransferAccept(
             transferID: entry.offer.transferID, resolvedProjectID: entry.project.id,
-            haveSHAs: have, resumeFrom: resume)
+            haveSHAs: have, resumeFrom: resume,
+            alreadyHaveItems: entry.complete.sorted { $0.rawValue < $1.rawValue })
+    }
+
+    /// Adopt the session's transcript from this device's mesh transcript mirror instead of the
+    /// chunk stream, when the mirror holds everything the offer describes (`heldSeq >=
+    /// record.lastSeq` — the environment enforces it via `minSeq`). Events carry canonical
+    /// source-assigned seqs and are host-invariant, so a current mirror IS the transcript; the
+    /// header is rewritten at staging either way. Any copy failure just leaves the ordinary
+    /// stream path in place. Only meaningful for a fresh offer (a resume already has bytes).
+    private func adoptMirroredTranscript(_ entry: Staging) async {
+        guard !entry.complete.contains(.transcript), (entry.received[.transcript] ?? 0) == 0,
+              entry.offer.record.lastSeq > 0,
+              let descriptor = entry.offer.knownItems.first(where: { $0.kind == .transcript }),
+              let mirror = await environment.mirroredTranscript(
+                  sessionID: entry.offer.record.sessionID, from: entry.sourceDeviceID,
+                  minSeq: entry.offer.record.lastSeq)
+        else { return }
+        let dest = entry.dir.appendingPathComponent(fileName(for: .transcript))
+        do {
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.copyItem(at: mirror, to: dest)
+            entry.received[.transcript] = descriptor.chunkCount
+            entry.chunkCounts[.transcript] = descriptor.chunkCount
+            entry.itemHashes[.transcript] = descriptor.sha256
+            entry.complete.insert(.transcript)
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+        }
     }
 
     // MARK: - Chunk
@@ -395,6 +426,8 @@ public actor SessionTransferImporter {
             model: record.model, effort: record.effort, lastSeq: record.lastSeq,
             transcriptPath: transcriptPath, nativeTranscriptPath: nativeTranscriptPath,
             arrivedFromDeviceID: arrivedFromDeviceID, arrivedAt: arrivedFromDeviceID == nil ? nil : now(),
+            // Carbon: the management duty rides the transfer — the new owner keeps rebalancing.
+            carbonOriginDeviceID: record.carbonOriginDeviceID,
             createdAt: record.createdAt, updatedAt: now())
     }
 
