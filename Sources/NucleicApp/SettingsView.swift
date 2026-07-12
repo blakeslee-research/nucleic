@@ -560,6 +560,16 @@ private struct MacVMSettingsTab: View {
 
     private var supported: Bool { store.macVMSupported }
 
+    /// True when every configured "Included app" has already been staged into the installed base image
+    /// — either by a prior Import or automatically during base provisioning (both record the app's path
+    /// in ``MacVMBaseStatus/installedAppPaths``). With nothing left to import, the Import button greys
+    /// out. `false` when there are no configured apps (there's simply nothing to import).
+    private var allIncludedAppsImported: Bool {
+        guard let baseStatus, !bundledApps.isEmpty else { return false }
+        let imported = Set(baseStatus.installedAppPaths)
+        return bundledApps.allSatisfy { imported.contains($0) }
+    }
+
     /// True while at least one of the two guest services is enabled — the gate for the shared
     /// session-default and resource controls, which are meaningless with no VM to run.
     private var anyServiceEnabled: Bool { serviceEnabled || linuxServiceEnabled }
@@ -579,6 +589,15 @@ private struct MacVMSettingsTab: View {
         }
         .formStyle(.grouped)
         .task { await poll() }
+        .onReceive(NotificationCenter.default.publisher(for: .macVMObserverWindowClosed)) { note in
+            // The user closed the base-build diagnostic monitor window directly (red X) instead of via
+            // "Hide VM screen" — flip the toggle back to "Show" and clear the engine's remembered
+            // request so it doesn't pop back. (Ignore closes of any other surface's viewer.)
+            guard note.object as? String == MacVMEngine.baseProvisionSurfaceName, observingBaseVM
+            else { return }
+            observingBaseVM = false
+            Task { await store.setMacVMBaseObserver(visible: false) }
+        }
         .onAppear {
             reconcileBaseImageChoice()
             bundledApps = MacVMSettings.bundledAppPaths
@@ -665,15 +684,19 @@ private struct MacVMSettingsTab: View {
                     + "gigabytes and reboots the guest a few times. You can leave this and keep working; "
                     + "it runs in the background.")
                     .settingsCaption()
-                Button {
-                    Task {
-                        observingBaseVM.toggle()
-                        await store.setMacVMBaseObserver(visible: observingBaseVM)
+                // Once the build reaches `.ready` the provisioning VM has already powered off and its
+                // surface detached (there's no live screen left to show), so drop the toggle entirely.
+                if baseProgress.phase != .ready {
+                    Button {
+                        Task {
+                            observingBaseVM.toggle()
+                            await store.setMacVMBaseObserver(visible: observingBaseVM)
+                        }
+                    } label: {
+                        Label(
+                            observingBaseVM ? "Hide VM screen" : "Show VM screen",
+                            systemImage: observingBaseVM ? "eye.slash" : "eye")
                     }
-                } label: {
-                    Label(
-                        observingBaseVM ? "Hide VM screen" : "Show VM screen",
-                        systemImage: observingBaseVM ? "eye.slash" : "eye")
                 }
             } else if let baseStatus, baseStatus.installed {
                 // Built: the status line reads as "Ready — …", with the destructive/rebuild actions
@@ -771,7 +794,9 @@ private struct MacVMSettingsTab: View {
                             addingToBase ? "Importing…" : "Import",
                             systemImage: "square.and.arrow.down.on.square")
                     }
-                    .disabled(addingToBase || building || deleting || bundledApps.isEmpty)
+                    .disabled(
+                        addingToBase || building || deleting || bundledApps.isEmpty
+                            || allIncludedAppsImported)
                 }
                 if !bundledApps.isEmpty {
                     Spacer()
