@@ -8,7 +8,7 @@
 	},
 	"vars": {
 		"RUNNER_WAKE_URL": "https://runner.nucleic.blakeslee.xyz/v1/hook/wake"
-	}
+	},
 	// Phase A — DAI (daily active installs) heartbeat sink, indexed by the anonymous install UUID.
 	// Counts installs, not users (one person on Mac + iPhone = two). Query via the AE SQL API:
 	//   SELECT toStartOfDay(timestamp) d, blob1 platform, count(DISTINCT index1) dai
