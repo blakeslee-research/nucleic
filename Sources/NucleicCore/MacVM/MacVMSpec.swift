@@ -278,6 +278,12 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     public var sipDisabled: Bool
     /// The AX agent is installed AND its TCC grants are in place — semantic `ax_*` control will work.
     public var axAgentReady: Bool
+    /// The guest is enrolled in the local Nucleic MDM (User-Approved) — `profiles status -type
+    /// enrollment` reported *User Approved* at base build (docs/MACOS_VM_MDM.md §4, Mode A).
+    public var mdmEnrolled: Bool
+    /// The MDM-delivered configuration profiles (FDA PPPC + notification suppression) are installed in
+    /// the sealed base, so every clone inherits them with SIP on.
+    public var profilesInstalled: Bool
     /// Installed guest OS version / build, for display + host-compatibility checks (a macOS version
     /// like `26.0`, or an Ubuntu release like `24.04`).
     public var osVersion: String?
@@ -317,7 +323,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         agentInstalled: Bool = false, sipDisabled: Bool = false, axAgentReady: Bool = false,
         osVersion: String? = nil, buildVersion: String? = nil, os: GuestOS = .macOS,
         provisioningRecipe: Int? = nil, installedAppPaths: [String] = [],
-        installedPackageIDs: [String] = []
+        installedPackageIDs: [String] = [], mdmEnrolled: Bool = false,
+        profilesInstalled: Bool = false
     ) {
         self.installed = installed
         self.accountProvisioned = accountProvisioned
@@ -331,6 +338,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         self.provisioningRecipe = provisioningRecipe
         self.installedAppPaths = installedAppPaths
         self.installedPackageIDs = installedPackageIDs
+        self.mdmEnrolled = mdmEnrolled
+        self.profilesInstalled = profilesInstalled
     }
 
     /// Parse from a decoded `bundle.json` dictionary, defaulting any keys an older base predates.
@@ -348,7 +357,9 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             os: (json["os"] as? String).flatMap(GuestOS.init(rawValue:)) ?? .macOS,
             provisioningRecipe: json["provisioningRecipe"] as? Int,
             installedAppPaths: json["installedAppPaths"] as? [String] ?? [],
-            installedPackageIDs: json["installedPackageIDs"] as? [String] ?? [])
+            installedPackageIDs: json["installedPackageIDs"] as? [String] ?? [],
+            mdmEnrolled: json["mdmEnrolled"] as? Bool ?? false,
+            profilesInstalled: json["profilesInstalled"] as? Bool ?? false)
     }
 
     /// Serialize back to the `bundle.json` dictionary shape (JSON-safe values only).
@@ -364,6 +375,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         if let provisioningRecipe { d["provisioningRecipe"] = provisioningRecipe }
         if !installedAppPaths.isEmpty { d["installedAppPaths"] = installedAppPaths }
         if !installedPackageIDs.isEmpty { d["installedPackageIDs"] = installedPackageIDs }
+        if mdmEnrolled { d["mdmEnrolled"] = mdmEnrolled }
+        if profilesInstalled { d["profilesInstalled"] = profilesInstalled }
         return d
     }
 

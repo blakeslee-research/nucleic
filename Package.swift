@@ -115,6 +115,12 @@ let darwinOnlyTargets: [Target] = [
     // `ssh` a command in, and stream stdout (the `mac_vm_exec` agent path); `NUCLEIC_MACVM_BUILD_BASE=1`
     // runs the one-time macOS install instead. Run signed with signing/spike.entitlements; not shipped.
     .executableTarget(name: "macvm-spike", dependencies: ["NucleicCore"]),
+    // Standalone de-risking + ops harness for the MDM plane (docs/MACOS_VM_MDM.md §7 P0): stands
+    // up the real `NucleicMDMServer` with a fresh local CA, emits the enrollment profile + CA cert
+    // + `mdm-enroll.sh` to a directory, queues the notification-fix profiles, and logs every
+    // protocol exchange — used to validate the load-bearing assumptions (no-APNs drain, UAMDM,
+    // SCEP interop) against one throwaway guest. Not shipped.
+    .executableTarget(name: "mdm-spike", dependencies: ["NucleicMDM"]),
     // The iPhone app's transcript projection (pure Foundation + NucleicProtocol model
     // folding), compiled here as a host-testable library. The iOS app target compiles these
     // same sources directly via its file-system-synchronized group; this target exists so the
@@ -185,6 +191,7 @@ let package = Package(
         .executable(name: "nucleic-spike", targets: ["nucleic-spike"]),
         .executable(name: "container-spike", targets: ["container-spike"]),
         .executable(name: "macvm-spike", targets: ["macvm-spike"]),
+        .executable(name: "mdm-spike", targets: ["mdm-spike"]),
     ]),
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
@@ -202,6 +209,14 @@ let package = Package(
         // the graph transitively (containerization → grpc-swift), so this adds no resolution.
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.81.0"),
         .package(url: "https://github.com/apple/swift-nio-ssl.git", from: "2.27.0"),
+        // The host-side MDM plane (docs/MACOS_VM_MDM.md): a local CA that issues the guest's
+        // enrollment identity + the server's TLS cert, and the SCEP/CMS ASN.1 the enrollment
+        // handshake speaks. swift-certificates (X.509 issuance, CSR parse, CMS SignedData) +
+        // swift-asn1 (the DER layer we hand-roll CMS EnvelopedData on, which swift-certificates
+        // does not provide). Both are already in the graph transitively (swift-certificates →
+        // swift-asn1; both reachable via grpc-swift/containerization), so this adds no resolution.
+        .package(url: "https://github.com/apple/swift-certificates.git", from: "1.19.0"),
+        .package(url: "https://github.com/apple/swift-asn1.git", from: "1.7.0"),
         .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0"),
         // Apple's containerization framework — the in-process runtime the `container` CLI is built
         // on. **Vendored** (third_party/containerization) at upstream commit 6b7b42ca rather than
@@ -248,11 +263,30 @@ let package = Package(
         .target(
             name: "NucleicTailnet",
             dependencies: ["NucleicProtocol"] + (tailscaleKitAvailable ? ["TailscaleKit"] : [])),
+        // The host-side MDM plane (docs/MACOS_VM_MDM.md), factored out of NucleicCore so it
+        // builds and tests in **isolation** — pure Swift + crypto/ASN.1, no Virtualization or
+        // containerization — which is what makes `swift test --filter NucleicMDMTests` fast. The
+        // one Darwin-only surface (the `NWListener`+TLS HTTPS server, `NucleicMDMServer`) is
+        // guarded with `#if canImport(Network)`, so this target still compiles on Linux (server
+        // omitted) alongside the rest of NucleicCore. NucleicCore depends on it for the
+        // provisioning-time (Mode A) and live-clone (Mode B) glue.
+        .target(
+            name: "NucleicMDM",
+            dependencies: [
+                .product(name: "X509", package: "swift-certificates"),
+                .product(name: "SwiftASN1", package: "swift-asn1"),
+                .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "_CryptoExtras", package: "swift-crypto"),
+            ]),
+        .testTarget(
+            name: "NucleicMDMTests",
+            dependencies: ["NucleicMDM"]),
         .target(
             name: "NucleicCore",
             dependencies: [
                 "NucleicProtocol",
                 "NucleicTailnet",
+                "NucleicMDM",
                 .product(name: "GRDB", package: "GRDB.swift"),
                 // In-process container runtime (host-only, macOS-conditioned: on Linux the cloud
                 // container IS the sandbox — `RunSpec.container` stays nil and the Container/*
@@ -293,6 +327,7 @@ let package = Package(
                     "MacVM/MacVMEngine+HostPaths.swift",
                     "MacVM/MacVMEngine+InstallApps.swift",
                     "MacVM/MacVMEngine+InstallPackages.swift",
+                    "MacVM/MacVMEngine+MDM.swift",
                     "MacVM/MacVMEngine+LinuxBase.swift",
                     "MacVM/MacVMEngine+LinuxConfig.swift",
                     "MacVM/MacVMEngine+LinuxProvision.swift",
