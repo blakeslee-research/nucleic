@@ -628,11 +628,25 @@ private struct MacVMRow: View {
         }
     }
 
+    /// The glyph beside the name/kind: a plain status dot for a live/booting/resuming guest, swapped for
+    /// a paused-circle symbol when suspended so the frozen state reads at a glance without needing a
+    /// separate indicator line below.
+    @ViewBuilder private var statusIndicator: some View {
+        if case .suspended = vm.status {
+            Image(systemName: "pause.circle.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(palette.paused)
+                .frame(width: 8, height: 8)
+        } else {
+            Circle().fill(dotColor)
+                .frame(width: 8, height: 8)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Circle().fill(dotColor)
-                    .frame(width: 8, height: 8)
+                statusIndicator
                 VStack(alignment: .leading, spacing: 1) {
                     Text(vm.title).font(.callout).lineLimit(1).truncationMode(.middle)
                     Text(subtitle)
@@ -669,9 +683,9 @@ private struct MacVMRow: View {
                     .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
                 }
             }
-            // Live meters for a running guest; a paused-state indicator (frozen in RAM / thawing) once
-            // the guest is suspended or resuming — where its CPU is stopped and a live meter would be
-            // stale. Booting shows neither: the dot + "Booting…" subtext already carry it.
+            // Live meters for a running guest; a "Resuming…" indicator while thawing — where the CPU is
+            // stopped and a live meter would be stale. Suspended and booting show neither: the paused-circle
+            // glyph + "Suspended" subtext (or the dot + "Booting…" subtext) already carry those states.
             switch vm.status {
             case .running:
                 // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
@@ -684,20 +698,12 @@ private struct MacVMRow: View {
                     }
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-            case .suspended(let toDisk):
-                pausedIndicator(
-                    symbol: "pause.circle.fill", tint: palette.paused,
-                    text: toDisk ? "Suspended · saved to disk" : "Suspended · frozen in RAM",
-                    help: toDisk
-                        ? "State saved to disk — its RAM and VM slot are freed so another VM can run. "
-                            + "Its chat restores it on the next turn."
-                        : "Frozen in RAM — CPU stopped, memory still held. Its chat thaws it on the next turn.")
             case .resuming:
                 pausedIndicator(
                     symbol: "play.circle.fill", tint: palette.attention, spinning: true,
                     text: "Resuming…",
                     help: "Thawing the suspended guest back to life.")
-            case .booting:
+            case .suspended, .booting:
                 EmptyView()
             }
         }
