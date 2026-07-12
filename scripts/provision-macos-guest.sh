@@ -344,45 +344,29 @@ defaults write com.apple.Terminal NSQuitAlwaysKeepsWindows -bool false 2>/dev/nu
 rm -rf "$AGENT_HOME/Library/Saved Application State/com.apple.Terminal.savedState" 2>/dev/null || true
 echo "  ✓ window restoration disabled for $AGENT_USER."
 
-# ── Phase 5⅞+: sweep notification banners off the screenshotted desktop (login + every 60s) ────────
-# On the auto-login desktop the host screenshots, notification banners slide in over the top-right and
-# can obscure whatever the agent is looking at. Bake in a LaunchAgent that kills NotificationCenter at
-# login and once a minute after: banners are cleared regularly, but the ~60s cadence still leaves a
-# window for the agent to observe an intentional notification it just triggered before it's swept away.
-# NotificationCenter relaunches on demand, so this only dismisses what's currently on screen — the same
-# mechanism as the `mac_vm_clear_notifications` tool, just on a timer. An Aqua-session LaunchAgent (so
-# it runs in the agent's GUI session and `killall` targets that session's NotificationCenter, no sudo
-# needed); RunAtLoad fires it at boot, StartInterval repeats it every 60 seconds.
-echo "▸ [5⅞+/8] Installing the NotificationCenter-clearing LaunchAgent (login + every 60s) …"
+# ── Phase 5⅞+: ensure NO notification-sweeping LaunchAgent is installed (removed) ─────────────────
+# An earlier base installed a LaunchAgent that ran `killall NotificationCenter` at login and every 60s
+# to clear banners off the screenshotted desktop. That is REMOVED — proven wrong on a live macOS 27
+# clone for two reasons:
+#   1. It does not work. The recurring boot banners (Data Access Blocked / Multiple Extensions Added /
+#      Tips) are persistent ALERT-style notifications; NotificationCenter is only the UI, has launchd
+#      KeepAlive, and RE-DRAWS them the instant it relaunches (`killall usernoted` doesn't clear them
+#      either). They are actually REPLAYED from the sealed base snapshot — the real fix is to seal the
+#      base with them dismissed and to kill their SOURCES (see scripts/macos-notification-fix/README.md).
+#   2. It is HARMFUL. A session may be exercising an app's OWN notifications; a blanket 60s sweep would
+#      dismiss those too. The base must leave the notification framework intact and remove only the
+#      specific noise sources (Full Disk Access for the agent → no "Data Access Blocked"; Tips
+#      notifications off → no "Tips").
+# So this step now GUARANTEES the sweeper is gone: boot out any live instance and delete the plist.
+echo "▸ [5⅞+/8] Removing the old NotificationCenter-clearing LaunchAgent (ineffective + harmful) …"
 KILLNC_PLIST="/Library/LaunchAgents/xyz.blakeslee.nucleic.killnotificationcenter.plist"
-sudo tee "$KILLNC_PLIST" >/dev/null <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>xyz.blakeslee.nucleic.killnotificationcenter</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/usr/bin/killall</string>
-        <string>NotificationCenter</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>StartInterval</key>
-    <integer>60</integer>
-    <key>LimitLoadToSessionType</key>
-    <string>Aqua</string>
-    <key>StandardOutPath</key>
-    <string>/tmp/nucleic-killnotificationcenter.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/nucleic-killnotificationcenter.log</string>
-</dict>
-</plist>
-PLIST
-sudo chown root:wheel "$KILLNC_PLIST"
-sudo chmod 644 "$KILLNC_PLIST"
-echo "  ✓ LaunchAgent at $KILLNC_PLIST (Aqua, RunAtLoad + StartInterval 60)."
+KILLNC_UID="$(id -u "$AGENT_USER" 2>/dev/null || id -u)"
+sudo launchctl bootout "gui/$KILLNC_UID/xyz.blakeslee.nucleic.killnotificationcenter" 2>/dev/null || true
+if [ -f "$KILLNC_PLIST" ]; then
+  sudo rm -f "$KILLNC_PLIST" && echo "  ✓ removed $KILLNC_PLIST." || echo "  ⚠ could not remove $KILLNC_PLIST." >&2
+else
+  echo "  ✓ no sweeper LaunchAgent present (nothing to remove)."
+fi
 
 # ── Phase 6: warm the simulator + shut down clean ────────────────────────────────────────────────
 # Pre-accept / warm the iOS simulator first-launch so the first real agent turn isn't slowed by it.
