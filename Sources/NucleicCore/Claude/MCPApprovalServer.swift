@@ -270,6 +270,77 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `mac_vm_computer_batch` / `linux_vm_computer_batch` tool call: an **ordered sequence** of
+    /// computer-use actions run against the session's VM in ONE turn. The agent that can already see
+    /// every target (e.g. every window's close button in the last screenshot) plans the whole click
+    /// sequence up front and fires it here, instead of burning one turn per click on the single-action
+    /// `*_computer` tool. The handler boots/reuses the VM once and performs each ``MacVMComputerCall``
+    /// step in order over the same GUI channel; like the single-action tool it runs inside the isolated,
+    /// disposable VM and is NOT per-action approval-gated. Each step carries the exact same fields as a
+    /// single `*_computer` action (including the semantic `ax_*` verbs), so anything valid there is
+    /// valid as a step.
+    public struct MacVMComputerBatchCall: Sendable {
+        /// The actions to run, in order. An empty list is a no-op (the VM still boots/reuses, but no
+        /// action runs and the log comes back empty).
+        public let steps: [MacVMComputerCall]
+        /// Stop the run at the first step that fails, rather than pressing on (default true). When a
+        /// step fails and this is true, the remaining steps are reported as skipped.
+        public let stopOnError: Bool
+        /// Return a screenshot after EVERY step (default false — only a single final screenshot is
+        /// attached, to keep the reply small). Turn on when the agent needs to see intermediate state.
+        public let screenshotEachStep: Bool
+        /// Milliseconds to pause after each step before the next, to let the UI settle (e.g. a window
+        /// finishing its close animation). Applied between steps and after the last one; nil/0 = none.
+        public let stepDelayMs: Int?
+
+        public init(
+            steps: [MacVMComputerCall], stopOnError: Bool = true,
+            screenshotEachStep: Bool = false, stepDelayMs: Int? = nil
+        ) {
+            self.steps = steps
+            self.stopOnError = stopOnError
+            self.screenshotEachStep = screenshotEachStep
+            self.stepDelayMs = stepDelayMs
+        }
+    }
+
+    public enum MacVMComputerBatchReply: Sendable {
+        case denied(message: String)
+        /// The batch ran; `steps` is one outcome per executed step, in order. `stoppedAtError` is true
+        /// when `stop_on_error` cut the run short — steps after the failing one were not attempted.
+        case ran(steps: [StepOutcome], stoppedAtError: Bool)
+
+        /// Outcome of a single executed step: its 0-based `index`, the `action` verb, a short `summary`,
+        /// an optional post-step screenshot, and whether it `failed`.
+        public struct StepOutcome: Sendable {
+            public let index: Int
+            public let action: String
+            public let summary: String
+            public let imageBase64: String?
+            public let failed: Bool
+            public init(
+                index: Int, action: String, summary: String,
+                imageBase64: String?, failed: Bool
+            ) {
+                self.index = index
+                self.action = action
+                self.summary = summary
+                self.imageBase64 = imageBase64
+                self.failed = failed
+            }
+        }
+
+        /// Denial JSON for the text-only failure path (mirrors ``MacVMComputerReply/deniedJSON()``).
+        public func deniedJSON() -> String {
+            if case .denied(let message) = self {
+                return JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            }
+            return JSONValue.object([:]).canonicalString()
+        }
+    }
+
     /// A `mac_vm_clear_notifications` tool call: while driving the session's macOS VM via
     /// `mac_vm_computer`, a banner/alert has slid in and is obstructing part of the screen. This
     /// dismisses the on-screen notifications by killing the guest's NotificationCenter (which relaunches
@@ -541,6 +612,9 @@ public actor MCPApprovalServer {
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
     public typealias MacVMExecHandler = @Sendable (MacVMExecCall) async -> MacVMExecReply
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
+    /// Runs an ordered batch of computer-use actions against the VM in one call (see
+    /// ``MacVMComputerBatchCall``). Shared by the macOS and Linux batch tools.
+    public typealias MacVMComputerBatchHandler = @Sendable (MacVMComputerBatchCall) async -> MacVMComputerBatchReply
     /// Clears the guest's on-screen notifications. Reuses ``MacVMExecReply`` — the fixed `killall
     /// NotificationCenter` returns the same `{exit_code, stdout, stderr}` shape as `mac_vm_exec`.
     public typealias MacVMClearNotificationsHandler = @Sendable (MacVMClearNotificationsCall) async -> MacVMExecReply
@@ -597,6 +671,10 @@ public actor MCPApprovalServer {
     /// Fully-qualified name — pre-allowed so the computer-use action reaches our handler directly
     /// (no per-action prompt). Only advertised when a handler is registered.
     public static let qualifiedMacVMComputerToolName = "mcp__nucleic__mac_vm_computer"
+    public static let macVMComputerBatchToolName = "mac_vm_computer_batch"
+    /// Fully-qualified name — pre-allowed like `mac_vm_computer` so the batch of actions reaches our
+    /// handler directly (no per-action prompt). Only advertised when a handler is registered.
+    public static let qualifiedMacVMComputerBatchToolName = "mcp__nucleic__mac_vm_computer_batch"
     public static let macVMClearNotificationsToolName = "mac_vm_clear_notifications"
     /// Fully-qualified name — pre-allowed like `mac_vm_computer` so the call reaches our handler directly
     /// (no per-call prompt; it only touches the agent's own disposable VM). Only advertised when a
@@ -614,6 +692,9 @@ public actor MCPApprovalServer {
     /// Fully-qualified name — pre-allowed so the computer-use action reaches our handler directly
     /// (no per-action prompt). Only advertised when a handler is registered.
     public static let qualifiedLinuxVMComputerToolName = "mcp__nucleic__linux_vm_computer"
+    public static let linuxVMComputerBatchToolName = "linux_vm_computer_batch"
+    /// Fully-qualified name — the Linux sibling of ``qualifiedMacVMComputerBatchToolName``.
+    public static let qualifiedLinuxVMComputerBatchToolName = "mcp__nucleic__linux_vm_computer_batch"
     public static let linuxContainerToolName = "linux_container"
     /// Fully-qualified name — pre-allowed so the container lifecycle op reaches our handler directly
     /// (the handler is the sole gate). Only advertised when a handler is registered.
@@ -673,10 +754,12 @@ public actor MCPApprovalServer {
     private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var macVMComputerHandlers: [String: MacVMComputerHandler] = [:]
+    private var macVMComputerBatchHandlers: [String: MacVMComputerBatchHandler] = [:]
     private var macVMClearNotificationsHandlers: [String: MacVMClearNotificationsHandler] = [:]
     private var macVMOperatorHandlers: [String: MacVMOperatorHandler] = [:]
     private var linuxVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var linuxVMComputerHandlers: [String: MacVMComputerHandler] = [:]
+    private var linuxVMComputerBatchHandlers: [String: MacVMComputerBatchHandler] = [:]
     private var linuxContainerHandlers: [String: ContainerToolHandler] = [:]
     private var orchestraSubagentHandlers: [String: OrchestraSubagentHandler] = [:]
     private var orchestraSuperviseHandlers: [String: OrchestraSuperviseServerHandler] = [:]
@@ -1174,6 +1257,14 @@ public actor MCPApprovalServer {
         macVMComputerHandlers[token] = handler
     }
 
+    /// Register the per-session `mac_vm_computer_batch` handler — advertises the tool and routes an
+    /// ordered batch of computer-use actions to the macOS-VM GUI driver in one call.
+    public func registerMacVMComputerBatch(
+        token: String, handler: @escaping MacVMComputerBatchHandler
+    ) {
+        macVMComputerBatchHandlers[token] = handler
+    }
+
     /// Register the per-session `mac_vm_clear_notifications` handler — advertises the tool and routes the
     /// "dismiss on-screen notifications" action (a fixed `killall NotificationCenter`) to the VM runner.
     public func registerMacVMClearNotifications(
@@ -1198,6 +1289,14 @@ public actor MCPApprovalServer {
     /// computer-use actions to the Linux-VM GUI driver.
     public func registerLinuxVMComputer(token: String, handler: @escaping MacVMComputerHandler) {
         linuxVMComputerHandlers[token] = handler
+    }
+
+    /// Register the per-session `linux_vm_computer_batch` handler — the Linux sibling of
+    /// ``registerMacVMComputerBatch(token:handler:)``.
+    public func registerLinuxVMComputerBatch(
+        token: String, handler: @escaping MacVMComputerBatchHandler
+    ) {
+        linuxVMComputerBatchHandlers[token] = handler
     }
 
     /// Register the per-session `linux_container` handler — advertises the tool and routes the
@@ -1930,6 +2029,44 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Batch sibling of mac_vm_computer — advertised on the same opt-in.
+            if macVMComputerBatchHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.macVMComputerBatchToolName),
+                        "description": .string(
+                            "Run an ORDERED SEQUENCE of macOS-VM computer-use actions in ONE call — the "
+                                + "batch form of `mac_vm_computer`. Reach for it when you can already see "
+                                + "every target in the last screenshot and want to fire the whole plan at "
+                                + "once instead of spending a turn per action: e.g. close five windows by "
+                                + "clicking each close button, or click → type → press return to fill a "
+                                + "field. Pass `steps`: an array where each element has the SAME fields as "
+                                + "a single `mac_vm_computer` action (`action` plus its `x`,`y`,`text`,"
+                                + "`ref`,`value`,`scroll_direction`,`scroll_amount`,`duration_ms`), "
+                                + "including the semantic `ax_*` verbs. The steps run top-to-bottom against "
+                                + "this session's VM, which is booted/reused once. By default the run stops "
+                                + "at the first failing step (`stop_on_error`, default true) and only a "
+                                + "single screenshot of the FINAL state is returned; set "
+                                + "`screenshot_each_step` true to get a screenshot after every step, and "
+                                + "`step_delay_ms` to pause between steps so the UI can settle (e.g. a "
+                                + "closing window's animation). The reply lists each step's outcome in "
+                                + "order. Like `mac_vm_computer` this runs in the VM sandbox and is NOT "
+                                + "per-action approval-gated. Prefer the single-action `mac_vm_computer` "
+                                + "when you need to SEE the result before deciding the next action; use "
+                                + "this when the plan is already known."),
+                        "inputSchema": Self.computerBatchInputSchema(
+                            actionEnumDescription:
+                                "One of: screenshot, left_click, right_click, double_click, mouse_move, "
+                                + "left_click_drag, type, key, scroll, cursor_position, launch_app, "
+                                + "open_browser, wait, ax_dump, ax_element_at, ax_press, ax_set_value, "
+                                + "ax_focus.",
+                            textDescription:
+                                "Text to type, a key/chord for `key`, an app name for `launch_app`, a "
+                                + "browser name for `open_browser` (chrome/firefox/safari/edge), or an AX "
+                                + "action name for `ax_press` (default AXPress).",
+                            includeAX: true),
+                    ]))
+            }
             // Only advertise mac_vm_request_operator when this session opted into VM computer-use.
             if macVMOperatorHandlers[token] != nil {
                 tools.append(
@@ -2063,6 +2200,41 @@ public actor MCPApprovalServer {
                             ]),
                             "required": .array([.string("action")]),
                         ]),
+                    ]))
+            }
+            // Batch sibling of linux_vm_computer — advertised on the same opt-in.
+            if linuxVMComputerBatchHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.linuxVMComputerBatchToolName),
+                        "description": .string(
+                            "Run an ORDERED SEQUENCE of Linux-VM computer-use actions in ONE call — the "
+                                + "batch form of `linux_vm_computer`. Reach for it when you can already see "
+                                + "every target in the last screenshot and want to fire the whole plan at "
+                                + "once instead of spending a turn per action (e.g. close several windows, "
+                                + "or click → type → press return to fill a field). Pass `steps`: an array "
+                                + "where each element has the SAME fields as a single `linux_vm_computer` "
+                                + "action (`action` plus `x`,`y`,`text`,`scroll_direction`,`scroll_amount`,"
+                                + "`duration_ms`). The steps run top-to-bottom against this session's VM, "
+                                + "which is booted/reused once. By default the run stops at the first "
+                                + "failing step (`stop_on_error`, default true) and only a single "
+                                + "screenshot of the FINAL state is returned; set `screenshot_each_step` "
+                                + "true for a screenshot after every step, and `step_delay_ms` to pause "
+                                + "between steps so the UI can settle. The reply lists each step's outcome "
+                                + "in order. Runs in the VM sandbox, NOT per-action approval-gated. The "
+                                + "semantic `ax_*` actions are macOS-only and unavailable here — use pixel "
+                                + "actions. Prefer the single-action `linux_vm_computer` when you need to "
+                                + "SEE the result before deciding the next action; use this when the plan "
+                                + "is already known."),
+                        "inputSchema": Self.computerBatchInputSchema(
+                            actionEnumDescription:
+                                "One of: screenshot, left_click, right_click, double_click, mouse_move, "
+                                + "left_click_drag, type, key, scroll, cursor_position, launch_app, "
+                                + "open_browser, wait.",
+                            textDescription:
+                                "Text to type, a key/chord for `key`, a binary name for `launch_app`, or "
+                                + "a browser name for `open_browser` (firefox/chrome).",
+                            includeAX: false),
                     ]))
             }
             // Only advertise linux_container when the agent may create its own containers.
@@ -2472,6 +2644,16 @@ public actor MCPApprovalServer {
                     return toolResult(id: id, text: text)
                 }
 
+            case Self.macVMComputerBatchToolName:
+                let call = Self.parseComputerBatchCall(arguments)
+                guard let handler = macVMComputerBatchHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMComputerBatchReply.denied(message: "VM computer-use is not enabled.")
+                            .deniedJSON())
+                }
+                return batchToolResult(id: id, reply: await handler(call))
+
             case Self.macVMOperatorToolName:
                 let call = MacVMOperatorCall(
                     reason: arguments?["reason"]?.stringValue ?? "",
@@ -2530,6 +2712,16 @@ public actor MCPApprovalServer {
                     }
                     return toolResult(id: id, text: text)
                 }
+
+            case Self.linuxVMComputerBatchToolName:
+                let call = Self.parseComputerBatchCall(arguments)
+                guard let handler = linuxVMComputerBatchHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: MacVMComputerBatchReply.denied(message: "VM computer-use is not enabled.")
+                            .deniedJSON())
+                }
+                return batchToolResult(id: id, reply: await handler(call))
 
             case Self.linuxContainerToolName:
                 let call = ContainerToolCall(
@@ -2853,6 +3045,100 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// The JSON Schema for a `*_computer_batch` tool: a `steps` array whose element schema mirrors the
+    /// single-action `*_computer` tool, plus the batch-run options. `actionEnumDescription`/
+    /// `textDescription` differ between macOS and Linux; `includeAX` adds the semantic-action fields
+    /// (`ref`, `value`) that only macOS supports.
+    private static func computerBatchInputSchema(
+        actionEnumDescription: String, textDescription: String, includeAX: Bool
+    ) -> JSONValue {
+        var stepProps: [String: JSONValue] = [
+            "action": .object([
+                "type": .string("string"),
+                "description": .string(actionEnumDescription),
+            ]),
+            "x": .object(["type": .string("integer")]),
+            "y": .object(["type": .string("integer")]),
+            "text": .object([
+                "type": .string("string"),
+                "description": .string(textDescription),
+            ]),
+            "scroll_direction": .object(["type": .string("string")]),
+            "scroll_amount": .object(["type": .string("integer")]),
+            "duration_ms": .object(["type": .string("integer")]),
+        ]
+        if includeAX {
+            stepProps["ref"] = .object([
+                "type": .string("string"),
+                "description": .string(
+                    "Element handle from the last ax_dump/ax_element_at (for "
+                        + "ax_press/ax_set_value/ax_focus)."),
+            ])
+            stepProps["value"] = .object([
+                "type": .string("string"),
+                "description": .string("The value to write, for ax_set_value."),
+            ])
+        }
+        return .object([
+            "type": .string("object"),
+            "properties": .object([
+                "steps": .object([
+                    "type": .string("array"),
+                    "description": .string(
+                        "The actions to run, in order. Each element is a single computer-use action "
+                            + "with the same fields as the non-batch tool."),
+                    "items": .object([
+                        "type": .string("object"),
+                        "properties": .object(stepProps),
+                        "required": .array([.string("action")]),
+                    ]),
+                ]),
+                "stop_on_error": .object([
+                    "type": .string("boolean"),
+                    "description": .string(
+                        "Stop at the first failing step instead of continuing (default true)."),
+                ]),
+                "screenshot_each_step": .object([
+                    "type": .string("boolean"),
+                    "description": .string(
+                        "Return a screenshot after every step, not just the final one (default "
+                            + "false)."),
+                ]),
+                "step_delay_ms": .object([
+                    "type": .string("integer"),
+                    "description": .string(
+                        "Milliseconds to pause after each step so the UI can settle (optional)."),
+                ]),
+            ]),
+            "required": .array([.string("steps")]),
+        ])
+    }
+
+    /// Parse a `*_computer_batch` call's arguments into a ``MacVMComputerBatchCall`` — each element of
+    /// `steps` becomes a ``MacVMComputerCall`` with the same field mapping the single-action tool uses
+    /// (a missing `action` defaults to `screenshot`, matching the single-action parse).
+    private static func parseComputerBatchCall(
+        _ arguments: JSONValue?
+    ) -> MacVMComputerBatchCall {
+        let steps = (arguments?["steps"]?.arrayValue ?? []).map { element -> MacVMComputerCall in
+            MacVMComputerCall(
+                action: element["action"]?.stringValue ?? "screenshot",
+                x: element["x"]?.intValue,
+                y: element["y"]?.intValue,
+                text: element["text"]?.stringValue,
+                ref: element["ref"]?.stringValue,
+                value: element["value"]?.stringValue,
+                scrollDirection: element["scroll_direction"]?.stringValue,
+                scrollAmount: element["scroll_amount"]?.intValue,
+                durationMs: element["duration_ms"]?.intValue)
+        }
+        return MacVMComputerBatchCall(
+            steps: steps,
+            stopOnError: arguments?["stop_on_error"]?.boolValue ?? true,
+            screenshotEachStep: arguments?["screenshot_each_step"]?.boolValue ?? false,
+            stepDelayMs: arguments?["step_delay_ms"]?.intValue)
+    }
+
     private func toolResult(id: JSONValue, text: String) -> HTTPResponse {
         rpcResult(
             id: id,
@@ -2882,6 +3168,54 @@ public actor MCPApprovalServer {
                         "mimeType": .string(mimeType),
                     ]),
                 ]),
+                "isError": .bool(false),
+            ]))
+    }
+
+    /// Render a `*_computer_batch` reply into a tool result: a text log of every step in order,
+    /// followed by the attached screenshot(s). Each step contributes a text line, and any step that
+    /// carries an image (the final one, or all of them under `screenshot_each_step`) contributes an
+    /// image block right after its line, so the model reads "step → picture" in order.
+    private func batchToolResult(
+        id: JSONValue, reply: MCPApprovalServer.MacVMComputerBatchReply
+    ) -> HTTPResponse {
+        guard case .ran(let steps, let stoppedAtError) = reply else {
+            return toolResult(id: id, text: reply.deniedJSON())
+        }
+        var content: [JSONValue] = []
+        var lines: [String] = []
+        for step in steps {
+            let status = step.failed ? "FAILED" : "ok"
+            lines.append("step \(step.index) [\(step.action)] \(status): \(step.summary)")
+        }
+        if stoppedAtError {
+            lines.append("(stopped at first error; remaining steps not attempted)")
+        }
+        content.append(
+            .object([
+                "type": .string("text"),
+                "text": .string(lines.joined(separator: "\n")),
+            ]))
+        // Attach screenshots after the summary. Label each so the model can tell which step a picture
+        // belongs to when several are present (screenshot_each_step).
+        for step in steps {
+            guard let image = step.imageBase64 else { continue }
+            content.append(
+                .object([
+                    "type": .string("text"),
+                    "text": .string("screenshot after step \(step.index) [\(step.action)]:"),
+                ]))
+            content.append(
+                .object([
+                    "type": .string("image"),
+                    "data": .string(image),
+                    "mimeType": .string("image/jpeg"),
+                ]))
+        }
+        return rpcResult(
+            id: id,
+            result: .object([
+                "content": .array(content),
                 "isError": .bool(false),
             ]))
     }

@@ -500,6 +500,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                     guard let self else { return .denied(message: "Session terminated") }
                     return await self.handleMacVMComputerCall(call, hostWorktree: hostWorktree)
                 }
+                // Batch sibling: run an ordered sequence of computer-use actions in one call.
+                await server.registerMacVMComputerBatch(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleMacVMComputerBatchCall(call, hostWorktree: hostWorktree)
+                }
                 // macOS-VM operator-assist bridge: rides on computer-use (the interactive host-side
                 // surface only exists for a computer-use VM). Its handler is the sole gate — every
                 // `mac_vm_request_operator` call surfaces an approval (never auto-approved) and, once
@@ -541,6 +546,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerLinuxVMComputer(token: token) { [weak self] call in
                     guard let self else { return .denied(message: "Session terminated") }
                     return await self.handleLinuxVMComputerCall(call, hostWorktree: hostWorktree)
+                }
+                // Batch sibling: run an ordered sequence of computer-use actions in one call.
+                await server.registerLinuxVMComputerBatch(token: token) { [weak self] call in
+                    guard let self else { return .denied(message: "Session terminated") }
+                    return await self.handleLinuxVMComputerBatchCall(call, hostWorktree: hostWorktree)
                 }
             }
             // Linux-VM lifecycle bridge: the Linux sibling of `mac_vm_control` above.
@@ -687,6 +697,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             // prompt (the VM sandbox is the safety boundary).
             if run.allowMacVMComputer, macVMManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedMacVMComputerToolName)
+                // Pre-allow the batch sibling on the same terms (VM sandbox is the boundary).
+                allowedTools.append(MCPApprovalServer.qualifiedMacVMComputerBatchToolName)
                 // Pre-allow `mac_vm_request_operator` too (rides on computer-use); our handler gates it.
                 allowedTools.append(MCPApprovalServer.qualifiedMacVMOperatorToolName)
                 // Pre-allow `mac_vm_clear_notifications` (rides on computer-use; not gated — it only
@@ -699,6 +711,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             if run.allowLinuxVMComputer, macVMManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedLinuxVMComputerToolName)
+                // Pre-allow the batch sibling on the same terms (VM sandbox is the boundary).
+                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMComputerBatchToolName)
             }
             // Pre-allow the VM lifecycle tools so their ops reach our handler directly (no per-op
             // prompt — they only manage the agent's own disposable VM). Exposed alongside the VM.
@@ -1464,6 +1478,90 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    /// Handle a `mac_vm_computer_batch` call: boot/reuse this session's macOS VM once, then run every
+    /// step in order. Delegates to ``performComputerBatch`` after building the macOS VM spec.
+    private func handleMacVMComputerBatchCall(
+        _ call: MCPApprovalServer.MacVMComputerBatchCall, hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMComputerBatchReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The macOS VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the macOS VM.")
+        }
+        let vmName = MacVMManager.vmName(for: sid)
+        let spec = MacVMSpec(
+            name: vmName,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: "workspace", readOnly: false)],
+            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
+            sshUser: MacVMSettings.sshUser,
+            computerUse: macVMComputerAllowed)
+        return await performComputerBatch(
+            call, manager: manager, spec: spec, vmName: vmName, kind: "macOS", isLinux: false)
+    }
+
+    /// Run a computer-use batch against an already-specced VM: boot/reuse it once, perform each step in
+    /// order over the same GUI channel, and collect a per-step outcome. Shared by the macOS and Linux
+    /// batch handlers — only the spec, VM name, `kind` label, and active-name setter differ. On a step
+    /// error it records the failure and, when `stop_on_error` is set, stops without attempting the rest.
+    /// When `screenshot_each_step` is off, only the last captured screenshot is kept (the final state),
+    /// so the reply carries a single image; otherwise every step keeps its own.
+    private func performComputerBatch(
+        _ call: MCPApprovalServer.MacVMComputerBatchCall,
+        manager: MacVMManager, spec: MacVMSpec, vmName: String, kind: String, isLinux: Bool
+    ) async -> MCPApprovalServer.MacVMComputerBatchReply {
+        do {
+            let alreadyRunning = await manager.isRunning(name: vmName)
+            // Read paused state before the boot: `ensureRunning` thaws a suspended VM, and a suspended
+            // VM already reads as running, so capture it now to tell a resume from a plain reuse.
+            let wasPaused = await manager.isPaused(name: vmName)
+            let (name, _) = try await manager.ensureRunning(spec)
+            if isLinux { activeLinuxVMName = name } else { activeMacVMName = name }
+            defer { Task { await manager.finished(name: name) } }
+            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: kind)
+
+            // Capture the screenshot each step returns; post-filter below keeps only what was asked for.
+            typealias Raw = (index: Int, action: String, summary: String, image: String?, failed: Bool)
+            var raw: [Raw] = []
+            var stoppedAtError = false
+            for (index, step) in call.steps.enumerated() {
+                do {
+                    let (image, summary) = try await manager.performComputerAction(
+                        name: name, action: step.action, x: step.x, y: step.y, text: step.text,
+                        ref: step.ref, value: step.value,
+                        scrollDirection: step.scrollDirection, scrollAmount: step.scrollAmount,
+                        durationMs: step.durationMs)
+                    raw.append((index, step.action, summary, image, false))
+                } catch {
+                    raw.append((
+                        index, step.action, Self.vmBootErrorMessage(error, kind: kind), nil, true))
+                    if call.stopOnError {
+                        stoppedAtError = true
+                        break
+                    }
+                }
+                if let delay = call.stepDelayMs, delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+                }
+            }
+
+            // Only the FINAL screenshot is kept unless the agent asked for one per step — the last step
+            // that actually produced an image is the current on-screen state.
+            let lastImageIndex = raw.last(where: { $0.image != nil })?.index
+            let steps = raw.map { r in
+                let keep = call.screenshotEachStep || r.index == lastImageIndex
+                return MCPApprovalServer.MacVMComputerBatchReply.StepOutcome(
+                    index: r.index, action: r.action, summary: r.summary,
+                    imageBase64: keep ? r.image : nil, failed: r.failed)
+            }
+            return .ran(steps: steps, stoppedAtError: stoppedAtError)
+        } catch {
+            return .denied(message: Self.vmBootErrorMessage(error, kind: kind))
+        }
+    }
+
     /// Handle a `mac_vm_clear_notifications` call: dismiss the macOS VM's on-screen notifications by
     /// killing the guest's NotificationCenter (which relaunches clean). Not approval-gated — like the
     /// computer-use actions it only touches the agent's own disposable VM. Boots/reuses the SAME VM
@@ -1747,6 +1845,31 @@ public actor ClaudeCodeBackend: AgentBackend {
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "Linux"))
         }
+    }
+
+    /// Handle a `linux_vm_computer_batch` call: the Linux sibling of ``handleMacVMComputerBatchCall`` —
+    /// build the Linux VM spec, then run every step in order via ``performComputerBatch``.
+    private func handleLinuxVMComputerBatchCall(
+        _ call: MCPApprovalServer.MacVMComputerBatchCall, hostWorktree: String
+    ) async -> MCPApprovalServer.MacVMComputerBatchReply {
+        guard let manager = macVMManager else {
+            return .denied(message: "The Linux VM service is not available.")
+        }
+        guard let sid = sessionID else {
+            return .denied(message: "No active session for the Linux VM.")
+        }
+        let vmName = MacVMManager.linuxVMName(for: sid)
+        let spec = MacVMSpec(
+            name: vmName,
+            os: .linux,
+            cpus: MacVMSettings.vmCPUs,
+            memoryGiB: MacVMSettings.vmMemoryGiB,
+            mounts: [MacVMSpec.Mount(host: hostWorktree, name: "workspace", readOnly: false)],
+            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
+            sshUser: MacVMSettings.sshUser,
+            computerUse: linuxVMComputerAllowed)
+        return await performComputerBatch(
+            call, manager: manager, spec: spec, vmName: vmName, kind: "Linux", isLinux: true)
     }
 
     /// Handle a `mac_vm_control` call: apply one lifecycle op to this session's macOS VM.
