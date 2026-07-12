@@ -294,6 +294,13 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 );
                 """)
         }
+        migrator.registerMigration("v29-carbon") { db in
+            // Carbon (mesh work queue): the device a Carbon-dispatched chat was issued from.
+            // Non-null ⇒ the session is Carbon-managed (between-turn rebalancing; the origin
+            // device is never a destination). Nullable — nil for an ordinary session — so
+            // existing rows migrate untouched. See `Session.carbonOriginDeviceID`.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN carbon_origin_device_id TEXT;")
+        }
         return migrator
     }
 
@@ -631,6 +638,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var moved_at: Date?
     var arrived_from_device_id: String?
     var arrived_at: Date?
+    var carbon_origin_device_id: String?
     var unseen_completion: Bool
     var last_event_was_autoship: Bool
     var auto_ship_failed: Bool
@@ -676,6 +684,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         moved_at = s.movedAt
         arrived_from_device_id = s.arrivedFromDeviceID
         arrived_at = s.arrivedAt
+        carbon_origin_device_id = s.carbonOriginDeviceID
         unseen_completion = s.unseenCompletion
         last_event_was_autoship = s.lastEventWasAutoship
         auto_ship_failed = s.autoShipFailed
@@ -724,6 +733,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             movedAt: moved_at,
             arrivedFromDeviceID: arrived_from_device_id,
             arrivedAt: arrived_at,
+            carbonOriginDeviceID: carbon_origin_device_id,
             unseenCompletion: unseen_completion,
             lastEventWasAutoship: last_event_was_autoship,
             autoShipFailed: auto_ship_failed,

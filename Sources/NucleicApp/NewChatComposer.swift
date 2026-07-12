@@ -42,8 +42,9 @@ struct NewChatComposer: View {
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
     @State private var useWorktree = true
-    /// Mesh dispatch: run the new chat here (false) or auto-route it to the best eligible
-    /// host on the mesh (true). Shown only when a connected peer could actually take it.
+    /// Carbon (mesh work queue): run the new chat Here (false) or on Carbon (true) — auto-routed
+    /// to the best eligible host on the mesh *other than this Mac*, and kept on the optimal host
+    /// between turns. Shown only when a connected peer could actually take it.
     @State private var runOnMesh = false
     /// Chat mode: when on, this composer starts an ephemeral, out-of-project (Scratch) chat instead
     /// of a project chat — the project/branch/worktree/ship/attach affordances are hidden and the
@@ -173,30 +174,32 @@ struct NewChatComposer: View {
                             ? "Run on an isolated worktree branched from \(effectiveBranch)."
                             : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                     }
-                    // Mesh dispatch: a local project held by an eligible connected peer can run
-                    // "wherever fits" — the dispatcher ranks candidates (this Mac included) and
-                    // routes with an acknowledged, idempotent start. Hidden when no peer could
-                    // take it (the common single-Mac case), so the composer stays uncluttered.
+                    // Carbon (mesh work queue): a local project held by an eligible connected
+                    // peer can run on the mesh — "Here" runs it on this Mac; "Carbon" routes it
+                    // to the best OTHER host on the Carbon mesh (never this Mac) with an
+                    // acknowledged, idempotent start, and keeps it on the optimal host between
+                    // turns. Hidden when no peer could take it (the common single-Mac case), so
+                    // the composer stays uncluttered.
                     if !isRemoteProject, let project = selectedProject,
                        store.meshDispatchAvailable(for: project) {
                         Menu {
                             Picker("Run on", selection: $runOnMesh) {
-                                Text("This Mac").tag(false)
-                                Text("Mesh (automatic)").tag(true)
+                                Text("Here").tag(false)
+                                Text("Carbon").tag(true)
                             }
                             .pickerStyle(.inline)
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: runOnMesh
                                     ? "antenna.radiowaves.left.and.right" : "desktopcomputer")
-                                Text(runOnMesh ? "Mesh" : "This Mac")
+                                Text(runOnMesh ? "Carbon" : "Here")
                                 Image(systemName: "chevron.down").font(.caption2)
                             }
                         }
                         .menuStyle(.button)
                         .menuIndicator(.hidden)
                         .fixedSize()
-                        .help("Where the new chat runs: this Mac, or auto-routed to the best host on your mesh.")
+                        .help("Where the new chat runs: Here (this Mac), or Carbon — auto-routed to the best other host on your Carbon mesh and moved between hosts as availability changes.")
                     }
                 }
                 Spacer()

@@ -1001,6 +1001,12 @@ public final class AppStore: ConflictArbiter {
     public internal(set) var queuedMeshDispatchCount = 0
     /// Single-flight guard for `retryQueuedMeshDispatches`.
     var reconcilingDispatches = false
+    /// Carbon rebalancing (mesh work queue) — per-session cooldown stamps (a session that just
+    /// moved, or just declined to, isn't re-evaluated for `carbonRebalanceCooldown` seconds),
+    /// the in-flight guard, and the debounced sweep task armed by turn ends + presence changes.
+    var carbonRebalanceLastAttempt: [SessionID: Date] = [:]
+    var carbonRebalancingSessions: Set<SessionID> = []
+    var carbonRebalanceSweepTask: Task<Void, Never>?
     /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
     /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
     /// fingerprint is stable across launches and matches the one peers see for this host, so
@@ -2820,14 +2826,15 @@ public final class AppStore: ConflictArbiter {
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
-        attachments: [PendingAttachment] = [], reveal: Bool = true
+        attachments: [PendingAttachment] = [], reveal: Bool = true,
+        carbonOriginDeviceID: String? = nil
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let id = try await createSession(
                 in: project, title: RandomName.generate(), prompt: text, base: base,
                 model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip,
-                attachments: attachments)
+                attachments: attachments, carbonOriginDeviceID: carbonOriginDeviceID)
             if reveal { openSessionID = id }
             return id
         } catch {
@@ -5154,7 +5161,7 @@ public final class AppStore: ConflictArbiter {
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
         autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
-        spawnedBy: SessionID? = nil, startRun: Bool = true
+        spawnedBy: SessionID? = nil, startRun: Bool = true, carbonOriginDeviceID: String? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
@@ -5251,6 +5258,7 @@ public final class AppStore: ConflictArbiter {
             model: resolvedModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
+            carbonOriginDeviceID: carbonOriginDeviceID,
             createdAt: now(), updatedAt: now())
 
         // Supervisor-side Orchestra channel: spawn workers, then drive them with supervise/reply.
@@ -6480,6 +6488,9 @@ public final class AppStore: ConflictArbiter {
             classifyDisposition(sessionID, controller, outcome: finished.outcome)
             // Mesh dispatch: the active-session count changed — refresh the presence card.
             publishRunnerPresence()
+            // Carbon: a turn just ended — the between-turn window where a managed session may
+            // move to a strictly better host. Debounced; no-ops when nothing here is managed.
+            scheduleCarbonRebalanceSweep()
         }
         // A finished turn is the first point where the agent's actions can sharpen a
         // weak first-message title; attempt the one-time post-run rename.
@@ -8630,6 +8641,9 @@ extension AppStore: SyncHostBridge {
             },
             didActivate: { [weak self] session in
                 await self?.activateTransferredSession(session)
+            },
+            mirroredTranscript: { [weak self] sessionID, _, minSeq in
+                await self?.mirroredTranscriptForTransfer(sessionID, minSeq: minSeq)
             })
         let importer = SessionTransferImporter(
             store: database, worktrees: worktrees, environment: environment,
@@ -8638,6 +8652,16 @@ extension AppStore: SyncHostBridge {
             now: { [now] in now() })
         _transferImporter = importer
         return importer
+    }
+
+    /// The transfer importer's mesh-mirror fast path: this Mac's mirrored copy of an inbound
+    /// session's transcript, when the mirror is complete through the offer's `lastSeq`. Events
+    /// carry canonical source-assigned seqs (mirrored verbatim over the authenticated channel),
+    /// so a current mirror IS the transcript the source would stream — the importer adopts it
+    /// and the source skips the transcript item entirely.
+    func mirroredTranscriptForTransfer(_ sessionID: SessionID, minSeq: UInt64) async -> URL? {
+        guard await mirrorStore.heldSeq(sessionID) >= minSeq else { return nil }
+        return await mirrorStore.url(sessionID)
     }
 
     /// Reconcile transfers left mid-flight by a crash/quit (mesh P5 relaunch recovery). Called once
@@ -9222,7 +9246,8 @@ extension AppStore: SyncHostBridge {
         _ = await startChat(
             in: project, message: request.message, model: request.model, effort: request.effort,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
-            auto: request.auto, attachments: attachments, reveal: false)
+            auto: request.auto, attachments: attachments, reveal: false,
+            carbonOriginDeviceID: request.carbonOriginDeviceID)
         await pushDashboard()
     }
 
@@ -9250,7 +9275,8 @@ extension AppStore: SyncHostBridge {
         guard let sessionID = await startChat(
             in: project, message: request.message, model: request.model, effort: request.effort,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
-            auto: request.auto, attachments: attachments, reveal: false)
+            auto: request.auto, attachments: attachments, reveal: false,
+            carbonOriginDeviceID: request.carbonOriginDeviceID)
         else {
             return WireChatStarted(
                 requestID: requestID,
@@ -9630,9 +9656,11 @@ extension AppStore: SyncHostBridge {
             key: castOriginID, payload: payload)
     }
 
-    /// This host's own presence card — also the local candidate the dispatcher ranks (Mesh may
-    /// legitimately pick "here"). `backends` is left empty in v1 (= unknown; the scorer skips
-    /// the backend filter for an empty list) until per-provider availability is threaded in.
+    /// This host's own presence card — what peers rank us by, and the "current owner" side of a
+    /// Carbon rebalance comparison. Never a candidate for our own Carbon dispatch ("Carbon"
+    /// excludes the issuing device by definition — the local run is the composer's "Here").
+    /// `backends` is left empty in v1 (= unknown; the scorer skips the backend filter for an
+    /// empty list) until per-provider availability is threaded in.
     func localRunnerPresence() async -> RunnerPresence? {
         RunnerPresence(
             hostName: syncHostName, kind: meshSelfKind, canRunAgents: true,
@@ -9695,6 +9723,9 @@ extension AppStore: SyncHostBridge {
         if changed, queuedMeshDispatchCount > 0 {
             Task { [weak self] in await self?.retryQueuedMeshDispatches() }
         }
+        // …and the "a more optimal host opened after a turn" moment for idle Carbon-managed
+        // sessions sitting here — re-rank them against the fresh card (debounced).
+        if changed { scheduleCarbonRebalanceSweep() }
     }
 
     // MARK: Live composer streaming (the "composer.typing" state channel)
@@ -9902,11 +9933,14 @@ extension AppStore: SyncHostBridge {
     /// The durable dispatch queue, when the store provides one.
     private var meshDispatchStore: (any MeshDispatchPersisting)? { database as? MeshDispatchPersisting }
 
-    /// Dispatch a new chat to the abstract **Mesh** destination. Ranks eligible runners (self
-    /// included), routes with a correlated idempotent ack + timeout-retry + candidate fallback,
-    /// and **queues the chat durably when no runner is free right now** — it starts
-    /// automatically when one comes online (`retryQueuedMeshDispatches`). Returns the landing
-    /// (host, session), or nil when it was queued / the project couldn't be identified.
+    /// Dispatch a new chat to the abstract **Carbon** destination: the best eligible host on the
+    /// mesh **other than this device** ("Carbon" means "anywhere but here" — the local run is the
+    /// composer's separate "Here" target). Routes with a correlated idempotent ack +
+    /// timeout-retry + candidate fallback, and **queues the chat durably when no runner is free
+    /// right now** — it starts automatically when one comes online
+    /// (`retryQueuedMeshDispatches`). The landed session is stamped Carbon-managed (this device
+    /// as its origin), so its owner keeps it on the optimal host between turns. Returns the
+    /// landing (host, session), or nil when it was queued / the project couldn't be identified.
     @discardableResult
     public func dispatchChatToMesh(
         project: Project, message: String, model: String? = nil, effort: String? = nil,
@@ -9914,7 +9948,7 @@ extension AppStore: SyncHostBridge {
     ) async -> (hostID: String, sessionID: SessionID)? {
         let descriptors = await projectDescriptors()
         guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
-            lastError = "Mesh dispatch: couldn't identify this project's repository."
+            lastError = "Carbon dispatch: couldn't identify this project's repository."
             return nil  // permanent — never queued
         }
         if let landed = await attemptMeshDispatch(
@@ -9925,7 +9959,7 @@ extension AppStore: SyncHostBridge {
         // Transient: no runner free now — park it durably and retry when one appears.
         await enqueueMeshDispatch(
             project: project, message: message, model: model, effort: effort, auto: auto)
-        lastError = "No mesh runner is free right now — the chat is queued and starts when one comes online."
+        lastError = "No Carbon host is free right now — the chat is queued and starts when one comes online."
         return nil
     }
 
@@ -9973,15 +10007,16 @@ extension AppStore: SyncHostBridge {
     /// One placement attempt: rank candidates and try them in order (clone-first when a cloner is
     /// picked). Returns the landing, or nil when nothing could take it (the caller decides whether
     /// to queue). Never queues; never emits the "no runner" error itself.
+    ///
+    /// Carbon's exclusion invariant lives here: this device is never a candidate — the composer's
+    /// "Carbon" target means "the best host on the mesh *other than* the one the job was issued
+    /// from", and the origin rides the request (`carbonOriginDeviceID`) so the landed session's
+    /// between-turn rebalancing keeps honoring it.
     private func attemptMeshDispatch(
         project: Project, descriptor: ProjectDescriptor, message: String,
         model: String?, effort: String?, auto: Bool?, reveal: Bool
     ) async -> (hostID: String, sessionID: SessionID)? {
         var candidates: [MeshDispatchScorer.Candidate] = []
-        if let local = await localRunnerPresence() {
-            candidates.append(MeshDispatchScorer.Candidate(
-                hostID: castOriginID, presence: local, live: true, canAcknowledgeDispatch: true))
-        }
         for (hostID, presence) in runnerPresenceByHost where hostID != castOriginID {
             let peer = meshPeers.first { $0.deviceID == hostID }
             candidates.append(MeshDispatchScorer.Candidate(
@@ -10000,17 +10035,6 @@ extension AppStore: SyncHostBridge {
             else {
                 return nil  // exhausted — the caller queues it (or reports failure)
             }
-            if pick.hostID == castOriginID {
-                // Mesh picked "here" — the ordinary local start (a holder; never a clone).
-                if let sessionID = await startChat(
-                    in: project, message: message, model: model, effort: effort,
-                    auto: auto, reveal: reveal
-                ) {
-                    return (castOriginID, sessionID)
-                }
-                excluded.insert(pick.hostID)
-                continue
-            }
             // A cloner pick: seed the repo onto the runner first, then dispatch into it. A clone
             // failure/timeout cools the candidate down and falls through to the next.
             let targetProjectID: ProjectID
@@ -10028,7 +10052,7 @@ extension AppStore: SyncHostBridge {
             let requestID = UUID().uuidString
             let request = StartChatRequest(
                 projectID: targetProjectID, message: message, model: model, effort: effort,
-                auto: auto, requestID: requestID)
+                auto: auto, requestID: requestID, carbonOriginDeviceID: castOriginID)
             // One ack window, then one idempotent re-send to the SAME candidate — never a
             // fresh requestID at a new host while the first could still be starting.
             var outcome = await sendDispatch(request, to: pick.hostID, timeout: .seconds(10))
@@ -10049,6 +10073,92 @@ extension AppStore: SyncHostBridge {
                 lastError = "\(meshPeers.first { $0.deviceID == pick.hostID }?.label ?? "Mesh host"): \(failure)"
             }
             excluded.insert(pick.hostID)
+        }
+    }
+
+    // MARK: Carbon rebalancing — keep managed sessions on the optimal host between turns
+
+    /// How long a Carbon session rests after a rebalance evaluation (moved or declined) before
+    /// it's considered again. Belt-and-braces on top of the scorer's hysteresis margin.
+    static let carbonRebalanceCooldown: TimeInterval = 120
+
+    /// Arm (or re-arm) the debounced Carbon rebalance sweep. Fired on turn ends and on
+    /// runner-presence changes ("a more optimal host opened") — the debounce coalesces the
+    /// burst both produce and lets the just-finished turn's status/presence settle first.
+    func scheduleCarbonRebalanceSweep() {
+        carbonRebalanceSweepTask?.cancel()
+        carbonRebalanceSweepTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            await self?.sweepCarbonRebalance()
+        }
+    }
+
+    /// One sweep: every idle Carbon-managed session on this host is re-ranked against the mesh,
+    /// and moves when a strictly better host is open. Never touches a session mid-turn (the
+    /// quiescence gates below + the transfer classifier's own re-check).
+    func sweepCarbonRebalance() async {
+        for (id, controller) in controllers where !transferringSessions.contains(id) {
+            let session = await controller.snapshot.session
+            guard session.carbonOriginDeviceID != nil else { continue }
+            await rebalanceCarbonSession(session)
+        }
+    }
+
+    /// Evaluate one Carbon-managed session for a between-turn move, and run the move when a
+    /// strictly better host is open. Gates, in order: not already moving; quiescent
+    /// (`awaitingInput` — never mid-turn); nobody on the mesh is typing a follow-up into it
+    /// (the `composer.typing` cast — moving a chat out from under a half-typed message would
+    /// strand the draft); not an autoship chat (its post-turn merge pipeline must not race a
+    /// transfer); past the per-session cooldown. Then the shared scorer decides: candidates are
+    /// every presence-known peer except this host and the session's Carbon origin device, and
+    /// the pick must beat our load by `MeshDispatchScorer.rebalanceMargin`.
+    ///
+    /// The move itself is the ordinary session transfer (2-phase commit, git bundle + mesh-
+    /// mirrored transcript), and the Carbon marker rides the transfer record — so the new owner
+    /// picks up the management duty and this host keeps only the tombstone.
+    func rebalanceCarbonSession(_ session: Session) async {
+        let id = session.id
+        guard let originDeviceID = session.carbonOriginDeviceID,
+              !carbonRebalancingSessions.contains(id),
+              !transferringSessions.contains(id),
+              !session.archived,
+              session.status == .awaitingInput,
+              composerTypingBySession[id] == nil,
+              !session.autoShip
+        else { return }
+        if let last = carbonRebalanceLastAttempt[id],
+           now().timeIntervalSince(last) < Self.carbonRebalanceCooldown { return }
+        guard let project = projectsByID[session.projectID],
+              let descriptor = await projectDescriptors()
+                  .first(where: { $0.projectID == project.id }),
+              let local = await localRunnerPresence()
+        else { return }
+
+        var candidates: [MeshDispatchScorer.Candidate] = []
+        for (hostID, presence) in runnerPresenceByHost
+        where hostID != castOriginID && hostID != originDeviceID {
+            guard let peer = meshPeers.first(where: { $0.deviceID == hostID }) else { continue }
+            candidates.append(MeshDispatchScorer.Candidate(
+                hostID: hostID, presence: presence,
+                live: peer.connected,
+                canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
+                canReceiveSessionTransfer: peer.canReceiveSessionTransfer))
+        }
+        guard let pick = MeshDispatchScorer.rebalanceTarget(
+            current: local, candidates: candidates, project: descriptor)
+        else { return }
+
+        carbonRebalanceLastAttempt[id] = now()
+        carbonRebalancingSessions.insert(id)
+        defer { carbonRebalancingSessions.remove(id) }
+        do {
+            try await moveSession(id, to: pick.hostID)
+        } catch SessionTransferError.committedButUnconfirmed {
+            // Durably moved; only the ack is missing — recovery finishes it. Not a failure.
+        } catch {
+            // A background rebalance never alarms the user — the session simply stays here and
+            // the cooldown keeps it from thrashing against a host that just rejected it.
         }
     }
 

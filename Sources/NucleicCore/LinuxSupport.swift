@@ -265,10 +265,19 @@ public struct MacVMEntry: Sendable, Equatable {
     public let name: String
     public let ipAddress: String?
     public let os: GuestOS
-    public init(name: String, ipAddress: String?, os: GuestOS = .macOS) {
+    public let paused: Bool
+    public let resuming: Bool
+    public let suspendedToDisk: Bool
+    public init(
+        name: String, ipAddress: String?, os: GuestOS = .macOS,
+        paused: Bool = false, resuming: Bool = false, suspendedToDisk: Bool = false
+    ) {
         self.name = name
         self.ipAddress = ipAddress
         self.os = os
+        self.paused = paused
+        self.resuming = resuming
+        self.suspendedToDisk = suspendedToDisk
     }
 }
 

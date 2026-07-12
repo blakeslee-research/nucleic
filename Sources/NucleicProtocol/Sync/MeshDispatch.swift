@@ -22,14 +22,20 @@ public enum MeshDispatchScorer {
         public let live: Bool
         /// The host advertised `canAcknowledgeDispatch` (from its welcome).
         public let canAcknowledgeDispatch: Bool
+        /// The host advertised `canReceiveSessionTransfer` (from its welcome). Only consulted by
+        /// `rebalanceTarget` — a between-turn move rides the transfer engine, so a host that
+        /// can't import a session isn't a rebalance destination. Irrelevant to a fresh dispatch.
+        public let canReceiveSessionTransfer: Bool
 
         public init(
-            hostID: String, presence: RunnerPresence, live: Bool, canAcknowledgeDispatch: Bool
+            hostID: String, presence: RunnerPresence, live: Bool, canAcknowledgeDispatch: Bool,
+            canReceiveSessionTransfer: Bool = false
         ) {
             self.hostID = hostID
             self.presence = presence
             self.live = live
             self.canAcknowledgeDispatch = canAcknowledgeDispatch
+            self.canReceiveSessionTransfer = canReceiveSessionTransfer
         }
     }
 
@@ -113,5 +119,43 @@ public enum MeshDispatchScorer {
             if a.loadRatio != b.loadRatio { return a.loadRatio < b.loadRatio }
             return a.hostID < b.hostID
         }.map(\.pick)
+    }
+
+    // MARK: - Between-turn rebalancing (Carbon)
+
+    /// Hysteresis margin for between-turn rebalancing: a candidate must beat the current owner's
+    /// load ratio by MORE than this to justify moving the session. At the default denominator
+    /// (8), one running session is 0.125 — under the margin, so a single-session imbalance never
+    /// moves anyone; two (0.25) does. The move itself shifts one session (source −0.125,
+    /// destination +0.125), collapsing a just-over-margin gap to ~0, so a completed rebalance
+    /// can't immediately re-trigger in reverse — no ping-pong.
+    public static let rebalanceMargin = 0.15
+
+    /// A presence card's load ratio — the same running/capacity fraction `rank` orders by
+    /// (unbounded capacity ⇒ assume 8).
+    public static func loadRatio(_ presence: RunnerPresence) -> Double {
+        Double(presence.activeSessionCount) / max(Double(presence.maxConcurrent ?? 8), 1)
+    }
+
+    /// Where an idle Carbon-managed session should move between turns, if anywhere: the best
+    /// eligible peer that beats the current owner's load by more than `rebalanceMargin`, or nil
+    /// to stay put. Holders only (`cloneURL == nil` — a rebalance never clones a repo just to
+    /// move a chat) and transfer-capable only (the move rides the session-transfer engine).
+    /// The caller pre-excludes itself and the session's Carbon origin device via `excluding`
+    /// (or by omitting them from `candidates`).
+    public static func rebalanceTarget(
+        current: RunnerPresence, candidates: [Candidate], project: ProjectDescriptor,
+        backend: BackendID? = nil, excluding: Set<String> = []
+    ) -> Pick? {
+        let movable = candidates.filter(\.canReceiveSessionTransfer)
+        guard let best = rank(
+            candidates: movable, project: project, backend: backend,
+            excluding: excluding, cloneURL: nil).first,
+            let candidate = movable.first(where: { $0.hostID == best.hostID })
+        else { return nil }
+        guard loadRatio(current) - loadRatio(candidate.presence) > rebalanceMargin else {
+            return nil
+        }
+        return best
     }
 }
