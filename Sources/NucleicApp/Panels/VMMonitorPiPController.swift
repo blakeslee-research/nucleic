@@ -35,6 +35,100 @@ final class VMMonitorPiPStackModel {
     fileprivate init() {}
 }
 
+/// A periodic still-image cache for the PiP deck's **fanned** cards. The featured card renders a live
+/// ``VMMonitorPanel`` (30 Hz); the fan cards — only ever glimpsed while the deck slides open — do not
+/// need that, so they show a screen grab refreshed every few seconds instead. Capturing many live
+/// monitors mid-slide is exactly what made the fan-out stutter; a handful of lazy grabs costs a tiny
+/// fraction of that and keeps the slide cheap while still reading as the guest's screen.
+///
+/// ``VMMonitorPiPController`` feeds it the deck's current non-featured candidates. It captures each
+/// guest's framebuffer host-side on a lazy interval — the same path ``VMMonitorPanel`` uses — and
+/// republishes the images; cards observe it, so a refreshed grab updates them in place without rebuilding
+/// the hosting view (which would restart nothing, since these cards have no capture loop to restart).
+@MainActor
+@Observable
+final class VMMonitorPiPSnapshotStore {
+    static let shared = VMMonitorPiPSnapshotStore()
+
+    /// Latest still per session, keyed by session id. Republished as grabs land; fan cards read from here.
+    private(set) var snapshots: [SessionID: NSImage] = [:]
+
+    /// The sessions to keep stills for (the deck's non-featured candidates) and the store to capture with.
+    private var sessions: [Session] = []
+    private weak var store: AppStore?
+    private var captureTask: Task<Void, Never>?
+
+    /// How often each fanned candidate's still is refreshed. A few seconds: the fan cards are peripheral
+    /// glances, not the focus, so this is plenty fresh while costing a tiny fraction of the featured card's
+    /// 30 Hz capture — and, crucially, adds nothing to the main thread during the slide-out animation.
+    private static let refreshInterval: Duration = .seconds(3)
+
+    private init() {}
+
+    /// Point the cache at the deck's current non-featured candidates. Starts the capture loop when there's
+    /// anything to grab and stops it (dropping stale stills) when there isn't; restarts on a changed set so
+    /// a promoted or removed card can't linger. Idempotent for an unchanged candidate set.
+    func setCandidates(_ sessions: [Session], store: AppStore) {
+        self.store = store
+        let ids = sessions.map(\.id)
+        let unchanged = ids == self.sessions.map(\.id)
+        self.sessions = sessions
+        // Drop stills for sessions no longer in the deck so a card can't flash a stale grab from before.
+        snapshots = snapshots.filter { ids.contains($0.key) }
+        guard !sessions.isEmpty else { clear(); return }
+        if !unchanged || captureTask == nil { restart() }
+    }
+
+    /// The latest still for a session, or `nil` while its first grab is still in flight.
+    func image(for id: SessionID) -> NSImage? { snapshots[id] }
+
+    /// Stop capturing and drop every still — the deck is gone (PiP hidden/closed or down to one VM).
+    func clear() {
+        captureTask?.cancel()
+        captureTask = nil
+        sessions = []
+        if !snapshots.isEmpty { snapshots = [:] }
+    }
+
+    private func restart() {
+        captureTask?.cancel()
+        captureTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                await self.captureAll()
+                try? await Task.sleep(for: Self.refreshInterval)
+            }
+        }
+    }
+
+    /// One pass: capture each candidate whose guest is running (matching either the macOS or Linux sibling,
+    /// as ``VMMonitorPanel`` does), decode off the main actor, and publish. Keeps the previous still through
+    /// a single failed grab — a transient miss shouldn't blank a card; a candidate with no running guest is
+    /// dropped so its card falls back to the "off" stage rather than a frozen image of a stopped VM.
+    private func captureAll() async {
+        guard let store else { return }
+        let running = await store.runningMacVMs()
+        for session in sessions {
+            let names = [MacVMManager.vmName(for: session.id), MacVMManager.linuxVMName(for: session.id)]
+            guard let entry = running.first(where: { names.contains($0.name) }) else {
+                snapshots[session.id] = nil
+                continue
+            }
+            if let data = await store.captureMacVMScreenData(name: entry.name),
+               let image = await Self.decode(data) {
+                snapshots[session.id] = image
+            }
+        }
+    }
+
+    /// Decode a JPEG grab into an `NSImage` off the main actor (a full-frame decode is too heavy for the
+    /// main thread), handed back in an `UncheckedSendableBox` as ``VMMonitorPanel/decode(_:)`` does.
+    private static func decode(_ data: Data) async -> NSImage? {
+        await Task.detached(priority: .utility) {
+            UncheckedSendableBox(value: NSImage(data: data))
+        }.value.value
+    }
+}
+
 /// **Picture-in-Picture VM monitor.** A small always-on-top window that shows a background chat's live VM
 /// screen so the user can keep watching that guest while working in — and over — any other window, even
 /// another app. It hosts the same read-only ``VMMonitorPanel`` the in-chat monitor uses, so like every
@@ -47,7 +141,9 @@ final class VMMonitorPiPStackModel {
 /// hints a *deck*: the edge of one more card peeks out on the side there is room to fan toward. Hovering
 /// slides the deck open horizontally — a sibling PiP window per other background VM, each **sliding out
 /// from behind** the card in front of it (see ``fanOut(store:)``), coming to rest in a non-overlapping
-/// row straight off to the side (never into a corner). Clicking a fanned card promotes that VM to the
+/// row straight off to the side (never into a corner). The fan cards render a **still refreshed every few
+/// seconds** (``VMMonitorPiPSnapshotStore``) rather than a live 30 Hz monitor, so sliding the deck open
+/// stays smooth; only the featured card is live. Clicking a fanned card promotes that VM to the
 /// featured "top" window (``select(_:store:)``) — a transient pick the auto-driver keeps until the VM
 /// stops or its chat is opened. Hover uses an `.activeAlways` `NSTrackingArea` (see ``HoverTrackingView``)
 /// rather than SwiftUI `.onHover`, because the PiP floats over *other* apps while Nucleic is in the
@@ -77,7 +173,8 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     /// The featured window shows `candidates.first`; hovering fans the rest.
     private var candidates: [Session] = []
     /// The transient fan-out windows, one per non-featured candidate, keyed by session. Non-empty only
-    /// while the deck is fanned open (on hover); torn down on collapse, which cancels their captures.
+    /// while the deck is fanned open (on hover); torn down on collapse. Each renders a cached still from
+    /// ``snapshotStore`` (not a live capture loop), so building and sliding them stays cheap.
     private var fanPanels: [SessionID: NSPanel] = [:]
     /// The fanned cards in slot order (nearest first), so the deck can be re-laid-out in formation when
     /// the featured window is dragged.
@@ -85,6 +182,10 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     private var fanShown = false
     /// Reactive stack hint (peek edge / fan side / fanned) shared into the featured card's SwiftUI content.
     private let stackModel = VMMonitorPiPStackModel()
+    /// Periodic still-image cache backing the *fanned* cards (see ``VMMonitorPiPSnapshotStore``). The
+    /// featured card stays live at 30 Hz; the deck's siblings render these lazily-refreshed stills, so
+    /// sliding many cards open no longer spins up a live capture loop per card mid-animation.
+    private let snapshotStore = VMMonitorPiPSnapshotStore.shared
     /// The `AppStore` from the most recent `show`, so a hover (which originates in a tracking-area
     /// callback, not a RootView call) can build fan cards without threading the store through.
     private var currentStore: AppStore?
@@ -138,6 +239,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
                 shownSession = featured.id
             }
             updateStackHint()
+            syncSnapshotCandidates()
             if !panel.isVisible { panel.orderFrontRegardless() }
             VMMonitorPiPState.shared.setVisibleSession(featured.id)
             return
@@ -151,7 +253,16 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
         self.panel = panel
         self.shownSession = featured.id
         updateStackHint()
+        syncSnapshotCandidates()
         VMMonitorPiPState.shared.setVisibleSession(featured.id)
+    }
+
+    /// Point the still-image cache at the deck's current *non-featured* candidates, so their fan cards
+    /// have a fresh grab ready the instant the deck slides open. The featured guest is excluded — its
+    /// card is the live ``VMMonitorPanel`` and needs no still.
+    private func syncSnapshotCandidates() {
+        guard let store = currentStore else { return }
+        snapshotStore.setCandidates(candidates.filter { $0.id != shownSession }, store: store)
     }
 
     /// Honor the user's hand-picked "top" card over RootView's computed `session` while that pick is still
@@ -170,6 +281,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     /// shows again.
     func hide() {
         collapseFan(animated: false)
+        snapshotStore.clear()
         panel?.orderOut(nil)
         shownSession = nil
         dismissedSession = nil
@@ -179,6 +291,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     /// The ⌘W close sticks for the current chat's VM until the user switches chats.
     func windowWillClose(_ notification: Notification) {
         collapseFan(animated: false)
+        snapshotStore.clear()
         dismissedSession = shownSession
         VMMonitorPiPState.shared.setVisibleSession(nil)
     }
@@ -241,8 +354,9 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
 
     /// Fan the deck open: a sibling PiP window per non-featured background VM. Each starts stacked exactly
     /// behind the featured card (and ordered below it) and **slides out from behind** it — and from behind
-    /// the card ahead of it — into a non-overlapping row straight off to the side. Cheap to tear down: the
-    /// windows (and their captures) exist only while hovering.
+    /// the card ahead of it — into a non-overlapping row straight off to the side. Cheap to build and tear
+    /// down: each card renders a cached still (``snapshotStore``), not a live capture, so no per-card poll
+    /// spins up mid-slide — the windows exist only while hovering.
     private func fanOut(store: AppStore) {
         guard let panel, candidates.count > 1 else { return }
         let others = candidates.filter { $0.id != shownSession }
@@ -331,6 +445,9 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
             updateStackHint()
             VMMonitorPiPState.shared.setVisibleSession(session.id)
         }
+        // The promoted card is now the live featured monitor and its former sibling(s) may have shifted:
+        // re-aim the still cache at the new non-featured set so a stale grab can't linger on a fan card.
+        syncSnapshotCandidates()
         collapseFan(animated: false)
     }
 
@@ -447,13 +564,14 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
         return hostContainer(root: root, token: Self.featuredToken)
     }
 
-    /// A fanned card's content: the live monitor for one background VM, with a transparent tap-catcher
-    /// on top that promotes it to featured (so the tap selects rather than triggering the monitor's own
-    /// look-only click-flash), and hover tracking so moving onto the card keeps the fan open.
+    /// A fanned card's content: the periodic *still* for one background VM (from ``snapshotStore``) rather
+    /// than a live ``VMMonitorPanel`` — a card that is only ever glimpsed while the deck slides needs no
+    /// 30 Hz capture loop of its own, and running one per card mid-animation is what made the fan-out
+    /// stutter. Carries the same transparent tap-catcher that promotes it to the featured (live) card and
+    /// the same hover tracking that keeps the fan open.
     private func fanContainer(for session: Session, store: AppStore) -> NSView {
         let root = AnyView(
-            VMMonitorPanel(session: session, isPictureInPicture: true)
-                .environment(store)
+            VMMonitorPiPSnapshotCard(store: snapshotStore, sessionID: session.id)
                 .frame(minWidth: 240, minHeight: 150)
                 .overlay(
                     Color.clear
@@ -515,6 +633,30 @@ private final class HoverTrackingView: NSView {
 
     override func mouseEntered(with event: NSEvent) { onEnter?() }
     override func mouseExited(with event: NSEvent) { onExit?() }
+}
+
+/// A fanned card's content: the periodic still for one background VM held by ``VMMonitorPiPSnapshotStore``,
+/// rendered as a plain image with no capture loop of its own — so the deck can slide many of these open
+/// without the per-card 30 Hz work that made the fan-out stutter. Reads its still through the `@Observable`
+/// store, so a refreshed grab re-renders it in place. Falls back to the same black "off monitor" stage
+/// while the first grab is still in flight, matching a fresh ``VMMonitorPanel``.
+private struct VMMonitorPiPSnapshotCard: View {
+    let store: VMMonitorPiPSnapshotStore
+    let sessionID: SessionID
+
+    var body: some View {
+        ZStack {
+            if let image = store.image(for: sessionID) {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.medium)
+                    .aspectRatio(image.size.width / image.size.height, contentMode: .fit)
+            } else {
+                Color.black
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 }
 
 /// The featured PiP card's *stack hint*: when other background VMs are available (`model.hasOthers`) the

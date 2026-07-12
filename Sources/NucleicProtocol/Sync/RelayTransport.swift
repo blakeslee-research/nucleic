@@ -40,6 +40,7 @@ public enum RelayAPI {
         case membershipRejected(status: Int)
         case badResponse
         case socketClosed
+        case connectTimedOut
 
         public var errorDescription: String? {
             switch self {
@@ -49,6 +50,7 @@ public enum RelayAPI {
                     : "The relay didn't accept this device's credential (\(status)) — reconnect over LAN once to refresh it."
             case .badResponse: "The relay returned an unexpected response."
             case .socketClosed: "The relay connection closed."
+            case .connectTimedOut: "The relay didn't answer in time."
             }
         }
     }
@@ -109,6 +111,43 @@ public struct RelayPresence: Sendable, Equatable, Decodable {
     }
 }
 
+/// Settles a `connect` exactly once. On Linux the upgrader's completion races the channel's
+/// close (a rejected token never sends 101; the edge just closes) and completing an
+/// `EventLoopPromise` twice traps; on Darwin the ping confirmation races the connect
+/// deadline. Shared by both backends.
+final class OnceResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Void, Error>?
+    private var waiter: CheckedContinuation<Void, Error>?
+
+    func succeed() { settle(.success(())) }
+    func fail(_ error: Error) { settle(.failure(error)) }
+
+    private func settle(_ outcome: Result<Void, Error>) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard result == nil else { return }
+        result = outcome
+        if let waiter {
+            self.waiter = nil
+            waiter.resume(with: outcome)
+        }
+    }
+
+    func value() async throws {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if let result {
+                lock.unlock()
+                c.resume(with: result)
+                return
+            }
+            waiter = c
+            lock.unlock()
+        }
+    }
+}
+
 /// What the host's room listener needs from its socket — seam for tests (an in-memory fake
 /// drives the demux without a network). `RelayWebSocket` is the real implementation.
 public protocol RelayRoomSocket: AnyObject, Sendable {
@@ -144,16 +183,34 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     /// reconnect budget. (Cloudflare's edge answers protocol pings without waking the DO.)
     private static let pingInterval: Duration = .seconds(25)
 
-    public static func connect(url: URL, session: URLSession = .shared) async throws -> RelayWebSocket {
+    public static func connect(
+        url: URL, session: URLSession = .shared, timeout: Duration = .seconds(15)
+    ) async throws -> RelayWebSocket {
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = WireFraming.maxFrameSize + 64
         task.resume()
-        // A rejected upgrade (bad/expired token) surfaces as this ping failing.
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Swift.Error>) in
-            task.sendPing { error in
-                if let error { c.resume(throwing: error) } else { c.resume() }
-            }
+        // A rejected upgrade (bad/expired token) surfaces as this ping failing; a blackholed
+        // socket (middlebox that accepts the upgrade but drops traffic) surfaces as *nothing*
+        // — URLSession imposes no post-handshake deadline on the pong — so the wait is raced
+        // against a hard timeout. Without it a single wedged connect suspends the caller
+        // forever: the sync-server start path, and every dial loop above this, have no
+        // deadline of their own until the socket is returned.
+        let settled = OnceResult()
+        let deadline = Task {
+            try? await Task.sleep(for: timeout)
+            settled.fail(RelayAPI.Error.connectTimedOut)
         }
+        task.sendPing { error in
+            if let error { settled.fail(error) } else { settled.succeed() }
+        }
+        do {
+            try await settled.value()
+        } catch {
+            deadline.cancel()
+            task.cancel(with: .goingAway, reason: nil)
+            throw error
+        }
+        deadline.cancel()
         return RelayWebSocket(task: task)
     }
 
@@ -190,7 +247,11 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
         pingTask = Task { [weak self, task] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.pingInterval)
-                guard !Task.isCancelled else { break }
+                // Exit when the socket is gone, not just when cancelled: a RelayWebSocket
+                // dropped without close() (socket died, owner deallocated) would otherwise
+                // leave this loop pinging the dead URLSession task — which URLSession
+                // retains — every 25s forever, one leaked task set per redial.
+                guard !Task.isCancelled, self != nil else { break }
                 task.sendPing { [weak self] error in
                     if error != nil { self?.close() }
                 }
@@ -255,7 +316,9 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     private let inboundContinuation: AsyncStream<Message>.Continuation
     private var pingTask: Task<Void, Never>?
 
-    public static func connect(url: URL, session: URLSession = .shared) async throws -> RelayWebSocket {
+    public static func connect(
+        url: URL, session: URLSession = .shared, timeout: Duration = .seconds(15)
+    ) async throws -> RelayWebSocket {
         guard let host = url.host else { throw RelayAPI.Error.badResponse }
         let useTLS = url.scheme == "wss" || url.scheme == "https"
         let port = url.port ?? (useTLS ? 443 : 80)
@@ -310,12 +373,22 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
             upgraded.fail(RelayAPI.Error.socketClosed)
             continuation.finish()
         }
+        // The close future only fires if the server closes: a non-101 answer over HTTP
+        // keep-alive (NIO's client upgrader forwards it and removes itself without closing),
+        // or a server that accepts TCP and then goes silent, would otherwise park this await
+        // forever — `connectTimeout` above covers only the TCP leg. Race a hard deadline.
+        let deadline = Task {
+            try? await Task.sleep(for: timeout)
+            upgraded.fail(RelayAPI.Error.connectTimedOut)
+        }
         do {
             try await upgraded.value()
         } catch {
+            deadline.cancel()
             try? await channel.close()
             throw error
         }
+        deadline.cancel()
         return RelayWebSocket(channel: channel, inbound: inbound, continuation: continuation)
     }
 
@@ -370,42 +443,6 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
         channel.writeAndFlush(goAway, promise: nil)
         channel.close(promise: nil)
         inboundContinuation.finish()
-    }
-}
-
-/// Settles a `connect` exactly once — the upgrader's completion races the channel's close
-/// (a rejected token never sends 101; the edge just closes), and completing an
-/// `EventLoopPromise` twice traps.
-private final class OnceResult: @unchecked Sendable {
-    private let lock = NSLock()
-    private var result: Result<Void, Error>?
-    private var waiter: CheckedContinuation<Void, Error>?
-
-    func succeed() { settle(.success(())) }
-    func fail(_ error: Error) { settle(.failure(error)) }
-
-    private func settle(_ outcome: Result<Void, Error>) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard result == nil else { return }
-        result = outcome
-        if let waiter {
-            self.waiter = nil
-            waiter.resume(with: outcome)
-        }
-    }
-
-    func value() async throws {
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            lock.lock()
-            if let result {
-                lock.unlock()
-                c.resume(with: result)
-                return
-            }
-            waiter = c
-            lock.unlock()
-        }
     }
 }
 

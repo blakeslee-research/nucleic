@@ -167,6 +167,15 @@ export async function authedHostRoom(kv: KVNamespace, bearer: string | null): Pr
   const gotHash = await sha256Hex(enc.encode(secret));
   // Both operands are fixed-length SHA-256 hex, so a char-wise compare is constant-time.
   if (!constantTimeEqualStr(wantHash, gotHash)) return null;
+  // Slide the credential's expiry on every successful use, as HOST_ROOM_TTL documents — a
+  // continuously-active host must never silently lapse into a forced re-enrollment at the
+  // one-year mark. Best-effort: a failed re-put just leaves the old TTL running.
+  try {
+    await kv.put(`hostauth:${hostId}`, wantHash, { expirationTtl: HOST_ROOM_TTL });
+    await kv.put(`hostroom:${hostId}`, roomId, { expirationTtl: HOST_ROOM_TTL });
+  } catch {
+    /* keep the current TTL */
+  }
   return { hostId, roomId };
 }
 

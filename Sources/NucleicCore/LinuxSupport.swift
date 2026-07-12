@@ -366,6 +366,7 @@ public actor MacVMManager {
     public func isPaused(name: String) async -> Bool { false }
     public func isRunning(name: String) async -> Bool { false }
     public func isWorkingInBackground(name: String) -> Bool { false }
+    public func backgroundLog(name: String) async -> [MacVMLogLine] { [] }
     public func runningVMs() async -> [MacVMEntry] { [] }
     public func baseMaintenanceVM() async -> MacVMMaintenanceInfo? { nil }
     public func captureScreen(name: String) async -> String? { nil }

@@ -463,9 +463,6 @@ import Testing
             #expect(MacVMSettings.vmMemoryGiB == MacVMSettings.defaultVMMemoryGiB)
             #expect(MacVMSettings.maxConcurrentVMs == MacVMSettings.defaultMaxConcurrentVMs)
             #expect(MacVMSettings.vmQueueTimeoutSeconds == MacVMSettings.defaultVMQueueTimeoutSeconds)
-            #expect(
-                MacVMSettings.gracefulShutdownTimeoutSeconds
-                    == MacVMSettings.defaultGracefulShutdownTimeoutSeconds)
             #expect(MacVMSettings.sshUser == MacVMSettings.defaultSSHUser)
             #expect(MacVMSettings.basePrebuiltPath == nil)
             #expect(MacVMSettings.restoreImagePath == nil)
@@ -475,27 +472,15 @@ import Testing
             suite.set(true, forKey: MacVMSettings.exposeByDefaultKey)
             suite.set(16, forKey: MacVMSettings.vmCPUsKey)
             suite.set(45, forKey: MacVMSettings.vmQueueTimeoutSecondsKey)
-            suite.set(5, forKey: MacVMSettings.gracefulShutdownTimeoutSecondsKey)
             suite.set("   ", forKey: MacVMSettings.sshUserKey)  // blank falls back to default
             suite.set("/base/bundle", forKey: MacVMSettings.basePrebuiltPathKey)
             #expect(MacVMSettings.serviceEnabled == true)
             #expect(MacVMSettings.exposeByDefault == true)  // now that the service is on
             #expect(MacVMSettings.vmCPUs == 16)
             #expect(MacVMSettings.vmQueueTimeoutSeconds == 45)
-            #expect(MacVMSettings.gracefulShutdownTimeoutSeconds == 5)
             #expect(MacVMSettings.sshUser == MacVMSettings.defaultSSHUser)
             #expect(MacVMSettings.basePrebuiltPath == "/base/bundle")
         }
-    }
-
-    /// Eviction under the concurrent-VM ceiling now shuts the victim down *gracefully*, and that happens
-    /// while another chat's boot is parked in the admission queue. So the shutdown grace a wedged victim
-    /// can burn must stay comfortably inside the queue's own timeout — otherwise one unresponsive guest
-    /// could push the boot it's blocking into a spurious `concurrencyLimit` error.
-    @Test func gracefulShutdownBudgetFitsInsideTheAdmissionQueueTimeout() {
-        #expect(
-            MacVMSettings.defaultGracefulShutdownTimeoutSeconds
-                < MacVMSettings.defaultVMQueueTimeoutSeconds)
     }
 
     // MARK: - Admission / eviction ranking

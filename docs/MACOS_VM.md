@@ -585,6 +585,28 @@ One tool, an `action` discriminator:
 Every acting variant follows the act with a fresh screenshot, so the model always closes the loop on
 what it actually did.
 
+### 12.1.1 Batching: `mac_vm_computer_batch`
+
+When the agent has already *seen* its targets and knows the next few moves (close five windows by
+clicking each close button; click → type → return to fill a field), the single-action loop wastes a
+turn per action. `mac_vm_computer_batch` (`mcp__nucleic__mac_vm_computer_batch`) takes an ordered
+`steps` array — each element the exact same shape as a single `mac_vm_computer` action, `ax_*` verbs
+included — and runs them in order against the one booted VM in a single call. Options:
+
+- `stop_on_error` (default `true`) — halt at the first failing step; the rest are reported as not
+  attempted (`stoppedAtError`).
+- `screenshot_each_step` (default `false`) — attach a screenshot after every step; otherwise only the
+  **final** state's screenshot is returned, keeping the reply small (the common case — the agent
+  already planned from the last screenshot and just needs to see where it ended up).
+- `step_delay_ms` — pause after each step so the UI can settle (e.g. a closing window's animation).
+
+The reply is a text log of every step's outcome in order followed by the attached screenshot(s). It
+rides on the same computer-use opt-in and is likewise **not** per-action gated (the VM sandbox is the
+boundary). The Linux VM has the identical `linux_vm_computer_batch` (pixel actions only; no `ax_*`).
+Both are handled by `ClaudeCodeBackend.performComputerBatch`, which boots/reuses the VM once and loops
+`performComputerAction` over the steps. Prefer the single-action tool when the agent must *see* a
+result before choosing the next move.
+
 ### 12.2 How it works
 
 **The default path is host-side virtual IO — no in-guest software, no permissions, no SIP.** Apple's

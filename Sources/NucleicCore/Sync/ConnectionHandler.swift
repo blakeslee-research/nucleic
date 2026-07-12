@@ -354,6 +354,14 @@ actor ConnectionHandler {
         while let frame = await nextFrame() {
             let msg: ClientMsg
             do { msg = try open(frame) }
+            catch where SecureSession.isAuthenticationFailure(error) {
+                // The sender doesn't share this session's keys. On the relay a reconnecting
+                // device keeps its routing tag, so its *fresh handshake* lands on this stale
+                // handler — and every retry refreshes the liveness watchdog, so without this
+                // the zombie eats the device's reconnects forever. Tear down: the close frees
+                // the demux slot and the next inbound frame opens a fresh channel + handshake.
+                throw SyncTransportError.connectionClosed
+            }
             catch { send(.error(WireError(code: .malformed, message: "undecodable frame"))); continue }
             await dispatch(msg)
         }

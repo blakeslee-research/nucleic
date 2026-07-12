@@ -34,6 +34,18 @@ let (appProductName, channelDefine): (String, String) = {
     }
 }()
 
+// Shipped channels drop the Swift 6 dynamic actor-isolation checks (SE-0423) from the app
+// target. These are diagnostic-only traps the compiler inserts where a `@MainActor` closure
+// crosses a nonisolated boundary (every SwiftUI `@ViewBuilder` closure); they change no
+// behavior when they pass. Canary build 889 crashed *inside* one of these checks
+// (RootView's NavigationSplitView sidebar closure → swift_task_isCurrentExecutorWithFlags →
+// swift_getObjectType, a pointer-auth trap on a corrupt executor ref handed over by the
+// macOS 27 beta runtime) — the check itself was the only casualty, so shipped builds skip
+// it rather than crash the user. Dev builds keep the checks: there they catch real
+// isolation bugs at the source instead of as heisencrashes later.
+let appDisableIsolationChecks: [SwiftSetting] =
+    channelDefine == "NUCLEIC_DEV" ? [] : [.unsafeFlags(["-disable-dynamic-actor-isolation"])]
+
 // The Linux build (docs/CARBON_RUNNER.md §9, docs/CLOUD_RUNTIME.md Phase 2): the headless
 // `nucleicd` runner host compiles for Linux with the Apple-only surface gated out — no SwiftUI
 // app or spikes, no Apple containerization (the cloud container IS the sandbox;
@@ -64,7 +76,7 @@ let darwinOnlyTargets: [Target] = [
             // Auto-update for direct (non-App-Store) distribution. macOS-only.
             .product(name: "Sparkle", package: "Sparkle"),
         ],
-        swiftSettings: [.define(channelDefine)],
+        swiftSettings: [.define(channelDefine)] + appDisableIsolationChecks,
         // FoundationModels ships in macOS 26, but its Swift ABI is still shifting between the
         // 26/27 beta seeds: a symbol present in the SDK we build against (e.g.
         // `Generable.promptRepresentation`, emitted by the `@Generable` guided-generation code

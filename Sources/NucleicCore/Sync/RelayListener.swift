@@ -136,10 +136,14 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
     private func socketDied() {
         lock.lock()
         let wasStopped = stopped
+        let dead = self.socket
         self.socket = nil
         let open = channels.values
         channels.removeAll()
         lock.unlock()
+        // Close the dead socket explicitly — its stream already finished, but its ping/writer
+        // tasks (and the URLSession task they retain) only wind down on close().
+        dead?.close()
         for channel in open { channel.finish() }
         guard !wasStopped else { return }
 
@@ -181,10 +185,12 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
     }
 
     /// A `ConnectionHandler` closed its channel — drop the demux slot so a future frame from
-    /// that tag opens a fresh channel (and a fresh handshake).
-    fileprivate func channelClosed(tag: Data) {
+    /// that tag opens a fresh channel (and a fresh handshake). Identity-checked: generations
+    /// of the same device share one tag, so a *superseded* handler's deferred close (the
+    /// `SyncHost` dedup grace, the liveness reaper) must not evict its successor's live slot.
+    fileprivate func channelClosed(tag: Data, channel: RelayRoomChannel) {
         lock.lock()
-        channels.removeValue(forKey: tag)
+        if channels[tag] === channel { channels.removeValue(forKey: tag) }
         lock.unlock()
     }
 }
@@ -219,7 +225,7 @@ final class RelayRoomChannel: FrameChannel, @unchecked Sendable {
     }
 
     func close() {
-        listener?.channelClosed(tag: tag)
+        listener?.channelClosed(tag: tag, channel: self)
         finish()
     }
 

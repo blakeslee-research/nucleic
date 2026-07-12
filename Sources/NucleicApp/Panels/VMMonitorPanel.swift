@@ -27,6 +27,11 @@ struct VMMonitorPanel: View {
     /// screen is static but it's busy. Drives the translucent "Working in the background…" overlay so a
     /// frozen-looking frame doesn't read as a hang. Only meaningful while a live frame is showing.
     @State private var workingInBackground = false
+    /// A rolling tail of the guest's recent `mac_vm_exec` output (stdout/stderr + `$ command` echoes),
+    /// newest last. Shown in a console *under* the screen while ``workingInBackground`` holds, so a
+    /// headless-busy guest reveals *what* it's running instead of just a frozen frame. Docked monitor
+    /// only — the frameless PiP has no room for it. Cleared whenever the guest isn't working in background.
+    @State private var backgroundLog: [MacVMLogLine] = []
     /// The guest is suspended (frozen in RAM) via a `mac_vm_control`/`linux_vm_control` `suspend`. Its
     /// screen is a still grabbed the instant it paused; we lay a dark "Paused" overlay over it so
     /// the frozen frame reads as deliberately stopped, not hung. Only meaningful over a live frame.
@@ -72,6 +77,35 @@ struct VMMonitorPanel: View {
     }
 
     var body: some View {
+        // While the guest works headless, stack a live-output console under its (static-looking) screen so
+        // the user can see what it's running. Only the docked monitor splits like this — the PiP window is
+        // sized to the guest's exact aspect and has nowhere to put a console.
+        Group {
+            if showBackgroundLog {
+                VStack(spacing: 0) {
+                    monitorStage
+                    Divider()
+                    backgroundLogConsole
+                }
+            } else {
+                monitorStage
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: showBackgroundLog)
+        // Track whether the hosting window is on screen, so `poll()` can stand down when it isn't.
+        .background(WindowVisibilityReader(isVisible: $windowVisible))
+        // Restart polling when the open chat changes (a different chat means a different VM).
+        .task(id: session?.id) { await poll() }
+    }
+
+    /// Whether to show the under-screen background-output console: the docked monitor only, while the guest
+    /// is doing headless work and has actually produced some output to show.
+    private var showBackgroundLog: Bool {
+        !isPictureInPicture && workingInBackground && !backgroundLog.isEmpty
+    }
+
+    /// The monitor proper — the black stage with the letterboxed guest frame, overlays, and click flashes.
+    private var monitorStage: some View {
         ZStack {
             // A black stage, like a physical monitor: the guest screen sits letterboxed in it, and the
             // placeholder reads as an "off" display when nothing's live. The floating PiP omits this
@@ -117,10 +151,63 @@ struct VMMonitorPanel: View {
             guard frame != nil else { return }
             clickFlashes.append(ClickFlash())
         }
-        // Track whether the hosting window is on screen, so `poll()` can stand down when it isn't.
-        .background(WindowVisibilityReader(isVisible: $windowVisible))
-        // Restart polling when the open chat changes (a different chat means a different VM).
-        .task(id: session?.id) { await poll() }
+    }
+
+    /// A compact terminal-style console under the screen, mirroring the guest's live `mac_vm_exec`
+    /// output while it works headless. Dark regardless of app theme (it reads as a terminal), monospaced,
+    /// stderr and the `$ command` echoes tinted apart from stdout, and auto-scrolled to the newest line.
+    private var backgroundLogConsole: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal")
+                Text("Background output")
+                Spacer()
+                ProgressView().controlSize(.mini)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+
+            Divider()
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        // Blank lines render as a space so they still take a row (an empty `Text` collapses).
+                        ForEach(backgroundLog) { line in
+                            Text(line.text.isEmpty ? " " : line.text)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(logLineColor(line.kind))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(line.id)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                }
+                // Follow the tail: whenever a new line lands, scroll it into view.
+                .onChange(of: backgroundLog.last?.id) { _, id in
+                    guard let id else { return }
+                    withAnimation(.linear(duration: 0.08)) { proxy.scrollTo(id, anchor: .bottom) }
+                }
+            }
+        }
+        .frame(height: 150)
+        .frame(maxWidth: .infinity)
+        .background(Color(white: 0.09))
+        .environment(\.colorScheme, .dark)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    /// Per-line color: dim white for stdout, a soft red for stderr, a cyan for the `$ command` echoes.
+    private func logLineColor(_ kind: MacVMLogLine.Kind) -> Color {
+        switch kind {
+        case .stdout: .white.opacity(0.85)
+        case .stderr: Color(red: 1.0, green: 0.6, blue: 0.55)
+        case .command: Color(red: 0.55, green: 0.85, blue: 1.0)
+        }
     }
 
     private func removeClickFlash(_ id: UUID) {
@@ -194,6 +281,7 @@ struct VMMonitorPanel: View {
     private func poll() async {
         frame = nil
         workingInBackground = false
+        backgroundLog = []
         paused = false
         let candidates = candidateVMNames
         guard !candidates.isEmpty, store.macVMSupported else {
@@ -220,6 +308,7 @@ struct VMMonitorPanel: View {
             if !isPictureInPicture, let session, VMMonitorPiPState.shared.visibleSessionID == session.id {
                 frame = nil
                 workingInBackground = false
+                backgroundLog = []
                 paused = false
                 status = .handedToPiP
                 try? await Task.sleep(for: .milliseconds(500))
@@ -249,6 +338,17 @@ struct VMMonitorPanel: View {
                 workingInBackground = frame != nil && !paused
                     ? await store.macVMWorkingInBackground(name: entry.name)
                     : false
+                // Feed the under-screen console while (and only while) it's working headless — the docked
+                // monitor is the only copy that shows it. Assign only on a real change (by tail id + count)
+                // so an unchanged tail doesn't churn the list every 30 Hz tick.
+                if !isPictureInPicture && workingInBackground {
+                    let latest = await store.macVMBackgroundLog(name: entry.name)
+                    if latest.count != backgroundLog.count || latest.last?.id != backgroundLog.last?.id {
+                        backgroundLog = latest
+                    }
+                } else if !backgroundLog.isEmpty {
+                    backgroundLog = []
+                }
             } else {
                 notFoundStreak += 1
                 // Hold the last frame through a single miss on a PiP card (a rebuild/role-swap race);
@@ -257,6 +357,7 @@ struct VMMonitorPanel: View {
                     frame = nil
                     status = .notRunning
                     workingInBackground = false
+                    backgroundLog = []
                     paused = false
                 }
             }

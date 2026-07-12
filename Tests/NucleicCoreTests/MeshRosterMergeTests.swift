@@ -140,6 +140,31 @@ import NucleicProtocol
         #expect(await store.isTombstoned(selfID) == false)  // we never tombstone ourselves
     }
 
+    /// Freshness bookkeeping alone — a `lastSeenAt` bump (every hello anywhere produces one) or an
+    /// `addresses.updatedAt` restamp with identical dial fields — is persisted silently but reports
+    /// NO change: counting it re-gossiped the roster mesh-wide per hello and echoed between members.
+    @Test func freshnessOnlyUpdateIsPersistedButNotAChange() async throws {
+        let store = InMemoryPairedDeviceStore()
+        let identity = DeviceIdentity()
+        await store.upsert(PairedDevice(
+            deviceID: identity.hostID, label: "Mac C", staticPublicKey: identity.staticPublicKey,
+            scope: .control, pairedAt: Date(timeIntervalSince1970: 1_000),
+            lastSeenAt: Date(timeIntervalSince1970: 2_000), kind: .mac,
+            capabilities: .hostAndAgents,
+            addresses: PeerAddresses(lanHint: "c.local:6000", updatedAt: Date(timeIntervalSince1970: 2_000))))
+        let member = MeshMember(
+            deviceID: identity.hostID, label: "Mac C", kind: .mac, capabilities: .hostAndAgents,
+            staticPublicKey: identity.staticPublicKey,
+            addresses: PeerAddresses(lanHint: "c.local:6000", updatedAt: Date(timeIntervalSince1970: 9_000)),
+            pairedAt: Date(timeIntervalSince1970: 1_000),
+            lastSeenAt: Date(timeIntervalSince1970: 9_000))
+        let changed = await MeshRosterMerge.apply(
+            MeshRosterPush(members: [member]), into: store, selfDeviceID: selfID)
+        #expect(changed == false)
+        // …but the freshness metadata still landed.
+        #expect(await store.device(identity.hostID)?.lastSeenAt == Date(timeIntervalSince1970: 9_000))
+    }
+
     /// Re-applying the same roster reports no change — the idempotence the gossip loop relies on to
     /// converge instead of ping-ponging.
     @Test func reMergeIsIdempotent() async throws {

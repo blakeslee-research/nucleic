@@ -132,6 +132,64 @@ import NucleicProtocol
         #expect(socket.closed || true) // stop after a drop is a no-op on the dead socket
     }
 
+    /// Generations of one device share a routing tag, so a *stale* channel's late close (a
+    /// superseded handler's dedup-grace teardown, the liveness reaper) must not evict the
+    /// successor channel occupying the slot — that starved the device's live connection and
+    /// spawned a duplicate handler on its next frame.
+    @Test func staleChannelCloseDoesNotEvictSuccessor() async throws {
+        let socket = FakeRoomSocket()
+        let listener = RelayListener(dial: { socket })
+        try await listener.connect()
+        let accepted = try listener.start()
+
+        // Collect every accept on one long-lived consumer (an AsyncStream terminates when a
+        // partial iterator is dropped, so per-accept `firstChannel` calls can't see a second one).
+        let box = AcceptBox()
+        let consumer = Task { for await c in accepted { box.add(c) } }
+        defer { consumer.cancel() }
+
+        func waitForAccepts(_ n: Int) async -> Bool {
+            for _ in 0..<200 {
+                if box.count >= n { return true }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return false
+        }
+
+        socket.push(.binary(framed(Data([1]), from: "phone-A")))
+        #expect(await waitForAccepts(1))
+        let first = box.get(0)
+
+        // The device drops (presence without it) → its slot is reaped…
+        socket.push(.text(#"{"t":"presence","peers":[{"deviceId":"host","role":"host"}]}"#))
+        // …and reconnects: the next frame opens a fresh channel for the same tag.
+        socket.push(.binary(framed(Data([2]), from: "phone-A")))
+        #expect(await waitForAccepts(2))
+        let second = box.get(1)
+
+        // The stale generation's handler winds down late — this must NOT evict the successor.
+        first?.close()
+        socket.push(.binary(framed(Data([3]), from: "phone-A")))
+
+        var frames = second!.frames().makeAsyncIterator()
+        #expect(await frames.next() == Data([2]))
+        #expect(await frames.next() == Data([3]))  // still routed to the live channel
+        #expect(box.count == 2)                    // no duplicate third channel was spawned
+
+        listener.stop()
+    }
+
+    final class AcceptBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var channels: [any FrameChannel] = []
+        func add(_ c: any FrameChannel) { lock.lock(); channels.append(c); lock.unlock() }
+        func get(_ i: Int) -> (any FrameChannel)? {
+            lock.lock(); defer { lock.unlock() }
+            return channels.count > i ? channels[i] : nil
+        }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return channels.count }
+    }
+
     @Test func malformedEnvelopeIsDroppedNotFatal() async throws {
         let socket = FakeRoomSocket()
         let listener = RelayListener(dial: { socket })

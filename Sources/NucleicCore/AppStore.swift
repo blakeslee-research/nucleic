@@ -2226,6 +2226,15 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.isWorkingInBackground(name: name)
     }
 
+    /// A rolling tail of the named per-session VM's recent `mac_vm_exec` output — stdout, stderr, and the
+    /// `$ command` echoes — newest last. The live monitor renders this in a console under the guest screen
+    /// while ``macVMWorkingInBackground(name:)`` holds, so a headless-busy guest shows *what* it's running
+    /// rather than just a frozen frame. Empty when the service isn't wired or the VM has run nothing.
+    public func macVMBackgroundLog(name: String) async -> [MacVMLogLine] {
+        guard let macVMManager else { return [] }
+        return await macVMManager.backgroundLog(name: name)
+    }
+
     /// Show or hide the **operator-assist viewer** for the named session VM — the live, interactive
     /// guest window the user drives by hand when the agent calls `mac_vm_request_operator`. `visible:
     /// true` brings it on-screen (over which the walkthrough popup floats); `false` returns it
@@ -4340,8 +4349,22 @@ public final class AppStore: ConflictArbiter {
                 await lockManager.releaseAll(sid); continue
             }
             let session = await controller.snapshot.session
-            if session.status.isTerminal || session.archived {
-                lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived)) session=\(sid.rawValue, privacy: .public)")
+            // Favorites are never auto-archived (`sweepAutoArchive`), so they never trip the
+            // `archived` branch below — a lock on their unmerged/un-landed work would otherwise
+            // hold forever with no automatic release path. Mirror the archive sweep's own
+            // staleness test (same idle interval) so a favorited-but-done chat still gets the
+            // same "give up and force release" backstop, without being archived itself.
+            let sessionIsCompleted: Bool = {
+                switch session.status {
+                case .finished: return true
+                case .awaitingInput: return session.lastTurnDisposition == .completed
+                default: return false
+                }
+            }()
+            let staleFavorite = session.favorite && sessionIsCompleted
+                && (autoArchiveIdleInterval.map { session.updatedAt <= now().addingTimeInterval(-$0) } ?? false)
+            if session.status.isTerminal || session.archived || staleFavorite {
+                lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived) staleFavorite=\(staleFavorite)) session=\(sid.rawValue, privacy: .public)")
                 await lockManager.releaseAll(sid); continue
             }
             // Worktree-less sessions edit the branch directly; their commit-based release is a
@@ -6394,22 +6417,33 @@ public final class AppStore: ConflictArbiter {
 
     /// One auto-archive pass. Archives every chat that is *done* — a finished run, or
     /// an interactive chat whose last turn was classified `.completed` — and that has
-    /// sat untouched longer than `autoArchiveIdleInterval`. Favorites and the chat
-    /// you currently have open are spared, and anything that still needs you (a turn
-    /// that ended asking a question, a pending approval, or a turn not yet classified)
-    /// is deliberately left alone so nothing requiring a reply gets buried.
+    /// sat untouched longer than `autoArchiveIdleInterval`. The chat you currently have
+    /// open is spared, and anything that still needs you (a turn that ended asking a
+    /// question, a pending approval, or a turn not yet classified) is deliberately left
+    /// alone so nothing requiring a reply gets buried.
+    ///
+    /// Favorites are spared the archive itself (they stay pinned and visible), but a
+    /// stale favorite can still be sitting on locks for work that never merged — with
+    /// no other automatic release path, since `reconcileLocks`'s lifecycle branch
+    /// normally waits for `archived == true`. So a stale favorite gets its locks
+    /// released quietly here instead, leaving it un-archived. (`reconcileLocks` also
+    /// runs this same staleness check independently, so this isn't the only backstop.)
     func sweepAutoArchive() async {
         guard let interval = autoArchiveIdleInterval else { return }
         let cutoff = now().addingTimeInterval(-interval)
         let stale = summaries.filter { summary in
-            summary.isCompleted && !summary.archived && !summary.favorite
+            summary.isCompleted && !summary.archived
                 && summary.id != openSessionID && summary.updatedAt <= cutoff
                 // Ephemeral (Scratch) chats have their own discard-on-close lifecycle — never
                 // auto-archive them (they don't live in the sidebar this sweep tidies).
                 && summary.projectID != Self.ephemeralProjectID
         }
         for summary in stale {
-            await setSessionArchived(summary.id, true)
+            if summary.favorite {
+                await lockManager.releaseAll(summary.id)
+            } else {
+                await setSessionArchived(summary.id, true)
+            }
         }
     }
 
@@ -7577,7 +7611,15 @@ public final class AppStore: ConflictArbiter {
     /// node login for seconds, and a toggle-off or method change during that window is
     /// honored at the commit point).
     public func startSyncServer() async {
-        guard syncHost == nil, !syncStartInFlight else { return }
+        guard syncHost == nil, !syncStartInFlight else {
+            // A follow-up start while one is already in flight supersedes any stop that raced
+            // in between (restartIfRunning's stop→start pair landing mid-start): the in-flight
+            // start re-reads the method set at its commit point, so clearing the stop flag
+            // lets it commit with the new settings instead of abandoning — which previously
+            // left the server off while every toggle said on.
+            if syncStartInFlight { syncStopRequested = false }
+            return
+        }
         syncStartInFlight = true
         defer {
             syncStartInFlight = false
@@ -7609,6 +7651,17 @@ public final class AppStore: ConflictArbiter {
             var health: [SyncTransportHint: String] = [:]
             var children: [(transport: SyncTransportHint, listener: any SyncListener)] = []
 
+            // Kick the relay bring-up off first so its network legs (enroll + token mints +
+            // the room WebSocket, each individually bounded) overlap the tailnet/LAN bring-up
+            // below instead of serializing after them — an unreachable relay must cost the
+            // start at most its own deadline, never hold LAN/tailnet hostage.
+            var relayStart: Task<(RelayAccess, RelayListener), any Error>?
+            if enabled.contains(.relay) {
+                relayStart = Task { [identity] in
+                    try await self.startRelayListener(identity: identity)
+                }
+            }
+
             if enabled.contains(.tailnet) {
                 do {
                     let tailnetListener = try await startTailnetListener()
@@ -7635,9 +7688,9 @@ public final class AppStore: ConflictArbiter {
                 children.append((.lan, lanListener))
             }
             #endif
-            if enabled.contains(.relay) {
+            if let relayStart {
                 do {
-                    let (access, relayListener) = try await startRelayListener(identity: identity)
+                    let (access, relayListener) = try await relayStart.value
                     relayAccess = access
                     syncRelayListener = relayListener
                     children.append((.relay, relayListener))
@@ -8710,14 +8763,35 @@ extension AppStore: SyncHostBridge {
     }
 
     /// Push the roster to all connected members (inbound clients + outbound peer Macs), but only
-    /// when it differs from the last one we sent.
+    /// when it *meaningfully* differs from the last one we sent. The comparison strips freshness
+    /// bookkeeping (`lastSeenAt`, `addresses.updatedAt`): every hello anywhere bumps those, and
+    /// deduping on the full value re-pushed the roster mesh-wide per hello — each wave triggering
+    /// the receivers' own merge → gossip → merge echo across members.
     private func gossipRosterIfChanged() async {
         guard let syncHost else { return }
         let roster = await meshRoster()
-        guard roster != lastGossipedRoster else { return }
-        lastGossipedRoster = roster
+        let signature = Self.rosterSignature(roster)
+        guard signature != lastGossipedRoster else { return }
+        lastGossipedRoster = signature
         await syncHost.broadcastMeshRoster(roster)
         await peerClient?.pushRoster(roster)
+    }
+
+    /// The roster with its freshness metadata zeroed — what `gossipRosterIfChanged` dedups on.
+    private static func rosterSignature(_ push: MeshRosterPush) -> MeshRosterPush {
+        MeshRosterPush(
+            members: push.members.map { m in
+                MeshMember(
+                    deviceID: m.deviceID, label: m.label, kind: m.kind,
+                    capabilities: m.capabilities, staticPublicKey: m.staticPublicKey,
+                    addresses: m.addresses.map {
+                        PeerAddresses(
+                            lanHint: $0.lanHint, tailnet: $0.tailnet,
+                            relayRoomID: $0.relayRoomID, updatedAt: nil)
+                    },
+                    pairedAt: m.pairedAt, lastSeenAt: nil)
+            },
+            tombstones: push.tombstones)
     }
 
     // MARK: Session transfer — destination side (mesh P5)

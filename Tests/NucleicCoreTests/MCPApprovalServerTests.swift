@@ -468,6 +468,90 @@ import Testing
             == #"{"completed":false,"note":"gave up"}"#)
     }
 
+    /// `mac_vm_computer_batch` is hidden until a handler is registered; once registered, a call's
+    /// `steps` array is parsed into ordered ``MacVMComputerCall``s (with the batch options), and the
+    /// per-step outcomes render as a text log plus one image content block per screenshot returned.
+    @Test func advertisesAndServesMacVMComputerBatchOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // Token without a batch handler: tool is hidden, and a direct call is refused.
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+        let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("mac_vm_computer_batch"))
+
+        let refused = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "mac_vm_computer_batch",
+                    "arguments": ["steps": [["action": "screenshot"]]],
+                ],
+            ], port: port, token: "plain")
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"denied":true,"message":"VM computer-use is not enabled."}"#)
+
+        // Token with a batch handler: the tool is advertised, and the `steps` array + options thread
+        // through to the handler in order.
+        await server.register(token: "vm") { _ in .deny(message: "n/a") }
+        await server.registerMacVMComputerBatch(token: "vm") { call in
+            #expect(call.steps.count == 2)
+            #expect(call.steps[0].action == "left_click")
+            #expect(call.steps[0].x == 10)
+            #expect(call.steps[0].y == 20)
+            #expect(call.steps[1].action == "type")
+            #expect(call.steps[1].text == "hi")
+            #expect(call.stopOnError == false)
+            #expect(call.screenshotEachStep == true)
+            #expect(call.stepDelayMs == 50)
+            return .ran(
+                steps: [
+                    .init(index: 0, action: "left_click", summary: "clicked", imageBase64: "AAA", failed: false),
+                    .init(index: 1, action: "type", summary: "typed hi", imageBase64: "BBB", failed: false),
+                ],
+                stoppedAtError: false)
+        }
+        let vmList = try await post(
+            ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "vm")
+        let vmTools = vmList.body?["result"]?["tools"]?.arrayValue ?? []
+        let vmNames = vmTools.compactMap { $0["name"]?.stringValue }
+        #expect(vmNames.contains("mac_vm_computer_batch"))
+        // The schema advertises `steps` as an array whose items carry an `action` field.
+        let batchTool = vmTools.first { $0["name"]?.stringValue == "mac_vm_computer_batch" }
+        #expect(batchTool?["inputSchema"]?["properties"]?["steps"]?["type"]?.stringValue == "array")
+        #expect(batchTool?["inputSchema"]?["required"]?[0]?.stringValue == "steps")
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "mac_vm_computer_batch",
+                    "arguments": [
+                        "steps": [
+                            ["action": "left_click", "x": 10, "y": 20],
+                            ["action": "type", "text": "hi"],
+                        ],
+                        "stop_on_error": false,
+                        "screenshot_each_step": true,
+                        "step_delay_ms": 50,
+                    ],
+                ],
+            ], port: port, token: "vm")
+        #expect(call.status == 200)
+        let content = call.body?["result"]?["content"]?.arrayValue ?? []
+        // First block is the ordered text log; both step screenshots follow as image blocks.
+        let log = content.first?["text"]?.stringValue ?? ""
+        #expect(log.contains("step 0 [left_click] ok: clicked"))
+        #expect(log.contains("step 1 [type] ok: typed hi"))
+        let images = content.filter { $0["type"]?.stringValue == "image" }
+        #expect(images.count == 2)
+        #expect(images.first?["data"]?.stringValue == "AAA")
+    }
+
     @Test func rejectsBadBearerToken() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()

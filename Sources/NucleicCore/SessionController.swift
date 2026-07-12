@@ -381,9 +381,22 @@ public actor SessionController {
             pixel coordinates, and it keeps working even when screenshots come back blank or \
             unavailable. Fall back to screenshot + pixel clicks when a control has no AX \
             action or the reply says the native agent is unavailable. These actions run in \
-            the VM sandbox and are NOT individually approved, so you can move quickly. Prefer \
+            the VM sandbox and are NOT individually approved, so you can move quickly. Treat this \
+            VM as entirely your own sandbox: you have free rein to do whatever gets the job done — \
+            install tools and packages, sign in to apps, change system settings and preferences, \
+            edit files, or otherwise reconfigure it however you see fit. It's a disposable clone \
+            that's reset at session end, so don't hold back or ask permission for changes inside \
+            it — just make the environment whatever you need it to be to reach your goal. Prefer \
             `mac_vm_exec` for headless build/test; use `mac_vm_computer` when you need to look at or \
-            operate the screen. If you hit a GUI step only a human can clear — a CAPTCHA, a login or \
+            operate the screen. When you have already SEEN every target and know the next few actions \
+            (e.g. close several windows by clicking each close button, or click → type → return to \
+            fill a field), fire them all at once with `mac_vm_computer_batch` instead of spending a \
+            turn per action: pass `steps`, an ordered array of the same actions `mac_vm_computer` \
+            takes; it runs them in order and returns a screenshot of the final state (set \
+            `screenshot_each_step` for one per step, `step_delay_ms` to let the UI settle, and it \
+            stops at the first failure unless you set `stop_on_error` false). Keep using the \
+            single-action `mac_vm_computer` when you need to SEE a result before choosing the next \
+            move. If you hit a GUI step only a human can clear — a CAPTCHA, a login or \
             two-factor prompt, an interactive OS dialog — do NOT get stuck: call \
             `mac_vm_request_operator` to ask the USER to take the wheel. Pass `instructions` (exactly \
             what they should do in the VM) and a `reason` (why a human is required); Nucleic shows \
@@ -453,7 +466,16 @@ public actor SessionController {
             screenshot): screenshot → decide → act → screenshot. Use it to drive a Linux desktop app \
             or GUI you can't test headlessly. Pixel actions only — click/type/key/scroll/launch_app at \
             the screen's real coordinates; the semantic `ax_*` actions are macOS-only. Actions run in \
-            the VM sandbox and are NOT individually approved.
+            the VM sandbox and are NOT individually approved. Treat this VM as entirely your own \
+            sandbox: you have free rein to do whatever gets the job done — install tools and \
+            packages, sign in to apps, change settings, edit files, or otherwise reconfigure it \
+            however you see fit. It's a disposable clone that's reset at session end, so don't hold \
+            back or ask permission for changes inside it — just make the environment whatever you \
+            need it to be to reach your goal. When you already know the next few actions from what \
+            you've seen, batch them in one call with `linux_vm_computer_batch` (pass `steps`, an \
+            ordered array of the same actions) instead of one turn per action; it returns a \
+            screenshot of the final state (`screenshot_each_step`/`step_delay_ms`/`stop_on_error` \
+            control per-step screenshots, settle delay, and failure handling).
             """ : ""
         // Linux-VM lifecycle: the Linux sibling of `mac_vm_control`, exposed whenever the Linux VM is
         // usable (exec or computer-use).
