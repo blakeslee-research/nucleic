@@ -20,6 +20,21 @@ final class VMMonitorPiPState {
     private init() {}
 }
 
+/// Drives the featured PiP card's *stack hint*: when other background VMs are available the edge of one
+/// more card peeks out on the side the deck fans toward, and that peek hides while the deck is fanned
+/// open. Reactive so toggling these never rebuilds the hosting view (which would restart the capture).
+@MainActor
+@Observable
+final class VMMonitorPiPStackModel {
+    /// There is more than one background VM, so hint a stack by peeking a card edge on the fan side.
+    var hasOthers = false
+    /// Which side the deck fans toward (and the peek shows on): `true` = trailing/right, `false` = leading/left.
+    var fanRight = true
+    /// The deck is currently fanned open — hide the resting peek while the real sibling cards are out.
+    var fanned = false
+    fileprivate init() {}
+}
+
 /// **Picture-in-Picture VM monitor.** A small always-on-top window that shows a background chat's live VM
 /// screen so the user can keep watching that guest while working in — and over — any other window, even
 /// another app. It hosts the same read-only ``VMMonitorPanel`` the in-chat monitor uses, so like every
@@ -28,10 +43,11 @@ final class VMMonitorPiPState {
 /// host's mouse or keyboard**. The floating window itself is a non-activating panel that can't become
 /// key/main, so clicking or dragging it never steals focus or routes input at the guest.
 ///
-/// **Stacking + fan-out.** When more than one background session has a running VM, the featured window
-/// reads as a *stack* of cards, and hovering it fans out a sibling PiP window per background VM (see
-/// ``fanOut(store:)``). The fan is **space-aware**: it cascades toward whichever corner of the display
-/// has room (a PiP parked top-left fans down-and-right). Clicking a fanned card promotes that VM to the
+/// **Stacking + fan-out.** When more than one background session has a running VM, the featured card
+/// hints a *deck*: the edge of one more card peeks out on the side there is room to fan toward. Hovering
+/// slides the deck open horizontally — a sibling PiP window per other background VM, each **sliding out
+/// from behind** the card in front of it (see ``fanOut(store:)``), coming to rest in a non-overlapping
+/// row straight off to the side (never into a corner). Clicking a fanned card promotes that VM to the
 /// featured "top" window (``select(_:store:)``) — a transient pick the auto-driver keeps until the VM
 /// stops or its chat is opened. Hover uses an `.activeAlways` `NSTrackingArea` (see ``HoverTrackingView``)
 /// rather than SwiftUI `.onHover`, because the PiP floats over *other* apps while Nucleic is in the
@@ -53,9 +69,6 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     private var panel: NSPanel?
     /// The session the featured window is currently rendering, so content is rebuilt only when it changes.
     private var shownSession: SessionID?
-    /// The stack depth (extra cards drawn behind the featured card) baked into the current featured
-    /// content, so the "stacked" hint is rebuilt only when the number of background VMs actually changes.
-    private var lastDepth = 0
     /// The session whose PiP the user explicitly closed — kept closed until they switch chats (or its
     /// VM disappears), so the 2-second auto-driver doesn't immediately reopen it under them.
     private var dismissedSession: SessionID?
@@ -63,17 +76,19 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     /// The ordered background sessions with running guests (featured first), as handed in by RootView.
     /// The featured window shows `candidates.first`; hovering fans the rest.
     private var candidates: [Session] = []
-    /// The transient fan-out windows, one per non-featured candidate, keyed by session. Non-nil only
-    /// while the stack is fanned open (on hover); torn down on collapse, which cancels their captures.
+    /// The transient fan-out windows, one per non-featured candidate, keyed by session. Non-empty only
+    /// while the deck is fanned open (on hover); torn down on collapse, which cancels their captures.
     private var fanPanels: [SessionID: NSPanel] = [:]
     private var fanShown = false
+    /// Reactive stack hint (peek edge / fan side / fanned) shared into the featured card's SwiftUI content.
+    private let stackModel = VMMonitorPiPStackModel()
     /// The `AppStore` from the most recent `show`, so a hover (which originates in a tracking-area
     /// callback, not a RootView call) can build fan cards without threading the store through.
     private var currentStore: AppStore?
 
     /// Which windows the cursor is currently over — the featured one keys on `"featured"`, each fan card
     /// on its session's raw id. The fan stays open while this is non-empty and collapses (after a short
-    /// grace) once it drains, so crossing the small gaps between cards doesn't dismiss it.
+    /// grace) once it drains, so crossing the gaps between cards doesn't dismiss it.
     private var hoveredTokens: Set<String> = []
     private static let featuredToken = "featured"
     /// Debounces collapse so moving the cursor between the featured window and a fan card — briefly over
@@ -81,29 +96,29 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     private var collapseTask: Task<Void, Never>?
     private static let collapseGrace: Duration = .milliseconds(250)
 
+    /// Gap between adjacent fanned cards so they never overlap (they slide clear of one another).
+    private static let fanGap: CGFloat = 12
+    private static let fanOutDuration: TimeInterval = 0.30
+    private static let fanInDuration: TimeInterval = 0.22
+
     private override init() { super.init() }
 
     /// Show (or update) the floating PiP. `session` is the featured guest; `candidates` is the ordered
-    /// background sessions (featured first) that the stack fans out to. Idempotent: re-showing the same
-    /// featured chat just refreshes the stack depth and brings it forward. Respects a manual close.
+    /// background sessions (featured first) that the deck fans out to. Idempotent: re-showing the same
+    /// featured chat just refreshes the stack hint and brings it forward. Respects a manual close.
     func show(session: Session, candidates: [Session], store: AppStore) {
         // The user closed the PiP for exactly this chat's VM — honor that until the chat changes.
         if dismissedSession == session.id { return }
         dismissedSession = nil
         currentStore = store
         self.candidates = candidates
-        let depth = stackDepth(for: candidates)
 
         if let panel {
             if shownSession != session.id {
-                panel.contentView = featuredContainer(for: session, store: store, depth: depth)
+                panel.contentView = featuredContainer(for: session, store: store)
                 shownSession = session.id
-                lastDepth = depth
-            } else if lastDepth != depth {
-                // Same guest, but background VMs came or went — refresh the stacked-card hint.
-                panel.contentView = featuredContainer(for: session, store: store, depth: depth)
-                lastDepth = depth
             }
+            updateStackHint()
             if !panel.isVisible { panel.orderFrontRegardless() }
             VMMonitorPiPState.shared.setVisibleSession(session.id)
             return
@@ -111,12 +126,12 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
 
         let panel = makePanel()
         panel.delegate = self
-        panel.contentView = featuredContainer(for: session, store: store, depth: depth)
+        panel.contentView = featuredContainer(for: session, store: store)
         Self.positionTopTrailing(panel)
         panel.orderFrontRegardless()
         self.panel = panel
         self.shownSession = session.id
-        self.lastDepth = depth
+        updateStackHint()
         VMMonitorPiPState.shared.setVisibleSession(session.id)
     }
 
@@ -124,7 +139,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     /// turned off). Keeps the panel instance for reuse and clears any manual-dismissal so a returning VM
     /// shows again.
     func hide() {
-        collapseFan()
+        collapseFan(animated: false)
         panel?.orderOut(nil)
         shownSession = nil
         dismissedSession = nil
@@ -137,54 +152,95 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     /// still honors a manual close made before the pause. No-op when already hidden.
     func hideForSuspension() {
         guard let panel, panel.isVisible else { return }
-        collapseFan()
+        collapseFan(animated: false)
         panel.orderOut(nil)
         VMMonitorPiPState.shared.setVisibleSession(nil)
     }
 
     /// The ⌘W close sticks for the current chat's VM until the user switches chats.
     func windowWillClose(_ notification: Notification) {
-        collapseFan()
+        collapseFan(animated: false)
         dismissedSession = shownSession
         VMMonitorPiPState.shared.setVisibleSession(nil)
     }
 
-    // MARK: - Fan-out
-
-    /// Number of extra cards to draw behind the featured one (0, 1, or 2) — a hint that there's a stack
-    /// to fan out. Capped at two so the peek stays legible regardless of how many VMs are running.
-    private func stackDepth(for candidates: [Session]) -> Int {
-        min(max(candidates.count - 1, 0), 2)
+    /// Keep the peek/fan side pointed at open space as the user drags the featured window around.
+    func windowDidMove(_ notification: Notification) {
+        updateStackHint()
     }
 
-    /// Fan the stack open: a sibling PiP window per non-featured background VM, cascaded from the
-    /// featured window toward open screen space. Cheap to tear down — the windows (and their captures)
-    /// exist only while hovering.
+    // MARK: - Stack hint
+
+    /// Refresh the resting stack hint from the current candidates and window position: peek a card edge
+    /// only when there are other VMs, on whichever side has room to fan.
+    private func updateStackHint() {
+        stackModel.hasOthers = candidates.count > 1
+        if let panel { stackModel.fanRight = Self.fansRight(for: panel.frame, screen: panel.screen) }
+    }
+
+    // MARK: - Fan-out
+
+    /// Fan the deck open: a sibling PiP window per non-featured background VM. Each starts stacked exactly
+    /// behind the featured card (and ordered below it) and **slides out from behind** it — and from behind
+    /// the card ahead of it — into a non-overlapping row straight off to the side. Cheap to tear down: the
+    /// windows (and their captures) exist only while hovering.
     private func fanOut(store: AppStore) {
         guard let panel, candidates.count > 1 else { return }
         let others = candidates.filter { $0.id != shownSession }
         guard !others.isEmpty else { return }
-        collapseFan()  // clear any stragglers before rebuilding
-        let frames = Self.fanFrames(around: panel.frame, screen: panel.screen, count: others.count)
+        collapseFan(animated: false)  // clear any stragglers before rebuilding
+        let right = Self.fansRight(for: panel.frame, screen: panel.screen)
+        stackModel.fanRight = right
+        stackModel.fanned = true
+        let slots = Self.fanSlots(around: panel.frame, screen: panel.screen, count: others.count, right: right)
+
+        // Slide each card out from *behind* the one ahead of it: card 0 sits just under the featured
+        // window, card 1 just under card 0, and so on, all starting fully occluded at the featured frame.
+        var below = panel.windowNumber
+        var animations: [(NSPanel, NSRect)] = []
         for (index, session) in others.enumerated() {
             let card = makePanel()
             card.contentView = fanContainer(for: session, store: store)
-            if index < frames.count { card.setFrame(frames[index], display: true) }
-            card.orderFrontRegardless()
+            card.setFrame(panel.frame, display: false)
+            card.order(.below, relativeTo: below)
+            below = card.windowNumber
             fanPanels[session.id] = card
+            animations.append((card, index < slots.count ? slots[index] : panel.frame))
         }
         fanShown = true
+
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Self.fanOutDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            for (card, slot) in animations { card.animator().setFrame(slot, display: true) }
+        }
     }
 
-    /// Retract every fanned card and drop their hover tokens (the featured window's is kept if the cursor
-    /// is still over it). Cancels the pending collapse timer.
-    private func collapseFan() {
+    /// Retract every fanned card (sliding them back behind the featured window when `animated`) and drop
+    /// their hover tokens — the featured window's is kept if the cursor is still over it. Cancels the
+    /// pending collapse timer and un-hides the resting peek.
+    private func collapseFan(animated: Bool) {
         collapseTask?.cancel()
         collapseTask = nil
-        for card in fanPanels.values { card.orderOut(nil) }
+        let cards = Array(fanPanels.values)
         fanPanels.removeAll()
         fanShown = false
+        stackModel.fanned = false
         hoveredTokens = hoveredTokens.intersection([Self.featuredToken])
+        guard !cards.isEmpty else { return }
+        guard animated, let home = panel?.frame else {
+            for card in cards { card.orderOut(nil) }
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = Self.fanInDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            for card in cards { card.animator().setFrame(home, display: true) }
+        }, completionHandler: {
+            // AppKit fires this on the main thread once the slide-back finishes; assert that isolation
+            // so ordering the (main-actor) windows out doesn't trip Swift 6 concurrency checking.
+            MainActor.assumeIsolated { for card in cards { card.orderOut(nil) } }
+        })
     }
 
     /// Promote a fanned card to the featured "top" window. Records the pick as a transient bias
@@ -193,13 +249,12 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     private func select(_ session: Session, store: AppStore) {
         VMMonitorPiPState.shared.userFeaturedSessionID = session.id
         if let panel, shownSession != session.id {
-            let depth = stackDepth(for: candidates)
-            panel.contentView = featuredContainer(for: session, store: store, depth: depth)
+            panel.contentView = featuredContainer(for: session, store: store)
             shownSession = session.id
-            lastDepth = depth
+            updateStackHint()
             VMMonitorPiPState.shared.setVisibleSession(session.id)
         }
-        collapseFan()
+        collapseFan(animated: false)
     }
 
     // MARK: - Hover coordination
@@ -218,33 +273,33 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
         collapseTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: Self.collapseGrace)
             guard let self, !Task.isCancelled, self.hoveredTokens.isEmpty else { return }
-            self.collapseFan()
+            self.collapseFan(animated: true)
         }
     }
 
     // MARK: - Geometry
 
-    /// Frames for `count` fan cards cascading from the featured window toward the screen corner with the
-    /// most room: a window in the left half fans right, in the top half fans down, and so on. Cards are
-    /// the featured size and **overlap** (step < card size) so the cursor never crosses a true gap moving
-    /// between them; each is clamped inside the visible frame. Recomputed from the live frame on every
-    /// fan-out, so it follows a window the user has dragged.
-    static func fanFrames(around featured: NSRect, screen: NSScreen?, count: Int) -> [NSRect] {
+    /// Which side the deck fans toward: whichever has more room between the featured window and the edge
+    /// of its screen, so the cards slide into open space rather than off-screen. Defaults to the right.
+    private static func fansRight(for featured: NSRect, screen: NSScreen?) -> Bool {
+        guard let visible = (screen ?? NSScreen.main)?.visibleFrame else { return true }
+        let roomRight = visible.maxX - featured.maxX
+        let roomLeft = featured.minX - visible.minX
+        return roomRight >= roomLeft
+    }
+
+    /// Frames for `count` fan cards laid out **straight to the side** in a single row — same height/`y` as
+    /// the featured window, stepped by a full card width plus a gap so they never overlap. Each is clamped
+    /// inside the visible frame. Computed from the live featured frame, so it follows a dragged window.
+    static func fanSlots(around featured: NSRect, screen: NSScreen?, count: Int, right: Bool) -> [NSRect] {
         let size = featured.size
-        let stepX = size.width * 0.42
-        let stepY = size.height * 0.42
         let visible = (screen ?? NSScreen.main)?.visibleFrame
-        // Room to the right of center → fan right (+x); upper half → fan down (−y, AppKit is y-up).
-        let dxDir: CGFloat = (visible.map { featured.midX < $0.midX } ?? true) ? 1 : -1
-        let dyDir: CGFloat = (visible.map { featured.midY > $0.midY } ?? true) ? -1 : 1
+        let direction: CGFloat = right ? 1 : -1
+        let step = size.width + fanGap
         return (1...max(count, 1)).prefix(count).map { i in
-            var x = featured.origin.x + dxDir * stepX * CGFloat(i)
-            var y = featured.origin.y + dyDir * stepY * CGFloat(i)
-            if let visible {
-                x = min(max(x, visible.minX), visible.maxX - size.width)
-                y = min(max(y, visible.minY), visible.maxY - size.height)
-            }
-            return NSRect(x: x, y: y, width: size.width, height: size.height)
+            var x = featured.origin.x + direction * step * CGFloat(i)
+            if let visible { x = min(max(x, visible.minX), visible.maxX - size.width) }
+            return NSRect(x: x, y: featured.origin.y, width: size.width, height: size.height)
         }
     }
 
@@ -290,25 +345,20 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
         return panel
     }
 
-    /// The featured window's content: the live monitor, wrapped in the stacked-card hint when other
-    /// background VMs exist, draggable anywhere, and hover-tracked so entering it fans the stack.
-    private func featuredContainer(for session: Session, store: AppStore, depth: Int) -> NSView {
+    /// The featured window's content: the live monitor, wrapped in the reactive stack hint (a peeking
+    /// card edge when other background VMs exist), draggable anywhere, and hover-tracked so entering it
+    /// fans the deck.
+    private func featuredContainer(for session: Session, store: AppStore) -> NSView {
         let monitor = VMMonitorPanel(session: session, isPictureInPicture: true)
             .environment(store)
             .frame(minWidth: 240, minHeight: 150)
         let root = AnyView(
-            Group {
-                if depth > 0 {
-                    PiPStackedMonitor(depth: depth) { monitor }
-                } else {
-                    monitor
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            // With the title bar gone there's no handle to move the window by, and
-            // `isMovableByWindowBackground` never fires because the hosting view swallows the drag.
-            // This gives the whole monitor back as the drag handle.
-            .gesture(WindowDragGesture()))
+            VMMonitorPiPStackHint(model: stackModel) { monitor }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                // With the title bar gone there's no handle to move the window by, and
+                // `isMovableByWindowBackground` never fires because the hosting view swallows the drag.
+                // This gives the whole monitor back as the drag handle.
+                .gesture(WindowDragGesture()))
         return hostContainer(root: root, token: Self.featuredToken)
     }
 
@@ -382,34 +432,32 @@ private final class HoverTrackingView: NSView {
     override func mouseExited(with event: NSEvent) { onExit?() }
 }
 
-/// The featured PiP card drawn as the top of a *stack*: `depth` dimmed rounded-rect silhouettes peek from
-/// behind its top-right corner, hinting that hovering fans out the other running VMs. The live `content`
-/// is inset just enough on the top and trailing edges to reveal them.
-private struct PiPStackedMonitor<Content: View>: View {
-    let depth: Int
+/// The featured PiP card's *stack hint*: when other background VMs are available (`model.hasOthers`) and
+/// the deck isn't fanned open (`!model.fanned`), the edge of one more card peeks out on the fan side —
+/// hinting there's a card behind this one and which way it slides. The live `content` is inset a few
+/// points on that side to reveal the peek, and the hint fades away as the real cards slide out.
+private struct VMMonitorPiPStackHint<Content: View>: View {
+    let model: VMMonitorPiPStackModel
     @ViewBuilder let content: () -> Content
-    private let peek: CGFloat = 7
+    private let peek: CGFloat = 8
 
     var body: some View {
-        let inset = CGFloat(depth) * peek
-        ZStack(alignment: .bottomLeading) {
-            ForEach(1...max(depth, 1), id: \.self) { i in
-                // Card `i` (1 = just behind … depth = farthest back) sits progressively higher and more
-                // to the right, so each corner peeks past the one in front of it.
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.black)
+        let showing = model.hasOthers && !model.fanned
+        ZStack {
+            if showing {
+                // A card tucked behind this one, its rounded edge peeking out on the fan side. A dark
+                // gray (not the monitor's black) plus a hairline border so the edge reads as a *separate*
+                // card behind, not just a seam.
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(white: 0.17))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-                    .opacity(0.5)
-                    .padding(.top, inset - CGFloat(i) * peek)
-                    .padding(.trailing, inset - CGFloat(i) * peek)
-                    .padding(.leading, CGFloat(i) * peek)
-                    .padding(.bottom, CGFloat(i) * peek)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                    .transition(.move(edge: model.fanRight ? .trailing : .leading).combined(with: .opacity))
             }
             content()
-                .padding(.top, inset)
-                .padding(.trailing, inset)
+                .padding(model.fanRight ? .trailing : .leading, showing ? peek : 0)
         }
+        .animation(.easeOut(duration: 0.18), value: showing)
     }
 }

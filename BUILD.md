@@ -89,8 +89,15 @@ slower than the guest's own disk.
 is the single source of truth: given the working root it prints the `swift` flags to use.
 
 - **Host / container** → nothing printed → the default in-repo `.build/` (unchanged; zero risk).
-- **macOS VM (`/Volumes/…`)** → `--scratch-path $HOME/.nucleic-scratch/<hash>` on the guest's
-  own fast local disk, keyed by a hash of the mount path so distinct shares never collide.
+- **macOS VM** → `--scratch-path $HOME/.nucleic-scratch/<hash>` on the guest's own fast local
+  disk, keyed by a hash of the mount path so distinct shares never collide. This fires whether
+  the build runs from the `/Volumes/My Shared Files/…` automount **or** from the repo's
+  re-created original host path (`/Users/…`), which the guest makes a **symlink** onto that
+  share (see §6.1 of [`docs/MACOS_VM.md`](docs/MACOS_VM.md)). `mac_vm_exec` runs from that
+  `/Users/…` path by default, so the script resolves symlinks (`pwd -P`) before classifying —
+  otherwise `.build/` would land on the slow virtio-fs share, where SwiftPM's XCFramework
+  extraction (Sparkle's binary target) fails: virtio-fs supports neither `clonefile()` nor the
+  framework symlinks the unpack needs.
 
 The `Makefile` (`SCRATCH := $(shell bash ./scripts/lib/build-scratch.sh)`) and the build scripts
 that invoke `swift` (`package-app.sh`, `build-macos-base.sh`, `build-vm-agent.sh`) already

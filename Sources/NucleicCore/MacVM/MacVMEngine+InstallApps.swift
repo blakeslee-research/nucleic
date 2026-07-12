@@ -119,6 +119,9 @@ extension MacVMEngine {
         }
 
         baseAppInstalling = true
+        // Hold the anti-nap assertion for the boot (the base VM never enters `live`, which is what the
+        // assertion otherwise keys off) so a backgrounded app isn't App-Napped mid-injection.
+        syncBackgroundActivity()
         // Publish the base as a running, system-managed VM so the Control panel's Virtual Machines
         // section shows it (with a live activity note) alongside the per-session guests while apps
         // install — the user's indication that the base is booted and working.
@@ -127,6 +130,7 @@ extension MacVMEngine {
         defer {
             baseAppInstalling = false
             baseMaintenance = nil
+            syncBackgroundActivity()
         }
 
         let config = try Self.makeConfiguration(

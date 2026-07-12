@@ -224,7 +224,15 @@ struct ChatInputField: NSViewRepresentable {
             let content = layoutManager.usedRect(for: container).height + inset
             let minH = lineHeight + inset
             // No taller than half the window; fall back to ~6 lines before it's onscreen.
-            let windowHalf = textView.window.map { $0.contentLayoutRect.height / 2 }
+            // In the floating (⌘N/⌘⇧N) presentation the field lives in a sheet whose window
+            // auto-sizes to this composer's content — so measuring "half the window" against
+            // `textView.window` there is circular: the field grows → the sheet grows → the
+            // window grows → the cap grows → the field grows again, a feedback settle that
+            // reads as the popup distorting and creeping downward on every keystroke. Cap
+            // against the sheet's parent (the real app window) instead, which is a stable
+            // reference; the inline home bar has no sheet parent and keeps using its own window.
+            let referenceWindow = textView.window?.sheetParent ?? textView.window
+            let windowHalf = referenceWindow.map { $0.contentLayoutRect.height / 2 }
             let maxH = max(minH, windowHalf ?? (lineHeight * 6 + inset))
             let clamped = min(max(content, minH), maxH)
             guard abs(parent.height - clamped) > 0.5 else { return }

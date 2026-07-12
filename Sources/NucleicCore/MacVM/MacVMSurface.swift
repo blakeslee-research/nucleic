@@ -45,6 +45,15 @@ extension MacVMSurfaceHost {
     public func presentOperatorAssist(name: String, visible: Bool) async {}
 }
 
+extension Notification.Name {
+    /// Posted (on the main thread) when the user closes an on-screen surface window — the base-build
+    /// diagnostic monitor or the operator-assist viewer — directly (its close button) rather than via a
+    /// Hide control. The `object` is the surface `name` (a `String`), so a listener can match a specific
+    /// surface (e.g. the Settings "Show/Hide VM screen" toggle flips back to "Show" only for the
+    /// base-provision surface). The surface itself re-parks the window off-screen regardless.
+    public static let macVMObserverWindowClosed = Notification.Name("nucleic.macvm.observerWindowClosed")
+}
+
 /// A guest-space point (1920×1200 framebuffer coordinates).
 public struct Point: Sendable, Equatable {
     public let x: Int

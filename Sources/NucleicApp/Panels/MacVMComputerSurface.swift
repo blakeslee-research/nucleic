@@ -35,8 +35,9 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     }
     private var entries: [String: Entry] = [:]
     // Set once at init and read once at deinit (to unregister); `nonisolated(unsafe)` lets the
-    // nonisolated deinit touch this non-Sendable token without a concurrency race.
+    // nonisolated deinit touch these non-Sendable tokens without a concurrency race.
     private nonisolated(unsafe) var screenObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var windowCloseObserver: NSObjectProtocol?
 
     init() {
         // Attaching or detaching a display makes the WindowServer relocate windows that lie entirely
@@ -49,10 +50,33 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.reparkOffScreenWindows() }
         }
+        // We only ever `orderOut` our windows programmatically, never `close` them, so a real close (the
+        // only thing that posts `willCloseNotification`) means the user dismissed an on-screen viewer via
+        // its close button. That's our signal to re-park the surface and let the UI flip its toggle. One
+        // app-wide observer, filtered to our own windows — mirrors `screenObserver`'s no-per-window churn.
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let window = note.object as? NSWindow else { return }
+            MainActor.assumeIsolated { self?.handleWindowWillClose(window) }
+        }
     }
 
     deinit {
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        if let windowCloseObserver { NotificationCenter.default.removeObserver(windowCloseObserver) }
+    }
+
+    /// A window is closing. If it's one of our on-screen viewers (diagnostic monitor / operator-assist),
+    /// the user dismissed it via its close button — re-park the surface off-screen so headless capture +
+    /// HID keep working, and broadcast the surface name so the Settings "Show/Hide VM screen" toggle can
+    /// flip back to "Show". Ignores unrelated app windows.
+    private func handleWindowWillClose(_ window: NSWindow) {
+        guard let name = entries.first(where: { $0.value.window === window })?.key else { return }
+        NotificationCenter.default.post(name: .macVMObserverWindowClosed, object: name)
+        // Re-park after the close settles (reconfiguring the window mid-close is unsafe); capture resumes
+        // off-screen a runloop tick later. Idempotent with the "Hide" path.
+        Task { @MainActor [weak self] in self?.lockOffScreen(name) }
     }
 
     /// Re-assert the off-screen lockdown for every agent-driven surface after a display-topology change.
@@ -185,19 +209,27 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             }
             NSApp.activate(ignoringOtherApps: true)
         } else {
-            // Back to the invisible, native-size, borderless HID/capture window — and lock it back down
-            // so it can never again become key or capture the user's keyboard while the agent drives.
-            if w.isKeyWindow { w.resignKey() }
-            w.isKeyable = false
-            w.ignoresMouseEvents = true
-            w.pinnedOffScreen = true
-            e.view.capturesSystemKeys = false
-            w.orderOut(nil)
-            w.styleMask = [.borderless]
-            w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
-            w.setFrameOrigin(Self.offScreenOrigin)
-            w.orderFrontRegardless()
+            lockOffScreen(name)
         }
+    }
+
+    /// Return a surface's window to the invisible, native-size, borderless HID/capture configuration and
+    /// lock it back down so it can never again become key or capture the user's keyboard while the agent
+    /// drives. Shared by the "Hide the monitor" path (`setWindowOnScreen(visible: false)`) and the
+    /// user-closed-the-window handler (``windowWillClose(_:)``). Idempotent.
+    private func lockOffScreen(_ name: String) {
+        guard let e = entries[name] else { return }
+        let w = e.window
+        if w.isKeyWindow { w.resignKey() }
+        w.isKeyable = false
+        w.ignoresMouseEvents = true
+        w.pinnedOffScreen = true
+        e.view.capturesSystemKeys = false
+        w.orderOut(nil)
+        w.styleMask = [.borderless]
+        w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
+        w.setFrameOrigin(Self.offScreenOrigin)
+        w.orderFrontRegardless()
     }
 
     func cursorPosition(name: String) async -> Point? {
@@ -207,15 +239,34 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
     /// Capture the framebuffer and normalize to a 1920×1200 JPEG (`cacheDisplay` returns the view's
     /// backing-scale bitmap; downscaling keeps the 1:1 coordinate contract).
+    ///
+    /// Only the `cacheDisplay` framebuffer grab must run on the main actor — it's an AppKit view op. The
+    /// expensive part (the high-quality downscale + JPEG encode) is handed to a background task via
+    /// ``encode(_:)`` so it never touches the main thread. The grabbed `NSBitmapImageRep` is freshly
+    /// allocated per call and touched nowhere else once filled, so moving it off-main is a safe hand-off
+    /// (boxed because `NSBitmapImageRep` isn't `Sendable`).
     func capture(name: String) async -> Data? {
         guard let e = entries[name] else { return nil }
         let view = e.view
         guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
         view.cacheDisplay(in: view.bounds, to: rep)
 
-        let target = NSSize(width: CGFloat(Self.fbWidth), height: CGFloat(Self.fbHeight))
+        let boxed = UncheckedSendableBox(value: rep)
+        let width = Self.fbWidth, height = Self.fbHeight  // read the main-actor constants here, pre-hop
+        return await Task.detached(priority: .userInitiated) {
+            Self.encode(boxed.value, width: width, height: height)
+        }.value
+    }
+
+    /// Downscale a raw backing-scale framebuffer bitmap to a `width`×`height` JPEG. `nonisolated` so it
+    /// runs on the caller's background task, off the main actor. Drawing into an offscreen
+    /// `NSBitmapImageRep` via a per-thread `NSGraphicsContext` is safe off-main (the bitmaps are unshared
+    /// and created here). Dimensions are passed in because the `fbWidth`/`fbHeight` constants are
+    /// main-actor-isolated.
+    nonisolated private static func encode(_ rep: NSBitmapImageRep, width: Int, height: Int) -> Data? {
+        let target = NSSize(width: CGFloat(width), height: CGFloat(height))
         guard let out = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: Self.fbWidth, pixelsHigh: Self.fbHeight,
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
         else { return nil }

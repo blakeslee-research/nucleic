@@ -325,6 +325,65 @@ else
   echo "  ⚠ could not disable com.apple.tipsd for uid $TIPS_UID (continuing)." >&2
 fi
 
+# ── Phase 5⅞: disable window restoration (don't reopen the build's Terminal in clones) ─────────────
+# The base is built by DRIVING a Terminal window to run the host bootstrap (nucleic-bootstrap.sh, which
+# runs THIS script); that window is still open when the build powers the guest off. macOS's "Resume"
+# feature saves open windows at logout/shutdown and RE-OPENS them on the next login — so without this,
+# every session clone boots with the leftover `nucleic-bootstrap.sh` Terminal window restored onto the
+# very desktop we screenshot. Pin window restoration OFF (per the `agent` user, baked into the base) so
+# clones boot to a clean desktop and no stale Terminal window lingers after the bootstrap completes:
+#   • TALLogoutSavesState=false          → loginwindow doesn't save open windows at logout/shutdown
+#   • NSQuitAlwaysKeepsWindows=false     → apps don't reopen their windows on relaunch (global + Terminal)
+# Runs as `agent`, so these land in the auto-login user's domains that loginwindow/Terminal actually read.
+echo "▸ [5⅞/8] Disabling window restoration (so clones don't reopen the build's Terminal window) …"
+defaults write com.apple.loginwindow TALLogoutSavesState -bool false 2>/dev/null \
+  || echo "  ⚠ could not disable loginwindow state saving (continuing)." >&2
+defaults write NSGlobalDomain NSQuitAlwaysKeepsWindows -bool false 2>/dev/null || true
+defaults write com.apple.Terminal NSQuitAlwaysKeepsWindows -bool false 2>/dev/null || true
+# Drop any Terminal window state already saved during this build, so nothing lingers to restore.
+rm -rf "$AGENT_HOME/Library/Saved Application State/com.apple.Terminal.savedState" 2>/dev/null || true
+echo "  ✓ window restoration disabled for $AGENT_USER."
+
+# ── Phase 5⅞+: sweep notification banners off the screenshotted desktop (login + every 60s) ────────
+# On the auto-login desktop the host screenshots, notification banners slide in over the top-right and
+# can obscure whatever the agent is looking at. Bake in a LaunchAgent that kills NotificationCenter at
+# login and once a minute after: banners are cleared regularly, but the ~60s cadence still leaves a
+# window for the agent to observe an intentional notification it just triggered before it's swept away.
+# NotificationCenter relaunches on demand, so this only dismisses what's currently on screen — the same
+# mechanism as the `mac_vm_clear_notifications` tool, just on a timer. An Aqua-session LaunchAgent (so
+# it runs in the agent's GUI session and `killall` targets that session's NotificationCenter, no sudo
+# needed); RunAtLoad fires it at boot, StartInterval repeats it every 60 seconds.
+echo "▸ [5⅞+/8] Installing the NotificationCenter-clearing LaunchAgent (login + every 60s) …"
+KILLNC_PLIST="/Library/LaunchAgents/xyz.blakeslee.nucleic.killnotificationcenter.plist"
+sudo tee "$KILLNC_PLIST" >/dev/null <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>xyz.blakeslee.nucleic.killnotificationcenter</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/killall</string>
+        <string>NotificationCenter</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>60</integer>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>StandardOutPath</key>
+    <string>/tmp/nucleic-killnotificationcenter.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/nucleic-killnotificationcenter.log</string>
+</dict>
+</plist>
+PLIST
+sudo chown root:wheel "$KILLNC_PLIST"
+sudo chmod 644 "$KILLNC_PLIST"
+echo "  ✓ LaunchAgent at $KILLNC_PLIST (Aqua, RunAtLoad + StartInterval 60)."
+
 # ── Phase 6: warm the simulator + shut down clean ────────────────────────────────────────────────
 # Pre-accept / warm the iOS simulator first-launch so the first real agent turn isn't slowed by it.
 # Harmless (and skipped) if only the CLT are installed and no runtimes exist yet.
@@ -643,6 +702,67 @@ PKG_INSTALLER="$PROVISION_SHARE/install-packages.sh"
 if [ -f "$PKG_INSTALLER" ]; then
   echo "▸ Installing operator-selected common packages …"
   /bin/bash "$PKG_INSTALLER" || echo "  ⚠ common-package install reported errors (continuing)." >&2
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# ── Phase 7⅞: FULL Xcode first-launch + Metal toolchain (bake into the base, not per-run) ───────────
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# If the operator baked a FULL Xcode into the base (staged as an "Included app" in Phase 7½, or dropped
+# in by a common package), finish its one-time setup HERE so every disposable session clone is born
+# build-ready. Without this, the first agent turn that builds a full-Xcode / Metal target pays for the
+# first-launch component install AND the Metal toolchain download itself — on EVERY clone, since clones
+# are thrown away. That's the "Xcode[-beta] needs its first-launch component install, then retry the
+# Metal toolchain download" churn this phase eliminates.
+#
+# Runs AFTER Phase 7½/7¾ (that's when Xcode.app lands) and is fully guarded + idempotent: no full Xcode
+# in /Applications ⇒ skip silently (CLT-only bases are unaffected). `run_timeout` bounds each step so a
+# wedged download can't stall the base build; failures never abort provisioning.
+echo "▸ [7⅞/8] Finalizing full Xcode (first-launch components + Metal toolchain), if present …"
+# Locate a FULL Xcode by BUNDLE, not by a fixed name — it may be "Xcode.app" (stable) or "Xcode-beta.app"
+# (beta channel), and the operator could stage either depending on their OS version/channel. Accept any
+# /Applications/Xcode*.app that carries a real xcodebuild; prefer stable, then beta, then any other.
+XCODE_APP=""
+for cand in /Applications/Xcode.app /Applications/Xcode-beta.app /Applications/Xcode*.app; do
+  if [ -x "$cand/Contents/Developer/usr/bin/xcodebuild" ]; then XCODE_APP="$cand"; break; fi
+done
+
+if [ -z "$XCODE_APP" ]; then
+  echo "  (no full Xcode in /Applications — skipping; the CLT-only base is unaffected.)"
+else
+  XCODE_DEVDIR="$XCODE_APP/Contents/Developer"
+  echo "  ▸ Using $XCODE_APP"
+  # Point the toolchain at full Xcode (overrides the CLT selected in Phase 3) so xcodebuild/xcrun and
+  # every agent shell resolve into it — and so first-launch/Metal act on THIS Xcode, not the CLT.
+  sudo /usr/bin/xcode-select -s "$XCODE_DEVDIR" 2>/dev/null \
+    && echo "    ✓ xcode-select → $XCODE_DEVDIR" \
+    || echo "    ⚠ could not xcode-select $XCODE_DEVDIR (continuing)." >&2
+  # Accept the license non-interactively (a fresh Xcode refuses to build until its license is accepted).
+  sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -license accept 2>/dev/null \
+    && echo "    ✓ Xcode license accepted" \
+    || echo "    ⚠ 'xcodebuild -license accept' reported an error (continuing)." >&2
+  # First-launch component install — the exact step the runtime message calls out. Installs Xcode's
+  # bundled packages (device support, dsym services, etc.). Bounded so it can't hang the base build.
+  echo "    installing first-launch components (xcodebuild -runFirstLaunch) …"
+  run_timeout 1200 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -runFirstLaunch 2>/dev/null \
+    && echo "    ✓ first-launch components installed" \
+    || echo "    ⚠ -runFirstLaunch reported an error/timeout (continuing)." >&2
+  # Pre-download the Metal toolchain. In Xcode 16+ it's a SEPARATE downloadable component
+  # (`-downloadComponent MetalToolchain`); older Xcodes bundle it and lack that verb. Probe first so a
+  # base that already has `metal` skips the (network) download and stays idempotent; then try the
+  # modern verb, falling back to the legacy `-downloadPlatform macOS`. Needs the guest's NAT network,
+  # which is up by this point (the common-packages phase above relies on it too).
+  if "$XCODE_DEVDIR/usr/bin/xcrun" --find metal >/dev/null 2>&1; then
+    echo "    ✓ Metal toolchain already present (xcrun found 'metal') — skipping download."
+  else
+    echo "    downloading the Metal toolchain …"
+    if run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent MetalToolchain 2>/dev/null; then
+      echo "    ✓ Metal toolchain downloaded (-downloadComponent)."
+    elif run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadPlatform macOS 2>/dev/null; then
+      echo "    ✓ Metal toolchain downloaded (-downloadPlatform macOS fallback)."
+    else
+      echo "    ⚠ Metal toolchain download failed/timed out — the first agent build may re-attempt it." >&2
+    fi
+  fi
 fi
 
 echo ""

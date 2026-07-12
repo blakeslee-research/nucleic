@@ -2174,6 +2174,13 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.captureScreen(name: name)
     }
 
+    /// Raw JPEG `Data` of a running per-session VM's screen for the live monitor's fast path — skips the
+    /// base64 encode/decode round-trip the `String` overload incurs. `nil` when unavailable.
+    public func captureMacVMScreenData(name: String) async -> Data? {
+        guard let macVMManager else { return nil }
+        return await macVMManager.captureScreenData(name: name)
+    }
+
     /// Whether the named per-session VM is running a headless `mac_vm_exec` command right now with no
     /// screen-driving (`mac_vm_computer`) action in flight — the guest is working but its screen is
     /// static. The live monitor polls this to overlay a "Working in the background…" hint so a frozen

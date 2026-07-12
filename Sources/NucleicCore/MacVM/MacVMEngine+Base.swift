@@ -119,11 +119,15 @@ extension MacVMEngine {
             throw MacVMError.baseImageMissing("no base image has been built yet")
         }
         baseRecoveryActive = true
+        syncBackgroundActivity()  // the Recovery VM never enters `live` — keep the app off App Nap
         return path
     }
 
     /// Release the base after a Recovery window closes (its VM powered off), re-allowing builds/clones.
-    public func endBaseRecovery() { baseRecoveryActive = false }
+    public func endBaseRecovery() {
+        baseRecoveryActive = false
+        syncBackgroundActivity()
+    }
 
     /// Delete the engine-built golden base so the next ``buildBaseImage`` reinstalls macOS **from
     /// scratch** (the full install path, not the reentrant re-provision). Removes the base bundle and,
@@ -371,7 +375,15 @@ extension MacVMEngine {
                     : "a base image build is already in progress")
         }
         baseBuilding = true
-        defer { baseBuilding = false }
+        // Hold the anti-nap assertion for the whole build/provision pass: the base VM booted below never
+        // enters `live`, so without this an auto-rebuild that fires at launch (e.g. after an update,
+        // while the app is still backgrounded) would be App-Napped, freezing the main-queue provisioning
+        // VM + its HID and wedging the build at "Waiting for the guest desktop". Released in the defer.
+        syncBackgroundActivity()
+        defer {
+            baseBuilding = false
+            syncBackgroundActivity()
+        }
         let fm = FileManager.default
 
         // Reentrancy: if the base is already installed + account-provisioned, skip the multi-GB

@@ -513,11 +513,16 @@ Lifecycle mirrors the container manager ([RUNTIME_ARCHITECTURE](RUNTIME_ARCHITEC
   stale clone bundles, keeping only the active sessions'. Daemonless, so this is pure on-disk GC (no
   running VM survives the process). Wired from `AppStore` at startup alongside the container
   reconcile.
-- **Anti-nap.** While at least one VM is live, `MacVMEngine` holds a `ProcessInfo.beginActivity`
-  assertion (`.userInitiatedAllowingIdleSystemSleep`, `.suddenTerminationDisabled`,
-  `.automaticTerminationDisabled`) so the app isn't App-Napped or auto-terminated out from under a
-  running guest (mirrors `ContainerEngine`'s assertion; the runtime is daemonless, so the app process
-  bounds every VM's life).
+- **Anti-nap.** While at least one VM is live **or the base is busy** (a build / provision / Recovery /
+  app-injection pass — `baseIsBusy`), `MacVMEngine` holds a `ProcessInfo.beginActivity` assertion
+  (`.userInitiatedAllowingIdleSystemSleep`, `.suddenTerminationDisabled`, `.automaticTerminationDisabled`)
+  so the app isn't App-Napped or auto-terminated out from under a running guest (mirrors
+  `ContainerEngine`'s assertion; the runtime is daemonless, so the app process bounds every VM's life).
+  The base-maintenance VM never enters the `live` registry, so the assertion must also cover
+  `baseIsBusy` — otherwise an auto-rebuild that fires at launch (e.g. right after an update, while the
+  relaunched app is still backgrounded) would be App-Napped and its main-queue provisioning VM + HID
+  frozen, wedging the build at "Waiting for the guest desktop". `syncBackgroundActivity()` is therefore
+  re-run whenever `live` **or** a base-busy flag changes.
 
 ### 10.1 The concurrent-guest ceiling
 

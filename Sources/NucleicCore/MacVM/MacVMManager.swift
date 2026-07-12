@@ -380,6 +380,12 @@ public actor MacVMManager {
         await engine.captureScreen(name: name)
     }
 
+    /// Raw JPEG `Data` of the named VM's screen for the live monitor's fast path (no base64 round-trip),
+    /// or `nil` when it isn't running / can't be captured. No lifecycle effect.
+    public func captureScreenData(name: String) async -> Data? {
+        await engine.captureScreenData(name: name)
+    }
+
     /// Best-effort CPU/RAM sample of the named running VM for the Control panel's resource meters, or
     /// `nil` when it isn't running. No lifecycle effect. Probes the guest over SSH, so callers should
     /// refresh it off their critical path (see `AppStore.refreshMacVMUsageInBackground`).

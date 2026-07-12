@@ -74,10 +74,11 @@ public actor MacVMEngine {
     let storageRoot: URL
     /// Live VMs keyed by logical name. Empty at launch (nothing survives the app process).
     var live: [String: LiveVM] = [:]
-    /// Frozen screen (base64 JPEG) grabbed the instant each VM was suspended, keyed by name. A paused
+    /// Frozen screen (raw JPEG `Data`) grabbed the instant each VM was suspended, keyed by name. A paused
     /// guest's CPU is stopped, so a fresh capture would hang — the live monitor serves this still under
-    /// its "Paused" overlay instead. Cleared when the VM resumes or stops.
-    private var pauseFrames: [String: String] = [:]
+    /// its "Paused" overlay instead. Cleared when the VM resumes or stops. Stored as `Data` (the monitor's
+    /// fast path wants raw bytes); the base64 ``captureScreen`` overload encodes on demand.
+    private var pauseFrames: [String: Data] = [:]
     /// In-flight boots keyed by name, so concurrent `ensureRunning` for the SAME name join the one
     /// boot instead of racing into a second `VZVirtualMachine` on the same writable disk. Also counted
     /// toward the concurrency ceiling so a burst of distinct-name boots can't overshoot it.
@@ -329,13 +330,13 @@ public actor MacVMEngine {
             throw MacVMError.startFailed("configuration: \(error)")
         }
 
-        // A host-side surface (framebuffer capture + HID) must bind a `VZVirtualMachineView`, which
-        // requires the VM to live on the main queue. Bind one for every VM (not just computer-use ones)
-        // so the monitor always captures from the host display driver — hence main-queue whenever a
-        // surface host is present. Only a headless build with no surface host boots on a private queue.
+        // The VM always boots on its own dedicated background queue (see `MacVMInstance.init`); the
+        // main thread is never used for guest I/O, even for displayed VMs. A host-side surface
+        // (framebuffer capture + HID) is bound for every VM whenever a surface host is present, so the
+        // monitor can always capture from the host display driver — this is independent of the VM's
+        // queue: the `VZVirtualMachineView` is touched on the main thread, the VM runs off it.
         let willAttachSurface = surfaceHost != nil
-        let instance = MacVMInstance(
-            configuration: config, label: spec.name, mainQueue: willAttachSurface)
+        let instance = MacVMInstance(configuration: config, label: spec.name)
         do {
             try await instance.start()
         } catch {
@@ -572,7 +573,7 @@ public actor MacVMEngine {
         // live capture would hang — the monitor needs this still to show under the "Paused" overlay.
         // Best-effort; a miss just leaves the monitor on its last good frame. Skip if already paused
         // (keep the frame we froze on the way in the first time).
-        if !entry.paused, let frame = await captureScreen(name: name) {
+        if !entry.paused, let frame = await captureScreenData(name: name) {
             pauseFrames[name] = frame
         }
         let ok = await entry.instance.pause()
@@ -776,11 +777,20 @@ public actor MacVMEngine {
     /// running or the framebuffer grab is empty/unavailable, so a passive monitor can poll it cheaply and
     /// simply hold its last good frame on a miss (a macOS guest can transiently return a blank grab).
     public func captureScreen(name: String) async -> String? {
+        await captureScreenData(name: name)?.base64EncodedString()
+    }
+
+    /// Raw JPEG `Data` of the named guest's current framebuffer — the live **VM monitor**'s fast path,
+    /// which wants bytes it can decode straight into an image with no base64 round-trip. Same capture
+    /// rules as ``captureScreen``: serves the frozen still for a suspended guest, else grabs host-side
+    /// from the display driver; `nil` when the VM isn't running or the grab is empty.
+    public func captureScreenData(name: String) async -> Data? {
         guard let entry = live[name] else { return nil }
         // A suspended guest's CPU is frozen, so a live capture would hang: serve the still grabbed the
         // moment it was paused — what the monitor shows under its "Paused" overlay.
         if entry.paused { return pauseFrames[name] }
-        return await captureSurfaceBase64(name: name)
+        guard hasCaptureSurface(name) else { return nil }
+        return await surfaceHost?.capture(name: name)
     }
 
     /// On app launch, reconcile on-disk clone bundles: keep only the active sessions' clones and drop
@@ -796,15 +806,24 @@ public actor MacVMEngine {
 
     // MARK: - Background activity
 
-    private func syncBackgroundActivity() {
-        if !live.isEmpty, backgroundActivity == nil {
+    /// Hold the anti-nap assertion while **any** guest is running — a per-session `live` VM *or* the
+    /// transient base-image VM booted for a build/provision/Recovery/app-injection pass (`baseIsBusy`).
+    /// The base-maintenance VM never enters `live`, so gating on `live` alone left the whole base
+    /// build/provision pass unprotected: an auto-rebuild that fires at launch (e.g. right after an
+    /// update, while the relaunched app is still in the background) would get App-Napped, throttling the
+    /// main-queue provisioning VM and the HID that drives it — so the guest never reached a drivable
+    /// desktop and the build wedged at "Waiting for the guest desktop". Callers must re-run this whenever
+    /// `live` **or** a base-busy flag (`baseBuilding` / `baseAppInstalling` / `baseRecoveryActive`) changes.
+    func syncBackgroundActivity() {
+        let needed = !live.isEmpty || baseIsBusy
+        if needed, backgroundActivity == nil {
             backgroundActivity = ProcessInfo.processInfo.beginActivity(
                 options: [
                     .userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled,
                     .automaticTerminationDisabled,
                 ],
                 reason: "Nucleic macOS VM running")
-        } else if live.isEmpty, let activity = backgroundActivity {
+        } else if !needed, let activity = backgroundActivity {
             ProcessInfo.processInfo.endActivity(activity)
             backgroundActivity = nil
         }
@@ -1008,13 +1027,17 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
     /// Fired (once) when the guest powers itself off or stops with an error.
     private var onStop: (@Sendable () -> Void)? = nil
 
-    init(configuration: VZVirtualMachineConfiguration, label: String, mainQueue: Bool = false) {
-        // Computer-use VMs run on the MAIN queue so a `VZVirtualMachineView` can bind to them (the
-        // view + its VM must share the main thread). Safe: `init` is called from the engine actor,
-        // which never runs on main, so `main.sync` below can't deadlock. Exec-only VMs keep a
-        // dedicated background queue. macOS caps concurrent macOS guests at 2, so main-queue VMs are
-        // not a scalability concern.
-        let q = mainQueue ? DispatchQueue.main : DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)")
+    init(configuration: VZVirtualMachineConfiguration, label: String) {
+        // EVERY VM runs on its own dedicated serial queue — never the main queue — so guest virtio
+        // device I/O never contends with the app's UI on the main thread. This includes VMs whose
+        // screen is displayed: a `VZVirtualMachineView` requires only that the *view* object be
+        // touched on the main thread (AppKit), NOT that the VM run on the main queue. The view is
+        // bound on `@MainActor` in `MacVMComputerSurface.attach` while the VM lives here on `queue`,
+        // exactly as UTM does. `qos: .userInitiated` keeps guest responsiveness high without the
+        // priority-inversion warnings that `.userInteractive` triggers against the main thread.
+        // `init` runs on the engine actor (never on this fresh queue), so the `q.sync` calls below —
+        // which create the VM and set its delegate on its own queue, as VZ requires — can't deadlock.
+        let q = DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)", qos: .userInitiated)
         self.queue = q
         self.vm = q.sync { VZVirtualMachine(configuration: configuration, queue: q) }
         super.init()

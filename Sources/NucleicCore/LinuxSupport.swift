@@ -360,6 +360,7 @@ public actor MacVMManager {
     public func runningVMs() async -> [MacVMEntry] { [] }
     public func baseMaintenanceVM() async -> MacVMMaintenanceInfo? { nil }
     public func captureScreen(name: String) async -> String? { nil }
+    public func captureScreenData(name: String) async -> Data? { nil }
     public func sampleResourceUsage(name: String) async -> MacVMResourceSample? { nil }
     public func baseProgress() async -> MacVMBaseProgress? { nil }
     public func baseImageOSVersion() async -> String? { nil }
