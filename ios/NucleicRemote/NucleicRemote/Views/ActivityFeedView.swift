@@ -76,8 +76,8 @@ private struct ActivityFeedRow: View {
             store.route(to: event.sessionID)
         } label: {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: Self.icon(for: event.kind))
-                    .foregroundStyle(Self.tint(for: event.kind))
+                Image(systemName: ActivityFeedIcon.icon(for: event.kind))
+                    .foregroundStyle(ActivityFeedIcon.tint(for: event.kind))
                     .font(.subheadline)
                     .frame(width: 20)
                     .padding(.top, 2)
@@ -105,12 +105,16 @@ private struct ActivityFeedRow: View {
     }
 
     private var subtitle: String {
-        var parts: [String] = [Self.headline(for: event)]
+        var parts: [String] = [ActivityFeedIcon.headline(for: event)]
         if !event.projectName.isEmpty { parts.append(event.projectName) }
         if !event.hostName.isEmpty { parts.append(event.hostName) }
         return parts.joined(separator: " · ")
     }
+}
 
+/// The shared icon / tint / headline vocabulary for a fleet-activity `FeedEvent`, used by both the
+/// activity feed rows and the Mesh Info screen's event log so they read identically.
+enum ActivityFeedIcon {
     static func headline(for event: FeedEvent) -> String {
         switch event.kind {
         case .finished: "Finished"
