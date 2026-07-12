@@ -287,10 +287,19 @@ import Testing
         let full = MacVMBaseStatus(
             installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true,
             sipDisabled: true, axAgentReady: true, osVersion: "27.0", buildVersion: "26A1",
-            installedAppPaths: ["/Apps/Foo.app", "/Apps/Bar.app"], installedPackageIDs: ["chrome"])
+            installedAppPaths: ["/Apps/Foo.app", "/Apps/Bar.app"], installedPackageIDs: ["chrome"],
+            mdmEnrolled: true, profilesInstalled: true)
         // Round-trip through the dictionary the bundle.json is (de)serialized as.
         let back = MacVMBaseStatus(json: full.dictionary)
         #expect(back == full)
+        #expect(back.mdmEnrolled)
+        #expect(back.profilesInstalled)
+        // The MDM flags default false for a base built before they existed, and are omitted from the
+        // dictionary when false (keeps old bundle.json clean).
+        let noMDM = MacVMBaseStatus(json: ["installed": true])
+        #expect(!noMDM.mdmEnrolled)
+        #expect(!noMDM.profilesInstalled)
+        #expect(MacVMBaseStatus(installed: true).dictionary["mdmEnrolled"] == nil)
         #expect(back.installedAppPaths == ["/Apps/Foo.app", "/Apps/Bar.app"])
         #expect(back.installedPackageIDs == ["chrome"])
         // Computer use is host-side, so "ready" == installed (no provisioning / SIP).
