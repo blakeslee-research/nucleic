@@ -5818,6 +5818,17 @@ public final class AppStore: ConflictArbiter {
         await controller.interrupt()
     }
 
+    /// Abandon a single stuck tool call in the open session (the user tapped **Skip** on a running
+    /// host/VM exec card) so the agent stops blocking on it and continues the turn. Local sessions
+    /// only — the button is not surfaced for a peer-owned session (its exec runs on the owner, and
+    /// there's no mesh command for a remote Skip yet), so a remote open session never reaches here.
+    public func skipOpenSessionToolCall(_ call: ToolCall) async {
+        guard openHostID == nil,
+              let sessionID = openSessionID, let controller = controllers[sessionID]
+        else { return }
+        await controller.skipToolCall(call)
+    }
+
     public func renameOpenSession(to title: String) async {
         if await sendToOpenSessionOwner({ .renameSession($0, title) },
             onSent: { if var s = openSession { s.title = title; openSession = s } }) { return }

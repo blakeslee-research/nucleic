@@ -1383,6 +1383,12 @@ public actor SessionController {
         await backend.interrupt()
     }
 
+    /// Abandon a single stuck tool call (the user tapped **Skip** on it) — the agent gets a "skipped"
+    /// result and continues the turn. A no-op for calls that aren't abandonable exec calls.
+    public func skipToolCall(_ call: ToolCall) async {
+        await backend.skipToolCall(call)
+    }
+
     // MARK: - Config (applies to subsequent turns)
 
     public func rename(_ title: String) async {

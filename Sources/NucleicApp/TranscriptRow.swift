@@ -145,6 +145,10 @@ struct TranscriptRow: View, Equatable {
     /// Invoked when the "Open VM Monitor" button on a "VM opened" note is tapped. `nil` hides
     /// the button (falling back to a plain note line). Only the VM-opened note uses it.
     var onOpenVMMonitor: (() -> Void)? = nil
+    /// Invoked when the user taps **Skip** on a still-running skippable exec call — makes the agent
+    /// give up on the (apparently stuck) call. `nil` hides the button (e.g. archived or peer-owned
+    /// sessions). Only a running host/VM exec tool row surfaces it.
+    var onSkip: ((ToolCall) -> Void)? = nil
 
     /// Row identity for SwiftUI's diff (via `.equatable()` at the transcript's ForEach).
     /// The closure properties make the default structural comparison always-false, so every
@@ -157,6 +161,7 @@ struct TranscriptRow: View, Equatable {
             && (lhs.onRevert == nil) == (rhs.onRevert == nil)
             && (lhs.onLogin == nil) == (rhs.onLogin == nil)
             && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
+            && (lhs.onSkip == nil) == (rhs.onSkip == nil)
     }
 
     var body: some View {
@@ -205,11 +210,18 @@ struct TranscriptRow: View, Equatable {
     @ViewBuilder
     private func toolRow(call: ToolCall, result: ToolResult?, finished: Bool,
                          children: [TranscriptItem]) -> some View {
+        // A Skip closure bound to this specific call, offered only while it's a running, skippable
+        // host/VM exec call (and the host provided an `onSkip` — nil for archived / peer-owned chats).
+        let skipThisCall: (() -> Void)? =
+            (!finished && MCPApprovalServer.isSkippable(toolName: call.name))
+            ? onSkip.map { skip in { skip(call) } }
+            : nil
         if let card = answeredQuestionCard(call: call, result: result) {
             card
         } else if let card = gitCommitCard(call: call, result: result) {
             card
-        } else if let card = hostExecCard(call: call, result: result, finished: finished) {
+        } else if let card = hostExecCard(call: call, result: result, finished: finished,
+                                          onSkip: skipThisCall) {
             card
         } else if Self.isSubagentCall(call) {
             // A lone subagent spawn renders as its own gold subagent card (type, task, and
@@ -218,7 +230,8 @@ struct TranscriptRow: View, Equatable {
             SubagentCard(call: call, result: result, finished: finished, children: children)
         } else {
             ToolCallRow(call: call, result: result, finished: finished,
-                        worktreeRoot: store.openSession?.worktreePath)
+                        worktreeRoot: store.openSession?.worktreePath,
+                        onSkip: skipThisCall)
         }
     }
 
@@ -250,7 +263,8 @@ struct TranscriptRow: View, Equatable {
     /// on tap — instead of the generic "mcp__nucleic__host_exec {"command": …}" JSON row the
     /// catch-all tool card would show. Nil for any other tool (which keeps the normal row), and
     /// for a host call with no command (a malformed input falls back to the generic row).
-    private func hostExecCard(call: ToolCall, result: ToolResult?, finished: Bool) -> HostExecToolCard? {
+    private func hostExecCard(call: ToolCall, result: ToolResult?, finished: Bool,
+                              onSkip: (() -> Void)?) -> HostExecToolCard? {
         guard call.name == MCPApprovalServer.qualifiedHostExecToolName,
               let command = call.input["command"]?.stringValue, !command.isEmpty
         else { return nil }
@@ -264,7 +278,8 @@ struct TranscriptRow: View, Equatable {
             command,
             environment: HostCommandSummary.hostDisplayEnvironment(workingDirectory: cwd))
         return HostExecToolCard(
-            command: resolved, output: output, finished: finished, isError: result?.isError == true)
+            command: resolved, output: output, finished: finished, isError: result?.isError == true,
+            onSkip: onSkip)
     }
 
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's
@@ -956,6 +971,36 @@ private struct OpenAttachmentOnTap: ViewModifier {
 /// tool name, and the most informative argument) is always visible; the tool's
 /// output is tucked inside and revealed on tap. Collapsed by default to keep the
 /// transcript uncluttered — the output is opt-in detail, not baseline reading.
+/// The compact **Skip** control shown on a still-running host/VM exec card (``ToolCallRow`` and
+/// ``HostExecToolCard``). Tapping it abandons the call — the agent gets a "skipped" result and stops
+/// blocking on what looks like a stuck command (see `AppStore.skipOpenSessionToolCall`). It's a quiet
+/// bordered pill in the attention tint, an escape hatch beside the running spinner rather than a
+/// primary action, and it latches to "Skipping…" on tap so the intent registers immediately even
+/// though the row keeps spinning until the abandoned result actually lands.
+struct SkipToolCallButton: View {
+    @Environment(\.appPalette) private var palette
+    let action: () -> Void
+    @State private var skipped = false
+
+    var body: some View {
+        Button {
+            guard !skipped else { return }
+            skipped = true
+            action()
+        } label: {
+            Label(skipped ? "Skipping…" : "Skip", systemImage: "forward.end.alt.fill")
+                .font(.caption2.weight(.semibold))
+                .labelStyle(.titleAndIcon)
+                .foregroundStyle(skipped ? AnyShapeStyle(.tertiary) : AnyShapeStyle(palette.attention))
+                .padding(.horizontal, 7).padding(.vertical, 3)
+                .background((skipped ? Color.secondary : palette.attention).opacity(0.14), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(skipped)
+        .help("Give up on this call — the agent stops waiting and moves on. Use if the process looks stuck.")
+    }
+}
+
 private struct ToolCallRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
@@ -973,6 +1018,10 @@ private struct ToolCallRow: View {
     /// When true, the row renders flush (no card background/border) because an
     /// enclosing `ToolGroupRow` supplies the single contiguous container.
     var inGroup: Bool = false
+    /// Invoked when the user taps **Skip** on this still-running call — abandons the (apparently
+    /// stuck) call so the agent stops blocking on it. `nil` hides the button; set only for the
+    /// skippable host/VM exec tools while they're in flight.
+    var onSkip: (() -> Void)? = nil
     @State private var expanded = false
 
     private var scope: ToolSummaryScope { ToolSummaryScope(rawValue: toolSummaryScopeRaw) ?? .bashOnly }
@@ -1109,6 +1158,9 @@ private struct ToolCallRow: View {
                 }
             }
             Spacer(minLength: 0)
+            if !finished, let onSkip {
+                SkipToolCallButton(action: onSkip)
+            }
             if !finished {
                 ProgressView().controlSize(.small).scaleEffect(0.7)
             }
