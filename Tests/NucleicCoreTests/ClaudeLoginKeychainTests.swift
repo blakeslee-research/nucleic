@@ -75,24 +75,24 @@ struct ClaudeLoginKeychainTests {
         #expect(!ClaudeLoginKeychain.shouldWriteBack(candidate: #"{"claudeAiOauth":{"accessToken":"a"}}"#, current: current))
     }
 
-    @Test func skipsWhenCurrentIsUnreadableOrUnparseable() {
+    @Test func adoptsWhenMissingButSkipsUnparseableCurrent() {
         let candidate = Self.login(expiresAt: 2_000)
-        // A nil current (denied read / logged-out slot) or an unparseable one means we can't confirm
-        // the candidate is newer — so we never downgrade or fabricate the Keychain.
-        #expect(!ClaudeLoginKeychain.shouldWriteBack(candidate: candidate, current: nil))
+        // A fresh Nucleic store adopts a valid container login; an unparseable existing value is
+        // preserved because we cannot prove the candidate is newer.
+        #expect(ClaudeLoginKeychain.shouldWriteBack(candidate: candidate, current: nil))
         #expect(!ClaudeLoginKeychain.shouldWriteBack(candidate: candidate, current: "not json"))
     }
 
     // MARK: - Non-destructive export decision
 
     @Test func exportsWhenNoExistingContainerFile() {
-        // First seed (or a since-deleted file): always write the Keychain login in.
+        // First seed (or a since-deleted file): always write Nucleic's login in.
         #expect(ClaudeLoginKeychain.shouldExport(keychain: Self.login(expiresAt: 2_000), toExistingFile: nil))
     }
 
     @Test func exportsWhenExistingFileIsInvalidOrUnparseable() {
         let keychain = Self.login(expiresAt: 2_000)
-        // A truncated/half-written container file is repaired from the Keychain, not preserved.
+        // A truncated/half-written container file is repaired from Nucleic's store, not preserved.
         #expect(ClaudeLoginKeychain.shouldExport(
             keychain: keychain, toExistingFile: #"{"claudeAiOauth":{"accessToken":"a"}}"#))
         #expect(ClaudeLoginKeychain.shouldExport(keychain: keychain, toExistingFile: "not json"))

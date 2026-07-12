@@ -964,49 +964,31 @@ public actor SessionController {
         return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Export the macOS Keychain Claude Code login into `<claudeHome>/.credentials.json`
+    /// Export Nucleic's owned Claude login into `<claudeHome>/.credentials.json`
     /// (0600) so the containerized `claude` authenticates as the user. Best-effort and
     /// host-side only — the secret is written into the bind-mounted per-session claude-home,
-    /// never passed on a command line, and the host Keychain is only read, never modified.
+    /// never passed on a command line or to another host process.
     private static func exportLoginCredentials(into claudeHome: String) {
         let path = (claudeHome as NSString).appendingPathComponent(".credentials.json")
         // Reconcile first: if a prior turn's containerized `claude` refreshed this file to a newer
-        // login than the Keychain holds (e.g. the app was killed before the post-turn write-back
+        // login than Nucleic's store holds (e.g. the app was killed before the post-turn write-back
         // ran), push it back so the export below re-hydrates from the freshest lineage instead of
         // clobbering it with a stale snapshot. No-op when the file is absent/older (LOGIN SYNC).
         ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: path)
         guard let json = readKeychainCredentials(), !json.isEmpty else { return }
-        // Non-destructive: never clobber a container login that's fresher than the Keychain. The
-        // sandboxed `claude` refreshes (and rotates) its OAuth token in place; if that rotation
-        // couldn't write back to the Claude-owned Keychain item (a failed external `SecItemUpdate`),
-        // the container file is the only valid lineage — overwriting it with the Keychain's stale,
-        // now-revoked token would strand the sandbox at "Not logged in" within a token cycle. Only
-        // seed/refresh from the Keychain when it's at least as fresh (LOGIN SYNC).
+        // Non-destructive: never clobber a container login that's fresher than Nucleic's copy. The
+        // sandboxed `claude` refreshes and rotates its OAuth token in place; the post-turn write-back
+        // normally adopts it, but a crash can leave the container file as the freshest lineage.
         let existing = try? String(contentsOfFile: path, encoding: .utf8)
         guard ClaudeLoginKeychain.shouldExport(keychain: json, toExistingFile: existing) else { return }
         guard (try? json.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { return }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
     }
 
-    /// The raw `Claude Code-credentials` Keychain generic-password value (the OAuth JSON),
-    /// or nil if there's no such item (e.g. API-key auth, or not logged in). Honors the same
-    /// kill switch as ``ClaudeLoginKeychain``: `security find-generic-password` triggers the
-    /// very ACL prompt that can't be shown headless, and `waitUntilExit` would block on it.
+    /// Nucleic's owned Claude credential. The store may silently adopt a legacy Claude item when
+    /// it is already authorized, but this call is never capable of showing Keychain UI.
     private static func readKeychainCredentials() -> String? {
-        guard !ClaudeLoginKeychain.disabled else { return nil }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
-        let out = Pipe()
-        process.standardOutput = out
-        process.standardError = Pipe()
-        do { try process.run() } catch { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        let text = String(decoding: data, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
+        ClaudeLoginKeychain.read()
     }
 
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.

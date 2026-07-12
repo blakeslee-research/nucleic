@@ -28,6 +28,9 @@
 #   NUCLEIC_BUILD    build number / CFBundleVersion (default: ./VERSION, else git commit count)
 #   NUCLEIC_SIGN_ID  codesign identity (default: "-", ad-hoc). Set to a Developer ID
 #                    to sign for distribution (notarization/TestFlight is separate).
+#   NUCLEIC_PROVISIONING_PROFILE  Developer ID .provisionprofile authorizing every desktop
+#                    channel plus L7UDTQ6F5W.xyz.blakeslee.nucleic. Required with a real identity;
+#                    defaults to signing/nucleic.provisionprofile (untracked).
 #
 # An app icon is picked up automatically. Two formats, in priority order:
 #   • Resources/AppIcon.icon  — Icon Composer package (macOS 26 Liquid Glass). Carries the
@@ -56,6 +59,13 @@ esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+# Fail before the expensive Swift build when a distribution signature cannot be provisioned.
+if [ "$SIGN_ID" != "-" ]; then
+  PROFILE="${NUCLEIC_PROVISIONING_PROFILE:-$ROOT/signing/nucleic.provisionprofile}"
+  "$ROOT/scripts/validate-macos-profile.sh" \
+    "$PROFILE" "$BUNDLE_ID" "L7UDTQ6F5W.xyz.blakeslee.nucleic" "L7UDTQ6F5W"
+fi
 
 # ── Version ──────────────────────────────────────────────────────────────────────
 # Single source of truth is ./VERSION (KEY=value, bumped per release by scripts/release-macos.sh).
@@ -341,14 +351,10 @@ xattr -cr "$APP"
 # is NOT a restricted/managed entitlement: it needs no special Apple approval and no
 # provisioning profile — a Developer ID cert + notarization is enough. (The
 # restricted entitlement we deliberately avoid is com.apple.vm.networking; see BUILD.md.)
-# ENTITLEMENTS also depends on the identity. signing/nucleic.entitlements claims
-# keychain-access-groups with the team prefix L7UDTQ6F5W. AMFI only honors a team-prefixed
-# access group when the signature actually belongs to that team; an ad-hoc build ("-") has
-# NO team identity, so baking the group in makes AMFI refuse to spawn the app at launch
-# ("Launchd job spawn failed", NSPOSIXErrorDomain 163) even though `codesign --verify` passes.
-# KeychainOwnedAccess already detects the missing Team ID and falls back to the login Keychain,
-# so ad-hoc builds don't need the group at all — strip it to a virtualization-only entitlements
-# file. A real Developer ID identity owns the team and gets the full file.
+# ENTITLEMENTS also depends on the identity. A distribution signature claims Nucleic's shared
+# Keychain access group and MUST embed a provisioning profile authorizing it; AMFI validates this
+# at exec time even though `codesign --verify` does not. Ad-hoc builds cannot claim the group, so
+# they get virtualization only and KeychainOwnedAccess uses its stable 0600 dev store.
 if [ "$SIGN_ID" = "-" ]; then
   TS_FLAG=(--timestamp=none)          # ad-hoc: no secure timestamp available
   RT_FLAG=()                          # ad-hoc: NO hardened runtime (would force library validation
@@ -369,7 +375,18 @@ else
   TS_FLAG=(--timestamp)               # Developer ID: secure timestamp for notarization
   RT_FLAG=(--options runtime)         # Developer ID: hardened runtime, required by notarization
   echo "▸ Code-signing for distribution (identity: $SIGN_ID)"
-  ENTITLEMENTS="$ROOT/signing/nucleic.entitlements"
+  # Start from the reviewed entitlement template, then add the per-channel identity claims Xcode
+  # would normally synthesize. The profile validator checks that its wildcard/exact App ID covers
+  # this bundle before codesign sees the file.
+  ENTITLEMENTS="$ROOT/dist/.nucleic-distribution.entitlements"
+  cp "$ROOT/signing/nucleic.entitlements" "$ENTITLEMENTS"
+  /usr/libexec/PlistBuddy -c \
+    "Add :com.apple.application-identifier string L7UDTQ6F5W.$BUNDLE_ID" "$ENTITLEMENTS"
+  /usr/libexec/PlistBuddy -c \
+    "Add :com.apple.developer.team-identifier string L7UDTQ6F5W" "$ENTITLEMENTS"
+  cp "$PROFILE" "$CONTENTS/embedded.provisionprofile"
+  xattr -c "$CONTENTS/embedded.provisionprofile"
+  echo "▸ Embedded Keychain-authorizing profile: $PROFILE"
 fi
 
 # Sign inside-out: every nested Mach-O MUST be signed BEFORE the enclosing bundle, or (for a

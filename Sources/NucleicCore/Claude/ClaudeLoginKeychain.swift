@@ -4,59 +4,47 @@ import Foundation
 import Security
 #endif
 
-/// Keeps the containerized Claude login coherent with the macOS Keychain — the single source of
-/// truth every non-sandbox Claude client already shares (LOGIN SYNC).
+/// Keeps the containerized Claude login coherent with Nucleic's own credential item.
 ///
-/// **Why this exists.** Claude Code's subscription login is an OAuth blob in the login Keychain
-/// (`Claude Code-credentials`), holding a short-lived `accessToken`, a long-lived `refreshToken`,
-/// and an `expiresAt`. When the access token expires (~daily) the client refreshes it *and rotates
-/// the refresh token*, invalidating the previous one. Every normal consumer (the desktop app, the
-/// CLI, other wrappers) read-modify-writes that ONE Keychain item in place, so rotation stays
-/// coherent — there is a single credential lineage.
+/// Claude Code normally owns `Claude Code-credentials` in the legacy login Keychain. Repeatedly
+/// reading or updating that cross-application item made macOS show authorization panels after
+/// Nucleic updates. Nucleic now adopts it only when `kSecUseAuthenticationUIFail` says it is already
+/// readable, then stores an independent copy through `KeychainOwnedAccess`. It never asks for access
+/// and never mutates Claude's item.
 ///
-/// The sandbox can't reach the Keychain (Linux, no Security framework), so Nucleic exports the blob
-/// into each session's `<claude-home>/.credentials.json` (``SessionController/exportLoginCredentials``).
-/// That turned the sandbox into an ISOLATED second copy: the containerized `claude` refreshes it,
-/// rotating the shared refresh token, but the new token stayed in the container file and never flowed
-/// back. So the Keychain — and the host apps sharing it — kept holding a now-invalidated refresh
-/// token, and at the next daily expiry a copy got stranded ("Not logged in"), while the host, sharing
-/// the one item, never diverged. That is exactly why the logout was *only* inside Nucleic and *~daily*.
-///
-/// This type closes the loop. After a turn, the sandbox's (possibly refreshed) credential is written
-/// BACK into the Keychain when it is strictly newer (``writeBackIfNewer(fromContainerFile:)``), and at
-/// export time the same reconciliation runs first — so every copy converges on one lineage through the
-/// Keychain hub. Newest-wins is decided by `expiresAt` (``shouldWriteBack(candidate:current:)``); all
-/// Keychain mutation is serialized on one lock so concurrent sessions can't clobber each other, and a
-/// nil/unreadable current is treated as "don't touch" so the Keychain is never downgraded or fabricated.
-///
-/// macOS-only (like the rest of `NucleicCore`, which the app builds for); the container runs a
-/// prebuilt `claude`, never this code.
+/// The sandbox receives a 0600 `.credentials.json`. If Claude refreshes and rotates that login,
+/// newest-wins reconciliation writes the newer value back to Nucleic's store. A user can also log in
+/// inside a fresh sandbox; a valid container login is adopted when Nucleic has no current value.
 public enum ClaudeLoginKeychain {
-    /// The generic-password item Claude Code writes its OAuth credentials to (mirrors
-    /// ``SubscriptionUsageFetcher/keychainService``).
-    static let service = "Claude Code-credentials"
+    #if canImport(Security)
+    private static let ownedService = "xyz.blakeslee.nucleic.credentials"
+    private static let ownedAccount = "claude-oauth"
+    private static let legacyService = "Claude Code-credentials"
+
+    private static var ownedIdentity: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: ownedService,
+            kSecAttrAccount as String: ownedAccount,
+        ]
+    }
+    #endif
 
     /// Serializes the read-compare-write across sessions: every `SessionController` lives in one
     /// process, so an in-process lock is enough to keep two turns from racing the same update.
     private static let lock = NSLock()
 
-    /// Kill switch for every real Keychain touch (read and write). A process that can't show the
-    /// login-item ACL prompt — CI, an agent-driven `swift test`, any headless run — blocks forever
-    /// inside `SecItemCopyMatching` while holding `lock`, starving the cooperative pool and hanging
-    /// whatever suite reached it. Unit tests never reach this type while
-    /// `ContainerServiceSettings.serviceEnabled` is false; this is the backstop for when one does.
-    /// On when `NUCLEIC_DISABLE_LOGIN_SYNC=1` (for CI wrappers), and set directly by the test
-    /// bootstrap (`TestProcessGuards`) so `swift test` needs no runner configuration.
+    /// Kill switch for credential persistence. Tests set this before exercising session code so
+    /// they never inspect or mutate the developer's real login; CI may also set
+    /// `NUCLEIC_DISABLE_LOGIN_SYNC=1`.
     /// `nonisolated(unsafe)`: written once, before any session runs, then only read.
     public nonisolated(unsafe) static var disabled: Bool =
         ProcessInfo.processInfo.environment["NUCLEIC_DISABLE_LOGIN_SYNC"] == "1"
 
     // MARK: - Reconciliation (write-back)
 
-    /// If the container's credential file is a valid login **strictly newer** than the Keychain,
-    /// write it back — the sandbox refreshed (and rotated) the token this turn, so propagate the new
-    /// lineage to the shared source of truth. Best-effort and host-side; a no-op when the file is
-    /// missing/older/equal, or when the Keychain can't be read (never downgrades or creates an item).
+    /// Adopt a valid container login when Nucleic has none, or write it back when it is strictly
+    /// newer. This captures first-time sandbox login as well as access/refresh-token rotation.
     public static func writeBackIfNewer(fromContainerFile path: String) {
         guard !disabled else { return }
         guard let fileJSON = try? String(contentsOfFile: path, encoding: .utf8) else { return }
@@ -67,37 +55,22 @@ public enum ClaudeLoginKeychain {
         write(fileJSON)
     }
 
-    /// Whether `candidate` should replace `current` in the Keychain. The I/O-free core of the
-    /// newest-wins rule, so it's unit-tested without touching a real Keychain: `candidate` must be a
-    /// valid login, must differ from `current`, and must have a strictly later `expiresAt` than a
-    /// *readable, parseable* `current`. A nil/unparseable `current` returns false — we only ever
-    /// advance the Keychain when we can positively confirm the candidate is newer, so a denied read
-    /// or a logged-out slot can never cause a downgrade or an accidental login.
+    /// Whether `candidate` should replace Nucleic's current credential. A valid container login is
+    /// adopted when Nucleic has none (for example, after the user logs in inside a fresh sandbox).
+    /// Otherwise the candidate must be strictly newer by `expiresAt`; an unparseable existing value
+    /// is never overwritten.
     public static func shouldWriteBack(candidate: String, current: String?) -> Bool {
         guard isValidLogin(candidate), let candExp = expiresAt(candidate) else { return false }
-        guard let current, current != candidate, let curExp = expiresAt(current) else { return false }
+        guard let current else { return true }
+        guard current != candidate, let curExp = expiresAt(current) else { return false }
         return candExp > curExp
     }
 
     // MARK: - Reconciliation (export)
 
-    /// Whether the Keychain login should overwrite the sandbox's *existing* `.credentials.json`
-    /// at turn-start export. The I/O-free core of the non-destructive-export rule (the mirror of
-    /// ``shouldWriteBack``), so it's unit-tested without touching a real Keychain.
-    ///
-    /// The container's per-session file is the live copy the sandboxed `claude` refreshes **in
-    /// place** as its short-lived access token expires — rotating the shared refresh token. That
-    /// rotation is meant to flow back through the Keychain (``writeBackIfNewer(fromContainerFile:)``),
-    /// but the `Claude Code-credentials` item is owned by Claude, so an external `SecItemUpdate` can
-    /// silently fail to land. When it does, the container file holds the ONLY valid refresh-token
-    /// lineage, and a stale Keychain still carries the *previous, now-revoked* one. Blindly exporting
-    /// then would clobber the sandbox's good login with a dead token and strand it at "Not logged in"
-    /// on the next turn — the ~daily re-login this guard exists to stop.
-    ///
-    /// So overwrite only when there is no valid existing file (first seed, or a truncated one to
-    /// repair), or the Keychain login is at least as fresh (`expiresAt`) as the container's. A
-    /// strictly-newer container file is kept. An unparseable Keychain value falls through to
-    /// `true` — the legacy behavior, since we can't prove the file is fresher.
+    /// Whether Nucleic's login should overwrite an existing sandbox `.credentials.json`. A sandbox
+    /// can hold the newest rotated refresh-token lineage after a crash, so a strictly newer valid
+    /// file is preserved; missing or invalid files are repaired from the owned value.
     public static func shouldExport(keychain: String, toExistingFile existing: String?) -> Bool {
         guard let existing, isValidLogin(existing), let fileExp = expiresAt(existing) else { return true }
         guard let keyExp = expiresAt(keychain) else { return true }
@@ -118,7 +91,7 @@ public enum ClaudeLoginKeychain {
 
     /// Whether `json` is a usable OAuth login: a `claudeAiOauth` object carrying a non-empty
     /// `accessToken` and `refreshToken`. Guards write-back from ever pushing a truncated or
-    /// half-written credential file back into the Keychain.
+    /// half-written credential file back into Nucleic's store.
     public static func isValidLogin(_ json: String) -> Bool {
         guard let oauth = oauthObject(json),
             let access = oauth["accessToken"] as? String, !access.isEmpty,
@@ -138,35 +111,34 @@ public enum ClaudeLoginKeychain {
     // MARK: - Keychain I/O
 
     #if canImport(Security)
-    /// The raw `Claude Code-credentials` value (the OAuth JSON), or nil when there's no such item
-    /// (logged out / API-key auth) or the read is denied.
+    /// Nucleic's private OAuth JSON. On the first read only, an already-authorized Claude Code item
+    /// is adopted without UI; an item that would require a panel is ignored.
     static func read() -> String? {
         guard !disabled else { return nil }
-        let query: [String: Any] = [
+        if let data = KeychainOwnedAccess.copyData(ownedIdentity) {
+            return String(data: data, encoding: .utf8)
+        }
+        let legacyIdentity: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecAttrService as String: legacyService,
         ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-            let data = item as? Data
+        guard let data = KeychainOwnedAccess.copyLegacyDataWithoutUI(legacyIdentity),
+              let json = String(data: data, encoding: .utf8), isValidLogin(json)
         else { return nil }
-        return String(data: data, encoding: .utf8)
+        var owned = ownedIdentity
+        owned[kSecValueData as String] = data
+        guard KeychainOwnedAccess.set(owned, label: "Nucleic Claude login") == errSecSuccess
+        else { return nil }
+        return json
     }
 
-    /// Update the existing item's value in place with `SecItemUpdate` (never delete-and-add), so the
-    /// item's ACL/trust set is preserved and Claude keeps reading it. Returns false — a no-op — when
-    /// the item doesn't exist (`errSecItemNotFound`): we update the user's login, never fabricate one.
+    /// Writes only Nucleic's item. Claude Code's external Keychain item is never modified.
     @discardableResult
     static func write(_ json: String) -> Bool {
-        guard !disabled, let data = json.data(using: .utf8) else { return false }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-        ]
-        let attributes: [String: Any] = [kSecValueData as String: data]
-        return SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecSuccess
+        guard !disabled, isValidLogin(json), let data = json.data(using: .utf8) else { return false }
+        var owned = ownedIdentity
+        owned[kSecValueData as String] = data
+        return KeychainOwnedAccess.set(owned, label: "Nucleic Claude login") == errSecSuccess
     }
     #else
     // Linux (runner): the shared source of truth is Claude's OWN credentials file —

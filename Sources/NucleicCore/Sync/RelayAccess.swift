@@ -189,7 +189,7 @@ public actor RelayAccess {
 }
 
 /// The room credential (`hostId` + secret) minted by PoP enrollment, presented as
-/// `Bearer <hostId>.<secret>` to `/v1/relay/token`. Persisted in the login Keychain,
+/// `Bearer <hostId>.<secret>` to `/v1/relay/token`. Persisted in Nucleic’s secret store,
 /// separate from the push credential (`RelayCredentialStore`) — the two enrollments have
 /// different scopes and lifecycles.
 struct RelayRoomCredential: Sendable {
