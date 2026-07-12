@@ -6605,9 +6605,14 @@ public final class AppStore: ConflictArbiter {
         // invalidates every view that read the property — and most events change the
         // transcript without changing the session record or the approval queue.
         if openSession != snapshot.session { openSession = snapshot.session }
-        applyOpenTranscript(history, for: sessionID)
+        let toolStructureMaybeChanged = applyOpenTranscript(history, for: sessionID)
         if openApprovals != snapshot.pendingApprovals { openApprovals = snapshot.pendingApprovals }
-        regenerateToolGroupSummaries()  // summarize any newly-settled tool-call groups
+        // Only re-run the O(transcript) tool-summary pass when the events just applied could actually
+        // have changed a tool group (a tool started/finished, a note/file/approval landed, …). A refresh
+        // that added only prose/thinking deltas — most of a streaming turn — leaves the groups untouched,
+        // so skipping the scan there removes an O(n) main-actor pass from the ~12/sec streaming refresh.
+        // Force it on turn end as a backstop so a group settling exactly at run end is never missed.
+        if toolStructureMaybeChanged || turnEnded { regenerateToolGroupSummaries() }
         if turnEnded { regenerateSummary() }
     }
 
@@ -7324,10 +7329,34 @@ public final class AppStore: ConflictArbiter {
     /// Single guarded writer for `openTranscript`: only applies if it's still the
     /// open session and the snapshot is at least as complete as what's shown, so a
     /// late-arriving stale read can never shorten the transcript.
-    private func applyOpenTranscript(_ events: [AgentEvent], for sessionID: SessionID) {
-        guard sessionID == openSessionID, events.count >= openTranscript.count else { return }
+    /// Reassign the open transcript. Returns whether the newly-appended events could have changed the
+    /// **summarizable tool-group structure** — so a caller can skip the O(transcript) tool-summary pass
+    /// when a refresh added only pure prose/thinking/usage deltas (the bulk of a streaming turn). The
+    /// scan is over just the appended suffix (O(delta), tiny during streaming); any tool-group change is
+    /// necessarily caused by a tool/note/file/approval/error/run event, which is in that suffix.
+    @discardableResult
+    private func applyOpenTranscript(_ events: [AgentEvent], for sessionID: SessionID) -> Bool {
+        guard sessionID == openSessionID, events.count >= openTranscript.count else { return false }
+        let newSuffix = events[openTranscript.count...]
+        let toolStructureMaybeChanged = newSuffix.contains { Self.affectsToolGroups($0) }
         openTranscript = events
         openTranscriptVersion &+= 1
+        return toolStructureMaybeChanged
+    }
+
+    /// Whether an event can alter the summarizable tool-group structure. `false` for the pure display
+    /// deltas — prose, thinking, user text, usage tallies, and session/turn markers — that make up most
+    /// of a streaming turn and never create, complete, or re-sign a tool group. Everything else (tool
+    /// lifecycle, input deltas, results, file changes, approvals, notes, errors, run end) is treated as
+    /// possibly-affecting, so the tool-summary pass still runs whenever it genuinely might matter.
+    private static func affectsToolGroups(_ event: AgentEvent) -> Bool {
+        switch event.kind {
+        case .assistantText, .thinking, .userText, .usage, .rateLimit, .codexUsage,
+             .sessionStarted, .turnCompleted, .raw:
+            return false
+        default:
+            return true
+        }
     }
 
     /// Reconcile a session's "completed but not yet opened" flag so the sidebar shows an
