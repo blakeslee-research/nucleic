@@ -4,7 +4,9 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Features — Nucleic</title>
-<meta name="description" content="What Nucleic does: parallel isolation, multi-agent support, real approvals, Autoship, Orchestra, Nucleic Control, nvrsion, Carbon, and on-demand virtualization." />
+<meta name="description" content="What Nucleic does: parallel isolation, multi-agent support, real approvals, Nucleic Control, Autoship, Orchestra, nvrsion, Carbon, and on-demand virtualization." />
+<meta property="og:title" content="Features — Nucleic" />
+<meta property="og:description" content="Everything Nucleic does — the isolation, automation, and infrastructure behind a fleet of coding agents." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -22,9 +24,10 @@
     --ink:#181520;--ink-soft:#5b5560;--ink-faint:#8b8590;
     --paper:#faf7f3;--panel:#fffdfb;--panel-2:#f3ede6;--line:#e6ded4;--line-2:#efe9e1;
     --blue:#5e9bd8;--pink:#db5f97;--magenta:#c264ad;--rust:#c47e69;--green:#5fa775;--amber:#d7a23f;
+    --accent:#c264ad;
     --sans:"Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
     --mono:"JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
-    --maxw:1080px;--prose:760px;
+    --maxw:1120px;
   }
   *{box-sizing:border-box}
   html{scroll-behavior:smooth}
@@ -37,243 +40,241 @@
   a{color:inherit}
   .wrap{max-width:var(--maxw);margin:0 auto;padding:0 24px}
   .mono{font-family:var(--mono)}
-  .kicker{font-family:var(--mono);font-size:11.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--ink-faint)}
-
-  /* ---------- top bar ---------- */
-  header{position:sticky;top:0;z-index:20;backdrop-filter:saturate(1.1) blur(8px);background:color-mix(in srgb, var(--paper) 82%, transparent);border-bottom:1px solid var(--line-2)}
-  .bar{display:flex;align-items:center;justify-content:space-between;height:62px}
-  .brand{display:flex;align-items:center;gap:11px;font-weight:600;letter-spacing:-.01em;font-size:17px;text-decoration:none;color:var(--ink)}
-  .brand .mk{width:26px;height:26px;display:block}
-  .nav{display:flex;align-items:center;gap:22px;font-size:14px;color:var(--ink-soft)}
+  .kicker{font-family:var(--mono);font-size:11.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent)}
+  header{position:sticky;top:0;z-index:30;backdrop-filter:saturate(1.1) blur(10px);background:color-mix(in srgb, var(--paper) 80%, transparent);border-bottom:1px solid var(--line-2)}
+  .bar{display:flex;align-items:center;justify-content:space-between;height:58px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:600;letter-spacing:-.01em;font-size:16px;text-decoration:none;color:var(--ink)}
+  .brand .mk{width:24px;height:24px;display:block}
+  .brand .fname{color:var(--ink-faint);font-weight:500}
+  .brand .fname::before{content:"";display:inline-block;width:1px;height:15px;background:var(--line);margin:0 12px -2px}
+  .nav{display:flex;align-items:center;gap:20px;font-size:14px;color:var(--ink-soft)}
   .nav a{text-decoration:none}
   .nav .lk:hover{color:var(--ink)}
-  .btn{font-family:var(--sans);font-size:14px;font-weight:500;text-decoration:none;cursor:pointer;border:0;padding:9px 16px;border-radius:10px;color:#fff;background:var(--ink);transition:transform .12s ease, opacity .12s ease;white-space:nowrap;-webkit-tap-highlight-color:transparent}
+  .btn{font-family:var(--sans);font-size:14px;font-weight:500;text-decoration:none;cursor:pointer;border:0;padding:8px 15px;border-radius:10px;color:#fff;background:var(--ink);transition:transform .12s ease, opacity .12s ease;white-space:nowrap;-webkit-tap-highlight-color:transparent}
   .btn:link,.btn:visited,.btn:hover,.btn:focus,.btn:active{color:#fff}
   .btn:hover{opacity:.9;transform:translateY(-1px)}
-  @media (max-width:600px){ .nav .lk{display:none} }
-
-  /* ---------- doc header ---------- */
-  .crumbs{max-width:var(--prose);margin:0 auto;padding:26px 0 0;font-family:var(--mono);font-size:12px;color:var(--ink-faint);letter-spacing:.02em}
-  .crumbs a{text-decoration:none;color:var(--ink-soft)}
-  .crumbs a:hover{color:var(--ink)}
-  .crumbs .sep{color:var(--line);margin:0 8px}
-  .doc-hero{padding:16px 0 22px}
-  .doc-hero .wrap{max-width:var(--prose)}
-  .doc-hero h1{font-size:clamp(30px,4.6vw,44px);line-height:1.05;letter-spacing:-.03em;font-weight:600;margin:12px 0 0}
-  .doc-hero h1 .em{background:linear-gradient(100deg,var(--rust),var(--pink) 45%,var(--magenta) 70%,var(--blue));-webkit-background-clip:text;background-clip:text;color:transparent}
-  .doc-hero .lede{max-width:var(--prose);margin:16px 0 0;font-size:17px;color:var(--ink-soft);line-height:1.62}
-  .doc-hero .beta{display:inline-block;font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--magenta);border:1px solid color-mix(in srgb,var(--magenta) 35%,transparent);border-radius:999px;padding:3px 9px;margin-left:10px;vertical-align:middle}
-
-  /* ---------- on this page ---------- */
-  .toc{max-width:var(--prose);margin:22px auto 0;border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:16px 20px}
-  .toc h2{margin:0 0 10px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-faint);font-weight:600;font-family:var(--mono)}
-  .toc ol{margin:0;padding-left:0;list-style:none;counter-reset:toc;display:grid;gap:7px}
-  .toc li{counter-increment:toc;position:relative;padding-left:28px;font-size:14.5px}
-  .toc li::before{content:counter(toc,decimal-leading-zero);position:absolute;left:0;top:1px;font-family:var(--mono);font-size:11px;color:var(--ink-faint)}
-  .toc a{text-decoration:none;color:var(--ink-soft)}
-  .toc a:hover{color:var(--ink)}
-
-  /* ---------- prose ---------- */
-  main{padding:10px 0 30px}
-  .prose{max-width:var(--prose);margin:0 auto}
-  .prose section{padding:28px 0;border-top:1px solid var(--line-2)}
-  .prose h2{font-size:22px;font-weight:600;letter-spacing:-.02em;margin:0 0 6px;scroll-margin-top:80px}
-  .prose h2 .n{font-family:var(--mono);font-size:13px;color:var(--ink-faint);margin-right:10px;font-weight:500}
-  .prose h3{font-size:16px;font-weight:600;letter-spacing:-.01em;margin:22px 0 6px;color:var(--ink)}
-  .prose p{margin:12px 0;color:var(--ink-soft);font-size:15.5px;line-height:1.65}
-  .prose ul{margin:12px 0;padding-left:22px;color:var(--ink-soft);font-size:15.5px;line-height:1.65}
-  .prose li{margin:7px 0}
-  .prose strong{color:var(--ink);font-weight:600}
-  .prose a{color:var(--ink);text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}
-  .prose a:hover{text-decoration-color:var(--magenta)}
-  .prose code{font-family:var(--mono);font-size:.86em;background:var(--panel-2);border:1px solid var(--line-2);border-radius:5px;padding:1px 6px}
-  .prose .lede{font-size:17px;color:var(--ink);line-height:1.6}
+  .btn.ghost,.btn.ghost:link,.btn.ghost:visited{background:transparent;color:var(--ink);border:1px solid var(--line)}
+  @media (max-width:640px){ .nav .lk{display:none} .brand .fname{display:none} }
+  .mhero{min-height:clamp(560px,92vh,960px);display:flex;flex-direction:column;justify-content:center;text-align:center;padding:64px 0 40px;position:relative}
+  .mhero .eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.18em;text-transform:uppercase;color:var(--accent)}
+  .mhero h1{font-size:clamp(40px,7.4vw,78px);line-height:1.02;letter-spacing:-.035em;font-weight:600;margin:18px auto 0;max-width:16ch}
+  .mhero h1 .em{background:linear-gradient(100deg,var(--rust),var(--pink) 45%,var(--magenta) 70%,var(--blue));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .mhero .sub{margin:22px auto 0;font-size:clamp(17px,2.1vw,21px);color:var(--ink-soft);max-width:52ch;line-height:1.5}
+  .mhero .beta-tag{display:inline-block;font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--magenta);border:1px solid color-mix(in srgb,var(--magenta) 35%,transparent);border-radius:999px;padding:4px 11px;margin:0 0 4px;vertical-align:middle}
+  .hero-fig{margin:clamp(36px,6vh,64px) auto 0;width:100%;max-width:760px}
+  .scrollcue{margin:34px auto 0;color:var(--ink-faint);display:flex;flex-direction:column;align-items:center;gap:6px;font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase}
+  .scrollcue svg{width:18px;height:18px;animation:bob 1.8s ease-in-out infinite}
+  @keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(4px)}}
+  @media (prefers-reduced-motion:reduce){.scrollcue svg{animation:none}}
+  .beat{padding:clamp(72px,13vh,150px) 0;border-top:1px solid var(--line-2)}
+  .beat.tint{background:color-mix(in srgb,var(--panel) 55%, transparent)}
+  .beat .eyebrow{font-family:var(--mono);font-size:11.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent);margin:0 0 14px}
+  .bh{font-size:clamp(28px,4.7vw,48px);line-height:1.06;letter-spacing:-.03em;font-weight:600;margin:0}
+  .bh .em{background:linear-gradient(100deg,var(--rust),var(--pink) 45%,var(--magenta) 70%,var(--blue));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .bl{font-size:clamp(16.5px,1.9vw,19.5px);line-height:1.6;color:var(--ink-soft);margin:20px 0 0;max-width:46ch}
+  .bl strong{color:var(--ink);font-weight:600}
+  .bl code{font-family:var(--mono);font-size:.86em;background:var(--panel-2);border:1px solid var(--line-2);border-radius:5px;padding:1px 6px}
+  .bl a{color:var(--ink);text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}
+  .bl a:hover{text-decoration-color:var(--accent)}
   .ui{font-weight:600;color:var(--ink)}
-
-  /* payoff list — a compact "why it's useful" row set */
-  .payoffs{list-style:none;padding:0;margin:16px 0;display:grid;gap:10px}
-  .payoffs li{position:relative;padding:0 0 0 26px;margin:0;color:var(--ink-soft);font-size:15.5px;line-height:1.6}
-  .payoffs li::before{content:"";position:absolute;left:2px;top:9px;width:8px;height:8px;border-radius:50%;background:var(--magenta);opacity:.85}
-
-  /* callouts */
-  .callout{border-left:3px solid var(--line);border-radius:0 10px 10px 0;padding:14px 16px;margin:18px 0;font-size:14.5px;color:var(--ink-soft);line-height:1.6}
-  .callout strong{color:var(--ink)}
-  .callout code{font-family:var(--mono);font-size:.86em;background:var(--panel-2);border:1px solid var(--line-2);border-radius:5px;padding:1px 6px}
-  .callout.note{border-color:color-mix(in srgb,var(--blue) 60%,var(--line));background:color-mix(in srgb,var(--blue) 6%,var(--panel))}
-  .callout.tip{border-color:color-mix(in srgb,var(--green) 60%,var(--line));background:color-mix(in srgb,var(--green) 6%,var(--panel))}
-  .callout.warn{border-color:color-mix(in srgb,var(--amber) 70%,var(--line));background:color-mix(in srgb,var(--amber) 8%,var(--panel))}
-  .callout .lbl{display:block;font-size:11px;letter-spacing:.1em;text-transform:uppercase;font-family:var(--mono);margin-bottom:4px}
-  .callout.note .lbl{color:var(--blue)}
-  .callout.tip .lbl{color:var(--green)}
-  .callout.warn .lbl{color:color-mix(in srgb,var(--amber) 80%,var(--ink))}
-
-  /* next / related */
-  .related{max-width:var(--prose);margin:0 auto;padding:26px 0 0;border-top:1px solid var(--line-2)}
-  .related h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-faint);font-weight:600;font-family:var(--mono);margin:0 0 12px}
-  .related a{display:flex;align-items:center;gap:9px;text-decoration:none;color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:13px 16px;margin:8px 0;font-weight:500;font-size:15px;transition:border-color .14s ease}
-  .related a:hover{border-color:color-mix(in srgb,var(--magenta) 45%,var(--line))}
-  .related a .arw{margin-left:auto;color:var(--ink-faint)}
-
-  footer{border-top:1px solid var(--line-2);padding:30px 0 50px;margin-top:24px}
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:clamp(32px,5vw,72px);align-items:center}
+  .split>*{min-width:0}
+  .split.rev .txt{order:2}
+  @media (max-width:820px){ .split{grid-template-columns:1fr;gap:36px} .split.rev .txt{order:0} }
+  .beat.center .wrap{max-width:900px;text-align:center}
+  .beat.center .bl{margin-left:auto;margin-right:auto;max-width:40ch}
+  .beat.center .fig{margin-top:clamp(34px,5vh,60px)}
+  .fig{border:1px solid var(--line);border-radius:20px;background:radial-gradient(120% 130% at 100% 0%, color-mix(in srgb,var(--accent) 7%,transparent), transparent 48%),var(--panel);padding:clamp(20px,3vw,34px);box-shadow:0 30px 70px -46px rgba(40,30,50,.42)}
+  .fig svg{display:block;width:100%;height:auto}
+  .fcap{margin:14px 2px 0;font-family:var(--mono);font-size:11px;letter-spacing:.02em;color:var(--ink-faint);text-align:center}
+  .payoffs{padding:clamp(72px,12vh,140px) 0;border-top:1px solid var(--line-2)}
+  .payoffs .head{text-align:center;max-width:40ch;margin:0 auto clamp(34px,5vh,56px)}
+  .pgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+  @media (max-width:900px){.pgrid{grid-template-columns:repeat(2,1fr)}}
+  @media (max-width:520px){.pgrid{grid-template-columns:1fr}}
+  .ptile{border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:22px 20px}
+  .ptile .ic{width:26px;height:26px;color:var(--accent);margin-bottom:14px}
+  .ptile .ic svg{width:26px;height:26px;display:block}
+  .ptile h3{font-size:16px;font-weight:600;letter-spacing:-.01em;margin:0 0 6px}
+  .ptile p{margin:0;color:var(--ink-soft);font-size:14px;line-height:1.55}
+  .more{padding:clamp(56px,9vh,100px) 0;border-top:1px solid var(--line-2)}
+  .more .head{font-family:var(--mono);font-size:11.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-faint);margin:0 0 18px}
+  .morerow{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.morerow{grid-template-columns:1fr}}
+  .morecard{display:flex;align-items:center;gap:12px;text-decoration:none;color:var(--ink);border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:18px 20px;font-weight:600;font-size:16px;letter-spacing:-.01em;transition:border-color .14s ease,transform .14s ease}
+  .morecard:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));transform:translateY(-1px)}
+  .morecard .arw{margin-left:auto;color:var(--ink-faint)}
+  .morecard:hover .arw{color:var(--accent)}
+  .cta{padding:clamp(72px,12vh,140px) 0}
+  .cta .panel{border:1px solid var(--line);border-radius:22px;background:radial-gradient(120% 140% at 0% 0%, color-mix(in srgb,var(--blue) 9%,transparent), transparent 42%),radial-gradient(120% 140% at 100% 100%, color-mix(in srgb,var(--pink) 9%,transparent), transparent 42%),var(--panel);padding:clamp(40px,6vw,64px) 40px;text-align:center}
+  .cta .eyebrow{font-family:var(--mono);font-size:11.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent)}
+  .cta h2{font-size:clamp(26px,4vw,42px);font-weight:600;letter-spacing:-.03em;margin:12px 0 0}
+  .cta p{color:var(--ink-soft);margin:14px auto 0;max-width:42ch;font-size:16px}
+  .cta-row{display:flex;align-items:center;justify-content:center;gap:14px;margin-top:28px;flex-wrap:wrap}
+  .cta .note{font-family:var(--mono);font-size:12px;color:var(--ink-faint);margin-top:18px}
+  footer{border-top:1px solid var(--line-2);padding:30px 0 50px}
   .foot{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;color:var(--ink-faint);font-size:13px}
   .foot .mono{font-size:12px}
   .foot-links{display:flex;gap:18px;flex-wrap:wrap}
   .foot-links a{text-decoration:none;color:var(--ink-soft)}
   .foot-links a:hover{color:var(--ink)}
   .dotsep{color:var(--line)}
+  .rise{opacity:0;transform:translateY(22px);transition:opacity .7s cubic-bezier(.2,.7,.2,1),transform .7s cubic-bezier(.2,.7,.2,1)}
+  .rise.in{opacity:1;transform:none}
+  @media (prefers-reduced-motion:reduce){.rise{opacity:1;transform:none;transition:none}}
 
-  /* ---------- feature hub ---------- */
-  .doc-hero2{padding:60px 0 26px}
-  .doc-hero2 .wrap{max-width:var(--prose)}
-  .doc-hero2 h1{font-size:clamp(32px,5vw,48px);line-height:1.04;letter-spacing:-.03em;font-weight:600;margin:14px 0 0}
-  .doc-hero2 h1 .em{background:linear-gradient(100deg,var(--rust),var(--pink) 45%,var(--magenta) 70%,var(--blue));-webkit-background-clip:text;background-clip:text;color:transparent}
-  .doc-hero2 .lede{max-width:var(--prose);margin:16px 0 0;font-size:17px;color:var(--ink-soft);line-height:1.6}
-  .hub{max-width:var(--prose);margin:0 auto}
-  .sup-group{padding:26px 0;border-top:1px solid var(--line-2)}
-  .sup-group:first-child{border-top:0}
-  .sup-group h2{font-size:21px;font-weight:600;letter-spacing:-.02em;margin:0}
-  .sup-group .g-sub{color:var(--ink-soft);font-size:15px;margin:6px 0 16px;line-height:1.6}
-  .art-grid{display:grid;gap:12px}
-  @media (min-width:640px){.art-grid.two{grid-template-columns:1fr 1fr}}
-  .art-card{display:block;text-decoration:none;color:inherit;border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:16px 18px;transition:border-color .14s ease, transform .14s ease, box-shadow .14s ease}
-  .art-card:hover{border-color:color-mix(in srgb,var(--magenta) 45%,var(--line));transform:translateY(-1px);box-shadow:0 6px 22px -14px rgba(24,21,32,.28)}
-  .art-card .t{display:flex;align-items:center;gap:9px;font-size:16px;font-weight:600;letter-spacing:-.01em}
-  .art-card .t .arw{margin-left:auto;color:var(--ink-faint);transition:transform .14s ease, color .14s ease}
-  .art-card:hover .t .arw{transform:translateX(3px);color:var(--magenta)}
-  .art-card p{margin:7px 0 0;color:var(--ink-soft);font-size:14px;line-height:1.55}
-  .art-card .badge{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--magenta);border:1px solid color-mix(in srgb,var(--magenta) 40%,var(--line));border-radius:6px;padding:1px 6px}
-  .help-cta{max-width:var(--prose);margin:18px auto 0;border:1px solid var(--line);border-radius:16px;background:radial-gradient(120% 140% at 0% 0%, color-mix(in srgb,var(--blue) 8%,transparent), transparent 44%),radial-gradient(120% 140% at 100% 100%, color-mix(in srgb,var(--pink) 8%,transparent), transparent 44%),var(--panel);padding:20px 24px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-  .help-cta div{flex:1 1 260px}
-  .help-cta h2{margin:0 0 4px;font-size:16px;font-weight:600;letter-spacing:-.01em}
-  .help-cta p{margin:0;color:var(--ink-soft);font-size:14px;line-height:1.55}
-  .help-cta a{color:var(--ink);font-weight:500}
-</style>
+
+  .hubgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  @media (max-width:900px){.hubgrid{grid-template-columns:repeat(2,1fr)}}
+  @media (max-width:600px){.hubgrid{grid-template-columns:1fr}}
+  .fcard{position:relative;display:block;text-decoration:none;color:inherit;border:1px solid var(--line);border-radius:18px;background:radial-gradient(120% 130% at 100% 0%, color-mix(in srgb,var(--ac) 8%,transparent), transparent 50%),var(--panel);padding:24px 22px 26px;overflow:hidden;transition:border-color .16s ease,transform .16s ease,box-shadow .16s ease}
+  .fcard:hover{border-color:color-mix(in srgb,var(--ac) 50%,var(--line));transform:translateY(-3px);box-shadow:0 22px 50px -30px rgba(40,30,50,.4)}
+  .fcard .ic{width:30px;height:30px;color:var(--ac);margin-bottom:16px}
+  .fcard .ic svg{width:30px;height:30px;display:block}
+  .fcard h3{font-size:19px;font-weight:600;letter-spacing:-.015em;margin:0 0 8px;display:flex;align-items:center;gap:9px}
+  .fcard .badge{font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--magenta);border:1px solid color-mix(in srgb,var(--magenta) 40%,var(--line));border-radius:6px;padding:1px 6px}
+  .fcard p{margin:0;color:var(--ink-soft);font-size:14.5px;line-height:1.55}
+  .fcard .go{margin-top:14px;font-size:13.5px;font-weight:600;color:var(--ac);display:inline-flex;align-items:center;gap:6px}
+  .grp{padding:clamp(48px,7vh,86px) 0;border-top:1px solid var(--line-2)}
+  .grp .ghead{max-width:44ch;margin:0 0 26px}
+  .grp h2{font-size:clamp(22px,3vw,30px);font-weight:600;letter-spacing:-.02em;margin:0}
+  .grp .gsub{color:var(--ink-soft);font-size:16px;margin:10px 0 0;line-height:1.55}</style>
 </head>
-<body>
+<body style="--accent:#c264ad">
 
-<!-- ===== top bar ===== -->
 <header>
   <div class="wrap bar">
-    <a class="brand" href="/">
-      <svg class="mk" viewBox="0 0 100 100" aria-hidden="true">
-        <g fill="none" stroke-width="7">
-          <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/>
-          <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/>
-          <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/>
-        </g>
-      </svg>
-      Nucleic
-    </a>
+    <a class="brand" href="/"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span></a>
     <nav class="nav">
-      <a class="lk" href="/">Home</a>
+      <a class="lk" href="/features.html">Features</a>
       <a class="lk" href="/support.html">Support</a>
       <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download</a>
     </nav>
   </div>
 </header>
 
-<!-- ===== title ===== -->
-<section class="doc-hero2">
+<section class="mhero" style="min-height:auto;padding:clamp(72px,12vh,140px) 0 20px">
   <div class="wrap">
-    <div class="kicker">Features</div>
-    <h1>Everything Nucleic <span class="em">does</span>.</h1>
-    <p class="lede">Nucleic runs a fleet of coding agents in parallel and keeps you in command. Here's what that's made of — the isolation that lets agents run side by side, the automation that ships their work, and the infrastructure that gives each one a machine of its own. Pick a feature to go deeper.</p>
+    <div class="rise">
+      <div class="eyebrow">Features</div>
+      <h1>Everything Nucleic <span class="em">does</span>.</h1>
+      <p class="sub">Nucleic runs a fleet of coding agents in parallel and keeps you in command. Here’s what that’s made of — the isolation that lets agents run side by side, the automation that ships their work, and the infrastructure that gives each one a machine of its own.</p>
+    </div>
   </div>
 </section>
 
 <main>
-<div class="wrap hub">
-
-  <div class="sup-group">
-    <div class="g-head"><h2>The core</h2></div>
-    <p class="g-sub">The three hard parts of running a fleet — isolation, choice of agent, and trust — solved by design.</p>
-    <div class="art-grid two">
-      <a class="art-card" href="/features/parallel-isolation.html">
-        <div class="t">Parallel isolation<span class="arw" aria-hidden="true">&rarr;</span></div>
-        <p>Every session works in its own private copy of your code, on its own branch. Run as many agents as you want at once — with zero collisions.</p>
+  <section class="grp">
+    <div class="wrap">
+      <div class="ghead rise"><h2>The core</h2><p class="gsub">The three hard parts of running a fleet — isolation, choice of agent, and trust — solved by design.</p></div>
+      <div class="hubgrid">
+      <a class="fcard rise" href="/features/parallel-isolation.html" style="--ac:#5e9bd8">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg></div>
+        <h3>Parallel isolation</h3>
+        <p>Every session in its own private copy of your code. Run as many agents as you want — zero collisions.</p>
+        <span class="go">Learn more <span aria-hidden="true">&rarr;</span></span>
       </a>
-      <a class="art-card" href="/features/agents.html">
-        <div class="t">Multi-agent support<span class="arw" aria-hidden="true">&rarr;</span></div>
-        <p>Claude Code, Codex, and Grok behind one flow — plus any agent that speaks the open Agent Client Protocol. Pick the right one per task.</p>
+      <a class="fcard rise" href="/features/agents.html" style="--ac:#c47e69">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="6" width="6" height="12" rx="1.4"/><rect x="9" y="6" width="6" height="12" rx="1.4"/><rect x="15.5" y="6" width="6" height="12" rx="1.4"/></svg></div>
+        <h3>Multi-agent support</h3>
+        <p>Claude Code, Codex, and Grok behind one flow — plus any agent that speaks ACP.</p>
+        <span class="go">Learn more <span aria-hidden="true">&rarr;</span></span>
       </a>
-      <a class="art-card" href="/features/approvals.html">
-        <div class="t">Interactive approvals<span class="arw" aria-hidden="true">&rarr;</span></div>
-        <p>Every risky command or edit pauses for a real, risk-classified decision — allow, deny, or edit-and-allow — from your Mac or your phone.</p>
+      <a class="fcard rise" href="/features/approvals.html" style="--ac:#d7a23f">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg></div>
+        <h3>Interactive approvals</h3>
+        <p>Every risky move pauses for a real, risk-classified decision — from your Mac or your phone.</p>
+        <span class="go">Learn more <span aria-hidden="true">&rarr;</span></span>
       </a>
+      </div>
     </div>
-  </div>
+  </section>
 
-  <div class="sup-group">
-    <div class="g-head"><h2>Automation</h2></div>
-    <p class="g-sub">On Nucleic Control projects, Nucleic can safely take work off your hands — merging, fanning out, and collaborating without you refereeing.</p>
-    <div class="art-grid two">
-      <a class="art-card" href="/features/nucleic-control.html">
-        <div class="t">Nucleic Control<span class="arw" aria-hidden="true">&rarr;</span></div>
-        <p>Let Nucleic clone and manage a project end to end — sandboxed and observed. The foundation for everything below.</p>
+  <section class="grp">
+    <div class="wrap">
+      <div class="ghead rise"><h2>Automation</h2><p class="gsub">On Nucleic Control projects, Nucleic safely takes work off your hands — merging, fanning out, collaborating.</p></div>
+      <div class="hubgrid">
+      <a class="fcard rise" href="/features/nucleic-control.html" style="--ac:#5e9bd8">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg></div>
+        <h3>Nucleic Control</h3>
+        <p>Let Nucleic clone and manage a project end to end — sandboxed and observed. The foundation.</p>
+        <span class="go">Learn more <span aria-hidden="true">&rarr;</span></span>
       </a>
-      <a class="art-card" href="/features/autoship.html">
-        <div class="t">Autoship<span class="arw" aria-hidden="true">&rarr;</span></div>
-        <p>Finished agents merge their own work — queued per branch, conflict-aware, and never mid-task. No babysitting the merge.</p>
+      <a class="fcard rise" href="/features/autoship.html" style="--ac:#5fa775">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg></div>
+        <h3>Autoship</h3>
+        <p>Finished agents merge their own work — queued, conflict-aware, never mid-task.</p>
+        <span class="go">Learn more <span aria-hidden="true">&rarr;</span></span>
       </a>
-      <a class="art-card" href="/features/orchestra.html">
-        <div class="t">Orchestra<span class="arw" aria-hidden="true">&rarr;</span></div>
-        <p>One request fans out into a coordinated fleet — a frontier model conducting leaner workers in parallel.</p>
+      <a class="fcard rise" href="/features/orchestra.html" style="--ac:#d7a23f">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c.6 5.4 2.2 7 7.6 7.6-5.4.6-7 2.2-7.6 7.6-.6-5.4-2.2-7-7.6-7.6C9.8 9 11.4 7.4 12 2z"/></svg></div>
+        <h3>Orchestra</h3>
+        <p>One request fans out into a coordinated fleet — a frontier model conducting leaner workers.</p>
+        <span class="go">Learn more <span aria-hidden="true">&rarr;</span></span>
       </a>
-      <a class="art-card" href="/features/nvrsion.html">
-        <div class="t">nvrsion<span class="badge">Beta</span><span class="arw" aria-hidden="true">&rarr;</span></div>
-        <p>Many agents collaborate on one shared trunk in real time, each edit landing instantly — no branch juggling.</p>
+      <a class="fcard rise" href="/features/nvrsion.html" style="--ac:#c264ad">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12c0-2 1.5-3.4 3.5-3.4S12 10 12 12s1.5 3.4 3.5 3.4S19 14 19 12s-1.5-3.4-3.5-3.4S12 10 12 12s-1.5 3.4-3.5 3.4S5 14 5 12z"/></svg></div>
+        <h3>nvrsion<span class="badge">Beta</span></h3>
+        <p>Many agents collaborate on one shared trunk in real time — no branch juggling.</p>
+        <span class="go">Learn more <span aria-hidden="true">&rarr;</span></span>
       </a>
+      </div>
     </div>
-  </div>
+  </section>
 
-  <div class="sup-group">
-    <div class="g-head"><h2>Infrastructure</h2></div>
-    <p class="g-sub">The machines the fleet runs on — summoned on demand, walled off from yours, and reachable wherever your devices are.</p>
-    <div class="art-grid two">
-      <a class="art-card" href="/features/virtualization.html">
-        <div class="t">Virtualization<span class="arw" aria-hidden="true">&rarr;</span></div>
-        <p>The right machine for the job, summoned on demand — a container, a real Linux VM, or a whole Mac. Disposable, isolated, gone when done.</p>
+  <section class="grp">
+    <div class="wrap">
+      <div class="ghead rise"><h2>Infrastructure</h2><p class="gsub">The machines the fleet runs on — summoned on demand, walled off from yours, reachable anywhere.</p></div>
+      <div class="hubgrid">
+      <a class="fcard rise" href="/features/virtualization.html" style="--ac:#5fa775">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg></div>
+        <h3>Virtualization</h3>
+        <p>The right machine for the job on demand — a container, a Linux VM, or a whole Mac. Disposable.</p>
+        <span class="go">Learn more <span aria-hidden="true">&rarr;</span></span>
       </a>
-      <a class="art-card" href="/features/carbon.html">
-        <div class="t">Carbon<span class="arw" aria-hidden="true">&rarr;</span></div>
-        <p>Your Macs, cloud runners, and iPhones become one machine — dispatch agents to the cloud as if it were a Mac in your hands.</p>
+      <a class="fcard rise" href="/features/carbon.html" style="--ac:#5e9bd8">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><circle cx="5" cy="6" r="1.6"/><circle cx="19" cy="6" r="1.6"/><circle cx="5" cy="18" r="1.6"/><circle cx="19" cy="18" r="1.6"/><path d="M6.5 7 10.3 10.5M17.5 7 13.7 10.5M6.5 17 10.3 13.5M17.5 17 13.7 13.5"/></svg></div>
+        <h3>Carbon</h3>
+        <p>Your Macs, cloud runners, and iPhones become one machine — dispatch to the cloud as if it were local.</p>
+        <span class="go">Learn more <span aria-hidden="true">&rarr;</span></span>
       </a>
+      </div>
     </div>
-  </div>
+  </section>
 
-  <div class="sup-group">
-    <div class="g-head"><h2>Anywhere</h2></div>
-    <p class="g-sub">The cockpit isn’t chained to your desk.</p>
-    <div class="art-grid">
-      <a class="art-card" href="/iphone.html">
-        <div class="t">The iPhone companion<span class="arw" aria-hidden="true">&rarr;</span></div>
+  <section class="grp">
+    <div class="wrap">
+      <div class="ghead rise"><h2>Anywhere</h2><p class="gsub">The cockpit isn’t chained to your desk.</p></div>
+      <div class="hubgrid">
+      <a class="fcard rise" href="/iphone.html" style="--ac:#db5f97">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></svg></div>
+        <h3>The iPhone companion</h3>
         <p>Watch sessions, answer approvals, and steer work from wherever you are — end-to-end encrypted.</p>
+        <span class="go">Learn more <span aria-hidden="true">&rarr;</span></span>
       </a>
+      </div>
     </div>
-  </div>
-
-  <div class="help-cta">
-    <div>
-      <h2>Want the how-to, not just the what?</h2>
-      <p>The <a href="/support.html">Help Center</a> covers setup and day-to-day use — turning on Nucleic Control, sandboxing, and handing an agent a whole virtual machine of its own.</p>
-    </div>
-  </div>
-
-</div>
+  </section>
 </main>
+
+<section class="cta">
+  <div class="wrap">
+    <div class="panel rise">
+      <div class="eyebrow">Open beta</div>
+      <h2>Run a fleet. Stay in command.</h2>
+      <p>Nucleic is in open beta. All it asks is macOS&nbsp;27 on Apple&nbsp;Silicon.</p>
+      <div class="cta-row">
+        <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
+        <a class="btn ghost" href="/features.html">All features</a>
+      </div>
+      <div class="note">No account required · private by design · runs offline</div>
+    </div>
+  </div>
+</section>
 
 <footer>
   <div class="wrap foot">
-    <div class="brand" style="font-size:15px">
-      <svg class="mk" viewBox="0 0 100 100" aria-hidden="true">
-        <g fill="none" stroke-width="7">
-          <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/>
-          <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/>
-          <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/>
-        </g>
-      </svg>
-      Nucleic
-    </div>
+    <div class="brand" style="font-size:15px"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span></div>
     <div class="foot-links">
       <a href="/">Home</a>
       <a href="/features.html">Features</a>
@@ -285,5 +286,13 @@
   </div>
 </footer>
 
+<script>
+(function(){
+  var els=[].slice.call(document.querySelectorAll('.rise'));
+  if(!('IntersectionObserver'in window)){els.forEach(function(e){e.classList.add('in')});return}
+  var io=new IntersectionObserver(function(en){en.forEach(function(x){if(x.isIntersecting){x.target.classList.add('in');io.unobserve(x.target)}})},{threshold:.16,rootMargin:'0px 0px -8% 0px'});
+  els.forEach(function(e){io.observe(e)});
+})();
+</script>
 </body>
 </html>
