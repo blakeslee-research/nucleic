@@ -296,14 +296,14 @@ public actor MacVMManager {
     // and, for stop/remove, clears the busy bookkeeping so the explicit action isn't second-guessed.
 
     /// Stop the named VM now (frees its host RAM), keeping the on-disk clone so the next exec reboots
-    /// it. Disarms the idle timer and clears the busy count — the agent explicitly took it down. The
-    /// clone is rebooted later, so the guest is asked to halt itself before its power is cut.
+    /// it. Disarms the idle timer and clears the busy count — the agent explicitly took it down. Power
+    /// is cut immediately (no graceful halt): the guest's runtime state isn't retained, so there's
+    /// nothing worth a grace period.
     public func stop(name: String) async {
         cancelIdleTimer(name)
         suspendWhenIdle.remove(name)
         active[name] = nil
-        await engine.shutdown(
-            name: name, timeout: TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds))
+        await engine.stop(name: name)
     }
 
     /// Suspend the named VM, **freeing its concurrency slot** so another VM can boot in its place: the
@@ -546,11 +546,10 @@ public actor MacVMManager {
     private func stopIfIdle(_ name: String) async {
         idleTimers[name] = nil
         guard (active[name] ?? 0) == 0 else { return }
-        // Keep the clone on disk — idle-restart reuses it — so let the guest halt itself rather than
-        // cutting power out from under the filesystem the next boot will mount. For a Done chat the
-        // guest is suspended by now; `shutdown` thaws it to deliver the request.
-        await engine.shutdown(
-            name: name, timeout: TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds))
+        // Cut power immediately — an idled-out VM's runtime state isn't retained, so there's nothing
+        // worth a graceful halt. The clone stays on disk for idle-restart; for a Done chat's
+        // suspended-to-disk guest, `stop` discards the saved state — exactly this timer's expiry job.
+        await engine.stop(name: name)
     }
 
     private func waitUntilIdle(_ name: String) async {
