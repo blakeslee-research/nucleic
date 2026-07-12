@@ -25,10 +25,12 @@ import Testing
     }
 
     private func candidate(
-        _ hostID: String, _ presence: RunnerPresence, live: Bool = true, acks: Bool = true
+        _ hostID: String, _ presence: RunnerPresence, live: Bool = true, acks: Bool = true,
+        canTransfer: Bool = false
     ) -> MeshDispatchScorer.Candidate {
         MeshDispatchScorer.Candidate(
-            hostID: hostID, presence: presence, live: live, canAcknowledgeDispatch: acks)
+            hostID: hostID, presence: presence, live: live, canAcknowledgeDispatch: acks,
+            canReceiveSessionTransfer: canTransfer)
     }
 
     @Test func ranksByLoadWithMacBiasAndDeterministicTiebreak() {
@@ -94,6 +96,53 @@ import Testing
         #expect(MeshDispatchScorer.rank(
             candidates: [incapable], project: repo, backend: nil,
             cloneURL: "https://github.com/x/demo.git").isEmpty)
+    }
+
+    // MARK: - Between-turn rebalancing (Carbon)
+
+    @Test func rebalanceMovesOnlyPastTheHysteresisMargin() {
+        let current = presence(name: "owner", active: 2)  // load 0.25
+        // One session better (0.125 apart) — inside the margin, stay put.
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: current,
+            candidates: [candidate("slightly-better", presence(name: "s", active: 1), canTransfer: true)],
+            project: repo) == nil)
+        // Two sessions better (0.25 apart) — beats the margin, move.
+        let pick = MeshDispatchScorer.rebalanceTarget(
+            current: current,
+            candidates: [candidate("clearly-better", presence(name: "c", active: 0), canTransfer: true)],
+            project: repo)
+        #expect(pick?.hostID == "clearly-better")
+        // An equally-loaded or busier host never attracts the session.
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: current,
+            candidates: [candidate("equal", presence(name: "e", active: 2), canTransfer: true)],
+            project: repo) == nil)
+    }
+
+    @Test func rebalanceRequiresTransferCapabilityAndAHolder() {
+        let current = presence(name: "owner", active: 4)  // load 0.5 — plenty of headroom below
+        // Idle but can't import sessions ⇒ not a destination.
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: current,
+            candidates: [candidate("no-transfer", presence(name: "n", active: 0), canTransfer: false)],
+            project: repo) == nil)
+        // Idle + transfer-capable but doesn't hold the repo ⇒ never a cloner on rebalance.
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: current,
+            candidates: [candidate(
+                "would-clone", presence(name: "w", active: 0, holdsRepo: false, canCreate: true),
+                canTransfer: true)],
+            project: repo) == nil)
+    }
+
+    @Test func rebalanceHonorsExclusions() {
+        // The Carbon origin device (and the owner itself) is excluded by the caller — even a
+        // far better host never attracts the session when excluded.
+        let current = presence(name: "owner", active: 6)
+        let idle = candidate("origin", presence(name: "o", active: 0), canTransfer: true)
+        #expect(MeshDispatchScorer.rebalanceTarget(
+            current: current, candidates: [idle], project: repo, excluding: ["origin"]) == nil)
     }
 
     @Test func backendFilterAppliesOnlyWhenReported() {

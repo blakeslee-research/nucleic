@@ -26,6 +26,9 @@ import NucleicProtocol
         /// Drop `transferCommit` *before* the destination processes it — modelling the DESTINATION
         /// crashing right as commit arrives, so it stays stranded at `.ready` (staged, not activated).
         var swallowCommit = false
+        /// How many transcript chunks the source actually streamed — 0 when the destination
+        /// adopted its mesh mirror (`alreadyHaveItems`) and the coordinator skipped the item.
+        private(set) var transcriptChunkSends = 0
         private var sendCount = 0
 
         init(importer: SessionTransferImporter, sourceDeviceID: String) {
@@ -36,6 +39,9 @@ import NucleicProtocol
 
         func send(_ msg: ClientMsg) async {
             sendCount += 1
+            if case .transferChunk(let chunk) = msg, chunk.kind == .transcript {
+                transcriptChunkSends += 1
+            }
             if swallowCommit, case .transferCommit = msg {
                 // The destination never processes the commit (it crashed) — stranded at `.ready`.
                 continuation.yield(.disconnected("peer offline"))
@@ -87,6 +93,8 @@ import NucleicProtocol
         let transcriptsDir: URL
         let nativeRoot: URL?
         let onActivate: @Sendable (Session) async -> Void
+        /// When set, the destination "holds a current mesh mirror" of any offered transcript.
+        var mirrorURL: URL? = nil
 
         func resolveProject(_ descriptor: ProjectDescriptor) async -> Project? { project }
         func nativeTranscriptDestination(
@@ -95,6 +103,9 @@ import NucleicProtocol
             nativeRoot?.appendingPathComponent("\(backendSessionID).jsonl")
         }
         func didActivateTransferredSession(_ session: Session) async { await onActivate(session) }
+        func mirroredTranscript(
+            sessionID: SessionID, from deviceID: String, minSeq: UInt64
+        ) async -> URL? { mirrorURL }
     }
 
     /// Build a source repo with a session worktree that has committed + uncommitted work, plus a
@@ -228,6 +239,88 @@ import NucleicProtocol
             #expect(FileManager.default.fileExists(atPath: (wtPath as NSString).appendingPathComponent("code.txt")))
         } else { Issue.record("no dest worktree path") }
         // The transcript was placed + its header repointed at the destination worktree.
+        if let tPath = destSession?.transcriptPath {
+            let (header, events) = try TranscriptReader(url: URL(fileURLWithPath: tPath)).read()
+            #expect(header.worktree == destSession?.worktreePath)
+            #expect(events.count == 1)
+        } else { Issue.record("no dest transcript") }
+    }
+
+    /// Carbon: the management marker (`carbonOriginDeviceID`) rides the transfer record and lands
+    /// on the destination session, so the new owner keeps rebalancing the chat between turns.
+    @Test func carbonManagementRidesTheTransfer() async throws {
+        let src = try await makeSource()
+        defer { src.repo.cleanup() }
+        let rootCommit = try await src.repo.revParse("HEAD")
+        var session = src.session
+        session.carbonOriginDeviceID = "origin-phone"
+        try await src.store.saveSession(session)
+
+        let dest = try await makeDest(cloning: src.repo.root)
+        defer { try? FileManager.default.removeItem(atPath: dest.container) }
+        let activated = ActivatedBox()
+        let env = FakeImportEnvironment(
+            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil,
+            onActivate: { await activated.set($0) })
+        let importer = SessionTransferImporter(
+            store: dest.store, worktrees: dest.wm, environment: env,
+            stagingRoot: dest.stagingRoot, now: { self.now })
+        let package = try SessionTransferPackage.prepare(
+            transferID: "xfer-carbon", session: session, project: src.project,
+            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
+            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
+            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
+            stagingRoot: src.stagingRoot, worktrees: src.wm)
+        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
+        let coordinator = SessionTransferCoordinator(
+            session: session, project: src.project, worktree: src.worktree,
+            destinationDeviceID: "host-B", package: package, channel: channel,
+            store: src.store, worktrees: src.wm)
+        try await coordinator.run(now: now)
+
+        let destSession = try await dest.store.loadSession(id: session.id)
+        #expect(destSession?.carbonOriginDeviceID == "origin-phone")
+    }
+
+    /// Mesh-mirror fast path: a destination holding a current transcript mirror adopts it —
+    /// the accept claims the item, the source streams ZERO transcript chunks, and the imported
+    /// session still lands with its transcript placed + header repointed.
+    @Test func mirrorAdoptionSkipsTranscriptStreaming() async throws {
+        let src = try await makeSource()
+        defer { src.repo.cleanup() }
+        let rootCommit = try await src.repo.revParse("HEAD")
+
+        let dest = try await makeDest(cloning: src.repo.root)
+        defer { try? FileManager.default.removeItem(atPath: dest.container) }
+        // The destination's "mesh mirror" of the session — same content the source would stream.
+        let mirror = URL(fileURLWithPath: dest.container).appendingPathComponent("mirror.jsonl")
+        try FileManager.default.copyItem(at: src.transcript, to: mirror)
+
+        let activated = ActivatedBox()
+        let env = FakeImportEnvironment(
+            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil,
+            onActivate: { await activated.set($0) }, mirrorURL: mirror)
+        let importer = SessionTransferImporter(
+            store: dest.store, worktrees: dest.wm, environment: env,
+            stagingRoot: dest.stagingRoot, now: { self.now })
+        let package = try SessionTransferPackage.prepare(
+            transferID: "xfer-mirror", session: src.session, project: src.project,
+            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
+            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
+            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
+            stagingRoot: src.stagingRoot, worktrees: src.wm)
+        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
+        let coordinator = SessionTransferCoordinator(
+            session: src.session, project: src.project, worktree: src.worktree,
+            destinationDeviceID: "host-B", package: package, channel: channel,
+            store: src.store, worktrees: src.wm)
+        try await coordinator.run(now: now)
+
+        // The transcript never crossed the channel…
+        #expect(channel.transcriptChunkSends == 0)
+        // …yet the destination session landed complete, transcript placed + header repointed.
+        let destSession = try await dest.store.loadSession(id: src.session.id)
+        #expect(destSession != nil)
         if let tPath = destSession?.transcriptPath {
             let (header, events) = try TranscriptReader(url: URL(fileURLWithPath: tPath)).read()
             #expect(header.worktree == destSession?.worktreePath)

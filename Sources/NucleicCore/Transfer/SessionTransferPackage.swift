@@ -90,7 +90,8 @@ public final class SessionTransferPackage: @unchecked Sendable {
             backendSessionID: carryBackendSessionID, title: session.title,
             branch: worktree.branch, baseSHA: worktree.baseSHA,
             model: session.model, effort: session.effort, lastSeq: session.lastSeq,
-            createdAt: session.createdAt)
+            createdAt: session.createdAt,
+            carbonOriginDeviceID: session.carbonOriginDeviceID)
 
         let offer = TransferOffer(
             transferID: transferID, record: record, project: projectDescriptor,

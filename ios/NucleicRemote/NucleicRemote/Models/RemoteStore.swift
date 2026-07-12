@@ -121,10 +121,13 @@ final class RemoteStore: ObservableObject {
         return (descriptor, candidates)
     }
 
-    /// Dispatch a new chat to the abstract **Mesh** destination from the phone: rank eligible
+    /// Dispatch a new chat to the abstract **Carbon** destination from the phone: rank eligible
     /// hosts by the shared scorer and try them in order, one at a time with a correlated,
     /// idempotent ack (a timeout retries the same candidate once before moving on). On success
-    /// routes to the landed session. Mirrors `AppStore.dispatchChatToMesh`.
+    /// routes to the landed session. Mirrors `AppStore.dispatchChatToMesh`. The phone stamps
+    /// itself as the Carbon origin, so the landed session is Carbon-managed (its owner keeps it
+    /// on the optimal host between turns); the phone can't own sessions, so the origin exclusion
+    /// is naturally satisfied by every candidate.
     func dispatchChatToMesh(
         projectID: ProjectID, message: String, model: String? = nil,
         effort: String? = nil, auto: Bool? = nil
@@ -141,8 +144,8 @@ final class RemoteStore: ObservableObject {
                     backend: nil, excluding: excluded).first
                 else {
                     showError(tried == 0
-                        ? "No mesh runner can take this chat right now."
-                        : "No mesh runner could take this chat (\(tried) tried).", sessionID: nil)
+                        ? "No Carbon host can take this chat right now."
+                        : "No Carbon host could take this chat (\(tried) tried).", sessionID: nil)
                     return
                 }
                 tried += 1
@@ -154,7 +157,8 @@ final class RemoteStore: ObservableObject {
                 let requestID = UUID().uuidString
                 let request = StartChatRequest(
                     projectID: targetProjectID, message: text, model: model, effort: effort,
-                    auto: auto, requestID: requestID)
+                    auto: auto, requestID: requestID,
+                    carbonOriginDeviceID: IdentityStore.deviceID())
                 var outcome = await sendDispatch(request, on: conn, timeout: .seconds(10))
                 if outcome == nil {
                     outcome = await sendDispatch(request, on: conn, timeout: .seconds(5))
