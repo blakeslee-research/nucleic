@@ -200,6 +200,13 @@ struct VMMonitorPanel: View {
             status = .idle
             return
         }
+        // A freshly-built floating PiP card starts out "warming up" rather than "no VM", so promoting a
+        // fan card (which rebuilds this view) never flashes the "No VM is running" placeholder before its
+        // first capture lands. The docked monitor keeps its existing idle behavior.
+        if isPictureInPicture { status = .booting }
+        // Consecutive ticks where the guest wasn't in the running list. One miss on a PiP card is usually
+        // a rebuild/role-swap race rather than a stopped VM, so it's ridden out; two in a row is real.
+        var notFoundStreak = 0
         while !Task.isCancelled {
             // Stand down while the hosting window isn't on screen (minimized, fully covered, or on another
             // Space): nobody can see this monitor, so don't spend the main actor capturing for it. Keep the
@@ -225,6 +232,7 @@ struct VMMonitorPanel: View {
             // Match whichever of the session's guests (macOS or Linux) is actually up, and capture it
             // by its real name — the two never run at once for one session.
             if let entry = running.first(where: { candidates.contains($0.name) }) {
+                notFoundStreak = 0
                 if let data = await store.captureMacVMScreenData(name: entry.name),
                     let image = await Self.decode(data) {
                     frame = image
@@ -242,10 +250,15 @@ struct VMMonitorPanel: View {
                     ? await store.macVMWorkingInBackground(name: entry.name)
                     : false
             } else {
-                frame = nil
-                status = .notRunning
-                workingInBackground = false
-                paused = false
+                notFoundStreak += 1
+                // Hold the last frame through a single miss on a PiP card (a rebuild/role-swap race);
+                // a docked monitor, or a second miss in a row, blanks to "No VM" as before.
+                if notFoundStreak >= 2 || !isPictureInPicture {
+                    frame = nil
+                    status = .notRunning
+                    workingInBackground = false
+                    paused = false
+                }
             }
             // A live, moving frame paces to the 60 Hz budget: sleep only the slice of the frame the tick
             // didn't already eat (a slow encode leaves none, so it just runs as fast as it can). Anything
