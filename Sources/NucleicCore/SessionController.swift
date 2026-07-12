@@ -402,8 +402,9 @@ public actor SessionController {
         let macVMControl = (allowMacVMExec || allowMacVMComputer) ? "\n\n" + """
             You can manage that macOS VM's lifecycle with the `mac_vm_control` tool (one `op`): \
             `status` reports whether it's running / suspended / stopped; `stop` powers it off and \
-            frees its RAM (the next VM command reboots it); `suspend`/`resume` freeze it in RAM and \
-            thaw it (the next VM command auto-resumes too); `restart` reboots it in place to reclaim \
+            frees its RAM (the next VM command reboots it); `suspend` saves the VM's state to disk and \
+            **frees its slot** so another VM can boot in its place, and `resume` restores it from that \
+            saved state (the next VM command auto-resumes too); `restart` reboots it in place to reclaim \
             RAM; `kill` deletes its disk clone so the next VM command boots a fresh one. These act \
             only on your own disposable VM, so they need NO approval. IMPORTANT — VMs are a scarce, \
             hard-capped resource: at most \(maxConcurrentVMs) can run concurrently across ALL agents, \
@@ -412,12 +413,14 @@ public actor SessionController {
             you are not actively using — `suspend` it the moment it goes idle, even if that is in \
             the middle of the very turn you booted it in. Do not hold it "just in case" while you \
             read files, think, edit code, or run container work: those steps don't touch the Mac, so \
-            free the slot before them and resume after. Suspend is the default: it freezes the VM in \
-            RAM, keeps all its state, and thaws in seconds. When you need the Mac again, `resume` it \
-            (or just issue any VM command, which auto-resumes) and pick up where you left off. Reach \
-            for `stop` only when you're done with the Mac for a long while and want its RAM back; a \
-            later command reboots it, losing in-VM state. Suspending between uses costs you almost \
-            nothing and is what keeps a slot free for other agents. The VM is also torn down for you \
+            free the slot before them and resume after. Suspend is the default: it saves the VM's full \
+            state to disk, keeps all of it, and — unlike a plain freeze — frees the slot so another VM \
+            can boot. When you need the Mac again, `resume` it (or just issue any VM command, which \
+            auto-resumes) and pick up exactly where you left off; resume restores from disk, so it \
+            takes a little longer than the boot-free thaw but preserves everything. Reach for `stop` \
+            only when you're done with the Mac for a long while and want its RAM back; a later command \
+            reboots it, losing in-VM state. Suspending between uses is what keeps a slot free for other \
+            agents. The VM is also torn down for you \
             at session end, and `restart`/`kill` reset a wedged VM mid-session.
             """ : ""
         // Agent-created containers: the lightest isolation, cheaper than any VM. Introduced before the
@@ -461,9 +464,10 @@ public actor SessionController {
             applies: at most \(maxConcurrentVMs) VMs run concurrently across all agents, so NEVER \
             leave one running that you aren't actively using. `suspend` it the moment it goes idle — \
             even mid-turn, between two steps of the same task, while you read files or run container \
-            work — rather than holding it "just in case". That's the default: it keeps state and \
-            thaws in seconds. Then `resume` it (or just issue any VM command, which auto-resumes) \
-            when you come back. Reach for `stop` only when you're done for a long while and want the \
+            work — rather than holding it "just in case". That's the default: it saves the VM's state \
+            to disk and frees the slot for another VM, keeping everything. Then `resume` it (or just \
+            issue any VM command, which auto-resumes) when you come back — it restores from disk, a bit \
+            slower than a plain thaw but lossless. Reach for `stop` only when you're done for a long while and want the \
             RAM back. It's torn down for you at session end; `restart`/`kill` reset it mid-session.
             """ : ""
         // The escalation ladder — a short policy that ties the rungs together, naming only the tools

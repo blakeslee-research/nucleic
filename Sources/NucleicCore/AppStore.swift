@@ -4745,7 +4745,7 @@ public final class AppStore: ConflictArbiter {
                 // IP but isn't a live, meter-worthy VM. A running guest is one that's up and reachable.
                 let status: ControlVMStatus
                 if entry.resuming { status = .resuming }
-                else if entry.paused { status = .suspended }
+                else if entry.paused { status = .suspended(toDisk: entry.suspendedToDisk) }
                 else if entry.ipAddress == nil { status = .booting }
                 else { status = .running }
                 vms.append(ControlVMEntry(
