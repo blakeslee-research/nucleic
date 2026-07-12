@@ -1276,17 +1276,18 @@ public actor MCPApprovalServer {
                     + "boots. Use it to free host resources or reset the VM without ending the session. "
                     + "One `op`: `status` reports whether the VM is running / suspended / stopped / "
                     + "absent (a free, read-only query); `stop` powers it off but keeps its disk, so the "
-                    + "next command reboots it (frees its RAM); `suspend` freezes it in place (keeps the "
-                    + "RAM but pauses the CPU) and `resume` thaws it instantly — the next command also "
+                    + "next command reboots it (frees its RAM); `suspend` saves the VM's full state to "
+                    + "disk and frees its RAM AND its VM slot (so another VM can boot in its place), and "
+                    + "`resume` restores it exactly where it left off — the next command also "
                     + "auto-resumes; `restart` stops and reboots it in place (reclaims RAM a long-running "
                     + "VM holds); `kill` powers it off AND deletes its disk clone (the next command "
                     + "boots a fresh one — you lose any state you built up inside it). These ops act only "
                     + "on your own disposable VM, so they need NO approval. Returns {ok, state, message}. "
                     + "Concurrent VMs are hard-capped across ALL agents, so free your slot the moment "
                     + "the VM goes idle — even mid-turn, between two steps of the same task: `suspend` "
-                    + "if you'll need it again soon (it keeps state and thaws in seconds), `stop` if "
-                    + "you're done for a while — don't leave a VM running idle and blocking other "
-                    + "agents. It's also torn down for you at session end."),
+                    + "whenever you'll need it again (it keeps all state, however long you stay away), "
+                    + "`stop` only if the in-VM state is disposable — don't leave a VM running idle and "
+                    + "blocking other agents. It's also torn down for you at session end."),
             "inputSchema": .object([
                 "type": .string("object"),
                 "properties": .object([

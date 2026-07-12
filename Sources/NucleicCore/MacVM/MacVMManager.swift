@@ -222,12 +222,13 @@ public actor MacVMManager {
     }
 
     /// Suspend any running guest(s) owned by a chat that just reached Done, while preserving the idle
-    /// timer already armed by `finished`. Suspend now saves to disk and **frees the concurrency slot**,
+    /// timer already armed by `finished`. Suspend saves to disk and **frees the concurrency slot**,
     /// so a Done chat's VM stops blocking other agents the moment it goes idle (the key win here). A
-    /// follow-up transparently resumes the guest through `ensureRunning`; if there is no follow-up, the
-    /// unchanged timer still stops it (deleting the saved state) at the current TTL. If completion races
-    /// the final VM operation's bookkeeping, defer the suspend until that operation calls `finished`
-    /// instead of freezing work that is technically still active.
+    /// follow-up transparently resumes the guest through `ensureRunning` — however much later it comes:
+    /// the saved state has no TTL (`stopIfIdle` deliberately skips a disk-suspended guest, and only
+    /// stops one left RAM-paused by the fallback path). If completion races the final VM operation's
+    /// bookkeeping, defer the suspend until that operation calls `finished` instead of freezing work
+    /// that is technically still active.
     public func suspendIfIdle(_ session: SessionID) async {
         for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
             if (active[name] ?? 0) > 0 {
@@ -546,9 +547,15 @@ public actor MacVMManager {
     private func stopIfIdle(_ name: String) async {
         idleTimers[name] = nil
         guard (active[name] ?? 0) == 0 else { return }
+        // A guest suspended **to disk** is already fully reclaimed — no RAM, no concurrency slot — so
+        // this timer has nothing left to free. Stopping it would only discard the saved state a
+        // follow-up resumes from, silently turning every resume after the TTL into a cold boot that
+        // loses all in-guest state ("my VM never resumes"). Leave it suspended: the state persists
+        // until it's restored, explicitly stopped/killed, or the session is torn down/reconciled.
+        // (A RAM-paused guest still holds both RAM and its slot, so the timer must still stop it.)
+        if await engine.isPaused(name), !(await engine.isRunning(name)) { return }
         // Cut power immediately — an idled-out VM's runtime state isn't retained, so there's nothing
-        // worth a graceful halt. The clone stays on disk for idle-restart; for a Done chat's
-        // suspended-to-disk guest, `stop` discards the saved state — exactly this timer's expiry job.
+        // worth a graceful halt. The clone stays on disk for idle-restart.
         await engine.stop(name: name)
     }
 

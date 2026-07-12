@@ -1787,9 +1787,17 @@ public actor ClaudeCodeBackend: AgentBackend {
         let op = rawOp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch op {
         case "status":
+            // Check suspension FIRST: a guest suspended **to disk** freed its slot and so reads as
+            // not-running (`isRunning` means "occupies a live slot"), but its saved state makes it
+            // fully resumable — reporting it "stopped" would tell the agent its state is already gone.
+            if await manager.isPaused(name: vmName) {
+                return .ok(
+                    state: "suspended",
+                    message: "The \(label) VM is suspended; `resume` — or the next command — "
+                        + "restores it with all its state.")
+            }
             if await manager.isRunning(name: vmName) {
-                let state = await manager.isPaused(name: vmName) ? "suspended" : "running"
-                return .ok(state: state, message: "The \(label) VM is \(state).")
+                return .ok(state: "running", message: "The \(label) VM is running.")
             }
             let exists = await manager.exists(name: vmName)
             return .ok(
@@ -1818,8 +1826,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             return paused
                 ? .ok(
                     state: "suspended",
-                    message: "Suspended the \(label) VM (frozen in RAM; `resume` — or the next "
-                        + "command — thaws it instantly).")
+                    message: "Suspended the \(label) VM (state saved to disk, its RAM and VM slot "
+                        + "freed; `resume` — or the next command — restores it exactly where it "
+                        + "left off).")
                 : .denied(message: "The \(label) VM isn't running, so there's nothing to suspend.")
 
         case "resume":

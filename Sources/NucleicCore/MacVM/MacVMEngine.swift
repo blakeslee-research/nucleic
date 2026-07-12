@@ -1,7 +1,14 @@
 import Foundation
+import os
 #if arch(arm64)
 import Virtualization
 #endif
+
+/// Engine diagnostics (`log stream --predicate 'subsystem == "com.nucleic" && category == "macvm"'`).
+/// Suspend-to-disk save/restore failures MUST land here: both degrade silently by design (save falls
+/// back to a RAM-pause, restore falls back to a cold boot), so without a log record a discarded
+/// saved state is indistinguishable from a resume that never ran.
+private let macvmLog = Logger(subsystem: "com.nucleic", category: "macvm")
 
 /// In-process **macOS-guest VM runtime** built directly on Apple's `Virtualization` framework — the
 /// Mac-native counterpart to ``ContainerEngine``. Where the container engine boots Linux guests via
@@ -108,13 +115,6 @@ public actor MacVMEngine {
     /// ``pauseFrames``. Empty at launch; the on-disk `savedStateURL` is the durable source of truth, so a
     /// clone whose save file survives an app restart is still restored on its next boot.
     private var diskSuspended: [String: DiskSuspendState] = [:]
-    /// Per-VM reapers that wipe a disk-suspended guest's saved-state file after a TTL if it's never
-    /// resumed — so a multi-GB RAM image can't linger on disk indefinitely. Armed the moment a VM is
-    /// suspended to disk (on EVERY path: the idle policy, the `*_vm_control suspend` tool, and ceiling
-    /// eviction, some of which have no manager-level idle timer), and canceled when it's resumed,
-    /// stopped, or removed. Reaping converts the VM back to a plain stopped clone (the clone itself
-    /// follows its normal teardown/reconcile lifecycle), so a later resume simply cold-boots.
-    private var reapers: [String: Task<Void, Never>] = [:]
     /// In-flight boots keyed by name, so concurrent `ensureRunning` for the SAME name join the one
     /// boot instead of racing into a second `VZVirtualMachine` on the same writable disk. Also counted
     /// toward the concurrency ceiling so a burst of distinct-name boots can't overshoot it.
@@ -410,7 +410,16 @@ public actor MacVMEngine {
                     // Restore leaves the guest paused; run it. A rare resume failure leaves it paused, so
                     // the `awaitAgentReady` gate below times out and tears it down — no special-casing.
                     _ = await instance.resume()
+                    macvmLog.info("restored \(spec.name, privacy: .public) from saved state")
                 } catch {
+                    // Restore is config-exact: VZ rejects a saved state whose configuration differs at
+                    // all from the restoring one (observed: VZErrorDomain code 12 "invalid argument"
+                    // when the CPU-count setting changed between suspend and resume). The cold boot
+                    // below is the right fallback, but it discards the guest's entire runtime state —
+                    // never let that happen silently.
+                    macvmLog.error(
+                        "restore \(spec.name, privacy: .public) from saved state failed — discarding it and cold-booting: \(String(describing: error), privacy: .public)"
+                    )
                     try? FileManager.default.removeItem(at: bundle.savedStateURL)
                     try await instance.start()
                 }
@@ -426,11 +435,9 @@ public actor MacVMEngine {
             instance: instance, os: spec.os, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
             ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
             computerUse: spec.computerUse, hasSurface: willRegisterSurface, canSaveState: canSaveState)
-        // The guest is live again — it's no longer disk-suspended, and its frozen still is stale. Drop
-        // its saved-state reaper (nothing left to reap).
+        // The guest is live again — it's no longer disk-suspended, and its frozen still is stale.
         diskSuspended[spec.name] = nil
         pauseFrames[spec.name] = nil
-        cancelDiskSuspendReaper(spec.name)
         syncBackgroundActivity()
 
         // Register the VM with the host-side surface capability. The app host retains the VM reference
@@ -608,7 +615,6 @@ public actor MacVMEngine {
     /// spent asking them to halt themselves. (Only base-image maintenance/provisioning still shuts a
     /// guest down cleanly, via `shutdownBaseGuest`, because the base disk it quiesces is re-cloned.)
     public func stop(name: String) async {
-        cancelDiskSuspendReaper(name)  // whatever state it's in, it's no longer a pending disk-suspend
         // A disk-suspended VM holds no running guest and no slot — "stopping" it just discards its saved
         // state so the clone cold-boots next time (matching the stop→reboot contract). Its slot was
         // already freed when it suspended, so there's none to signal here.
@@ -638,6 +644,13 @@ public actor MacVMEngine {
     /// saved (rare on the supported OS floor) or the save fails, it degrades to a plain **RAM-pause**:
     /// state preserved and thaw is instant, but — like the old behavior — the slot stays occupied.
     /// Returns `true` once suspended (either mode); `false` when the VM isn't running or couldn't pause.
+    ///
+    /// The saved state has **no TTL**: it persists until the restore consumes it, an explicit
+    /// `stop`/`remove` discards it, or launch reconcile GCs the dead session's whole clone. Suspend's
+    /// contract to the agent is "resume picks up exactly where you left off", and a suspended guest
+    /// already holds no RAM and no slot — expiring the file early (an earlier design reaped it after
+    /// `idleTimeout`) silently turned every resume after that TTL into a cold boot that lost all
+    /// in-guest state, indistinguishable from "resume is broken".
     @discardableResult
     public func suspend(name: String) async -> Bool {
         #if arch(arm64)
@@ -665,6 +678,9 @@ public actor MacVMEngine {
         do {
             try await entry.instance.save(to: entry.bundle.savedStateURL)
         } catch {
+            macvmLog.error(
+                "suspend \(name, privacy: .public): saving state to disk failed — leaving the guest RAM-paused (slot NOT freed): \(String(describing: error), privacy: .public)"
+            )
             try? FileManager.default.removeItem(at: entry.bundle.savedStateURL)
             return true
         }
@@ -681,10 +697,7 @@ public actor MacVMEngine {
             memoryCeilingBytes: entry.memoryCeilingBytes)
         live[name] = nil
         await entry.instance.stop()
-        // Bound how long the saved-state file survives unused: reap it after this VM's own idle timeout,
-        // matching the manager's idle policy (and covering the paths that have no manager idle timer —
-        // the suspend tool and ceiling eviction).
-        armDiskSuspendReaper(name, ttl: spec.idleTimeout)
+        macvmLog.info("suspended \(name, privacy: .public) to disk (slot freed)")
         syncBackgroundActivity()
         signalSlotFreed()  // the slot this VM held just freed — wake a boot parked on the admission queue
         return true
@@ -718,32 +731,6 @@ public actor MacVMEngine {
         #else
         return false
         #endif
-    }
-
-    /// Arm (replacing any existing) a reaper that discards the named VM's saved runtime state after
-    /// `ttl` seconds if it's still suspended to disk — so a big saved-state file (the full guest RAM)
-    /// can't linger forever when a suspended VM is never resumed. A non-positive TTL reaps promptly.
-    private func armDiskSuspendReaper(_ name: String, ttl: TimeInterval) {
-        cancelDiskSuspendReaper(name)
-        reapers[name] = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(0, ttl) * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            await self?.reapDiskSuspended(name)
-        }
-    }
-
-    /// Cancel and drop the named VM's reaper (it resumed, stopped, or was removed). Idempotent.
-    private func cancelDiskSuspendReaper(_ name: String) {
-        reapers[name]?.cancel()
-        reapers[name] = nil
-    }
-
-    /// Reaper body: if the VM is still suspended to disk, discard its saved state — leaving a plain
-    /// stopped clone (a later resume cold-boots). A no-op if it was already resumed or stopped, since
-    /// ``stop(name:)`` only acts while a `diskSuspended` entry is present.
-    private func reapDiskSuspended(_ name: String) async {
-        guard diskSuspended[name] != nil else { return }
-        await stop(name: name)
     }
 
     /// Whether the named VM is currently suspended — either RAM-paused (still in ``live``) or
