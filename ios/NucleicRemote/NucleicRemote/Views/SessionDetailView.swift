@@ -40,6 +40,18 @@ struct SessionDetailView: View {
         store.sessions.first { $0.sessionID == sessionID }
     }
 
+    /// Another device's live typing in this chat's composer (mesh composer streaming). While
+    /// present, this composer is locked and renders the streamed draft; it unlocks when the
+    /// typer sends or goes idle (their tombstone — or the local expiry guard — clears it).
+    private var remoteTyping: ComposerTypingState? {
+        store.composerTypingBySession[sessionID]
+    }
+
+    /// The friendly label for a remote typer, never blank.
+    private func typerName(_ typing: ComposerTypingState) -> String {
+        typing.deviceName.isEmpty ? "Another device" : typing.deviceName
+    }
+
     var body: some View {
         // The detail's height comes from the enclosing GeometryReader — a value fixed by the parent
         // (the navigation content area), never by anything inside it. The attention cards (approval /
@@ -101,7 +113,41 @@ struct SessionDetailView: View {
                 .onChange(of: proxy.size.height, initial: true) { _, height in
                     availableHeight = height
                 }
+                // Stream this composer's draft to the session's host (throttled in the store)
+                // so every other device viewing this chat sees it live and locks its own
+                // composer; an emptied field — including the clear on send — ends the typing
+                // and unlocks them. Leaving the detail ends it too.
+                .onChange(of: draft) { _, text in
+                    store.composerDraftChanged(sessionID, text: text)
+                }
+                .onDisappear { store.composerDraftEnded(sessionID) }
         }
+    }
+
+    /// The live view of another device's in-progress draft for this chat, shown above the
+    /// (locked) field. Head-truncated: the tail is where the typing is happening, so it's the
+    /// part that must stay visible.
+    private func remoteTypingRow(_ typing: ComposerTypingState) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "ellipsis.bubble")
+                Text("\(typerName(typing)) is typing…")
+                Spacer(minLength: 0)
+            }
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(Palette.accent)
+            if !typing.text.isEmpty {
+                Text(typing.text)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 10))
     }
 
     /// ⌘. interrupts a running session (the Mac's "stop" convention) — the action is otherwise
@@ -409,6 +455,12 @@ struct SessionDetailView: View {
                         }
                         if store.canControl, let summary { controlRow(summary) }
                         if canCompose {
+                            // Someone is typing in this chat on another device: their draft
+                            // streams in live here while the field below is locked (one typer
+                            // per session at a time, mirroring the Mac composer).
+                            if let typing = remoteTyping {
+                                remoteTypingRow(typing)
+                            }
                             // Staged attachments ride above the field, matching the queued-message
                             // chips and the Mac composer.
                             if !attachments.isEmpty {
@@ -430,11 +482,16 @@ struct SessionDetailView: View {
                                 // No keyboard-accessory Done button here (it floats awkwardly
                                 // over the glass bar on iOS 26) — a drag on the transcript
                                 // dismisses the keyboard instead (`scrollDismissesKeyboard`).
-                                TextField(running ? "Queue a follow-up…" : "Send a follow-up…",
-                                          text: $draft, axis: .vertical)
+                                TextField(
+                                    remoteTyping.map { "\(typerName($0)) is typing…" }
+                                        ?? (running ? "Queue a follow-up…" : "Send a follow-up…"),
+                                    text: $draft, axis: .vertical)
                                     .textFieldStyle(.plain)
                                     .lineLimit(1...4)
                                     .padding(.vertical, 3)
+                                    // Locked while another device is typing here — the
+                                    // mesh-wide "one typer per session" contract.
+                                    .disabled(remoteTyping != nil)
                                 // Stop the in-flight turn (the Mac's ⌘. / "Interrupt"). Shown only
                                 // while running and at control scope; send stays at the far right so
                                 // its position never shifts. Mirrors `interruptShortcut`.
@@ -458,8 +515,10 @@ struct SessionDetailView: View {
                                     Image(systemName: "arrow.up.circle.fill")
                                         .font(.title2)
                                 }
-                                // An attachment-only follow-up (files, no typed text) is sendable.
-                                .disabled((draft.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty) || !store.connectivity.isLive)
+                                // An attachment-only follow-up (files, no typed text) is sendable —
+                                // but never while another device is mid-draft here (locked).
+                                .disabled((draft.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty)
+                                    || !store.connectivity.isLive || remoteTyping != nil)
                                 // Hardware-keyboard send (Magic Keyboard on iPad), mirroring the
                                 // Mac — plain Return stays newline in the multiline field.
                                 .keyboardShortcut(.return, modifiers: .command)

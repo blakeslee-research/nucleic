@@ -121,10 +121,13 @@ final class RemoteStore: ObservableObject {
         return (descriptor, candidates)
     }
 
-    /// Dispatch a new chat to the abstract **Mesh** destination from the phone: rank eligible
+    /// Dispatch a new chat to the abstract **Carbon** destination from the phone: rank eligible
     /// hosts by the shared scorer and try them in order, one at a time with a correlated,
     /// idempotent ack (a timeout retries the same candidate once before moving on). On success
-    /// routes to the landed session. Mirrors `AppStore.dispatchChatToMesh`.
+    /// routes to the landed session. Mirrors `AppStore.dispatchChatToMesh`. The phone stamps
+    /// itself as the Carbon origin, so the landed session is Carbon-managed (its owner keeps it
+    /// on the optimal host between turns); the phone can't own sessions, so the origin exclusion
+    /// is naturally satisfied by every candidate.
     func dispatchChatToMesh(
         projectID: ProjectID, message: String, model: String? = nil,
         effort: String? = nil, auto: Bool? = nil
@@ -141,8 +144,8 @@ final class RemoteStore: ObservableObject {
                     backend: nil, excluding: excluded).first
                 else {
                     showError(tried == 0
-                        ? "No mesh runner can take this chat right now."
-                        : "No mesh runner could take this chat (\(tried) tried).", sessionID: nil)
+                        ? "No Carbon host can take this chat right now."
+                        : "No Carbon host could take this chat (\(tried) tried).", sessionID: nil)
                     return
                 }
                 tried += 1
@@ -154,7 +157,8 @@ final class RemoteStore: ObservableObject {
                 let requestID = UUID().uuidString
                 let request = StartChatRequest(
                     projectID: targetProjectID, message: text, model: model, effort: effort,
-                    auto: auto, requestID: requestID)
+                    auto: auto, requestID: requestID,
+                    carbonOriginDeviceID: IdentityStore.deviceID())
                 var outcome = await sendDispatch(request, on: conn, timeout: .seconds(10))
                 if outcome == nil {
                     outcome = await sendDispatch(request, on: conn, timeout: .seconds(5))
@@ -195,11 +199,129 @@ final class RemoteStore: ObservableObject {
         guard !fresh.isEmpty else { return }
         castLedger = ledger
         activityFeed = ActivityFeedItem.merged(activityFeed, adding: fresh)
+        updateComposerTyping(fresh)
         castPersistTask?.cancel()
         castPersistTask = Task { [ledger] in
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled else { return }
             await CastCache.save(ledger)
+        }
+    }
+
+    // MARK: - Live composer streaming (the "composer.typing" channel)
+
+    /// The live remote typer per session (mesh composer streaming) — folded from
+    /// `composer.typing` casts, *other* devices only (this phone's own typing, republished by
+    /// the session's host, is skipped so the typer never locks itself). The session detail
+    /// locks its composer and renders the streamed draft while an entry is present;
+    /// expiry-guarded locally so a typer that vanished without its tombstone can't leave the
+    /// composer locked.
+    @Published private(set) var composerTypingBySession: [SessionID: ComposerTypingState] = [:]
+    /// Watcher-side expiry timers for `composerTypingBySession` (the crash guard).
+    private var composerExpiryTasks: [SessionID: Task<Void, Never>] = [:]
+    /// Sender-side throttle + idle bookkeeping for streaming THIS device's drafts: the
+    /// trailing-edge send, the last send time, the newest not-yet-sent draft, the idle-stop
+    /// timer, and which sessions have an active report out (so `ended` sends exactly one stop).
+    private var composerSendTasks: [SessionID: Task<Void, Never>] = [:]
+    private var composerLastSentAt: [SessionID: Date] = [:]
+    private var composerPendingText: [SessionID: String] = [:]
+    private var composerIdleTasks: [SessionID: Task<Void, Never>] = [:]
+    private var composerStreamingSessions: Set<SessionID> = []
+
+    /// The composer's draft for `sessionID` changed on this phone — report it (throttled) to
+    /// the session's host, which republishes it on the `composer.typing` channel for the rest
+    /// of the mesh, and (re)arm the idle stop. An emptied field ends the typing immediately.
+    /// A no-op toward a host that never advertised `canStreamComposer` (an older host would
+    /// throw on the unknown tag).
+    func composerDraftChanged(_ sessionID: SessionID, text: String) {
+        guard !demoMode else { return }
+        guard !text.isEmpty else { composerDraftEnded(sessionID); return }
+        guard let conn = connection(owningSession: sessionID), conn.connectivity.isLive,
+              conn.capabilities.canStreamComposer else { return }
+        composerPendingText[sessionID] = text
+        scheduleComposerIdleStop(sessionID)
+        guard composerSendTasks[sessionID] == nil else { return }  // trailing edge armed
+        let elapsed = Date().timeIntervalSince(composerLastSentAt[sessionID] ?? .distantPast)
+        let delay = max(0, ComposerTypingState.minPublishInterval - elapsed)
+        composerSendTasks[sessionID] = Task { [weak self] in
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            guard !Task.isCancelled else { return }
+            self?.flushComposerDraft(sessionID)
+        }
+    }
+
+    /// Typing for `sessionID` finished on this phone — sent, cleared, or the detail closed.
+    /// Sends the stop that tombstones the session's entry (the host also idle-stops on its own
+    /// after `idleTimeout`, so a phone that vanishes still unlocks everyone).
+    func composerDraftEnded(_ sessionID: SessionID) {
+        composerSendTasks[sessionID]?.cancel()
+        composerSendTasks[sessionID] = nil
+        composerPendingText[sessionID] = nil
+        composerIdleTasks[sessionID]?.cancel()
+        composerIdleTasks[sessionID] = nil
+        composerLastSentAt[sessionID] = nil
+        guard composerStreamingSessions.remove(sessionID) != nil else { return }
+        connection(owningSession: sessionID)?.send(
+            .composerTyping(WireComposerTyping(sessionID: sessionID, text: "", active: false)))
+    }
+
+    /// One throttle-window flush: report the newest pending draft to the session's host.
+    private func flushComposerDraft(_ sessionID: SessionID) {
+        composerSendTasks[sessionID] = nil
+        guard let text = composerPendingText.removeValue(forKey: sessionID),
+              let conn = connection(owningSession: sessionID), conn.connectivity.isLive
+        else { return }
+        composerLastSentAt[sessionID] = Date()
+        composerStreamingSessions.insert(sessionID)
+        conn.send(.composerTyping(WireComposerTyping(sessionID: sessionID, text: text, active: true)))
+    }
+
+    /// Re-arm the typer-side idle stop: `idleTimeout` with no keystrokes ends the typing.
+    private func scheduleComposerIdleStop(_ sessionID: SessionID) {
+        composerIdleTasks[sessionID]?.cancel()
+        composerIdleTasks[sessionID] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(ComposerTypingState.idleTimeout))
+            guard !Task.isCancelled else { return }
+            self?.composerDraftEnded(sessionID)
+        }
+    }
+
+    /// Fold composer-typing casts into the watcher projection: fresh entries from other
+    /// devices lock (and render into) that session's composer; tombstones — and local expiry,
+    /// for a typer that vanished without one — unlock it.
+    private func updateComposerTyping(_ casts: [WireCast]) {
+        for cast in casts where cast.channel == MeshCastChannel.composerTyping {
+            guard let state = ComposerTypingState.decode(cast) else { continue }
+            if cast.deleted {
+                guard composerTypingBySession[state.sessionID]?.deviceID == state.deviceID
+                else { continue }
+                composerTypingBySession[state.sessionID] = nil
+                composerExpiryTasks[state.sessionID]?.cancel()
+                composerExpiryTasks[state.sessionID] = nil
+                continue
+            }
+            // Own typing (republished by the session's host under this phone's deviceID)
+            // never locks this composer; an entry already past its window (a catch-up
+            // replay) never locks at all.
+            guard state.deviceID != IdentityStore.deviceID(),
+                  state.isFresh(at: Date()) else { continue }
+            composerTypingBySession[state.sessionID] = state
+            scheduleComposerExpiry(state.sessionID, publishedAt: state.at)
+        }
+    }
+
+    /// Arm (or re-arm) the watcher-side expiry for a session's typing entry.
+    private func scheduleComposerExpiry(_ sessionID: SessionID, publishedAt: Date) {
+        composerExpiryTasks[sessionID]?.cancel()
+        let deadline = publishedAt.addingTimeInterval(ComposerTypingState.staleTimeout)
+        let delay = max(0, deadline.timeIntervalSinceNow)
+        composerExpiryTasks[sessionID] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            guard let entry = self.composerTypingBySession[sessionID],
+                  !entry.isFresh(at: Date()) else { return }
+            self.composerTypingBySession[sessionID] = nil
+            self.composerExpiryTasks[sessionID] = nil
         }
     }
     private var transcriptPersistTask: Task<Void, Never>?
@@ -2002,7 +2124,11 @@ final class RemoteStore: ObservableObject {
              .intelligenceResult, .credentialManifest, .credentialProvision, .createProject,
              // Cast subscriptions are per-connection (each `HostConnection` subscribes on its
              // own ready, with the merged ledger's cursors) — nothing routes them here.
-             .castSubscribe:
+             .castSubscribe,
+             // Composer typing goes straight to the owning connection from
+             // `composerDraftChanged`/`flushComposerDraft` — ephemeral by design, it must
+             // never be queued for optimistic replay, so it skips this router entirely.
+             .composerTyping:
             break
         }
     }
@@ -2195,7 +2321,10 @@ final class RemoteStore: ObservableObject {
              // Remote project creation (CLOUD_RUNTIME §4.3) — demo has no host to clone on.
              .createProject,
              // Mesh casting (demo has no host to cast).
-             .castSubscribe:
+             .castSubscribe,
+             // Live composer streaming — demo has no other devices to stream to, and
+             // `composerDraftChanged` already no-ops in demo mode before routing.
+             .composerTyping:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }

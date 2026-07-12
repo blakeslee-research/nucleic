@@ -353,6 +353,64 @@ import Testing
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
     }
 
+    // MARK: Carbon — the mesh session work queue's wire additions (all field-additive)
+
+    @Test func startChatRequestCarriesCarbonOriginWithLegacyTolerance() throws {
+        let request = StartChatRequest(
+            projectID: ProjectID(rawValue: "p1"), message: "go", requestID: "req-1",
+            carbonOriginDeviceID: "origin-mac")
+        #expect(try roundTrip(ClientMsg.startChat(request)) == .startChat(request))
+        // A pre-Carbon sender omits the key — decodes nil (an ordinary, unmanaged chat).
+        let legacy = try CBORDecoder().decode(StartChatRequest.self, from: CBOREncoder().encode(
+            StartChatRequest(projectID: ProjectID(rawValue: "p1"), message: "go")))
+        #expect(legacy.carbonOriginDeviceID == nil)
+    }
+
+    @Test func transferRecordCarriesCarbonOriginWithLegacyTolerance() throws {
+        var offer = transferOffer
+        #expect(try roundTrip(ClientMsg.transferOffer(offer)) == .transferOffer(offer))
+        offer = TransferOffer(
+            transferID: offer.transferID, record: SessionTransferRecord(
+                sessionID: SessionID(rawValue: "s1"), backend: .claudeCode,
+                backendSessionID: nil, title: "t", branch: "nucleic/t", baseSHA: "b",
+                model: nil, effort: nil, lastSeq: 1,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                carbonOriginDeviceID: "origin-phone"),
+            project: offer.project, transcriptHeaderVersion: 1,
+            availableBaseSHAs: [], knownItems: [])
+        let carried = try roundTrip(ClientMsg.transferOffer(offer))
+        guard case .transferOffer(let decoded) = carried else { Issue.record("no offer"); return }
+        #expect(decoded.record.carbonOriginDeviceID == "origin-phone")
+        // A pre-Carbon source's record (no key) decodes nil — the session arrives unmanaged.
+        struct LegacyRecord: Codable {
+            let sessionID = "s1", backend = "claudeCode", title = "t", branch = "nucleic/t"
+            let baseSHA = "b"
+            let lastSeq: UInt64 = 1
+            let createdAt = Date(timeIntervalSince1970: 1_700_000_000)
+        }
+        let legacy = try CBORDecoder().decode(
+            SessionTransferRecord.self, from: CBOREncoder().encode(LegacyRecord()))
+        #expect(legacy.carbonOriginDeviceID == nil)
+    }
+
+    @Test func transferAcceptCarriesAlreadyHaveItemsWithLegacyTolerance() throws {
+        let accept = TransferAccept(
+            transferID: "xfer-1", resolvedProjectID: ProjectID(rawValue: "p-local"),
+            haveSHAs: [], resumeFrom: [:], alreadyHaveItems: [.transcript])
+        let carried = try roundTrip(HostMsg.transferAccept(accept))
+        guard case .transferAccept(let decoded) = carried else { Issue.record("no accept"); return }
+        #expect(decoded.alreadyHaveItems == [.transcript])
+        // A pre-mirror destination's accept (no key) decodes empty — the source streams all.
+        struct LegacyAccept: Codable {
+            let transferID = "x", resolvedProjectID = "p"
+            let haveSHAs: [String] = []
+        }
+        let legacy = try CBORDecoder().decode(
+            TransferAccept.self, from: CBOREncoder().encode(LegacyAccept()))
+        #expect(legacy.alreadyHaveItems.isEmpty)
+        #expect(legacy.resumeFrom.isEmpty)
+    }
+
     @Test func transferRejectReasonIsForwardCompatible() throws {
         // An unknown future reason decodes to its raw value, not a throw.
         let reject = TransferReject(

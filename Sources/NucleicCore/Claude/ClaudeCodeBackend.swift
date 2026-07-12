@@ -42,6 +42,15 @@ public actor ClaudeCodeBackend: AgentBackend {
         /// Directory for the optional raw native-stream capture
         /// (OBSERVABILITY A.5); nil = off.
         public var captureDirectory: URL?
+        /// Wall-clock ceiling for a single `host_exec` command (``runOnHost``). Unlike the
+        /// human-in-the-loop MCP timeouts (pinned effectively infinite so an approval can suspend as
+        /// long as a person needs), a host build/test involves no human, so a hang — a deadlocked
+        /// `swift test`, a wedged build — must NOT wedge the tool call forever. When it elapses the
+        /// command's whole process tree is reaped (``ProcessHandle/terminateTree``) and the agent gets
+        /// a real "timed out" result instead of the session hanging until someone kills processes on
+        /// the host. Generous by default (30 min) so a legitimately long clean build/test never trips
+        /// it; a run that needs longer can raise it.
+        public var hostCommandTimeoutNanos: UInt64
         public var now: @Sendable () -> Date
 
         public init(
@@ -52,6 +61,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             strictMCPConfig: Bool = true,
             settings: String? = nil,
             captureDirectory: URL? = nil,
+            hostCommandTimeoutNanos: UInt64 = 30 * 60 * 1_000_000_000,
             now: @escaping @Sendable () -> Date = { Date() }
         ) {
             self.executable = executable
@@ -61,6 +71,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             self.strictMCPConfig = strictMCPConfig
             self.settings = settings
             self.captureDirectory = captureDirectory
+            self.hostCommandTimeoutNanos = hostCommandTimeoutNanos
             self.now = now
         }
     }
@@ -171,6 +182,13 @@ public actor ClaudeCodeBackend: AgentBackend {
     private let conflictCoordinator: ConflictCoordinator?
 
     private var handle: (any ProcessHandle)?
+    /// In-flight host `host_exec` command handles, keyed by a monotonic id. Tracked so Stop
+    /// (``interrupt``) and session teardown (``shutdown``) can reap a running host build/test — and
+    /// its whole process tree — instead of leaving it orphaned on the shared host (see ``runOnHost``).
+    /// Only host commands are tracked: VM/SSH exec runs in a disposable guest, where abandoning the
+    /// wait (Skip) is the right behavior and the guest is torn down wholesale.
+    private var inFlightHostHandles: [UInt64: any ProcessHandle] = [:]
+    private var hostCommandSeq: UInt64 = 0
     /// Name of the container the current run executes in (for the `finished` callback).
     private var activeContainerName: String?
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
@@ -296,6 +314,25 @@ public actor ClaudeCodeBackend: AgentBackend {
         // SIGKILLs the process group if it ignores the interrupt, so Stop always takes effect even
         // on a wedged agent. The session stays resumable — a follow-up turn re-spawns the process.
         handle?.interruptThenKill()
+        // Also reap any in-flight host command (a running `host_exec` build/test) AND its process
+        // tree — Stop means stop everything, and a leftover `swift test` would otherwise keep holding
+        // the shared trunk's build lock. Detached so interrupt() stays non-blocking; each reap
+        // self-bounds. runOnHost's own waitForExit then observes the kill and returns a real result.
+        let handles = Array(inFlightHostHandles.values)
+        inFlightHostHandles.removeAll()
+        for handle in handles { Task { await handle.terminateTree() } }
+    }
+
+    public func skipToolCall(_ call: ToolCall) async {
+        // Only the host/VM exec tools are skippable, and each carries a `command`. Route the Skip to
+        // this run's MCP server, which matches it against the in-flight handler by tool name + command
+        // and makes that handler return early with a "skipped" reply — abandoning a hung command
+        // without disturbing the rest of the turn. A non-skippable call or one already finished is a
+        // harmless no-op (nothing matches).
+        guard MCPApprovalServer.isSkippable(toolName: call.name),
+              let command = call.input["command"]?.stringValue
+        else { return }
+        await activeServer.skipToolCall(name: call.name, command: command)
     }
 
     public func shutdown() async {
@@ -307,6 +344,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         // control-container run): other sessions in that container are still using it, and a
         // future run of this backend re-`start()`s idempotently either way.
         await approvalServer.stop()
+        // Reap any in-flight host command (and its process tree) before returning — a running
+        // `host_exec` build/test must not outlive the session as an orphan holding the shared trunk's
+        // SwiftPM build lock. Done before the CLI-handle guard below so it runs even for a session
+        // that has no live CLI process (e.g. one torn down between turns).
+        await reapInFlightHostCommands()
         guard let handle else { return }
         handle.closeStdin()
         await handle.terminate()
@@ -2155,9 +2197,33 @@ public actor ClaudeCodeBackend: AgentBackend {
             stdinMode: .closed)
         do {
             let handle = try await processHost.launch(spec)
+            // Track it so Stop / session teardown can reap this command (and its process tree).
+            hostCommandSeq += 1
+            let commandID = hostCommandSeq
+            inFlightHostHandles[commandID] = handle
+            defer { inFlightHostHandles[commandID] = nil }
+
             // Drain both pipes concurrently so a full stderr buffer can't deadlock stdout.
             async let out = Self.collect(handle.stdoutLines)
             async let err = Self.collect(handle.stderrLines)
+
+            // Bound the wait: a hung host command (a deadlocked `swift test`, a wedged build) must not
+            // wedge the tool call forever — the MCP tool timeouts are pinned effectively infinite for
+            // human-in-the-loop calls, so nothing else caps this. On timeout, reap the WHOLE process
+            // tree (the login shell forks make/swift/xctest/…; killing just the shell orphans them and
+            // they keep the shared trunk's `.build` lock) and hand the agent a real result.
+            let timeout = configuration.hostCommandTimeoutNanos
+            guard await handle.waitForExit(within: timeout) else {
+                await handle.terminateTree()
+                let (stdout, stderr) = await (out, err)
+                let minutes = timeout / 1_000_000_000 / 60
+                let note = "… host command exceeded \(minutes)m with no exit and was terminated "
+                    + "(its process tree was killed). Re-run with a narrower scope, or increase the "
+                    + "host command timeout if it legitimately needs longer."
+                return .ran(
+                    exitCode: -1, stdout: stdout,
+                    stderr: stderr.isEmpty ? note : stderr + "\n" + note)
+            }
             let code = await handle.wait()
             let (stdout, stderr) = await (out, err)
             return .ran(exitCode: code, stdout: stdout, stderr: stderr)
@@ -2165,6 +2231,23 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .ran(
                 exitCode: -1, stdout: "",
                 stderr: "Failed to launch host command: \(error)")
+        }
+    }
+
+    /// Reap every in-flight host `host_exec` command and its process tree. Called on Stop
+    /// (``interrupt``) and session teardown (``shutdown``) so a running host build/test doesn't
+    /// outlive the turn/session as an orphan holding the shared trunk's SwiftPM build lock. Each
+    /// ``runOnHost`` also self-heals its own map entry via `defer`; clearing here first makes the
+    /// reap idempotent against that. Reaps run concurrently and each self-bounds (SIGTERM→SIGKILL
+    /// with a grace), so awaiting this stays quick even with several commands in flight.
+    private func reapInFlightHostCommands() async {
+        let handles = Array(inFlightHostHandles.values)
+        inFlightHostHandles.removeAll()
+        guard !handles.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for handle in handles {
+                group.addTask { await handle.terminateTree() }
+            }
         }
     }
 

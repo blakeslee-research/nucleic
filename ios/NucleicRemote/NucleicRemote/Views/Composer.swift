@@ -18,8 +18,10 @@ struct StartChatComposer: View {
     /// project page's "+", so the chat always lands in that project.
     var lockedProject: WireProject? = nil
     @State private var projectID: ProjectID?
-    /// Mesh dispatch: run on the project's own Mac (false) or auto-route to the best eligible
-    /// mesh host (true). Shown only when a connected peer could actually take it.
+    /// Carbon (mesh work queue): run on the project's own Mac (false) or on Carbon (true) —
+    /// auto-routed to the best eligible mesh host and kept on the optimal host between turns.
+    /// The phone itself can't run sessions, so every Carbon candidate is already "not here".
+    /// Shown only when a connected peer could actually take it.
     @State private var runOnMesh = false
     @State private var autoOverride: Bool?
     @State private var model: String?
@@ -87,18 +89,19 @@ struct StartChatComposer: View {
                     ? "Auto-approve is always on for Nucleic Control chats — they run autonomously."
                     : "Auto-approve safe actions; destructive ones still ask.")
             }
-            // Mesh dispatch: when an eligible peer holds this repo, offer "Auto (Mesh)" so the
-            // chat routes to whichever host fits rather than always its own owner.
+            // Carbon (mesh work queue): when an eligible peer holds this repo, offer "Carbon" so
+            // the chat routes to whichever host fits — and moves between hosts as availability
+            // changes — rather than always running on its own owner.
             if meshAvailable {
                 Menu {
                     Picker("Run on", selection: $runOnMesh) {
                         Text("This Mac").tag(false)
-                        Text("Mesh (automatic)").tag(true)
+                        Text("Carbon").tag(true)
                     }
                     .pickerStyle(.inline)
                 } label: {
                     Label(
-                        runOnMesh ? "Mesh" : "This Mac",
+                        runOnMesh ? "Carbon" : "This Mac",
                         systemImage: runOnMesh ? "antenna.radiowaves.left.and.right" : "desktopcomputer")
                         .font(.caption)
                         .foregroundStyle(Palette.accent)

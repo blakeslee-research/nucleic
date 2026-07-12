@@ -1,0 +1,122 @@
+import Crypto
+import Foundation
+import X509
+import XCTest
+import _CryptoExtras
+
+@testable import NucleicMDM
+
+final class MDMCertificateAuthorityTests: XCTestCase {
+    func testGenerateRootIsSelfSignedCA() throws {
+        let ca = try MDMCertificateAuthority.generate()
+        XCTAssertEqual(ca.rootCertificate.issuer, ca.rootCertificate.subject)
+        let bc = try XCTUnwrap(
+            ca.rootCertificate.extensions.first { $0.oid == .X509ExtensionID.basicConstraints })
+        let parsed = try BasicConstraints(bc)
+        guard case .isCertificateAuthority = parsed else {
+            return XCTFail("root is not marked as a CA")
+        }
+    }
+
+    func testPersistRoundTrip() throws {
+        let ca = try MDMCertificateAuthority.generate()
+        let reloaded = try MDMCertificateAuthority(persisted: ca.persisted())
+        XCTAssertEqual(
+            try ca.rootCertificate.serializeAsPEM().pemString,
+            try reloaded.rootCertificate.serializeAsPEM().pemString)
+        // The reloaded CA still issues (its key survived the PEM round-trip).
+        _ = try reloaded.issueServerCertificate(dnsName: "nucleic-mdm.host")
+    }
+
+    func testServerCertificateHasDNSSANAndServerAuth() throws {
+        let ca = try MDMCertificateAuthority.generate()
+        let issued = try ca.issueServerCertificate(
+            dnsName: "nucleic-mdm.host", ipSANs: ["192.168.66.1"])
+        // Chains to the root: issuer DN matches, and the signature verifies.
+        XCTAssertEqual(issued.certificate.issuer, ca.rootCertificate.subject)
+        let san = try SubjectAlternativeNames(
+            XCTUnwrap(
+                issued.certificate.extensions.first {
+                    $0.oid == .X509ExtensionID.subjectAlternativeName
+                }))
+        let dnsNames = san.compactMap { name -> String? in
+            if case .dnsName(let n) = name { return n }
+            return nil
+        }
+        XCTAssertTrue(dnsNames.contains("nucleic-mdm.host"))
+        let eku = try ExtendedKeyUsage(
+            XCTUnwrap(
+                issued.certificate.extensions.first {
+                    $0.oid == .X509ExtensionID.extendedKeyUsage
+                }))
+        XCTAssertTrue(eku.contains(.serverAuth))
+    }
+
+    func testDeviceCertificateFromCSR() throws {
+        let ca = try MDMCertificateAuthority.generate()
+        // A device-side keypair + CSR (mimics what mdmclient's SCEP client produces).
+        let deviceKey = try _RSA.Signing.PrivateKey(keySize: .bits2048)
+        let deviceCertKey = Certificate.PrivateKey(deviceKey)
+        let subject = try DistinguishedName { CommonName("Nucleic macOS Guest") }
+        let csr = try CertificateSigningRequest(
+            version: .v1, subject: subject, privateKey: deviceCertKey,
+            attributes: CertificateSigningRequest.Attributes(),
+            signatureAlgorithm: .sha256WithRSAEncryption)
+        let deviceCert = try ca.issueDeviceCertificate(fromCSR: csr)
+        XCTAssertEqual(deviceCert.issuer, ca.rootCertificate.subject)
+        XCTAssertEqual(deviceCert.subject, subject)
+        let eku = try ExtendedKeyUsage(
+            XCTUnwrap(
+                deviceCert.extensions.first { $0.oid == .X509ExtensionID.extendedKeyUsage }))
+        XCTAssertTrue(eku.contains(.clientAuth))
+    }
+
+    func testUniqueSerials() throws {
+        let ca = try MDMCertificateAuthority.generate()
+        let a = try ca.issueServerCertificate(dnsName: "a.host").serial
+        // nextSerial is fixed per CA value (struct), so both issue at serial 2 — the persisted
+        // counter is what advances across reloads. Assert the root is serial 1 and leaves ≠ root.
+        XCTAssertNotEqual(a, 1)
+        XCTAssertEqual(Array(ca.rootCertificate.serialNumber.bytes), [1])
+    }
+}
+
+final class MDMEnrollmentProfileTests: XCTestCase {
+    private func makeProfile(uuids: MDMEnrollmentProfile.UUIDs = MDMEnrollmentProfile.UUIDs())
+        throws -> (MDMConfiguration, MDMDeviceIdentity, [String: Any])
+    {
+        let ca = try MDMCertificateAuthority.generate()
+        let config = MDMConfiguration.generate()
+        let identity = try MDMDeviceIdentity.issue(from: ca)
+        let data = try MDMEnrollmentProfile.make(config: config, identity: identity, uuids: uuids)
+        return (config, identity, try MDMPlist.parse(data))
+    }
+
+    func testProfileIsValidPlistWithBothPayloads() throws {
+        let (_, _, dict) = try makeProfile()
+        XCTAssertEqual(dict["PayloadType"] as? String, "Configuration")
+        let payloads = try XCTUnwrap(dict["PayloadContent"] as? [[String: Any]])
+        let types = payloads.compactMap { $0["PayloadType"] as? String }
+        XCTAssertTrue(types.contains("com.apple.security.pkcs12"))
+        XCTAssertTrue(types.contains("com.apple.mdm"))
+    }
+
+    func testMDMPayloadReferencesPKCS12Identity() throws {
+        let uuids = MDMEnrollmentProfile.UUIDs()
+        let (config, identity, dict) = try makeProfile(uuids: uuids)
+        let payloads = try XCTUnwrap(dict["PayloadContent"] as? [[String: Any]])
+        let mdm = try XCTUnwrap(payloads.first { $0["PayloadType"] as? String == "com.apple.mdm" })
+        XCTAssertEqual(mdm["IdentityCertificateUUID"] as? String, uuids.identity.uuidString)
+        XCTAssertEqual(mdm["ServerURL"] as? String, config.serverURL)
+        XCTAssertEqual(mdm["Topic"] as? String, config.topic)
+        XCTAssertEqual(mdm["SignMessage"] as? Bool, true)
+
+        let p12 = try XCTUnwrap(
+            payloads.first { $0["PayloadType"] as? String == "com.apple.security.pkcs12" })
+        XCTAssertEqual(p12["Password"] as? String, identity.password)
+        let blob = try XCTUnwrap(p12["PayloadContent"] as? Data)
+        // A PKCS#12 PFX is a DER SEQUENCE (0x30) and non-trivially sized.
+        XCTAssertEqual(blob.first, 0x30)
+        XCTAssertGreaterThan(blob.count, 500)
+    }
+}

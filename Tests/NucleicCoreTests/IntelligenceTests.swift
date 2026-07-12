@@ -459,6 +459,31 @@ struct IntelligenceTests {
         #expect(HeuristicTurnClassifier.classify("   \n ") == .completed)
     }
 
+    @Test func waitingPostureCatchesDeadExternalWaitsButNotUserOrDone() {
+        // Self-declared autonomous waits on an *external* event → dead-ends in the single-shot
+        // turn model, so the caller should nudge them.
+        #expect(HeuristicTurnClassifier.isWaitingPosture(
+            "Kicked off the build in the background. I'll wait for it to finish and report back."))
+        #expect(HeuristicTurnClassifier.isWaitingPosture(
+            "The deploy is running. Once it completes I'll verify the health checks."))
+        #expect(HeuristicTurnClassifier.isWaitingPosture(
+            "I'll monitor the CI run and continue as soon as it goes green."))
+        #expect(HeuristicTurnClassifier.isWaitingPosture(
+            "Waiting for the other agent to hand off its results before I merge."))
+        // Waiting on the *user* is ordinary awaiting-input, not a dead wait — never nudge it.
+        #expect(!HeuristicTurnClassifier.isWaitingPosture(
+            "I've prepared both patches. I'll wait for your confirmation before applying."))
+        #expect(!HeuristicTurnClassifier.isWaitingPosture(
+            "Which of these would you prefer? Let me know and I'll proceed."))
+        #expect(!HeuristicTurnClassifier.isWaitingPosture(
+            "Ready when you are — waiting for you to pick a direction."))
+        // Plain completions and empties → not a wait.
+        #expect(!HeuristicTurnClassifier.isWaitingPosture(
+            "Fixed the login bug and added a regression test. All tests pass."))
+        #expect(!HeuristicTurnClassifier.isWaitingPosture("Done."))
+        #expect(!HeuristicTurnClassifier.isWaitingPosture("   \n "))
+    }
+
     @Test func completedRecapMergesDoneAndJustNowDropsNextAndHeadings() {
         let sectioned = """
             **Done:**

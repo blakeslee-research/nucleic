@@ -149,6 +149,14 @@ struct SessionDetailView: View {
     /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
     private var isArchived: Bool { session?.archived ?? false }
 
+    /// Another device's live typing in this chat's composer (mesh composer streaming). While
+    /// present, this composer is locked and renders the streamed draft; it unlocks when the
+    /// typer sends or goes idle (their tombstone — or the local expiry guard — clears it).
+    private var remoteTyping: ComposerTypingState? {
+        guard let id = session?.id else { return nil }
+        return store.composerTypingBySession[id]
+    }
+
     // Effective concrete values (never shows "Default"): the session's override, or
     // the app default. Selecting a value sets a concrete override.
     private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
@@ -1044,7 +1052,13 @@ struct SessionDetailView: View {
                             item: item,
                             onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
                             onLogin: startClaudeLogin,
-                            onOpenVMMonitor: { panels.revealVMMonitor() })
+                            onOpenVMMonitor: { panels.revealVMMonitor() },
+                            // Skip is offered for a local session's own running exec calls; a
+                            // peer-owned (mesh-viewed) session runs its exec on the owner, and there's
+                            // no remote-Skip command yet, so it stays hidden there.
+                            onSkip: (isArchived || store.openHostID != nil)
+                                ? nil
+                                : { call in Task { await store.skipOpenSessionToolCall(call) } })
                             .equatable()
                             .id(item.id)
                     }
@@ -1365,6 +1379,12 @@ struct SessionDetailView: View {
                 ComposerAttachmentBar(attachments: $attachments)
                     .padding(.trailing, sendButtonWidth + 8)
             }
+            // Someone is typing in this chat on another device: their draft streams in live
+            // here while the field below is locked (one typer per session at a time).
+            if let typing = remoteTyping {
+                remoteTypingBar(typing)
+                    .padding(.trailing, sendButtonWidth + 8)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 // Conversational sessions can always be resumed by sending — even
                 // after an interrupt or an errored turn — so the composer stays
@@ -1373,8 +1393,10 @@ struct SessionDetailView: View {
                 // when the box is empty and a send/queue arrow once the user types.
                 ChatInputField(
                     text: $draft,
-                    placeholder: isArchived ? "Unarchive to send messages…" : "Message the agent…",
-                    submitMode: submitMode, isEnabled: session != nil && !isArchived,
+                    placeholder: isArchived ? "Unarchive to send messages…"
+                        : remoteTyping.map { "\(typerName($0)) is typing…" } ?? "Message the agent…",
+                    submitMode: submitMode,
+                    isEnabled: session != nil && !isArchived && remoteTyping == nil,
                     height: $composerHeight, onSend: { _ in send() },
                     onAttach: { attachments.append(contentsOf: $0) },
                     onDropTargetedChanged: { composerDropTargeted = $0 })
@@ -1420,7 +1442,9 @@ struct SessionDetailView: View {
                     .help(isBusy
                         ? "Queue this message — it sends when the agent finishes its turn"
                         : submitMode.detail)
-                    .disabled(!canSend)
+                    // Locked while another device is typing here — the mesh-wide "one typer
+                    // per session" contract, matching the disabled field beside it.
+                    .disabled(!canSend || remoteTyping != nil)
                 }
             }
             HStack(spacing: 8) {
@@ -1468,6 +1492,52 @@ struct SessionDetailView: View {
         // Match the transcript's centered column so the input area and its
         // accessories never extend wider than the chat text above them.
         .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
+        // Stream this composer's draft to the mesh (throttled in the store) so every other
+        // device viewing this chat sees it live and locks its own composer; an emptied field —
+        // including the clear in `send()` — ends the typing and unlocks them.
+        .onChange(of: draft) { _, text in
+            guard let id = session?.id, !isArchived else { return }
+            store.composerDraftChanged(id, text: text)
+        }
+        // Switching chats (or closing to none) ends any streaming typing in the one we left.
+        .onChange(of: session?.id) { old, _ in
+            if let old { store.composerDraftEnded(old) }
+        }
+        .onDisappear {
+            if let id = session?.id { store.composerDraftEnded(id) }
+        }
+    }
+
+    /// The friendly label for a remote typer, never blank.
+    private func typerName(_ typing: ComposerTypingState) -> String {
+        typing.deviceName.isEmpty ? "Another device" : typing.deviceName
+    }
+
+    /// The live view of another device's in-progress draft for this chat, shown where the
+    /// queued pills sit while the field below is locked. Head-truncated: the tail is where the
+    /// typing is happening, so it's the part that must stay visible.
+    private func remoteTypingBar(_ typing: ComposerTypingState) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "ellipsis.bubble")
+                Text("\(typerName(typing)) is typing…")
+                Spacer(minLength: 0)
+            }
+            .font(.callout)
+            .foregroundStyle(composerAccent)
+            if !typing.text.isEmpty {
+                Text(typing.text)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(4)
+                    .truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+        .help("Someone is composing a message for this chat on another device. The composer unlocks when they send or stop.")
     }
 
     /// A "message queued" pill shown above the composer while a follow-up waits for the current
@@ -1534,6 +1604,9 @@ struct SessionDetailView: View {
     }
 
     private func send() {
+        // Locked while another device is typing here (mirrors the disabled field/button —
+        // this guards the keyboard path against a lock landing mid-keystroke).
+        guard remoteTyping == nil else { return }
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         // Allow an attachment-only message (no typed text), but never an empty send.
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }

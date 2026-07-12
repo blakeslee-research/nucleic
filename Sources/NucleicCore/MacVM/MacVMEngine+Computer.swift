@@ -21,6 +21,9 @@ extension MacVMEngine {
     static let screencapturePath = "/usr/sbin/screencapture"
     static let cliclickPath = "/usr/local/bin/cliclick"
     static let openPath = "/usr/bin/open"
+    /// A host AppKit/Virtualization call should finish in milliseconds. Bound it generously so an OS
+    /// framework stall cannot leave the MCP request (and therefore the chat turn) waiting forever.
+    static let surfaceComputerActionTimeoutSeconds: TimeInterval = 15
 
     /// Perform one computer-use action in the named guest and return the post-action screenshot
     /// (base64 JPEG, ready for the MCP image block) plus a short text summary. `screenshot` just
@@ -110,36 +113,48 @@ extension MacVMEngine {
 
         case "mouse_move":
             guard let px = x, let py = y else { return (nil, "mouse_move requires x and y.") }
-            await sendSurfaceInput(name: name, .move(x: px, y: py))
+            guard await sendSurfaceInputBounded(name: name, .move(x: px, y: py)) else {
+                return surfaceActionTimedOut(action)
+            }
 
         case "left_click", "right_click", "double_click":
             guard let px = x, let py = y else { return (nil, "\(action) requires x and y.") }
             let button: MacVMSurfaceInput.Button = action == "right_click" ? .right : .left
             let count = action == "double_click" ? 2 : 1
-            await sendSurfaceInput(name: name, .click(x: px, y: py, button: button, count: count))
+            guard await sendSurfaceInputBounded(
+                name: name, .click(x: px, y: py, button: button, count: count))
+            else { return surfaceActionTimedOut(action) }
 
         case "left_click_drag":
             guard let tx = x, let ty = y else {
                 return (nil, "left_click_drag requires x and y (the drag target).")
             }
-            let start = await surfaceCursor(name: name) ?? Point(x: tx, y: ty)
-            await sendSurfaceInput(name: name, .drag(fromX: start.x, fromY: start.y, toX: tx, toY: ty))
+            let start = await surfaceCursorBounded(name: name) ?? Point(x: tx, y: ty)
+            guard await sendSurfaceInputBounded(
+                name: name, .drag(fromX: start.x, fromY: start.y, toX: tx, toY: ty))
+            else { return surfaceActionTimedOut(action) }
 
         case "type":
             guard let text, !text.isEmpty else { return (nil, "type requires non-empty `text`.") }
-            await sendSurfaceInput(name: name, .text(text))
+            guard await sendSurfaceInputBounded(name: name, .text(text)) else {
+                return surfaceActionTimedOut(action)
+            }
 
         case "key":
             guard let chord = text, !chord.isEmpty else {
                 return (nil, "key requires a chord in `text` (e.g. \"cmd+s\").")
             }
-            await sendSurfaceInput(name: name, .key(chord: chord))
+            guard await sendSurfaceInputBounded(name: name, .key(chord: chord)) else {
+                return surfaceActionTimedOut(action)
+            }
 
         case "scroll":
             let (dx, dy) = Self.scrollDeltas(
                 direction: scrollDirection ?? "down", amount: max(1, min(scrollAmount ?? 3, 30)))
-            let pos = await surfaceCursor(name: name) ?? Point(x: 960, y: 600)
-            await sendSurfaceInput(name: name, .scroll(x: pos.x, y: pos.y, dx: dx, dy: dy))
+            let pos = await surfaceCursorBounded(name: name) ?? Point(x: 960, y: 600)
+            guard await sendSurfaceInputBounded(
+                name: name, .scroll(x: pos.x, y: pos.y, dx: dx, dy: dy))
+            else { return surfaceActionTimedOut(action) }
 
         case "launch_app":
             guard let app = text, !app.isEmpty else {
@@ -153,7 +168,7 @@ extension MacVMEngine {
             _ = try? await run(name: name, command: launch, workdir: nil)
 
         case "cursor_position":
-            let pos = await surfaceCursor(name: name)
+            let pos = await surfaceCursorBounded(name: name)
             return (nil, "Cursor position: \(pos.map { "\($0.x),\($0.y)" } ?? "unknown")")
 
         case "wait":
@@ -164,10 +179,44 @@ extension MacVMEngine {
             return (nil, "Unknown action '\(action)'.")
         }
 
-        if let shot = await captureSurfaceBase64(name: name) {
+        let shot = await withTimeout(Self.surfaceComputerActionTimeoutSeconds) { [self] in
+            await captureSurfaceBase64(name: name)
+        }
+        if let shot {
             return (shot, screenSummary(for: action))
         }
-        return (nil, "The action ran, but the host-side framebuffer capture came back empty.")
+        return (
+            nil,
+            "The action ran, but the host-side framebuffer capture returned no image or timed out."
+        )
+    }
+
+    /// Send one surface input without letting an unresponsive AppKit/Virtualization call pin the MCP
+    /// handler forever. `withTimeout` deliberately abandons a non-cooperative operation at the deadline.
+    private func sendSurfaceInputBounded(name: String, _ input: MacVMSurfaceInput) async -> Bool {
+        await withTimeout(Self.surfaceComputerActionTimeoutSeconds) { [self] () -> Bool? in
+            await sendSurfaceInput(name: name, input)
+            return true
+        } == true
+    }
+
+    /// Read the surface cursor under the same deadline as input and capture. A timeout is equivalent to
+    /// an unavailable position; drag/scroll already have safe coordinate fallbacks.
+    private func surfaceCursorBounded(name: String) async -> Point? {
+        await withTimeout(Self.surfaceComputerActionTimeoutSeconds) { [self] in
+            await surfaceCursor(name: name)
+        }
+    }
+
+    private func surfaceActionTimedOut(
+        _ action: String
+    ) -> (imageBase64: String?, summary: String) {
+        (
+            nil,
+            "The host-side '\(action)' action timed out after "
+                + "\(Int(Self.surfaceComputerActionTimeoutSeconds)) seconds. It may still complete; "
+                + "request a fresh screenshot before deciding whether to retry it."
+        )
     }
 
     /// Map a scroll direction + line amount to `(dx, dy)` wheel deltas (positive dy = up, positive

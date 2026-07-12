@@ -10,10 +10,6 @@ struct RootView: View {
     /// Whether the open chat's VM is up, sampled by `watchAutoVMMonitor`. Cached so docked-monitor
     /// triggers can re-decide immediately instead of waiting out the loop's 2-second tick.
     @State private var openSessionHasVM = false
-    /// Names of the VMs currently *suspended* (frozen in RAM), sampled by `watchAutoVMMonitor`. Cached
-    /// so the event-driven `syncPictureInPictureMonitor` calls can tell a paused guest from a live one
-    /// without re-polling — a suspended guest's PiP retracts until it resumes.
-    @State private var pausedVMNames: Set<String> = []
     /// The session whose running guest is assigned to the featured (top) PiP window. This is intentionally
     /// independent of openSession: it remains cached while its owner is selected (and the PiP is
     /// hidden), then appears immediately when the user switches to another session.
@@ -591,7 +587,6 @@ struct RootView: View {
             }
             let running = await store.runningMacVMs()
             let runningNames = running.map(\.name)
-            pausedVMNames = Set(running.filter(\.paused).map(\.name))
             let hasVM = openSessionHasRunningVM(in: runningNames)
             openSessionHasVM = hasVM
             // The user's hand-picked "top" card biases selection until its VM is gone (or its chat is
@@ -652,20 +647,15 @@ struct RootView: View {
     /// cached owner immediately; switching back retracts it. A docked monitor for a different, active
     /// session can remain live alongside the PiP.
     ///
-    /// A *suspended* guest is frozen in RAM — a still, not a live screen — so the floating monitor
-    /// retracts while its VM is paused (see the cached `pausedVMNames`) and re-floats when it resumes.
+    /// A *suspended* guest stays floated, not retracted: the monitor shows the frozen still it grabbed the
+    /// instant it paused under a "Paused" overlay (see ``VMMonitorPanel``), so a suspended VM in the stack
+    /// keeps its card rather than yanking the whole PiP away.
     private func syncPictureInPictureMonitor() {
         guard MacVMSettings.pictureInPictureVMMonitors,
               let session = pictureInPictureVMSession,
               session.id != store.openSessionID
         else {
             VMMonitorPiPController.shared.hide()
-            return
-        }
-        let macVMName = MacVMManager.vmName(for: session.id)
-        let linuxVMName = MacVMManager.linuxVMName(for: session.id)
-        if pausedVMNames.contains(macVMName) || pausedVMNames.contains(linuxVMName) {
-            VMMonitorPiPController.shared.hideForSuspension()
             return
         }
         // Exclude the featured session from the fan candidates it hands to the controller only if it
@@ -1102,6 +1092,18 @@ struct RootView: View {
                 // actions apply here (they'd no-op without a controller), so only offer Delete to
                 // dismiss the local record.
                 if summary.movedTo == nil {
+                    // Autoship hit a failure or conflict and lit the sidebar's "needs attention"
+                    // alarm — the breathing amber pulse plus the warning triangle. Offer an explicit
+                    // "Acknowledge" to quiet it without opening the chat. Opening already retires a
+                    // *failure* marker, but a conflict marker persists until the work lands, so this
+                    // is the only by-hand way to dismiss that one. Local-only: the mesh wire has no
+                    // acknowledge verb yet (mirrors "Mark Done").
+                    if summary.hostID == nil, summary.autoShipFailed || summary.autoShipConflict {
+                        Button("Acknowledge", systemImage: "checkmark.shield") {
+                            Task { await store.acknowledgeAutoShipAlarm(summary) }
+                        }
+                        Divider()
+                    }
                     // "Awaiting Input" that's actually done: let the user flip it to "Done" by hand
                     // (its disposition becomes `.completed`) so a chat stuck on the wrong state can be
                     // cleared without sending it another turn. Only offered while the row reads

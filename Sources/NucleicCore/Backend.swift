@@ -624,8 +624,20 @@ public protocol AgentBackend: Sendable {
     /// Cooperative interrupt of the current turn (keeps session resumable).
     func interrupt() async
 
+    /// Abandon a single in-flight tool call that appears stuck (the user tapped **Skip** on it),
+    /// returning a synthetic "skipped" result to the agent so it stops blocking on that call and
+    /// moves on — without interrupting the rest of the turn. Only the long-running host/VM exec calls
+    /// support this; every other call (and any backend without the notion) is a no-op.
+    func skipToolCall(_ call: ToolCall) async
+
     /// Terminate the process/connection and release resources.
     func shutdown() async
+}
+
+extension AgentBackend {
+    /// Default: nothing to skip. Backends without abandonable in-flight tool calls (Codex, Grok)
+    /// inherit this no-op.
+    public func skipToolCall(_ call: ToolCall) async {}
 }
 
 public enum BackendError: Error, Sendable {

@@ -187,6 +187,52 @@ public enum HeuristicTurnClassifier {
         ]
         return askMarkers.contains(where: tail.contains) ? .awaitingInput : .completed
     }
+
+    /// Whether an agent's final reply ends by declaring it will **wait for an external event**
+    /// (a build, a background task/subagent, a timer, another agent) and be resumed *later* —
+    /// as opposed to finishing, or asking the *user* something.
+    ///
+    /// This matters because Nucleic runs each Claude turn as a single foreground process with
+    /// stdin closed (``ClaudeCodeBackend/Configuration/closeStdinAfterPrompt``): the CLI's own
+    /// harness loop — the thing that would fire a `ScheduleWakeup`/`Monitor`/background-task
+    /// notification and re-invoke the model on the next tick — does not outlive the turn. So a
+    /// turn that ends in this posture *dead-ends*: nothing re-activates the agent. The caller
+    /// uses this to inject one bounded automatic continuation instead of letting the chat sit
+    /// idle forever (AppStore §classifyDisposition).
+    ///
+    /// Deliberately conservative about the *user*-directed case: a turn that waits on the user
+    /// ("waiting for your confirmation") is ordinary `.awaitingInput` — the user will reply, and
+    /// nudging it would be wrong. Those are excluded both by reusing ``classify(_:)`` (a
+    /// user-facing ask lands as `.awaitingInput`) and by an explicit "…for you…" screen. A false
+    /// positive costs at most one extra continuation (the caller bounds it to once per streak); a
+    /// false negative just preserves today's dead-end, so the list leans inclusive.
+    public static func isWaitingPosture(_ reply: String) -> Bool {
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        // A turn that ends by asking the user is ordinary awaiting-input, not a dead wait.
+        if classify(reply) == .awaitingInput { return false }
+        let tail = String(trimmed.suffix(400)).lowercased()
+        // Explicitly user-directed waits: the user is the trigger, so let it await them normally.
+        let userDirected = [
+            "wait for your", "waiting for you", "for your response", "for your confirmation",
+            "for your approval", "for your go-ahead", "for your input", "for your reply",
+            "for you to", "your input", "your confirmation", "your go-ahead",
+        ]
+        if userDirected.contains(where: tail.contains) { return false }
+        // Self-declared, autonomous "I'll be resumed later" phrasings.
+        let waitMarkers = [
+            "i'll wait", "i will wait", "i'll be waiting", "i am waiting", "i'm waiting",
+            "waiting for", "wait for the", "wait until", "once it's done", "once it finishes",
+            "once it completes", "once the", "when it's done", "when it finishes",
+            "when it completes", "as soon as", "i'll monitor", "i will monitor",
+            "i'll keep monitoring", "i'll keep an eye", "i'll check back", "i'll circle back",
+            "i'll follow up", "in the meantime", "standing by", "stand by", "i'll resume",
+            "i'll continue once", "i'll proceed once", "i'll report back", "i'll poll",
+            "i'll watch for", "watching for", "awaiting", "let it run", "i'll be here",
+            "check back on", "circle back", "until it completes", "until it finishes",
+        ]
+        return waitMarkers.contains(where: tail.contains)
+    }
 }
 
 /// Pure, local fallback — no model required.

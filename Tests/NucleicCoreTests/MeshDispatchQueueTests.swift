@@ -4,10 +4,10 @@ import NucleicProtocol
 
 @testable import NucleicCore
 
-/// The durable mesh-dispatch queue (mesh dispatch): a chat asked to run on the mesh with no
-/// eligible runner is parked and retried, and cleaned up when its project goes away. Driven
-/// with the dispatching host opting *out* of accepting dispatches itself (so "here" isn't a
-/// candidate) and no peers — the realistic "nowhere to place it now" state.
+/// The durable mesh-dispatch queue (Carbon): a chat asked to run on Carbon with no eligible
+/// runner is parked and retried, and cleaned up when its project goes away. The dispatching
+/// device is NEVER its own candidate ("Carbon" means "anywhere on the mesh but here"), so a
+/// peerless host is always the "nowhere to place it now" state.
 @MainActor
 @Suite("Mesh dispatch queue", .serialized, .isolatedContainerSettings)
 struct MeshDispatchQueueTests {
@@ -29,14 +29,11 @@ struct MeshDispatchQueueTests {
     @Test func parksWhenNoRunnerAndClearsOnProjectDelete() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
-        // The dispatching host opts out of accepting dispatches, so it isn't its own candidate.
-        MeshDispatchSettings.acceptsDispatch = false
-        defer { UserDefaults.standard.removeObject(forKey: MeshDispatchSettings.acceptsKey) }
         let store = makeStore(repo: repo)
         let project = try #require(
             await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
 
-        // No peers + local opted out ⇒ nowhere to place it ⇒ durably queued (nil landing).
+        // No peers ⇒ nowhere to place it ⇒ durably queued (nil landing).
         let landing = await store.dispatchChatToMesh(project: project, message: "run the suite")
         #expect(landing == nil)
         #expect(store.queuedMeshDispatchCount == 1)
@@ -50,18 +47,21 @@ struct MeshDispatchQueueTests {
         #expect(store.queuedMeshDispatchCount == 0)
     }
 
-    @Test func landsLocallyWhenTheHostAcceptsDispatch() async throws {
+    /// Carbon never selects the dispatching device: even a host that ACCEPTS inbound mesh
+    /// dispatches (the default) won't run its own Carbon job locally — with no peers, the chat
+    /// parks in the durable queue instead of quietly landing "here". ("Here" is the composer's
+    /// separate, explicit run target.)
+    @Test func neverLandsOnTheDispatchingDeviceItself() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
-        // Default (accepts) ⇒ "here" is a valid placement; a local project always lands, never queues.
         UserDefaults.standard.removeObject(forKey: MeshDispatchSettings.acceptsKey)
         let store = makeStore(repo: repo)
         let project = try #require(
             await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let landing = await store.dispatchChatToMesh(project: project, message: "go here")
-        // It landed (here, since there are no peers) and nothing was queued.
-        let sessionID = try #require(landing?.sessionID)
-        #expect(await store.liveSnapshot(sessionID) != nil)
-        #expect(store.queuedMeshDispatchCount == 0)
+        let landing = await store.dispatchChatToMesh(project: project, message: "go elsewhere")
+        #expect(landing == nil)
+        #expect(store.queuedMeshDispatchCount == 1)
+        // Nothing started locally.
+        #expect(await store.sessionSummaries().isEmpty)
     }
 }

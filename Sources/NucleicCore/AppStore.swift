@@ -608,6 +608,14 @@ public final class AppStore: ConflictArbiter {
     private var autoTitles: [SessionID: String] = [:]
     private var renamedSessions: Set<SessionID> = []
 
+    /// Sessions that ended a turn in a dead "I'll wait for an external event" posture and have
+    /// already received their one automatic continuation this streak (AppStore §classifyDisposition).
+    /// Nucleic's single-shot turn model means such a wait never resumes on its own; we nudge the
+    /// agent back to a *foreground* wait exactly once, then let the chat surface as awaiting-input
+    /// if it insists on waiting again. Cleared when the agent next makes progress (a non-waiting
+    /// turn end) or the user sends a fresh message, so a *later* distinct wait earns its own nudge.
+    private var autoContinuedWaiting: Set<SessionID> = []
+
     /// When true, `openTodos` is ordered by the stored triage ranking instead of FIFO.
     public private(set) var triageSortEnabled = false
     /// A background triage pass is in flight (the Triage button shows a spinner). True
@@ -972,6 +980,23 @@ public final class AppStore: ConflictArbiter {
     public internal(set) var runnerPresenceByHost: [String: RunnerPresence] = [:]
     /// Debounce for `publishRunnerPresence` (presence publishes on change, never as a heartbeat).
     var presencePublishTask: Task<Void, Never>?
+    /// The live remote typer per session (mesh composer streaming) — folded from
+    /// `composer.typing` casts, *other* devices only (this device's own entries are skipped, so
+    /// a typer never locks itself). Views lock the session's composer and render the streamed
+    /// draft while an entry is present; expiry-guarded locally so a typer that vanished without
+    /// its tombstone can't leave the composer locked.
+    public internal(set) var composerTypingBySession: [SessionID: ComposerTypingState] = [:]
+    /// Composer-streaming publisher bookkeeping, keyed by session: the throttle's in-flight
+    /// trailing-edge publish, the last publish time, the newest not-yet-published draft, the
+    /// idle-stop timer, and which device the session's current entry was published for (this
+    /// Mac itself, or the client it relays — the tombstone must name the same device).
+    var composerPublishTasks: [SessionID: Task<Void, Never>] = [:]
+    var composerLastPublishAt: [SessionID: Date] = [:]
+    var composerPendingText: [SessionID: String] = [:]
+    var composerIdleTasks: [SessionID: Task<Void, Never>] = [:]
+    var composerPublishedDevice: [SessionID: (deviceID: String, deviceName: String)] = [:]
+    /// Watcher-side expiry timers for `composerTypingBySession` (the crash guard).
+    var composerRemoteExpiryTasks: [SessionID: Task<Void, Never>] = [:]
     /// Cached repo-identity descriptors (root commit / normalized remote are stable; probing is
     /// a git round-trip we don't want on every presence publish).
     var projectDescriptorCache: [ProjectID: ProjectDescriptor] = [:]
@@ -984,6 +1009,12 @@ public final class AppStore: ConflictArbiter {
     public internal(set) var queuedMeshDispatchCount = 0
     /// Single-flight guard for `retryQueuedMeshDispatches`.
     var reconcilingDispatches = false
+    /// Carbon rebalancing (mesh work queue) — per-session cooldown stamps (a session that just
+    /// moved, or just declined to, isn't re-evaluated for `carbonRebalanceCooldown` seconds),
+    /// the in-flight guard, and the debounced sweep task armed by turn ends + presence changes.
+    var carbonRebalanceLastAttempt: [SessionID: Date] = [:]
+    var carbonRebalancingSessions: Set<SessionID> = []
+    var carbonRebalanceSweepTask: Task<Void, Never>?
     /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
     /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
     /// fingerprint is stable across launches and matches the one peers see for this host, so
@@ -1031,6 +1062,11 @@ public final class AppStore: ConflictArbiter {
     private var lastGossipedRoster: MeshRosterPush?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
     public private(set) var meshPeers: [PeerClient.PeerPresence] = []
+    /// The Carbon mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
+    /// of structural mesh events (peer churn, presence folds, dispatch/rebalance decisions,
+    /// transfer phases) the Carbon Mesh Viewer window renders live. Fed by `meshDiag` at the
+    /// mesh choke points; every record also lands on the "mesh" unified-logging category.
+    public let meshDiagnostics = MeshDiagnosticsLog()
 
     /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
     /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
@@ -2803,14 +2839,15 @@ public final class AppStore: ConflictArbiter {
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
-        attachments: [PendingAttachment] = [], reveal: Bool = true
+        attachments: [PendingAttachment] = [], reveal: Bool = true,
+        carbonOriginDeviceID: String? = nil
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let id = try await createSession(
                 in: project, title: RandomName.generate(), prompt: text, base: base,
                 model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip,
-                attachments: attachments)
+                attachments: attachments, carbonOriginDeviceID: carbonOriginDeviceID)
             if reveal { openSessionID = id }
             return id
         } catch {
@@ -2909,6 +2946,7 @@ public final class AppStore: ConflictArbiter {
     public func sendToSession(_ id: SessionID, _ text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let controller = controllers[id] else { return }
+        autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
         do {
             try await controller.sendInput(AgentInput(text: trimmed), display: QueuedMessage(text: text))
             maybeNameSession(id, firstMessage: trimmed)
@@ -4728,7 +4766,7 @@ public final class AppStore: ConflictArbiter {
                 // IP but isn't a live, meter-worthy VM. A running guest is one that's up and reachable.
                 let status: ControlVMStatus
                 if entry.resuming { status = .resuming }
-                else if entry.paused { status = .suspended }
+                else if entry.paused { status = .suspended(toDisk: entry.suspendedToDisk) }
                 else if entry.ipAddress == nil { status = .booting }
                 else { status = .running }
                 vms.append(ControlVMEntry(
@@ -5137,7 +5175,7 @@ public final class AppStore: ConflictArbiter {
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
         autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
-        spawnedBy: SessionID? = nil, startRun: Bool = true
+        spawnedBy: SessionID? = nil, startRun: Bool = true, carbonOriginDeviceID: String? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
@@ -5234,6 +5272,7 @@ public final class AppStore: ConflictArbiter {
             model: resolvedModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
+            carbonOriginDeviceID: carbonOriginDeviceID,
             createdAt: now(), updatedAt: now())
 
         // Supervisor-side Orchestra channel: spawn workers, then drive them with supervise/reply.
@@ -5661,6 +5700,7 @@ public final class AppStore: ConflictArbiter {
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        autoContinuedWaiting.remove(sessionID)  // a fresh user message ends any dead-wait streak
         // Drop any attached files into the session's working tree and fold their paths into the
         // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
         // Keep the original text and per-file references separately so a message that ends up
@@ -5801,6 +5841,17 @@ public final class AppStore: ConflictArbiter {
         await controller.interrupt()
     }
 
+    /// Abandon a single stuck tool call in the open session (the user tapped **Skip** on a running
+    /// host/VM exec card) so the agent stops blocking on it and continues the turn. Local sessions
+    /// only — the button is not surfaced for a peer-owned session (its exec runs on the owner, and
+    /// there's no mesh command for a remote Skip yet), so a remote open session never reaches here.
+    public func skipOpenSessionToolCall(_ call: ToolCall) async {
+        guard openHostID == nil,
+              let sessionID = openSessionID, let controller = controllers[sessionID]
+        else { return }
+        await controller.skipToolCall(call)
+    }
+
     public func renameOpenSession(to title: String) async {
         if await sendToOpenSessionOwner({ .renameSession($0, title) },
             onSent: { if var s = openSession { s.title = title; openSession = s } }) { return }
@@ -5905,6 +5956,15 @@ public final class AppStore: ConflictArbiter {
         await setSessionArchived(summary.id, archived)
     }
 
+    /// Acknowledge (dismiss) the autoship alarm on a sidebar row. Local-only for now: a peer
+    /// Mac owns its own autoship markers and the mesh wire has no acknowledge verb yet, so a
+    /// remote row falls through to a no-op rather than silently doing nothing surprising —
+    /// the caller only offers the menu item on local rows (mirrors "Mark Done").
+    public func acknowledgeAutoShipAlarm(_ summary: SessionSummary) async {
+        guard summary.hostID == nil else { return }
+        await acknowledgeAutoShipAlarm(summary.id)
+    }
+
     public func deleteSession(_ summary: SessionSummary) async {
         if let hostID = summary.hostID {
             if openSessionID == summary.id, openHostID == hostID { openSessionID = nil }
@@ -5957,6 +6017,22 @@ public final class AppStore: ConflictArbiter {
     public func markSessionDone(_ id: SessionID) async {
         await mutateSession(id) { await $0.setDisposition(.completed) }
         await suspendVMIfCompleted(id)
+    }
+
+    /// Dismiss the sidebar's "autoship needs attention" alarm (the breathing pulse + warning
+    /// triangle) for a chat whose autoship hit a hard failure (`autoShipFailed`) or a merge
+    /// conflict (`autoShipConflict`). This is the explicit "I've seen it" the user reaches for
+    /// from the sidebar's context menu without opening the chat — opening it already retires a
+    /// *failure* marker (`clearAutoShipFailedSeen`), but a conflict marker deliberately persists
+    /// until the work lands, so this is the only non-destructive way to quiet it by hand. Clears
+    /// both markers (neither bumps `updatedAt`, so acknowledging never reorders the sidebar) and
+    /// leaves `autoShip` itself untouched — a conflict chat stays armed and re-ships on the next
+    /// clean merge. A no-op when neither marker is set.
+    public func acknowledgeAutoShipAlarm(_ id: SessionID) async {
+        await mutateSession(id) {
+            await $0.clearAutoShipFailed()
+            await $0.clearAutoShipConflict()
+        }
     }
 
     public func setSessionArchived(_ id: SessionID, _ archived: Bool) async {
@@ -6452,6 +6528,9 @@ public final class AppStore: ConflictArbiter {
             classifyDisposition(sessionID, controller, outcome: finished.outcome)
             // Mesh dispatch: the active-session count changed — refresh the presence card.
             publishRunnerPresence()
+            // Carbon: a turn just ended — the between-turn window where a managed session may
+            // move to a strictly better host. Debounced; no-ops when nothing here is managed.
+            scheduleCarbonRebalanceSweep()
         }
         // A finished turn is the first point where the agent's actions can sharpen a
         // weak first-message title; attempt the one-time post-run rename.
@@ -6605,9 +6684,14 @@ public final class AppStore: ConflictArbiter {
         // invalidates every view that read the property — and most events change the
         // transcript without changing the session record or the approval queue.
         if openSession != snapshot.session { openSession = snapshot.session }
-        applyOpenTranscript(history, for: sessionID)
+        let toolStructureMaybeChanged = applyOpenTranscript(history, for: sessionID)
         if openApprovals != snapshot.pendingApprovals { openApprovals = snapshot.pendingApprovals }
-        regenerateToolGroupSummaries()  // summarize any newly-settled tool-call groups
+        // Only re-run the O(transcript) tool-summary pass when the events just applied could actually
+        // have changed a tool group (a tool started/finished, a note/file/approval landed, …). A refresh
+        // that added only prose/thinking deltas — most of a streaming turn — leaves the groups untouched,
+        // so skipping the scan there removes an O(n) main-actor pass from the ~12/sec streaming refresh.
+        // Force it on turn end as a backstop so a group settling exactly at run end is never missed.
+        if toolStructureMaybeChanged || turnEnded { regenerateToolGroupSummaries() }
         if turnEnded { regenerateSummary() }
     }
 
@@ -7143,6 +7227,24 @@ public final class AppStore: ConflictArbiter {
     /// you" from "the agent finished" and the open session's summary card can switch to
     /// a done recap. Runs off the main loop; the controller ignores a stale
     /// classification if a new turn has since started.
+    /// The one automatic continuation injected when a turn dead-ends in an external-wait posture
+    /// (see `classifyDisposition`). Steers the agent to wait *inside* a turn or finish now, because
+    /// Nucleic's single-shot turn model (`ClaudeCodeBackend.closeStdinAfterPrompt`) has no
+    /// background loop to resume a deferred wait. Prefixed like the Orchestra continuation so the
+    /// transcript-visible message reads as a Nucleic injection, not something the user typed.
+    static let deadWaitContinuationPrompt = """
+        [Nucleic] Your turn ended while waiting for something to happen on its own, but this \
+        environment runs each turn as a single foreground turn — there is no background loop that \
+        will wake you later, so a deferred or scheduled wait (a ScheduleWakeup, a background-task \
+        notification, or just "I'll check back once it's done") never resumes. If you still need to \
+        wait for an external event, wait for it *within this turn*: block in the foreground — e.g. a \
+        shell loop that sleeps and re-checks the condition, or a command that only returns once it's \
+        ready — or, if you're waiting for a signal from another Nucleic session, call \
+        `nucleic_wait_for_message`, which parks this turn until the message arrives. If waiting \
+        isn't actually necessary, finish the remaining work now and give your final result. Do not \
+        end your turn expecting to be resumed automatically.
+        """
+
     private func classifyDisposition(
         _ sessionID: SessionID, _ controller: SessionController, outcome: RunFinished.Outcome
     ) {
@@ -7154,6 +7256,36 @@ public final class AppStore: ConflictArbiter {
             guard let reply = HeuristicSummary.lastTurn(events).reply,
                   !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return }
+            // Single-shot turn model: this environment runs each turn as one foreground process
+            // (`ClaudeCodeBackend.closeStdinAfterPrompt`), so the CLI's own harness loop — the one
+            // that would fire a ScheduleWakeup/Monitor/background-task notification and re-invoke
+            // the agent on a later tick — does not outlive the turn. An agent that ends a clean
+            // turn declaring it will wait for some *external* event therefore dead-ends: nothing
+            // re-activates it, and worse, a done-looking "…and I'll report back" reads to the
+            // classifier as `.completed` and would ship/tear the chat down. Detect that posture and
+            // inject one bounded automatic continuation steering it to a foreground wait (mirroring
+            // the Orchestra supervisor's own "waiting for the workers" recovery). Gated: a clean
+            // turn only; never an Orchestra supervisor (its dedicated continuation handles that in
+            // `ingestUI`); at most once per stuck streak (`autoContinuedWaiting`). A session parked
+            // in `nucleic_wait_for_message` never reaches here — that wait keeps the turn running.
+            if outcome == .completed,
+               self.orchestraCoordinators[sessionID] == nil,
+               !self.autoContinuedWaiting.contains(sessionID),
+               HeuristicTurnClassifier.isWaitingPosture(reply),
+               // Genuinely idle: a user follow-up queued mid-turn already flipped the session back
+               // to `.running` (it starts the instant this turn ends), so don't inject a nudge
+               // behind the real message the user is about to have answered.
+               await controller.snapshot.session.status == .awaitingInput {
+                self.autoContinuedWaiting.insert(sessionID)
+                // Not `.completed`: keep the chat out of the ship/teardown path while the
+                // continuation spins a fresh turn back up.
+                await controller.setDisposition(.awaitingInput)
+                try? await controller.sendInput(AgentInput(text: Self.deadWaitContinuationPrompt))
+                return
+            }
+            // A non-waiting ending is real progress — clear the one-nudge guard so a *later*
+            // distinct wait is eligible for its own continuation.
+            self.autoContinuedWaiting.remove(sessionID)
             let disposition = await intelligence.classifyTurn(lastReply: reply)
             await controller.setDisposition(disposition)
             let snapshot = await controller.snapshot
@@ -7324,10 +7456,34 @@ public final class AppStore: ConflictArbiter {
     /// Single guarded writer for `openTranscript`: only applies if it's still the
     /// open session and the snapshot is at least as complete as what's shown, so a
     /// late-arriving stale read can never shorten the transcript.
-    private func applyOpenTranscript(_ events: [AgentEvent], for sessionID: SessionID) {
-        guard sessionID == openSessionID, events.count >= openTranscript.count else { return }
+    /// Reassign the open transcript. Returns whether the newly-appended events could have changed the
+    /// **summarizable tool-group structure** — so a caller can skip the O(transcript) tool-summary pass
+    /// when a refresh added only pure prose/thinking/usage deltas (the bulk of a streaming turn). The
+    /// scan is over just the appended suffix (O(delta), tiny during streaming); any tool-group change is
+    /// necessarily caused by a tool/note/file/approval/error/run event, which is in that suffix.
+    @discardableResult
+    private func applyOpenTranscript(_ events: [AgentEvent], for sessionID: SessionID) -> Bool {
+        guard sessionID == openSessionID, events.count >= openTranscript.count else { return false }
+        let newSuffix = events[openTranscript.count...]
+        let toolStructureMaybeChanged = newSuffix.contains { Self.affectsToolGroups($0) }
         openTranscript = events
         openTranscriptVersion &+= 1
+        return toolStructureMaybeChanged
+    }
+
+    /// Whether an event can alter the summarizable tool-group structure. `false` for the pure display
+    /// deltas — prose, thinking, user text, usage tallies, and session/turn markers — that make up most
+    /// of a streaming turn and never create, complete, or re-sign a tool group. Everything else (tool
+    /// lifecycle, input deltas, results, file changes, approvals, notes, errors, run end) is treated as
+    /// possibly-affecting, so the tool-summary pass still runs whenever it genuinely might matter.
+    private static func affectsToolGroups(_ event: AgentEvent) -> Bool {
+        switch event.kind {
+        case .assistantText, .thinking, .userText, .usage, .rateLimit, .codexUsage,
+             .sessionStarted, .turnCompleted, .raw:
+            return false
+        default:
+            return true
+        }
     }
 
     /// Reconcile a session's "completed but not yet opened" flag so the sidebar shows an
@@ -7551,6 +7707,8 @@ public final class AppStore: ConflictArbiter {
                 syncActiveTransports = Set(transports).subtracting(failed.keys)
                 syncTransportHealth = health
                 syncRunning = true
+                meshDiag(.peer, "mesh service started",
+                    detail: syncActiveTransports.map(\.label).sorted().joined(separator: ", "))
                 await refreshPairedDevices()
                 await startPeerClient(identity: identity, store: store, host: host)
             } catch {
@@ -7884,6 +8042,7 @@ public final class AppStore: ConflictArbiter {
         relayAccess = nil
         syncActiveTransports = []
         syncTransportHealth = [:]
+        if syncRunning { meshDiag(.peer, "mesh service stopped") }
         syncRunning = false
         pairingQR = nil
         if hadTailnet {
@@ -8001,6 +8160,7 @@ public final class AppStore: ConflictArbiter {
         peerPresenceTask = Task { [weak self] in
             for await peers in presenceStream {
                 guard let self, !Task.isCancelled else { break }
+                self.recordMeshPeerChanges(from: self.meshPeers, to: peers)
                 self.meshPeers = peers
                 await self.reconcileTranscriptSync()
             }
@@ -8438,6 +8598,9 @@ extension AppStore: SyncHostBridge {
             // Mesh casting: served whenever the metadata store persists casts (GRDB v27) —
             // both the cockpit Mac and nucleicd run that store.
             canCast: database is any CastPersisting,
+            // Live composer streaming rides the cast machinery, so it's available exactly
+            // when casting is.
+            canStreamComposer: database is any CastPersisting,
             // Mesh dispatch: this host answers `startChat(requestID:)` with a correlated,
             // idempotent `chatStarted` (whether it *accepts* is the Settings toggle, checked
             // per request — the capability is the protocol contract, not the policy).
@@ -8570,6 +8733,9 @@ extension AppStore: SyncHostBridge {
             },
             didActivate: { [weak self] session in
                 await self?.activateTransferredSession(session)
+            },
+            mirroredTranscript: { [weak self] sessionID, _, minSeq in
+                await self?.mirroredTranscriptForTransfer(sessionID, minSeq: minSeq)
             })
         let importer = SessionTransferImporter(
             store: database, worktrees: worktrees, environment: environment,
@@ -8578,6 +8744,16 @@ extension AppStore: SyncHostBridge {
             now: { [now] in now() })
         _transferImporter = importer
         return importer
+    }
+
+    /// The transfer importer's mesh-mirror fast path: this Mac's mirrored copy of an inbound
+    /// session's transcript, when the mirror is complete through the offer's `lastSeq`. Events
+    /// carry canonical source-assigned seqs (mirrored verbatim over the authenticated channel),
+    /// so a current mirror IS the transcript the source would stream — the importer adopts it
+    /// and the source skips the transcript item entirely.
+    func mirroredTranscriptForTransfer(_ sessionID: SessionID, minSeq: UInt64) async -> URL? {
+        guard await mirrorStore.heldSeq(sessionID) >= minSeq else { return nil }
+        return await mirrorStore.url(sessionID)
     }
 
     /// Reconcile transfers left mid-flight by a crash/quit (mesh P5 relaunch recovery). Called once
@@ -8600,6 +8776,7 @@ extension AppStore: SyncHostBridge {
         isRecoveringTransfers = true
         defer { isRecoveringTransfers = false }
         guard let locks = try? await database.allActiveTransfers(), !locks.isEmpty else { return }
+        meshDiag(.transfer, "recovering \(locks.count) interrupted transfer(s)")
         var hadOrphanedInboundStaging = false
         for lock in locks {
             switch (lock.direction, lock.state) {
@@ -8704,6 +8881,7 @@ extension AppStore: SyncHostBridge {
         let summary = SessionSummary(session, pendingApprovalCount: 0)
         upsertSummary(summary)
         broadcast(.sessionUpdated(wireSummary(for: session)))
+        meshDiag(.transfer, "transfer in: \"\(session.title)\" activated here")
         // Fleet activity feed: the session arrived here from its source Mac.
         recordFeedEvent(
             .transferredIn, session: session,
@@ -8712,15 +8890,20 @@ extension AppStore: SyncHostBridge {
     }
 
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
-        await transferImporter().receiveOffer(offer, from: deviceID)
+        meshDiag(.transfer, "transfer in: offer from \(meshHostLabel(deviceID))",
+            detail: "id \(offer.transferID.prefix(8))")
+        return await transferImporter().receiveOffer(offer, from: deviceID)
     }
     public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
         await transferImporter().receiveChunk(chunk)
     }
     public func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
-        await transferImporter().receiveCommit(transferID)
+        meshDiag(.transfer, "transfer in: commit received", detail: "id \(transferID.prefix(8))")
+        return await transferImporter().receiveCommit(transferID)
     }
     public func receiveTransferCancel(_ transferID: String) async {
+        meshDiag(.transfer, level: .warning, "transfer in: cancelled by source",
+            detail: "id \(transferID.prefix(8))")
         await transferImporter().receiveCancel(transferID)
     }
 
@@ -8826,6 +9009,8 @@ extension AppStore: SyncHostBridge {
             throw SessionTransferError.rejected(.internalError, message: "Couldn't package the session: \(error)")
         }
 
+        meshDiag(.transfer,
+            "transfer out: \"\(session.title)\" → \(meshHostLabel(peerDeviceID))")
         let coordinator = SessionTransferCoordinator(
             session: session, project: project, worktree: worktree,
             destinationDeviceID: peerDeviceID, package: package, channel: channel,
@@ -8836,13 +9021,20 @@ extension AppStore: SyncHostBridge {
             // Past the tombstone: the session is durably moved. Shut the (already-detached) source
             // controller down for good, regardless of the missing ack — the destination will
             // activate on the redelivered commit. The DB tombstone + transfer lock survive.
+            meshDiag(.transfer, level: .warning,
+                "transfer out: \"\(session.title)\" committed but unconfirmed — recovery finishes it")
             await close()
             await finalizeMovedTeardown(id, controller: controller)
             throw SessionTransferError.committedButUnconfirmed
         } catch {
+            meshDiag(.transfer, level: .error,
+                "transfer out: \"\(session.title)\" failed pre-tombstone — session stays",
+                detail: "\(error)")
             await close(); restore()  // pre-tombstone failure — the session lives here again
             throw error
         }
+        meshDiag(.transfer,
+            "transfer out: \"\(session.title)\" committed to \(meshHostLabel(peerDeviceID))")
         await close()
         await finalizeMovedTeardown(id, controller: controller)
     }
@@ -9162,7 +9354,8 @@ extension AppStore: SyncHostBridge {
         _ = await startChat(
             in: project, message: request.message, model: request.model, effort: request.effort,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
-            auto: request.auto, attachments: attachments, reveal: false)
+            auto: request.auto, attachments: attachments, reveal: false,
+            carbonOriginDeviceID: request.carbonOriginDeviceID)
         await pushDashboard()
     }
 
@@ -9190,7 +9383,8 @@ extension AppStore: SyncHostBridge {
         guard let sessionID = await startChat(
             in: project, message: request.message, model: request.model, effort: request.effort,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
-            auto: request.auto, attachments: attachments, reveal: false)
+            auto: request.auto, attachments: attachments, reveal: false,
+            carbonOriginDeviceID: request.carbonOriginDeviceID)
         else {
             return WireChatStarted(
                 requestID: requestID,
@@ -9344,6 +9538,7 @@ extension AppStore: SyncHostBridge {
         // `Read` tool can open them. A turn with no attachments passes through untouched, so the
         // ordinary text-only path is unaffected.
         let (materialized, display) = await materializeRemoteAttachments(input, forSession: id)
+        autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
         try await controller.sendInput(materialized, display: display)
         // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
         // (carrying `queuedMessage`) so the phone's composer reflects the queued state.
@@ -9456,8 +9651,15 @@ extension AppStore: SyncHostBridge {
             appendToActivityFeed([cast])
             deliverMeshMessages([cast])
             updateRunnerPresence([cast])
+            updateComposerTyping([cast])
+            // Diagnostics: typing casts are throttled-per-keystroke and would flood the log;
+            // the viewer shows live typing through `composerTypingBySession` instead.
+            if channel != MeshCastChannel.composerTyping {
+                meshDiag(.cast, "cast → \(channel) #\(cast.castSeq)")
+            }
         } catch {
             castLog.error("cast publish failed on \(channel, privacy: .public): \(error)")
+            meshDiag(.cast, level: .error, "cast publish failed on \(channel)", detail: "\(error)")
         }
     }
 
@@ -9569,9 +9771,11 @@ extension AppStore: SyncHostBridge {
             key: castOriginID, payload: payload)
     }
 
-    /// This host's own presence card — also the local candidate the dispatcher ranks (Mesh may
-    /// legitimately pick "here"). `backends` is left empty in v1 (= unknown; the scorer skips
-    /// the backend filter for an empty list) until per-provider availability is threaded in.
+    /// This host's own presence card — what peers rank us by, and the "current owner" side of a
+    /// Carbon rebalance comparison. Never a candidate for our own Carbon dispatch ("Carbon"
+    /// excludes the issuing device by definition — the local run is the composer's "Here").
+    /// `backends` is left empty in v1 (= unknown; the scorer skips the backend filter for an
+    /// empty list) until per-provider availability is threaded in.
     func localRunnerPresence() async -> RunnerPresence? {
         RunnerPresence(
             hostName: syncHostName, kind: meshSelfKind, canRunAgents: true,
@@ -9626,13 +9830,168 @@ extension AppStore: SyncHostBridge {
         var changed = false
         for cast in casts where cast.channel == MeshCastChannel.runnerPresence {
             guard let key = cast.key, let presence = RunnerPresence.decode(cast) else { continue }
+            let previous = runnerPresenceByHost[key]
             runnerPresenceByHost[key] = presence
             changed = true
+            // Diagnostics: a re-fold of an identical card (catch-up replay) isn't a change.
+            if previous != presence {
+                let cap = presence.maxConcurrent.map(String.init) ?? "∞"
+                meshDiag(.presence,
+                    "presence: \(meshHostLabel(key)) \(presence.activeSessionCount)/\(cap) active",
+                    detail: "dispatch \(presence.acceptsMeshDispatch ? "on" : "off")"
+                        + " · \(presence.projects.count) project(s)"
+                        + (presence.canCreateProjects ? " · can clone" : ""))
+            }
         }
         // A runner's presence just changed (came online / freed capacity / added a project) — a
         // chance to place a parked dispatch. Fire-and-forget + single-flight.
         if changed, queuedMeshDispatchCount > 0 {
             Task { [weak self] in await self?.retryQueuedMeshDispatches() }
+        }
+        // …and the "a more optimal host opened after a turn" moment for idle Carbon-managed
+        // sessions sitting here — re-rank them against the fresh card (debounced).
+        if changed { scheduleCarbonRebalanceSweep() }
+    }
+
+    // MARK: Live composer streaming (the "composer.typing" state channel)
+
+    /// A session composer's draft changed on THIS Mac — stream it to the mesh (throttled) and
+    /// (re)arm the idle stop. An emptied field ends the typing immediately (the tombstone
+    /// unlocks every watcher) rather than streaming an empty draft.
+    public func composerDraftChanged(_ sessionID: SessionID, text: String) {
+        guard !text.isEmpty else { composerDraftEnded(sessionID); return }
+        streamComposerText(sessionID, text: text, deviceID: castOriginID, deviceName: syncHostName)
+    }
+
+    /// Typing in THIS Mac's composer finished — sent, cleared, or the chat closed.
+    public func composerDraftEnded(_ sessionID: SessionID) {
+        endComposerTyping(sessionID, deviceID: castOriginID)
+    }
+
+    /// A client's live composer report (`ClientMsg.composerTyping`) — republish it on the
+    /// client's behalf, stamped with the authenticated connection's identity (a client can't
+    /// cast, and can't forge who is typing). The idle stop is armed here too, so a phone that
+    /// vanishes mid-word still gets its entry tombstoned for the whole mesh.
+    public func receiveComposerTyping(_ typing: WireComposerTyping, from deviceID: String) async {
+        guard typing.active, !typing.text.isEmpty else {
+            endComposerTyping(typing.sessionID, deviceID: deviceID)
+            return
+        }
+        let label = pairedDevices.first { $0.deviceID == deviceID }?.label
+        let name = label.flatMap { $0.isEmpty ? nil : $0 } ?? "another device"
+        streamComposerText(typing.sessionID, text: typing.text, deviceID: deviceID, deviceName: name)
+    }
+
+    /// Publisher core: remember the newest draft + whose it is, arm the idle stop, and flush
+    /// through the throttle — immediately when the window is clear, else as one trailing
+    /// publish when it closes (watchers always converge on the final text).
+    private func streamComposerText(
+        _ sessionID: SessionID, text: String, deviceID: String, deviceName: String
+    ) {
+        // A different device took over the session's key (a race — composers lock while
+        // someone types, so takeover is exceptional; last writer wins): drop the previous
+        // holder's pending state so its trailing publish can't resurrect stale text.
+        if let held = composerPublishedDevice[sessionID], held.deviceID != deviceID {
+            composerPublishTasks[sessionID]?.cancel()
+            composerPublishTasks[sessionID] = nil
+            composerPendingText[sessionID] = nil
+        }
+        composerPublishedDevice[sessionID] = (deviceID, deviceName)
+        composerPendingText[sessionID] = text
+        scheduleComposerIdleStop(sessionID, deviceID: deviceID)
+        guard composerPublishTasks[sessionID] == nil else { return }  // trailing edge armed
+        let elapsed = now().timeIntervalSince(composerLastPublishAt[sessionID] ?? .distantPast)
+        let delay = max(0, ComposerTypingState.minPublishInterval - elapsed)
+        composerPublishTasks[sessionID] = Task { [weak self] in
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            guard !Task.isCancelled else { return }
+            await self?.flushComposerDraft(sessionID)
+        }
+    }
+
+    /// One throttle-window flush: publish the newest pending draft as the session's state entry.
+    private func flushComposerDraft(_ sessionID: SessionID) async {
+        composerPublishTasks[sessionID] = nil
+        guard let text = composerPendingText.removeValue(forKey: sessionID),
+              let device = composerPublishedDevice[sessionID] else { return }
+        composerLastPublishAt[sessionID] = now()
+        let state = ComposerTypingState(
+            sessionID: sessionID, deviceID: device.deviceID, deviceName: device.deviceName,
+            text: text, at: now())
+        guard let payload = state.encodedCastPayload() else { return }
+        await publishCast(
+            channel: MeshCastChannel.composerTyping, typeID: ComposerTypingState.typeID,
+            key: sessionID.rawValue, payload: payload)
+    }
+
+    /// End a device's typing for a session (send / cleared / idle / relay said stop): drop the
+    /// publisher bookkeeping and — if anything was actually published — tombstone the state
+    /// entry so every watcher unlocks. Device-guarded: an end from a device that no longer
+    /// holds the session's entry (a stale race loser) clears nothing.
+    private func endComposerTyping(_ sessionID: SessionID, deviceID: String) {
+        guard let held = composerPublishedDevice[sessionID], held.deviceID == deviceID else { return }
+        composerPublishTasks[sessionID]?.cancel()
+        composerPublishTasks[sessionID] = nil
+        composerPendingText[sessionID] = nil
+        composerIdleTasks[sessionID]?.cancel()
+        composerIdleTasks[sessionID] = nil
+        composerPublishedDevice[sessionID] = nil
+        guard composerLastPublishAt.removeValue(forKey: sessionID) != nil else { return }
+        let tombstone = ComposerTypingState(
+            sessionID: sessionID, deviceID: held.deviceID, deviceName: held.deviceName,
+            text: "", at: now())
+        guard let payload = tombstone.encodedCastPayload() else { return }
+        Task { [weak self] in
+            await self?.publishCast(
+                channel: MeshCastChannel.composerTyping, typeID: ComposerTypingState.typeID,
+                key: sessionID.rawValue, payload: payload, deleted: true)
+        }
+    }
+
+    /// Re-arm the typer-side idle stop: `idleTimeout` with no fresh draft ends the typing.
+    private func scheduleComposerIdleStop(_ sessionID: SessionID, deviceID: String) {
+        composerIdleTasks[sessionID]?.cancel()
+        composerIdleTasks[sessionID] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(ComposerTypingState.idleTimeout))
+            guard !Task.isCancelled else { return }
+            self?.endComposerTyping(sessionID, deviceID: deviceID)
+        }
+    }
+
+    /// Fold composer-typing casts into the watcher projection: fresh entries from other devices
+    /// lock (and render into) the session's composer; tombstones — and local expiry, for a
+    /// typer that vanished without one — unlock it.
+    private func updateComposerTyping(_ casts: [WireCast]) {
+        for cast in casts where cast.channel == MeshCastChannel.composerTyping {
+            guard let state = ComposerTypingState.decode(cast) else { continue }
+            if cast.deleted {
+                guard composerTypingBySession[state.sessionID]?.deviceID == state.deviceID
+                else { continue }
+                composerTypingBySession[state.sessionID] = nil
+                composerRemoteExpiryTasks[state.sessionID]?.cancel()
+                composerRemoteExpiryTasks[state.sessionID] = nil
+                continue
+            }
+            // Own typing (echoed back through the local publish fold) never locks this
+            // composer; an entry already past its window (a catch-up replay) never locks at all.
+            guard state.deviceID != castOriginID, state.isFresh(at: now()) else { continue }
+            composerTypingBySession[state.sessionID] = state
+            scheduleComposerRemoteExpiry(state.sessionID, publishedAt: state.at)
+        }
+    }
+
+    /// Arm (or re-arm) the watcher-side expiry for a session's typing entry.
+    private func scheduleComposerRemoteExpiry(_ sessionID: SessionID, publishedAt: Date) {
+        composerRemoteExpiryTasks[sessionID]?.cancel()
+        let deadline = publishedAt.addingTimeInterval(ComposerTypingState.staleTimeout)
+        let delay = max(0, deadline.timeIntervalSince(now()))
+        composerRemoteExpiryTasks[sessionID] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            guard let entry = self.composerTypingBySession[sessionID],
+                  !entry.isFresh(at: self.now()) else { return }
+            self.composerTypingBySession[sessionID] = nil
+            self.composerRemoteExpiryTasks[sessionID] = nil
         }
     }
 
@@ -9699,11 +10058,14 @@ extension AppStore: SyncHostBridge {
     /// The durable dispatch queue, when the store provides one.
     private var meshDispatchStore: (any MeshDispatchPersisting)? { database as? MeshDispatchPersisting }
 
-    /// Dispatch a new chat to the abstract **Mesh** destination. Ranks eligible runners (self
-    /// included), routes with a correlated idempotent ack + timeout-retry + candidate fallback,
-    /// and **queues the chat durably when no runner is free right now** — it starts
-    /// automatically when one comes online (`retryQueuedMeshDispatches`). Returns the landing
-    /// (host, session), or nil when it was queued / the project couldn't be identified.
+    /// Dispatch a new chat to the abstract **Carbon** destination: the best eligible host on the
+    /// mesh **other than this device** ("Carbon" means "anywhere but here" — the local run is the
+    /// composer's separate "Here" target). Routes with a correlated idempotent ack +
+    /// timeout-retry + candidate fallback, and **queues the chat durably when no runner is free
+    /// right now** — it starts automatically when one comes online
+    /// (`retryQueuedMeshDispatches`). The landed session is stamped Carbon-managed (this device
+    /// as its origin), so its owner keeps it on the optimal host between turns. Returns the
+    /// landing (host, session), or nil when it was queued / the project couldn't be identified.
     @discardableResult
     public func dispatchChatToMesh(
         project: Project, message: String, model: String? = nil, effort: String? = nil,
@@ -9711,9 +10073,12 @@ extension AppStore: SyncHostBridge {
     ) async -> (hostID: String, sessionID: SessionID)? {
         let descriptors = await projectDescriptors()
         guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
-            lastError = "Mesh dispatch: couldn't identify this project's repository."
+            lastError = "Carbon dispatch: couldn't identify this project's repository."
+            meshDiag(.dispatch, level: .error,
+                "dispatch failed: repository unidentifiable", detail: project.name)
             return nil  // permanent — never queued
         }
+        meshDiag(.dispatch, "Carbon dispatch: new chat in \(project.name)")
         if let landed = await attemptMeshDispatch(
             project: project, descriptor: descriptor, message: message,
             model: model, effort: effort, auto: auto, reveal: true) {
@@ -9722,7 +10087,9 @@ extension AppStore: SyncHostBridge {
         // Transient: no runner free now — park it durably and retry when one appears.
         await enqueueMeshDispatch(
             project: project, message: message, model: model, effort: effort, auto: auto)
-        lastError = "No mesh runner is free right now — the chat is queued and starts when one comes online."
+        lastError = "No Carbon host is free right now — the chat is queued and starts when one comes online."
+        meshDiag(.dispatch, level: .warning,
+            "no Carbon host free — chat parked durably", detail: project.name)
         return nil
     }
 
@@ -9744,9 +10111,13 @@ extension AppStore: SyncHostBridge {
         reconcilingDispatches = true
         defer { reconcilingDispatches = false }
         let queued = (try? await store.queuedMeshDispatches()) ?? []
+        if !queued.isEmpty {
+            meshDiag(.dispatch, "retrying \(queued.count) parked dispatch(es)")
+        }
         for record in queued {
             guard let project = projectsByID[record.projectID], !project.isArchived else {
                 try? await store.removeMeshDispatch(id: record.id)  // project gone — drop it
+                meshDiag(.dispatch, level: .warning, "parked dispatch dropped — project gone")
                 continue
             }
             let descriptors = await projectDescriptors()
@@ -9758,6 +10129,7 @@ extension AppStore: SyncHostBridge {
                 project: project, descriptor: descriptor, message: record.message,
                 model: record.model, effort: record.effort, auto: record.auto, reveal: false) != nil {
                 try? await store.removeMeshDispatch(id: record.id)
+                meshDiag(.dispatch, "parked dispatch placed", detail: project.name)
             }
         }
         await refreshQueuedDispatchCount()
@@ -9770,15 +10142,16 @@ extension AppStore: SyncHostBridge {
     /// One placement attempt: rank candidates and try them in order (clone-first when a cloner is
     /// picked). Returns the landing, or nil when nothing could take it (the caller decides whether
     /// to queue). Never queues; never emits the "no runner" error itself.
+    ///
+    /// Carbon's exclusion invariant lives here: this device is never a candidate — the composer's
+    /// "Carbon" target means "the best host on the mesh *other than* the one the job was issued
+    /// from", and the origin rides the request (`carbonOriginDeviceID`) so the landed session's
+    /// between-turn rebalancing keeps honoring it.
     private func attemptMeshDispatch(
         project: Project, descriptor: ProjectDescriptor, message: String,
         model: String?, effort: String?, auto: Bool?, reveal: Bool
     ) async -> (hostID: String, sessionID: SessionID)? {
         var candidates: [MeshDispatchScorer.Candidate] = []
-        if let local = await localRunnerPresence() {
-            candidates.append(MeshDispatchScorer.Candidate(
-                hostID: castOriginID, presence: local, live: true, canAcknowledgeDispatch: true))
-        }
         for (hostID, presence) in runnerPresenceByHost where hostID != castOriginID {
             let peer = meshPeers.first { $0.deviceID == hostID }
             candidates.append(MeshDispatchScorer.Candidate(
@@ -9795,19 +10168,14 @@ extension AppStore: SyncHostBridge {
                 candidates: candidates, project: descriptor,
                 backend: nil, excluding: excluded, cloneURL: cloneURL).first
             else {
+                meshDiag(.dispatch, level: .warning,
+                    "dispatch unplaced: no eligible host",
+                    detail: "\(candidates.count) candidate(s) known"
+                        + (excluded.isEmpty ? "" : ", \(excluded.count) declined"))
                 return nil  // exhausted — the caller queues it (or reports failure)
             }
-            if pick.hostID == castOriginID {
-                // Mesh picked "here" — the ordinary local start (a holder; never a clone).
-                if let sessionID = await startChat(
-                    in: project, message: message, model: model, effort: effort,
-                    auto: auto, reveal: reveal
-                ) {
-                    return (castOriginID, sessionID)
-                }
-                excluded.insert(pick.hostID)
-                continue
-            }
+            meshDiag(.dispatch,
+                "dispatch → \(meshHostLabel(pick.hostID))\(pick.mustClone ? " (clone-first)" : "")")
             // A cloner pick: seed the repo onto the runner first, then dispatch into it. A clone
             // failure/timeout cools the candidate down and falls through to the next.
             let targetProjectID: ProjectID
@@ -9819,13 +10187,15 @@ extension AppStore: SyncHostBridge {
                         branch: project.defaultBranch.value, timeout: .seconds(180)) {
                 targetProjectID = cloned
             } else {
+                meshDiag(.dispatch, level: .warning,
+                    "clone on \(meshHostLabel(pick.hostID)) failed — trying next candidate")
                 excluded.insert(pick.hostID)
                 continue
             }
             let requestID = UUID().uuidString
             let request = StartChatRequest(
                 projectID: targetProjectID, message: message, model: model, effort: effort,
-                auto: auto, requestID: requestID)
+                auto: auto, requestID: requestID, carbonOriginDeviceID: castOriginID)
             // One ack window, then one idempotent re-send to the SAME candidate — never a
             // fresh requestID at a new host while the first could still be starting.
             var outcome = await sendDispatch(request, to: pick.hostID, timeout: .seconds(10))
@@ -9839,14 +10209,176 @@ extension AppStore: SyncHostBridge {
                     _ = await peerClient.sendCommand(.listSessions, to: pick.hostID)
                     _ = await peerClient.sendCommand(.listDashboard, to: pick.hostID)
                 }
+                meshDiag(.dispatch, "chat started on \(meshHostLabel(pick.hostID))",
+                    detail: "session \(sessionID.short)")
                 if reveal { openSessionID = sessionID }
                 return (pick.hostID, sessionID)
             }
             if let failure = outcome?.error {
                 lastError = "\(meshPeers.first { $0.deviceID == pick.hostID }?.label ?? "Mesh host"): \(failure)"
+                meshDiag(.dispatch, level: .warning,
+                    "\(meshHostLabel(pick.hostID)) declined dispatch — trying next candidate",
+                    detail: failure)
+            } else {
+                meshDiag(.dispatch, level: .warning,
+                    "no ack from \(meshHostLabel(pick.hostID)) — trying next candidate")
             }
             excluded.insert(pick.hostID)
         }
+    }
+
+    // MARK: Carbon rebalancing — keep managed sessions on the optimal host between turns
+
+    /// How long a Carbon session rests after a rebalance evaluation (moved or declined) before
+    /// it's considered again. Belt-and-braces on top of the scorer's hysteresis margin.
+    static let carbonRebalanceCooldown: TimeInterval = 120
+
+    /// Arm (or re-arm) the debounced Carbon rebalance sweep. Fired on turn ends and on
+    /// runner-presence changes ("a more optimal host opened") — the debounce coalesces the
+    /// burst both produce and lets the just-finished turn's status/presence settle first.
+    func scheduleCarbonRebalanceSweep() {
+        carbonRebalanceSweepTask?.cancel()
+        carbonRebalanceSweepTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            await self?.sweepCarbonRebalance()
+        }
+    }
+
+    /// One sweep: every idle Carbon-managed session on this host is re-ranked against the mesh,
+    /// and moves when a strictly better host is open. Never touches a session mid-turn (the
+    /// quiescence gates below + the transfer classifier's own re-check).
+    func sweepCarbonRebalance() async {
+        for (id, controller) in controllers where !transferringSessions.contains(id) {
+            let session = await controller.snapshot.session
+            guard session.carbonOriginDeviceID != nil else { continue }
+            await rebalanceCarbonSession(session)
+        }
+    }
+
+    /// Evaluate one Carbon-managed session for a between-turn move, and run the move when a
+    /// strictly better host is open. Gates, in order: not already moving; quiescent
+    /// (`awaitingInput` — never mid-turn); nobody on the mesh is typing a follow-up into it
+    /// (the `composer.typing` cast — moving a chat out from under a half-typed message would
+    /// strand the draft); not an autoship chat (its post-turn merge pipeline must not race a
+    /// transfer); past the per-session cooldown. Then the shared scorer decides: candidates are
+    /// every presence-known peer except this host and the session's Carbon origin device, and
+    /// the pick must beat our load by `MeshDispatchScorer.rebalanceMargin`.
+    ///
+    /// The move itself is the ordinary session transfer (2-phase commit, git bundle + mesh-
+    /// mirrored transcript), and the Carbon marker rides the transfer record — so the new owner
+    /// picks up the management duty and this host keeps only the tombstone.
+    func rebalanceCarbonSession(_ session: Session) async {
+        let id = session.id
+        guard let originDeviceID = session.carbonOriginDeviceID,
+              !carbonRebalancingSessions.contains(id),
+              !transferringSessions.contains(id),
+              !session.archived,
+              session.status == .awaitingInput,
+              composerTypingBySession[id] == nil,
+              !session.autoShip
+        else { return }
+        if let last = carbonRebalanceLastAttempt[id],
+           now().timeIntervalSince(last) < Self.carbonRebalanceCooldown { return }
+        guard let project = projectsByID[session.projectID],
+              let descriptor = await projectDescriptors()
+                  .first(where: { $0.projectID == project.id }),
+              let local = await localRunnerPresence()
+        else { return }
+
+        var candidates: [MeshDispatchScorer.Candidate] = []
+        for (hostID, presence) in runnerPresenceByHost
+        where hostID != castOriginID && hostID != originDeviceID {
+            guard let peer = meshPeers.first(where: { $0.deviceID == hostID }) else { continue }
+            candidates.append(MeshDispatchScorer.Candidate(
+                hostID: hostID, presence: presence,
+                live: peer.connected,
+                canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
+                canReceiveSessionTransfer: peer.canReceiveSessionTransfer))
+        }
+        guard let pick = MeshDispatchScorer.rebalanceTarget(
+            current: local, candidates: candidates, project: descriptor)
+        else {
+            meshDiag(.rebalance, "\"\(session.title)\" stays here (no better host)",
+                detail: "local load "
+                    + String(format: "%.2f", MeshDispatchScorer.loadRatio(local))
+                    + " · \(candidates.count) candidate(s)")
+            return
+        }
+
+        meshDiag(.rebalance, "rebalancing \"\(session.title)\" → \(meshHostLabel(pick.hostID))")
+        carbonRebalanceLastAttempt[id] = now()
+        carbonRebalancingSessions.insert(id)
+        defer { carbonRebalancingSessions.remove(id) }
+        do {
+            try await moveSession(id, to: pick.hostID)
+            meshDiag(.rebalance, "\"\(session.title)\" moved to \(meshHostLabel(pick.hostID))")
+        } catch SessionTransferError.committedButUnconfirmed {
+            // Durably moved; only the ack is missing — recovery finishes it. Not a failure.
+            meshDiag(.rebalance,
+                "\"\(session.title)\" moved to \(meshHostLabel(pick.hostID)) (ack pending)")
+        } catch {
+            // A background rebalance never alarms the user — the session simply stays here and
+            // the cooldown keeps it from thrashing against a host that just rejected it.
+            meshDiag(.rebalance, level: .warning,
+                "rebalance of \"\(session.title)\" failed — staying here", detail: "\(error)")
+        }
+    }
+
+    // MARK: Carbon mesh diagnostics (MeshDiagnostics.swift)
+
+    /// Record one structural event on the mesh-diagnostics log (and the "mesh" unified-logging
+    /// category). Structural metadata only — never prompt/draft/message content.
+    func meshDiag(
+        _ category: MeshDiagnosticsEvent.Category, level: MeshDiagnosticsEvent.Level = .info,
+        _ message: String, detail: String? = nil
+    ) {
+        meshDiagnostics.record(category, level: level, message, detail: detail, at: now())
+    }
+
+    /// A friendly display label for a mesh host id, for diagnostics rows/log lines: this host's
+    /// own name, a paired peer's label, the presence card's host name, or a short id prefix.
+    public func meshHostLabel(_ hostID: String) -> String {
+        if hostID == castOriginID { return syncHostName }
+        if let peer = meshPeers.first(where: { $0.deviceID == hostID }), !peer.label.isEmpty {
+            return peer.label
+        }
+        if let name = runnerPresenceByHost[hostID]?.hostName, !name.isEmpty { return name }
+        return String(hostID.prefix(8))
+    }
+
+    /// The chats parked in the durable mesh-dispatch queue, for the viewer's queue section.
+    /// (The message body stays out of the UI — the viewer shows project/date/model only.)
+    public func queuedMeshDispatchRecords() async -> [MeshDispatchRecord] {
+        guard let store = meshDispatchStore else { return [] }
+        return (try? await store.queuedMeshDispatches()) ?? []
+    }
+
+    /// Every in-flight transfer lock (both directions), for the viewer's transfers section.
+    public func activeTransferDiagnostics() async -> [SessionTransferLock] {
+        (try? await database.allActiveTransfers()) ?? []
+    }
+
+    /// Every Carbon-managed session on this host plus its rebalance bookkeeping, for the
+    /// viewer's Carbon sessions section.
+    public func carbonSessionDiagnostics() async -> [CarbonSessionDiagnostic] {
+        var out: [CarbonSessionDiagnostic] = []
+        for (id, controller) in controllers {
+            let session = await controller.snapshot.session
+            guard let origin = session.carbonOriginDeviceID, !session.archived else { continue }
+            let last = carbonRebalanceLastAttempt[id]
+            let remaining = last.map {
+                max(0, Self.carbonRebalanceCooldown - now().timeIntervalSince($0))
+            } ?? 0
+            out.append(CarbonSessionDiagnostic(
+                sessionID: id, title: session.title,
+                projectName: projectsByID[session.projectID]?.name ?? "",
+                originDeviceID: origin, status: session.status,
+                isRebalancing: carbonRebalancingSessions.contains(id)
+                    || transferringSessions.contains(id),
+                lastRebalanceAttempt: last, cooldownRemaining: remaining))
+        }
+        return out.sorted { $0.title < $1.title }
     }
 
     // MARK: Mesh messaging (the "messages" channel)
@@ -10087,6 +10619,8 @@ extension AppStore: SyncHostBridge {
                     appendToActivityFeed(fresh)
                     deliverMeshMessages(fresh)
                     updateRunnerPresence(fresh)
+                    updateComposerTyping(fresh)
+                    recordCastIngest(fresh, from: deviceID, catchUp: false)
                 }
             case .catchUp(let batch):
                 if batch.reset {
@@ -10100,6 +10634,8 @@ extension AppStore: SyncHostBridge {
                         appendToActivityFeed(batch.casts)
                         deliverMeshMessages(batch.casts)
                         updateRunnerPresence(batch.casts)
+                        updateComposerTyping(batch.casts)
+                        recordCastIngest(batch.casts, from: deviceID, catchUp: true)
                     }
                 } else {
                     let fresh = try await castStore.ingestCasts(batch.casts)
@@ -10108,12 +10644,54 @@ extension AppStore: SyncHostBridge {
                         appendToActivityFeed(fresh)
                         deliverMeshMessages(fresh)
                         updateRunnerPresence(fresh)
+                        updateComposerTyping(fresh)
+                        recordCastIngest(fresh, from: deviceID, catchUp: true)
                     }
                 }
             }
         } catch {
             castLog.error("peer cast ingest failed: \(error)")
+            meshDiag(.cast, level: .error,
+                "peer cast ingest failed from \(meshHostLabel(deviceID))", detail: "\(error)")
         }
+    }
+
+    /// Diagnostics: the peer-presence deltas worth a log row — connects (with the transport the
+    /// dial landed on), disconnects (with the dialer's last error, when it kept one), and a live
+    /// connection re-forming over a different transport (Wi-Fi ⇄ tailnet ⇄ relay).
+    private func recordMeshPeerChanges(
+        from old: [PeerClient.PeerPresence], to new: [PeerClient.PeerPresence]
+    ) {
+        let oldByID = Dictionary(old.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
+        for peer in new {
+            let label = peer.label.isEmpty ? String(peer.deviceID.prefix(8)) : peer.label
+            let before = oldByID[peer.deviceID]
+            if peer.connected, before?.connected != true {
+                meshDiag(.peer,
+                    "peer connected: \(label) via \(peer.transport?.label ?? "unknown transport")")
+            } else if !peer.connected, before?.connected == true {
+                meshDiag(.peer, level: .warning,
+                    "peer disconnected: \(label)", detail: peer.lastError)
+            } else if peer.connected, let before, before.connected,
+                      before.transport != peer.transport {
+                meshDiag(.peer,
+                    "peer \(label) switched to \(peer.transport?.label ?? "unknown transport")")
+            }
+        }
+    }
+
+    /// Diagnostics: summarize one ingest fan-out as a single log row ("casts ⇐ Studio —
+    /// activity×3, runner.presence×1"). Typing casts are skipped (throttled per keystroke —
+    /// they'd flood the log; the viewer shows live typing via `composerTypingBySession`).
+    private func recordCastIngest(_ casts: [WireCast], from deviceID: String, catchUp: Bool) {
+        let visible = casts.filter { $0.channel != MeshCastChannel.composerTyping }
+        guard !visible.isEmpty else { return }
+        let byChannel = Dictionary(grouping: visible, by: \.channel)
+            .map { "\($0.key)×\($0.value.count)" }
+            .sorted().joined(separator: ", ")
+        meshDiag(.cast,
+            "casts ⇐ \(meshHostLabel(deviceID))\(catchUp ? " (catch-up)" : "")",
+            detail: byChannel)
     }
 
     /// Split a catch-up into ordered `CastCatchUp` batches (≤ `maxCastsPerBatch`), the last one

@@ -752,6 +752,54 @@ import Testing
 
     /// A latch the suspended-handler tests poll: `trip()` marks the event, `tripped(within:)`
     /// waits (bounded) for it.
+    /// The user tapping **Skip** on a still-running host/VM exec card abandons the *wait*: the
+    /// in-flight handler is left to run, and the tool call returns a synthetic "skipped" reply so the
+    /// agent stops blocking on the (apparently stuck) command. Here the handler parks far longer than
+    /// the test — Skip must return promptly with the skipped message, not wait for the park to end,
+    /// and the parked handler's eventual reply must be discarded. Skip is sent with the fully-qualified
+    /// tool name (as the app's control path does), exercising the normalization back to the bare
+    /// `tools/call` name.
+    @Test func skipAbandonsStuckHostExecCall() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let started = HandlerProbe()
+        await server.registerHostExec(token: "htok") { _ in
+            await started.trip()  // the Skip waiter is registered before the handler body runs
+            try? await Task.sleep(for: .seconds(60))  // simulate a stuck host command
+            return .ran(exitCode: 0, stdout: "finished late", stderr: "")
+        }
+
+        async let response = post(
+            [
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": [
+                    "name": "host_exec",
+                    "arguments": ["command": "sleep 999", "reason": "needs the host toolchain"],
+                ],
+            ], port: port, token: "htok")
+
+        #expect(await started.tripped())  // handler running ⇒ its Skip waiter is registered
+        await server.skipToolCall(name: "mcp__nucleic__host_exec", command: "sleep 999")
+
+        let call = try await response
+        #expect(call.status == 200)
+        let text = call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+        #expect(text?.contains("skipped this call") == true)
+        #expect(text?.contains(#""denied":true"#) == true)
+        #expect(text?.contains("finished late") != true)  // parked handler's late reply is discarded
+    }
+
+    /// Skipping a name/command that matches no in-flight call is a harmless no-op — Skip is always
+    /// safe to send, even after the call finished or for a fingerprint that never ran.
+    @Test func skipWithNoMatchingCallIsNoOp() async throws {
+        let server = MCPApprovalServer()
+        _ = try await server.start()
+        defer { Task { await server.stop() } }
+        await server.skipToolCall(name: "mcp__nucleic__mac_vm_exec", command: "nothing is running")
+    }
+
     private actor HandlerProbe {
         private var isTripped = false
         func trip() { isTripped = true }

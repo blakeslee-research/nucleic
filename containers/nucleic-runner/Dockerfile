@@ -35,7 +35,7 @@
 #     cloud/nucleic-runner/wrangler.jsonc references it. The Worker + pool DO deploy and run without
 #     it, and a self-hosted box runs `nucleicd` natively with no container at all.
 #     (The FROM base below stays on GHCR — it's pulled only at build time, by Docker in CI.)
-FROM ghcr.io/abkslm/nucleic-sandbox:v6
+FROM ghcr.io/abkslm/nucleic-sandbox:v7
 
 COPY nucleicd /usr/local/bin/nucleicd
 

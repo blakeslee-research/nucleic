@@ -108,11 +108,17 @@ public struct SessionTransferRecord: Sendable, Codable, Equatable {
     public let effort: String?
     public let lastSeq: UInt64
     public let createdAt: Date
+    /// Carbon (mesh work queue): the device this session was originally dispatched from, when
+    /// Carbon-managed. Rides the transfer so the NEW owner keeps rebalancing the session between
+    /// turns (and keeps excluding the origin device). Nil for an ordinary session — and when
+    /// decoding an older peer's offer.
+    public let carbonOriginDeviceID: String?
 
     public init(
         sessionID: SessionID, backend: BackendID, backendSessionID: String?,
         title: String, branch: String, baseSHA: String,
-        model: String?, effort: String?, lastSeq: UInt64, createdAt: Date
+        model: String?, effort: String?, lastSeq: UInt64, createdAt: Date,
+        carbonOriginDeviceID: String? = nil
     ) {
         self.sessionID = sessionID
         self.backend = backend
@@ -124,6 +130,28 @@ public struct SessionTransferRecord: Sendable, Codable, Equatable {
         self.effort = effort
         self.lastSeq = lastSeq
         self.createdAt = createdAt
+        self.carbonOriginDeviceID = carbonOriginDeviceID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionID, backend, backendSessionID, title, branch, baseSHA
+        case model, effort, lastSeq, createdAt, carbonOriginDeviceID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionID = try c.decode(SessionID.self, forKey: .sessionID)
+        backend = try c.decode(BackendID.self, forKey: .backend)
+        backendSessionID = try c.decodeIfPresent(String.self, forKey: .backendSessionID)
+        title = try c.decode(String.self, forKey: .title)
+        branch = try c.decode(String.self, forKey: .branch)
+        baseSHA = try c.decode(String.self, forKey: .baseSHA)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        lastSeq = try c.decode(UInt64.self, forKey: .lastSeq)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        // Additive (Carbon) — absent from an older peer's record.
+        carbonOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .carbonOriginDeviceID)
     }
 }
 
@@ -221,15 +249,39 @@ public struct TransferAccept: Sendable, Codable, Equatable {
     /// Per-item resume cursor: the next chunk index the destination still needs. Absent/empty ⇒
     /// start every item from chunk 0.
     public let resumeFrom: [TransferItemKind: Int]
+    /// Items the destination already holds whole and the source should NOT stream — the
+    /// transcript analogue of `haveSHAs`. Today this is the `.transcript` a destination adopted
+    /// from its mesh transcript mirror (full-transcript sync keeps active sessions mirrored on
+    /// every Mac, so a between-turn Carbon move usually only streams the git bundle). Additive:
+    /// an older destination never claims one; an older source ignores the field and streams
+    /// everything (the destination's chunk path tolerates the redundant item).
+    public let alreadyHaveItems: [TransferItemKind]
 
     public init(
         transferID: String, resolvedProjectID: ProjectID,
-        haveSHAs: [String], resumeFrom: [TransferItemKind: Int] = [:]
+        haveSHAs: [String], resumeFrom: [TransferItemKind: Int] = [:],
+        alreadyHaveItems: [TransferItemKind] = []
     ) {
         self.transferID = transferID
         self.resolvedProjectID = resolvedProjectID
         self.haveSHAs = haveSHAs
         self.resumeFrom = resumeFrom
+        self.alreadyHaveItems = alreadyHaveItems
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case transferID, resolvedProjectID, haveSHAs, resumeFrom, alreadyHaveItems
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        transferID = try c.decode(String.self, forKey: .transferID)
+        resolvedProjectID = try c.decode(ProjectID.self, forKey: .resolvedProjectID)
+        haveSHAs = try c.decode([String].self, forKey: .haveSHAs)
+        resumeFrom = try c.decodeIfPresent([TransferItemKind: Int].self, forKey: .resumeFrom) ?? [:]
+        // Additive (mirror adoption) — absent from an older destination's accept.
+        alreadyHaveItems =
+            try c.decodeIfPresent([TransferItemKind].self, forKey: .alreadyHaveItems) ?? []
     }
 }
 

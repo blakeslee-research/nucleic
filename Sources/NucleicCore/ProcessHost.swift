@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
 // MARK: - ProcessHost contract (ADAPTERS §0.1)
 
 public enum StdinMode: Sendable {
@@ -92,6 +98,42 @@ extension ProcessHandle {
         if await waitForExit(within: graceNanos) { return }
         // Killed, but `wait()` still hasn't resolved — the guest wait/stdio RPC is wedged. Finish the
         // line streams ourselves so a consumer blocked on `stdoutLines` is released and teardown ends.
+        forceCloseStreams()
+    }
+
+    /// Like ``terminate(graceNanos:)`` but reaps the process's ENTIRE descendant tree, not just the
+    /// direct child. This is what a host `host_exec` build/test command needs: the login shell we
+    /// spawn (`/bin/zsh -lc …`) forks a deep tree — `make → swift → swiftpm-testing-helper →
+    /// *.xctest → fake-* / sh`. Signaling only the shell's pid (all ``sendSignal`` can do) orphans
+    /// that tree; the orphans keep holding the shared trunk's SwiftPM `.build` lock and wedge every
+    /// later build/test until they're killed by hand — the exact "host processes need to be
+    /// terminated to continue" failure this exists to prevent.
+    ///
+    /// `Foundation.Process` puts the child in the app's OWN process group, so a `killpg` would kill
+    /// the app too; there's no supported way to make the child a group leader. A snapshot tree-walk is
+    /// the portable equivalent: capture the descendants BEFORE any signal (once the shell exits its
+    /// children reparent to launchd/init and the ancestry link is lost, but pids stay valid across
+    /// reparenting), then escalate SIGTERM → SIGKILL over the captured set. Accurate for the idle
+    /// (hung/aborted) trees this cleans up — nothing is forking new grandchildren at that point. On a
+    /// platform where the process table can't be read, it degrades to ``terminate(graceNanos:)``.
+    func terminateTree(graceNanos: UInt64 = 3 * 1_000_000_000) async {
+        let root = processID
+        guard root > 0 else { await terminate(graceNanos: graceNanos); return }
+        // Snapshot first — root + every transitive descendant — while the links still exist.
+        let tree = [root] + hostDescendantPIDs(of: root)
+        for pid in tree where pid > 0 { kill(pid, SIGTERM) }
+        if await waitForExit(within: graceNanos) {
+            // Root is gone; sweep any descendant that outlived it (a build child mid-shutdown).
+            for pid in tree where pid > 0 && pid != root { kill(pid, SIGKILL) }
+            return
+        }
+        // Root ignored SIGTERM — SIGKILL the whole captured set (uncatchable).
+        for pid in tree where pid > 0 { kill(pid, SIGKILL) }
+        if await waitForExit(within: graceNanos) {
+            for pid in tree where pid > 0 && pid != root { kill(pid, SIGKILL) }
+            return
+        }
+        // Even the kill didn't settle `wait()` — release any consumer blocked on the line streams.
         forceCloseStreams()
     }
 
@@ -268,6 +310,12 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
 final class LineSplitter: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = Data()
+    /// Number of bytes at the front of `buffer` already inspected for a newline. A native
+    /// stream-json event can be several megabytes when a Write tool carries a large file, and
+    /// pipe reads deliver that one line in many small chunks. Restarting the search at byte zero
+    /// for every chunk makes framing quadratic in the tool input's length and can wedge the decode
+    /// loop even though no bytes were lost.
+    private var scannedCount = 0
 
     /// Append a chunk; return every complete line it produced (newline stripped, CR-trimmed).
     func push(_ chunk: Data) -> [Data] {
@@ -275,14 +323,23 @@ final class LineSplitter: @unchecked Sendable {
         buffer.append(chunk)
         var lines: [Data] = []
         var start = buffer.startIndex
-        while let newline = buffer[start...].firstIndex(of: 0x0A) {
+        // Everything before `scannedCount` was proven newline-free by an earlier push. Begin at
+        // the first newly appended byte; after finding a newline, scan the remainder normally.
+        var searchStart = buffer.index(
+            buffer.startIndex, offsetBy: min(scannedCount, buffer.count))
+        while searchStart < buffer.endIndex,
+              let newline = buffer[searchStart...].firstIndex(of: 0x0A) {
             var line = Data(buffer[start..<newline])
             if line.last == 0x0D { line.removeLast() }
             lines.append(line)
             start = buffer.index(after: newline)
+            searchStart = start
         }
         // Rebase the unconsumed remainder so indices stay zero-based.
         buffer = start == buffer.startIndex ? buffer : Data(buffer[start...])
+        // The entire remainder has now been searched. The next push only needs to inspect bytes
+        // appended after it, making total scan work linear in the stream size.
+        scannedCount = buffer.count
         return lines
     }
 
@@ -290,7 +347,78 @@ final class LineSplitter: @unchecked Sendable {
     func drain() -> Data? {
         lock.lock(); defer { lock.unlock() }
         guard !buffer.isEmpty else { return nil }
-        defer { buffer.removeAll() }
+        defer {
+            buffer.removeAll()
+            scannedCount = 0
+        }
         return buffer
     }
 }
+
+// MARK: - Process-tree enumeration (host)
+
+/// The transitive descendant pids of `root`, from a single snapshot of the host process table.
+/// Returns just the descendants (NOT `root`). Empty when `root` has no children or the table can't
+/// be read — callers degrade to signaling `root` alone. Best-effort by design: a hung build tree is
+/// idle, so one snapshot captures it faithfully; a live-forking tree could miss a just-spawned
+/// grandchild. Used by ``ProcessHandle/terminateTree(graceNanos:)``.
+func hostDescendantPIDs(of root: pid_t) -> [pid_t] {
+    let table = hostProcessTable()
+    guard !table.isEmpty else { return [] }
+    var childrenByParent: [pid_t: [pid_t]] = [:]
+    for entry in table { childrenByParent[entry.ppid, default: []].append(entry.pid) }
+    var result: [pid_t] = []
+    var visited: Set<pid_t> = [root]  // guards against pid-reuse cycles in the snapshot
+    var queue = childrenByParent[root] ?? []
+    var i = 0
+    while i < queue.count {
+        let pid = queue[i]; i += 1
+        guard visited.insert(pid).inserted else { continue }
+        result.append(pid)
+        if let kids = childrenByParent[pid] { queue.append(contentsOf: kids) }
+    }
+    return result
+}
+
+#if canImport(Darwin)
+/// (pid, ppid) for every process, via `sysctl(KERN_PROC_ALL)`. Over-allocates a little slack so the
+/// table growing between the size probe and the fetch doesn't ENOMEM; on any error returns [].
+private func hostProcessTable() -> [(pid: pid_t, ppid: pid_t)] {
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+    var size = 0
+    if sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) != 0 || size == 0 { return [] }
+    let stride = MemoryLayout<kinfo_proc>.stride
+    let capacity = size / stride + 32  // slack for processes spawned since the probe
+    var procs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+    var byteLen = capacity * stride
+    let rc = procs.withUnsafeMutableBytes { buf in
+        sysctl(&mib, u_int(mib.count), buf.baseAddress, &byteLen, nil, 0)
+    }
+    if rc != 0 { return [] }
+    let count = byteLen / stride
+    return (0..<count).map { i in
+        (pid: procs[i].kp_proc.p_pid, ppid: procs[i].kp_eproc.e_ppid)
+    }
+}
+#elseif canImport(Glibc)
+/// (pid, ppid) for every process, from `/proc/<pid>/stat`. The `comm` field (field 2) can contain
+/// spaces and parentheses, so ppid is read as the second whitespace token AFTER the final ')'.
+private func hostProcessTable() -> [(pid: pid_t, ppid: pid_t)] {
+    guard let entries = try? FileManager.default.contentsOfDirectory(atPath: "/proc") else { return [] }
+    var table: [(pid: pid_t, ppid: pid_t)] = []
+    for entry in entries {
+        guard let pid = pid_t(entry),
+            let stat = try? String(contentsOfFile: "/proc/\(entry)/stat", encoding: .utf8),
+            let close = stat.lastIndex(of: ")")
+        else { continue }
+        let fields = stat[stat.index(after: close)...]
+            .split(separator: " ", omittingEmptySubsequences: true)
+        // fields[0] = state, fields[1] = ppid
+        guard fields.count >= 2, let ppid = pid_t(fields[1]) else { continue }
+        table.append((pid: pid, ppid: ppid))
+    }
+    return table
+}
+#else
+private func hostProcessTable() -> [(pid: pid_t, ppid: pid_t)] { [] }
+#endif

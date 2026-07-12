@@ -1,0 +1,89 @@
+import Foundation
+
+/// Builds the enrollment `.mobileconfig` `mdmclient` installs to become User-Approved MDM
+/// (docs/MACOS_VM_MDM.md §4). Two payloads:
+///
+///   1. **PKCS#12** (`com.apple.security.pkcs12`): the host-generated device identity (key+cert) as a
+///      password-protected `PKCS12` blob, plus its `Password`. macOS imports it into the keychain and
+///      the MDM payload references it as the request-signing identity. (The deferred SCEP path, §9,
+///      would swap this payload for `com.apple.security.scep`; the seam is `MDMDeviceIdentity`.)
+///   2. **MDM** (`com.apple.mdm`): the management payload — `ServerURL`/`CheckInURL`, the `Topic`,
+///      `IdentityCertificateUUID` pointing at the PKCS#12 payload (so check-in/command requests are
+///      signed by that identity), `AccessRights`, `SignMessage`, `CheckOutWhenRemoved`.
+///
+/// The profile is emitted **unsigned** (plain XML plist). An unsigned profile installs with an
+/// "unverified" note in System Settings, which is fine for our unattended, computer-use-driven flow;
+/// the CA-trust bootstrap (staging + `security add-trusted-cert` before install) handles the TLS
+/// trust the *management* traffic needs, which profile signing would not affect.
+public enum MDMEnrollmentProfile {
+    /// Payload UUIDs. The PKCS#12 payload's UUID is referenced by the MDM payload's
+    /// `IdentityCertificateUUID`, so the two must agree. Pass fixed ones in tests.
+    public struct UUIDs: Sendable {
+        public var profile: UUID
+        public var identity: UUID
+        public var mdm: UUID
+        public init(profile: UUID = UUID(), identity: UUID = UUID(), mdm: UUID = UUID()) {
+            self.profile = profile
+            self.identity = identity
+            self.mdm = mdm
+        }
+    }
+
+    /// Produce the enrollment profile as XML plist data.
+    ///
+    /// - Parameters:
+    ///   - config: the deployment identifiers/endpoints.
+    ///   - identity: the device identity to bake (its PKCS#12 + password).
+    ///   - uuids: payload UUIDs (defaulted random; pass fixed ones in tests).
+    ///   - profileIdentifier: the top-level `PayloadIdentifier`.
+    public static func make(
+        config: MDMConfiguration,
+        identity: MDMDeviceIdentity,
+        uuids: UUIDs = UUIDs(),
+        profileIdentifier: String = "xyz.blakeslee.nucleic.mdm.enroll"
+    ) throws -> Data {
+        let identityPayload: [String: Any] = [
+            "PayloadType": "com.apple.security.pkcs12",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": "\(profileIdentifier).identity",
+            "PayloadUUID": uuids.identity.uuidString,
+            "PayloadDisplayName": "Nucleic Device Identity",
+            "PayloadCertificateFileName": "nucleic-device.p12",
+            "Password": identity.password,
+            "PayloadContent": try identity.pkcs12(),
+        ]
+
+        let mdmPayload: [String: Any] = [
+            "PayloadType": "com.apple.mdm",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": "\(profileIdentifier).mdm",
+            "PayloadUUID": uuids.mdm.uuidString,
+            "PayloadDisplayName": "Nucleic Device Management",
+            "AccessRights": 8191,  // all rights
+            "CheckInURL": config.checkInURL,
+            "CheckOutWhenRemoved": true,
+            "IdentityCertificateUUID": uuids.identity.uuidString,
+            "ServerURL": config.serverURL,
+            "Topic": config.topic,
+            "SignMessage": true,
+            "ServerCapabilities": ["com.apple.mdm.per-user-connections"],
+        ]
+
+        let profile: [String: Any] = [
+            "PayloadType": "Configuration",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": profileIdentifier,
+            "PayloadUUID": uuids.profile.uuidString,
+            "PayloadDisplayName": "Nucleic MDM Enrollment",
+            "PayloadDescription":
+                "Enrolls this macOS guest in the local Nucleic MDM so it can receive privacy "
+                + "(PPPC/FDA) and notification-policy profiles with SIP enabled.",
+            "PayloadOrganization": config.organization,
+            "PayloadScope": "System",
+            "PayloadRemovalDisallowed": false,
+            "PayloadContent": [identityPayload, mdmPayload],
+        ]
+
+        return try MDMPlist.serialize(profile)
+    }
+}

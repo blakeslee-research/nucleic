@@ -51,13 +51,13 @@ public actor MacVMEngine {
         let startedAt: Date
         /// True when the agent is allowed to **drive** this VM (`mac_vm_computer`): the computer-use
         /// dispatch then routes HID injection through the host-side surface. Gates input only — capture
-        /// is governed by ``hasSurface`` — so a VM with computer use *off* still renders in the monitor
-        /// via its (always-bound) surface but can't be driven.
+        /// is governed by ``hasSurface`` — so a VM with computer use *off* can still render in the
+        /// monitor through a demand-activated surface but can't be driven.
         var computerUse: Bool = false
-        /// True when a host-side ``MacVMSurfaceHost`` surface (`VZVirtualMachineView` framebuffer) is
-        /// bound to this VM. Bound for **every** VM the app boots (independent of ``computerUse``) so the
-        /// monitor always captures the guest screen from the host display driver, never via in-guest
-        /// `screencapture`. Requires the VM to run on the main queue (see the boot path).
+        /// True when this VM is registered with a host-side ``MacVMSurfaceHost``. Registration is
+        /// available for every VM the app boots (independent of ``computerUse``), but the app-layer host
+        /// materializes its `VZVirtualMachineView` only while capture/input/viewing is active. This keeps
+        /// headless guests off the AppKit render path while preserving host-driver monitor capture.
         var hasSurface: Bool = false
         /// True while the guest is paused (frozen in RAM) via ``MacVMEngine/suspend(name:)`` — a
         /// `mac_vm_control`/`linux_vm_control` `suspend`. Reuse (``ensureRunning``) transparently thaws
@@ -67,6 +67,28 @@ public actor MacVMEngine {
         /// when it returns. `resume` awaits the VZ call (a suspension point on the engine actor), so a
         /// concurrent ``runningVMs()`` snapshot can observe this window and render "Resuming…".
         var resuming: Bool = false
+        /// Whether this guest's configuration supports **suspend-to-disk**
+        /// (`VZVirtualMachineConfiguration.validateSaveRestoreSupport()`). Computed once at boot. When
+        /// `true`, ``MacVMEngine/suspend(name:)`` saves the guest to disk and frees its concurrency slot;
+        /// when `false` it degrades to a plain RAM-pause (keeps the slot). Practically always `true` on
+        /// the supported OS floor — the flag exists so an unexpected unsupported config never crashes.
+        var canSaveState: Bool = false
+    }
+
+    /// A guest **suspended to disk**: its runtime state is saved in `bundle.savedStateURL`, its host RAM
+    /// and its concurrency slot have been released (it is NOT in ``live``, so it doesn't count toward
+    /// ``MacVMSettings/maxConcurrentVMs``), and the next ``resume(name:)`` / ``ensureRunning(_:)``
+    /// reconstructs it from disk. This is the whole point of suspend-to-disk: a suspended VM frees a slot
+    /// so another can boot in its place.
+    struct DiskSuspendState {
+        /// Guest OS, so the listing can label it and the restore rebuilds the right config.
+        let os: GuestOS
+        /// The spec needed to rebuild the config and restore the saved state on resume.
+        let spec: MacVMSpec
+        /// The clone bundle holding the writable disk + the saved-state file.
+        let bundle: MacVMBundle
+        /// Configured memory ceiling in bytes, carried for the resource listing.
+        let memoryCeilingBytes: UInt64
     }
 
     /// On-disk root for engine artifacts: the cached restore image, the agent-account credential, the
@@ -79,6 +101,20 @@ public actor MacVMEngine {
     /// its "Paused" overlay instead. Cleared when the VM resumes or stops. Stored as `Data` (the monitor's
     /// fast path wants raw bytes); the base64 ``captureScreen`` overload encodes on demand.
     private var pauseFrames: [String: Data] = [:]
+    /// Guests **suspended to disk**, keyed by name (see ``DiskSuspendState``). A disk-suspended VM has
+    /// released its host RAM and its concurrency slot — it is deliberately NOT in ``live`` — so this map
+    /// is what keeps it visible to the UI (``runningVMs()``) and resumable (``resume(name:)`` /
+    /// ``ensureRunning(_:)`` restore from `bundle.savedStateURL`). Its frozen monitor still lives in
+    /// ``pauseFrames``. Empty at launch; the on-disk `savedStateURL` is the durable source of truth, so a
+    /// clone whose save file survives an app restart is still restored on its next boot.
+    private var diskSuspended: [String: DiskSuspendState] = [:]
+    /// Per-VM reapers that wipe a disk-suspended guest's saved-state file after a TTL if it's never
+    /// resumed — so a multi-GB RAM image can't linger on disk indefinitely. Armed the moment a VM is
+    /// suspended to disk (on EVERY path: the idle policy, the `*_vm_control suspend` tool, and ceiling
+    /// eviction, some of which have no manager-level idle timer), and canceled when it's resumed,
+    /// stopped, or removed. Reaping converts the VM back to a plain stopped clone (the clone itself
+    /// follows its normal teardown/reconcile lifecycle), so a later resume simply cold-boots.
+    private var reapers: [String: Task<Void, Never>] = [:]
     /// In-flight boots keyed by name, so concurrent `ensureRunning` for the SAME name join the one
     /// boot instead of racing into a second `VZVirtualMachine` on the same writable disk. Also counted
     /// toward the concurrency ceiling so a burst of distinct-name boots can't overshoot it.
@@ -273,14 +309,21 @@ public actor MacVMEngine {
                 return (spec.name, ip)
             }
             if let inFlight = boots[spec.name] { return try await inFlight.value }
-            // Reclaim the stalest done chat's VM if the policy offers one; its clone stays on disk, so the
-            // evicted chat reboots transparently on its next call (exactly like an idle-timer stop) — and
-            // so, like that stop, this one is graceful. The victim is a *done* chat, hence typically
-            // suspended and quick to halt; the grace period is bounded well inside `vmQueueTimeoutSeconds`,
-            // so a wedged victim can't stall the boot we're queued behind past its own ceiling error.
+            // Reclaim the stalest done chat's VM if the policy offers one. Prefer **suspend-to-disk**:
+            // the evicted chat's full live state is saved, so it resumes exactly where it left off rather
+            // than cold-rebooting — a strict UX win over the old graceful-shutdown eviction. That only
+            // frees the slot when the save succeeds, so if the victim's config can't save (rare) or the
+            // save fails (it stays RAM-paused, still in `live`), fall back to a graceful shutdown to
+            // guarantee the slot we're queued for actually frees. Either way the clone survives on disk;
+            // the grace period is bounded well inside `vmQueueTimeoutSeconds`, so a wedged victim can't
+            // stall the boot we're queued behind past its own ceiling error.
             if let victim = await pickEvictable(excluding: spec.name) {
-                await shutdown(
-                    name: victim, timeout: TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds))
+                if live[victim]?.canSaveState == true { _ = await suspend(name: victim) }
+                if live[victim] != nil {
+                    await shutdown(
+                        name: victim,
+                        timeout: TimeInterval(MacVMSettings.gracefulShutdownTimeoutSeconds))
+                }
                 continue
             }
             // Nothing reclaimable — every occupied slot is an actively-working chat. Queue until one
@@ -330,15 +373,39 @@ public actor MacVMEngine {
             throw MacVMError.startFailed("configuration: \(error)")
         }
 
+        // Whether this guest can be suspended to disk (frees its RAM + slot). Probed once here from the
+        // config; practically always true on the supported OS floor. Falsy only degrades suspend to a
+        // RAM-pause — it never fails the boot.
+        let canSaveState = (try? config.validateSaveRestoreSupport()) != nil
+
         // The VM always boots on its own dedicated background queue (see `MacVMInstance.init`); the
-        // main thread is never used for guest I/O, even for displayed VMs. A host-side surface
-        // (framebuffer capture + HID) is bound for every VM whenever a surface host is present, so the
-        // monitor can always capture from the host display driver — this is independent of the VM's
-        // queue: the `VZVirtualMachineView` is touched on the main thread, the VM runs off it.
-        let willAttachSurface = surfaceHost != nil
+        // main thread is never used for guest I/O, even for displayed VMs. A host-side surface capability
+        // is registered for every VM whenever a surface host is present, so capture/HID can materialize
+        // a `VZVirtualMachineView` on demand. Registration itself creates no AppKit objects; the concrete
+        // host keeps headless VMs off the main-thread render path.
+        let willRegisterSurface = surfaceHost != nil
         let instance = MacVMInstance(configuration: config, label: spec.name)
         do {
-            try await instance.start()
+            // Resume-from-disk vs cold boot: if a prior suspend-to-disk left a saved-state file in the
+            // clone, reconstruct the guest from it (byte-for-byte RAM + device state) instead of booting
+            // fresh. The save is consumed on success — the writable disk diverges the instant the guest
+            // runs again, so the old RAM image would be inconsistent with it. Any restore error (a stale
+            // file from a previous app/config, corruption) falls back to a clean cold boot from the
+            // clone: exactly today's stop→reboot, just losing the in-RAM state we couldn't restore.
+            if FileManager.default.fileExists(atPath: bundle.savedStateURL.path) {
+                do {
+                    try await instance.restore(from: bundle.savedStateURL)
+                    try? FileManager.default.removeItem(at: bundle.savedStateURL)
+                    // Restore leaves the guest paused; run it. A rare resume failure leaves it paused, so
+                    // the `awaitAgentReady` gate below times out and tears it down — no special-casing.
+                    _ = await instance.resume()
+                } catch {
+                    try? FileManager.default.removeItem(at: bundle.savedStateURL)
+                    try await instance.start()
+                }
+            } else {
+                try await instance.start()
+            }
         } catch {
             throw MacVMError.startFailed(String(describing: error))
         }
@@ -347,13 +414,17 @@ public actor MacVMEngine {
         live[spec.name] = LiveVM(
             instance: instance, os: spec.os, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
             ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
-            computerUse: spec.computerUse, hasSurface: willAttachSurface)
+            computerUse: spec.computerUse, hasSurface: willRegisterSurface, canSaveState: canSaveState)
+        // The guest is live again — it's no longer disk-suspended, and its frozen still is stale. Drop
+        // its saved-state reaper (nothing left to reap).
+        diskSuspended[spec.name] = nil
+        pauseFrames[spec.name] = nil
+        cancelDiskSuspendReaper(spec.name)
         syncBackgroundActivity()
 
-        // Bind the host-side surface (framebuffer capture + HID) to every VM, so the monitor always
-        // captures the guest screen from the host display driver (no in-guest software, TCC, or SIP)
-        // and — when `computerUse` is on — the agent drives it the same way. Attaching right after
-        // start (before SSH is even up) lets the surface render the boot/login screen too.
+        // Register the VM with the host-side surface capability. The app host retains the VM reference
+        // without constructing a view/window until a monitor, computer-use action, or operator viewer
+        // actually needs it; capture remains host-driver based with no in-guest software, TCC, or SIP.
         if let host = surfaceHost {
             await host.attach(
                 name: spec.name, virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
@@ -523,6 +594,15 @@ public actor MacVMEngine {
     /// again, go through ``shutdown(name:timeout:)``, which asks the guest to halt first and falls back
     /// to this.
     public func stop(name: String) async {
+        cancelDiskSuspendReaper(name)  // whatever state it's in, it's no longer a pending disk-suspend
+        // A disk-suspended VM holds no running guest and no slot — "stopping" it just discards its saved
+        // state so the clone cold-boots next time (matching the stop→reboot contract). Its slot was
+        // already freed when it suspended, so there's none to signal here.
+        if let suspended = diskSuspended.removeValue(forKey: name) {
+            try? FileManager.default.removeItem(at: suspended.bundle.savedStateURL)
+            pauseFrames[name] = nil
+            return
+        }
         guard let entry = live[name] else { return }
         if entry.hasSurface { await surfaceHost?.detach(name: name) }
         #if arch(arm64)
@@ -561,35 +641,80 @@ public actor MacVMEngine {
         await stop(name: name)
     }
 
-    /// Suspend (pause/freeze) the named running guest in place: it keeps its host RAM but stops
-    /// consuming CPU, and ``resume(name:)`` thaws it instantly. Cheaper to resume than a ``stop``→boot,
-    /// but (unlike stop) does NOT free the guest's RAM. Returns `true` once paused; `false` when the VM
-    /// isn't running or the guest couldn't be paused.
+    /// Suspend the named running guest, **freeing its concurrency slot** so another VM can boot in its
+    /// place. It pauses the guest, saves its full runtime state to disk (`bundle.savedStateURL`), then
+    /// tears the guest down to release its host RAM and its slot; ``resume(name:)`` (or the next
+    /// ``ensureRunning(_:)``) reconstructs it from that saved state. When the guest's config can't be
+    /// saved (rare on the supported OS floor) or the save fails, it degrades to a plain **RAM-pause**:
+    /// state preserved and thaw is instant, but — like the old behavior — the slot stays occupied.
+    /// Returns `true` once suspended (either mode); `false` when the VM isn't running or couldn't pause.
     @discardableResult
     public func suspend(name: String) async -> Bool {
         #if arch(arm64)
         guard let entry = live[name] else { return false }
         // Grab the guest's current screen *before* freezing it: once paused its CPU is stopped, so a
-        // live capture would hang — the monitor needs this still to show under the "Paused" overlay.
+        // live capture would hang — the monitor needs this still to show under the "Suspended" overlay.
         // Best-effort; a miss just leaves the monitor on its last good frame. Skip if already paused
         // (keep the frame we froze on the way in the first time).
         if !entry.paused, let frame = await captureScreenData(name: name) {
             pauseFrames[name] = frame
         }
-        let ok = await entry.instance.pause()
-        if ok { live[name]?.paused = true }
-        return ok
+        // Pause first — required for BOTH suspend-to-disk (VZ demands `.paused` to save) and the
+        // RAM-pause fallback. Skip if already paused (a prior RAM-pause we're now upgrading to disk).
+        if !entry.paused {
+            guard await entry.instance.pause() else { return false }
+            live[name]?.paused = true
+        }
+
+        // No disk save possible (unsupported config, or we lost the spec needed to restore) → leave the
+        // guest RAM-paused. State is preserved; the slot is not freed. This is the safety-net path.
+        guard entry.canSaveState, let spec = lastSpec[name] else { return true }
+
+        // Suspend-to-disk: persist the runtime state, then power the (paused) guest off to reclaim its
+        // RAM and — crucially — its slot. A save failure keeps the guest RAM-paused instead.
+        do {
+            try await entry.instance.save(to: entry.bundle.savedStateURL)
+        } catch {
+            try? FileManager.default.removeItem(at: entry.bundle.savedStateURL)
+            return true
+        }
+        // Saved. This is `stop(name:)`'s teardown, minus clearing the frozen frame (the monitor keeps
+        // showing it under the "Suspended" overlay), and moving the VM into `diskSuspended` (still
+        // listed, still resumable) rather than dropping it entirely. Move it out of `live` and into
+        // `diskSuspended` BEFORE powering off, so the guest-stop hook that fires on power-off sees it's
+        // no longer live and no-ops (both guard on `live[name]`) instead of racing this teardown and
+        // wiping the frozen frame.
+        if entry.hasSurface { await surfaceHost?.detach(name: name) }
+        if case .available(let client) = entry.agent { await client.close() }
+        diskSuspended[name] = DiskSuspendState(
+            os: entry.os, spec: spec, bundle: entry.bundle,
+            memoryCeilingBytes: entry.memoryCeilingBytes)
+        live[name] = nil
+        await entry.instance.stop()
+        // Bound how long the saved-state file survives unused: reap it after this VM's own idle timeout,
+        // matching the manager's idle policy (and covering the paths that have no manager idle timer —
+        // the suspend tool and ceiling eviction).
+        armDiskSuspendReaper(name, ttl: spec.idleTimeout)
+        syncBackgroundActivity()
+        signalSlotFreed()  // the slot this VM held just freed — wake a boot parked on the admission queue
+        return true
         #else
         return false
         #endif
     }
 
-    /// Resume (thaw) a suspended guest. Returns `true` once resumed; `false` when the VM isn't running
-    /// or wasn't paused.
+    /// Resume a suspended guest. A **disk-suspended** VM is reconstructed from its saved state by
+    /// re-acquiring a concurrency slot through the normal admission gate (``ensureRunning`` restores via
+    /// ``performBoot``'s restore branch) — heavier than a RAM thaw since it reads the whole guest RAM
+    /// back from disk, but that's the cost of having freed the slot. A **RAM-paused** VM (the fallback
+    /// mode) thaws in place, instantly. Returns `true` once resumed; `false` when the VM isn't suspended.
     @discardableResult
     public func resume(name: String) async -> Bool {
         #if arch(arm64)
-        guard let entry = live[name] else { return false }
+        if let suspended = diskSuspended[name] {
+            return (try? await ensureRunning(suspended.spec)) != nil
+        }
+        guard let entry = live[name], entry.paused else { return false }
         // Mark the thaw in flight so a snapshot taken during the (awaited) VZ resume shows "Resuming…"
         // rather than the frozen guest's stale meters. Cleared unconditionally once the call returns.
         live[name]?.resuming = true
@@ -605,8 +730,38 @@ public actor MacVMEngine {
         #endif
     }
 
-    /// Whether the named VM is currently paused (suspended). `false` when it isn't running.
-    public func isPaused(_ name: String) async -> Bool { live[name]?.paused ?? false }
+    /// Arm (replacing any existing) a reaper that discards the named VM's saved runtime state after
+    /// `ttl` seconds if it's still suspended to disk — so a big saved-state file (the full guest RAM)
+    /// can't linger forever when a suspended VM is never resumed. A non-positive TTL reaps promptly.
+    private func armDiskSuspendReaper(_ name: String, ttl: TimeInterval) {
+        cancelDiskSuspendReaper(name)
+        reapers[name] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, ttl) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.reapDiskSuspended(name)
+        }
+    }
+
+    /// Cancel and drop the named VM's reaper (it resumed, stopped, or was removed). Idempotent.
+    private func cancelDiskSuspendReaper(_ name: String) {
+        reapers[name]?.cancel()
+        reapers[name] = nil
+    }
+
+    /// Reaper body: if the VM is still suspended to disk, discard its saved state — leaving a plain
+    /// stopped clone (a later resume cold-boots). A no-op if it was already resumed or stopped, since
+    /// ``stop(name:)`` only acts while a `diskSuspended` entry is present.
+    private func reapDiskSuspended(_ name: String) async {
+        guard diskSuspended[name] != nil else { return }
+        await stop(name: name)
+    }
+
+    /// Whether the named VM is currently suspended — either RAM-paused (still in ``live``) or
+    /// suspended-to-disk (freed its slot). `false` when it isn't suspended.
+    public func isPaused(_ name: String) async -> Bool {
+        if diskSuspended[name] != nil { return true }
+        return live[name]?.paused ?? false
+    }
 
     /// Stop then re-boot the guest in place (reuses the clone; reclaims the host RAM a long-running VM
     /// holds). No-op if the engine never saw this VM. Shuts down gracefully — the clone this reboots is
@@ -645,16 +800,26 @@ public actor MacVMEngine {
 
     /// Running VMs with their discovered IPs, for the settings panel and the Control panel. Carries
     /// each guest's OS so the Control panel's Virtual Machines section can label it macOS vs. Linux.
+    /// Includes **disk-suspended** guests: they hold no slot (deliberately not in ``live``) but must
+    /// still be listed as suspended so the user sees them and can resume/remove them.
     public func runningVMs() async -> [MacVMEntry] {
-        live.map { name, vm in
+        var entries = live.map { name, vm in
             MacVMEntry(
                 name: name, ipAddress: vm.ipAddress, os: vm.os,
                 paused: vm.paused, resuming: vm.resuming)
         }
+        for (name, s) in diskSuspended {
+            entries.append(
+                MacVMEntry(
+                    name: name, ipAddress: nil, os: s.os,
+                    paused: true, resuming: false, suspendedToDisk: true))
+        }
+        return entries
     }
 
-    /// Number of macOS guests currently running — the manager consults this against the configured
-    /// ceiling before booting another (macOS caps simultaneous macOS guests).
+    /// Number of macOS guests currently occupying a concurrency slot — the manager consults this against
+    /// the configured ceiling before booting another (macOS caps simultaneous macOS guests).
+    /// Disk-suspended guests are excluded (they freed their slot), which is the whole point.
     public func runningCount() async -> Int { live.count }
 
     /// The system-managed base-image VM booted for maintenance right now (app injection), or `nil`
@@ -728,8 +893,9 @@ public actor MacVMEngine {
 
     // MARK: - Host-side computer-use surface (SIP-free framebuffer capture + HID injection)
 
-    /// Whether `name` has a bound host-side surface at all — true for every VM the app boots (see the
-    /// boot path). Gates **capture** (the monitor's framebuffer grab); it does *not* imply the agent may
+    /// Whether `name` is registered with the host-side surface capability — true for every VM the app
+    /// boots when a host is installed. The concrete AppKit view remains lazy. Gates **capture** (the
+    /// monitor's framebuffer grab); it does *not* imply the agent may
     /// drive the guest — that's ``hasComputerSurface``.
     func hasCaptureSurface(_ name: String) -> Bool {
         surfaceHost != nil && (live[name]?.hasSurface ?? false)
@@ -1127,6 +1293,35 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
                 vm.resume { result in
                     if case .success = result { cont.resume(returning: true) }
                     else { cont.resume(returning: false) }
+                }
+            }
+        }
+    }
+
+    /// **Suspend to disk:** write the entire runtime state (guest RAM + device state) to `url`, so the
+    /// guest can be torn down (freeing its host RAM and its concurrency slot) and later reconstructed
+    /// byte-for-byte by ``restore(from:)`` — the state-preserving counterpart to a stop→cold-reboot.
+    /// The VM MUST be paused first (VZ requires `.paused`); the engine pauses before calling this.
+    /// Throws on any framework error (the caller then falls back to a plain RAM-pause).
+    func save(to url: URL) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async { [self] in
+                vm.saveMachineStateTo(url: url) { error in
+                    if let error { cont.resume(throwing: error) } else { cont.resume() }
+                }
+            }
+        }
+    }
+
+    /// **Resume from disk:** reconstruct the runtime state previously written by ``save(to:)`` into
+    /// this freshly-created VM (VZ requires state `.stopped`). Leaves the VM **paused** — the caller
+    /// then calls ``resume()`` to run it. Throws when the saved state is incompatible/corrupt (the
+    /// caller then discards it and cold-boots the clone instead).
+    func restore(from url: URL) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async { [self] in
+                vm.restoreMachineStateFrom(url: url) { error in
+                    if let error { cont.resume(throwing: error) } else { cont.resume() }
                 }
             }
         }

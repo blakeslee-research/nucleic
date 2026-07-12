@@ -234,6 +234,9 @@ struct HostExecToolCard: View {
     let finished: Bool
     /// Whether the result came back an error, which tints the output and its glyph `danger`.
     var isError: Bool = false
+    /// Invoked when the user taps **Skip** on this still-running host call — abandons the (apparently
+    /// stuck) command so the agent gives up on it. `nil` hides the button; set only while running.
+    var onSkip: (() -> Void)? = nil
 
     /// In-chat host calls carry the calm transcript accent (the desktop glyph and "Host" tag do
     /// the distinguishing); the loud `attention` accent is reserved for the pending approval.
@@ -312,6 +315,9 @@ struct HostExecToolCard: View {
                 commandLine
             }
             Spacer(minLength: 0)
+            if !finished, let onSkip {
+                SkipToolCallButton(action: onSkip)
+            }
             if !finished {
                 ProgressView().controlSize(.small).scaleEffect(0.7)
             }

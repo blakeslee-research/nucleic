@@ -4,15 +4,19 @@ import NucleicCore
 import Virtualization
 
 /// The **host-side computer-use surface** (docs/MACOS_VM.md §12): the app-layer implementation of
-/// `MacVMSurfaceHost`. For each computer-use VM it owns a `VZVirtualMachineView` bound to the
-/// (main-queue) guest and drives it entirely host-side — capturing the guest **framebuffer** via
-/// `cacheDisplay` and injecting **keyboard/mouse HID** via synthesized `NSEvent`s delivered to the
+/// `MacVMSurfaceHost`. For each active surface it owns a main-actor `VZVirtualMachineView` bound to a
+/// guest that continues running on its own VM queue, and drives it entirely host-side — capturing the
+/// guest **framebuffer** via `cacheDisplay` and injecting **keyboard/mouse HID** via synthesized
+/// `NSEvent`s delivered to the
 /// view. The guest grants nothing (no in-guest agent, no TCC, no SIP); these are ordinary virtual
 /// hardware. Proven end-to-end by `macvm-spike`'s host-IO mode.
 ///
-/// The view lives in an **off-screen** borderless window so it renders (the WindowServer composites
-/// ordered-in windows regardless of position) without showing a VM window to the user. Everything runs
-/// on the main actor, as `VZVirtualMachineView` requires.
+/// A VM is registered here at boot, but its AppKit surface is **lazy**: the
+/// `VZVirtualMachineView` + off-screen window exist only while capture/HID/operator viewing is active,
+/// then are released after a short idle grace period. This keeps headless VMs off the main-thread /
+/// WindowServer render path entirely. While active, the view lives in an off-screen borderless window
+/// so it renders without showing a VM window to the user. Everything runs on the main actor, as
+/// `VZVirtualMachineView` requires.
 @MainActor
 final class MacVMComputerSurface: MacVMSurfaceHost {
     /// Guest logical display size in points (matches `MacVMEngine.makeGraphics` — a 3840×2400 @ 2×
@@ -30,10 +34,24 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     private struct Entry {
         let window: KeyableWindow
         let view: VZVirtualMachineView
-        /// Host-tracked pointer position in guest space (top-left origin), since we synthesize moves.
-        var cursor: CGPoint
     }
+    /// Registered live guests. Registration is deliberately framework-light: it creates no view,
+    /// window, layer, or WindowServer work until `activate` is called by real surface demand.
+    private var machines: [String: VZVirtualMachine] = [:]
     private var entries: [String: Entry] = [:]
+    /// Cursor state outlives an idle surface release, so a later drag still starts from the last point.
+    private var cursors: [String: CGPoint] = [:]
+    /// One reaper per materialized surface. Captures merely advance its deadline instead of creating a
+    /// new sleeping task at monitor frame rate.
+    private var idleReleaseTasks: [String: Task<Void, Never>] = [:]
+    private var lastUse: [String: ContinuousClock.Instant] = [:]
+    private static let idleReleaseDelay: Duration = .seconds(5)
+    /// One global main-thread framebuffer budget shared by every VM. A single visible monitor keeps its
+    /// existing 30 Hz cadence; multiple monitors divide the budget instead of multiplying cacheDisplay
+    /// calls on the UI thread.
+    private var lastFramebufferGrab: ContinuousClock.Instant?
+    private static let minimumFramebufferGrabInterval: Duration =
+        .nanoseconds(1_000_000_000 / 30)
     // Set once at init and read once at deinit (to unregister); `nonisolated(unsafe)` lets the
     // nonisolated deinit touch these non-Sendable tokens without a concurrency race.
     private nonisolated(unsafe) var screenObserver: NSObjectProtocol?
@@ -104,6 +122,21 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
     func attach(name: String, virtualMachine box: UncheckedSendableBox<AnyObject>) async {
         guard let vm = box.value as? VZVirtualMachine else { return }
+        // A reboot can reuse the same logical name. Tear down any old materialized surface, then retain
+        // only the new VM reference; capture/HID/viewing will activate it on demand.
+        releaseSurface(name)
+        machines[name] = vm
+        cursors[name] = CGPoint(x: Self.fbWidth / 2, y: Self.fbHeight / 2)
+    }
+
+    /// Materialize the AppKit surface for a registered VM. Idempotent and intentionally the only place
+    /// that creates an ordered-in window, so a headless VM never enters the main-thread render path.
+    private func activate(_ name: String) async -> Entry? {
+        if let entry = entries[name] {
+            markUsed(name)
+            return entry
+        }
+        guard let vm = machines[name] else { return nil }
         let frame = NSRect(x: 0, y: 0, width: Self.fbWidth, height: Self.fbHeight)
         let view = VZVirtualMachineView(frame: frame)
         view.virtualMachine = vm
@@ -142,19 +175,58 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         window.orderFrontRegardless()
         window.makeFirstResponder(view)
 
-        entries[name] = Entry(
-            window: window, view: view,
-            cursor: CGPoint(x: Self.fbWidth / 2, y: Self.fbHeight / 2))
+        let entry = Entry(window: window, view: view)
+        entries[name] = entry
+        markUsed(name)
+        // Let the newly ordered view commit one frame before its first cacheDisplay. Without this,
+        // the first computer-use screenshot after a long headless stretch can race the Metal layer and
+        // come back blank; later captures reuse the warm entry and pay no delay.
+        try? await Task.sleep(for: .milliseconds(16))
+        guard let active = entries[name], active.window === window else { return nil }
+        return active
     }
 
     func detach(name: String) async {
+        machines[name] = nil
+        cursors[name] = nil
+        lastUse[name] = nil
+        idleReleaseTasks.removeValue(forKey: name)?.cancel()
+        releaseSurface(name)
+    }
+
+    /// Release only the AppKit portion while retaining the registered VM for a later on-demand
+    /// reactivation. Safe for the idle reaper and for full `detach`.
+    private func releaseSurface(_ name: String) {
         guard let e = entries.removeValue(forKey: name) else { return }
         if e.window.isKeyWindow { e.window.resignKey() }
         e.view.virtualMachine = nil
         e.window.orderOut(nil)
     }
 
+    /// Advance this surface's idle deadline and ensure exactly one reaper is watching it. A live monitor
+    /// calls this at frame rate, so avoiding one Task allocation per touch is important.
+    private func markUsed(_ name: String) {
+        lastUse[name] = .now
+        guard idleReleaseTasks[name] == nil else { return }
+        idleReleaseTasks[name] = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.idleReleaseDelay)
+                guard !Task.isCancelled, let self, let used = self.lastUse[name] else { break }
+                guard let entry = self.entries[name] else { break }
+                // A diagnostic/operator window is deliberately on screen and must remain live even when
+                // no programmatic capture is happening.
+                if !entry.window.pinnedOffScreen { continue }
+                if ContinuousClock.now - used < Self.idleReleaseDelay { continue }
+                self.releaseSurface(name)
+                self.lastUse[name] = nil
+                break
+            }
+            self?.idleReleaseTasks[name] = nil
+        }
+    }
+
     func setObserverVisible(name: String, visible: Bool) async {
+        if visible { guard await activate(name) != nil else { return } }
         // The base-build diagnostic monitor is an explicit, operator-driven hand-off (watch — and, if
         // needed, click into — a misbehaving base build), so it opts into user control.
         setWindowOnScreen(
@@ -162,6 +234,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     }
 
     func presentOperatorAssist(name: String, visible: Bool) async {
+        if visible { guard await activate(name) != nil else { return } }
         // Same on-screen mechanism as the diagnostic monitor, but titled for the user-facing hand-off
         // (`mac_vm_request_operator`): the user drives the guest by hand to clear a captcha / login.
         setWindowOnScreen(
@@ -183,6 +256,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         _ name: String, visible: Bool, title: String, interactive: Bool = false
     ) {
         guard let e = entries[name] else { return }
+        markUsed(name)
         let w = e.window
         if visible {
             // Give the (normally off-screen, borderless) HID window real chrome and bring it on-screen.
@@ -230,11 +304,27 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
         w.setFrameOrigin(Self.offScreenOrigin)
         w.orderFrontRegardless()
+        markUsed(name)
     }
 
     func cursorPosition(name: String) async -> Point? {
-        guard let e = entries[name] else { return nil }
-        return Point(x: Int(e.cursor.x), y: Int(e.cursor.y))
+        guard machines[name] != nil, let cursor = cursors[name] else { return nil }
+        return Point(x: Int(cursor.x), y: Int(cursor.y))
+    }
+
+    /// Wait for the app-wide framebuffer slot. The loop re-checks after sleeping because actor
+    /// reentrancy lets another capture claim the slot while this caller is suspended.
+    private func awaitFramebufferBudget() async -> Bool {
+        while let last = lastFramebufferGrab {
+            if Task.isCancelled { return false }
+            let elapsed = ContinuousClock.now - last
+            guard elapsed < Self.minimumFramebufferGrabInterval else { break }
+            do { try await Task.sleep(for: Self.minimumFramebufferGrabInterval - elapsed) }
+            catch { return false }
+        }
+        guard !Task.isCancelled else { return false }
+        lastFramebufferGrab = .now
+        return true
     }
 
     /// Capture the framebuffer and normalize to a 1920×1200 JPEG (`cacheDisplay` returns the view's
@@ -246,8 +336,12 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     /// allocated per call and touched nowhere else once filled, so moving it off-main is a safe hand-off
     /// (boxed because `NSBitmapImageRep` isn't `Sendable`).
     func capture(name: String) async -> Data? {
-        guard let e = entries[name] else { return nil }
-        let view = e.view
+        guard let e = await activate(name) else { return nil }
+        markUsed(name)
+        guard await awaitFramebufferBudget() else { return nil }
+        // The budget wait yields the main actor; a concurrent VM stop may have detached this entry.
+        guard let active = entries[name], active.window === e.window else { return nil }
+        let view = active.view
         guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
         view.cacheDisplay(in: view.bounds, to: rep)
 
@@ -283,28 +377,40 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     }
 
     func send(name: String, _ input: MacVMSurfaceInput) async {
-        guard var e = entries[name] else { return }
+        guard let e = await activate(name) else { return }
+        markUsed(name)
         let view = e.view, window = e.window
         switch input {
         case let .move(x, y):
-            postMouse(.mouseMoved, at: guestPoint(x, y), window: window, view: view)
-            e.cursor = CGPoint(x: x, y: y)
+            await postMouseSequence(
+                [.init(type: .mouseMoved, point: guestPoint(x, y))], window: window)
+            cursors[name] = CGPoint(x: x, y: y)
 
         case let .click(x, y, button, count):
             let p = guestPoint(x, y)
-            postMouse(.mouseMoved, at: p, window: window, view: view)
             let (down, up): (NSEvent.EventType, NSEvent.EventType) =
                 button == .right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
-            postMouse(down, at: p, window: window, view: view, clickCount: count)
-            postMouse(up, at: p, window: window, view: view, clickCount: count)
-            e.cursor = CGPoint(x: x, y: y)
+            var steps = [MouseStep(type: .mouseMoved, point: p)]
+            // A double click is two complete gestures whose second pair carries clickCount=2. Sending
+            // one pair marked as count 2 skips the first click and is not AppKit's double-click shape.
+            for click in 1...max(1, count) {
+                steps.append(MouseStep(type: down, point: p, clickCount: click))
+                steps.append(MouseStep(type: up, point: p, clickCount: click))
+            }
+            await postMouseSequence(steps, window: window)
+            cursors[name] = CGPoint(x: x, y: y)
 
         case let .drag(fromX, fromY, toX, toY):
             let from = guestPoint(fromX, fromY), to = guestPoint(toX, toY)
-            postMouse(.leftMouseDown, at: from, window: window, view: view)
-            postMouse(.leftMouseDragged, at: to, window: window, view: view)
-            postMouse(.leftMouseUp, at: to, window: window, view: view)
-            e.cursor = CGPoint(x: toX, y: toY)
+            await postMouseSequence(
+                [
+                    .init(type: .mouseMoved, point: from),
+                    .init(type: .leftMouseDown, point: from),
+                    .init(type: .leftMouseDragged, point: to),
+                    .init(type: .leftMouseUp, point: to),
+                ],
+                window: window)
+            cursors[name] = CGPoint(x: toX, y: toY)
 
         case let .scroll(_, _, dx, dy):
             postScroll(dx: dx, dy: dy, view: view)
@@ -317,7 +423,6 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
                 if let s = MacVMKeyMap.stroke(forCharacter: ch) { postStroke(s, view: view, name: name) }
             }
         }
-        entries[name] = e
     }
 
     // MARK: - NSEvent synthesis (delivered to the view; no system event posting ⇒ no permissions)
@@ -327,15 +432,33 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         NSPoint(x: CGFloat(x), y: CGFloat(Self.fbHeight - y))
     }
 
-    private func postMouse(
-        _ type: NSEvent.EventType, at p: NSPoint, window: NSWindow, view: NSView, clickCount: Int = 1
-    ) {
-        guard let e = NSEvent.mouseEvent(
-            with: type, location: p, modifierFlags: [],
-            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-            context: nil, eventNumber: 0, clickCount: clickCount, pressure: type.isMouseDown ? 1 : 0)
-        else { return }
-        window.sendEvent(e)
+    private struct MouseStep {
+        let type: NSEvent.EventType
+        let point: NSPoint
+        var clickCount = 1
+    }
+
+    /// Queue a COMPLETE mouse gesture through AppKit rather than synchronously calling
+    /// `window.sendEvent` for each piece. `VZVirtualMachineView.mouseDown(with:)` may enter AppKit's
+    /// mouse-tracking loop and wait for the matching mouse-up/drag event. With synchronous dispatch the
+    /// down call therefore never returned, the following up call was never reached, and the main actor
+    /// (including the VM monitor and MCP reply) wedged. Posting the entire sequence first lets that
+    /// tracking loop consume its release event normally.
+    private func postMouseSequence(_ steps: [MouseStep], window: NSWindow) async {
+        var posted = false
+        for step in steps {
+            guard let event = NSEvent.mouseEvent(
+                with: step.type, location: step.point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: step.clickCount,
+                pressure: step.type.isMouseDown ? 1 : 0)
+            else { continue }
+            NSApp.postEvent(event, atStart: false)
+            posted = true
+        }
+        // `send` is awaited immediately before framebuffer capture. Suspend the main actor briefly so
+        // NSApplication can drain the queued gesture and the returned screenshot reflects the action.
+        if posted { try? await Task.sleep(for: .milliseconds(20)) }
     }
 
     private func postScroll(dx: Int, dy: Int, view: NSView) {

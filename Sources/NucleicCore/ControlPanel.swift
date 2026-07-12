@@ -296,9 +296,11 @@ public enum ControlVMStatus: Sendable, Equatable {
     case booting
     /// Live and reachable — green dot, live CPU/RAM meters.
     case running
-    /// Frozen in RAM via a `suspend` (idle timer or `mac_vm_control`/`linux_vm_control`). CPU is
-    /// stopped, so the meters are replaced by a "Suspended" indicator; the RAM is still held.
-    case suspended
+    /// Suspended via a `suspend` (idle timer or `mac_vm_control`/`linux_vm_control`). CPU is stopped, so
+    /// the meters are replaced by a "Suspended" indicator. `toDisk` distinguishes the two suspend modes:
+    /// `true` = state saved to disk and the RAM + concurrency slot freed (the default); `false` = the
+    /// RAM-pause fallback (state frozen in host RAM, slot still held).
+    case suspended(toDisk: Bool)
     /// Thawing back from a suspend right now (resume in flight) — shown as "Resuming…".
     case resuming
 }

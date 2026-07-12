@@ -128,6 +128,13 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var arrivedFromDeviceID: String?
     /// When the session arrived here; nil unless `arrivedFromDeviceID` is set.
     public var arrivedAt: Date?
+    /// Carbon (mesh work queue): the device this chat was dispatched from via the composer's
+    /// "Carbon" run target. Non-nil ⇒ the session is *Carbon-managed* — between turns the owning
+    /// host re-ranks the mesh and moves the session to a strictly better host when one opens
+    /// (`AppStore.rebalanceCarbonSession`), and the origin device itself is never a destination
+    /// ("Carbon" means "anywhere on the mesh but the device it was issued from"). Carried across
+    /// transfers so the new owner keeps managing it. `nil` for an ordinary session.
+    public var carbonOriginDeviceID: String?
     /// The chat reached a completed state (see `SessionSummary.isCompleted`) that the
     /// local user hasn't opened yet — drives the sidebar's "unread" dot. Set when a
     /// turn finishes while the chat isn't the open one; cleared when the user opens it.
@@ -213,6 +220,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         movedAt: Date? = nil,
         arrivedFromDeviceID: String? = nil,
         arrivedAt: Date? = nil,
+        carbonOriginDeviceID: String? = nil,
         unseenCompletion: Bool = false,
         lastEventWasAutoship: Bool = false,
         autoShipFailed: Bool = false,
@@ -257,6 +265,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.movedAt = movedAt
         self.arrivedFromDeviceID = arrivedFromDeviceID
         self.arrivedAt = arrivedAt
+        self.carbonOriginDeviceID = carbonOriginDeviceID
         self.unseenCompletion = unseenCompletion
         self.lastEventWasAutoship = lastEventWasAutoship
         self.autoShipFailed = autoShipFailed

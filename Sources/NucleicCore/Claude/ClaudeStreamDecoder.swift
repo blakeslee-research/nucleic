@@ -21,7 +21,6 @@ public final class ClaudeStreamDecoder {
     private struct StreamingBlock {
         enum BlockKind { case text, thinking, toolUse(id: String, name: String) }
         let kind: BlockKind
-        var accumulatedJSON: String = ""
     }
 
     /// message id of the in-flight streamed assistant message.
@@ -290,12 +289,14 @@ public final class ClaudeStreamDecoder {
                 ]
             case "input_json_delta":
                 guard let index = event?["index"]?.intValue,
-                    var block = streamingBlocks[index],
+                    let block = streamingBlocks[index],
                     case .toolUse(let id, _) = block.kind
                 else { return [] }
                 let partial = delta["partial_json"]?.stringValue ?? ""
-                block.accumulatedJSON += partial
-                streamingBlocks[index] = block
+                // Do not assemble the partial JSON here. Claude's subsequent whole assistant
+                // message is authoritative and supplies the completed input. Keeping a second
+                // growing String in this value-typed dictionary forced a copy on every delta,
+                // making a large Write quadratic in its content length for no semantic benefit.
                 return [
                     Decoded(
                         nativeType: nativeType,

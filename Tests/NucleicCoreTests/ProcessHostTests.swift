@@ -4,6 +4,28 @@ import Testing
 @testable import NucleicCore
 
 @Suite struct ProcessHostTests {
+    /// A large Write arrives as one newline-free JSON object split across many pipe reads. Framing
+    /// must inspect each byte once rather than rescanning the growing prefix after every chunk.
+    /// Keep this direct (rather than relying on OS pipe chunk sizes) so the regression reliably
+    /// exercises thousands of boundaries, then prove the delimiter and following event stay intact.
+    @Test(.timeLimit(.minutes(1))) func lineSplitterHandlesMultiMegabyteWriteIncrementally() throws {
+        let splitter = LineSplitter()
+        let chunk = Data(repeating: UInt8(ascii: "W"), count: 1_024)
+        let chunkCount = 4_096  // 4 MiB spread across 4,096 native-stream chunks
+
+        for _ in 0..<chunkCount {
+            #expect(splitter.push(chunk).isEmpty)
+        }
+
+        let lines = splitter.push(Data("\nnext-event\n".utf8))
+        try #require(lines.count == 2)
+        #expect(lines[0].count == chunk.count * chunkCount)
+        #expect(lines[0].first == UInt8(ascii: "W"))
+        #expect(lines[0].last == UInt8(ascii: "W"))
+        #expect(String(decoding: lines[1], as: UTF8.self) == "next-event")
+        #expect(splitter.drain() == nil)
+    }
+
     /// A stdout line far larger than the OS pipe buffer must arrive intact, and the
     /// line after it must still be delivered. This is the regression behind a big
     /// tool-result truncating mid-line — which dropped everything the agent streamed
@@ -52,6 +74,43 @@ import Testing
         await handle.terminate(graceNanos: 1_000_000_000)
         #expect(handle.deliveredSignals == [SIGTERM])  // exited on SIGTERM; no SIGKILL escalation
         #expect(!handle.didForceClose)
+    }
+
+    /// `terminateTree` must reap the WHOLE descendant tree, not just the direct child — the
+    /// regression behind a hung `host_exec` build/test (a login shell forking make/swift/xctest)
+    /// leaving orphans on the host that hold the shared trunk's SwiftPM `.build` lock. Model the
+    /// shape with a shell that forks two long-lived grandchildren then waits, and prove every one
+    /// is gone after `terminateTree`.
+    @Test(.timeLimit(.minutes(1))) func terminateTreeReapsDescendants() async throws {
+        let host = ProcessHost()
+        let handle = try await host.launch(
+            ProcessSpec(
+                executable: "/bin/sh",
+                // Two backgrounded grandchildren, then block in `wait` like a running build's shell.
+                args: ["-c", "sleep 300 & sleep 300 & echo ready; wait"],
+                cwd: FileManager.default.temporaryDirectory.path, stdinMode: .closed))
+
+        // Wait until the grandchildren exist (the shell prints "ready" after forking them).
+        var ready = false
+        for try await line in handle.stdoutLines where String(decoding: line, as: UTF8.self) == "ready" {
+            ready = true
+            break
+        }
+        #expect(ready)
+
+        let descendants = hostDescendantPIDs(of: handle.processID)
+        #expect(descendants.count >= 2, "expected the two sleep grandchildren, got \(descendants)")
+
+        await handle.terminateTree(graceNanos: 2 * 1_000_000_000)
+
+        // Poll briefly for the OS to finish reaping, then assert every captured descendant is gone
+        // (`kill(pid, 0)` returns non-zero / ESRCH for a pid that no longer exists).
+        var allGone = false
+        for _ in 0..<30 {
+            if descendants.allSatisfy({ kill($0, 0) != 0 }) { allGone = true; break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        #expect(allGone, "descendants survived terminateTree: \(descendants.filter { kill($0, 0) == 0 })")
     }
 
     /// The MCP *connection* timeout is bounded (so an unreachable approval server can't wedge startup

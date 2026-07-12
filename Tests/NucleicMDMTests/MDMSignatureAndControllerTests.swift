@@ -1,0 +1,73 @@
+import Foundation
+import XCTest
+
+@testable import NucleicMDM
+
+final class MDMSignatureVerifierTests: XCTestCase {
+    func testValidSignatureVerifies() async throws {
+        let ca = try MDMCertificateAuthority.generate()
+        let identity = try MDMDeviceIdentity.issue(from: ca)
+        let body = Data("<plist>checkin</plist>".utf8)
+        let sig = try MDMSignatureVerifier.sign(body: body, identity: identity)
+        let ok = await MDMSignatureVerifier.verify(body: body, detachedCMS: sig, ca: ca)
+        XCTAssertTrue(ok)
+    }
+
+    func testTamperedBodyFailsVerification() async throws {
+        let ca = try MDMCertificateAuthority.generate()
+        let identity = try MDMDeviceIdentity.issue(from: ca)
+        let sig = try MDMSignatureVerifier.sign(body: Data("original".utf8), identity: identity)
+        let ok = await MDMSignatureVerifier.verify(
+            body: Data("tampered".utf8), detachedCMS: sig, ca: ca)
+        XCTAssertFalse(ok)
+    }
+
+    func testSignatureFromForeignCAFails() async throws {
+        let ca = try MDMCertificateAuthority.generate()
+        let otherCA = try MDMCertificateAuthority.generate()
+        let foreign = try MDMDeviceIdentity.issue(from: otherCA)
+        let body = Data("body".utf8)
+        let sig = try MDMSignatureVerifier.sign(body: body, identity: foreign)
+        // Signature is cryptographically valid but does not chain to our CA.
+        let ok = await MDMSignatureVerifier.verify(body: body, detachedCMS: sig, ca: ca)
+        XCTAssertFalse(ok)
+    }
+}
+
+final class MDMServerControllerTests: XCTestCase {
+    func testStageArtifactsWritesAllThree() throws {
+        let controller = try MDMServerController.makeFresh()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-mdm-artifacts-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = try controller.stageArtifacts(into: dir)
+
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent(MDMServerController.Artifact.caCert).path))
+        let profile = try Data(
+            contentsOf: dir.appendingPathComponent(MDMServerController.Artifact.profile))
+        let dict = try MDMPlist.parse(profile)
+        XCTAssertEqual(dict["PayloadType"] as? String, "Configuration")
+
+        let scriptText = try String(contentsOf: script, encoding: .utf8)
+        XCTAssertTrue(scriptText.contains("add-trusted-cert"))
+        XCTAssertTrue(scriptText.contains("/etc/hosts"))
+        XCTAssertTrue(scriptText.contains(controller.config.serverDNSName))
+        XCTAssertTrue(scriptText.contains("MDM_ENROLL_STAGED"))
+    }
+
+    func testCACertificateDERIsAValidCertificate() throws {
+        let controller = try MDMServerController.makeFresh()
+        let der = try controller.caCertificateDER()
+        XCTAssertEqual(der.first, 0x30)  // SEQUENCE
+        XCTAssertGreaterThan(der.count, 300)
+    }
+
+    func testQueueInstallProfilesEnqueues() async throws {
+        let controller = try MDMServerController.makeFresh()
+        await controller.queueInstallProfiles([Data("a".utf8), Data("b".utf8)])
+        let count = await controller.queue.pendingCount
+        XCTAssertEqual(count, 2)
+    }
+}
