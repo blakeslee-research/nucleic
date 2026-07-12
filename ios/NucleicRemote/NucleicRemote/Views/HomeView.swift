@@ -95,11 +95,11 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .card()
 
-                    if !running.isEmpty { InProgressSessions(sessions: running) }
-
                     // Fleet activity (mesh casting): the merged cross-host feed's newest three
                     // rows, with "See all" pushing the full list. Renders offline from the cache.
                     RecentActivitySection()
+
+                    if !running.isEmpty { InProgressSessions(sessions: running) }
 
                     QuickTodos()
                 }
