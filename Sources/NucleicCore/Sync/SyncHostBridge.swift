@@ -213,6 +213,12 @@ public protocol SyncHostBridge: Sendable {
     /// floor.
     func castCatchUp(origin: String, channel: String, afterSeq: UInt64) async -> [CastCatchUp]
 
+    /// A client's live composer report (`ClientMsg.composerTyping`, mesh composer streaming):
+    /// republish it on the `composer.typing` cast channel stamped with the sender's identity,
+    /// or tombstone the session's entry when `active` is false. Defaulted no-op so bridges that
+    /// don't relay keep compiling — they just shouldn't advertise `canStreamComposer`.
+    func receiveComposerTyping(_ typing: WireComposerTyping, from deviceID: String) async
+
     /// Mesh dispatch: start a chat and answer with a correlated, definitive outcome —
     /// idempotent per `requestID` (a repeated id acks the already-created session and starts
     /// nothing, so the dispatcher's timeout-retry can never double-start). Defaulted to a
@@ -275,6 +281,8 @@ extension SyncHostBridge {
 
     public func castTips() async -> [CastTip] { [] }
     public func castCatchUp(origin: String, channel: String, afterSeq: UInt64) async -> [CastCatchUp] { [] }
+
+    public func receiveComposerTyping(_ typing: WireComposerTyping, from deviceID: String) async {}
 
     public func startChatAcknowledged(
         _ request: StartChatRequest, requestID: String

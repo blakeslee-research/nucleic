@@ -205,6 +205,11 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// client must not send `castSubscribe` unless this is set; an older host throws on the
     /// unknown tag (same gating contract as `canSyncTranscripts`). Omitted ⇒ `false`.
     public let canCast: Bool
+    /// Whether this host relays live composer typing — it accepts `ClientMsg.composerTyping`
+    /// and republishes it on the `composer.typing` cast channel (mesh composer streaming). A
+    /// client must not send `composerTyping` unless this is set; an older host throws on the
+    /// unknown tag (same gating contract as `canCast`). Omitted ⇒ `false`.
+    public let canStreamComposer: Bool
     /// Whether this host acknowledges a `startChat` that carries a `requestID` with
     /// `HostMsg.chatStarted` (idempotent per id) — the mesh-dispatch contract. A dispatcher only
     /// treats hosts advertising this as Mesh candidates; an older host stays manually
@@ -220,6 +225,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canMintPairingCode: Bool = false, canReceiveForegroundState: Bool = false,
         canDelegateIntelligence: Bool = false, canReceiveSealedCredentials: Bool = false,
         canCreateProjects: Bool = false, canCast: Bool = false,
+        canStreamComposer: Bool = false,
         canAcknowledgeDispatch: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
@@ -238,6 +244,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canReceiveSealedCredentials = canReceiveSealedCredentials
         self.canCreateProjects = canCreateProjects
         self.canCast = canCast
+        self.canStreamComposer = canStreamComposer
         self.canAcknowledgeDispatch = canAcknowledgeDispatch
     }
 
@@ -248,7 +255,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canReceiveForegroundState
         case canDelegateIntelligence, canReceiveSealedCredentials
         case canCreateProjects
-        case canCast, canAcknowledgeDispatch
+        case canCast, canStreamComposer, canAcknowledgeDispatch
     }
 
     public init(from decoder: Decoder) throws {
@@ -280,6 +287,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canCreateProjects =
             try c.decodeIfPresent(Bool.self, forKey: .canCreateProjects) ?? false
         self.canCast = try c.decodeIfPresent(Bool.self, forKey: .canCast) ?? false
+        self.canStreamComposer =
+            try c.decodeIfPresent(Bool.self, forKey: .canStreamComposer) ?? false
         self.canAcknowledgeDispatch =
             try c.decodeIfPresent(Bool.self, forKey: .canAcknowledgeDispatch) ?? false
     }

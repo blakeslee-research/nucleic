@@ -143,6 +143,15 @@ public enum ClientMsg: Sendable, Equatable {
     /// minimums on top). Send only when the host advertised `WireCapabilities.canCast`; an
     /// older host throws on the unknown tag.
     case castSubscribe(CastSubscribe)
+
+    /// Report this device's live composer state for a session (mesh composer streaming) so the
+    /// host can republish it on the `composer.typing` cast channel — a client can't cast, so the
+    /// session's host is its relay. Throttled sender-side (`ComposerTypingState
+    /// .minPublishInterval`); `active: false` ends the typing (send / cleared / idle). Scope ≥
+    /// approve (the same trust that lets the device send input lets it stream a draft). Send
+    /// only when the host advertised `WireCapabilities.canStreamComposer`; an older host throws
+    /// on the unknown tag.
+    case composerTyping(WireComposerTyping)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -299,6 +308,8 @@ private enum EnvelopeKey: String, CodingKey {
     case poolCredential
     // Mesh casting (CastMessages.swift).
     case castSub, castBatch, castCatchUp
+    // Live composer streaming (the "composer.typing" channel).
+    case composerTyping
     // Mesh dispatch.
     case chatStarted
 }
@@ -419,6 +430,8 @@ extension ClientMsg: Codable {
             self = .createProject(try c.decode(WireCreateProjectRequest.self, forKey: .request))
         case "castSubscribe":
             self = .castSubscribe(try c.decode(CastSubscribe.self, forKey: .castSub))
+        case "composerTyping":
+            self = .composerTyping(try c.decode(WireComposerTyping.self, forKey: .composerTyping))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -564,6 +577,9 @@ extension ClientMsg: Codable {
         case .castSubscribe(let sub):
             try c.encode("castSubscribe", forKey: .t)
             try c.encode(sub, forKey: .castSub)
+        case .composerTyping(let typing):
+            try c.encode("composerTyping", forKey: .t)
+            try c.encode(typing, forKey: .composerTyping)
         }
     }
 }
