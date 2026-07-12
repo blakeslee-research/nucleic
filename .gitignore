@@ -1,4 +1,5 @@
 .build/
+.build-verify/
 dist/
 .nucleic-spike/
 *.xcodeproj
