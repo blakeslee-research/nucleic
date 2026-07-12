@@ -1092,6 +1092,18 @@ struct RootView: View {
                 // actions apply here (they'd no-op without a controller), so only offer Delete to
                 // dismiss the local record.
                 if summary.movedTo == nil {
+                    // Autoship hit a failure or conflict and lit the sidebar's "needs attention"
+                    // alarm — the breathing amber pulse plus the warning triangle. Offer an explicit
+                    // "Acknowledge" to quiet it without opening the chat. Opening already retires a
+                    // *failure* marker, but a conflict marker persists until the work lands, so this
+                    // is the only by-hand way to dismiss that one. Local-only: the mesh wire has no
+                    // acknowledge verb yet (mirrors "Mark Done").
+                    if summary.hostID == nil, summary.autoShipFailed || summary.autoShipConflict {
+                        Button("Acknowledge", systemImage: "checkmark.shield") {
+                            Task { await store.acknowledgeAutoShipAlarm(summary) }
+                        }
+                        Divider()
+                    }
                     // "Awaiting Input" that's actually done: let the user flip it to "Done" by hand
                     // (its disposition becomes `.completed`) so a chat stuck on the wrong state can be
                     // cleared without sending it another turn. Only offered while the row reads

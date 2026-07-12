@@ -5956,6 +5956,15 @@ public final class AppStore: ConflictArbiter {
         await setSessionArchived(summary.id, archived)
     }
 
+    /// Acknowledge (dismiss) the autoship alarm on a sidebar row. Local-only for now: a peer
+    /// Mac owns its own autoship markers and the mesh wire has no acknowledge verb yet, so a
+    /// remote row falls through to a no-op rather than silently doing nothing surprising —
+    /// the caller only offers the menu item on local rows (mirrors "Mark Done").
+    public func acknowledgeAutoShipAlarm(_ summary: SessionSummary) async {
+        guard summary.hostID == nil else { return }
+        await acknowledgeAutoShipAlarm(summary.id)
+    }
+
     public func deleteSession(_ summary: SessionSummary) async {
         if let hostID = summary.hostID {
             if openSessionID == summary.id, openHostID == hostID { openSessionID = nil }
@@ -6008,6 +6017,22 @@ public final class AppStore: ConflictArbiter {
     public func markSessionDone(_ id: SessionID) async {
         await mutateSession(id) { await $0.setDisposition(.completed) }
         await suspendVMIfCompleted(id)
+    }
+
+    /// Dismiss the sidebar's "autoship needs attention" alarm (the breathing pulse + warning
+    /// triangle) for a chat whose autoship hit a hard failure (`autoShipFailed`) or a merge
+    /// conflict (`autoShipConflict`). This is the explicit "I've seen it" the user reaches for
+    /// from the sidebar's context menu without opening the chat — opening it already retires a
+    /// *failure* marker (`clearAutoShipFailedSeen`), but a conflict marker deliberately persists
+    /// until the work lands, so this is the only non-destructive way to quiet it by hand. Clears
+    /// both markers (neither bumps `updatedAt`, so acknowledging never reorders the sidebar) and
+    /// leaves `autoShip` itself untouched — a conflict chat stays armed and re-ships on the next
+    /// clean merge. A no-op when neither marker is set.
+    public func acknowledgeAutoShipAlarm(_ id: SessionID) async {
+        await mutateSession(id) {
+            await $0.clearAutoShipFailed()
+            await $0.clearAutoShipConflict()
+        }
     }
 
     public func setSessionArchived(_ id: SessionID, _ archived: Bool) async {
