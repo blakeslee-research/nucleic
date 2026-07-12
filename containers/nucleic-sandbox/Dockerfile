@@ -13,6 +13,10 @@
 # the injected GITHUB_TOKEN) so the agent can open PRs and call the GitHub API. `openssh-client`
 # supplies `ssh-keygen`, which git invokes to sign commits when `gpg.format=ssh` is configured —
 # without it signed commits fail.
+#
+# A headless browser (Playwright + a bundled Chromium) is also preinstalled so agents can drive a
+# real browser in-sandbox — screenshots, PDFs, scraping, and end-to-end web checks — with no host
+# round-trip. See the Playwright layer near the bottom of this file.
 FROM node:22-bookworm-slim
 
 RUN apt-get update \
@@ -58,5 +62,24 @@ RUN curl -fsSL https://x.ai/cli/install.sh | bash \
 # + interceptor shims reach the host approval server with no IP listener (no macOS network prompts).
 # See docs/VSOCK_CONTROL_PLANE.md. Runs on the base image's node.
 COPY control-bridge.js /opt/nucleic/control-bridge.js
+
+# Headless browser tool — Playwright with a bundled Chromium, so an agent can drive a real browser
+# in-sandbox (screenshots, PDFs, scraping, headless end-to-end web checks) without a host round-trip.
+# The `playwright` CLI is global; `playwright install --with-deps chromium` fetches the browser plus
+# the shared libraries it needs (nss, fonts, libx11, …) — resolving the arch-correct Chromium on both
+# arm64 (Apple-silicon sandbox runs) and amd64 (the Carbon runner base), and the build fails loudly
+# via the trailing `--version` if either slice has no browser. Because the agent runs as a non-root
+# uid (see the Grok note above) — and Playwright otherwise caches browsers under $HOME/.cache — the
+# browsers are pinned to a world-readable /opt path via PLAYWRIGHT_BROWSERS_PATH and made a+rX, so
+# any user can launch them and an agent's local `npm install playwright` / `pip install playwright`
+# reuses them instead of re-downloading. `--with-deps` apt-installs system libs, so it must run as
+# root here (it does — Dockerfile RUN is root).
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
+RUN npm install -g playwright@latest \
+    && mkdir -p /opt/playwright-browsers \
+    && playwright install --with-deps chromium \
+    && chmod -R a+rX /opt/playwright-browsers \
+    && rm -rf /var/lib/apt/lists/* \
+    && playwright --version
 
 WORKDIR /workspace

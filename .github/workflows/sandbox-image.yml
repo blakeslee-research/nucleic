@@ -20,7 +20,7 @@ on:
       tag:
         description: "Image tag to push (must match ProjectSandbox.defaultImage)"
         required: false
-        default: v6
+        default: v7
 
 env:
   # Keep in sync with ProjectSandbox.defaultImage.
@@ -31,7 +31,9 @@ env:
   #    Carbon runner base — Cloudflare Containers run amd64 only; CLOUD_RUNTIME §3.2 /
   #    CARBON_RUNNER §0.2 item 3a). The macOS app keeps pulling the same tag and gets the
   #    arm64 slice of the index.
-  IMAGE_TAG: v6
+  # v7 adds a headless browser tool — Playwright with a bundled Chromium (both arch slices) — so
+  #    agents can drive a real browser in-sandbox (screenshots, PDFs, scraping, e2e web checks).
+  IMAGE_TAG: v7
 
 jobs:
   build-push:
