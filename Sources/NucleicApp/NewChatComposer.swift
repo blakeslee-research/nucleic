@@ -716,9 +716,15 @@ struct NewChatComposerSheet: View {
             // compact popover bar (it is not meant to fill the window). The card is backed by
             // the system Liquid Glass material so it samples and refracts the window behind it.
             .glassEffect(.regular, in: .rect(cornerRadius: 16))
+            // The glass is only a material — it renders but doesn't hit-test — so without a
+            // solid shape of its own, a click in the empty space *between* the panel's controls
+            // would fall through to the dismiss backdrop below and close the composer. Give the
+            // panel a hit shape over its whole rounded rect so those interior clicks are absorbed;
+            // only the surrounding space (outside this shape) still reaches the backdrop.
+            .contentShape(.rect(cornerRadius: 16))
             // A click in the empty space around the panel dismisses it — the click-outside-to-close
-            // feel of a popover. The panel's own material intercepts its clicks, so only the
-            // surrounding space dismisses.
+            // feel of a popover. The panel's hit shape above intercepts clicks within its bounds,
+            // so only the surrounding space dismisses.
             .background {
                 Rectangle().fill(.black.opacity(0.001))
                     .contentShape(Rectangle())
