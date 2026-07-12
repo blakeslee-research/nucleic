@@ -1052,7 +1052,13 @@ struct SessionDetailView: View {
                             item: item,
                             onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
                             onLogin: startClaudeLogin,
-                            onOpenVMMonitor: { panels.revealVMMonitor() })
+                            onOpenVMMonitor: { panels.revealVMMonitor() },
+                            // Skip is offered for a local session's own running exec calls; a
+                            // peer-owned (mesh-viewed) session runs its exec on the owner, and there's
+                            // no remote-Skip command yet, so it stays hidden there.
+                            onSkip: (isArchived || store.openHostID != nil)
+                                ? nil
+                                : { call in Task { await store.skipOpenSessionToolCall(call) } })
                             .equatable()
                             .id(item.id)
                     }

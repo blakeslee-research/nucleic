@@ -298,6 +298,18 @@ public actor ClaudeCodeBackend: AgentBackend {
         handle?.interruptThenKill()
     }
 
+    public func skipToolCall(_ call: ToolCall) async {
+        // Only the host/VM exec tools are skippable, and each carries a `command`. Route the Skip to
+        // this run's MCP server, which matches it against the in-flight handler by tool name + command
+        // and makes that handler return early with a "skipped" reply — abandoning a hung command
+        // without disturbing the rest of the turn. A non-skippable call or one already finished is a
+        // harmless no-op (nothing matches).
+        guard MCPApprovalServer.isSkippable(toolName: call.name),
+              let command = call.input["command"]?.stringValue
+        else { return }
+        await activeServer.skipToolCall(name: call.name, command: command)
+    }
+
     public func shutdown() async {
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")

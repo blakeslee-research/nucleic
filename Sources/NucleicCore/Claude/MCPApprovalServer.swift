@@ -690,6 +690,17 @@ public actor MCPApprovalServer {
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
+    /// Per-tool-call "Skip" waiters: when the user taps **Skip** on a still-running host/VM exec card
+    /// in the transcript, its in-flight handler must return *early* with a synthetic "skipped" reply so
+    /// the agent gives up on the (apparently stuck) call and moves on — without killing the whole turn.
+    /// Keyed by the call's fingerprint (normalized tool name + command); each entry holds the on-skip
+    /// closures for the call(s) in flight with that fingerprint (usually one — more only if the agent
+    /// fired two identical commands at once, in which case Skip trips both). Registered by
+    /// ``runSkippable(name:command:work:skipped:)`` for the run's duration and torn down when it
+    /// settles; ``skipToolCall(name:command:)`` fires them. The abandoned underlying process (the
+    /// SSH/host command) keeps running in its disposable VM/host — Skip abandons the *wait*, not the OS
+    /// process, which is the right thing for a hang the user just wants the agent to stop blocking on.
+    private var skipHandlers: [String: [UUID: @Sendable () -> Void]] = [:]
     private var connectionTasks: [Int: Task<Void, Never>] = [:]
     private var nextConnectionID = 0
     /// In-flight `handle(_:)` tasks — one per request being served — indexed by id and by the
@@ -1118,6 +1129,9 @@ public actor MCPApprovalServer {
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
+        // Any Skip waiters whose handler was cancelled mid-flight (so its own teardown never ran) go
+        // with the reset — the calls they belonged to can no longer complete.
+        skipHandlers.removeAll()
     }
 
     /// TEST-ONLY seam: cancel the live TCP listener *out from under* the cached bind — simulating
@@ -2382,8 +2396,13 @@ public actor MCPApprovalServer {
                         text: HostExecReply.denied(message: "Host execution is not enabled.")
                             .wireJSON())
                 }
-                // Suspends until the user approves and the host command finishes (HOST_EXEC).
-                let reply = await hostExecHandler(call)
+                // Suspends until the user approves and the host command finishes (HOST_EXEC) — or
+                // until the user taps Skip on the running card, which abandons the wait and hands the
+                // agent a "skipped" reply so it stops blocking on a hung command.
+                let reply = await runSkippable(
+                    name: toolName ?? Self.hostExecToolName, command: call.command,
+                    work: { await hostExecHandler(call) },
+                    skipped: HostExecReply.denied(message: Self.skippedReplyMessage))
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.macVMExecToolName:
@@ -2396,8 +2415,12 @@ public actor MCPApprovalServer {
                         text: MacVMExecReply.denied(message: "The macOS VM is not enabled.")
                             .wireJSON())
                 }
-                // Suspends until the user approves and the in-VM command finishes.
-                let reply = await macVMExecHandler(call)
+                // Suspends until the user approves and the in-VM command finishes — or until the user
+                // taps Skip on the running card, abandoning the wait with a "skipped" reply.
+                let reply = await runSkippable(
+                    name: toolName ?? Self.macVMExecToolName, command: call.command,
+                    work: { await macVMExecHandler(call) },
+                    skipped: MacVMExecReply.denied(message: Self.skippedReplyMessage))
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.macVMClearNotificationsToolName:
@@ -2463,7 +2486,11 @@ public actor MCPApprovalServer {
                         text: MacVMExecReply.denied(message: "The Linux VM is not enabled.")
                             .wireJSON())
                 }
-                let reply = await linuxVMExecHandler(call)
+                // Skippable like the other exec tools: Skip abandons a hung in-VM command.
+                let reply = await runSkippable(
+                    name: toolName ?? Self.linuxVMExecToolName, command: call.command,
+                    work: { await linuxVMExecHandler(call) },
+                    skipped: MacVMExecReply.denied(message: Self.skippedReplyMessage))
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.linuxVMComputerToolName:
@@ -2725,6 +2752,97 @@ public actor MCPApprovalServer {
     }
 
     /// A successful `tools/call` result wrapping `text` in a single MCP text content block.
+    // MARK: - Per-call Skip (abandon a stuck host/VM exec)
+
+    /// The fully-qualified names of the tools whose calls carry a **Skip** affordance — the
+    /// long-running host/VM exec tools, where a hung command (a stuck build, a wedged SSH) is the
+    /// thing the user needs the agent to stop waiting on. The transcript shows Skip only for these,
+    /// and only ``runSkippable(name:command:work:skipped:)`` wraps their dispatch, so the UI and the
+    /// mechanism agree on exactly which calls are skippable.
+    public static let skippableToolNames: Set<String> = [
+        qualifiedHostExecToolName, qualifiedMacVMExecToolName, qualifiedLinuxVMExecToolName,
+    ]
+
+    /// Whether `toolName` (fully-qualified, as it appears on a transcript ``ToolCall``) is a skippable
+    /// host/VM exec call. Used by the UI to decide whether to offer the Skip button.
+    public static func isSkippable(toolName: String) -> Bool { skippableToolNames.contains(toolName) }
+
+    /// The message the agent reads back when the user skips a call: it explains the call was abandoned
+    /// as apparently stuck (not that it failed on its own or was policy-denied), notes the process may
+    /// still be running, and steers the agent away from blindly re-running the same command.
+    static let skippedReplyMessage =
+        "The user skipped this call because it appeared to be stuck. The command may still be running "
+        + "in the background; its result was abandoned. Do not automatically retry the same command — "
+        + "reconsider the approach, or check the VM/host state, before trying anything similar again."
+
+    /// Strip the `mcp__nucleic__` prefix so a fully-qualified tool name (what the transcript
+    /// ``ToolCall`` carries, e.g. `mcp__nucleic__mac_vm_exec`) and the bare `tools/call` name the
+    /// dispatch sees (e.g. `mac_vm_exec`) map to the SAME fingerprint.
+    static func normalizedSkipName(_ name: String) -> String {
+        let prefix = "mcp__nucleic__"
+        return name.hasPrefix(prefix) ? String(name.dropFirst(prefix.count)) : name
+    }
+
+    /// The fingerprint keying a call for Skip: its normalized tool name + its exact command. Both
+    /// sides (the dispatch that runs the call and the UI-driven ``skipToolCall``) derive it the same
+    /// way, so a Skip tap finds the right in-flight handler.
+    private func skipFingerprint(name: String, command: String) -> String {
+        Self.normalizedSkipName(name) + "\u{1}" + command
+    }
+
+    /// Fire the on-skip closures for every in-flight call matching this tool name + command, causing
+    /// each to return its synthetic "skipped" reply. A no-op if nothing matches (the call already
+    /// finished, or never registered) — Skip is always safe to send. Called from the app's control
+    /// path (``ClaudeCodeBackend/skipToolCall(_:)``) when the user taps Skip on a running exec card.
+    public func skipToolCall(name: String, command: String) {
+        let fingerprint = skipFingerprint(name: name, command: command)
+        // Snapshot the closures: each `onSkip` unregisters its own entry, mutating `skipHandlers`.
+        for (_, onSkip) in skipHandlers[fingerprint] ?? [:] { onSkip() }
+    }
+
+    private func registerSkip(fingerprint: String, id: UUID, _ onSkip: @escaping @Sendable () -> Void) {
+        skipHandlers[fingerprint, default: [:]][id] = onSkip
+    }
+
+    private func unregisterSkip(fingerprint: String, id: UUID) {
+        skipHandlers[fingerprint]?[id] = nil
+        if skipHandlers[fingerprint]?.isEmpty == true { skipHandlers[fingerprint] = nil }
+    }
+
+    /// Run a skippable exec handler, returning its reply — but if the user taps **Skip** on this
+    /// call while it's in flight, return `skipped` instead and let the real work orphan. This is the
+    /// choke point that makes a stuck host/VM command abandonable: the handler (`work`) runs in an
+    /// unstructured task so we can hand back the synthetic reply the moment Skip fires, rather than
+    /// being pinned to the `withTaskGroup` barrier that would wait for the hung command to finish.
+    /// Whichever of {work completes, Skip fires} happens first wins; the loser's later resume is a
+    /// no-op (``ResumeOnce``). The abandoned `work` keeps running in its disposable VM/host until its
+    /// command finally exits, then quietly discards its reply.
+    private func runSkippable<R: Sendable>(
+        name: String,
+        command: String,
+        work: @escaping @Sendable () async -> R,
+        skipped: R
+    ) async -> R {
+        let fingerprint = skipFingerprint(name: name, command: command)
+        let id = UUID()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<R, Never>) in
+            let box = ResumeOnce(continuation)
+            // Register the Skip closure BEFORE any suspension point, so a Skip that races in can't slip
+            // between dispatch and registration (both run on this actor; skipToolCall can only interleave
+            // at an await). It resumes with the synthetic reply and tears its own entry down.
+            registerSkip(fingerprint: fingerprint, id: id) { [weak self] in
+                box.resume(skipped)
+                Task { await self?.unregisterSkip(fingerprint: fingerprint, id: id) }
+            }
+            // The real handler, unstructured so it can outlive an early Skip return.
+            Task { [weak self] in
+                let reply = await work()
+                box.resume(reply)
+                await self?.unregisterSkip(fingerprint: fingerprint, id: id)
+            }
+        }
+    }
+
     private func toolResult(id: JSONValue, text: String) -> HTTPResponse {
         rpcResult(
             id: id,
@@ -2906,6 +3024,25 @@ private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
 private struct UnixSocketError: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }
+}
+
+/// A `CheckedContinuation` that can be resumed from two racing paths — the real handler finishing vs.
+/// the user tapping Skip — where exactly one resume must reach the continuation and any later ones are
+/// dropped. Used by ``MCPApprovalServer/runSkippable(name:command:work:skipped:)``; the lock makes the
+/// claim atomic across the handler's task and the actor-driven Skip closure.
+private final class ResumeOnce<R: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<R, Never>?
+
+    init(_ continuation: CheckedContinuation<R, Never>) { self.continuation = continuation }
+
+    func resume(_ value: R) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: value)
+    }
 }
 
 #if canImport(Network)
