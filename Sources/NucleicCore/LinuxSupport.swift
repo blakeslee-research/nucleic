@@ -365,6 +365,7 @@ public actor MacVMManager {
     public func exists(name: String) async -> Bool { false }
     public func isPaused(name: String) async -> Bool { false }
     public func isRunning(name: String) async -> Bool { false }
+    public func isInUse(name: String) -> Bool { false }
     public func isWorkingInBackground(name: String) -> Bool { false }
     public func backgroundLog(name: String) async -> [MacVMLogLine] { [] }
     public func runningVMs() async -> [MacVMEntry] { [] }

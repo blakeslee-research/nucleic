@@ -36,6 +36,9 @@ struct VMMonitorPanel: View {
     /// screen is a still grabbed the instant it paused; we lay a dark "Paused" overlay over it so
     /// the frozen frame reads as deliberately stopped, not hung. Only meaningful over a live frame.
     @State private var paused = false
+    /// The VM is powered on, but no agent operation currently owns it. Its live screen remains visible
+    /// under a dark "Waiting" overlay so an idle guest reads as available rather than abandoned or hung.
+    @State private var waiting = false
     /// In-flight white flashes, one per click. This monitor is read-only, so a click that lands on the
     /// guest screen does nothing — flashing the whole screen tells the user they're tapping on glass and
     /// their input isn't reaching the VM. Each flash self-removes when its animation finishes.
@@ -146,9 +149,11 @@ struct VMMonitorPanel: View {
                         .interpolation(.medium)
                     // A suspended guest shows the still it froze on; a headless-busy guest shows a live-but-
                     // static screen. Either way the frame doesn't move, so label why: "Paused" (deliberately
-                    // stopped) takes precedence over "Working in the background…" (busy over SSH).
+                    // stopped) takes precedence over "Working in the background…" (busy over SSH),
+                    // which takes precedence over "Waiting" (powered on but unused).
                     if paused { pausedOverlay }
                     else if workingInBackground { backgroundWorkingOverlay }
+                    else if waiting { waitingOverlay }
                 }
                 .aspectRatio(frame.size.width / frame.size.height, contentMode: .fit)
             } else {
@@ -163,6 +168,7 @@ struct VMMonitorPanel: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(.easeInOut(duration: 0.25), value: workingInBackground)
         .animation(.easeInOut(duration: 0.25), value: paused)
+        .animation(.easeInOut(duration: 0.25), value: waiting)
         // The monitor is look-only: a click never reaches the guest. Register taps ourselves purely to
         // flash the screen white, telling the user they're tapping on glass and their input isn't landing.
         // Only while a live frame is up — a placeholder ("no VM running") has nothing to mistake for an
@@ -296,6 +302,28 @@ struct VMMonitorPanel: View {
         .allowsHitTesting(false)  // read-only monitor: never intercept clicks
     }
 
+    /// A powered-on guest with no agent operation in flight. Matches the Paused treatment so both
+    /// inactive states are immediately legible, while the hourglass distinguishes available-and-idle
+    /// from deliberately frozen.
+    private var waitingOverlay: some View {
+        ZStack {
+            Color(white: 0.08).opacity(0.62)
+            VStack(spacing: 10) {
+                Image(systemName: "hourglass.circle.fill")
+                    .font(.system(size: 40, weight: .semibold))
+                Text("Waiting")
+                    .font(.title3.weight(.semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .environment(\.colorScheme, .dark)
+        }
+        .transition(.opacity)
+        .allowsHitTesting(false)
+    }
+
     /// Poll the VM's state + screen while the panel is on screen. Keeps the last good frame across a
     /// single failed capture (a transient SSH hiccup shouldn't blank the monitor); only a stopped VM
     /// clears it.
@@ -304,6 +332,7 @@ struct VMMonitorPanel: View {
         workingInBackground = false
         backgroundLog = []
         paused = false
+        waiting = false
         let candidates = candidateVMNames
         guard !candidates.isEmpty, store.macVMSupported else {
             status = .idle
@@ -331,6 +360,7 @@ struct VMMonitorPanel: View {
                 workingInBackground = false
                 backgroundLog = []
                 paused = false
+                waiting = false
                 status = .handedToPiP
                 try? await Task.sleep(for: .milliseconds(500))
                 continue
@@ -356,6 +386,9 @@ struct VMMonitorPanel: View {
                 // background work (its CPU is stopped). Otherwise, over a live frame, track the agent's
                 // headless SSH work. Recompute each tick so both flags follow the VM's real state.
                 paused = frame != nil && entry.paused
+                waiting = frame != nil && !paused
+                    ? !(await store.macVMIsInUse(name: entry.name))
+                    : false
                 workingInBackground = frame != nil && !paused
                     ? await store.macVMWorkingInBackground(name: entry.name)
                     : false
@@ -380,6 +413,7 @@ struct VMMonitorPanel: View {
                     workingInBackground = false
                     backgroundLog = []
                     paused = false
+                    waiting = false
                 }
             }
             // A live, moving frame paces to the 60 Hz budget: sleep only the slice of the frame the tick
