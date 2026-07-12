@@ -58,6 +58,9 @@ struct VMMonitorPanel: View {
     /// nothing while dormant (nobody can see it), so this is just the wake-up latency when the window
     /// returns — short enough to feel instant.
     private static let dormantPollInterval: Duration = .milliseconds(500)
+    /// Preserve the console's previous useful minimum in short/wide panels; in taller panels it expands
+    /// to consume all space left below the aspect-correct monitor.
+    private static let backgroundConsoleMinimumHeight: CGFloat = 150
 
     /// What the monitor is currently showing / waiting on. Drives the placeholder when there's no frame.
     private enum Status: Equatable {
@@ -82,10 +85,22 @@ struct VMMonitorPanel: View {
         // sized to the guest's exact aspect and has nowhere to put a console.
         Group {
             if showBackgroundLog {
-                VStack(spacing: 0) {
-                    monitorStage
-                    Divider()
-                    backgroundLogConsole
+                GeometryReader { geometry in
+                    VStack(spacing: 0) {
+                        // Keep the screen at its real aspect instead of letting its black stage greedily
+                        // consume the panel's vertical space. The console below then receives every point
+                        // left in the panel, which is especially useful in a tall side-column monitor.
+                        monitorStage
+                            .frame(height: min(
+                                max(
+                                    0,
+                                    geometry.size.height - Self.backgroundConsoleMinimumHeight
+                                ),
+                                geometry.size.width / monitorAspectRatio
+                            ))
+                        Divider()
+                        backgroundLogConsole
+                    }
                 }
             } else {
                 monitorStage
@@ -102,6 +117,12 @@ struct VMMonitorPanel: View {
     /// is doing headless work and has actually produced some output to show.
     private var showBackgroundLog: Bool {
         !isPictureInPicture && workingInBackground && !backgroundLog.isEmpty
+    }
+
+    /// The live framebuffer's aspect, with the VM's standard 16:10 display as the pre-frame fallback.
+    private var monitorAspectRatio: CGFloat {
+        guard let frame, frame.size.height > 0 else { return 16.0 / 10.0 }
+        return frame.size.width / frame.size.height
     }
 
     /// The monitor proper — the black stage with the letterboxed guest frame, overlays, and click flashes.
@@ -194,8 +215,7 @@ struct VMMonitorPanel: View {
                 }
             }
         }
-        .frame(height: 150)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(white: 0.09))
         .environment(\.colorScheme, .dark)
         .transition(.move(edge: .bottom).combined(with: .opacity))
