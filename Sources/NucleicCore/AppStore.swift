@@ -3960,8 +3960,22 @@ public final class AppStore: ConflictArbiter {
                 await lockManager.releaseAll(sid); continue
             }
             let session = await controller.snapshot.session
-            if session.status.isTerminal || session.archived {
-                lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived)) session=\(sid.rawValue, privacy: .public)")
+            // Favorites are never auto-archived (`sweepAutoArchive`), so they never trip the
+            // `archived` branch below — a lock on their unmerged/un-landed work would otherwise
+            // hold forever with no automatic release path. Mirror the archive sweep's own
+            // staleness test (same idle interval) so a favorited-but-done chat still gets the
+            // same "give up and force release" backstop, without being archived itself.
+            let sessionIsCompleted: Bool = {
+                switch session.status {
+                case .finished: return true
+                case .awaitingInput: return session.lastTurnDisposition == .completed
+                default: return false
+                }
+            }()
+            let staleFavorite = session.favorite && sessionIsCompleted
+                && (autoArchiveIdleInterval.map { session.updatedAt <= now().addingTimeInterval(-$0) } ?? false)
+            if session.status.isTerminal || session.archived || staleFavorite {
+                lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived) staleFavorite=\(staleFavorite)) session=\(sid.rawValue, privacy: .public)")
                 await lockManager.releaseAll(sid); continue
             }
             // Worktree-less sessions edit the branch directly; their commit-based release is a
