@@ -329,13 +329,13 @@ public actor MacVMEngine {
             throw MacVMError.startFailed("configuration: \(error)")
         }
 
-        // A host-side surface (framebuffer capture + HID) must bind a `VZVirtualMachineView`, which
-        // requires the VM to live on the main queue. Bind one for every VM (not just computer-use ones)
-        // so the monitor always captures from the host display driver — hence main-queue whenever a
-        // surface host is present. Only a headless build with no surface host boots on a private queue.
+        // The VM always boots on its own dedicated background queue (see `MacVMInstance.init`); the
+        // main thread is never used for guest I/O, even for displayed VMs. A host-side surface
+        // (framebuffer capture + HID) is bound for every VM whenever a surface host is present, so the
+        // monitor can always capture from the host display driver — this is independent of the VM's
+        // queue: the `VZVirtualMachineView` is touched on the main thread, the VM runs off it.
         let willAttachSurface = surfaceHost != nil
-        let instance = MacVMInstance(
-            configuration: config, label: spec.name, mainQueue: willAttachSurface)
+        let instance = MacVMInstance(configuration: config, label: spec.name)
         do {
             try await instance.start()
         } catch {
@@ -1017,13 +1017,17 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
     /// Fired (once) when the guest powers itself off or stops with an error.
     private var onStop: (@Sendable () -> Void)? = nil
 
-    init(configuration: VZVirtualMachineConfiguration, label: String, mainQueue: Bool = false) {
-        // Computer-use VMs run on the MAIN queue so a `VZVirtualMachineView` can bind to them (the
-        // view + its VM must share the main thread). Safe: `init` is called from the engine actor,
-        // which never runs on main, so `main.sync` below can't deadlock. Exec-only VMs keep a
-        // dedicated background queue. macOS caps concurrent macOS guests at 2, so main-queue VMs are
-        // not a scalability concern.
-        let q = mainQueue ? DispatchQueue.main : DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)")
+    init(configuration: VZVirtualMachineConfiguration, label: String) {
+        // EVERY VM runs on its own dedicated serial queue — never the main queue — so guest virtio
+        // device I/O never contends with the app's UI on the main thread. This includes VMs whose
+        // screen is displayed: a `VZVirtualMachineView` requires only that the *view* object be
+        // touched on the main thread (AppKit), NOT that the VM run on the main queue. The view is
+        // bound on `@MainActor` in `MacVMComputerSurface.attach` while the VM lives here on `queue`,
+        // exactly as UTM does. `qos: .userInitiated` keeps guest responsiveness high without the
+        // priority-inversion warnings that `.userInteractive` triggers against the main thread.
+        // `init` runs on the engine actor (never on this fresh queue), so the `q.sync` calls below —
+        // which create the VM and set its delegate on its own queue, as VZ requires — can't deadlock.
+        let q = DispatchQueue(label: "xyz.blakeslee.nucleic.macvm.\(label)", qos: .userInitiated)
         self.queue = q
         self.vm = q.sync { VZVirtualMachine(configuration: configuration, queue: q) }
         super.init()

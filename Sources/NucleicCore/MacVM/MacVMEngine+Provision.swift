@@ -271,14 +271,16 @@ extension MacVMEngine {
             to: bootstrapURL, atomically: true, encoding: .utf8)
         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
 
-        // ── 2. Boot with the RW share mounted, on the MAIN queue so a host surface can bind.
+        // ── 2. Boot with the RW share mounted, on a dedicated background queue (never main). The
+        //       provisioning surface binds its `VZVirtualMachineView` on the main thread, but the VM
+        //       itself runs off-main like every other VM.
         let mac = Self.randomMAC()
         let mount = MacVMSpec.Mount(host: stageDir.path, name: "nucleic-provision", readOnly: false)
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
             mac: mac, mounts: [mount])
         let instance = MacVMInstance(
-            configuration: config, label: Self.baseProvisionSurfaceName, mainQueue: true)
+            configuration: config, label: Self.baseProvisionSurfaceName)
         baseMaintenance = MacVMMaintenanceInfo(
             name: Self.baseProvisionSurfaceName, os: .macOS,
             activity: "Booting the base image…", booting: true)
