@@ -62,8 +62,19 @@ public enum MeshRosterMerge {
                 upd.kind = m.kind
                 upd.capabilities = m.capabilities
                 upd.addresses = fresher(existing.addresses, m.addresses)
+                // "Changed" is what the caller reconciles dial loops and re-gossips on — so it
+                // must mean something actionable moved: identity metadata or a dialable address
+                // FIELD. Freshness bookkeeping alone (a lastSeenAt bump — which every hello
+                // anywhere in the mesh produces — or an addresses.updatedAt restamp with
+                // identical fields) is persisted silently below; counting it re-gossiped the
+                // roster mesh-wide per hello and echoed between members indefinitely.
+                let meaningful = upd.label != existing.label
+                    || upd.kind != existing.kind
+                    || upd.capabilities != existing.capabilities
+                    || !dialFieldsEqual(upd.addresses, existing.addresses)
                 upd.lastSeenAt = later(existing.lastSeenAt, m.lastSeenAt)
-                if upd != existing { await store.upsert(upd); changed = true }
+                if upd != existing { await store.upsert(upd) }
+                if meaningful { changed = true }
             } else {
                 // Unknown member vouched for by a trusted introducer → auto-pin (control scope,
                 // matching a directly-paired Mac). Preserve the origin `pairedAt` so the tombstone
@@ -97,5 +108,11 @@ public enum MeshRosterMerge {
         case (let a?, let b?): return max(a, b)
         default: return a ?? b
         }
+    }
+
+    /// Whether two address sets agree on every *dialable* field — `updatedAt` deliberately
+    /// excluded (a restamp with identical endpoints isn't a change anyone can act on).
+    static func dialFieldsEqual(_ a: PeerAddresses?, _ b: PeerAddresses?) -> Bool {
+        a?.lanHint == b?.lanHint && a?.tailnet == b?.tailnet && a?.relayRoomID == b?.relayRoomID
     }
 }

@@ -594,10 +594,10 @@ public actor PeerClient {
         }
         let endpoints = Self.endpoints(fromPayload: payload)
         guard !endpoints.isEmpty else {
-            // Distinguish "no hints at all" from "hints we can't dial yet" (relay-only).
-            if payload.transportHint == nil || payload.relayRoomID != nil {
-                throw PeerPairError.unsupportedTransport
-            }
+            // Relay codes are dialable now, so an empty set means either a transport this
+            // build doesn't know at all (unknown future hint) or a code with no usable hints
+            // (e.g. a relay room advertised without a membership token).
+            if payload.transportHint == nil { throw PeerPairError.unsupportedTransport }
             throw PeerPairError.noEndpoints
         }
 
@@ -1049,7 +1049,9 @@ public actor PeerClient {
         return result
     }
 
-    /// Dial candidates from a pairing payload's explicit hints (ports included).
+    /// Dial candidates from a pairing payload's explicit hints (ports included). Relay last,
+    /// mirroring the reconnect ordering — direct paths win, but a code pasted across networks
+    /// (no shared LAN, no tailnet) can still complete the pairing through the host's room.
     static func endpoints(fromPayload payload: PairingPayload) -> [PeerEndpoint] {
         var result: [PeerEndpoint] = []
         if let host = payload.lanHost, let port = payload.lanPort {
@@ -1057,6 +1059,9 @@ public actor PeerClient {
         }
         if let host = payload.tailnetHost, let port = payload.tailnetPort {
             result.append(.tailnet(host: host, port: port))
+        }
+        if let token = payload.relayMembershipToken, !token.isEmpty {
+            result.append(.relay(baseURLString: payload.relayURL, membershipToken: token))
         }
         return result
     }

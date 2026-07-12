@@ -102,6 +102,11 @@ async function handleRelay(request: Request, env: Env, url: URL): Promise<Respon
   const v = await verifyToken(env.RELAY_TOKEN_SECRET, token);
   if (!v.ok) return new Response(`token ${v.error}`, { status: 401 });
   if (v.claims.typ !== "c") return new Response("connection token required", { status: 401 });
+  // Defense in depth for the reserved deviceId (also rejected at mint time — see
+  // mintMembership): a client tagged "host" would collide with the room's role tag.
+  if (v.claims.deviceId === "host" && v.claims.role !== "host") {
+    return new Response("reserved deviceId", { status: 403 });
+  }
   if (await env.NUCLEIC_RELAY_TOKENS.get(`revoked:${v.claims.deviceId}`)) {
     return new Response("revoked", { status: 403 });
   }
@@ -144,6 +149,11 @@ async function mintMembership(request: Request, env: Env): Promise<Response> {
 
   const body = (await safeJson(request)) as { roomId?: string; deviceId?: string; role?: string } | null;
   if (!body?.deviceId) return new Response("deviceId required", { status: 422 });
+  // "host" is the room's role tag in the DO's hibernation-tag namespace — a *client* named
+  // "host" would be matched by `getWebSockets("host")` and blackhole the room's routing.
+  if (body.deviceId === "host" && body.role !== "host") {
+    return new Response("reserved deviceId", { status: 422 });
+  }
 
   let roomId: string;
   if (adminOk(request, env)) {

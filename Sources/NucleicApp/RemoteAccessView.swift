@@ -647,10 +647,11 @@ private struct ConnectionTransportSection: View {
     /// off or the method is unchecked.
     @ViewBuilder
     private func statusDot(_ hint: SyncTransportHint) -> some View {
-        if store.syncStartInFlight, enabled.contains(hint) {
-            Text("Connecting…")
-                .font(.caption).foregroundStyle(.secondary)
-        } else if store.syncRunning, enabled.contains(hint) {
+        // `syncRunning` first: the post-commit tail of a (re)start — paired-device refresh,
+        // peer-client bring-up — keeps `syncStartInFlight` true for a while after the server
+        // is already listening, and that window must read as the committed state, not
+        // "Connecting…".
+        if store.syncRunning, enabled.contains(hint) {
             let active = store.syncActiveTransports.contains(hint)
             Circle()
                 .fill(active ? Color.green : Color.orange)
@@ -658,6 +659,9 @@ private struct ConnectionTransportSection: View {
             Text(active ? "Connected" : "Not reachable")
                 .font(.caption)
                 .foregroundStyle(active ? Color.green : Color.orange)
+        } else if store.syncStartInFlight, enabled.contains(hint) {
+            Text("Connecting…")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 

@@ -7577,7 +7577,15 @@ public final class AppStore: ConflictArbiter {
     /// node login for seconds, and a toggle-off or method change during that window is
     /// honored at the commit point).
     public func startSyncServer() async {
-        guard syncHost == nil, !syncStartInFlight else { return }
+        guard syncHost == nil, !syncStartInFlight else {
+            // A follow-up start while one is already in flight supersedes any stop that raced
+            // in between (restartIfRunning's stop→start pair landing mid-start): the in-flight
+            // start re-reads the method set at its commit point, so clearing the stop flag
+            // lets it commit with the new settings instead of abandoning — which previously
+            // left the server off while every toggle said on.
+            if syncStartInFlight { syncStopRequested = false }
+            return
+        }
         syncStartInFlight = true
         defer {
             syncStartInFlight = false
@@ -7609,6 +7617,17 @@ public final class AppStore: ConflictArbiter {
             var health: [SyncTransportHint: String] = [:]
             var children: [(transport: SyncTransportHint, listener: any SyncListener)] = []
 
+            // Kick the relay bring-up off first so its network legs (enroll + token mints +
+            // the room WebSocket, each individually bounded) overlap the tailnet/LAN bring-up
+            // below instead of serializing after them — an unreachable relay must cost the
+            // start at most its own deadline, never hold LAN/tailnet hostage.
+            var relayStart: Task<(RelayAccess, RelayListener), any Error>?
+            if enabled.contains(.relay) {
+                relayStart = Task { [identity] in
+                    try await self.startRelayListener(identity: identity)
+                }
+            }
+
             if enabled.contains(.tailnet) {
                 do {
                     let tailnetListener = try await startTailnetListener()
@@ -7635,9 +7654,9 @@ public final class AppStore: ConflictArbiter {
                 children.append((.lan, lanListener))
             }
             #endif
-            if enabled.contains(.relay) {
+            if let relayStart {
                 do {
-                    let (access, relayListener) = try await startRelayListener(identity: identity)
+                    let (access, relayListener) = try await relayStart.value
                     relayAccess = access
                     syncRelayListener = relayListener
                     children.append((.relay, relayListener))
@@ -8710,14 +8729,35 @@ extension AppStore: SyncHostBridge {
     }
 
     /// Push the roster to all connected members (inbound clients + outbound peer Macs), but only
-    /// when it differs from the last one we sent.
+    /// when it *meaningfully* differs from the last one we sent. The comparison strips freshness
+    /// bookkeeping (`lastSeenAt`, `addresses.updatedAt`): every hello anywhere bumps those, and
+    /// deduping on the full value re-pushed the roster mesh-wide per hello — each wave triggering
+    /// the receivers' own merge → gossip → merge echo across members.
     private func gossipRosterIfChanged() async {
         guard let syncHost else { return }
         let roster = await meshRoster()
-        guard roster != lastGossipedRoster else { return }
-        lastGossipedRoster = roster
+        let signature = Self.rosterSignature(roster)
+        guard signature != lastGossipedRoster else { return }
+        lastGossipedRoster = signature
         await syncHost.broadcastMeshRoster(roster)
         await peerClient?.pushRoster(roster)
+    }
+
+    /// The roster with its freshness metadata zeroed — what `gossipRosterIfChanged` dedups on.
+    private static func rosterSignature(_ push: MeshRosterPush) -> MeshRosterPush {
+        MeshRosterPush(
+            members: push.members.map { m in
+                MeshMember(
+                    deviceID: m.deviceID, label: m.label, kind: m.kind,
+                    capabilities: m.capabilities, staticPublicKey: m.staticPublicKey,
+                    addresses: m.addresses.map {
+                        PeerAddresses(
+                            lanHint: $0.lanHint, tailnet: $0.tailnet,
+                            relayRoomID: $0.relayRoomID, updatedAt: nil)
+                    },
+                    pairedAt: m.pairedAt, lastSeenAt: nil)
+            },
+            tombstones: push.tombstones)
     }
 
     // MARK: Session transfer — destination side (mesh P5)

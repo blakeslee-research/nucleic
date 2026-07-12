@@ -28,6 +28,20 @@ import { apnsConfig, approvalPayload, clearPayload, sendApns, sendApnsClear } fr
 interface SocketMeta {
   role: "host" | "client";
   deviceId: string;
+  /** Hex of the 8-byte routing tag, precomputed at accept. Routing used to await a WebCrypto
+   * digest per frame (per *client* per frame on the host→client leg) — pure overhead on the
+   * DO's single thread, and awaiting a non-storage promise inside `webSocketMessage` releases
+   * the input gate, letting a later frame's handler interleave with (and potentially reorder
+   * around) an earlier one — fatal to the Noise nonce sequence. Optional: sockets accepted
+   * before this field shipped hibernate with attachments that lack it; routing lazily
+   * backfills those. */
+  tagHex?: string;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += b.toString(16).padStart(2, "0");
+  return s;
 }
 
 /** Routing-envelope version byte + a hard ceiling well above the app's 16 MiB frame cap but
@@ -44,12 +58,6 @@ const WS_CLOSE_POLICY = 1008; // policy violation (oversized frame)
 async function deviceTag(deviceId: string): Promise<Uint8Array> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(deviceId));
   return new Uint8Array(digest).slice(0, 8);
-}
-
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
 }
 
 export class Room implements DurableObject {
@@ -71,6 +79,14 @@ export class Room implements DurableObject {
     }
     const role = req.headers.get("x-nucleic-role") === "host" ? "host" : "client";
     const deviceId = req.headers.get("x-nucleic-device") ?? "unknown";
+    // The hibernation tags below are [role, deviceId] in one namespace, so a *client* claiming
+    // the literal deviceId "host" would be matched by `getWebSockets("host")` — routing every
+    // client→host frame into that client (a blackhole; E2EE keeps content safe, but the room
+    // is dead) and getting closed as "superseded" by real host reconnects. The deviceId is
+    // client-influenced (it originates in the device's own hello), so reject the collision.
+    if (role !== "host" && deviceId === "host") {
+      return new Response("reserved deviceId", { status: 403 });
+    }
 
     // Relay presence → runner wake (docs/CARBON_RUNNER.md §3): a client arriving in a room
     // with no host may mean the host is an Carbon runner whose container is asleep — nudge
@@ -95,8 +111,9 @@ export class Room implements DurableObject {
     }
 
     const { 0: client, 1: server } = new WebSocketPair();
+    const tagHex = bytesToHex(await deviceTag(deviceId));
     this.state.acceptWebSocket(server, [role, deviceId]);
-    server.serializeAttachment({ role, deviceId } satisfies SocketMeta);
+    server.serializeAttachment({ role, deviceId, tagHex } satisfies SocketMeta);
 
     this.broadcastPresence();
     return new Response(null, { status: 101, webSocket: client });
@@ -122,19 +139,34 @@ export class Room implements DurableObject {
     if (me.role === "host") {
       await this.routeFromHost(message);
     } else {
-      await this.routeFromClient(me.deviceId, message);
+      await this.routeFromClient(ws, me, message);
     }
+  }
+
+  /** A socket's routing-tag hex, from the attachment when present (the normal case — computed
+   * once at accept) or lazily backfilled for a socket that hibernated with a pre-`tagHex`
+   * attachment. Keeping the tag in the attachment makes frame routing synchronous: no awaited
+   * digest per frame, and no input-gate release between reading a frame and forwarding it. */
+  private async tagHexFor(ws: WebSocket, meta: SocketMeta): Promise<string> {
+    if (meta.tagHex) return meta.tagHex;
+    const tagHex = bytesToHex(await deviceTag(meta.deviceId));
+    try {
+      ws.serializeAttachment({ ...meta, tagHex } satisfies SocketMeta);
+    } catch {
+      /* socket closing — the computed value still serves this frame */
+    }
+    return tagHex;
   }
 
   /** client → host: prepend [ver][tag = sha256(senderDeviceId)[:8]] so the host can demux which
    * peer sent this frame, then deliver to the single host socket. */
-  private async routeFromClient(senderDeviceId: string, payload: ArrayBuffer): Promise<void> {
+  private async routeFromClient(ws: WebSocket, me: SocketMeta, payload: ArrayBuffer): Promise<void> {
     const host = this.state.getWebSockets("host")[0];
     if (!host) return; // no host present; the client will retry after reconnect
-    const tag = await deviceTag(senderDeviceId);
+    const tagHex = await this.tagHexFor(ws, me);
     const framed = new Uint8Array(ENVELOPE_LEN + payload.byteLength);
     framed[0] = ENVELOPE_VERSION;
-    framed.set(tag, 1);
+    for (let i = 0; i < 8; i++) framed[1 + i] = parseInt(tagHex.slice(i * 2, i * 2 + 2), 16);
     framed.set(new Uint8Array(payload), ENVELOPE_LEN);
     try {
       host.send(framed);
@@ -149,12 +181,12 @@ export class Room implements DurableObject {
   private async routeFromHost(message: ArrayBuffer): Promise<void> {
     const bytes = new Uint8Array(message);
     if (bytes.length < ENVELOPE_LEN || bytes[0] !== ENVELOPE_VERSION) return; // malformed → drop
-    const tag = bytes.subarray(1, ENVELOPE_LEN);
+    const tagHex = bytesToHex(bytes.subarray(1, ENVELOPE_LEN));
     const raw = bytes.subarray(ENVELOPE_LEN);
     for (const client of this.state.getWebSockets("client")) {
       const m = client.deserializeAttachment() as SocketMeta | null;
       if (!m) continue;
-      if (bytesEqual(await deviceTag(m.deviceId), tag)) {
+      if ((await this.tagHexFor(client, m)) === tagHex) {
         try {
           client.send(raw);
         } catch {

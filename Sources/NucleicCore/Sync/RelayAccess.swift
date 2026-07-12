@@ -77,7 +77,10 @@ public actor RelayAccess {
             return try await mint(deviceID: deviceID, role: role, bearer: credential.bearer)
         } catch Error.mintFailed(let why) where why.contains("401") {
             self.credential = nil
-            let fresh = try await enroll()
+            // Bypass the enrollment backoff: the 401 itself just proved the relay reachable —
+            // the credential lapsed server-side, and gating the re-enroll behind a stale
+            // "unreachable" window would fail this mint for no reason.
+            let fresh = try await enroll(force: true)
             return try await mint(deviceID: deviceID, role: role, bearer: fresh.bearer)
         }
     }
@@ -89,9 +92,9 @@ public actor RelayAccess {
         return try await enroll()
     }
 
-    private func enroll() async throws -> RelayRoomCredential {
+    private func enroll(force: Bool = false) async throws -> RelayRoomCredential {
         let now = Date()
-        if let last = lastEnrollAttempt, now.timeIntervalSince(last) < Self.enrollRetryInterval {
+        if !force, let last = lastEnrollAttempt, now.timeIntervalSince(last) < Self.enrollRetryInterval {
             throw Error.enrollFailed("relay unreachable (retrying shortly)")
         }
         lastEnrollAttempt = now
@@ -133,9 +136,16 @@ public actor RelayAccess {
         request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["deviceId": deviceID, "role": role])
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse
-        else { throw Error.mintFailed("relay unreachable") }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            // Carry the specific transport failure (DNS, TLS, timeout) like `postJSON` does —
+            // "relay unreachable" alone made the Settings status row undiagnosable.
+            throw Error.mintFailed("transport error: \(error)")
+        }
+        guard let http = response as? HTTPURLResponse else { throw Error.mintFailed("non-HTTP response") }
         guard http.statusCode == 200 else { throw Error.mintFailed("status \(http.statusCode)") }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let token = json["token"] as? String

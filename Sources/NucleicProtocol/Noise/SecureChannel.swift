@@ -108,6 +108,16 @@ public final class SecureSession {
         let plaintext = try recv.decrypt(ad: Data(), ciphertext: frame)
         return try CBORDecoder().decode(T.self, from: plaintext)
     }
+
+    /// Whether an `open(_:from:)` failure means the sender does NOT share this session's keys
+    /// (AEAD/authentication failure) — as opposed to a frame that decrypted fine but couldn't
+    /// be decoded (an unknown/newer message tag). Callers treat the former as fatal: the bytes
+    /// come from a different connection generation (e.g. a device redialing through the relay,
+    /// whose routing tag is stable across its reconnects) or a corrupt stream, and no future
+    /// frame from that sender will ever decrypt. The latter stays skippable (forward compat).
+    public static func isAuthenticationFailure(_ error: Error) -> Bool {
+        error is NoiseError
+    }
 }
 
 // MARK: - Pairing QR payload (SYNC §4.2)

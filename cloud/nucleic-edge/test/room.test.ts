@@ -11,6 +11,8 @@ import { Room } from "../src/room.ts";
 interface Meta {
   role: "host" | "client";
   deviceId: string;
+  /** Precomputed routing-tag hex (optional — old attachments lack it; routing backfills). */
+  tagHex?: string;
 }
 
 class FakeWS {
@@ -190,6 +192,28 @@ test("host frame with an unknown tag is dropped, not broadcast", async () => {
   await room(state).webSocketMessage(host as never, framed.buffer);
 
   assert.equal(phoneA.sent.length, 0);
+});
+
+test("routing backfills tagHex into a pre-tagHex attachment and then routes off it", async () => {
+  const state = new FakeState();
+  const host = ws("host", "host-dev");
+  const phone = ws("client", "phone-A"); // attachment has no tagHex (old hibernated socket)
+  state.add(host);
+  state.add(phone);
+
+  await room(state).webSocketMessage(phone as never, new Uint8Array([1]).buffer);
+  const expected = [...(await deviceTag("phone-A"))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  assert.equal(phone.deserializeAttachment().tagHex, expected); // backfilled once
+
+  // A precomputed (even attacker-supplied-nonsense) tagHex is what routing trusts — pin that
+  // the fast path reads the attachment rather than re-deriving from deviceId.
+  const phoneOdd = new FakeWS({ role: "client", deviceId: "phone-B", tagHex: "00".repeat(8) });
+  state.add(phoneOdd);
+  const framed = new Uint8Array(9 + 1);
+  framed[0] = 0x01; // version + all-zero tag targets phoneOdd's stored tagHex
+  framed.set(new Uint8Array([7]), 9);
+  await room(state).webSocketMessage(host as never, framed.buffer);
+  assert.equal(phoneOdd.sent.length, 1);
 });
 
 test("client→host frame is dropped when no host is present", async () => {
