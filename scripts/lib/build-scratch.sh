@@ -55,10 +55,27 @@ if [ -n "${NUCLEIC_SCRATCH_PATH:-}" ]; then
   exit 0
 fi
 
-case "$root" in
+# Resolve symlinks before classifying. Inside the macOS guest the repo's ORIGINAL host
+# path (/Users/…) is a symlink to the automounted virtiofs share (/Volumes/My Shared
+# Files/…) — the engine re-creates it (MacVMEngine+HostPaths.swift, see MACOS_VM.md §6.1)
+# so SwiftPM's baked-in /Users/… paths resolve in the guest. mac_vm_exec runs from that
+# /Users path BY DEFAULT, so `$root` is that symlink and the bare "/Volumes/*" match below
+# would miss it — leaving .build/ on the slow virtio-fs share, where SwiftPM's XCFramework
+# extraction (Sparkle's binary target) fails outright because virtio-fs supports neither
+# clonefile() nor the framework symlinks the unpack needs. Look THROUGH the link so a build
+# launched from either path is recognized as being on the share.
+resolved="$root"
+if cd "$root" 2>/dev/null; then
+  resolved="$(pwd -P)"
+fi
+
+case "$resolved" in
   /Volumes/*)
-    # On the VM share: redirect onto the guest's own fast, private disk. Hash the mount
-    # path so two shares mounted at different points get independent trees.
+    # On the VM share — reached directly via the /Volumes automount or through the /Users
+    # symlink. Redirect onto the guest's own fast, private disk. Hash the ORIGINAL,
+    # unresolved `$root` (not `$resolved`): a build from the /Users path bakes /Users/… into
+    # its tree while one from the /Volumes path bakes /Volumes/…, so they must NOT share a
+    # scratch tree or they poison each other's absolute paths — the very thing this guards.
     if command -v shasum >/dev/null 2>&1; then
       tag="$(printf '%s' "$root" | shasum | cut -c1-12)"
     else
