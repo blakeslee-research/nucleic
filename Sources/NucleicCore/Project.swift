@@ -107,7 +107,8 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// control plane, so every image from `v4` on must keep shipping it. `v5` added
     /// `openssh-client` for `ssh-keygen`, so the agent can sign commits with `gpg.format=ssh`. `v6`
     /// pins the Codex/Claude Code CLIs to `@latest` at build time so a rebuild refreshes them — the
-    /// image ships the current Codex, which unlocks its newest models.)
+    /// image ships the current Codex, which unlocks its newest models. `v7` adds a headless browser
+    /// tool — Playwright with a bundled Chromium — so agents can drive a real browser in-sandbox.)
     /// Keep in lockstep with `.github/workflows/sandbox-image.yml`'s `IMAGE_TAG`.
     ///
     /// Two runtime escape hatches avoid waiting for an app release when only the CLIs need refreshing:
@@ -115,7 +116,7 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// the local rootfs *and* image-store caches — so a tag re-pushed with a newer Codex is fetched
     /// fresh; **Check for updates** `npm install -g …@latest` upgrades Codex/Claude Code in place
     /// inside the running container with no re-pull. See `ContainerManager.updateAgentCLIs`.
-    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v6"
+    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v7"
 
     /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Published as a GHCR
     /// **package** — an OCI artifact carrying the single `vmlinux-arm64` blob, pushed by
