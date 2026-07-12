@@ -176,17 +176,6 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
         VMMonitorPiPState.shared.setVisibleSession(nil)
     }
 
-    /// Retract the PiP because its guest is *suspended* (frozen in RAM), keeping the window ready to
-    /// float again the instant the VM resumes. Unlike ``hide()`` this preserves the shown/dismissed
-    /// bookkeeping, so ``show(session:candidates:store:)`` re-floats the very same window on resume and
-    /// still honors a manual close made before the pause. No-op when already hidden.
-    func hideForSuspension() {
-        guard let panel, panel.isVisible else { return }
-        collapseFan(animated: false)
-        panel.orderOut(nil)
-        VMMonitorPiPState.shared.setVisibleSession(nil)
-    }
-
     /// The ⌘W close sticks for the current chat's VM until the user switches chats.
     func windowWillClose(_ notification: Notification) {
         collapseFan(animated: false)
