@@ -7,7 +7,8 @@ import NucleicCore
 /// a build running, a simulator, Setup Assistant, …). Works for either guest OS: a session runs at most
 /// one macOS *or* Linux VM at a time, and the monitor tracks whichever is up.
 ///
-/// It polls the VM's current framebuffer a couple of times a second, always host-side from the guest's
+/// It polls the VM's current framebuffer up to 30 times a second (and only while its window is on
+/// screen), always host-side from the guest's
 /// display driver (the `VZVirtualMachineView` framebuffer — virtio-gpu on Linux, the Mac paravirtual
 /// display on macOS), never via in-guest `screencapture`, and renders the latest frame scaled to fit.
 /// It is **read-only**: it shows the screen, it doesn't drive it. When no VM is running for the chat —
@@ -34,16 +35,24 @@ struct VMMonitorPanel: View {
     /// guest screen does nothing — flashing the whole screen tells the user they're tapping on glass and
     /// their input isn't reaching the VM. Each flash self-removes when its animation finishes.
     @State private var clickFlashes: [ClickFlash] = []
-    /// Target time between the *start* of consecutive live-frame captures — a 60 Hz budget. Capture is
-    /// host-side (`VZVirtualMachineView.cacheDisplay` + JPEG encode, no in-guest round-trip), so ``poll()``
-    /// sleeps only the *remainder* of this budget after a capture finishes: the monitor refreshes as fast
-    /// as that pipeline allows, up to 60 Hz, and self-throttles below it when the main actor is busy
-    /// (a heavy encode simply eats the whole budget, leaving no sleep). The budget just caps the rate so a
-    /// cheap tick never spins hotter than 60 Hz.
-    private static let liveFrameBudget: Duration = .nanoseconds(1_000_000_000 / 60)  // 60 Hz
+    /// Whether this monitor's hosting window is actually on screen. Fed by ``WindowVisibilityReader`` from
+    /// the window's occlusion state; when false (minimized, fully covered, or on another Space) ``poll()``
+    /// stands its capture loop down so an unseen monitor never spends the main thread.
+    @State private var windowVisible = true
+    /// Target time between the *start* of consecutive live-frame captures — a 30 Hz budget. 30 fps keeps
+    /// the monitor feeling fluid and responsive while leaving the main thread far more headroom than a
+    /// 60 Hz spin. Only the `cacheDisplay` framebuffer grab runs on the main actor now; the downscale +
+    /// JPEG encode (surface side) and the JPEG decode (here) both run off it, so ``poll()`` sleeps the
+    /// *remainder* of this budget after a capture and the budget actually paces the loop instead of
+    /// collapsing to zero sleep under a heavy main-thread encode.
+    private static let liveFrameBudget: Duration = .nanoseconds(1_000_000_000 / 30)  // 30 Hz
     /// Refresh interval for a monitor with nothing new to show — a paused guest serves a frozen still and
-    /// an empty/booting stage has no moving frame, so poll them lazily rather than spinning at 60 Hz.
+    /// an empty/booting stage has no moving frame, so poll them lazily rather than spinning at 30 Hz.
     private static let idleFrameInterval: Duration = .milliseconds(2000)
+    /// How often a monitor whose window is off screen re-checks whether it's back on screen. It captures
+    /// nothing while dormant (nobody can see it), so this is just the wake-up latency when the window
+    /// returns — short enough to feel instant.
+    private static let dormantPollInterval: Duration = .milliseconds(500)
 
     /// What the monitor is currently showing / waiting on. Drives the placeholder when there's no frame.
     private enum Status: Equatable {
@@ -108,6 +117,8 @@ struct VMMonitorPanel: View {
             guard frame != nil else { return }
             clickFlashes.append(ClickFlash())
         }
+        // Track whether the hosting window is on screen, so `poll()` can stand down when it isn't.
+        .background(WindowVisibilityReader(isVisible: $windowVisible))
         // Restart polling when the open chat changes (a different chat means a different VM).
         .task(id: session?.id) { await poll() }
     }
@@ -190,6 +201,13 @@ struct VMMonitorPanel: View {
             return
         }
         while !Task.isCancelled {
+            // Stand down while the hosting window isn't on screen (minimized, fully covered, or on another
+            // Space): nobody can see this monitor, so don't spend the main actor capturing for it. Keep the
+            // last good frame so it's there instantly when the window returns; re-check on a short interval.
+            if !windowVisible {
+                try? await Task.sleep(for: Self.dormantPollInterval)
+                continue
+            }
             // The floating PiP is showing this same guest, and the two capture over the identical (and
             // not-free) screenshot path. Drop the frame and stand down until it retracts.
             if !isPictureInPicture, let session, VMMonitorPiPState.shared.visibleSessionID == session.id {
@@ -207,8 +225,8 @@ struct VMMonitorPanel: View {
             // Match whichever of the session's guests (macOS or Linux) is actually up, and capture it
             // by its real name — the two never run at once for one session.
             if let entry = running.first(where: { candidates.contains($0.name) }) {
-                if let base64 = await store.captureMacVMScreen(name: entry.name),
-                    let image = Self.decode(base64) {
+                if let data = await store.captureMacVMScreenData(name: entry.name),
+                    let image = await Self.decode(data) {
                     frame = image
                     status = .live
                 } else if frame == nil {
@@ -242,9 +260,14 @@ struct VMMonitorPanel: View {
         }
     }
 
-    private static func decode(_ base64: String) -> NSImage? {
-        guard let data = Data(base64Encoded: base64) else { return nil }
-        return NSImage(data: data)
+    /// Decode a JPEG frame into an `NSImage` **off the main actor** — a full-frame JPEG decode is far too
+    /// heavy to run on the thread that also handles scrolling and keystrokes. The result is handed back
+    /// across the actor boundary in an `UncheckedSendableBox` (`NSImage` isn't `Sendable`); it's freshly
+    /// created and touched nowhere off-main after this, so the hand-off is safe.
+    private static func decode(_ data: Data) async -> NSImage? {
+        await Task.detached(priority: .userInitiated) {
+            UncheckedSendableBox(value: NSImage(data: data))
+        }.value.value
     }
 
     private var placeholderIcon: String {
@@ -293,5 +316,56 @@ private struct ClickFlashView: View {
                 try? await Task.sleep(for: .milliseconds(400))
                 onFinished()
             }
+    }
+}
+
+/// Reports whether the monitor's hosting window is actually on screen, so the capture loop can stand
+/// down when nobody can see it. Reads the window's `occlusionState`: AppKit clears `.visible` when the
+/// window is minimized, fully covered by other windows, or on another Space — exactly the cases where a
+/// 30 Hz framebuffer capture would be pure wasted main-thread work. Works for both the docked monitor
+/// (in the main window) and the PiP/fan cards (each in its own floating panel).
+private struct WindowVisibilityReader: NSViewRepresentable {
+    @Binding var isVisible: Bool
+
+    func makeNSView(context: Context) -> TrackerView {
+        let view = TrackerView()
+        view.onChange = { visible in if isVisible != visible { isVisible = visible } }
+        return view
+    }
+
+    func updateNSView(_ nsView: TrackerView, context: Context) {}
+
+    /// Observes its own window's occlusion state and reports `.visible` changes. Re-subscribes whenever it
+    /// moves to a new window (the PiP reuses one panel across sessions, but this is cheap and robust).
+    final class TrackerView: NSView {
+        var onChange: ((Bool) -> Void)?
+        // Set/read on the main actor and once in the nonisolated `deinit` to unregister; the token is a
+        // non-Sendable value the deinit must touch, so mark it `nonisolated(unsafe)` (matches the
+        // observer tokens in `MacVMComputerSurface`).
+        private nonisolated(unsafe) var observer: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+            guard let window else { notify(true); return }  // not in a window yet: assume visible
+            notify(window.occlusionState.contains(.visible))
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let w = self.window else { return }
+                    self.notify(w.occlusionState.contains(.visible))
+                }
+            }
+        }
+
+        /// Report a visibility change off the current call stack: `viewDidMoveToWindow` can fire inside a
+        /// SwiftUI update pass, and writing `@State` synchronously there trips the "modifying state during
+        /// update" warning. A main-actor `Task` hop lands the write on the next turn — cheap and rare.
+        private func notify(_ visible: Bool) {
+            Task { @MainActor [weak self] in self?.onChange?(visible) }
+        }
+
+        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
     }
 }

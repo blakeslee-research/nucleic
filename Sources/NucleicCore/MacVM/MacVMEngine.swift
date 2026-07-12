@@ -74,10 +74,11 @@ public actor MacVMEngine {
     let storageRoot: URL
     /// Live VMs keyed by logical name. Empty at launch (nothing survives the app process).
     var live: [String: LiveVM] = [:]
-    /// Frozen screen (base64 JPEG) grabbed the instant each VM was suspended, keyed by name. A paused
+    /// Frozen screen (raw JPEG `Data`) grabbed the instant each VM was suspended, keyed by name. A paused
     /// guest's CPU is stopped, so a fresh capture would hang — the live monitor serves this still under
-    /// its "Paused" overlay instead. Cleared when the VM resumes or stops.
-    private var pauseFrames: [String: String] = [:]
+    /// its "Paused" overlay instead. Cleared when the VM resumes or stops. Stored as `Data` (the monitor's
+    /// fast path wants raw bytes); the base64 ``captureScreen`` overload encodes on demand.
+    private var pauseFrames: [String: Data] = [:]
     /// In-flight boots keyed by name, so concurrent `ensureRunning` for the SAME name join the one
     /// boot instead of racing into a second `VZVirtualMachine` on the same writable disk. Also counted
     /// toward the concurrency ceiling so a burst of distinct-name boots can't overshoot it.
@@ -572,7 +573,7 @@ public actor MacVMEngine {
         // live capture would hang — the monitor needs this still to show under the "Paused" overlay.
         // Best-effort; a miss just leaves the monitor on its last good frame. Skip if already paused
         // (keep the frame we froze on the way in the first time).
-        if !entry.paused, let frame = await captureScreen(name: name) {
+        if !entry.paused, let frame = await captureScreenData(name: name) {
             pauseFrames[name] = frame
         }
         let ok = await entry.instance.pause()
@@ -776,11 +777,20 @@ public actor MacVMEngine {
     /// running or the framebuffer grab is empty/unavailable, so a passive monitor can poll it cheaply and
     /// simply hold its last good frame on a miss (a macOS guest can transiently return a blank grab).
     public func captureScreen(name: String) async -> String? {
+        await captureScreenData(name: name)?.base64EncodedString()
+    }
+
+    /// Raw JPEG `Data` of the named guest's current framebuffer — the live **VM monitor**'s fast path,
+    /// which wants bytes it can decode straight into an image with no base64 round-trip. Same capture
+    /// rules as ``captureScreen``: serves the frozen still for a suspended guest, else grabs host-side
+    /// from the display driver; `nil` when the VM isn't running or the grab is empty.
+    public func captureScreenData(name: String) async -> Data? {
         guard let entry = live[name] else { return nil }
         // A suspended guest's CPU is frozen, so a live capture would hang: serve the still grabbed the
         // moment it was paused — what the monitor shows under its "Paused" overlay.
         if entry.paused { return pauseFrames[name] }
-        return await captureSurfaceBase64(name: name)
+        guard hasCaptureSurface(name) else { return nil }
+        return await surfaceHost?.capture(name: name)
     }
 
     /// On app launch, reconcile on-disk clone bundles: keep only the active sessions' clones and drop

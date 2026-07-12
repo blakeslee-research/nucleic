@@ -239,15 +239,34 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
     /// Capture the framebuffer and normalize to a 1920×1200 JPEG (`cacheDisplay` returns the view's
     /// backing-scale bitmap; downscaling keeps the 1:1 coordinate contract).
+    ///
+    /// Only the `cacheDisplay` framebuffer grab must run on the main actor — it's an AppKit view op. The
+    /// expensive part (the high-quality downscale + JPEG encode) is handed to a background task via
+    /// ``encode(_:)`` so it never touches the main thread. The grabbed `NSBitmapImageRep` is freshly
+    /// allocated per call and touched nowhere else once filled, so moving it off-main is a safe hand-off
+    /// (boxed because `NSBitmapImageRep` isn't `Sendable`).
     func capture(name: String) async -> Data? {
         guard let e = entries[name] else { return nil }
         let view = e.view
         guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
         view.cacheDisplay(in: view.bounds, to: rep)
 
-        let target = NSSize(width: CGFloat(Self.fbWidth), height: CGFloat(Self.fbHeight))
+        let boxed = UncheckedSendableBox(value: rep)
+        let width = Self.fbWidth, height = Self.fbHeight  // read the main-actor constants here, pre-hop
+        return await Task.detached(priority: .userInitiated) {
+            Self.encode(boxed.value, width: width, height: height)
+        }.value
+    }
+
+    /// Downscale a raw backing-scale framebuffer bitmap to a `width`×`height` JPEG. `nonisolated` so it
+    /// runs on the caller's background task, off the main actor. Drawing into an offscreen
+    /// `NSBitmapImageRep` via a per-thread `NSGraphicsContext` is safe off-main (the bitmaps are unshared
+    /// and created here). Dimensions are passed in because the `fbWidth`/`fbHeight` constants are
+    /// main-actor-isolated.
+    nonisolated private static func encode(_ rep: NSBitmapImageRep, width: Int, height: Int) -> Data? {
+        let target = NSSize(width: CGFloat(width), height: CGFloat(height))
         guard let out = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: Self.fbWidth, pixelsHigh: Self.fbHeight,
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
         else { return nil }
