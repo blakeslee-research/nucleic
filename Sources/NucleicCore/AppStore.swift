@@ -608,6 +608,14 @@ public final class AppStore: ConflictArbiter {
     private var autoTitles: [SessionID: String] = [:]
     private var renamedSessions: Set<SessionID> = []
 
+    /// Sessions that ended a turn in a dead "I'll wait for an external event" posture and have
+    /// already received their one automatic continuation this streak (AppStore §classifyDisposition).
+    /// Nucleic's single-shot turn model means such a wait never resumes on its own; we nudge the
+    /// agent back to a *foreground* wait exactly once, then let the chat surface as awaiting-input
+    /// if it insists on waiting again. Cleared when the agent next makes progress (a non-waiting
+    /// turn end) or the user sends a fresh message, so a *later* distinct wait earns its own nudge.
+    private var autoContinuedWaiting: Set<SessionID> = []
+
     /// When true, `openTodos` is ordered by the stored triage ranking instead of FIFO.
     public private(set) var triageSortEnabled = false
     /// A background triage pass is in flight (the Triage button shows a spinner). True
@@ -2933,6 +2941,7 @@ public final class AppStore: ConflictArbiter {
     public func sendToSession(_ id: SessionID, _ text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let controller = controllers[id] else { return }
+        autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
         do {
             try await controller.sendInput(AgentInput(text: trimmed), display: QueuedMessage(text: text))
             maybeNameSession(id, firstMessage: trimmed)
@@ -5686,6 +5695,7 @@ public final class AppStore: ConflictArbiter {
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        autoContinuedWaiting.remove(sessionID)  // a fresh user message ends any dead-wait streak
         // Drop any attached files into the session's working tree and fold their paths into the
         // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
         // Keep the original text and per-file references separately so a message that ends up
@@ -7187,6 +7197,24 @@ public final class AppStore: ConflictArbiter {
     /// you" from "the agent finished" and the open session's summary card can switch to
     /// a done recap. Runs off the main loop; the controller ignores a stale
     /// classification if a new turn has since started.
+    /// The one automatic continuation injected when a turn dead-ends in an external-wait posture
+    /// (see `classifyDisposition`). Steers the agent to wait *inside* a turn or finish now, because
+    /// Nucleic's single-shot turn model (`ClaudeCodeBackend.closeStdinAfterPrompt`) has no
+    /// background loop to resume a deferred wait. Prefixed like the Orchestra continuation so the
+    /// transcript-visible message reads as a Nucleic injection, not something the user typed.
+    static let deadWaitContinuationPrompt = """
+        [Nucleic] Your turn ended while waiting for something to happen on its own, but this \
+        environment runs each turn as a single foreground turn — there is no background loop that \
+        will wake you later, so a deferred or scheduled wait (a ScheduleWakeup, a background-task \
+        notification, or just "I'll check back once it's done") never resumes. If you still need to \
+        wait for an external event, wait for it *within this turn*: block in the foreground — e.g. a \
+        shell loop that sleeps and re-checks the condition, or a command that only returns once it's \
+        ready — or, if you're waiting for a signal from another Nucleic session, call \
+        `nucleic_wait_for_message`, which parks this turn until the message arrives. If waiting \
+        isn't actually necessary, finish the remaining work now and give your final result. Do not \
+        end your turn expecting to be resumed automatically.
+        """
+
     private func classifyDisposition(
         _ sessionID: SessionID, _ controller: SessionController, outcome: RunFinished.Outcome
     ) {
@@ -7198,6 +7226,36 @@ public final class AppStore: ConflictArbiter {
             guard let reply = HeuristicSummary.lastTurn(events).reply,
                   !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return }
+            // Single-shot turn model: this environment runs each turn as one foreground process
+            // (`ClaudeCodeBackend.closeStdinAfterPrompt`), so the CLI's own harness loop — the one
+            // that would fire a ScheduleWakeup/Monitor/background-task notification and re-invoke
+            // the agent on a later tick — does not outlive the turn. An agent that ends a clean
+            // turn declaring it will wait for some *external* event therefore dead-ends: nothing
+            // re-activates it, and worse, a done-looking "…and I'll report back" reads to the
+            // classifier as `.completed` and would ship/tear the chat down. Detect that posture and
+            // inject one bounded automatic continuation steering it to a foreground wait (mirroring
+            // the Orchestra supervisor's own "waiting for the workers" recovery). Gated: a clean
+            // turn only; never an Orchestra supervisor (its dedicated continuation handles that in
+            // `ingestUI`); at most once per stuck streak (`autoContinuedWaiting`). A session parked
+            // in `nucleic_wait_for_message` never reaches here — that wait keeps the turn running.
+            if outcome == .completed,
+               self.orchestraCoordinators[sessionID] == nil,
+               !self.autoContinuedWaiting.contains(sessionID),
+               HeuristicTurnClassifier.isWaitingPosture(reply),
+               // Genuinely idle: a user follow-up queued mid-turn already flipped the session back
+               // to `.running` (it starts the instant this turn ends), so don't inject a nudge
+               // behind the real message the user is about to have answered.
+               await controller.snapshot.session.status == .awaitingInput {
+                self.autoContinuedWaiting.insert(sessionID)
+                // Not `.completed`: keep the chat out of the ship/teardown path while the
+                // continuation spins a fresh turn back up.
+                await controller.setDisposition(.awaitingInput)
+                try? await controller.sendInput(AgentInput(text: Self.deadWaitContinuationPrompt))
+                return
+            }
+            // A non-waiting ending is real progress — clear the one-nudge guard so a *later*
+            // distinct wait is eligible for its own continuation.
+            self.autoContinuedWaiting.remove(sessionID)
             let disposition = await intelligence.classifyTurn(lastReply: reply)
             await controller.setDisposition(disposition)
             let snapshot = await controller.snapshot
@@ -9430,6 +9488,7 @@ extension AppStore: SyncHostBridge {
         // `Read` tool can open them. A turn with no attachments passes through untouched, so the
         // ordinary text-only path is unaffected.
         let (materialized, display) = await materializeRemoteAttachments(input, forSession: id)
+        autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
         try await controller.sendInput(materialized, display: display)
         // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
         // (carrying `queuedMessage`) so the phone's composer reflects the queued state.
