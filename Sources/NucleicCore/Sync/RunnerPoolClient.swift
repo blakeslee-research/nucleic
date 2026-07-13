@@ -55,11 +55,15 @@ public actor RunnerPoolClient {
     public enum Error: Swift.Error, LocalizedError {
         case enrollFailed(String)
         case requestFailed(String)
+        /// `GET /v1/pool/pairing` answered a non-200: 410 = the one-shot payload was already
+        /// served this boot; 409/5xx = the container isn't up (or reachable) yet — retryable.
+        case pairingUnavailable(status: Int)
 
         public var errorDescription: String? {
             switch self {
             case .enrollFailed(let why): "Runner enrollment failed: \(why)"
             case .requestFailed(let why): "Runner pool request failed: \(why)"
+            case .pairingUnavailable(let status): "Runner pairing unavailable (status \(status))"
             }
         }
     }
@@ -133,7 +137,7 @@ public actor RunnerPoolClient {
               let http = response as? HTTPURLResponse
         else { throw Error.requestFailed("control plane unreachable") }
         guard http.statusCode == 200, let code = String(data: data, encoding: .utf8) else {
-            throw Error.requestFailed("pairing unavailable (status \(http.statusCode))")
+            throw Error.pairingUnavailable(status: http.statusCode)
         }
         return code.trimmingCharacters(in: .whitespacesAndNewlines)
     }

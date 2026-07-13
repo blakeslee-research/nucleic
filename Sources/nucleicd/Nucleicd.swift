@@ -38,10 +38,14 @@ import FoundationNetworking
 ///                                  (one-shot `claude -p` on a small SKU), or "heuristic".
 ///                                  Overrides the `nucleic.runner.intelligenceMode` default
 ///   NUCLEIC_RUNNER_INTELLIGENCE_MODEL  the agent mode's model SKU (default "haiku")
-///   NUCLEIC_RUNNER_CONTROL_PORT    loopback control endpoint port (default 9200). The endpoint
+///   NUCLEIC_RUNNER_CONTROL_PORT    control endpoint port (default 9200). The endpoint
 ///                                  (GET /pairing one-shot + GET /health) starts automatically
 ///                                  in pool/container mode; setting this env starts it on a
 ///                                  bare self-hosted runner too
+///   NUCLEIC_RUNNER_CONTROL_BIND    control endpoint bind address. Defaults: 0.0.0.0 in
+///                                  pool/container mode (the Worker's getTcpPort proxy arrives
+///                                  on the container's virtual interface — loopback is
+///                                  unreachable from it), 127.0.0.1 on a self-host
 ///
 /// Flags: `--print-pairing` mints a one-time join code on stdout after the sync server is up —
 /// the provisioning channel for a self-hosted runner (the container path serves the same
@@ -166,13 +170,20 @@ struct Nucleicd {
         var controlEndpoint: ControlEndpoint?
         if env["NUCLEIC_RUNNER_CONTROL_URL"] != nil || env["NUCLEIC_RUNNER_CONTROL_PORT"] != nil {
             let port = env["NUCLEIC_RUNNER_CONTROL_PORT"].flatMap(UInt16.init) ?? 9200
-            let endpoint = ControlEndpoint(port: port) { [weak store] in
+            // Pool/container mode must bind all interfaces: the RunnerContainer DO's
+            // `getTcpPort` proxy reaches the container over its virtual network interface, so
+            // a loopback listener answers nothing and every `GET /v1/pool/pairing` fails
+            // (Cloudflare container ports are DO-proxy-only, never public — 0.0.0.0 is safe
+            // there). A bare self-host keeps loopback. NUCLEIC_RUNNER_CONTROL_BIND overrides.
+            let bindAddress = env["NUCLEIC_RUNNER_CONTROL_BIND"]
+                ?? (env["NUCLEIC_RUNNER_CONTROL_URL"] != nil ? "0.0.0.0" : "127.0.0.1")
+            let endpoint = ControlEndpoint(port: port, bindAddress: bindAddress) { [weak store] in
                 await store?.mintPairingCode()
             }
             do {
                 try endpoint.start()
                 controlEndpoint = endpoint
-                log("control endpoint on 127.0.0.1:\(port)")
+                log("control endpoint on \(bindAddress):\(port)")
             } catch {
                 // Non-fatal: the runner still serves the mesh; only proxied provisioning is lost.
                 log("warning: control endpoint failed to start: \(error)")
@@ -341,9 +352,14 @@ struct Nucleicd {
 
 /// The pool-plumbing client (COVALENCE_RUNNER §8): heartbeats with epoch fencing. Present only
 /// in container mode — a bare self-hosted `nucleicd` has no pool and skips it entirely.
-private struct RunnerControlClient: Sendable {
+///
+/// An actor because the token *rotates*: the pool re-mints an instance token in every accepted
+/// heartbeat response (`{ok, token}`) precisely so a live container's credential never lapses
+/// (`INSTANCE_TTL` is 30 days). Adopting each fresh token is what makes that true — reusing the
+/// boot token forever would 401 every heartbeat once the runner outlives the TTL.
+private actor RunnerControlClient {
     let baseURL: URL
-    let token: String
+    private var token: String
     let epoch: Int
 
     init?(env: [String: String]) {
@@ -374,11 +390,17 @@ private struct RunnerControlClient: Sendable {
         if let roomID { body["roomId"] = roomID }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else { return .unreachable("no response") }
             if http.statusCode == 409 { return .fenced }
             guard (200..<300).contains(http.statusCode) else {
                 return .unreachable("status \(http.statusCode)")
+            }
+            // Adopt the re-minted token (see the actor doc). Absent/malformed ⇒ keep the
+            // current one — an older Worker that doesn't re-mint still heartbeats fine.
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let fresh = json["token"] as? String, !fresh.isEmpty {
+                token = fresh
             }
             return .ok
         } catch {

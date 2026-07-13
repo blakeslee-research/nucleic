@@ -360,3 +360,66 @@ test("stop stops every live instance and zeroes sessions", async () => {
     assert.equal(i.sessions, 0);
   }
 });
+
+test("provision re-boots a host whose heartbeat went stale (the wedge fix)", async () => {
+  let now = NOW;
+  const { core, started } = makeCore({ now: () => now });
+  await core.fetch(req("POST", "/provision", "pool"));
+  assert.equal(started.length, 1);
+
+  // Within the staleness window the record is trusted: idempotent no-op.
+  now += HEARTBEAT_STALE_MS;
+  const fresh = (await (await core.fetch(req("POST", "/provision", "pool"))).json()) as Record<string, unknown>;
+  assert.equal(fresh.alreadyRunning, true);
+  assert.equal(started.length, 1);
+
+  // Past it the host is dead or was never really born — provision must restart it with a
+  // bumped fencing epoch, not report alreadyRunning forever.
+  now += 1;
+  const revived = (await (await core.fetch(req("POST", "/provision", "pool"))).json()) as Record<string, unknown>;
+  assert.equal(revived.alreadyRunning, false);
+  assert.equal(revived.epoch, 2);
+  assert.equal(started.length, 2);
+  assert.equal(started[1].env.NUCLEIC_RUNNER_EPOCH, "2");
+
+  // A zombie heartbeat from the old boot is fenced by the new epoch.
+  const zombie = await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 }));
+  assert.equal(zombie.status, 409);
+  const alive = await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 2, sessions: 0 }));
+  assert.equal(alive.status, 200);
+});
+
+test("wake revives a stale host (the relay presence→wake contract)", async () => {
+  let now = NOW;
+  const { core, started } = makeCore({ now: () => now });
+  await core.fetch(req("POST", "/provision", "pool"));
+  now += HEARTBEAT_STALE_MS + 1;
+  const woken = (await (await core.fetch(req("POST", "/wake", "pool"))).json()) as Record<string, unknown>;
+  assert.equal(woken.alreadyRunning, false);
+  assert.equal(started.length, 2);
+});
+
+test("alarm reaps a dead sandbox even when it last reported live sessions", async () => {
+  let now = NOW;
+  const { core, stopped } = makeCore({ now: () => now });
+  await core.fetch(req("POST", "/provision", "pool"));
+  const boot = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as {
+    epoch: number;
+  };
+  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 }));
+  await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch, sessions: 3 }));
+
+  // Fresh heartbeat + sessions ⇒ untouched.
+  await core.alarm();
+  assert.deepEqual(stopped, []);
+
+  // Heartbeats stop but the ghost record still says sessions: 3 — without the dead-reap it
+  // would hold a maxContainers slot forever.
+  now += HEARTBEAT_STALE_MS + 1;
+  await core.alarm();
+  assert.deepEqual(stopped, ["sb-1"]);
+  const status = (await (await core.fetch(req("GET", "/status", "pool"))).json()) as {
+    instances: Array<{ instanceId: string; state: string }>;
+  };
+  assert.equal(status.instances.find((i) => i.instanceId === "sb-1")?.state, "stopped");
+});

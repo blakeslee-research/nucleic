@@ -32,6 +32,10 @@
 > token + Anthropic/OpenAI/xAI keys) via a table-driven vault, and Settings shows what a Mac
 > shares. **Next up: item 6 — intelligence delegation's device-side executor.** §11 is the
 > handoff brief for whoever picks this up.
+> **(2026-07-13) Production lifecycle fixes landed:** the stale-host provision/wake wedge, the
+> loopback-bind pairing failure inside Cloudflare Containers, and the missing
+> auto-join-on-provision — plus heartbeat token adoption and image/Worker deploy CI. §11.2b is
+> the postmortem.
 >
 > The Covalence Cloud Runner is a headless Nucleic host a user can dispatch agents onto *as if it
 > were a macOS host*. It joins the user's Covalence mesh as `PeerKind.cloud`, speaks the
@@ -564,6 +568,51 @@ touching this subsystem.
   transitive graph; `nucleicd` drives the same object graph as `NucleicApp.init` minus UI
   hooks and minus `ModelCatalog` (App-layer; a runner takes model/effort per-dispatch, and an
   empty `Welcome.modelCatalog` is the designed fallback).
+
+### 11.2b Production lifecycle fixes (2026-07-13) — read before touching provisioning
+
+A live investigation (throwaway pool enrolled against the deployed Worker) found the deployed
+control plane, image, and secrets all working — a provisioned container booted and heartbeated
+in seconds — while the *user-visible* flow was dead. Three causes, all fixed; the failure modes
+are worth knowing because they were invisible from every dashboard:
+
+- **The stale-host wedge.** `provision()` (and `wake()`, which is the same verb) answered
+  `alreadyRunning` for ANY non-`stopped` host record — including one whose heartbeat was long
+  stale (container crashed, evicted, or never really born; `container.start()` is
+  fire-and-forget and nothing calls `monitor()`). The alarm never reaps the host slot, so one
+  dead record wedged the pool forever: every Provision was a silent no-op and the presence→wake
+  hook could never revive a slept container — the exact case it exists for. Now: a host record
+  stale past `HEARTBEAT_STALE_MS` is treated as dead and re-booted with a bumped fencing epoch
+  (zombies fence out via the 409 path); the alarm likewise reaps *sandboxes* whose heartbeat
+  went stale even if their last report claimed live sessions (dead capacity otherwise held a
+  `maxContainers` slot forever). Settings ▸ Covalence Cloud also gained a **Stop runner**
+  button — the explicit reset.
+- **The loopback-bind pairing failure.** `ControlEndpoint` bound `127.0.0.1:9200`, but the
+  `RunnerContainer` DO's `getTcpPort(9200).fetch(…)` reaches the container over its *virtual
+  network interface* — Cloudflare Containers require listening on `0.0.0.0`; a loopback
+  listener is unreachable and every `GET /v1/pool/pairing` 500d, so no runner could ever hand
+  out its pairing payload (= never join the mesh). Pool/container mode now binds `0.0.0.0`
+  (still private: container ports are DO-proxy-only, never public); a bare self-host keeps
+  loopback; `NUCLEIC_RUNNER_CONTROL_BIND` overrides.
+- **Nobody completed the join.** The Settings flow pulled the one-shot pairing code exactly
+  once, ~1s after provision (a race it usually lost even ignoring the bind bug), swallowed
+  failures with `try?`, and only *displayed* the code. §3's design — the provisioning device
+  completes XXpsk0 itself — is now implemented: provision polls `/status` until the host's
+  first heartbeat, pulls the pairing payload with retries, and calls `AppStore.joinMesh(with:)`
+  so the runner lands in the mesh with zero manual steps (the code stays visible as a manual
+  fallback; a 410 means the one-shot was already consumed — Stop + re-provision re-arms it).
+
+Related hardening from the same pass: `nucleicd` now **adopts the re-minted instance token**
+each heartbeat returns (the pool re-mints precisely so a live container's token never lapses;
+reusing the boot token forever would 401 after `INSTANCE_TTL` = 30 days) — the client became an
+actor for that. CI: `runner-image.yml` now also triggers on `Sources/**` + `Package.*` (the
+image's payload is the nucleicd binary; Swift-only changes used to ship a silently stale
+daemon), and every successful image push **redeploys the Worker** (Cloudflare pins the image
+digest at deploy — a re-pushed `:v1` only rolls out with a deploy); `runner-deploy.yml` deploys
+on Worker-code changes and by hand. Worker secrets survive deploys.
+
+*Ops note:* a pool wedged by the old bug shows a `stale` host row and inert Provision — after
+this ships, either press Stop then Provision, or just Provision (stale-recovery reboots it).
 
 ### 11.3 Trip-wires for the next tasks
 
