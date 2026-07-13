@@ -709,7 +709,15 @@ public actor PeerClient {
             scope: .control, pairedAt: now, lastSeenAt: now,
             // Pin the kind the host declared (`.cloud` for a runner); an older host that omits
             // `hostKind` decodes as `.mac`, preserving today's behavior.
-            kind: welcome.kind, capabilities: .hostAndAgents, addresses: addresses)
+            kind: welcome.kind, capabilities: .hostAndAgents, addresses: addresses,
+            // Seed the relay bootstrap from the pairing code so `manage()` can dial this peer over
+            // the relay on its very first reconnect. Critical for a relay-only peer (a Covalence
+            // Cloud runner has no LAN/tailnet address): without it the reconnect loop finds zero
+            // endpoints and never connects, and the per-device `HostMsg.relayMembership` that would
+            // seed the token is only pushed *on* a live connection — a chicken-and-egg that strands
+            // the runner paired-but-never-connected, so mesh dispatch never sees it and the chat
+            // parks forever. That push refreshes this token (bound to our real id) once we're up.
+            relayMembershipToken: payload.relayMembershipToken, relayURL: payload.relayURL)
         await store.upsert(record)
         peerCapabilities[deviceID] = welcome.capabilities
         var current = presence[deviceID] ?? PeerPresence(deviceID: deviceID, label: record.label)
