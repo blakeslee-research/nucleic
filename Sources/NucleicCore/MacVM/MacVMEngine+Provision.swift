@@ -283,7 +283,7 @@ extension MacVMEngine {
             configuration: config, label: Self.baseProvisionSurfaceName)
         baseMaintenance = MacVMMaintenanceInfo(
             name: Self.baseProvisionSurfaceName, os: .macOS,
-            activity: "Booting the base image…", booting: true)
+            activity: "Provisioning…", booting: true)
         do {
             if declarativeFirstBoot, #available(macOS 27.0, *) {
                 try await instance.startWithProvisioning(
@@ -351,10 +351,10 @@ extension MacVMEngine {
     /// sentinel proves the bootstrap is running (so we stop typing into a live install), then just
     /// waits for `STATUS`. Returns `nil` if neither appears before the deadline.
     ///
-    /// Each poll it republishes ``baseProgress`` with a live `detail`: before `STARTED`, that we're
-    /// still trying to reach the desktop and launch the provisioner (the blind-HID step is the usual
-    /// place a build wedges); after, the tail of the guest's `provision.log`, so the long, fraction-less
-    /// toolchain install shows the step it's actually on instead of a frozen spinner.
+    /// Each poll it republishes ``baseProgress``: once `STARTED` appears, its `detail` carries the tail
+    /// of the guest's `provision.log`, so the long, fraction-less toolchain install shows the step it's
+    /// actually on instead of a frozen spinner (no sub-step before then). The Control panel's "Base
+    /// image" row, by contrast, holds a single steady "Provisioning…" for the whole build.
     private func driveHIDBootstrap(
         surface: any MacVMSurfaceHost, name: String, phase: MacVMBaseProgress.Phase,
         startedURL: URL, statusURL: URL, logURL: URL, cltPromptURL: URL
@@ -386,12 +386,12 @@ extension MacVMEngine {
             }
             let detail = running
                 ? (Self.lastProvisionLogLine(at: logURL) ?? "Running the provisioner in the guest…")
-                : "Waiting for the guest desktop, then launching the provisioner…"
+                : nil
             baseProgress = MacVMBaseProgress(phase: phase, fraction: nil, detail: detail)
-            // Keep the Control panel's "Base image" row in step with the build's live sub-step (the
-            // guest is up and no longer "booting" once the bootstrap has signalled STARTED).
+            // The Control panel's "Base image" row shows one steady status for the whole build; it's
+            // no longer "booting" once the bootstrap has signalled STARTED.
             baseMaintenance = MacVMMaintenanceInfo(
-                name: name, os: .macOS, activity: detail, booting: !running)
+                name: name, os: .macOS, activity: "Provisioning…", booting: !running)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
         return nil
