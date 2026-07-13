@@ -156,7 +156,6 @@ struct StartChatComposer: View {
                     .textFieldStyle(.plain)
                     .lineLimit(1...5)
                     .padding(.vertical, 3)
-                    .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && controlled)
                     .focused(focus)
                 Button {
                     if let project = selected {
@@ -195,6 +194,7 @@ struct StartChatComposer: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .glassSurface(cornerRadius: 26)
+        .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && controlled, cornerRadius: 26)
         // Prefill the base branch with the project's default so it actually appears (mirroring the
         // Mac composer's `effectiveBranch`), rather than sitting as an empty placeholder.
         .onAppear(perform: syncToProject)

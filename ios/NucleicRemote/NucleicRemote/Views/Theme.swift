@@ -398,8 +398,8 @@ extension View {
     /// composer no dismiss affordance (no Return key on a vertical/multiline field, nothing to
     /// tap) and the keyboard stays up. See `KeyboardDismissable`.
     func keyboardDismissable() -> some View { modifier(KeyboardDismissable()) }
-    /// Wrap a composer field in the orchestra purple ring while `active` (mirrors the Mac's
-    /// animated composer glow, lighter touch).
+    /// Wrap a composer in the orchestra gold ring while `active` (mirrors the Mac's animated
+    /// composer glow, lighter touch).
     func orchestraGlow(active: Bool, cornerRadius: CGFloat = 8) -> some View {
         modifier(OrchestraGlowModifier(active: active, cornerRadius: cornerRadius))
     }
