@@ -18,7 +18,8 @@ enum PowerHelperError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unavailable:
-            "Approve Nucleic's background helper to block closed-lid sleep."
+            "In System Settings, go to General > Login Items & Extensions, then turn on "
+                + "Nucleic under Allow in the Background."
         case .connection(let detail):
             "Could not connect to Nucleic's power helper: \(detail)"
         case .remote(let error):

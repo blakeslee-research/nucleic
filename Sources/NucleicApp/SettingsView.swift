@@ -297,10 +297,12 @@ private struct GeneralSettingsTab: View {
             }
 
             Section("Power") {
-                Toggle("Smart Sleep", isOn: $blockSleep)
-                    .onChange(of: blockSleep) { _, isOn in
+                Toggle("Smart Sleep", isOn: Binding(
+                    get: { blockSleep },
+                    set: { isOn in
+                        blockSleep = isOn
                         sleepBlocker.setEnabled(isOn)
-                    }
+                    }))
                 Text("Blocks sleep while agents are running, uses DarkWake when no agents are "
                      + "running to preserve power while staying up-to-date.")
                     .settingsCaption()
@@ -308,8 +310,8 @@ private struct GeneralSettingsTab: View {
                     Button("Approve Smart Sleep Helper…") {
                         sleepBlocker.openHelperApprovalSettings()
                     }
-                    Text("Background Item approval is required to keep local agents running "
-                         + "with the lid closed.")
+                    Text("In System Settings, go to General > Login Items & Extensions, then turn "
+                         + "on Nucleic under Allow in the Background.")
                         .settingsCaption()
                 }
                 if blockSleep, let error = sleepBlocker.lastError {

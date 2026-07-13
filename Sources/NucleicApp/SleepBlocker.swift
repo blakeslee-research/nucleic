@@ -45,6 +45,9 @@ final class SleepBlocker {
         if enabled {
             beginDarkWakeAssertion()
             helperState = PowerHelperClient.shared.registerIfNeeded()
+            if case .failed(let detail) = helperState {
+                lastError = "Could not register Nucleic's background helper: \(detail)"
+            }
         } else {
             endDarkWakeAssertion()
         }
