@@ -275,7 +275,17 @@ extension MacVMEngine {
         //       provisioning surface binds its `VZVirtualMachineView` on the main thread, but the VM
         //       itself runs off-main like every other VM.
         let mac = Self.randomMAC()
-        let mount = MacVMSpec.Mount(host: stageDir.path, name: "nucleic-provision", readOnly: false)
+        // The provisioning share is auxiliary/ephemeral and MUST opt out of host-path recreation
+        // (`recreateHostPath: false`) so it retains Apple's automount at
+        // `/Volumes/My Shared Files/nucleic-provision`. Unlike a session repo — which the in-guest
+        // agent mounts at its original host path with `mount_virtiofs` once it's ready — this base
+        // build is driven entirely by HID *before any agent exists* and before sudo is passwordless,
+        // so nothing in the guest can run `mount_virtiofs`. Automount is the only way the staged
+        // bootstrap/provisioner/STATUS files become reachable at the fixed guest path the HID launch
+        // and `provisionBootstrapScript` expect. (Leaving this a default direct mount is what silently
+        // broke provisioning when the mounting system moved repo shares off `/Volumes/My Shared Files`.)
+        let mount = MacVMSpec.Mount(
+            host: stageDir.path, name: "nucleic-provision", readOnly: false, recreateHostPath: false)
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
             mac: mac, mounts: [mount])
@@ -283,7 +293,7 @@ extension MacVMEngine {
             configuration: config, label: Self.baseProvisionSurfaceName)
         baseMaintenance = MacVMMaintenanceInfo(
             name: Self.baseProvisionSurfaceName, os: .macOS,
-            activity: "Booting the base image…", booting: true)
+            activity: "Provisioning…", booting: true)
         do {
             if declarativeFirstBoot, #available(macOS 27.0, *) {
                 try await instance.startWithProvisioning(
@@ -351,10 +361,10 @@ extension MacVMEngine {
     /// sentinel proves the bootstrap is running (so we stop typing into a live install), then just
     /// waits for `STATUS`. Returns `nil` if neither appears before the deadline.
     ///
-    /// Each poll it republishes ``baseProgress`` with a live `detail`: before `STARTED`, that we're
-    /// still trying to reach the desktop and launch the provisioner (the blind-HID step is the usual
-    /// place a build wedges); after, the tail of the guest's `provision.log`, so the long, fraction-less
-    /// toolchain install shows the step it's actually on instead of a frozen spinner.
+    /// Each poll it republishes ``baseProgress``: once `STARTED` appears, its `detail` carries the tail
+    /// of the guest's `provision.log`, so the long, fraction-less toolchain install shows the step it's
+    /// actually on instead of a frozen spinner (no sub-step before then). The Control panel's "Base
+    /// image" row, by contrast, holds a single steady "Provisioning…" for the whole build.
     private func driveHIDBootstrap(
         surface: any MacVMSurfaceHost, name: String, phase: MacVMBaseProgress.Phase,
         startedURL: URL, statusURL: URL, logURL: URL, cltPromptURL: URL
@@ -386,12 +396,12 @@ extension MacVMEngine {
             }
             let detail = running
                 ? (Self.lastProvisionLogLine(at: logURL) ?? "Running the provisioner in the guest…")
-                : "Waiting for the guest desktop, then launching the provisioner…"
+                : nil
             baseProgress = MacVMBaseProgress(phase: phase, fraction: nil, detail: detail)
-            // Keep the Control panel's "Base image" row in step with the build's live sub-step (the
-            // guest is up and no longer "booting" once the bootstrap has signalled STARTED).
+            // The Control panel's "Base image" row shows one steady status for the whole build; it's
+            // no longer "booting" once the bootstrap has signalled STARTED.
             baseMaintenance = MacVMMaintenanceInfo(
-                name: name, os: .macOS, activity: detail, booting: !running)
+                name: name, os: .macOS, activity: "Provisioning…", booting: !running)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
         return nil

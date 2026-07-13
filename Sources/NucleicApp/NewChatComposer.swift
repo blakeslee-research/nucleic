@@ -174,14 +174,15 @@ struct NewChatComposer: View {
                             ? "Run on an isolated worktree branched from \(effectiveBranch)."
                             : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                     }
-                    // Covalence (mesh work queue): a local project held by an eligible connected
-                    // peer can run on the mesh — "Here" runs it on this Mac; "Covalence" routes it
-                    // to the best OTHER host on the Covalence mesh (never this Mac) with an
-                    // acknowledged, idempotent start, and keeps it on the optimal host between
-                    // turns. Hidden when no peer could take it (the common single-Mac case), so
-                    // the composer stays uncluttered.
+                    // Covalence (mesh work queue): "Here" runs the chat on this Mac; "Covalence"
+                    // routes it to the best OTHER host on the Covalence mesh (never this Mac) with
+                    // an acknowledged, idempotent start, and keeps it on the optimal host between
+                    // turns. Offered whenever a runner is live OR the Covalence Cloud runner is
+                    // enabled (`meshDispatchPossible`) — picking Covalence with nothing running
+                    // auto-provisions one (§3). Hidden in the common single-Mac case with no cloud
+                    // runner configured, so the composer stays uncluttered.
                     if !isRemoteProject, let project = selectedProject,
-                       store.meshDispatchAvailable(for: project) {
+                       store.meshDispatchPossible(for: project) {
                         Menu {
                             Picker("Run on", selection: $runOnMesh) {
                                 Text("Here").tag(false)
@@ -652,10 +653,12 @@ struct NewChatComposer: View {
             if floating { dismiss() }
             return
         }
-        // Mesh destination: hand the start to the dispatcher, which ranks eligible hosts
-        // (this Mac included) and routes with an acknowledged, idempotent start. Attachments
-        // can't ride a dispatch (same wire limits as a remote start) — say so, keep them staged.
-        if runOnMesh, let project = selectedProject, store.meshDispatchAvailable(for: project) {
+        // Mesh destination: hand the start to the dispatcher, which ranks eligible hosts and
+        // routes with an acknowledged, idempotent start — and, when nothing is live but the
+        // Covalence Cloud runner is enabled, auto-provisions one and lands the chat once it joins.
+        // Attachments can't ride a dispatch (same wire limits as a remote start) — say so, keep
+        // them staged.
+        if runOnMesh, let project = selectedProject, store.meshDispatchPossible(for: project) {
             guard !trimmed.isEmpty else { return }
             draft = ""
             if !attachments.isEmpty {

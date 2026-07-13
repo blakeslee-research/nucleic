@@ -1161,7 +1161,10 @@ private struct MacVMSettingsTab: View {
         if !runningVMs.isEmpty {
             Section("Running now") {
                 ForEach(runningVMs, id: \.name) { vm in
-                    LabeledContent(vm.name, value: vm.ipAddress ?? "booting…")
+                    // Prefer the NAT IP when the guest has one, but never let a missing IP read as
+                    // "booting…" — the vsock control plane leaves a fully-ready guest with no lease, so
+                    // fall back to the real readiness state instead of the (absent) IP.
+                    LabeledContent(vm.name, value: vm.ipAddress ?? (vm.booting ? "booting…" : "running"))
                 }
             }
         } else {

@@ -445,14 +445,39 @@ export class RunnerPoolCore {
         if (sb.sessions === 0) toStop.add(sb.instanceId);
       }
     }
+
+    // Scale-to-zero for the HOST (docs/COVALENCE_RUNNER.md §7): once the whole pool is idle — the
+    // host reports no sessions and no session sandbox is still live after this reap pass — stop the
+    // host container too, past the idle timeout, so an idle runner costs nothing. A later
+    // provision()/wake() reboots it (the stopped/stale-host path in `provision`), and the
+    // relay-presence wake hook revives it when a device reconnects. Never reap a host still
+    // `starting` (no first heartbeat yet) — `lastActiveAt` is refreshed only while it has sessions,
+    // so a freshly booted idle host still gets the full idle window before it's reaped.
+    const host = live.find((i) => i.instanceId === "host");
+    const liveSandboxAfterReap = live.some(
+      (i) => i.instanceId !== "host" && !toStop.has(i.instanceId),
+    );
+    if (
+      host &&
+      host.state === "ready" &&
+      host.sessions === 0 &&
+      !liveSandboxAfterReap &&
+      now - host.lastActiveAt >= settings.idleTimeoutSeconds * 1000
+    ) {
+      toStop.add("host");
+    }
+
     for (const id of toStop) await this.deps.driver.stop(this.poolId, id);
     if (toStop.size > 0) {
       await this.saveInstances(
         instances.map((i) => (toStop.has(i.instanceId) ? { ...i, state: "stopped" as const } : i)),
       );
     }
+    // Keep the alarm cadence alive while ANYTHING is still live — including an idle host that
+    // hasn't yet crossed its scale-to-zero timeout, so a later pass can reap it (a host-only pool
+    // otherwise scheduled no further alarm and never scaled down).
     const remaining = instances.some(
-      (i) => i.instanceId !== "host" && i.state !== "stopped" && !toStop.has(i.instanceId),
+      (i) => i.state !== "stopped" && !toStop.has(i.instanceId),
     );
     if (remaining) await this.scheduleReap();
   }

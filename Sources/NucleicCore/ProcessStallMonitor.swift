@@ -3,7 +3,7 @@ import Foundation
 /// Thresholds for ``ProcessStallMonitor``. A sample is "stalled" when the process has produced no
 /// output for `idleThreshold` **and** (when CPU is samplable) is burning less than
 /// `cpuFractionThreshold` of one core. Alert only after `consecutiveStalledSamples` such samples in
-/// a row, so a brief quiet stretch mid-command doesn't trip it. Defaults aim at ~45–60s of genuine
+/// a row, so a brief quiet stretch mid-command doesn't trip it. Defaults aim at ~90–105s of genuine
 /// silence + near-zero CPU before the user is bothered.
 public struct ProcessStallConfig: Sendable {
     public var sampleIntervalNanos: UInt64
@@ -15,7 +15,7 @@ public struct ProcessStallConfig: Sendable {
 
     public init(
         sampleIntervalNanos: UInt64 = 5 * 1_000_000_000,
-        idleThresholdNanos: UInt64 = 45 * 1_000_000_000,
+        idleThresholdNanos: UInt64 = 90 * 1_000_000_000,
         cpuFractionThreshold: Double = 0.02,
         consecutiveStalledSamples: Int = 3
     ) {

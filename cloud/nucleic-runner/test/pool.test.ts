@@ -308,13 +308,65 @@ test("release decrements sessions; alarm reaps idle sandboxes past the timeout",
   assert.equal(status.instances.find((i) => i.instanceId === "sb-1")?.state, "stopped");
 });
 
-test("the host container is never reaped by the idle alarm", async () => {
+test("a still-starting host is not scaled to zero (no first heartbeat yet)", async () => {
+  let now = NOW;
+  const { core, stopped } = makeCore({ now: () => now });
+  await core.fetch(req("PATCH", "/settings", "pool", { idleTimeoutSeconds: 60 }));
+  await core.fetch(req("POST", "/provision", "pool")); // host stays "starting" — never heartbeats
+  now += 10 * 60_000;
+  await core.alarm();
+  assert.deepEqual(stopped, []);
+});
+
+test("an idle, ready host scales to zero past the timeout", async () => {
   let now = NOW;
   const { core, stopped } = makeCore({ now: () => now });
   await core.fetch(req("PATCH", "/settings", "pool", { idleTimeoutSeconds: 60 }));
   await core.fetch(req("POST", "/provision", "pool"));
-  now += 10 * 60_000;
+  // Host heartbeats in with no sessions → ready; lastActiveAt stays at boot.
+  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 }));
+
+  await core.alarm(); // not idle long enough
+  assert.deepEqual(stopped, []);
+
+  now += 61_000;
+  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 })); // still fresh, still idle
   await core.alarm();
+  assert.deepEqual(stopped, ["host"]);
+  const status = (await (await core.fetch(req("GET", "/status", "pool"))).json()) as {
+    instances: Array<{ instanceId: string; state: string }>;
+  };
+  assert.equal(status.instances.find((i) => i.instanceId === "host")?.state, "stopped");
+});
+
+test("an idle host stays up while it holds a session", async () => {
+  let now = NOW;
+  const { core, stopped } = makeCore({ now: () => now });
+  await core.fetch(req("PATCH", "/settings", "pool", { idleTimeoutSeconds: 60 }));
+  await core.fetch(req("POST", "/provision", "pool"));
+  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 1 }));
+  now += 61_000;
+  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 1 }));
+  await core.alarm();
+  assert.deepEqual(stopped, []);
+});
+
+test("an idle host stays up while a session sandbox is still live", async () => {
+  let now = NOW;
+  const { core, stopped } = makeCore({ now: () => now });
+  await core.fetch(req("PATCH", "/settings", "pool", { idleTimeoutSeconds: 60 }));
+  await core.fetch(req("POST", "/provision", "pool"));
+  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 }));
+  const boot = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as {
+    epoch: number;
+  };
+  await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch, sessions: 1 }));
+
+  now += 61_000;
+  await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch, sessions: 1 }));
+  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 }));
+  await core.alarm();
+  // The host must stay to hold the mesh presence while its sandbox runs work.
   assert.deepEqual(stopped, []);
 });
 

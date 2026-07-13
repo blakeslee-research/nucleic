@@ -930,6 +930,15 @@ public final class AppStore: ConflictArbiter {
     /// `Hello.deviceKind` the peer dialer sends, so peers pin this device with the right kind.
     public var meshSelfKind: PeerKind = .mac
 
+    /// Auto-approve inbound Mac-pair confirms instead of prompting a human (docs/COVALENCE_RUNNER.md
+    /// §3). A headless runner (`nucleicd`) mints its own one-shot pairing code, so possession of
+    /// that code — proven by the XXpsk0 handshake — *is* the authorization; the interactive "let
+    /// this Mac join?" confirm is a cockpit-only control-scope gate with no operator on a runner.
+    /// Off on the cockpit app (the user still confirms); `nucleicd` turns it on before the sync
+    /// server starts. Without it a headless runner declines every join after the 120 s timeout, so
+    /// an auto-provisioned runner could never actually enter the mesh.
+    public var meshAutoApprovePairing: Bool = false
+
     /// The running sync server (nil when remote access is off).
     private var syncHost: SyncHost?
     private var syncListener: (any SyncListener)?
@@ -4842,7 +4851,8 @@ public final class AppStore: ConflictArbiter {
             usage: usage)
 
         // Per-session guest VMs. Each running VM becomes a row with its session title, guest OS,
-        // live status (booting until it has an IP), and a cached CPU/RAM sample the background probe
+        // live status (booting until the guest's vsock agent is up — NOT until it has a NAT IP, which
+        // the vsock control plane may never assign), and a cached CPU/RAM sample the background probe
         // keeps fresh. Only attempted on a host that can run guests; the caches are pruned to the
         // running set so a stopped VM's last reading doesn't linger.
         var vms: [ControlVMEntry] = []
@@ -4858,7 +4868,7 @@ public final class AppStore: ConflictArbiter {
                 let status: ControlVMStatus
                 if entry.resuming { status = .resuming }
                 else if entry.paused { status = .suspended(toDisk: entry.suspendedToDisk) }
-                else if entry.ipAddress == nil { status = .booting }
+                else if entry.booting { status = .booting }
                 else { status = .running }
                 vms.append(ControlVMEntry(
                     sessionID: mapped?.id, name: entry.name,
@@ -7942,6 +7952,136 @@ public final class AppStore: ConflictArbiter {
         return client
     }
 
+    /// Progress of the auto-provision → auto-join choreography (`provisionAndJoinRunner`), for the
+    /// Settings pool section and any composer affordance to render.
+    public enum RunnerProvisionPhase: Equatable, Sendable {
+        case idle
+        /// Provision sent; waiting for the host container's first heartbeat.
+        case booting
+        /// Host ready; pulling the one-shot pairing payload and completing the mesh join.
+        case pairing
+        /// The runner is in the mesh (or already was).
+        case joined
+        /// Terminal failure with a user-facing reason.
+        case failed(String)
+    }
+
+    public private(set) var runnerProvisionPhase: RunnerProvisionPhase = .idle
+    /// Single-flight guard: concurrent callers (the Settings button and an auto-provision kicked
+    /// from the composer / a mesh dispatch) share one in-flight run rather than racing two boots.
+    private var runnerProvisionTask: Task<Bool, Never>?
+
+    /// Whether a Covalence Cloud runner is presence-live on the mesh right now (a connected
+    /// `.cloud` peer). Drives "is a runner already up?" decisions in the auto-provision paths.
+    public var hasLiveCloudRunnerPeer: Bool {
+        runnerPresenceByHost.contains { hostID, presence in
+            guard hostID != castOriginID, presence.kind == .cloud else { return false }
+            return meshPeers.first(where: { $0.deviceID == hostID })?.connected ?? false
+        }
+    }
+
+    /// Boot (or confirm) the Covalence Cloud host container and complete the mesh join hands-free
+    /// (docs/COVALENCE_RUNNER.md §3): provision → wait for the host's first heartbeat → pull the
+    /// one-shot pairing payload (retrying while nucleicd's control endpoint comes up) → `joinMesh`
+    /// with it. Single-flight, so the Settings "Provision" button and an auto-provision from the
+    /// composer collapse into one run. Returns true once the runner is in the mesh (or already
+    /// was); `runnerProvisionPhase` carries progress/failure for the UI.
+    @discardableResult
+    public func provisionAndJoinRunner() async -> Bool {
+        if let existing = runnerProvisionTask { return await existing.value }
+        let task = Task { [weak self] () -> Bool in
+            guard let self else { return false }
+            return await self.runProvisionAndJoin()
+        }
+        runnerProvisionTask = task
+        let result = await task.value
+        runnerProvisionTask = nil
+        return result
+    }
+
+    private func runProvisionAndJoin() async -> Bool {
+        let client = runnerPoolClient()
+        runnerProvisionPhase = .booting
+        do {
+            try await client.provision()
+        } catch {
+            runnerProvisionPhase = .failed(error.localizedDescription)
+            return false
+        }
+        guard await waitForRunnerHostReady(client) else {
+            runnerProvisionPhase = .failed(
+                "The runner hasn't reported ready yet — it may still be booting. Try again in a moment.")
+            return false
+        }
+        runnerProvisionPhase = .pairing
+        return await pairAndJoinRunner(client)
+    }
+
+    /// Poll the pool until the host slot's first heartbeat lands (`ready`, not stale). A cached
+    /// image boots in seconds; a cold pull can take a couple of minutes.
+    private func waitForRunnerHostReady(_ client: RunnerPoolClient) async -> Bool {
+        for _ in 0..<40 {
+            if let status = try? await client.status(),
+               let host = status.instances.first(where: { $0.instanceId == "host" }),
+               host.state == "ready", !host.stale {
+                return true
+            }
+            try? await Task.sleep(for: .seconds(3))
+        }
+        return false
+    }
+
+    /// Pull the one-shot pairing payload (retrying while nucleicd's control endpoint comes up
+    /// behind the first heartbeat) and complete the mesh join with it. Returns true on join.
+    private func pairAndJoinRunner(_ client: RunnerPoolClient) async -> Bool {
+        for _ in 0..<10 {
+            do {
+                let code = try await client.pairingCode()
+                do {
+                    try await joinMesh(with: code)
+                    await pruneStaleCloudRunnerPeers()
+                    runnerProvisionPhase = .joined
+                    return true
+                } catch {
+                    runnerProvisionPhase = .failed(
+                        "Got the pairing code, but auto-join failed (\(error.localizedDescription)).")
+                    return false
+                }
+            } catch RunnerPoolClient.Error.pairingUnavailable(let status) where status == 410 {
+                // One-shot already served this boot: either the runner is already in the mesh
+                // (success) or the earlier consumer lost it and only a restart re-arms it.
+                if hasLiveCloudRunnerPeer {
+                    runnerProvisionPhase = .joined
+                    return true
+                }
+                runnerProvisionPhase = .failed(
+                    "This runner's one-shot pairing code was already used. Stop the runner and provision again.")
+                return false
+            } catch {
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        runnerProvisionPhase = .failed(
+            "Couldn't fetch the pairing code from the runner — Stop and provision again to re-arm it.")
+        return false
+    }
+
+    /// Per-boot identity rotation (docs/COVALENCE_RUNNER.md §3: the runner's Noise private key
+    /// stays inside the container) means each cold-started runner joins as a *new* `.cloud` peer,
+    /// leaving the prior one an offline tombstone. Keep only the freshest cloud peer: revoke any
+    /// older, currently-offline `.cloud` device so the roster doesn't accumulate dead runners.
+    private func pruneStaleCloudRunnerPeers() async {
+        let cloud = pairedDevices.filter { $0.kind == .cloud }
+        guard cloud.count > 1 else { return }
+        let connected = inboundConnectedDeviceIDs
+            .union(Set(meshPeers.filter(\.connected).map(\.deviceID)))
+        let newest = cloud.max(by: { ($0.lastSeenAt ?? .distantPast) < ($1.lastSeenAt ?? .distantPast) })?
+            .deviceID
+        for device in cloud where device.deviceID != newest && !connected.contains(device.deviceID) {
+            await revokeDevice(device.deviceID)
+        }
+    }
+
     /// The runner-pool credential this device holds, for the post-hello mesh push
     /// (`HostMsg.runnerPoolCredential` — COVALENCE_RUNNER item 4).
     public func runnerPoolCredential() async -> WireRunnerPoolCredential? {
@@ -8859,6 +8999,9 @@ extension AppStore: SyncHostBridge {
     /// closed after a timeout, when another confirm is already pending, or when it can't be
     /// shown (no pairing window open).
     public func approveMacPairing(deviceID: String, label: String) async -> Bool {
+        // Headless runner: no operator to confirm, and the one-shot pairing code already gates
+        // this join cryptographically — accept without a prompt (see `meshAutoApprovePairing`).
+        if meshAutoApprovePairing { return true }
         guard macPairContinuation == nil, pairingQR != nil else { return false }
         pendingMacPairRequest = MacPairRequest(deviceID: deviceID, label: label)
         // Forward the confirm to control-scope clients too, so the phone that shared the join code
@@ -10134,6 +10277,15 @@ extension AppStore: SyncHostBridge {
         }
     }
 
+    /// Whether the composer should even *offer* the Covalence destination for `project`: a live
+    /// runner is available now (`meshDispatchAvailable`) **or** the Covalence Cloud runner is
+    /// enabled and can be auto-provisioned on demand. The composer's "Run on" picker gates on this
+    /// (not `meshDispatchAvailable`) so Covalence is offered before any runner is live — selecting
+    /// it boots one hands-free (COVALENCE_RUNNER §3).
+    public func meshDispatchPossible(for project: Project) -> Bool {
+        meshDispatchAvailable(for: project) || RunnerSettings.serviceEnabled
+    }
+
     /// Fold fresh presence casts into the dispatcher's candidate pool (latest per host).
     private func updateRunnerPresence(_ casts: [WireCast]) {
         var changed = false
@@ -10396,9 +10548,21 @@ extension AppStore: SyncHostBridge {
         // Transient: no runner free now — park it durably and retry when one appears.
         await enqueueMeshDispatch(
             project: project, message: message, model: model, effort: effort, auto: auto)
-        lastError = "No Covalence host is free right now — the chat is queued and starts when one comes online."
-        meshDiag(.dispatch, level: .warning,
-            "no Covalence host free — chat parked durably", detail: project.name)
+        // Zero-touch scale-up (COVALENCE_RUNNER §3): if the Covalence Cloud runner is enabled but
+        // nothing is live, boot one now. It joins the mesh, publishes presence, and
+        // `retryQueuedMeshDispatches` — fired on that presence change — lands this parked chat with
+        // no further user action. Single-flight in `provisionAndJoinRunner`, so a burst of queued
+        // dispatches boots exactly one runner.
+        if RunnerSettings.serviceEnabled, !hasLiveCloudRunnerPeer {
+            lastError = "Starting a Covalence Cloud runner — your chat begins as soon as it's up."
+            meshDiag(.dispatch, "no Covalence host free — auto-provisioning a cloud runner",
+                detail: project.name)
+            Task { [weak self] in _ = await self?.provisionAndJoinRunner() }
+        } else {
+            lastError = "No Covalence host is free right now — the chat is queued and starts when one comes online."
+            meshDiag(.dispatch, level: .warning,
+                "no Covalence host free — chat parked durably", detail: project.name)
+        }
         return nil
     }
 

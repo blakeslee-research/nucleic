@@ -21,9 +21,15 @@ public struct MacVMEntry: Sendable, Equatable {
     /// two for a UI that wants to say "Suspended (disk)" vs. "Paused". Defaults so existing call sites
     /// are unaffected.
     public let suspendedToDisk: Bool
+    /// True while the guest is still coming up — booted but not yet usable (the in-guest agent hasn't
+    /// answered over vsock / host paths aren't mounted). This is the Control panel's "Booting…" signal;
+    /// it is deliberately **independent of `ipAddress`**, since the vsock control plane leaves a
+    /// fully-ready guest with a nil NAT IP. Defaults so existing call sites are unaffected.
+    public let booting: Bool
     public init(
         name: String, ipAddress: String?, os: GuestOS = .macOS,
-        paused: Bool = false, resuming: Bool = false, suspendedToDisk: Bool = false
+        paused: Bool = false, resuming: Bool = false, suspendedToDisk: Bool = false,
+        booting: Bool = false
     ) {
         self.name = name
         self.ipAddress = ipAddress
@@ -31,6 +37,7 @@ public struct MacVMEntry: Sendable, Equatable {
         self.paused = paused
         self.resuming = resuming
         self.suspendedToDisk = suspendedToDisk
+        self.booting = booting
     }
 }
 

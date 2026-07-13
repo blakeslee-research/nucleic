@@ -36,6 +36,22 @@
 > loopback-bind pairing failure inside Cloudflare Containers, and the missing
 > auto-join-on-provision — plus heartbeat token adoption and image/Worker deploy CI. §11.2b is
 > the postmortem.
+> **(2026-07-13) Zero-touch runners landed (auto-provision + scale-to-zero):** manual
+> provisioning is no longer required. The composer offers **Covalence** whenever a runner is live
+> *or* Covalence Cloud is enabled (`AppStore.meshDispatchPossible`); selecting it with nothing
+> running boots one automatically — `dispatchChatToMesh` calls `AppStore.provisionAndJoinRunner`
+> (the provision→wait-ready→pull-pairing→`joinMesh` choreography, lifted out of `RemoteAccessView`
+> and single-flighted) and the durable dispatch queue lands the parked chat once the runner
+> publishes presence. A headless `nucleicd` now **auto-approves** the inbound pairing
+> (`AppStore.meshAutoApprovePairing`, set in `Nucleicd.swift`) — it mints the one-shot code, so
+> possession is the authorization and there is no operator to click the confirm; without this the
+> runner declined the very device that provisioned it. The pool DO's `alarm()` now **scales the
+> host to zero** when the whole pool is idle past `idleTimeoutSeconds` (no host sessions, no live
+> sandbox); a later provision/wake or the relay-presence hook reboots it. Per-boot identity
+> rotation leaves stale `.cloud` roster tombstones, so a successful join prunes older offline
+> cloud peers (`pruneStaleCloudRunnerPeers`). *Follow-up:* the iOS composer still gates on a live
+> runner (it dispatches through the Mac host, which owns the pool credential); originating a
+> first provision from the phone needs a host-advertised "runner-enabled" capability.
 >
 > The Covalence Cloud Runner is a headless Nucleic host a user can dispatch agents onto *as if it
 > were a macOS host*. It joins the user's Covalence mesh as `PeerKind.cloud`, speaks the
