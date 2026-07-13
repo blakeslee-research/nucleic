@@ -85,6 +85,25 @@
     backdrop-filter:saturate(1.1) blur(8px);
     background:color-mix(in srgb, var(--paper) 82%, transparent);
     border-bottom:1px solid var(--line-2);
+    transition:background .25s ease, border-color .25s ease;
+  }
+  /* dark appearance while the bar floats over the dark Control section
+     (the .over-dark class is toggled by a scroll handler near </body>) */
+  header.over-dark{
+    background:color-mix(in srgb, #161320 84%, transparent);
+    border-bottom-color:#26212f;
+  }
+  header.over-dark .brand{color:#f0edf6}
+  header.over-dark .tag{color:#9a92ab;border-color:#3a3448}
+  header.over-dark .nav{color:#b6b0c4}
+  header.over-dark .nav .lk:hover{color:#f0edf6}
+  header.over-dark .btn,header.over-dark .btn:link,header.over-dark .btn:visited,
+  header.over-dark .btn:hover,header.over-dark .btn:focus,header.over-dark .btn:active{
+    background:#f0edf6;color:#161320;
+  }
+  header.over-dark .dl-toggle{
+    background:#f0edf6;color:#161320;
+    border-left-color:rgba(22,19,32,.22);
   }
   .bar{display:flex;align-items:center;justify-content:space-between;height:62px}
   .brand{display:flex;align-items:center;gap:11px;font-weight:600;letter-spacing:-.01em;font-size:17px}
@@ -1042,6 +1061,28 @@
       set(!entries[0].isIntersecting);
     }, { threshold: 0 });
     io.observe(heroBtn);
+  })();
+</script>
+
+<script>
+  // Flip the sticky header to its dark appearance while it floats over the
+  // dark Control section, so the bar never reads as a light band on a dark slab.
+  (function () {
+    var header = document.querySelector("header");
+    var control = document.getElementById("control");
+    if (!header || !control) return;
+    var ticking = false;
+    function update() {
+      ticking = false;
+      var r = control.getBoundingClientRect();
+      header.classList.toggle("over-dark", r.top < header.offsetHeight && r.bottom > 0);
+    }
+    function request() {
+      if (!ticking) { ticking = true; requestAnimationFrame(update); }
+    }
+    addEventListener("scroll", request, { passive: true });
+    addEventListener("resize", request, { passive: true });
+    update();
   })();
 </script>
 
