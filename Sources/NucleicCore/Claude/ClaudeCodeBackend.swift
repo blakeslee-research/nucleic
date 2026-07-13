@@ -443,20 +443,6 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// Start this runtime's private HTTP MCP server for a provider running directly on the host.
-    /// Containerized providers use the shared registry server over the control bridge instead.
-    func startStandaloneNucleicTools(
-        run: RunSpec
-    ) async throws -> (server: MCPApprovalServer, port: UInt16, token: String) {
-        let port = try await approvalServer.start(host: "127.0.0.1")
-        guard port != 0 else {
-            throw BackendError.spawnFailed("Nucleic MCP server did not bind a host port")
-        }
-        let token = UUID().uuidString
-        await registerNucleicTools(on: approvalServer, token: token, run: run)
-        return (approvalServer, port, token)
-    }
-
     // MARK: - AgentBackend
 
     public nonisolated func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {

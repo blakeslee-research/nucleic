@@ -289,26 +289,13 @@ public actor CodexAppServerBackend: AgentBackend {
                     argv: [configuration.executable] + externalMCPArgs + mcpArgs + ["app-server"],
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
-                await platformToolRuntime.configurePlatformToolRuntime(for: run) {
-                    [weak self] kind, nativeType in
-                    Task { await self?.emit(kind, nativeType: nativeType) }
-                }
-                let endpoint = try await platformToolRuntime.startStandaloneNucleicTools(run: run)
-                interceptorServer = endpoint.server
-                interceptorToken = endpoint.token
                 let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
                     ? [] : ["-c", "mcp_servers={}"]
-                let mcpArgs = [
-                    "-c", "mcp_servers.nucleic.url=\"http://127.0.0.1:\(endpoint.port)/mcp\"",
-                    "-c", "mcp_servers.nucleic.bearer_token_env_var=\"NUCLEIC_MCP_TOKEN\"",
-                ]
-                var hostEnv = run.extraEnv.merging(hostManagedGitEnv) { _, new in new }
-                hostEnv["NUCLEIC_MCP_TOKEN"] = endpoint.token
                 let spec = ProcessSpec(
                     executable: configuration.executable,
-                    args: externalMCPArgs + mcpArgs + ["app-server"],
+                    args: externalMCPArgs + ["app-server"],
                     cwd: run.worktree,
-                    env: hostEnv,
+                    env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new },
                     stdinMode: .pipe)
                 handle = try await processHost.launch(spec)
             }

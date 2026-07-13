@@ -87,8 +87,6 @@ public actor ACPBackend: AgentBackend {
     /// The interceptor server + token for the current containerized run (for teardown unregister).
     private var interceptorServer: MCPApprovalServer?
     private var interceptorToken: String?
-    /// Per-turn URL for Nucleic MCP: control bridge in containers, loopback for host agents.
-    private var nucleicMCPURL: String?
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
@@ -269,7 +267,6 @@ public actor ACPBackend: AgentBackend {
                     let token = UUID().uuidString
                     interceptorServer = server
                     interceptorToken = token
-                    nucleicMCPURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
                     await server.registerGitReport(token: token) { [weak self] call in
                         Task { await self?.handleGitReport(call) }
                     }
@@ -297,14 +294,6 @@ public actor ACPBackend: AgentBackend {
                     argv: [configuration.executable] + configuration.agent.launchArgs,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
-                await nucleicToolRuntime.configurePlatformToolRuntime(for: run) {
-                    [weak self] kind, nativeType in
-                    Task { await self?.emit(kind, nativeType: nativeType) }
-                }
-                let endpoint = try await nucleicToolRuntime.startStandaloneNucleicTools(run: run)
-                interceptorServer = endpoint.server
-                interceptorToken = endpoint.token
-                nucleicMCPURL = "http://127.0.0.1:\(endpoint.port)/mcp"
                 let spec = ProcessSpec(
                     executable: configuration.executable,
                     args: configuration.agent.launchArgs,
@@ -470,10 +459,11 @@ public actor ACPBackend: AgentBackend {
         return result["sessionId"]?.stringValue ?? resumeSessionID ?? ""
     }
 
-    /// Advertise Nucleic MCP over the control bridge for containers or authenticated loopback
-    /// for host agents, using ACP's HTTP McpServer shape.
+    /// Advertise Nucleic MCP only inside a Control container. The in-guest HTTP endpoint is the
+    /// control bridge, which relays over the session's vsock/Unix-socket control plane.
     private func nucleicMCPServers() -> JSONValue {
-        guard let token = interceptorToken, let url = nucleicMCPURL else { return .array([]) }
+        guard let token = interceptorToken else { return .array([]) }
+        let url = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
         return .array([
             .object([
                 "type": .string("http"),
@@ -529,7 +519,6 @@ public actor ACPBackend: AgentBackend {
             await interceptorServer?.unregister(token: token)
             interceptorToken = nil
             interceptorServer = nil
-            nucleicMCPURL = nil
         }
         if let name = activeContainerName {
             await containerManager?.finished(name: name)

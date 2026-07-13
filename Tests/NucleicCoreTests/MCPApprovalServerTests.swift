@@ -356,6 +356,10 @@ import Testing
     }
 
     @Test func providerNeutralRuntimeAdvertisesCompletePlatformToolSurface() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
         let runtime = ClaudeCodeBackend(
             containerManager: ContainerManager(), macVMManager: MacVMManager())
         let run = RunSpec(
@@ -363,12 +367,11 @@ import Testing
             prompt: AgentInput(parts: []), allowHostExec: true, allowMacVMExec: true,
             allowMacVMComputer: true, allowLinuxVMExec: true, allowLinuxVMComputer: true,
             allowAgentContainers: true)
-        let endpoint = try await runtime.startStandaloneNucleicTools(run: run)
-        defer { Task { await endpoint.server.stop() } }
+        await runtime.registerPlatformTools(on: server, token: "control-token", run: run)
 
         let listed = try await post(
             ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
-            port: endpoint.port, token: endpoint.token)
+            port: port, token: "control-token")
         let names = Set((listed.body?["result"]?["tools"]?.arrayValue ?? [])
             .compactMap { $0["name"]?.stringValue })
         #expect(names.isSuperset(of: [
