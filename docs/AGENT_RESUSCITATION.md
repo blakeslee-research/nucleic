@@ -12,7 +12,10 @@
 > **automatic failover** (elected, single-flight, fencing-guarded), with a manual "Resuscitate"
 > action shipped first as the proving rung; **(2)** the first wave recovers **transcript +
 > agent `--resume` memory + committed/pushed git state**; preserving *uncommitted* working-tree
-> edits is a scoped follow-up (§7, the mesh worktree-checkpoint) deliberately deferred.
+> edits is a scoped follow-up deliberately deferred — originally sketched in §7 as a
+> checkpoint-bundle stream, **now redesigned and specified as the Carbon shard layer in
+> [CARBON_SHARDING.md](CARBON_SHARDING.md)** (content-addressed shards of the repo delta +
+> worktree snapshots, replicated mesh-wide). §7 below is kept as a superseded stub.
 
 Builds on [MESH_TRANSFER.md](MESH_TRANSFER.md) (the transfer engine whose **destination half** is
 reused verbatim), [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) (the runner-pool epoch fence this
@@ -111,7 +114,9 @@ reclaim (`WorktreeManager.swift:913`) — and even those pushes stay in the host
 committed *and pushed* (integrate-then-push or a PR), plus the last common ancestor `baseSHA`.
 Live working-tree edits at the instant of death are gone. The first wave **states this honestly**
 (§8) and recovers the transcript + agent memory so the resumed agent can *redo* the lost edits
-from its own recollection; §7 closes the gap by streaming worktree checkpoints over the mesh.
+from its own recollection; the gap is closed by the **Carbon shard layer**
+([CARBON_SHARDING.md](CARBON_SHARDING.md)) — cadence snapshots of each dirty worktree, sharded
+content-addressed across the mesh, restorable to within one snapshot interval (RPO ≈ 20 s).
 
 ### 2.2 There is no per-session fencing epoch in the Swift core
 
@@ -307,7 +312,10 @@ network partition on the observer's side must never trigger a seizure) — it wa
 Among mesh members that (a) advertise `canResuscitate`, (b) hold a **complete** mirror of S
 (`heldSeq == SessionSummary.lastSeq`), and (c) can reach the relay, the resuscitator is chosen by
 a pure function — **lowest `hostID`** by default (deterministic, requires no messages), or the
-**user-designated backup host/runner** if one is configured (§9). The winner claims; others
+**user-designated backup host/runner** if one is configured (§9). Once the Carbon shard layer
+ships, eligibility gains a criterion and the tie-break gains a preference: prefer the member
+holding the **newest mesh-durable `worktreeSnapshot` head** for S (CARBON_SHARDING §7.1), then
+lowest `hostID`. The winner claims; others
 observe the claim (§5.4) or the bumped generation (§4) and stand down. `resuscitatingSessions:
 Set<SessionID>` is the in-memory single-flight guard, mirroring `transferringSessions`
 (`AppStore.swift:1181`). Ties/races are *safe* by §4.2, not merely *rare* by election.
@@ -329,7 +337,9 @@ source:
    `heldSeq < lastSeq`, top up the gap from another mirror-holder via `fetchTranscript` first.
 4. **Materialize the worktree** — `git fetch origin && git worktree add <path> <branch>` at the last
    durably-recoverable SHA (the pushed branch tip, else `baseSHA`). Wave 1 recovers committed+pushed
-   state only (§2.1); §7 restores the checkpoint here instead.
+   state only (§2.1); once Carbon shards are held for S, this step is replaced by the shard
+   restore (CARBON_SHARDING §7.1: apply `history` + `worktreeSnapshot` packs, branch at the
+   recorded tip, re-dirty the tree to the snapshot — uncommitted edits byte-recovered).
 5. **Native memory** — if a peer can serve `<backendSessionID>.jsonl` (§5.5) place it and keep the
    id; else drop the id → fresh-context fallback (`SessionTransferImporter.swift:368-390`), agent
    re-primes from the Nucleic transcript.
@@ -346,26 +356,37 @@ exactly as it does `.tombstoned`/`.ready` today.
 
 ---
 
-## 7. Deferred fidelity: the mesh worktree-checkpoint (follow-up, not this wave)
+## 7. Deferred fidelity — **superseded by [CARBON_SHARDING.md](CARBON_SHARDING.md)**
 
-The §2.1 gap — uncommitted work dies with the host — is closed by streaming periodic worktree
-snapshots over the mesh, the local-first analogue of `CLOUD_RUNTIME.md` §3.5's R2 checkpoint:
+> **This section's original design (streaming whole checkpoint bundles, keep-newest-only) is
+> superseded.** The §2.1 gap is now closed by the **Carbon shard layer**, specified in full in
+> CARBON_SHARDING.md. Rationale for the redesign (CARBON_SHARDING §9): a bundle per checkpoint
+> re-ships the entire snapshot and is opaque — no dedup across checkpoints, no set-difference
+> reconciliation, no partial backfill — whereas content-addressed shards of the *incremental
+> pack* ship only changed objects, satisfying "no constant git ops, no syncing of entire
+> worktrees."
 
-- **Producer (owning host):** while a session's worktree is dirty, on a cadence (every `N` s and at
-  turn boundaries) build a checkpoint — a `git bundle` of a throwaway WIP commit (`git add -A` into
-  a detached snapshot, so untracked files are captured, `finalize(.auto)` at
-  `WorktreeManager.swift:449-476` is the existing recipe) plus the `baseSHA`. Stream it to mirroring
-  peers as a new `HostMsg.worktreeCheckpoint` (chunked like `TransferChunk`), superseding the prior
-  checkpoint (keep newest only).
-- **Mirror (surviving peer):** persist the latest checkpoint bundle beside the transcript mirror
-  (`WorktreeCheckpointStore`, sibling of `TranscriptMirrorStore`).
-- **Restore:** §6.3 step 4 fetches the branch, then `git fetch <checkpoint-bundle>` and checks out
-  the snapshot, so the resumed worktree matches the dead host to within one checkpoint interval.
-  Publish the resulting RPO honestly (§8).
+What resuscitation needs to know about the shard layer:
 
-This is the single largest new subsystem and was deliberately cut from wave 1 to keep the honest
-MVP small. It is additive to everything above (a resuscitation with no checkpoint held simply falls
-back to committed+pushed state).
+- **Producer (owning host):** `CarbonSnapshotter` — on a cadence (default 20 s while dirty) + at
+  turn boundaries, a throwaway-index `git write-tree` snapshot (untracked captured, `.gitignore`
+  respected; the `finalize(.auto)` recipe at `WorktreeManager.swift:449-476` generalized so the
+  session branch/index are never touched) → thin incremental pack → ≤2 MiB content-addressed
+  shards + a generation-stamped manifest (CARBON_SHARDING §4).
+- **Mirror (surviving peers):** `CarbonShardStore` + `CarbonSyncCoordinator`, the
+  `TranscriptMirrorStore`/`TranscriptSyncCoordinator` pattern with set-difference reconciliation
+  (CARBON_SHARDING §5–6). Every eligible member converges on the full shard set.
+- **Restore:** §6.3 step 4 is replaced by CARBON_SHARDING §7.1 — apply the manifest-chain packs,
+  branch at the recorded tip, two-tree `read-tree` to re-dirty the worktree to the snapshot.
+  RPO = one snapshot cadence, published honestly (§8).
+- **Fencing composes:** manifests carry `(ownerDeviceID, ownerGeneration)`; a stale-generation
+  manifest never advances a head (CARBON_SHARDING §8), so the shard layer inherits §4's fence
+  rather than weakening it.
+- The shard layer's `nativeTranscript` stream also supersedes the §5.5 peer-pull as the durable
+  path to true `--resume` fidelity.
+
+It remains additive to everything above: a resuscitation with no shards held simply falls back
+to committed+pushed state.
 
 ---
 
@@ -374,7 +395,9 @@ back to committed+pushed state).
 - **Lost uncommitted work is the headline limit (wave 1).** Copy must say plainly: *"Resuscitation
   restores your session's conversation, the agent's memory, and code you had committed and pushed.
   Uncommitted edits at the moment of the crash are re-derived by the agent from its restored
-  memory, not byte-recovered"* — until §7 ships. Never imply a crash is lossless before then.
+  memory, not byte-recovered"* — until the Carbon shard layer ships
+  ([CARBON_SHARDING.md](CARBON_SHARDING.md)); after it, the honest claim becomes "recovered to
+  within one snapshot interval (~20 s)." Never imply a crash is lossless.
 - **Single-writer is protected by monotonicity, not consensus.** The correctness rests entirely on
   §4.2. The bounded overlap window (a partitioned original emitting events after the new owner
   claims, before it sees the gossip) is real and its events are *discarded, not merged* — consistent
@@ -432,9 +455,11 @@ back to committed+pushed state).
    backup; jitter + thundering-herd hardening; the "Resuscitated from <host>" UX (Mac + iOS, the
    latter `xcodebuild`-only).
 5. **Native-memory pull (§5.5)** — lift the fresh-context fallback to true `--resume` where a peer
-   can serve the native transcript.
-6. **§7 mesh worktree-checkpoint** — the uncommitted-work fidelity upgrade; the largest, last, and
-   fully additive.
+   can serve the native transcript. (Interim rung only — the Carbon `nativeTranscript` stream
+   makes this durable rather than peer-luck; skip straight to 6 if sequencing allows.)
+6. **The Carbon shard layer** ([CARBON_SHARDING.md](CARBON_SHARDING.md), its own phased queue) —
+   the uncommitted-work fidelity upgrade; the largest, last, and fully additive. Its phase 4 is
+   the integration point back into §6.3 step 4 and the §6.2 election preference.
 
 ---
 
