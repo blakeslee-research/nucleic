@@ -543,7 +543,7 @@
         <span class="go">↓</span>
         <div class="sym">C</div>
         <h3>Carbon</h3>
-        <p>The permanent record — transcripts, metadata, and a byte-faithful copy of every session.</p>
+        <p>The permanent record — every session kept faithfully and mirrored across your devices.</p>
       </a>
       <a class="el" href="#covalence" style="--elc:#4d88c8">
         <span class="eltop"><span>02</span><span>network layer</span></span>
@@ -557,7 +557,7 @@
         <span class="go">↓</span>
         <div class="sym">Ct</div>
         <h3>Control</h3>
-        <p>The brain — the machines, the rules, and the ground where unattended work is allowed to run.</p>
+        <p>The machines — a real, disposable computer for every agent, on ground Nucleic commands.</p>
       </a>
     </div>
   </div>
@@ -569,12 +569,12 @@
     <div class="lhead">
       <span class="lkick"><span class="lsym">C</span>Carbon · the data layer</span>
       <h2>Everything your fleet does,<br/><span class="em">on the record</span>.</h2>
-      <p class="lsub">Carbon is the source of truth on disk: append-only transcripts, queryable metadata, and a byte-faithful Carbon&nbsp;Copy of each session that can travel to any of your devices. Local-first. Always yours.</p>
+      <p class="lsub">Carbon is the layer that remembers. Every session's full story — the conversation, the changes, even work in progress — becomes a byte-faithful Carbon&nbsp;Copy, kept on your devices, mirrored between them, and ready to pick up anywhere. Local-first. Always yours.</p>
     </div>
 
     <div class="lgfx">
-      <!-- live work crystallizing into the content-addressed record -->
-      <svg viewBox="0 0 760 230" role="img" aria-label="Live session records flowing into Carbon's content-addressed lattice">
+      <!-- live work crystallizing into the permanent record -->
+      <svg viewBox="0 0 760 230" role="img" aria-label="Live session records crystallizing into the Carbon record">
         <defs>
           <path id="hexp" d="M18,0 L54,0 L72,31 L54,62 L18,62 L0,31 Z"/>
           <path id="cflow1" d="M0,0 C 76,0 100,34 172,39"/>
@@ -585,11 +585,11 @@
         <!-- the live stream: three record rows -->
         <g font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5">
           <rect x="2" y="50" width="222" height="32" rx="9" fill="#fffdfb" stroke="#e6ded4"/>
-          <text x="18" y="70" fill="#5b5560">transcript.jsonl <tspan fill="#8b8590">· append</tspan></text>
+          <text x="18" y="70" fill="#5b5560">transcript <tspan fill="#8b8590">· every word</tspan></text>
           <rect x="2" y="94" width="222" height="32" rx="9" fill="#fffdfb" stroke="#e6ded4"/>
-          <text x="18" y="114" fill="#5b5560">metadata.sqlite <tspan fill="#8b8590">· update</tspan></text>
+          <text x="18" y="114" fill="#5b5560">session <tspan fill="#8b8590">· every change</tspan></text>
           <rect x="2" y="138" width="222" height="32" rx="9" fill="#fffdfb" stroke="#e6ded4"/>
-          <text x="18" y="158" fill="#5b5560">worktree Δ <tspan fill="#8b8590">· snapshot</tspan></text>
+          <text x="18" y="158" fill="#5b5560">workspace <tspan fill="#8b8590">· every state</tspan></text>
         </g>
 
         <!-- flow into the lattice -->
@@ -602,7 +602,7 @@
         <g transform="translate(228,110)"><circle class="dot" r="3" fill="#c47e69"><animateMotion dur="5.5s" begin="-2s" repeatCount="indefinite"><mpath href="#cflow2"/></animateMotion></circle></g>
         <g transform="translate(228,154)"><circle class="dot" r="3" fill="#c47e69"><animateMotion dur="5s" begin="-1s" repeatCount="indefinite"><mpath href="#cflow3"/></animateMotion></circle></g>
 
-        <!-- the lattice: records accreting left → right into stable, hashed cells -->
+        <!-- the lattice: records accreting left → right into settled cells -->
         <g stroke="#c47e69" fill="none" stroke-opacity=".45">
           <use href="#hexp" x="400" y="74"/>
           <use href="#hexp" x="454" y="43"/>
@@ -626,21 +626,21 @@
     <div class="lcards">
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16M4 9.5h16M4 14h16M4 18.5h10"/></svg>
-        <h3>Append-only, replay-instant</h3>
-        <p>Transcripts are append-only JSONL; metadata is local SQLite. Reopen any session and it replays instantly — no re-running the agent, no round-trip to anyone's cloud.</p>
+        <h3>Replay, instantly</h3>
+        <p>Reopen any session and it replays in an instant, exactly as it happened — no re-running the agent, no round-trip to anyone's cloud.</p>
       </div>
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/></svg>
-        <h3>A copy that travels</h3>
-        <p>A session's full state — transcript, git history, even uncommitted work — packages into a Carbon&nbsp;Copy: hashed item by item, streamed resumably, ready to continue on another host mid-project.</p>
+        <h3>Copied, continuously</h3>
+        <p>Your live work — even changes you haven't committed yet — is quietly mirrored across your devices, encrypted the whole way. Losing a machine costs seconds, not days.</p>
       </div>
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="9.5" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
         <h3>Yours, on your disk</h3>
-        <p>Code, transcripts, and metadata stay on your machine, and keys stay in your Keychain. Nothing has to be uploaded for Nucleic to run.</p>
+        <p>Code, transcripts, and everything else Carbon keeps stays on your machines, under your keys. Nothing has to be uploaded for Nucleic to run.</p>
       </div>
     </div>
-    <p class="lfoot">next for carbon: continuous replication — live state sharded, encrypted, and mirrored across your mesh, so a lost machine costs seconds, not work</p>
+    <p class="lfoot">every word kept · every change mirrored · a lost machine costs seconds, not work</p>
   </div>
 </section>
 
@@ -650,7 +650,7 @@
     <div class="lhead">
       <span class="lkick"><span class="lsym">Cv</span>Covalence · the network layer</span>
       <h2>Your devices, <span class="em">bonded</span>.</h2>
-      <p class="lsub">Covalence is the mesh that makes your Macs, your iPhone, and your cloud runners one machine. Every path end-to-end encrypted with the Noise protocol; every job free to run anywhere on the mesh.</p>
+      <p class="lsub">Covalence is the mesh that makes your Macs, your iPhone, and your cloud runners one machine. Every path end-to-end encrypted; every job free to run anywhere on the mesh.</p>
     </div>
 
     <div class="lgfx">
@@ -698,8 +698,8 @@
 
         <!-- labels -->
         <g font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.5" fill="#8b8590" text-anchor="middle">
-          <text x="380" y="70">tailnet · direct</text>
-          <text x="222" y="212">lan · bonjour</text>
+          <text x="380" y="70">far apart · private</text>
+          <text x="222" y="212">side by side · direct</text>
           <text x="545" y="212">relay · ciphertext only</text>
           <text x="150" y="180">your mac</text>
           <text x="610" y="170">covalence cloud</text>
@@ -712,7 +712,7 @@
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5a10 10 0 0 1 14 0"/><path d="M8.4 16a5 5 0 0 1 7.2 0"/><circle cx="12" cy="19.2" r="1"/></svg>
         <h3>The fastest private path</h3>
-        <p>Side by side, devices find each other over Bonjour and connect directly. Apart, they meet over your tailnet. When nothing else reaches, a zero-config relay carries ciphertext — and only ciphertext.</p>
+        <p>Side by side or continents apart, your devices find the fastest private route to each other on their own. When nothing else reaches, a zero-config relay carries ciphertext — and only ciphertext.</p>
       </div>
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="6" r="1.8"/><circle cx="19" cy="6" r="1.8"/><circle cx="5" cy="18" r="1.8"/><circle cx="19" cy="18" r="1.8"/><path d="M6.6 7.1 10.3 10.7M17.4 7.1 13.7 10.7M6.6 16.9 10.3 13.3M17.4 16.9 13.7 13.3"/></svg>
@@ -725,7 +725,7 @@
         <p>A headless Nucleic host is just another peer on your mesh — it keeps working while your Mac sleeps. Credentials arrive sealed, encrypted from your device to the runner, so the edge never sees a key.</p>
       </div>
     </div>
-    <p class="lfoot">noise-encrypted on every path · lan / tailnet / relay · sealed credentials · one source of truth on every screen</p>
+    <p class="lfoot">end-to-end encrypted on every path · sealed credentials · one source of truth on every screen</p>
   </div>
 </section>
 
@@ -734,8 +734,8 @@
   <div class="wrap">
     <div class="lhead">
       <span class="lkick"><span class="lsym">Ct</span>Control · the system layer</span>
-      <h2>The brain that decides <span class="em">where and how</span> agents run.</h2>
-      <p class="lsub">Hand a repo to Nucleic&nbsp;Control and the whole path hardens: the clone is Nucleic's to manage, agents run sealed inside real virtual machines, and git is watched as events — certainty, not guesswork. This is the ground where unattended work is allowed to run.</p>
+      <h2>Every agent gets a <span class="em">machine of its own</span>.</h2>
+      <p class="lsub">Control is Nucleic's virtualization engine. It summons a real computer for every job — a container for a quick command, a full Linux machine for real dev work, a whole Mac when only a Mac will do — each one sealed off from yours and gone when the work is done. And because Nucleic owns the ground, nothing happens on it unseen.</p>
     </div>
 
     <div class="lgfx">
@@ -790,11 +790,11 @@
         <!-- control-plane annotations -->
         <g font-family="JetBrains Mono, ui-monospace, monospace" font-size="10" fill="#7d7690" text-anchor="middle">
           <circle cx="380" cy="118" r="2.5" fill="#8f6ae4"/>
-          <text x="380" y="104">observed git</text>
+          <text x="380" y="104">nothing unseen</text>
           <circle cx="605" cy="249" r="2.5" fill="#8f6ae4"/>
-          <text x="605" y="267">merge queue</text>
+          <text x="605" y="267">gone when done</text>
           <circle cx="140" cy="243" r="2.5" fill="#8f6ae4"/>
-          <text x="140" y="261">vsock control plane</text>
+          <text x="140" y="261">sealed off from yours</text>
         </g>
       </svg>
     </div>
@@ -803,20 +803,20 @@
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg>
         <h3>The right machine, summoned</h3>
-        <p>A container for the quick stuff. A full Linux VM when the job needs a kernel or a desktop. A whole Mac of its own for building and clicking through apps. In-process, daemonless — gone when the work is done.</p>
+        <p>A container for the quick stuff. A full Linux machine when the job needs a kernel or a desktop. A whole Mac of its own for building and clicking through real apps. Each one ready in moments.</p>
       </div>
       <div class="lcard">
-        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="12" r="2.2"/><path d="M6 8.2v7.6M8 7l7.8 4M8 17l7.8-4"/></svg>
-        <h3>Git, observed with certainty</h3>
-        <p>Inside the sandbox, interceptors sit ahead of git and gh and report every mutating operation to the host as an event — over a private vsock line, with no open ports and no guessing from command text.</p>
+        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="3"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.5"/></svg>
+        <h3>Walled off from your Mac</h3>
+        <p>Agents are free to install, run, and break anything — on their machine, never yours. When the work is done, the whole computer vanishes without a trace.</p>
       </div>
       <div class="lcard">
-        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg>
-        <h3>Autoship &amp; Orchestra</h3>
-        <p>Finished work merges itself through a strict per-branch queue — conflict-aware, never mid-task. Orchestra grants standing consent to conduct a whole sub-fleet. Both run only on Control, because Control owns the ground.</p>
+        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>
+        <h3>Seen, not guessed</h3>
+        <p>On ground Nucleic owns, every command an agent runs and every git operation it makes is observed the moment it happens — merges and conflicts land as facts, not inferences. That certainty is what earns unattended work its clearance.</p>
       </div>
     </div>
-    <p class="lfoot">apple containerization · vsock control plane · merge queue · per-file locks</p>
+    <p class="lfoot">a machine for every job · sealed off from yours · nothing unseen · gone when the work is done</p>
   </div>
 </section>
 
@@ -829,8 +829,8 @@
     <div class="proof">
       <span class="pchip">3 layers · 1 codebase</span>
       <span class="pchip">100% Swift &amp; SwiftUI</span>
-      <span class="pchip">end-to-end encrypted · Noise</span>
-      <span class="pchip">0 daemons · 0 Electron</span>
+      <span class="pchip">end-to-end encrypted</span>
+      <span class="pchip">local-first · no cloud required</span>
     </div>
   </div>
 </section>
@@ -905,7 +905,7 @@
       <div class="ncard">
         <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
         <h3>Virtualization, the Apple way</h3>
-        <p>Sandboxes run on Apple's containerization framework — real virtual machines, in-process and daemonless. Nothing extra to install, nothing left running behind your back.</p>
+        <p>Agents run in real, lightweight virtual machines born from macOS itself — nothing extra to install, nothing left running behind your back.</p>
       </div>
       <div class="ncard">
         <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--rust)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.4"/></svg>
