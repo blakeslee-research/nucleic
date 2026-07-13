@@ -26,11 +26,19 @@ keychain — it's unrelated to distribution and isn't used by any of this.)
 (Optionally **Developer ID Installer** if you ever ship a `.pkg` instead of a DMG.)
 
 > `com.apple.security.virtualization` is unrestricted and needs no provisioning profile. In
-> contrast, Apple requires a provisioning profile to authorize `keychain-access-groups`. Register a
-> macOS App ID (a wildcard covering `xyz.blakeslee.nucleic.desktop.*` is convenient), enable Keychain
-> Sharing for `L7UDTQ6F5W.xyz.blakeslee.nucleic`, create a Developer ID provisioning profile, and save
-> it as `signing/nucleic.provisionprofile` (untracked) or set `NUCLEIC_PROVISIONING_PROFILE`. Packaging
-> validates the team, bundle-ID pattern, and group before signing, then embeds it at
+> contrast, Apple requires a provisioning profile to authorize `keychain-access-groups`. Register
+> one explicit macOS App ID for each desktop release bundle ID, then create the corresponding
+> Developer ID provisioning profiles. Keychain Sharing is represented by the checked-in entitlement;
+> it is not a service selected while registering the App IDs. Save the untracked profiles as:
+>
+> - `signing/Nucleic_Desktop_Canary__Provisioning.provisionprofile`
+> - `signing/Nucleic_Desktop_Beta__Provisioning.provisionprofile`
+> - `signing/Nucleic_Desktop_RC__Provisioning.provisionprofile`
+> - `signing/Nucleic_Desktop_Release__Provisioning.provisionprofile`
+>
+> Packaging automatically selects the profile matching the release channel. Set
+> `NUCLEIC_PROVISIONING_PROFILE` only to override that selection. Packaging validates the team,
+> exact bundle ID, and shared group before signing, then embeds the selected profile at
 > `Contents/embedded.provisionprofile`. This is required so Nucleic can read its own data-protection-
 > Keychain items silently across updates. `com.apple.vm.networking` remains deliberately absent.
 

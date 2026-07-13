@@ -28,9 +28,8 @@
 #   NUCLEIC_BUILD    build number / CFBundleVersion (default: ./VERSION, else git commit count)
 #   NUCLEIC_SIGN_ID  codesign identity (default: "-", ad-hoc). Set to a Developer ID
 #                    to sign for distribution (notarization/TestFlight is separate).
-#   NUCLEIC_PROVISIONING_PROFILE  Developer ID .provisionprofile authorizing every desktop
-#                    channel plus L7UDTQ6F5W.xyz.blakeslee.nucleic. Required with a real identity;
-#                    defaults to signing/nucleic.provisionprofile (untracked).
+#   NUCLEIC_PROVISIONING_PROFILE  Developer ID .provisionprofile for this channel. Required with
+#                    a real identity; overrides the channel-specific profile in signing/.
 #
 # An app icon is picked up automatically. Two formats, in priority order:
 #   • Resources/AppIcon.icon  — Icon Composer package (macOS 26 Liquid Glass). Carries the
@@ -62,7 +61,20 @@ cd "$ROOT"
 
 # Fail before the expensive Swift build when a distribution signature cannot be provisioned.
 if [ "$SIGN_ID" != "-" ]; then
-  PROFILE="${NUCLEIC_PROVISIONING_PROFILE:-$ROOT/signing/nucleic.provisionprofile}"
+  if [ -n "${NUCLEIC_PROVISIONING_PROFILE:-}" ]; then
+    PROFILE="$NUCLEIC_PROVISIONING_PROFILE"
+  else
+    case "$CHANNEL" in
+      canary) PROFILE="$ROOT/signing/Nucleic_Desktop_Canary__Provisioning.provisionprofile" ;;
+      beta)   PROFILE="$ROOT/signing/Nucleic_Desktop_Beta__Provisioning.provisionprofile" ;;
+      rc)     PROFILE="$ROOT/signing/Nucleic_Desktop_RC__Provisioning.provisionprofile" ;;
+      stable) PROFILE="$ROOT/signing/Nucleic_Desktop_Release__Provisioning.provisionprofile" ;;
+      dev)
+        echo "no default Developer ID provisioning profile for the dev channel; set NUCLEIC_PROVISIONING_PROFILE" >&2
+        exit 1
+        ;;
+    esac
+  fi
   "$ROOT/scripts/validate-macos-profile.sh" \
     "$PROFILE" "$BUNDLE_ID" "L7UDTQ6F5W.xyz.blakeslee.nucleic" "L7UDTQ6F5W"
 fi
