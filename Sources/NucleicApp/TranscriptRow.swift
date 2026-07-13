@@ -622,8 +622,8 @@ struct TranscriptRow: View, Equatable {
 
 /// The in-chat rendering for an authentication failure (a 401 from an expired/missing
 /// Claude Code login or a bad API key). Replaces the raw "claude exited… 401…" line with
-/// a friendly prompt and a one-click "Log in" button that opens the built-in terminal and
-/// runs `claude /login`, so the user never has to leave Nucleic for a separate terminal.
+/// a friendly prompt and a one-click "Log in" button that asks Nucleic's credential broker to
+/// launch the official Claude browser flow, with no terminal or manual CLI command.
 /// The underlying error text stays reachable under "Details" for anyone debugging.
 private struct AuthErrorRow: View {
     @Environment(\.appPalette) private var palette

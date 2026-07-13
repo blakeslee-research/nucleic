@@ -729,6 +729,8 @@ public final class AppStore: ConflictArbiter {
     /// Shared sandbox orchestrator (nil in tests / non-sandbox builds). Same instance the
     /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
     private let containerManager: ContainerManager?
+    /// Serialized owner of Claude subscription refresh and browser login.
+    private let claudeCredentialBroker: ClaudeCredentialBroker?
     /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
     /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
     let macVMManager: MacVMManager?
@@ -1266,6 +1268,8 @@ public final class AppStore: ConflictArbiter {
     /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
     /// it as the cause of a slow first response). Refreshed by `refreshContainerDownload()`.
     public private(set) var containerDownload: ContainerDownloadProgress?
+    /// True while the official Claude CLI is driving a browser sign-in for Nucleic.
+    public private(set) var claudeLoginInProgress = false
 
     /// Sessions whose current landed work has already been recorded as an agent-performed ship
     /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
@@ -1288,6 +1292,7 @@ public final class AppStore: ConflictArbiter {
         worktrees: any WorktreeManaging,
         transcriptsDir: URL,
         containerManager: ContainerManager? = nil,
+        claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
@@ -1297,11 +1302,36 @@ public final class AppStore: ConflictArbiter {
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
+        self.claudeCredentialBroker = claudeCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.now = now
         self.nvrsionGovernor = NvrsionReleaseGovernor(now: now)
         self.backendFactory = backendFactory
+    }
+
+    // MARK: - Claude authentication
+
+    /// Drive the official Claude browser login as a background child process. The CLI owns OAuth;
+    /// Nucleic owns progress, error presentation, and importing the resulting credential.
+    public func loginClaude() async {
+        guard !claudeLoginInProgress else { return }
+        guard let claudeCredentialBroker else {
+            lastError = "Claude sign-in is unavailable in this build."
+            return
+        }
+        claudeLoginInProgress = true
+        defer { claudeLoginInProgress = false }
+
+        await noteToOpenSession("Opening Claude sign-in in your browser…", icon: "key.fill")
+        switch await claudeCredentialBroker.loginInteractively() {
+        case .connected:
+            await noteToOpenSession(
+                "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
+        case .failed(let message):
+            lastError = message
+            await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
+        }
     }
 
     // MARK: - Projects
@@ -1592,6 +1622,7 @@ public final class AppStore: ConflictArbiter {
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
+            claudeCredentialBroker: claudeCredentialBroker,
             initialHistory: events, now: now)
     }
 
@@ -5387,7 +5418,8 @@ public final class AppStore: ConflictArbiter {
             orchestraSuperviseHandler: superviseHandler,
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
             orchestraAskSupervisorHandler: askSupervisorHandler,
-            meshMessagingHandlers: meshMessagingHandlers(for: sessionID), now: now)
+            meshMessagingHandlers: meshMessagingHandlers(for: sessionID),
+            claudeCredentialBroker: claudeCredentialBroker, now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try? await database.saveSession(session)

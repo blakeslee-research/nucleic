@@ -38,8 +38,8 @@ struct TerminalPanel: View {
 private struct TerminalRepresentable: NSViewRepresentable {
     let workingDirectory: String
     let colorScheme: ColorScheme
-    /// A command to type into the shell (e.g. `claude /login` from the in-chat login
-    /// button), or nil. Sent once per distinct request — see `Coordinator`.
+    /// A command to type into the shell, or nil. Sent once per distinct request — see
+    /// `Coordinator`.
     var pending: TerminalCommandBus.Pending? = nil
     var onConsume: (UUID) -> Void = { _ in }
 
@@ -66,9 +66,7 @@ private struct TerminalRepresentable: NSViewRepresentable {
         // Re-theme on appearance changes; never restart the process.
         applyColors(to: view)
 
-        // Type a freshly-requested command into the live shell, once. The in-chat "Log
-        // in" button uses this to drop the user straight into `claude /login` here
-        // rather than in a separate terminal they'd open by hand.
+        // Type a freshly-requested command into the live shell once.
         guard let pending, pending.id != context.coordinator.lastHandled else { return }
         context.coordinator.lastHandled = pending.id
         let command = pending.command

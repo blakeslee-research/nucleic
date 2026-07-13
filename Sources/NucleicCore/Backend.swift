@@ -156,6 +156,18 @@ public struct ContainerSpec: Sendable, Equatable {
         self.controlSocketHostPath = controlSocketHostPath
     }
 
+    /// A copy with additional environment values. Used by the credential broker after the base
+    /// spec has already established mounts and the per-session home.
+    public func mergingEnvironment(_ additional: [String: String]) -> ContainerSpec {
+        ContainerSpec(
+            name: name, image: image, mounts: mounts, workdir: workdir,
+            env: env.merging(additional) { _, new in new },
+            idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
+            claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
+            controlSocketHostPath: controlSocketHostPath)
+    }
+
     /// A copy of this spec under a different container `name`. `ContainerManager` runs shared control
     /// containers under a randomized **physical** name (so an agent can't recognize or target a
     /// sibling sandbox) while keeping the stable logical name as its public key — this renames the

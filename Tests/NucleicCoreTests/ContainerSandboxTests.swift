@@ -59,6 +59,13 @@ struct ContainerSandboxTests {
         // The randomized physical-name rename must carry the host socket path through unchanged.
         #expect(wired.renamed("nucleic-7f3a9c21").controlSocketHostPath == "/tmp/nuc-control.sock")
         #expect(ContainerSpec.controlSocketGuestPath == "/run/nucleic/control.sock")
+
+        let authenticated = wired.mergingEnvironment([
+            "CLAUDE_CODE_OAUTH_TOKEN": "access",
+        ])
+        #expect(authenticated.env["CLAUDE_CODE_OAUTH_TOKEN"] == "access")
+        #expect(authenticated.controlSocketHostPath == wired.controlSocketHostPath)
+        #expect(authenticated.runAsUID == wired.runAsUID)
     }
 
     // MARK: - stable naming

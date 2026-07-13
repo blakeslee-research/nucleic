@@ -1,9 +1,7 @@
 import SwiftUI
 
-/// A one-shot channel for running a command in the session's in-app terminal. The
-/// in-chat "Log in" button on an authentication error writes `claude /login` here;
-/// `TerminalPanel` observes it and types the command into the live shell once it's
-/// ready — so the user can re-authenticate without opening a separate terminal.
+/// A one-shot channel for running a command in the session's in-app terminal.
+/// `TerminalPanel` observes it and types the command into the live shell once it is ready.
 ///
 /// App-wide (one visible terminal per open chat). Each request carries a fresh `id`
 /// so the terminal types it exactly once and a plain redraw never replays the last

@@ -12,9 +12,10 @@ import Security
 /// readable, then stores an independent copy through `KeychainOwnedAccess`. It never asks for access
 /// and never mutates Claude's item.
 ///
-/// The sandbox receives a 0600 `.credentials.json`. If Claude refreshes and rotates that login,
-/// newest-wins reconciliation writes the newer value back to Nucleic's store. A user can also log in
-/// inside a fresh sandbox; a valid container login is adopted when Nucleic has no current value.
+/// The broker temporarily stages a 0600 `.credentials.json` for the official CLI's refresh command,
+/// adopts the rotated result with newest-wins reconciliation, then removes the file before starting
+/// a user session. Legacy sandbox credentials remain adoptable for crash recovery and migration from
+/// older builds.
 public enum ClaudeLoginKeychain {
     #if canImport(Security)
     private static let ownedService = "xyz.blakeslee.nucleic.credentials"
@@ -89,6 +90,14 @@ public enum ClaudeLoginKeychain {
         return nil
     }
 
+    /// The current OAuth access token, used to keep refresh-token ownership inside the broker.
+    static func accessToken(_ json: String) -> String? {
+        guard let token = oauthObject(json)?["accessToken"] as? String, !token.isEmpty else {
+            return nil
+        }
+        return token
+    }
+
     /// Whether `json` is a usable OAuth login: a `claudeAiOauth` object carrying a non-empty
     /// `accessToken` and `refreshToken`. Guards write-back from ever pushing a truncated or
     /// half-written credential file back into Nucleic's store.
@@ -106,6 +115,28 @@ public enum ClaudeLoginKeychain {
             let oauth = obj["claudeAiOauth"] as? [String: Any]
         else { return nil }
         return oauth
+    }
+
+    // MARK: - Session-home export
+
+    /// Reconcile a session's file with the canonical credential, then export the freshest login.
+    /// This is shared by ordinary turn setup and the CLI broker so a refresh performed for one
+    /// session is propagated before any concurrently-starting session can use an older token.
+    static func reconcileAndExport(into claudeHome: String) {
+        let path = (claudeHome as NSString).appendingPathComponent(".credentials.json")
+        writeBackIfNewer(fromContainerFile: path)
+        guard let json = read(), !json.isEmpty else { return }
+        let existing = try? String(contentsOfFile: path, encoding: .utf8)
+        guard shouldExport(keychain: json, toExistingFile: existing) else { return }
+        guard (try? json.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+    }
+
+    /// Remove the full OAuth credential after a broker operation. Session processes authenticate
+    /// with `CLAUDE_CODE_OAUTH_TOKEN` and never receive the rotating refresh-token lineage.
+    static func removeExportedCredential(from claudeHome: String) {
+        let path = (claudeHome as NSString).appendingPathComponent(".credentials.json")
+        try? FileManager.default.removeItem(atPath: path)
     }
 
     // MARK: - Keychain I/O
@@ -182,6 +213,25 @@ public enum ClaudeLoginKeychain {
         }
     }
     #endif
+
+    /// Adopt the external credential after an explicit, successful CLI login. Unlike background
+    /// reconciliation, the user's account switch is authoritative even when expiry does not increase.
+    static func adoptExternalLoginAfterExplicitLogin() -> String? {
+        guard !disabled else { return nil }
+        #if canImport(Security)
+        let identity: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: legacyService,
+        ]
+        guard let data = KeychainOwnedAccess.copyLegacyDataWithoutUI(identity),
+              let json = String(data: data, encoding: .utf8), isValidLogin(json),
+              write(json)
+        else { return nil }
+        return json
+        #else
+        return read()
+        #endif
+    }
 
     /// Select the freshest usable login between Nucleic's private copy and Claude Code's own
     /// Keychain value. The external value wins only when it is demonstrably newer, which makes a

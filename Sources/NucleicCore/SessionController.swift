@@ -47,12 +47,18 @@ public actor SessionController {
     /// `nucleic_subscribe_topic` on every run when supplied (the app supplies it only while the
     /// Settings toggle is on).
     private let meshMessagingHandlers: MeshMessagingHandlers?
+    /// App-wide serialized Claude OAuth broker. Nil in tests and host-only configurations.
+    private let claudeCredentialBroker: ClaudeCredentialBroker?
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
     private var history: [AgentEvent] = []
     private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
     private var runTask: Task<Void, Never>?
+    /// True while this actor is awaiting the shared credential broker before spawning a turn.
+    /// Actor reentrancy means a second message can arrive during that await; it joins the ordinary
+    /// pending queue instead of starting a second process with stale credentials.
+    private var preparingTurn = false
     private var userTurnCount = 0
     /// Conversational follow-ups that arrived while the previous turn's run was still
     /// closing (its terminal event already flipped us to `awaitingInput`, but the backend
@@ -78,6 +84,7 @@ public actor SessionController {
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessagingHandlers: MeshMessagingHandlers? = nil,
+        claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         initialHistory: [AgentEvent] = [],
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -95,6 +102,7 @@ public actor SessionController {
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessagingHandlers = meshMessagingHandlers
+        self.claudeCredentialBroker = claudeCredentialBroker
         self.history = initialHistory  // replayed transcript for a resumed session
         self.now = now
     }
@@ -826,24 +834,41 @@ public actor SessionController {
             controlSocketHostPath: controlSocketHostPath)
     }
 
+    /// Build the turn's container spec, then let the shared Claude broker refresh and re-export
+    /// subscription OAuth before the backend starts. Host runs and non-Claude backends are unchanged.
+    private func preparedContainerSpec() async -> ContainerSpec? {
+        let spec = containerSpec()
+        guard session.backend == .claudeCode, let spec, let claudeCredentialBroker else {
+            return spec
+        }
+        let preparation = await claudeCredentialBroker.prepare(container: spec)
+        switch preparation {
+        case .ready(let token):
+            // Keep the rotating refresh token broker-only. Session CLIs receive the current access
+            // token explicitly, so they cannot independently fork the refresh lineage.
+            guard let token else { return spec }
+            return spec.mergingEnvironment(["CLAUDE_CODE_OAUTH_TOKEN": token])
+        case .refreshed(let token):
+            return spec.mergingEnvironment(["CLAUDE_CODE_OAUTH_TOKEN": token])
+        case .loginRequired, .unavailable:
+            // Let Claude emit its normal authentication diagnostic; the transcript turns it into
+            // Nucleic's native Log in row.
+            return spec
+        }
+    }
+
     /// The per-session writable claude-home (sibling of the transcript), canonicalized to the same
-    /// path the container mounts it at. The single definition both ``containerSpec()`` (which seeds
-    /// and exports credentials into it) and the post-turn login write-back use, so they can never
-    /// disagree on where this session's `.credentials.json` lives.
+    /// path the container mounts it at. Broker preparation uses this location as short-lived staging
+    /// for the full OAuth credential and removes it before the user-controlled process starts.
     private func claudeHomePath() -> String {
         let sessionDir = (session.transcriptPath as NSString).deletingLastPathComponent
         return GitWorktreeManager.canonical(
             (sessionDir as NSString).appendingPathComponent("claude-home"))
     }
 
-    /// After a containerized Claude turn, propagate the sandbox's login back into the Keychain when
-    /// it's newer than what the Keychain holds. The containerized `claude` refreshes its OAuth token
-    /// when the short-lived access token expires (~daily), rotating the shared refresh token; without
-    /// this the rotated token stayed trapped in the container file and the Keychain kept an
-    /// invalidated one, stranding the sandbox at the next expiry ("Not logged in") even though the
-    /// host — sharing the one Keychain item — stayed logged in. Gated to sandboxed Claude sessions
-    /// (host runs use the Keychain directly, so there's nothing to reconcile); a no-op off OAuth. See
-    /// ``ClaudeLoginKeychain``.
+    /// Legacy crash-recovery fallback for homes created before the broker owned refresh. New brokered
+    /// turns remove `.credentials.json` before launch, so this is normally a no-op; preserving it lets
+    /// Nucleic adopt a newer credential left by an older app build.
     private func syncClaudeLoginBack() {
         guard session.backend == .claudeCode, isSandboxed else { return }
         let path = (claudeHomePath() as NSString).appendingPathComponent(".credentials.json")
@@ -959,25 +984,9 @@ public actor SessionController {
         return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Export Nucleic's owned Claude login into `<claudeHome>/.credentials.json`
-    /// (0600) so the containerized `claude` authenticates as the user. Best-effort and
-    /// host-side only — the secret is written into the bind-mounted per-session claude-home,
-    /// never passed on a command line or to another host process.
+    /// Reconcile and export the canonical Claude login into this session's writable home.
     private static func exportLoginCredentials(into claudeHome: String) {
-        let path = (claudeHome as NSString).appendingPathComponent(".credentials.json")
-        // Reconcile first: if a prior turn's containerized `claude` refreshed this file to a newer
-        // login than Nucleic's store holds (e.g. the app was killed before the post-turn write-back
-        // ran), push it back so the export below re-hydrates from the freshest lineage instead of
-        // clobbering it with a stale snapshot. No-op when the file is absent/older (LOGIN SYNC).
-        ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: path)
-        guard let json = readKeychainCredentials(), !json.isEmpty else { return }
-        // Non-destructive: never clobber a container login that's fresher than Nucleic's copy. The
-        // sandboxed `claude` refreshes and rotates its OAuth token in place; the post-turn write-back
-        // normally adopts it, but a crash can leave the container file as the freshest lineage.
-        let existing = try? String(contentsOfFile: path, encoding: .utf8)
-        guard ClaudeLoginKeychain.shouldExport(keychain: json, toExistingFile: existing) else { return }
-        guard (try? json.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { return }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        ClaudeLoginKeychain.reconcileAndExport(into: claudeHome)
     }
 
     /// Nucleic's owned Claude credential. The store may silently adopt a legacy Claude item when
@@ -987,12 +996,16 @@ public actor SessionController {
     }
 
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.
-    public func start(prompt: AgentInput) {
-        guard runTask == nil else { return }
+    public func start(prompt: AgentInput) async {
+        guard runTask == nil, !preparingTurn else { return }
+        preparingTurn = true
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
         if prompt.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
+        let container = await preparedContainerSpec()
+        preparingTurn = false
+        guard runTask == nil, !session.status.isTerminal else { return }
         let run = RunSpec(
             sessionID: session.id,
             worktree: worktreePath,
@@ -1001,7 +1014,7 @@ public actor SessionController {
             effort: resolvedEffort,
             autoApprove: session.auto,
             approvalPolicy: .interactive,
-            container: containerSpec(),
+            container: container,
             allowHostExec: allowsHostExec,
             allowMacVMExec: allowsMacVMExec,
             allowMacVMComputer: allowsMacVMComputer,
@@ -1020,16 +1033,21 @@ public actor SessionController {
     }
 
     /// Reattach to the backend's native session and continue from `lastSeq + 1`.
-    public func resume() {
-        guard runTask == nil, let backendSessionID = session.backendSessionID else { return }
+    public func resume() async {
+        guard runTask == nil, !preparingTurn,
+              let backendSessionID = session.backendSessionID else { return }
+        preparingTurn = true
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
+        let container = await preparedContainerSpec()
+        preparingTurn = false
+        guard runTask == nil, !session.status.isTerminal else { return }
         let spec = ResumeSpec(
             sessionID: session.id,
             backendSessionID: backendSessionID,
             worktree: worktreePath,
-            container: containerSpec(),
+            container: container,
             allowHostExec: allowsHostExec,
             allowMacVMExec: allowsMacVMExec,
             allowMacVMComputer: allowsMacVMComputer,
@@ -1091,7 +1109,7 @@ public actor SessionController {
             // one turn). The queued text is deliberately NOT injected into the transcript yet —
             // it's held in `pendingQueue` and injected only when it actually sends, so a queued
             // message never interleaves with the in-flight turn's streaming output.
-            if runTask != nil {
+            if runTask != nil || preparingTurn {
                 let item = display ?? QueuedMessage(text: input.plainText ?? "")
                 pendingQueue.append((input: input, display: item))
                 refreshQueuedState()
@@ -1102,7 +1120,7 @@ public actor SessionController {
             if let text = input.plainText, !text.isEmpty {
                 await ingest(synthetic(.userText(makeUserChunk(text))))
             }
-            startConversationalTurn(input)
+            await startConversationalTurn(input)
             return
         }
 
@@ -1161,7 +1179,7 @@ public actor SessionController {
     /// finished run), settle back to `awaitingInput`. A genuinely in-flight turn is left alone.
     private func settleAfterQueueChange() {
         refreshQueuedState()
-        if pendingQueue.isEmpty, runTask == nil, !session.status.isTerminal {
+        if pendingQueue.isEmpty, runTask == nil, !preparingTurn, !session.status.isTerminal {
             session.status = .awaitingInput
         }
         session.updatedAt = now()
@@ -1171,10 +1189,13 @@ public actor SessionController {
     /// if one exists (so context is retained), else start a fresh run. The user's text is
     /// already in the transcript (injected by the caller), so the stream is consumed with
     /// no re-injection.
-    private func startConversationalTurn(_ input: AgentInput) {
+    private func startConversationalTurn(_ input: AgentInput) async {
+        preparingTurn = true
         session.status = .running
         session.updatedAt = now()
-        let container = containerSpec()
+        let container = await preparedContainerSpec()
+        preparingTurn = false
+        guard runTask == nil, !session.status.isTerminal else { return }
         if let backendSessionID = session.backendSessionID {
             let spec = ResumeSpec(
                 sessionID: session.id, backendSessionID: backendSessionID,
@@ -1841,9 +1862,8 @@ public actor SessionController {
         // dead Allow/Deny card on screen. Runs before any conversational follow-up turn
         // starts, so a stale approval can't bleed into the next turn.
         await resolveOrphanedApprovals(reason: "The run ended before this request was answered.")
-        // The turn just ended; the containerized agent may have refreshed (and rotated) its OAuth
-        // login while it ran. Write the newer credential back to the host source of truth now — the
-        // single choke point every run passes through, on every return path below (LOGIN SYNC).
+        // Preserve legacy credential write-back for homes created by older builds. Brokered Claude
+        // turns have no refresh token and make the Claude half a no-op; Codex still rotates in-run.
         syncClaudeLoginBack()
         syncCodexLoginBack()
         if conversational {
@@ -1862,7 +1882,7 @@ public actor SessionController {
                 if let text = combined.plainText, !text.isEmpty {
                     await ingest(synthetic(.userText(makeUserChunk(text))))
                 }
-                startConversationalTurn(combined)
+                await startConversationalTurn(combined)
                 return
             }
             pendingQueue.removeAll()

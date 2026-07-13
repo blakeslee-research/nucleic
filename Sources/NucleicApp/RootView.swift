@@ -40,8 +40,8 @@ struct RootView: View {
     /// Shared "open file" selection, written by Files panels and read by Editor
     /// panels so clicking a file opens it in the editor.
     @State private var fileSelection = FileSelectionStore()
-    /// Channel for typing a command into the open chat's terminal — the in-chat "Log in"
-    /// button uses it to run `claude /login` in the built-in terminal.
+    /// Channel for programmatically typing a one-shot command into the open chat's terminal.
+    /// Claude authentication now uses the native credential broker instead.
     @State private var terminalCommands = TerminalCommandBus()
     /// Shared editing buffer for the Editor pane, so its header controls and body
     /// drive the same state.

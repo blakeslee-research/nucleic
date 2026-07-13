@@ -65,14 +65,17 @@ struct NucleicApp: App {
             // macOS-guest VM orchestrator (Apple `Virtualization`): one shared instance backs both the
             // `mac_vm_exec` tool (per-session isolated Macs for Xcode/simulator work) and the Virtual
             // Machines settings panel. Dormant unless the macOS-VM service is enabled (docs/MACOS_VM.md).
+            let claudeCredentialBroker = ClaudeCredentialBroker(
+                containerManager: containerManager)
             let macVMManager = MacVMManager()
             // Shared conflict coordinator: every backend consults it from the `check_conflict`
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
             let conflictCoordinator = ConflictCoordinator()
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-                containerManager: containerManager, macVMManager: macVMManager,
-                conflictCoordinator: conflictCoordinator
+                containerManager: containerManager,
+                claudeCredentialBroker: claudeCredentialBroker,
+                macVMManager: macVMManager, conflictCoordinator: conflictCoordinator
             ) { session in
                 switch session.backend {
                 case .codex:

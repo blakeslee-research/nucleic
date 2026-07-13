@@ -31,6 +31,7 @@ struct ClaudeLoginKeychainTests {
         let json = Self.login(expiresAt: 1_700_000_000_000)
         #expect(ClaudeLoginKeychain.expiresAt(json) == 1_700_000_000_000)
         #expect(ClaudeLoginKeychain.isValidLogin(json))
+        #expect(ClaudeLoginKeychain.accessToken(json) == "acc")
     }
 
     @Test func expiresAtToleratesNumericString() {
@@ -47,6 +48,20 @@ struct ClaudeLoginKeychainTests {
         #expect(!ClaudeLoginKeychain.isValidLogin(#"{"other":{}}"#))
         #expect(!ClaudeLoginKeychain.isValidLogin("not json"))
         #expect(ClaudeLoginKeychain.expiresAt("not json") == nil)
+    }
+
+    @Test func removesFullCredentialAfterBrokerStaging() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-claude-broker-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let credential = directory.appendingPathComponent(".credentials.json")
+        try Self.login(expiresAt: 2_000).write(
+            to: credential, atomically: true, encoding: .utf8)
+
+        ClaudeLoginKeychain.removeExportedCredential(from: directory.path)
+        #expect(!FileManager.default.fileExists(atPath: credential.path))
     }
 
     // MARK: - Newest-wins decision
