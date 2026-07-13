@@ -23,6 +23,10 @@ struct SidebarControlPanel: View {
     /// Cap for the card list — eight session cards, matching the Recents section. The pane
     /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
     let bodyHeight: CGFloat
+    /// The sidebar omnisearch query. When non-empty, the pane is filtered in place to the
+    /// entries (VMs, autoship, locks, activity, commands) tied to matching chats; the
+    /// session-less container section is hidden. Empty = show everything.
+    var query: String = ""
     @Environment(AppStore.self) private var store
     @Environment(PanelLayoutStore.self) private var panels
     @Environment(\.appPalette) private var palette
@@ -104,20 +108,59 @@ struct SidebarControlPanel: View {
     @ViewBuilder
     private var content: some View {
         if let snapshot {
+            let q = SearchQuery(query)
+            let searching = !q.isEmpty
+            // Filter each session-bearing section to the search when active; the container
+            // section has no session, so it's hidden entirely under a query.
+            let vms = searching ? snapshot.vms.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.title) } : snapshot.vms
+            let autoship = searching ? snapshot.autoship.filter { matchesQuery(q, sessionID: $0.id, title: $0.title) } : snapshot.autoship
+            let activity = searching ? snapshot.activity.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.sessionTitle) } : snapshot.activity
+            let commands = searching ? snapshot.commands.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.sessionTitle) } : snapshot.commands
+            let locks = searching ? filteredLocks(snapshot.locks, q) : snapshot.locks
+            let nothingMatches = searching && vms.isEmpty && locks.isEmpty
+                && autoship.isEmpty && activity.isEmpty && commands.isEmpty
             VStack(alignment: .leading, spacing: 16) {
-                containerSection(snapshot.container)
-                if !snapshot.vms.isEmpty { vmSection(snapshot.vms) }
-                locksSection(snapshot.locks)
-                if !snapshot.autoship.isEmpty { autoshipSection(snapshot.autoship) }
-                if !snapshot.activity.isEmpty { activitySection(snapshot.activity) }
-                if !snapshot.commands.isEmpty { commandsSection(snapshot.commands) }
-                if isQuiet(snapshot) { quietNote }
+                if !searching { containerSection(snapshot.container) }
+                if !vms.isEmpty { vmSection(vms) }
+                // Locks stay always-shown when not searching (as before); under a search only
+                // when some file's holder/waiter matches.
+                if !searching || !locks.isEmpty { locksSection(locks) }
+                if !autoship.isEmpty { autoshipSection(autoship) }
+                if !activity.isEmpty { activitySection(activity) }
+                if !commands.isEmpty { commandsSection(commands) }
+                if nothingMatches {
+                    Text("No Control activity matches your search.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true).padding(.top, 2)
+                } else if !searching && isQuiet(snapshot) {
+                    quietNote
+                }
             }
             // No top inset — the header provides the standard gap below the divider.
             .padding(.bottom, 12).padding(.horizontal, 8)
         } else {
             SidebarPanePlaceholder { ProgressView() }
         }
+    }
+
+    /// Whether a Control entry belongs to a chat matching the omnisearch query — by its
+    /// session (title + keywords + project, via the store's index) or, as a fallback, the
+    /// display title the entry carries. Empty query matches everything.
+    private func matchesQuery(_ q: SearchQuery, sessionID: SessionID?, title: String) -> Bool {
+        if q.isEmpty { return true }
+        if let sessionID, store.sessionMatches(sessionID, q) { return true }
+        return q.matches(title)
+    }
+
+    /// A lock snapshot narrowed to the search: files whose holder or waiter matches, and the
+    /// separately-listed waiting sessions that match.
+    private func filteredLocks(_ locks: LockQueueSnapshot, _ q: SearchQuery) -> LockQueueSnapshot {
+        let files = locks.files.filter { file in
+            file.holders.contains { matchesQuery(q, sessionID: $0.sessionID, title: $0.title) }
+                || file.waiters.contains { matchesQuery(q, sessionID: $0.sessionID, title: $0.title) }
+        }
+        let waiters = locks.waiters.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.title) }
+        return LockQueueSnapshot(files: files, waiters: waiters)
     }
 
     /// True when nothing is happening beyond the container itself — no locks, ships, or activity.

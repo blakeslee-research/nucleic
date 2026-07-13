@@ -162,6 +162,13 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var autoShipConflict: Bool
     /// Cached model-generated summary so it isn't regenerated on every open.
     public var summary: String?
+    /// Cached search keywords for the session index — the chat's title distilled into a
+    /// handful of concrete terms (files, components, features, error text) by the
+    /// intelligence provider, so a sidebar search matches on more than the literal title.
+    /// Comma-joined and persisted so it survives relaunch (the AFM queue only re-extracts
+    /// when it's missing or the chat's work changes). `nil` = not yet extracted, `""` =
+    /// extracted but nothing distinct — the same nil/empty convention `summary` uses.
+    public var keywords: String?
     /// How the last turn ended (asking vs. done), refining `.awaitingInput` for the
     /// sidebar. `nil` until the Intelligence provider classifies the turn; cleared
     /// when a new turn starts. See `TurnDisposition`.
@@ -226,6 +233,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         autoShipFailed: Bool = false,
         autoShipConflict: Bool = false,
         summary: String? = nil,
+        keywords: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
         queuedMessage: String? = nil,
         queuedMessages: [QueuedMessage] = [],
@@ -271,6 +279,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.autoShipFailed = autoShipFailed
         self.autoShipConflict = autoShipConflict
         self.summary = summary
+        self.keywords = keywords
         self.lastTurnDisposition = lastTurnDisposition
         self.queuedMessage = queuedMessage
         self.queuedMessages = queuedMessages

@@ -21,6 +21,10 @@ struct RootView: View {
     /// Which of the three things the sidebar's top region shows — recent chats (default),
     /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
     @State private var sidebarMode: SidebarMode = .recents
+    /// The sidebar omnisearch text. When non-empty it filters, in place, the per-project
+    /// session rows, the Recents rows, and the active Queue/Control pane's entries (all by
+    /// their associated session), and surfaces a "To-dos" results group. Empty = no filtering.
+    @State private var searchText = ""
     /// Measured height of one recent-session row, sampled from a hidden row (see
     /// `cardHeightSampler`). The swappable top region (recents / queue panels) is capped at
     /// eight of these so it never crowds out the project tree below. Seeded with a sensible
@@ -98,6 +102,11 @@ struct RootView: View {
                 // found an update (invisible otherwise). Stays put while the list scrolls so it
                 // can't be missed; click to update and relaunch. See `UpdateSidebarBanner`.
                 UpdateSidebarBanner()
+                // The omnisearch bar is pinned above the mode selector (rather than scrolling
+                // with the list) so it's always reachable — typing here filters the session
+                // rows, the Recents/Queue/Control section, and surfaces matching to-dos.
+                SearchField(text: $searchText, placeholder: "Search chats & to-dos")
+                    .padding(.horizontal, 13).padding(.top, 8).padding(.bottom, 2)
                 // The mode switcher leads the sidebar list (recents / AI / Control) as its
                 // first row, so it scrolls away with the content rather than staying pinned
                 // above it. It used to sit here in the VStack, outside the List's scroll.
@@ -359,6 +368,7 @@ struct RootView: View {
     /// layout, and the two queue panels render `embedded` so they scroll with the list.
     @ViewBuilder
     private var topModeSection: some View {
+        let query = SearchQuery(searchText)
         switch sidebarMode {
         case .recents:
             // Lead with a status header, the way the AI and Control panels open with
@@ -366,8 +376,12 @@ struct RootView: View {
             // it's a glanceable rollup of the recent chats — how many there are, how many
             // are working, how many are waiting on you — so the space above the list
             // carries information instead of sitting blank.
-            let recents = store.recentSummaries()
-            recentsHeader(recents)
+            let allRecents = store.recentSummaries()
+            // Filter the Recents rows to search matches (title/keywords/project); the header
+            // rollup still reflects the full recent set.
+            let recents = query.isEmpty ? allRecents
+                : allRecents.filter { store.sessionMatches($0, query) }
+            recentsHeader(allRecents)
                 // The queue panes carry the divider's lower gap inside their single row; the
                 // Recents header is its own list row, so its divider reads tighter against the
                 // first session below. Add the matching gap explicitly.
@@ -389,13 +403,13 @@ struct RootView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         case .intelligence:
-            SidebarIntelligencePanel(bodyHeight: sectionMaxHeight)
+            SidebarIntelligencePanel(bodyHeight: sectionMaxHeight, query: searchText)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .transition(.move(edge: .top).combined(with: .opacity))
         case .control:
-            SidebarControlPanel(bodyHeight: sectionMaxHeight)
+            SidebarControlPanel(bodyHeight: sectionMaxHeight, query: searchText)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -450,6 +464,10 @@ struct RootView: View {
             // keyed origin-qualified (`rowID` / `sidebarRowID`): a moved session's local
             // tombstone and its live twin mirrored back from its new owner share a raw ID,
             // and duplicate `ForEach` IDs make SwiftUI bleed one row's content into the other.
+            // A live omnisearch query filters the whole tree: each project shows only its
+            // matching chats, and a project with no match at all drops out entirely.
+            let query = SearchQuery(searchText)
+            let searching = !query.isEmpty
             ForEach(store.sidebarProjects, id: \.rowID) { project in
                 // While the project's repo is relocating, lock the whole block: its
                 // sessions gray out and stop responding to taps/swipes.
@@ -458,46 +476,72 @@ struct RootView: View {
                 // projects) rather than inheriting the globally-active project's palette, so a
                 // non-control project's icons stay teal even while a Control project is open.
                 let pal = palette(for: project)
-                projectHeader(project)
-                    .environment(\.appPalette, pal)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                let sessions = store.summaries(for: project)
-                if sessions.isEmpty {
-                    Text("No chats yet").font(.caption).foregroundStyle(.secondary)
-                }
-                // Collapsed projects show only their top few chats; the footer below toggles it.
-                let isCollapsed = collapsedProjects.contains(project.id)
-                let visibleSessions = isCollapsed ? Array(sessions.prefix(collapsedSessionLimit))
-                                                  : sessions
-                ForEach(visibleSessions, id: \.sidebarRowID) { summary in
-                    sessionRow(summary)
+                let allSessions = store.summaries(for: project)
+                let allArchived = store.archivedSummaries(for: project)
+                // Under a search, filter both live and archived chats to matches; the project
+                // header only renders when at least one of either matches.
+                let sessions = searching ? allSessions.filter { store.sessionMatches($0, query) } : allSessions
+                let archived = searching ? allArchived.filter { store.sessionMatches($0, query) } : allArchived
+                if !searching || !sessions.isEmpty || !archived.isEmpty {
+                    projectHeader(project)
                         .environment(\.appPalette, pal)
-                        .opacity(isMoving ? 0.45 : 1)
-                        .disabled(isMoving)
-                }
-                // Only worth offering the collapse once there's something hidden by it.
-                if sessions.count > collapsedSessionLimit {
-                    collapseToggle(for: project, total: sessions.count, collapsed: isCollapsed)
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
-                }
-                let archived = store.archivedSummaries(for: project)
-                if !archived.isEmpty {
-                    archivedHeader(for: project, count: archived.count)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    if expandedArchive.contains(project.id) {
-                        ForEach(archived, id: \.sidebarRowID) { summary in
-                            sessionRow(summary)
-                                .environment(\.appPalette, pal)
-                                .opacity(isMoving ? 0.45 : 0.7)
-                                .disabled(isMoving)
-                                .transition(.move(edge: .top).combined(with: .opacity))
+                    if sessions.isEmpty && !searching {
+                        Text("No chats yet").font(.caption).foregroundStyle(.secondary)
+                    }
+                    // Collapsed projects show only their top few chats; the footer below toggles
+                    // it. A search overrides the collapse so every match is visible.
+                    let isCollapsed = !searching && collapsedProjects.contains(project.id)
+                    let visibleSessions = isCollapsed ? Array(sessions.prefix(collapsedSessionLimit))
+                                                      : sessions
+                    ForEach(visibleSessions, id: \.sidebarRowID) { summary in
+                        sessionRow(summary)
+                            .environment(\.appPalette, pal)
+                            .opacity(isMoving ? 0.45 : 1)
+                            .disabled(isMoving)
+                    }
+                    // Only worth offering the collapse once there's something hidden by it (and
+                    // never while searching, when the collapse is overridden).
+                    if !searching && sessions.count > collapsedSessionLimit {
+                        collapseToggle(for: project, total: sessions.count, collapsed: isCollapsed)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+                    if !archived.isEmpty {
+                        archivedHeader(for: project, count: archived.count)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                        // A search forces the archived group open so matching archived chats show.
+                        if searching || expandedArchive.contains(project.id) {
+                            ForEach(archived, id: \.sidebarRowID) { summary in
+                                sessionRow(summary)
+                                    .environment(\.appPalette, pal)
+                                    .opacity(isMoving ? 0.45 : 0.7)
+                                    .disabled(isMoving)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                            }
                         }
+                    }
+                }
+            }
+            // The omnisearch "To-dos" results group: matching ideas across every project,
+            // shown only while searching (the separate to-do index — text + summary).
+            if searching {
+                let matchingTodos = store.searchTodos(query)
+                if !matchingTodos.isEmpty {
+                    todoResultsHeader(count: matchingTodos.count)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    ForEach(matchingTodos) { todo in
+                        todoResultRow(todo)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     }
                 }
             }
@@ -1010,6 +1054,52 @@ struct RootView: View {
                 deletingProject = project
             }
         }
+    }
+
+    /// Header for the sidebar omnisearch "To-dos" results group — matching ideas across
+    /// projects. Mirrors `archivedProjectsHeader`'s caption styling, without a disclosure
+    /// (the group only appears while a search matches, so there's nothing to collapse).
+    @ViewBuilder
+    private func todoResultsHeader(count: Int) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checklist")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text("To-dos (\(count))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4)
+    }
+
+    /// One matching to-do in the omnisearch results group: its glanceable summary (or first
+    /// line of text), tappable to open the existing edit sheet.
+    @ViewBuilder
+    private func todoResultRow(_ todo: Todo) -> some View {
+        let display: String = {
+            if let summary = todo.summary, !summary.isEmpty { return summary }
+            return todo.text.split(whereSeparator: \.isNewline).first.map(String.init) ?? todo.text
+        }()
+        Button {
+            store.editingTodoID = todo.id
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "circle")
+                    .font(.system(size: 7))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 8, alignment: .leading)
+                Text(display)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 3)
+        .help("Open this to-do")
     }
 
     /// The Recents mode's status header — the analogue of the AI / Control panels'

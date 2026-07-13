@@ -77,6 +77,9 @@ struct SidebarIntelligencePanel: View {
     /// Cap for the card list — eight session cards, matching the Recents section. The pane
     /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
     let bodyHeight: CGFloat
+    /// The sidebar omnisearch query. When non-empty, the queue is filtered to requests whose
+    /// session (or label/prompt) matches — so search filters the pane in place. Empty = show all.
+    var query: String = ""
     @Environment(\.appPalette) private var palette
 
     @State private var snapshot = AFMRequestQueue.Snapshot(running: [], waiting: [], history: [])
@@ -173,42 +176,62 @@ struct SidebarIntelligencePanel: View {
 
     // MARK: Content
 
+    /// Filters queue requests to the omnisearch query, matched against the request's session
+    /// title, its work label, and the prompt preview — so a search over the sidebar narrows
+    /// the queue to work tied to matching chats. A no-op when the query is empty.
+    private func filtered(_ requests: [AFMRequestQueue.Request]) -> [AFMRequestQueue.Request] {
+        let q = SearchQuery(query)
+        guard !q.isEmpty else { return requests }
+        return requests.filter { q.matches([$0.session?.title ?? "", $0.label, $0.detail].joined(separator: " ")) }
+    }
+
     @ViewBuilder
     private func content(now: Date) -> some View {
+        let running = filtered(snapshot.running)
+        let waiting = filtered(snapshot.waiting)
+        let history = filtered(snapshot.history)
         if !loaded {
             SidebarPanePlaceholder { ProgressView() }
-        } else if snapshot.isEmpty && snapshot.history.isEmpty {
+        } else if running.isEmpty && waiting.isEmpty && history.isEmpty {
             SidebarPanePlaceholder {
                 VStack(spacing: 8) {
-                    Image(systemName: "sparkles")
+                    Image(systemName: SearchQuery(query).isEmpty ? "sparkles" : "magnifyingglass")
                         .font(.title).foregroundStyle(.secondary)
-                    Text("Queue is idle").font(.headline)
-                    Text("Soft-AI work — chat names, summaries, backlog triage — runs through "
-                        + "the on-device or Private Cloud Compute model. Nothing is running right now.")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 280)
+                    if SearchQuery(query).isEmpty {
+                        Text("Queue is idle").font(.headline)
+                        Text("Soft-AI work — chat names, summaries, backlog triage — runs through "
+                            + "the on-device or Private Cloud Compute model. Nothing is running right now.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 280)
+                    } else {
+                        Text("No matching work").font(.headline)
+                        Text("No queued or recent model work belongs to a chat matching your search.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 280)
+                    }
                 }
             }
         } else {
             VStack(alignment: .leading, spacing: 16) {
-                if !snapshot.running.isEmpty {
+                if !running.isEmpty {
                     section("Running") {
-                        ForEach(snapshot.running, id: \.traceID) { request in
+                        ForEach(running, id: \.traceID) { request in
                             row(request, kind: .running, position: nil, now: now)
                         }
                     }
                 }
-                if !snapshot.waiting.isEmpty {
+                if !waiting.isEmpty {
                     section("Waiting") {
-                        ForEach(Array(snapshot.waiting.enumerated()), id: \.element.traceID) { index, request in
+                        ForEach(Array(waiting.enumerated()), id: \.element.traceID) { index, request in
                             row(request, kind: .waiting, position: index + 1, now: now)
                         }
                     }
                 }
-                if !snapshot.history.isEmpty {
+                if !history.isEmpty {
                     section("History") {
-                        ForEach(snapshot.history, id: \.traceID) { request in
+                        ForEach(history, id: \.traceID) { request in
                             row(request, kind: .history, position: nil, now: now)
                         }
                     }

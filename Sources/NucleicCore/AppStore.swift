@@ -62,11 +62,43 @@ public enum ChatStatusSound: Sendable {
     case blocked
 }
 
+/// A parsed sidebar search query — the raw text split into lowercased tokens, matched
+/// AND-substring (every token must appear somewhere in the haystack). Drives the sidebar's
+/// omnisearch over the session index (title + keywords) and the to-do index (text + summary).
+/// An empty query matches everything, so callers can treat "no search" as a no-op filter.
+public struct SearchQuery: Equatable, Sendable {
+    /// The lowercased, whitespace-split search terms; empty when the raw text is blank.
+    public let tokens: [String]
+
+    public init(_ raw: String) {
+        tokens = raw.lowercased()
+            .split(whereSeparator: { $0 == " " || $0 == "\t" || $0.isNewline })
+            .map(String.init)
+    }
+
+    /// True when there's nothing to search for — every session/to-do matches.
+    public var isEmpty: Bool { tokens.isEmpty }
+
+    /// Whether `haystack` satisfies the query: every token appears in it as a substring
+    /// (case-insensitive; `haystack` is lowercased by the caller-facing overload). An empty
+    /// query matches anything.
+    public func matches(_ haystack: String) -> Bool {
+        guard !tokens.isEmpty else { return true }
+        let hay = haystack.lowercased()
+        return tokens.allSatisfy { hay.contains($0) }
+    }
+}
+
 /// A compact, `Sendable` view of a session for the sidebar / dashboard list.
 public struct SessionSummary: Sendable, Identifiable, Equatable {
     public let id: SessionID
     public let projectID: ProjectID
     public var title: String
+    /// Cached search keywords (comma-joined) for the sidebar's session index, so a search
+    /// matches a chat on more than its literal title. `nil` until the intelligence provider
+    /// extracts them (see `Session.keywords`). Not carried on the wire — a remote summary
+    /// reads `nil` and matches on its title alone.
+    public var keywords: String?
     public var status: SessionStatus
     /// Refines `.awaitingInput`: whether the last turn ended asking the user
     /// something vs. finishing the work. `nil` until classified.
@@ -139,6 +171,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.id = session.id
         self.projectID = session.projectID
         self.title = session.title
+        self.keywords = session.keywords
         self.status = session.status
         self.disposition = session.lastTurnDisposition
         self.diffStat = session.diffStat
@@ -177,6 +210,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.id = wire.sessionID
         self.projectID = ProjectID(rawValue: wire.projectID)
         self.title = wire.title
+        self.keywords = nil  // keywords aren't carried on the wire; a remote matches on title
         self.status = wire.status
         self.disposition = wire.disposition
         self.diffStat = wire.diffStat
@@ -1534,6 +1568,9 @@ public final class AppStore: ConflictArbiter {
         await reconstructLocks()
         // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
         await reconcileNvrsionTrunks()
+        // Backfill the omnisearch keyword index for pre-existing chats that don't have one yet
+        // — a low-priority pass on the AFM queue, behind all user-facing soft-AI work.
+        backfillSessionKeywords()
     }
 
     /// Per-session work derived off the main actor from a single transcript read: the
@@ -5225,6 +5262,85 @@ public final class AppStore: ConflictArbiter {
             .count
     }
 
+    // MARK: - Omnisearch index
+
+    /// Whether a session summary matches `query` for the sidebar's omnisearch — its **search
+    /// index**: the chat's title, its cached keywords (see `Session.keywords`), and its project
+    /// name. An empty query matches every session (so search is a no-op filter when the bar is
+    /// blank).
+    public func sessionMatches(_ summary: SessionSummary, _ query: SearchQuery) -> Bool {
+        guard !query.isEmpty else { return true }
+        var hay = summary.title
+        if let keywords = summary.keywords, !keywords.isEmpty { hay += " " + keywords }
+        if let name = projectSummary(summary.projectID)?.name { hay += " " + name }
+        return query.matches(hay)
+    }
+
+    /// Whether a session identified by `id` matches `query`, resolved through the current
+    /// summaries (local + remote). Used by the Queue/Control panes, whose entries carry a
+    /// `SessionID`. A session no longer in the list can't match a non-empty query.
+    public func sessionMatches(_ id: SessionID, _ query: SearchQuery) -> Bool {
+        guard !query.isEmpty else { return true }
+        guard let summary = (summaries + remoteSummaries()).first(where: { $0.id == id }) else {
+            return false
+        }
+        return sessionMatches(summary, query)
+    }
+
+    /// Whether a to-do matches `query` for the sidebar's omnisearch and the to-do inbox filter
+    /// — the separate **to-do index**: the idea's text and its glanceable summary. An empty
+    /// query matches every to-do.
+    public func todoMatches(_ todo: Todo, _ query: SearchQuery) -> Bool {
+        guard !query.isEmpty else { return true }
+        var hay = todo.text
+        if let summary = todo.summary, !summary.isEmpty { hay += " " + summary }
+        return query.matches(hay)
+    }
+
+    /// Open to-dos matching `query`, newest first — the sidebar omnisearch's "To-dos" results
+    /// group. Empty query → empty (the group only appears while searching).
+    public func searchTodos(_ query: SearchQuery) -> [Todo] {
+        guard !query.isEmpty else { return [] }
+        return todos
+            .filter { $0.status == .open && todoMatches($0, query) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Sessions currently marked with unextracted keywords, so `scheduleSessionKeywords` runs a
+    /// chat at most once per app run unless its title changes (naming/rename re-schedule it).
+    private var keywordedSessions: Set<SessionID> = []
+
+    /// Extract and cache search keywords for a session as background AFM work (see
+    /// `Session.keywords`). Coalesced per session by the provider; guarded here so a chat is
+    /// worked once per run unless a rename re-schedules it. No-op if the controller is gone.
+    func scheduleSessionKeywords(_ id: SessionID) {
+        guard let controller = controllers[id] else { return }
+        keywordedSessions.insert(id)
+        let intelligence = self.intelligence
+        let ref = AFMSessionRef(id: id, title: summaries.first { $0.id == id }?.title ?? "")
+        _ = AFMWorkContext.$session.withValue(ref) { Task {
+            let session = await controller.snapshot.session
+            let digest = HeuristicSummary.sessionDigest(await controller.transcriptSoFar())
+            let keywords = await intelligence.sessionKeywords(title: session.title, digest: digest)
+            await controller.setKeywords(keywords.joined(separator: ", "))
+            // Reflect the new keywords in the in-memory index so search can use them at once.
+            let snapshot = await controller.snapshot
+            self.upsertSummary(SessionSummary(
+                snapshot.session, pendingApprovals: snapshot.pendingApprovals))
+            if id == self.openSessionID { self.openSession = snapshot.session }
+        } }
+    }
+
+    /// Backfill keywords for every loaded local session still missing them — one low-priority
+    /// pass on the AFM queue after a launch, so pre-existing chats become searchable by more
+    /// than their title. Skips sessions already scheduled this run and moved-away tombstones.
+    private func backfillSessionKeywords() {
+        for summary in summaries where summary.keywords == nil
+            && summary.movedTo == nil && !keywordedSessions.contains(summary.id) {
+            scheduleSessionKeywords(summary.id)
+        }
+    }
+
     /// The subagents under `sessionID` (Orchestra workers), oldest first — the list behind a chat's
     /// Subagents panel. These are hidden from the sidebar (`isSubagent`) but stay in `summaries`, so
     /// this reads straight off it and updates live as workers spawn and finish.
@@ -7138,6 +7254,15 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// A reference to the currently-open session for tagging its background AFM work
+    /// (``AFMWorkContext``), so the sidebar's omnisearch can filter the queue/inspector to a
+    /// matching chat. nil when nothing is open.
+    private var openSessionRef: AFMSessionRef? {
+        guard let id = openSessionID else { return nil }
+        let title = openSession?.title ?? summaries.first { $0.id == id }?.title ?? ""
+        return AFMSessionRef(id: id, title: title)
+    }
+
     /// Map+reduce one Bash block: gist each not-yet-summarized command, then condense the
     /// block's running gist list into its one live line. Re-runs additively whenever the
     /// gist list changes (a new command landed), guarded so a block is worked once per change.
@@ -7155,7 +7280,10 @@ public final class AppStore: ConflictArbiter {
         let calls = family.calls
         intelligenceWorkSeq += 1
         bashBlocksInFlight.insert(blockID)
-        toolGroupTask = Task {
+        // Tag the block's model work with the open session (the transcript it's summarizing)
+        // so omnisearch can filter the queue to it. The unstructured `Task` inherits this bound
+        // task-local at creation.
+        toolGroupTask = AFMWorkContext.$session.withValue(openSessionRef) { Task {
             // Map: gist each command (cached ones are reused), in run order.
             var gists: [String] = []
             for call in calls {
@@ -7185,7 +7313,7 @@ public final class AppStore: ConflictArbiter {
             // the gist list is stable.
             self.bashBlocksInFlight.remove(blockID)
             self.regenerateToolGroupSummaries()
-        }
+        } }
     }
 
     /// Merge one settled non-Bash family (Grep/Glob/… under the "all" scope) into its line(s),
@@ -7198,12 +7326,12 @@ public final class AppStore: ConflictArbiter {
         let calls = family.calls
         intelligenceWorkSeq += 1
         familyLinesInFlight.insert(signature)
-        toolGroupTask = Task {
+        toolGroupTask = AFMWorkContext.$session.withValue(openSessionRef) { Task {
             defer { self.familyLinesInFlight.remove(signature) }
             let lines = await intelligence.summarizeToolFamily(calls, worktreeRoot: root)
             guard self.currentFamilySignatures().contains(signature) else { return }
             self.familySummaryLines[signature] = lines
-        }
+        } }
     }
 
     /// Stable ids of the open transcript's live Bash blocks right now — the staleness guard
@@ -7253,7 +7381,8 @@ public final class AppStore: ConflictArbiter {
         summarizing = true
         intelligenceWorkSeq += 1
         let intelligence = self.intelligence
-        summaryTask = Task {
+        let ref = openSessionRef
+        summaryTask = AFMWorkContext.$session.withValue(ref) { Task {
             let snapshot = await controller.snapshot
             let events = await controller.transcriptSoFar()
             let text = await intelligence.summarize(session: snapshot.session, events: events)
@@ -7262,7 +7391,7 @@ public final class AppStore: ConflictArbiter {
             self.openSummary = text
             self.summarizing = false
             self.openSession = await controller.snapshot.session  // reflect the cached summary
-        }
+        } }
     }
 
     /// The cue-state the sidebar would show a chat in, for sound edge-detection. Mirrors
@@ -7414,7 +7543,12 @@ public final class AppStore: ConflictArbiter {
             // A non-waiting ending is real progress — clear the one-nudge guard so a *later*
             // distinct wait is eligible for its own continuation.
             self.autoContinuedWaiting.remove(sessionID)
-            let disposition = await intelligence.classifyTurn(lastReply: reply)
+            // Tag the classification with its session so omnisearch can filter the queue to it.
+            let classifyRef = AFMSessionRef(
+                id: sessionID, title: self.summaries.first { $0.id == sessionID }?.title ?? "")
+            let disposition = await AFMWorkContext.$session.withValue(classifyRef) {
+                await intelligence.classifyTurn(lastReply: reply)
+            }
             await controller.setDisposition(disposition)
             let snapshot = await controller.snapshot
             self.upsertSummary(SessionSummary(
@@ -7531,7 +7665,8 @@ public final class AppStore: ConflictArbiter {
         namedSessions.insert(id)
         firstMessages[id] = firstMessage
         let intelligence = self.intelligence
-        Task {
+        let ref = AFMSessionRef(id: id, title: summaries.first { $0.id == id }?.title ?? "")
+        _ = AFMWorkContext.$session.withValue(ref) { Task {
             guard let controller = self.controllers[id] else { return }
             // Only replace an auto-generated random name; never clobber a title the
             // caller set explicitly.
@@ -7546,7 +7681,9 @@ public final class AppStore: ConflictArbiter {
             let snapshot = await controller.snapshot
             self.upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
             if id == self.openSessionID { self.openSession = snapshot.session }
-        }
+            // Now that the chat has a real title, seed its search keywords (background AFM work).
+            self.scheduleSessionKeywords(id)
+        } }
     }
 
     /// Once the first turn has run, re-derive the title from what the agent actually did
@@ -7564,7 +7701,8 @@ public final class AppStore: ConflictArbiter {
         guard wasHeuristic || HeuristicTitle.isWeakFirstMessage(firstMessage) else { return }
         renamedSessions.insert(id)
         let intelligence = self.intelligence
-        Task {
+        let ref = AFMSessionRef(id: id, title: summaries.first { $0.id == id }?.title ?? autoTitle)
+        _ = AFMWorkContext.$session.withValue(ref) { Task {
             // The user may have edited the title since; if so, leave it alone.
             guard await controller.snapshot.session.title == autoTitle else { return }
             let digest = HeuristicSummary.sessionDigest(await controller.transcriptSoFar())
@@ -7578,7 +7716,9 @@ public final class AppStore: ConflictArbiter {
             let snapshot = await controller.snapshot
             self.upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
             if id == self.openSessionID { self.openSession = snapshot.session }
-        }
+            // The title changed — refresh the search keywords to match the new name.
+            self.scheduleSessionKeywords(id)
+        } }
     }
 
     /// Single guarded writer for `openTranscript`: only applies if it's still the

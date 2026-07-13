@@ -645,6 +645,58 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
             instructions: instructions, prompt: prompt)
     }
 
+    func sessionKeywords(title: String, digest: String) async -> [String] {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let heuristic = HeuristicSummary.keywords(title: title, digest: digest)
+        let instructions = """
+            You extract search keywords for a coding chat, for a sidebar search index. Given \
+            the chat's TITLE and a digest of what the agent did, reply with 4–8 lowercase \
+            keywords separated by commas — the CONCRETE things the work is about: file and \
+            component names, features, technologies, and distinctive error terms. Prefer \
+            specific nouns over generic verbs. No sentences, no explanation, no numbering, \
+            no quotes — just the comma-separated list.
+            """
+        let prompt = """
+            Title: \(cleanTitle)
+
+            What the agent did:
+            \(digest.prefix(1200))
+
+            Keywords:
+            """
+        // Coalesce per session so a burst of turn-end refreshes collapses to the newest pass;
+        // the task-local session context (set by AppStore) supplies the id.
+        let key = AFMWorkContext.session?.id.rawValue ?? cleanTitle
+        // Background-tier: keyword extraction always yields to chat naming, summaries, and
+        // turn classification on the shared on-device queue.
+        guard let raw = await generate(priority: .background, coalesceKey: "session-keywords:\(key)",
+                                       label: "Session keywords", instructions: instructions, prompt: prompt)
+        else { return heuristic }
+        let parsed = Self.parseKeywords(raw)
+        return parsed.isEmpty ? heuristic : parsed
+    }
+
+    /// Parses a model's comma/newline-separated keyword reply into a clean, deduped, capped
+    /// list: lowercased, stripped of list markers and quotes, blanks and over-long fragments
+    /// (a stray sentence) dropped. Empty when nothing usable remains, so the caller falls back
+    /// to the heuristic.
+    static func parseKeywords(_ raw: String) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for piece in raw.split(whereSeparator: { $0 == "," || $0.isNewline }) {
+            let token = piece
+                .trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t\"'`.:;()[]"))
+                .lowercased()
+            // Drop blanks, a stray whole sentence (models sometimes ramble), and dupes.
+            guard token.count >= 2, token.count <= 40,
+                  token.split(separator: " ").count <= 3, seen.insert(token).inserted
+            else { continue }
+            out.append(token)
+            if out.count >= 12 { break }
+        }
+        return out
+    }
+
     func sessionName(fromFirstMessage message: String, context digest: String) async -> String? {
         let instructions = """
             You generate a chat title for a coding session that has already started. \
