@@ -44,14 +44,26 @@ final class SleepBlocker {
     func setEnabled(_ enabled: Bool) {
         if enabled {
             beginDarkWakeAssertion()
-            helperState = PowerHelperClient.shared.registerIfNeeded()
-            if case .failed(let detail) = helperState {
-                lastError = "Could not register Nucleic's background helper: \(detail)"
-            }
         } else {
             endDarkWakeAssertion()
         }
         reconcileLocalTier(enabled: enabled)
+        // With a local turn in flight, `reconcileHelperLease` already registers the login item as its
+        // first step, so leave it to that. Otherwise (Smart Sleep on but no agent running) the reconcile
+        // loop won't touch the helper, so eagerly register here to surface the approval prompt now —
+        // off the main actor, since SMAppService.register()/status are synchronous smd XPC that can
+        // stall the main thread for hundreds of ms. The `!desiredFullWake` guard keeps the two paths
+        // mutually exclusive, so `register()` is never called twice concurrently.
+        if enabled, !desiredFullWake {
+            Task { [weak self] in
+                let state = await PowerHelperClient.registerIfNeeded()
+                guard let self else { return }
+                self.helperState = state
+                if case .failed(let detail) = state {
+                    self.lastError = "Could not register Nucleic's background helper: \(detail)"
+                }
+            }
+        }
     }
 
     func updateLocalTurnCount(_ count: Int) {
@@ -106,17 +118,43 @@ final class SleepBlocker {
         guard helperReconcileTask == nil else { return }
         helperReconcileTask = Task { [weak self] in
             guard let self else { return }
+            // The last target we actually processed. Used at the tail to distinguish "desired changed
+            // while we were reconciling" (a suppressed trigger to service) from "we stopped because the
+            // helper isn't usable" (must NOT rerun, or it spins) — we only rerun when it no longer
+            // matches the live desire.
+            var lastTarget = self.desiredFullWake
             while self.appliedFullWake != self.desiredFullWake {
                 let target = self.desiredFullWake
-                self.helperState = PowerHelperClient.shared.registerIfNeeded()
+                lastTarget = target
+                // One status query per iteration, off the main actor (registers if not yet registered).
+                let state = await PowerHelperClient.registerIfNeeded()
+                self.helperState = state
+                guard state == .enabled else {
+                    // The privileged helper isn't usable: the user hasn't approved the login item
+                    // (.requiresApproval / .notRegistered), it isn't installed (.notFound), or the
+                    // registration failed. None of these change until the *user* acts, so retrying can
+                    // only re-stall the main thread on smd — stop and surface the state in Settings. A
+                    // real trigger (Smart Sleep toggled, a turn starting/ending, the app becoming
+                    // active) re-enters here via `reconcileHelperLease` / `recheckHelperApproval`.
+                    if target {
+                        if case .failed(let detail) = state {
+                            self.lastError = "Could not register Nucleic's background helper: \(detail)"
+                        } else {
+                            self.lastError = PowerHelperError.unavailable.errorDescription
+                        }
+                    } else {
+                        // We wanted to release; an unusable helper holds no lease, so we're already done.
+                        self.appliedFullWake = false
+                        self.endFullWakeActivity()
+                    }
+                    break
+                }
                 do {
                     try await PowerHelperClient.shared.setFullWakeActive(target)
                     self.appliedFullWake = target
                     self.lastError = nil
                     if target { self.declareRemoteUserActivity() }
-                    self.helperState = PowerHelperClient.shared.state
                 } catch {
-                    self.helperState = PowerHelperClient.shared.state
                     self.lastError = error.localizedDescription
                     if !target {
                         // A dead XPC connection releases its server-side lease automatically.
@@ -124,14 +162,29 @@ final class SleepBlocker {
                         self.endFullWakeActivity()
                         break
                     }
+                    // The helper is enabled but the call failed (a transient XPC hiccup); back off before
+                    // retrying rather than spinning.
                     try? await Task.sleep(for: .seconds(5))
                 }
             }
             self.helperReconcileTask = nil
-            if self.appliedFullWake != self.desiredFullWake {
+            // Rerun only if the desired state changed out from under the pass we just finished (a trigger
+            // the `helperReconcileTask` guard suppressed). A pass that stopped on an unusable helper left
+            // `lastTarget == desiredFullWake`, so it stays put until a real trigger fires.
+            if self.desiredFullWake != lastTarget {
                 self.reconcileHelperLease()
             }
         }
+    }
+
+    /// Re-evaluate the helper lease on a real trigger (the app becoming active, e.g. the user returning
+    /// from approving the login item in System Settings). The reconcile loop treats an unapproved or
+    /// missing helper as terminal and stops, so without a nudge like this an approval granted while it
+    /// was blocked wouldn't take effect until the next turn boundary. Cheap no-op unless full wake is
+    /// wanted but not yet applied.
+    func recheckHelperApproval() {
+        guard desiredFullWake, !appliedFullWake else { return }
+        reconcileHelperLease()
     }
 
     private func helperConnectionLost() {

@@ -263,6 +263,15 @@ struct NucleicApp: App {
                 ) { _ in
                     Task { await store.reconcileMeshAfterWake() }
                 }
+                // Re-check the Smart Sleep helper whenever the app comes forward. The reconcile loop
+                // stops retrying once the helper needs approval (rather than hammering smd), so this is
+                // what picks the lease back up after the user approves the login item and returns.
+                .onReceive(
+                    NotificationCenter.default.publisher(
+                        for: NSApplication.didBecomeActiveNotification)
+                ) { _ in
+                    SleepBlocker.shared.recheckHelperApproval()
+                }
         }
         .windowToolbarStyle(.unified)
         .commands {

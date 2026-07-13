@@ -46,12 +46,14 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     private var idleReleaseTasks: [String: Task<Void, Never>] = [:]
     private var lastUse: [String: ContinuousClock.Instant] = [:]
     private static let idleReleaseDelay: Duration = .seconds(5)
-    /// One global main-thread framebuffer budget shared by every VM. A single visible monitor keeps its
-    /// existing 30 Hz cadence; multiple monitors divide the budget instead of multiplying cacheDisplay
-    /// calls on the UI thread.
+    /// One global main-thread framebuffer budget shared by every VM. A single visible monitor caps its
+    /// cadence here; multiple monitors divide the budget instead of multiplying cacheDisplay calls on the
+    /// UI thread. `cacheDisplay` is a full software render of the VM view's layer tree at backing scale
+    /// on the main actor, so 15 Hz — plenty for a live monitor thumbnail — halves that per-second
+    /// main-thread cost versus a 30 Hz spin.
     private var lastFramebufferGrab: ContinuousClock.Instant?
     private static let minimumFramebufferGrabInterval: Duration =
-        .nanoseconds(1_000_000_000 / 30)
+        .nanoseconds(1_000_000_000 / 15)
     // Set once at init and read once at deinit (to unregister); `nonisolated(unsafe)` lets the
     // nonisolated deinit touch these non-Sendable tokens without a concurrency race.
     private nonisolated(unsafe) var screenObserver: NSObjectProtocol?

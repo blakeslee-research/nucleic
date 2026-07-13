@@ -52,15 +52,22 @@ struct VMMonitorPanel: View {
     /// the window's occlusion state; when false (minimized, fully covered, or on another Space) ``poll()``
     /// stands its capture loop down so an unseen monitor never spends the main thread.
     @State private var windowVisible = true
-    /// Target time between the *start* of consecutive live-frame captures — a 30 Hz budget. 30 fps keeps
-    /// the monitor feeling fluid and responsive while leaving the main thread far more headroom than a
-    /// 60 Hz spin. Only the `cacheDisplay` framebuffer grab runs on the main actor now; the downscale +
-    /// JPEG encode (surface side) and the JPEG decode (here) both run off it, so ``poll()`` sleeps the
-    /// *remainder* of this budget after a capture and the budget actually paces the loop instead of
-    /// collapsing to zero sleep under a heavy main-thread encode.
-    private static let liveFrameBudget: Duration = .nanoseconds(1_000_000_000 / 30)  // 30 Hz
+    /// Target time between the *start* of consecutive live-frame captures — a 15 Hz budget. 15 fps is
+    /// plenty for a live monitor thumbnail and keeps the main thread far clearer than a 30/60 Hz spin:
+    /// the one main-actor step left in a capture is `cacheDisplay`, a full software render of the VM
+    /// view's layer tree, so halving the cadence halves that per-second main-thread cost. The downscale +
+    /// JPEG encode (surface side) and the JPEG decode (here) both run off the main actor, so ``poll()``
+    /// sleeps the *remainder* of this budget after a capture and the budget actually paces the loop
+    /// instead of collapsing to zero sleep under a heavy main-thread encode.
+    private static let liveFrameBudget: Duration = .nanoseconds(1_000_000_000 / 15)  // 15 Hz
+    /// Cadence for a live-but-static screen: a guest doing headless `mac_vm_exec` work
+    /// (``workingInBackground``) isn't being screen-driven, so its framebuffer barely changes. Poll it a
+    /// few times a second — enough to keep the under-screen console tail current and catch the occasional
+    /// on-screen update — rather than paying a full software render per live-budget tick for a frame
+    /// that's the same as the last one.
+    private static let backgroundWorkingFrameInterval: Duration = .milliseconds(250)  // ~4 Hz
     /// Refresh interval for a monitor with nothing new to show — a paused guest serves a frozen still and
-    /// an empty/booting stage has no moving frame, so poll them lazily rather than spinning at 30 Hz.
+    /// an empty/booting stage has no moving frame, so poll them lazily rather than at the live budget.
     private static let idleFrameInterval: Duration = .milliseconds(2000)
     /// How often a monitor whose window is off screen re-checks whether it's back on screen. It captures
     /// nothing while dormant (nobody can see it), so this is just the wake-up latency when the window
@@ -332,7 +339,7 @@ struct VMMonitorPanel: View {
                 try? await Task.sleep(for: .milliseconds(500))
                 continue
             }
-            // Time the capture work so a live frame can pace to the 60 Hz budget (sleep only the leftover
+            // Time the capture work so a live frame can pace to the live budget (sleep only the leftover
             // after the tick), while an idle/paused monitor just backs off a fixed interval.
             let tickStart = ContinuousClock.now
             let running = await store.runningMacVMs()
@@ -361,7 +368,7 @@ struct VMMonitorPanel: View {
                     : false
                 // Feed the under-screen console while (and only while) it's working headless — the docked
                 // monitor is the only copy that shows it. Assign only on a real change (by tail id + count)
-                // so an unchanged tail doesn't churn the list every 30 Hz tick.
+                // so an unchanged tail doesn't churn the list every capture tick.
                 if !isPictureInPicture && workingInBackground {
                     let latest = await store.macVMBackgroundLog(name: entry.name)
                     if latest.count != backgroundLog.count || latest.last?.id != backgroundLog.last?.id {
@@ -383,13 +390,16 @@ struct VMMonitorPanel: View {
                     waiting = false
                 }
             }
-            // A live, moving frame paces to the 60 Hz budget: sleep only the slice of the frame the tick
-            // didn't already eat (a slow encode leaves none, so it just runs as fast as it can). Anything
-            // with nothing new to show — a paused guest's frozen still, an empty/booting stage — backs off
-            // the lazy idle interval instead.
-            if status == .live && !paused {
+            // A live, moving frame paces to the live budget: sleep only the slice of the frame the tick
+            // didn't already eat (a slow encode leaves none, so it just runs as fast as it can). A guest
+            // working headless has a static screen, so poll it on the slower background cadence rather
+            // than software-rendering an unchanging frame at the live rate. Anything with nothing new to
+            // show — a paused guest's frozen still, an empty/booting stage — backs off the idle interval.
+            if status == .live && !paused && !workingInBackground {
                 let remaining = Self.liveFrameBudget - (ContinuousClock.now - tickStart)
                 if remaining > .zero { try? await Task.sleep(for: remaining) }
+            } else if status == .live && !paused {
+                try? await Task.sleep(for: Self.backgroundWorkingFrameInterval)
             } else {
                 try? await Task.sleep(for: Self.idleFrameInterval)
             }
