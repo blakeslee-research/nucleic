@@ -21,6 +21,11 @@ struct VMMonitorPanel: View {
     var isPictureInPicture = false
     @Environment(AppStore.self) private var store
 
+    /// Full Glass mode (Settings → Appearance). When on, the docked monitor's black stage gives way to
+    /// the detail pane's glass so the blank canvas around the letterboxed guest joins the single sheet of
+    /// material the rest of the window wears, instead of reading as an opaque slab dropped into the glass.
+    @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
+
     @State private var frame: NSImage?
     @State private var status: Status = .idle
     /// The guest is running a headless `mac_vm_exec` command with no computer-use action in flight — its
@@ -138,7 +143,16 @@ struct VMMonitorPanel: View {
             // outline around all four sides. Dropping the backdrop lets that hairline fall through to
             // the transparent window instead — an entirely frameless PiP.
             if !(isPictureInPicture && frame != nil) {
-                Color.black
+                // In Full Glass mode the docked stage drops to `.clear` so the detail pane's glass (painted
+                // once at the root and read through the clear inner `DetailSurface` behind this panel) shows
+                // through the blank canvas around the guest, letterbox bars and empty "off" stage alike. The
+                // PiP stays black even here: it's a standalone transparent window with no glass behind it, so
+                // clearing it would punch a hole to the desktop rather than reveal the app's material.
+                if ultraGlass && !isPictureInPicture {
+                    Color.clear
+                } else {
+                    Color.black
+                }
             }
             if let frame {
                 // Frame + overlays share one aspect-fitted stage so any overlay covers only the letterboxed
