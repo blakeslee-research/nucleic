@@ -654,87 +654,86 @@
     </div>
 
     <div class="lgfx">
-      <!-- six devices as bonded atoms; work travels the bonds -->
+      <!-- six devices as bonded atoms on a balanced ring; work travels the bonds -->
       <svg viewBox="0 0 760 360" role="img" aria-label="Two Macs, an iPhone, and cloud and self-hosted runners bonded into one encrypted mesh">
         <defs>
-          <path id="bondDL" d="M0,0 L5,56"/>
-          <path id="bondDA" d="M0,0 L320,-27"/>
-          <path id="bondLP" d="M0,0 L146,19"/>
-          <path id="bondPS" d="M0,0 L120,-17"/>
-          <path id="bondAB" d="M0,0 L47,30"/>
-          <path id="bondAS" d="M0,0 L25,105"/>
+          <path id="bondDL" d="M0,0 L-5,56"/>
+          <path id="bondDC" d="M0,0 L140,-20"/>
+          <path id="bondCC" d="M0,0 L130,19"/>
+          <path id="bondSP" d="M0,0 L-155,22"/>
+          <path id="bondPL" d="M0,0 L-151,-22"/>
+          <path id="bondCS" d="M0,0 L163,135"/>
         </defs>
 
         <!-- electron shells -->
         <g fill="none" stroke="#e6ded4">
-          <circle cx="135" cy="95"  r="54"/>
-          <circle cx="150" cy="255" r="50"/>
-          <circle cx="390" cy="285" r="44"/>
-          <circle cx="555" cy="60"  r="46"/>
-          <circle cx="680" cy="140" r="46"/>
-          <circle cx="600" cy="255" r="46"/>
+          <circle cx="150" cy="95"  r="54"/>
+          <circle cx="135" cy="255" r="50"/>
+          <circle cx="380" cy="290" r="44"/>
+          <circle cx="390" cy="62"  r="46"/>
+          <circle cx="612" cy="95"  r="46"/>
+          <circle cx="625" cy="255" r="46"/>
         </g>
 
         <!-- bonds (double lines) -->
         <g fill="none" stroke="#5e9bd8" stroke-width="1.6" opacity=".55">
-          <path d="M137,149 L142,205"/><path d="M143,149 L148,205"/>
-          <path d="M189,88 L509,61"/><path d="M189,94 L509,67"/>
-          <path d="M200,258 L346,277"/><path d="M199,264 L345,283"/>
-          <path d="M434,276 L554,259"/><path d="M434,282 L554,265"/>
-          <path d="M628,219 L656,180"/><path d="M623,215 L651,176"/>
-          <path d="M596,82 L643,113"/><path d="M592,87 L639,118"/>
-          <path d="M562,106 L587,211"/><path d="M568,104 L593,209"/>
+          <path d="M142,149 L137,205"/><path d="M148,149 L143,205"/>
+          <path d="M204,85 L344,65"/><path d="M205,91 L345,71"/>
+          <path d="M436,66 L566,85"/><path d="M435,72 L566,91"/>
+          <path d="M613,141 L618,209"/><path d="M619,141 L624,209"/>
+          <path d="M579,259 L424,281"/><path d="M579,265 L423,287"/>
+          <path d="M336,281 L185,259"/><path d="M336,287 L184,265"/>
+          <path d="M424,93 L587,228"/><path d="M428,89 L591,224"/>
         </g>
 
         <!-- traveling work -->
-        <g transform="translate(140,149)"><circle class="dot" r="3.2" fill="#5e9bd8"><animateMotion dur="3.6s" begin="-1s" repeatCount="indefinite"><mpath href="#bondDL"/></animateMotion></circle></g>
-        <g transform="translate(189,91)"><circle class="dot" r="3.4" fill="#5e9bd8"><animateMotion dur="5s" repeatCount="indefinite"><mpath href="#bondDA"/></animateMotion></circle></g>
-        <g transform="translate(200,261)"><circle class="dot" r="3.4" fill="#5e9bd8"><animateMotion dur="4s" begin="-1.5s" repeatCount="indefinite"><mpath href="#bondLP"/></animateMotion></circle></g>
-        <g transform="translate(434,279)"><circle class="dot" r="3.4" fill="#5e9bd8"><animateMotion dur="4.6s" begin="-3s" repeatCount="indefinite"><mpath href="#bondPS"/></animateMotion></circle></g>
-        <g transform="translate(594,85)"><circle class="dot" r="3.2" fill="#5e9bd8"><animateMotion dur="3.4s" begin="-.8s" repeatCount="indefinite"><mpath href="#bondAB"/></animateMotion></circle></g>
-        <g transform="translate(565,105)"><circle class="dot" r="3.2" fill="#5e9bd8"><animateMotion dur="4.2s" begin="-2s" repeatCount="indefinite"><mpath href="#bondAS"/></animateMotion></circle></g>
+        <g transform="translate(145,149)"><circle class="dot" r="3.2" fill="#5e9bd8"><animateMotion dur="3.6s" begin="-1s" repeatCount="indefinite"><mpath href="#bondDL"/></animateMotion></circle></g>
+        <g transform="translate(204,88)"><circle class="dot" r="3.4" fill="#5e9bd8"><animateMotion dur="5s" repeatCount="indefinite"><mpath href="#bondDC"/></animateMotion></circle></g>
+        <g transform="translate(436,69)"><circle class="dot" r="3.2" fill="#5e9bd8"><animateMotion dur="3.8s" begin="-.8s" repeatCount="indefinite"><mpath href="#bondCC"/></animateMotion></circle></g>
+        <g transform="translate(579,262)"><circle class="dot" r="3.4" fill="#5e9bd8"><animateMotion dur="4.6s" begin="-3s" repeatCount="indefinite"><mpath href="#bondSP"/></animateMotion></circle></g>
+        <g transform="translate(336,284)"><circle class="dot" r="3.4" fill="#5e9bd8"><animateMotion dur="4s" begin="-1.5s" repeatCount="indefinite"><mpath href="#bondPL"/></animateMotion></circle></g>
+        <g transform="translate(426,91)"><circle class="dot" r="3.2" fill="#5e9bd8"><animateMotion dur="4.4s" begin="-2s" repeatCount="indefinite"><mpath href="#bondCS"/></animateMotion></circle></g>
 
         <!-- desktop Mac -->
         <g fill="none" stroke="#181520" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="95" y="60" width="80" height="54" rx="7"/>
-          <path d="M135 114v8M118 124h34"/>
+          <rect x="110" y="60" width="80" height="54" rx="7"/>
+          <path d="M150 114v8M133 124h34"/>
         </g>
         <!-- MacBook -->
         <g fill="none" stroke="#181520" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="124" y="228" width="52" height="32" rx="4"/>
-          <path d="M112 266h76"/>
+          <rect x="109" y="228" width="52" height="32" rx="4"/>
+          <path d="M97 266h76"/>
         </g>
         <!-- iPhone -->
         <g fill="none" stroke="#181520" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="372" y="252" width="36" height="64" rx="8"/>
-          <path d="M382 306h16"/>
+          <rect x="362" y="258" width="36" height="64" rx="8"/>
+          <path d="M372 312h16"/>
         </g>
-        <!-- cloud runner A -->
-        <g transform="translate(525,31) scale(2.6)" fill="none" stroke="#181520" stroke-width=".77" stroke-linecap="round" stroke-linejoin="round">
+        <!-- cloud runner (top) -->
+        <g transform="translate(360,33) scale(2.6)" fill="none" stroke="#181520" stroke-width=".77" stroke-linecap="round" stroke-linejoin="round">
           <path d="M7 18a4 4 0 0 1-.4-8A5 5 0 0 1 16.5 8.6 3.7 3.7 0 0 1 18 18z"/>
         </g>
-        <!-- cloud runner B -->
-        <g transform="translate(650,111) scale(2.6)" fill="none" stroke="#181520" stroke-width=".77" stroke-linecap="round" stroke-linejoin="round">
+        <!-- cloud runner (right) -->
+        <g transform="translate(582,66) scale(2.6)" fill="none" stroke="#181520" stroke-width=".77" stroke-linecap="round" stroke-linejoin="round">
           <path d="M7 18a4 4 0 0 1-.4-8A5 5 0 0 1 16.5 8.6 3.7 3.7 0 0 1 18 18z"/>
         </g>
         <!-- self-hosted runner (server) -->
         <g fill="none" stroke="#181520" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="578" y="233" width="44" height="19" rx="4"/>
-          <rect x="578" y="258" width="44" height="19" rx="4"/>
-          <path d="M587 242.5h.01M587 267.5h.01"/>
+          <rect x="603" y="233" width="44" height="19" rx="4"/>
+          <rect x="603" y="258" width="44" height="19" rx="4"/>
+          <path d="M612 242.5h.01M612 267.5h.01"/>
         </g>
 
         <!-- labels -->
         <g font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.5" fill="#8b8590" text-anchor="middle">
-          <text x="348" y="60">far apart · private</text>
-          <text x="215" y="180">side by side · direct</text>
-          <text x="505" y="300">relay · ciphertext only</text>
-          <text x="135" y="26">your mac</text>
-          <text x="150" y="322">your macbook</text>
-          <text x="390" y="352">your iphone</text>
-          <text x="525" y="126">cloud runner</text>
-          <text x="680" y="206">cloud runner</text>
-          <text x="600" y="321">self-hosted runner</text>
+          <text x="274" y="48">far apart · private</text>
+          <text x="253" y="182">side by side · direct</text>
+          <text x="501" y="302">relay · ciphertext only</text>
+          <text x="150" y="25">your mac</text>
+          <text x="135" y="322">your macbook</text>
+          <text x="380" y="352">your iphone</text>
+          <text x="505" y="30">cloud runners</text>
+          <text x="625" y="321">self-hosted</text>
         </g>
       </svg>
     </div>
