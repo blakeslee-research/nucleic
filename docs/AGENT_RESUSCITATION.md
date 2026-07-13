@@ -14,8 +14,9 @@
 > agent `--resume` memory + committed/pushed git state**; preserving *uncommitted* working-tree
 > edits is a scoped follow-up deliberately deferred — originally sketched in §7 as a
 > checkpoint-bundle stream, **now redesigned and specified as the Carbon shard layer in
-> [CARBON_SHARDING.md](CARBON_SHARDING.md)** (content-addressed shards of the repo delta +
-> worktree snapshots, replicated mesh-wide). §7 below is kept as a superseded stub.
+> [CARBON_SHARDING.md](CARBON_SHARDING.md)** (encrypted, content-addressed shards of the repo
+> delta + worktree/index snapshots, replicated to a deterministic replica set). §7 below is
+> kept as a superseded stub.
 
 Builds on [MESH_TRANSFER.md](MESH_TRANSFER.md) (the transfer engine whose **destination half** is
 reused verbatim), [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) (the runner-pool epoch fence this
@@ -313,9 +314,9 @@ Among mesh members that (a) advertise `canResuscitate`, (b) hold a **complete** 
 (`heldSeq == SessionSummary.lastSeq`), and (c) can reach the relay, the resuscitator is chosen by
 a pure function — **lowest `hostID`** by default (deterministic, requires no messages), or the
 **user-designated backup host/runner** if one is configured (§9). Once the Carbon shard layer
-ships, eligibility gains a criterion and the tie-break gains a preference: prefer the member
-holding the **newest mesh-durable `worktreeSnapshot` head** for S (CARBON_SHARDING §7.1), then
-lowest `hostID`. The winner claims; others
+ships, eligibility gains a criterion and the tie-break gains a preference: prefer **replica-set
+members holding the newest mesh-durable `worktreeSnapshot` head** for S (CARBON_SHARDING §9.2),
+then lowest `hostID`. The winner claims; others
 observe the claim (§5.4) or the bumped generation (§4) and stand down. `resuscitatingSessions:
 Set<SessionID>` is the in-memory single-flight guard, mirroring `transferringSessions`
 (`AppStore.swift:1181`). Ties/races are *safe* by §4.2, not merely *rare* by election.
@@ -338,8 +339,9 @@ source:
 4. **Materialize the worktree** — `git fetch origin && git worktree add <path> <branch>` at the last
    durably-recoverable SHA (the pushed branch tip, else `baseSHA`). Wave 1 recovers committed+pushed
    state only (§2.1); once Carbon shards are held for S, this step is replaced by the shard
-   restore (CARBON_SHARDING §7.1: apply `history` + `worktreeSnapshot` packs, branch at the
-   recorded tip, re-dirty the tree to the snapshot — uncommitted edits byte-recovered).
+   restore (CARBON_SHARDING §9.1: apply `history` + `worktreeSnapshot` packs, branch at the
+   recorded tip, re-dirty the tree and replay the index — uncommitted and staged edits
+   byte-recovered).
 5. **Native memory** — if a peer can serve `<backendSessionID>.jsonl` (§5.5) place it and keep the
    id; else drop the id → fresh-context fallback (`SessionTransferImporter.swift:368-390`), agent
    re-primes from the Nucleic transcript.
@@ -369,18 +371,20 @@ exactly as it does `.tombstoned`/`.ready` today.
 What resuscitation needs to know about the shard layer:
 
 - **Producer (owning host):** `CarbonSnapshotter` — on a cadence (default 20 s while dirty) + at
-  turn boundaries, a throwaway-index `git write-tree` snapshot (untracked captured, `.gitignore`
-  respected; the `finalize(.auto)` recipe at `WorktreeManager.swift:449-476` generalized so the
-  session branch/index are never touched) → thin incremental pack → ≤2 MiB content-addressed
-  shards + a generation-stamped manifest (CARBON_SHARDING §4).
-- **Mirror (surviving peers):** `CarbonShardStore` + `CarbonSyncCoordinator`, the
+  turn boundaries, a throwaway-index `git write-tree` snapshot capturing **both** the working
+  files and the staged index (untracked captured, `.gitignore` respected; the `finalize(.auto)`
+  recipe at `WorktreeManager.swift:449-476` generalized so the session branch/index are never
+  touched) → thin incremental pack → ≤2 MiB encrypted content-addressed shards + a
+  generation-stamped manifest (CARBON_SHARDING §6).
+- **Mirror (replica set):** `CarbonShardStore` + `CarbonSyncCoordinator`, the
   `TranscriptMirrorStore`/`TranscriptSyncCoordinator` pattern with set-difference reconciliation
-  (CARBON_SHARDING §5–6). Every eligible member converges on the full shard set.
-- **Restore:** §6.3 step 4 is replaced by CARBON_SHARDING §7.1 — apply the manifest-chain packs,
-  branch at the recorded tip, two-tree `read-tree` to re-dirty the worktree to the snapshot.
+  (CARBON_SHARDING §7–8). Shards go to a deterministic **replica set** (R=2 beyond the owner,
+  hybrid rendezvous + pinned always-on members), not to every member.
+- **Restore:** §6.3 step 4 is replaced by CARBON_SHARDING §9.1 — apply the manifest-chain packs,
+  branch at the recorded tip, two-tree `read-tree` to re-dirty the worktree, replay the index.
   RPO = one snapshot cadence, published honestly (§8).
 - **Fencing composes:** manifests carry `(ownerDeviceID, ownerGeneration)`; a stale-generation
-  manifest never advances a head (CARBON_SHARDING §8), so the shard layer inherits §4's fence
+  manifest never advances a head (CARBON_SHARDING §10), so the shard layer inherits §4's fence
   rather than weakening it.
 - The shard layer's `nativeTranscript` stream also supersedes the §5.5 peer-pull as the durable
   path to true `--resume` fidelity.
