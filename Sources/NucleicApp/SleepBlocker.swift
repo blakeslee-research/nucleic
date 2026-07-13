@@ -1,57 +1,162 @@
 import Foundation
 import IOKit.pwr_mgt
 import NucleicCore
+import Observation
 
-/// Keeps the Mac awake while "Block Sleep" is on in Settings ▸ General. Holds an IOKit
-/// `PreventSystemSleep` assertion — the stronger assertion that keeps a closed-lid Mac in Dark Wake
-/// instead of allowing full system sleep — so long-running chats, builds, or agent work can
-/// continue. The display remains free to sleep.
+/// Smart Sleep has two power tiers:
+/// - Enabled with no local turn: `PreventSystemSleep` lets macOS use Dark Wake, keeping mesh
+///   maintenance possible without holding the machine in a full user wake.
+/// - A local turn in flight: the root helper leases `pmset disablesleep 1` (the lid-close
+///   override) while a normal idle-sleep assertion keeps the CPU fully available to the agent.
 ///
-/// A singleton so the one assertion is shared app-wide. The Settings toggle calls `setEnabled(_:)`
-/// on change, and `applyStoredSetting()` re-applies the persisted choice at launch. Off by default
-/// (opt-in): blocking sleep drains the battery, so nothing happens until the user asks for it.
 @MainActor
+@Observable
 final class SleepBlocker {
     static let shared = SleepBlocker()
-    private init() {}
+    private init() {
+        PowerHelperClient.shared.connectionLost = { [weak self] in
+            self?.helperConnectionLost()
+        }
+    }
 
     private static let preventSystemSleep = "PreventSystemSleep" as CFString
     private static let noAssertion = IOPMAssertionID(0)
-
-    /// `@AppStorage` key for the Settings switch. Off by default, so a plain `bool(forKey:)` (which
-    /// reads an unset key as `false`) is exactly right here — no need for the `object(forKey:) as?
-    /// Bool ?? true` opt-out dance used by on-by-default switches like the Dock bounce.
     static let enabledKey = "nucleic.power.blockSleep"
     static var isEnabled: Bool {
         UserDefaults.standard.bool(forKey: enabledKey)
     }
 
-    /// The in-flight IOKit power assertion while sleep is blocked. IOKit assertion ID zero is the
-    /// sentinel for "no assertion", so it also makes repeated enable/disable calls idempotent.
-    private var assertionID = noAssertion
+    private var darkWakeAssertionID = noAssertion
+    private var fullWakeActivityAssertionID = noAssertion
+    private var idleSleepActivity: NSObjectProtocol?
+    private var localTurnCount = 0
+    private var desiredFullWake = false
+    private var appliedFullWake = false
+    private var helperReconcileTask: Task<Void, Never>?
 
-    /// Begin the assertion if `enabled` and one isn't already held; end it if not. Idempotent — safe
-    /// to call after every toggle and at launch.
+    private(set) var helperState: PowerHelperState = .notRegistered
+    private(set) var lastError: String?
+
+    var requiresHelperApproval: Bool {
+        helperState == .requiresApproval || helperState == .notRegistered
+    }
+
     func setEnabled(_ enabled: Bool) {
-        if enabled, assertionID == Self.noAssertion {
-            var newAssertionID = Self.noAssertion
-            let result = IOPMAssertionCreateWithName(
-                Self.preventSystemSleep,
-                IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "Block Sleep is on in Nucleic Settings" as CFString,
-                &newAssertionID)
-            if result == kIOReturnSuccess {
-                assertionID = newAssertionID
-            }
-        } else if !enabled, assertionID != Self.noAssertion {
-            IOPMAssertionRelease(assertionID)
-            assertionID = Self.noAssertion
+        if enabled {
+            beginDarkWakeAssertion()
+            helperState = PowerHelperClient.shared.registerIfNeeded()
+        } else {
+            endDarkWakeAssertion()
+        }
+        reconcileLocalTier(enabled: enabled)
+    }
+
+    func updateLocalTurnCount(_ count: Int) {
+        localTurnCount = max(0, count)
+        reconcileLocalTier(enabled: Self.isEnabled)
+    }
+
+    func applyStoredSetting() {
+        setEnabled(Self.isEnabled)
+    }
+
+    func openHelperApprovalSettings() {
+        PowerHelperClient.shared.openApprovalSettings()
+    }
+
+    private func beginDarkWakeAssertion() {
+        guard darkWakeAssertionID == Self.noAssertion else { return }
+        var assertionID = Self.noAssertion
+        let result = IOPMAssertionCreateWithName(
+            Self.preventSystemSleep,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            "Smart Sleep is on in Nucleic Settings" as CFString,
+            &assertionID)
+        if result == kIOReturnSuccess {
+            darkWakeAssertionID = assertionID
+        } else {
+            lastError = "Could not create the Dark Wake assertion (IOKit \(result))."
         }
     }
 
-    /// Re-read the persisted switch and apply it. Called once at launch so a Mac that quit with the
-    /// setting on comes back holding the assertion.
-    func applyStoredSetting() {
-        setEnabled(Self.isEnabled)
+    private func endDarkWakeAssertion() {
+        guard darkWakeAssertionID != Self.noAssertion else { return }
+        IOPMAssertionRelease(darkWakeAssertionID)
+        darkWakeAssertionID = Self.noAssertion
+    }
+
+    private func reconcileLocalTier(enabled: Bool) {
+        desiredFullWake = enabled && localTurnCount > 0
+        if desiredFullWake, idleSleepActivity == nil {
+            idleSleepActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+                reason: "A local Nucleic agent is running")
+        } else if !desiredFullWake, let activity = idleSleepActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            idleSleepActivity = nil
+            endFullWakeActivity()
+        }
+        reconcileHelperLease()
+    }
+
+    private func reconcileHelperLease() {
+        guard helperReconcileTask == nil else { return }
+        helperReconcileTask = Task { [weak self] in
+            guard let self else { return }
+            while self.appliedFullWake != self.desiredFullWake {
+                let target = self.desiredFullWake
+                self.helperState = PowerHelperClient.shared.registerIfNeeded()
+                do {
+                    try await PowerHelperClient.shared.setFullWakeActive(target)
+                    self.appliedFullWake = target
+                    self.lastError = nil
+                    if target { self.declareRemoteUserActivity() }
+                    self.helperState = PowerHelperClient.shared.state
+                } catch {
+                    self.helperState = PowerHelperClient.shared.state
+                    self.lastError = error.localizedDescription
+                    if !target {
+                        // A dead XPC connection releases its server-side lease automatically.
+                        self.appliedFullWake = false
+                        self.endFullWakeActivity()
+                        break
+                    }
+                    try? await Task.sleep(for: .seconds(5))
+                }
+            }
+            self.helperReconcileTask = nil
+            if self.appliedFullWake != self.desiredFullWake {
+                self.reconcileHelperLease()
+            }
+        }
+    }
+
+    private func helperConnectionLost() {
+        guard appliedFullWake else { return }
+        appliedFullWake = false
+        endFullWakeActivity()
+        reconcileHelperLease()
+    }
+
+    /// Promote an already-running Dark Wake after the privileged lid-sleep override is active.
+    /// Remote activity keeps the components needed by an agent usable without pretending that a
+    /// person touched the local keyboard (which would unnecessarily light an open display).
+    private func declareRemoteUserActivity() {
+        var assertionID = fullWakeActivityAssertionID
+        let result = IOPMAssertionDeclareUserActivity(
+            "A local Nucleic agent started during Dark Wake" as CFString,
+            IOPMUserActiveType(kIOPMUserActiveRemote),
+            &assertionID)
+        if result == kIOReturnSuccess {
+            fullWakeActivityAssertionID = assertionID
+        } else {
+            lastError = "Could not promote Dark Wake for the local agent (IOKit \(result))."
+        }
+    }
+
+    private func endFullWakeActivity() {
+        guard fullWakeActivityAssertionID != Self.noAssertion else { return }
+        IOPMAssertionRelease(fullWakeActivityAssertionID)
+        fullWakeActivityAssertionID = Self.noAssertion
     }
 }

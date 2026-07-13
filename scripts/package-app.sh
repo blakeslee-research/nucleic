@@ -117,6 +117,8 @@ SCRATCH_ARGS="$(bash "$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
 
 echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
 NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS -c "$CONFIG" --product "$PRODUCT"
+NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS -c "$CONFIG" \
+  --product nucleic-power-helper
 BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS -c "$CONFIG" --product "$PRODUCT" --show-bin-path)"
 
 # Build number: ./VERSION (release-maintained, monotonic) → env override → git commit count.
@@ -132,6 +134,33 @@ mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 # Executable — keep the channel's product name so the OS process name is preserved
 # even when launched from the bundle.
 cp "$BIN_DIR/$PRODUCT" "$CONTENTS/MacOS/$PRODUCT"
+
+# Smart Sleep's root helper. SMAppService installs this bundled launch daemon after one-time
+# Background Item approval; its XPC lease toggles pmset's closed-lid SleepDisabled flag only while
+# a local agent turn is in flight. Each channel gets an independent service label so dev/canary/
+# release builds can coexist.
+POWER_SERVICE="xyz.blakeslee.nucleic.power-helper.${BUNDLE_ID##*.}"
+POWER_HELPER="$CONTENTS/MacOS/nucleic-power-helper"
+POWER_DAEMONS="$CONTENTS/Library/LaunchDaemons"
+mkdir -p "$POWER_DAEMONS"
+cp "$BIN_DIR/nucleic-power-helper" "$POWER_HELPER"
+cat > "$POWER_DAEMONS/$POWER_SERVICE.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$POWER_SERVICE</string>
+    <key>BundleProgram</key>
+    <string>Contents/MacOS/nucleic-power-helper</string>
+    <key>MachServices</key>
+    <dict><key>$POWER_SERVICE</key><true/></dict>
+    <key>AssociatedBundleIdentifiers</key>
+    <array><string>$BUNDLE_ID</string></array>
+</dict>
+</plist>
+PLIST
+echo "  • embedded Smart Sleep helper ($POWER_SERVICE)"
 
 # SwiftPM resource bundles must ship inside the app — `Bundle.module` resolves them
 # via Bundle.main.resourceURL (= Contents/Resources).
@@ -426,6 +455,10 @@ for nested in "$CONTENTS/Frameworks"/*.framework; do
   codesign --force ${RT_FLAG[@]+"${RT_FLAG[@]}"} "${TS_FLAG[@]}" --sign "$SIGN_ID" "$nested"
 done
 shopt -u nullglob
+
+# The root helper is nested code and must be signed before the enclosing app. Its embedded
+# __info_plist carries SMAuthorizedClients, which launchd enforces before accepting privileged XPC.
+sign_one "$POWER_HELPER"
 
 # The embedded in-guest agent is nested code — sign it inside-out (like Sparkle) so the app's final
 # --deep --strict verify passes and, for a real identity, its designated requirement is STABLE across

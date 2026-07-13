@@ -432,6 +432,26 @@ public actor PeerClient {
         }
     }
 
+    /// Force a post-wake convergence pass. A Dark Wake may run user space only briefly and can
+    /// break a transport without delivering every live update. Reconnecting LAN/relay sessions
+    /// runs the normal hello bootstrap; surviving tailnet sessions explicitly pull authoritative
+    /// snapshots and send fresh cast cursors so the peer replays every retained gap.
+    public func refreshAfterWake(reconnectStaleTransports: Bool = true) async {
+        if reconnectStaleTransports { await networkPathChanged() }
+        let clients = liveClients
+        for (deviceID, client) in clients {
+            await client.send(.listSessions)
+            await client.send(.listDashboard)
+            if peerCapabilities[deviceID]?.canListPeers == true {
+                await client.send(.listPeers)
+            }
+            if peerCapabilities[deviceID]?.canCast == true, let castCursorProvider {
+                await client.send(.castSubscribe(CastSubscribe(
+                    cursors: await castCursorProvider())))
+            }
+        }
+    }
+
     // MARK: - Session transfer channel (mesh P5)
 
     /// Whether a peer is connected and advertised that it can receive a session transfer.

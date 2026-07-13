@@ -281,6 +281,7 @@ private struct NotificationSettingsTab: View {
 private struct GeneralSettingsTab: View {
     @AppStorage(StreakBadge.showKey) private var showStreak = true
     @AppStorage(SleepBlocker.enabledKey) private var blockSleep = false
+    @State private var sleepBlocker = SleepBlocker.shared
     @AppStorage(TriageLabelStyle.encouragingKey) private var encouragingTriageLabels = true
     @AppStorage(SingularityPreparation.enabledKey) private var singularityPreparation = false
     @AppStorage(MoveDiagnostics.loggingEnabledKey) private var smartMoveLogging = false
@@ -296,14 +297,26 @@ private struct GeneralSettingsTab: View {
             }
 
             Section("Power") {
-                Toggle("Block Sleep", isOn: $blockSleep)
+                Toggle("Smart Sleep", isOn: $blockSleep)
                     .onChange(of: blockSleep) { _, isOn in
-                        SleepBlocker.shared.setEnabled(isOn)  // start/stop the assertion immediately
+                        sleepBlocker.setEnabled(isOn)
                     }
-                Text("Prevents your Mac from going to sleep while Nucleic is running, so long chats, "
-                     + "builds, and agent work aren't interrupted, even when the lid is closed. "
-                     + "The display can still sleep.")
+                Text("Blocks sleep while agents are running, uses DarkWake when no agents are "
+                     + "running to preserve power while staying up-to-date.")
                     .settingsCaption()
+                if blockSleep, sleepBlocker.requiresHelperApproval {
+                    Button("Approve Smart Sleep Helper…") {
+                        sleepBlocker.openHelperApprovalSettings()
+                    }
+                    Text("Background Item approval is required to keep local agents running "
+                         + "with the lid closed.")
+                        .settingsCaption()
+                }
+                if blockSleep, let error = sleepBlocker.lastError {
+                    Text(error)
+                        .settingsCaption()
+                        .foregroundStyle(.red)
+                }
             }
 
             Section("To-dos") {

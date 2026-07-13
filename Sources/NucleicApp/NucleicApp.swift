@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import NucleicCore
 
@@ -200,9 +201,7 @@ struct NucleicApp: App {
                 // squeezed window degrades gracefully instead of breaking.
                 .frame(minWidth: 720, minHeight: 480)
                 .task {
-                    // Re-arm the sleep-blocking assertion if the user last left "Block sleep" on
-                    // (Settings ▸ General ▸ Power). The assertion is in-memory only, so a relaunch
-                    // otherwise drops it silently.
+                    // Re-arm Smart Sleep's always-on Dark Wake baseline after relaunch.
                     SleepBlocker.shared.applyStoredSetting()
                     // Wire the host-side computer-use surface (VZVirtualMachineView framebuffer capture
                     // + HID) so macOS-VM computer use runs SIP-free through the guest's virtual display
@@ -244,6 +243,24 @@ struct NucleicApp: App {
                     // provisioning when it fires) and after the surface host is wired at line above, so
                     // the macOS re-provision can drive the guest. No-op when every base is current.
                     Task { await store.reprovisionStaleMacVMBasesIfNeeded() }
+                    // Task.sleep does not itself wake a sleeping Mac. When Dark Wake gives this
+                    // process CPU time, the overdue timer resumes and pulls every durable mesh gap.
+                    Task {
+                        while !Task.isCancelled {
+                            try? await Task.sleep(for: .seconds(60))
+                            guard SleepBlocker.isEnabled else { continue }
+                            await store.reconcileMeshDuringDarkWake()
+                        }
+                    }
+                }
+                .onChange(of: store.localTurnInFlightCount, initial: true) { _, count in
+                    SleepBlocker.shared.updateLocalTurnCount(count)
+                }
+                .onReceive(
+                    NSWorkspace.shared.notificationCenter.publisher(
+                        for: NSWorkspace.didWakeNotification)
+                ) { _ in
+                    Task { await store.reconcileMeshAfterWake() }
                 }
         }
         .windowToolbarStyle(.unified)

@@ -72,6 +72,7 @@ let darwinOnlyTargets: [Target] = [
         name: "NucleicApp",
         dependencies: [
             "NucleicCore",
+            "NucleicPowerProtocol",
             .product(name: "SwiftTerm", package: "SwiftTerm"),
             // Auto-update for direct (non-App-Store) distribution. macOS-only.
             .product(name: "Sparkle", package: "Sparkle"),
@@ -92,6 +93,21 @@ let darwinOnlyTargets: [Target] = [
             .unsafeFlags(["-Xlinker", "-weak_framework", "-Xlinker", "FoundationModels"]),
         ],
         plugins: ["EmbedGitCommit"]),
+    .target(
+        name: "NucleicPowerProtocol",
+        swiftSettings: [.define(channelDefine)]),
+    .executableTarget(
+        name: "NucleicPowerHelper",
+        dependencies: ["NucleicPowerProtocol"],
+        exclude: ["Info.plist"],
+        linkerSettings: [
+            .unsafeFlags([
+                "-Xlinker", "-sectcreate",
+                "-Xlinker", "__TEXT",
+                "-Xlinker", "__info_plist",
+                "-Xlinker", Context.packageDirectory + "/Sources/NucleicPowerHelper/Info.plist",
+            ]),
+        ]),
     // Prebuild plugin: stamps the built-from commit into a generated `GitCommit.swift`
     // at build time, so the hash is baked into the binary (correct even on a
     // packaged beta / rc / stable archive, where git isn't present at runtime).
@@ -195,6 +211,7 @@ let package = Package(
     ] + (onLinux ? [] : [
         // Product (binary / process) name varies by channel — see `appProductName`.
         .executable(name: appProductName, targets: ["NucleicApp"]),
+        .executable(name: "nucleic-power-helper", targets: ["NucleicPowerHelper"]),
         // Adapter-contract test stubs (fed to NucleicCoreTests). Darwin-only: they lean on
         // Foundation surfaces corelibs doesn't ship (`FileHandle.bytes`), and the core test
         // suite they feed runs on Darwin.
