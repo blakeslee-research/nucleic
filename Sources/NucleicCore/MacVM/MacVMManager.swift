@@ -154,7 +154,7 @@ public actor MacVMManager {
             execInFlight[name] = max(0, (execInFlight[name] ?? 0) - 1)
             lastExecActiveAt[name] = Date()
         }
-        return try await engine.run(name: name, command: command, workdir: workdir, env: env)
+        return try await engine.run(name: name, command: command, workdir: workdir, env: env, tap: true)
     }
 
     /// Perform one computer-use action (screenshot / click / type / ax_dump / ax_press / …) in the

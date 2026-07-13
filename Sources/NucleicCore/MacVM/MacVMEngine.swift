@@ -555,10 +555,26 @@ public actor MacVMEngine {
 
     /// Convenience one-shot used by the `mac_vm_exec` tool: run a shell `command` inside the guest and
     /// return its exit code plus captured stdout/stderr — the macOS analogue of `runOnHost`.
+    ///
+    /// `tap` controls whether the command and its output mirror into the guest's background-output tail
+    /// (the live monitor's "Background output" console). Only the user-facing tool path opts in; internal
+    /// housekeeping runs (the resource probe's `vm_stat`/`top`, computer-use cursor probes, MDM, host-path
+    /// setup) leave it `false` so the console stays a faithful mirror of `mac_vm_exec` — not a dumping
+    /// ground for the polling probes that would otherwise drown out the user's own output.
     public func run(
-        name: String, command: String, workdir: String?, env: [String: String] = [:]
+        name: String, command: String, workdir: String?, env: [String: String] = [:],
+        tap: Bool = false
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         let handle = try await execHandle(name: name, workdir: workdir, env: env, remoteBody: command)
+        guard tap else {
+            // Untapped (internal) run: just drain both streams concurrently, no background-log echo.
+            async let out = Self.collect(handle.stdoutLines)
+            async let err = Self.collect(handle.stderrLines)
+            let stdout = await out
+            let stderr = await err
+            let code = await handle.wait()
+            return (code, stdout, stderr)
+        }
         // Echo the command into the guest's background-output tail, then drain both streams concurrently
         // — tapping each line into that same tail as it arrives so the live monitor can show the running
         // command's output under its static screen. Concurrent drain avoids deadlocking on a full stderr
