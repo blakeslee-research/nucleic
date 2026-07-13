@@ -288,8 +288,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
         // macOS-VM bridge: when this run opts in AND a VM manager is wired, expose `mac_vm_exec`.
         // Its handler is the sole gate (every call surfaces an approval, never auto-approved) and,
-        // once granted, boots/reuses this session's isolated macOS VM and runs the command inside
-        // it over SSH — the Mac-native, per-agent alternative to the shared-host `host_exec`.
+        // once granted, boots/reuses this session's isolated macOS VM and runs the command through
+        // its vsock agent — the Mac-native, per-agent alternative to shared-host `host_exec`.
         if run.allowMacVMExec, macVMManager != nil {
             let hostWorktree = run.worktree
             await server.registerMacVMExec(token: token) { [weak self] call in
@@ -1341,8 +1341,8 @@ public actor ClaudeCodeBackend: AgentBackend {
     }
 
     /// Gate + run a `mac_vm_exec` call: it boots or reuses **this session's own** isolated macOS VM and
-    /// runs the command inside it over SSH. `hostWorktree` is shared into the VM so the build sees the
-    /// repo (guest path `/Volumes/My Shared Files/workspace`). Because each session gets a distinct VM,
+    /// runs the command through its vsock agent. `hostWorktree` is shared into the VM so the build sees the
+    /// repo, mounted directly at its original absolute host path. Because each session gets a distinct VM,
     /// there is no shared-host concurrency gate — parallel agents don't collide the way they do on
     /// `host_exec`. For the same reason the VM is disposable and can't escape onto the shared host,
     /// **Auto mode approves every call without prompting**; interactive sessions surface an explicit
@@ -1396,14 +1396,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
         let vmName = MacVMManager.vmName(for: sid)
         let shareName = "workspace"
-        let sharePath = "/Volumes/My Shared Files/\(shareName)"
-        // Run from the re-created **identical host path** (so build artifacts that hardcode it resolve),
-        // falling back to the share path since host-path re-creation is best-effort — see
-        // MacVMEngine+HostPaths. The command is wrapped with a resilient `cd`, so the spec/run `workdir`
-        // is left nil (remoteScript's strict `cd || exit 1` would abort if the identical path were
-        // absent). The identical path is what we advertise as the guest working directory.
+        // Boot mounts the custom-tagged share directly here and fails readiness if attachment fails.
         let guestWorkdir = hostWorktree
-        let cdPrefix = MacVMSpec.workdirPrefix([guestWorkdir, sharePath])
         // Honor the user's configured per-session VM resources + SSH account (Settings ▸ Virtual
         // Machines), not the bare `MacVMSpec` defaults.
         let spec = MacVMSpec(
@@ -1441,7 +1435,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     icon: "play.fill")),
                 nativeType: nil)
             let result = try await manager.run(
-                name: name, command: cdPrefix + call.command, workdir: nil)
+                name: name, command: call.command, workdir: guestWorkdir)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))

@@ -1,8 +1,9 @@
 import Foundation
 
-/// Generates a friendly session name as three hyphenated dictionary words
-/// (e.g. `amber-quiet-otter`), used as both the display title and the worktree
-/// branch slug when the user creates a chat without naming it.
+/// Generates a friendly session name as three hyphenated dictionary words plus
+/// a four-character alphanumeric suffix (e.g. `amber-quiet-otter-a1B2`), used
+/// as both the display title and the worktree branch slug when the user creates
+/// a chat without naming it.
 public enum RandomName {
     private static let adjectives = [
         "amber", "brisk", "calm", "dapper", "eager", "fuzzy", "gentle", "hazy",
@@ -22,23 +23,34 @@ public enum RandomName {
         "ferret", "gecko", "ibis", "koala", "lemur", "newt", "panda", "quail",
         "robin", "seal", "toad", "urchin", "viper", "weasel",
     ]
+    private static let suffixCharacters = Array(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 
     public static func generate() -> String {
         let a = adjectives.randomElement() ?? "amber"
         let b = textures.randomElement() ?? "quiet"
         let c = animals.randomElement() ?? "otter"
-        return "\(a)-\(b)-\(c)"
+        let suffix = String((0..<4).compactMap { _ in suffixCharacters.randomElement() })
+        return "\(a)-\(b)-\(c)-\(suffix)"
     }
 
     /// Whether a title looks like one this generator produced — three lowercase
-    /// hyphenated words — i.e. an unnamed chat, still eligible to be auto-renamed
-    /// from its first message (an explicit title isn't). Structural rather than exact
-    /// word-list membership so it's robust to the lists evolving.
+    /// hyphenated words followed by a four-character alphanumeric suffix — i.e.
+    /// an unnamed chat, still eligible to be auto-renamed from its first message
+    /// (an explicit title is not). Structural rather than exact
+    /// word-list membership so it is robust to the lists evolving.
     public static func isGenerated(_ title: String) -> Bool {
         let parts = title.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return false }
-        return parts.allSatisfy { part in
+        if parts.count == 3 {
+            return parts.allSatisfy { part in
+                !part.isEmpty && part.allSatisfy { ("a"..."z").contains($0) }
+            }
+        }
+        guard parts.count == 4, let suffix = parts.last, suffix.count == 4 else { return false }
+        let wordsAreLowercase = parts.dropLast().allSatisfy { part in
             !part.isEmpty && part.allSatisfy { ("a"..."z").contains($0) }
         }
+        let suffixIsAlphanumeric = suffix.allSatisfy { suffixCharacters.contains($0) }
+        return wordsAreLowercase && suffixIsAlphanumeric
     }
 }

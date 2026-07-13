@@ -91,6 +91,7 @@ struct NucleicApp: App {
                     // means no acquire seam, so it joins the lock system on observe/release only.
                     return CodexExecBackend(
                         containerManager: containerManager,
+                        macVMManager: macVMManager,
                         conflictCoordinator: conflictCoordinator,
                         approvalServerRegistry: approvalServerRegistry)
                 case .claudeCode:

@@ -89,13 +89,13 @@ framework, and a policy actor above it that owns per-session lifecycle. All unde
                                      ▼
                         ┌──── macOS guest (the clone) ────┐
                         │  agent@<nat-ip>, sshd, toolchain │
-                        │  repo at /Volumes/My Shared Files/workspace (virtiofs)
+                        │  repo at original /Users/... path (virtiofs)
                         └──────────────────────────────────┘
 ```
 
 | Type | Isolation | Responsibility |
 | --- | --- | --- |
-| `MacVMEngine` | `actor` | Mechanism over `Virtualization`. Owns the base bundle, clones, restore image, host SSH key; boots each clone on its own serial `VZVirtualMachine` queue; `exec`s over SSH. Daemonless. |
+| `MacVMEngine` | `actor` | Mechanism over `Virtualization`. Owns the base bundle, clones, restore image, persisted identity; boots each clone on its own serial `VZVirtualMachine` queue; execs over vsock. Daemonless. |
 | `MacVMEngine+Base` | extension | `MacVMBundle` on-disk layout, base resolution (prebuilt-or-built), CoW cloning, the VZ config builder, and the one-time `buildBaseImage()` install flow. |
 | `MacVMManager` | `actor` | Policy: per-session naming, ref-counted idle timers, teardown, launch reconcile, and the concurrent-guest ceiling. Injected like `ContainerManager`. |
 | `MacVMSpec` | value | `MacVMSpec` (name, cpus, memoryGiB, mounts, workdir, env, idleTimeout, sshUser), plus `MacVMError`, `MacVMResourceSample`, `MacVMBaseProgress`, `MacVMEntry`. |
@@ -333,35 +333,27 @@ legacy sshd surface for manual debugging).
 
 ---
 
-## 6. File sharing — virtiofs automount
+## 6. File sharing — virtiofs at the original path
 
-The session's repo/worktree is surfaced to the guest as a **virtiofs** share. Unlike the Linux
-container's identical-path bind mounts, a macOS guest auto-mounts virtiofs shares under
-`/Volumes/My Shared Files/<name>/` (`VZVirtioFileSystemDeviceConfiguration` with the
-`macOSGuestAutomountTag`), so the guest path is derived from the share **name**, not the host path.
-`mac_vm_exec` shares the run's worktree under the fixed name **`workspace`**, so the agent's default
-working directory is **`/Volumes/My Shared Files/workspace`**. No in-guest mount action is required —
-the automount tag does it.
+The session's repo/worktree is exposed as a custom-tagged `VZSingleDirectoryShare`. After the
+native guest agent becomes ready, Nucleic creates a clone of the host workdir path inside the guest
+and runs:
 
-### 6.1 Host-path re-creation
+```sh
+sudo mount_virtiofs nucleic-mount-0 /Users/<host-user>/.../<worktree>
+```
 
-Because the guest sees the repo at a *different* path than the host, any build artifact that captured
-an absolute path — SwiftPM's `.build`, Xcode DerivedData, `compile_commands.json`, `.o` debug maps,
-generated project references, package caches — points at a directory that doesn't exist in the guest,
-and the build fails. To fix this the engine re-creates each share's **original host path** inside the
-guest once the agent is ready (`MacVMEngine+HostPaths.swift`, driven by
-`MacVMSpec.Mount.recreateHostPath`, default on). The mechanism is per-OS:
+Consequently the guest sees a real virtiofs mount at exactly the same absolute path as the host.
+There is no project symlink and no project copy under `/Volumes/My Shared Files`. Auxiliary mounts
+that opt out of host-path recreation may still use Apple's `macOSGuestAutomountTag`.
 
-* **macOS** — the guest **symlinks** the original host path → `/Volumes/My Shared Files/<name>`
-  (macOS only automounts virtiofs at that fixed location; arbitrary mount points aren't supported).
-  The provisioned `agent` account's passwordless sudo creates the parent chain + the link, and only a
-  path that's absent or already a symlink is touched — a real directory is never clobbered.
-* **Linux** — the guest **bind-mounts** the share at the identical path, so it's a real directory
-  backed by the same virtiofs inode (matching the container's identical-path model), falling back to a
-  symlink if the bind can't be made (see [LINUX_VM.md](LINUX_VM.md)).
+Mounting is part of VM readiness, not best-effort setup. Nucleic safely migrates the precise legacy
+symlink it previously created, refuses to hide unrelated symlinks or non-empty guest directories,
+and fails boot if a required share cannot be mounted. The operation recognizes an already-mounted
+path, which makes it safe after suspend/resume.
 
-The step is idempotent (safe on every boot / clone restart) and best-effort — a share that can't be
-reconstructed logs and is skipped; the build just falls back to the guest share path.
+Linux retains its separate multi-directory virtiofs device plus identical-path bind mount; see
+[LINUX_VM.md](LINUX_VM.md).
 
 ---
 
@@ -393,7 +385,7 @@ registered in `MCPApprovalServer` (`registerMacVMExec` / `MacVMExecCall` / `MacV
   unless the user chose "Allow for this session". It **requires a `reason`** (the schema demands it;
   empty/vague is refused at the choke point) that's shown on the approval.
 - **On approval** (`ClaudeCodeBackend.handleMacVMExecCall`): boot or reuse **this session's own** VM
-  (`MacVMManager.ensureRunning`, sharing the worktree in as `workspace`), run the command over SSH,
+  (`MacVMManager.ensureRunning`, sharing the worktree in as `workspace`), run the command through the native vsock agent,
   and return `{exit_code, stdout, stderr}`. The first call boots a fresh clone (a couple of minutes);
   later calls in the session reuse the running VM. The idle timer is re-armed after the turn.
 

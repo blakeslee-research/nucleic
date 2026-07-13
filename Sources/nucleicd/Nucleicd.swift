@@ -298,6 +298,7 @@ struct Nucleicd {
             case .codexExec:
                 return CodexExecBackend(
                     containerManager: containerManager,
+                    macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
                     approvalServerRegistry: approvalServerRegistry)
             case .claudeCode:

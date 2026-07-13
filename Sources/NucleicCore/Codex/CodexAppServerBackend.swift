@@ -351,7 +351,12 @@ public actor CodexAppServerBackend: AgentBackend {
                     "approvalPolicy": .string(configuration.approvalPolicy),
                     "approvalsReviewer": .string(Self.approvalsReviewer(
                         autoApprove: run.autoApprove)),
-                    "sandbox": .string((run.sandbox ?? .workspaceWrite).rawValue),
+                    // Inside a Nucleic Control container the box itself is the isolation boundary, and
+                    // Codex's own OS sandbox (bwrap/landlock) can't nest in the container's capability
+                    // set — it fails before the command runs ("bwrap: Unexpected capabilities…"). So a
+                    // containerized run disables the inner sandbox (danger-full-access); a run that
+                    // wants a fresh box uses the `linux_container` MCP tool. Host runs keep the default.
+                    "sandbox": .string((isHostRun ? (run.sandbox ?? .workspaceWrite) : .fullAccess).rawValue),
                 ]
                 if let model = run.model { startParams["model"] = .string(model) }
                 // Nucleic's environment guidance is additional, not a base-prompt override.
