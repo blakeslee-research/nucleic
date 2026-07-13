@@ -98,6 +98,10 @@ export function mintClaims(opts: {
   };
 }
 
-/** Membership tokens live ~90 days; connection tokens ~2 minutes. */
+/** Membership tokens live ~90 days; connection tokens ~5 minutes. The connection token is
+ * routing-only (E2EE content, revocable per-device via the KV denylist), and clients cache and
+ * reuse it across reconnects — a 5-minute window lets the fast path back from an iOS lock/unlock
+ * reuse the same token instead of re-minting, without meaningfully widening a leaked token's
+ * blast radius. */
 export const MEMBERSHIP_TTL = 90 * 24 * 60 * 60;
-export const CONNECTION_TTL = 120;
+export const CONNECTION_TTL = 300;

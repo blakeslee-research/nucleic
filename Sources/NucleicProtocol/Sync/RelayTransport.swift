@@ -55,12 +55,27 @@ public enum RelayAPI {
         }
     }
 
+    /// A minted connection token and the instant it stops being accepted on the `/relay` upgrade.
+    /// The token is a stateless HMAC bearer (verified server-side with no KV read on the hot path)
+    /// and isn't enforced single-use, so a caller may cache it and reuse it on a reconnect until
+    /// `expiresAt` — skipping the `connectionToken` POST round-trip (a cold TLS handshake to the
+    /// relay after an iOS suspension) on the fast path back from a lock.
+    public struct MintedConnectionToken: Sendable, Equatable {
+        public let token: String
+        public let expiresAt: Date
+        public init(token: String, expiresAt: Date) {
+            self.token = token
+            self.expiresAt = expiresAt
+        }
+    }
+
     /// Trade a long-lived membership token for the short-lived connection token the WebSocket
     /// upgrade requires (`POST /v1/relay/connect`). Both tiers are HMAC-stateless server-side;
-    /// this is one small authenticated POST right before dialing.
-    public static func connectionToken(
+    /// this is one small authenticated POST right before dialing. Returns the token with its
+    /// expiry so a caller can cache and reuse it within its TTL.
+    public static func mintConnectionToken(
         base: URL, membershipToken: String, session: URLSession = .shared
-    ) async throws -> String {
+    ) async throws -> MintedConnectionToken {
         var request = URLRequest(url: base.appendingPathComponent("/v1/relay/connect"))
         request.httpMethod = "POST"
         request.timeoutInterval = 10
@@ -71,7 +86,19 @@ public enum RelayAPI {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let token = json["token"] as? String
         else { throw Error.badResponse }
-        return token
+        // `exp` is Unix-epoch seconds; fall back to a conservative near-term expiry if absent so a
+        // cache built on it never over-trusts an old token.
+        let exp = (json["exp"] as? Double).map { Date(timeIntervalSince1970: $0) }
+            ?? Date().addingTimeInterval(60)
+        return MintedConnectionToken(token: token, expiresAt: exp)
+    }
+
+    /// Back-compat convenience: just the connection-token string (host/room callers that don't
+    /// cache). Prefer `mintConnectionToken` where the expiry matters.
+    public static func connectionToken(
+        base: URL, membershipToken: String, session: URLSession = .shared
+    ) async throws -> String {
+        try await mintConnectionToken(base: base, membershipToken: membershipToken, session: session).token
     }
 }
 
@@ -624,8 +651,18 @@ public final class RelayFrameChannel: FrameChannel, @unchecked Sendable {
     ) async throws -> RelayFrameChannel {
         let token = try await RelayAPI.connectionToken(
             base: base, membershipToken: membershipToken, session: session)
+        return try await dial(base: base, connectionToken: token, session: session)
+    }
+
+    /// Open the room WebSocket with an already-obtained connection token — the fast reconnect path,
+    /// where the caller reuses a still-valid cached token and skips the `connectionToken` POST. A
+    /// stale/expired token surfaces as a rejected upgrade (`RelayWebSocket.connect` throws), which
+    /// the caller catches to re-mint and retry.
+    public static func dial(
+        base: URL, connectionToken: String, session: URLSession = .shared
+    ) async throws -> RelayFrameChannel {
         let socket = try await RelayWebSocket.connect(
-            url: RelayAPI.webSocketURL(base: base, connectionToken: token), session: session)
+            url: RelayAPI.webSocketURL(base: base, connectionToken: connectionToken), session: session)
         return RelayFrameChannel(socket: socket, host: base.host ?? "relay")
     }
 
