@@ -275,7 +275,17 @@ extension MacVMEngine {
         //       provisioning surface binds its `VZVirtualMachineView` on the main thread, but the VM
         //       itself runs off-main like every other VM.
         let mac = Self.randomMAC()
-        let mount = MacVMSpec.Mount(host: stageDir.path, name: "nucleic-provision", readOnly: false)
+        // The provisioning share is auxiliary/ephemeral and MUST opt out of host-path recreation
+        // (`recreateHostPath: false`) so it retains Apple's automount at
+        // `/Volumes/My Shared Files/nucleic-provision`. Unlike a session repo — which the in-guest
+        // agent mounts at its original host path with `mount_virtiofs` once it's ready — this base
+        // build is driven entirely by HID *before any agent exists* and before sudo is passwordless,
+        // so nothing in the guest can run `mount_virtiofs`. Automount is the only way the staged
+        // bootstrap/provisioner/STATUS files become reachable at the fixed guest path the HID launch
+        // and `provisionBootstrapScript` expect. (Leaving this a default direct mount is what silently
+        // broke provisioning when the mounting system moved repo shares off `/Volumes/My Shared Files`.)
+        let mount = MacVMSpec.Mount(
+            host: stageDir.path, name: "nucleic-provision", readOnly: false, recreateHostPath: false)
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
             mac: mac, mounts: [mount])
