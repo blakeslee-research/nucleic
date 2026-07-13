@@ -61,16 +61,13 @@ import Testing
 
     @Test func codexUsageEventRoundTrips() throws {
         // Locks the new `.codexUsage` kind through the real CBOR wire path (tag discriminator
-        // + nested optional windows).
+        // + nested optional window).
         let event = AgentEvent(
             sessionID: SessionID(rawValue: "s1"), seq: 7,
             at: Date(timeIntervalSince1970: 1_700_000_000), backend: .codex,
             nativeType: "account/rateLimits/updated",
             kind: .codexUsage(CodexUsage(
-                primary: CodexUsageWindow(
-                    utilization: 42.5, windowMinutes: 300,
-                    resetsAt: Date(timeIntervalSince1970: 1_700_003_600)),
-                secondary: CodexUsageWindow(utilization: 12, windowMinutes: 10080, resetsAt: nil))))
+                weekly: CodexUsageWindow(utilization: 12, windowMinutes: 10080, resetsAt: nil))))
         #expect(try roundTrip(event) == event)
     }
 
