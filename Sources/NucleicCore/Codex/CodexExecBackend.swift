@@ -1,9 +1,16 @@
 import Foundation
 
 /// `AgentBackend` over `codex exec --json` — the **unattended** Codex path (ADAPTERS §3), for
-/// `ApprovalPolicy.fixed` runs. `codex exec` has no approval channel, so it is fail-closed:
-/// `interactiveApprovals = false`, run with `--ask-for-approval never` inside a sandbox. Its
-/// JSONL surface is a distinct snake_case schema decoded by `CodexExecDecoder`.
+/// `ApprovalPolicy.fixed` runs. `codex` has no *native* approval channel here, so its own
+/// command/file execution is fail-closed: `interactiveApprovals = false`, run with
+/// `--ask-for-approval never` inside a sandbox. Its JSONL surface is a distinct snake_case schema
+/// decoded by `CodexExecDecoder`.
+///
+/// A containerized run still exposes Nucleic's own MCP platform tools (`host_exec`, the VM tools,
+/// `linux_container`, `check_conflict`, …) at parity with the app-server backend — those are gated
+/// through Nucleic's `ApprovalCoordinator` (Nucleic is the interactive channel) and resolved via
+/// `respond`, independent of Codex's absent native seam. Nested containers are unsupported, so
+/// `linux_container` is how a run gets a fresh sandbox.
 ///
 /// Like the other backends each turn is a single-shot process: `start` runs `codex exec`;
 /// `resume` runs `codex exec resume <sessionId>`. Validated against codex-cli 0.141.0.
@@ -35,10 +42,18 @@ public actor CodexExecBackend: AgentBackend {
 
     private let configuration: Configuration
     private let processHost: ProcessHost
-    public let approvals: ApprovalCoordinator  // unused (no interactive approvals); kept for parity
+    /// Codex's *native* command/file approvals don't exist here (`--ask-for-approval never`), but the
+    /// Nucleic MCP platform tools below (`host_exec`, `linux_container`, the VM tools) are gated
+    /// through this coordinator — Nucleic is the interactive channel — and resolved via `respond`.
+    public let approvals: ApprovalCoordinator
     /// Optional sandbox orchestrator: execs `codex exec` inside a vsock control container when a run
     /// carries one (isolation for unattended/autoship runs). `nil` → always host.
     private let containerManager: ContainerManager?
+    /// Provider-neutral Nucleic platform-tool runtime (shared with Claude): serves the MCP platform
+    /// tools (`host_exec`, the VM tools, `linux_container`) plus Nucleic-owned tools for a
+    /// containerized run, at parity with the app-server backend. Nested containers aren't supported,
+    /// so `linux_container` is how a run gets a *fresh* sandbox.
+    private let platformToolRuntime: ClaudeCodeBackend
     private var activeContainerName: String?
     /// Conflict coordinator + approval-server registry — for the git/gh/command interceptor only.
     /// `codex exec` runs `--ask-for-approval never`, so there is no interactive seam to *acquire*
@@ -63,6 +78,7 @@ public actor CodexExecBackend: AgentBackend {
         processHost: ProcessHost = ProcessHost(),
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
         containerManager: ContainerManager? = nil,
+        macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
@@ -70,6 +86,11 @@ public actor CodexExecBackend: AgentBackend {
         self.processHost = processHost
         self.approvals = approvals
         self.containerManager = containerManager
+        self.platformToolRuntime = ClaudeCodeBackend(
+            processHost: processHost, approvals: approvals,
+            containerManager: containerManager, macVMManager: macVMManager,
+            conflictCoordinator: conflictCoordinator,
+            approvalServerRegistry: approvalServerRegistry)
         self.conflictCoordinator = conflictCoordinator
         self.approvalServerRegistry = approvalServerRegistry
     }
@@ -93,7 +114,14 @@ public actor CodexExecBackend: AgentBackend {
     }
 
     public func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {
-        throw BackendError.unsupported("codex exec has no interactive approvals (fail-closed)")
+        // Codex's *native* command/file approvals don't exist here (`--ask-for-approval never`), but
+        // Nucleic's own MCP platform tools (`host_exec`, `linux_container`, the VM tools) are gated
+        // through the shared ApprovalCoordinator — Nucleic is the interactive channel — so resolve
+        // against it, exactly as the app-server backend does.
+        let outcome = await approvals.resolve(approvalID, decision, by: responder)
+        if outcome == .unknownID {
+            throw BackendError.protocolViolation("No outstanding approval \(approvalID)")
+        }
     }
 
     public func interrupt() async {
@@ -136,7 +164,11 @@ public actor CodexExecBackend: AgentBackend {
 
         let stderrTail = CodexExecStderrTail()
         do {
-            let prompt = run.prompt.plainText ?? ""
+            // Nucleic's environment guidance (build tooling, the `linux_container`/VM tool ladder,
+            // nvrsion) rides in as a leading section of the prompt: `codex exec` has no
+            // developer-instructions channel like the app-server's `thread/start`, and it is single-shot
+            // per turn, so prepending each turn matches how the app-server re-sends it every turn.
+            let prompt = Self.execPrompt(run.prompt.plainText ?? "", guidance: run.appendSystemPrompt)
             // A Nucleic Control container already *is* the isolation boundary, and Codex's own
             // OS-level sandbox (bwrap/landlock) can't nest inside the container's capability set —
             // it fails before the command runs ("bwrap: Unexpected capabilities…"). So when we exec
@@ -145,20 +177,23 @@ public actor CodexExecBackend: AgentBackend {
             // MCP tool. Host runs keep the requested/default sandbox.
             let runsInControlContainer = containerManager != nil && run.container?.controlSocketHostPath != nil
             let sandboxMode: SandboxMode = runsInControlContainer ? .fullAccess : (run.sandbox ?? .workspaceWrite)
-            var args = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
-                ? []
-                : ["-c", "mcp_servers={}"]
-            args.append("exec")
-            if let resumeSessionID { args += ["resume", resumeSessionID] }
-            args += [
+            // Global `codex` args (before the `exec` subcommand): disable external MCP servers unless
+            // this model may use them. The per-container Nucleic MCP wiring (`mcpArgs`) is added in the
+            // container branch below so `codex exec` reaches Nucleic's platform tools.
+            let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+                ? [] : ["-c", "mcp_servers={}"]
+            // The `exec` subcommand and its flags (everything after any global `-c` overrides).
+            var execArgs: [String] = ["exec"]
+            if let resumeSessionID { execArgs += ["resume", resumeSessionID] }
+            execArgs += [
                 "--json",
                 "--sandbox", sandboxMode.rawValue,
                 "--ask-for-approval", "never",
                 "--skip-git-repo-check",
                 "-C", run.worktree,
             ]
-            if let model = run.model { args += ["-m", model] }
-            if !prompt.isEmpty { args.append(prompt) }
+            if let model = run.model { execArgs += ["-m", model] }
+            if !prompt.isEmpty { execArgs.append(prompt) }
 
             // Spawn `codex exec` — inside the shared control container (stdio over vsock) when this
             // run carries a vsock control socket, else on the host. Gated, so default is unchanged.
@@ -183,40 +218,64 @@ public actor CodexExecBackend: AgentBackend {
                 let (name, _) = try await containerManager.ensureRunning(cspec)
                 activeContainerName = name
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
-                // Git/gh/command interceptor (observe/release only — no acquire seam): the in-container
-                // shims POST observed ops to the shared per-container server → conflict coordinator.
-                if cspec.installGitInterceptor, conflictCoordinator != nil,
-                    let registry = approvalServerRegistry
-                {
+                // Extra global `codex` args that point it at Nucleic's per-container MCP endpoint (set
+                // once the control server is up), so `codex exec` reaches Nucleic's platform tools.
+                var mcpArgs: [String] = []
+                if let registry = approvalServerRegistry {
                     let server = await registry.server(for: cspec.name)
                     try await server.start(unixSocketPath: controlSock)
                     let token = UUID().uuidString
                     interceptorServer = server
                     interceptorToken = token
-                    await server.registerGitReport(token: token) { [weak self] call in
-                        Task { await self?.handleGitReport(call) }
+                    // Git/gh/command interceptor (observe/release only — no acquire seam): the
+                    // in-container shims POST observed ops to the shared per-container server →
+                    // conflict coordinator. Gated as before on the interceptor + coordinator.
+                    if cspec.installGitInterceptor, conflictCoordinator != nil {
+                        await server.registerGitReport(token: token) { [weak self] call in
+                            Task { await self?.handleGitReport(call) }
+                        }
+                        await server.registerGhReport(token: token) { [weak self] call in
+                            Task { await self?.handleGhReport(call) }
+                        }
+                        await server.registerCommandReport(token: token) { [weak self] call in
+                            Task { await self?.handleCommandReport(call) }
+                        }
+                        env.merge(
+                            CommandInterceptor.hookEnv(
+                                host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
+                                token: token, sessionID: run.sessionID,
+                                commandTracing: ContainerServiceSettings.commandTracingEnabled)
+                        ) { _, new in new }
                     }
-                    await server.registerGhReport(token: token) { [weak self] call in
-                        Task { await self?.handleGhReport(call) }
+                    // Nucleic platform + owned MCP tools (`host_exec`, the VM tools, `linux_container`,
+                    // `check_conflict`, …) at full parity with the app-server backend. Nested containers
+                    // are unsupported, so `linux_container` is how this run gets a *fresh* sandbox. The
+                    // tools are gated by Nucleic's approval system, which resolves through `respond`
+                    // even though codex exec has no native approval channel.
+                    await platformToolRuntime.configurePlatformToolRuntime(for: run) {
+                        [weak self] kind, nativeType in
+                        Task { await self?.emit(kind, nativeType: nativeType) }
                     }
-                    await server.registerCommandReport(token: token) { [weak self] call in
-                        Task { await self?.handleCommandReport(call) }
-                    }
-                    env.merge(
-                        CommandInterceptor.hookEnv(
-                            host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
-                            token: token, sessionID: run.sessionID,
-                            commandTracing: ContainerServiceSettings.commandTracingEnabled)
-                    ) { _, new in new }
+                    await platformToolRuntime.registerNucleicTools(on: server, token: token, run: run)
+                    // Point Codex at our MCP server: streamable HTTP over the in-guest control bridge,
+                    // authenticated by the per-session bearer token read from the env var — so the token
+                    // stays out of any config file on disk.
+                    env["NUCLEIC_MCP_TOKEN"] = token
+                    mcpArgs = [
+                        "-c",
+                        "mcp_servers.nucleic.url=\"http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp\"",
+                        "-c", "mcp_servers.nucleic.bearer_token_env_var=\"NUCLEIC_MCP_TOKEN\"",
+                    ]
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
-                    argv: [configuration.executable] + args,
+                    argv: [configuration.executable] + externalMCPArgs + mcpArgs + execArgs,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
                 handle.closeStdin()  // single-shot; no stdin (matches the host .closed mode)
             } else {
                 let spec = ProcessSpec(
-                    executable: configuration.executable, args: args, cwd: run.worktree,
+                    executable: configuration.executable, args: externalMCPArgs + execArgs,
+                    cwd: run.worktree,
                     env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new }, stdinMode: .closed)
                 handle = try await processHost.launch(spec)
             }
@@ -277,6 +336,17 @@ public actor CodexExecBackend: AgentBackend {
                 continuation.finish(throwing: error)
             }
         }
+    }
+
+    /// Compose the positional prompt for `codex exec`: Nucleic's environment guidance (when present)
+    /// as a leading section, then the user's turn. Codex exec has no developer-instructions channel,
+    /// so the guidance rides in the prompt. Guidance-only (empty user text) stays empty so a bare
+    /// re-attach never starts a spurious turn.
+    static func execPrompt(_ userText: String, guidance: String?) -> String {
+        guard !userText.isEmpty, let guidance,
+            !guidance.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return userText }
+        return guidance + "\n\n" + userText
     }
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
