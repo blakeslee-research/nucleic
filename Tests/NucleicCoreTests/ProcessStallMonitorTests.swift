@@ -8,6 +8,13 @@ import Testing
 /// self-resolution when the process recovers or exits. Driven by a fake handle whose activity clock
 /// and CPU sampler are controlled directly, so the tiny timing windows here are deterministic.
 @Suite struct ProcessStallMonitorTests {
+    @Test func productionDefaultsAllowLongQuietPhases() {
+        let config = ProcessStallConfig.default
+        #expect(config.sampleIntervalNanos == 5 * 1_000_000_000)
+        #expect(config.idleThresholdNanos == 90 * 1_000_000_000)
+        #expect(config.consecutiveStalledSamples == 3)
+    }
+
     /// A `ProcessHandle` whose `lastActivityNanos` and exit are driven by the test.
     final class FakeHandle: ProcessHandle, @unchecked Sendable {
         let stdoutLines: AsyncThrowingStream<Data, Error>
