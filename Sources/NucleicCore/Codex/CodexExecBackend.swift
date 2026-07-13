@@ -137,6 +137,14 @@ public actor CodexExecBackend: AgentBackend {
         let stderrTail = CodexExecStderrTail()
         do {
             let prompt = run.prompt.plainText ?? ""
+            // A Nucleic Control container already *is* the isolation boundary, and Codex's own
+            // OS-level sandbox (bwrap/landlock) can't nest inside the container's capability set —
+            // it fails before the command runs ("bwrap: Unexpected capabilities…"). So when we exec
+            // Codex inside a control container, disable its inner sandbox (danger-full-access); the
+            // container is the sandbox, and a run that wants a *fresh* box uses the `linux_container`
+            // MCP tool. Host runs keep the requested/default sandbox.
+            let runsInControlContainer = containerManager != nil && run.container?.controlSocketHostPath != nil
+            let sandboxMode: SandboxMode = runsInControlContainer ? .fullAccess : (run.sandbox ?? .workspaceWrite)
             var args = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
                 ? []
                 : ["-c", "mcp_servers={}"]
@@ -144,7 +152,7 @@ public actor CodexExecBackend: AgentBackend {
             if let resumeSessionID { args += ["resume", resumeSessionID] }
             args += [
                 "--json",
-                "--sandbox", (run.sandbox ?? .workspaceWrite).rawValue,
+                "--sandbox", sandboxMode.rawValue,
                 "--ask-for-approval", "never",
                 "--skip-git-repo-check",
                 "-C", run.worktree,
