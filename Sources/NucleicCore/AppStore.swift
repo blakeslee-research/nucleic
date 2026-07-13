@@ -4851,7 +4851,8 @@ public final class AppStore: ConflictArbiter {
             usage: usage)
 
         // Per-session guest VMs. Each running VM becomes a row with its session title, guest OS,
-        // live status (booting until it has an IP), and a cached CPU/RAM sample the background probe
+        // live status (booting until the guest's vsock agent is up — NOT until it has a NAT IP, which
+        // the vsock control plane may never assign), and a cached CPU/RAM sample the background probe
         // keeps fresh. Only attempted on a host that can run guests; the caches are pruned to the
         // running set so a stopped VM's last reading doesn't linger.
         var vms: [ControlVMEntry] = []
@@ -4867,7 +4868,7 @@ public final class AppStore: ConflictArbiter {
                 let status: ControlVMStatus
                 if entry.resuming { status = .resuming }
                 else if entry.paused { status = .suspended(toDisk: entry.suspendedToDisk) }
-                else if entry.ipAddress == nil { status = .booting }
+                else if entry.booting { status = .booting }
                 else { status = .running }
                 vms.append(ControlVMEntry(
                     sessionID: mapped?.id, name: entry.name,

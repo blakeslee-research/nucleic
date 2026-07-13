@@ -56,6 +56,13 @@ public actor MacVMEngine {
         let memoryCeilingBytes: UInt64
         /// When the VM was started (for a coarse CPU estimate / uptime).
         let startedAt: Date
+        /// True once the boot has **fully completed** — the in-guest agent answered over vsock and the
+        /// host paths were mounted (the tail of ``MacVMEngine/performBoot(_:)``). This is the real
+        /// boot-readiness signal the Control panel keys "Booting…" vs. "running" on. ``ipAddress`` must
+        /// NOT be used for it: the control plane is vsock-only now, so a fully-ready guest routinely has
+        /// a `nil` ``ipAddress`` (no NAT DHCP lease) for its whole life — using the IP as the readiness
+        /// signal is exactly what pinned VMs at "Booting…" forever after the vsock migration.
+        var ready: Bool = false
         /// True when the agent is allowed to **drive** this VM (`mac_vm_computer`): the computer-use
         /// dispatch then routes HID injection through the host-side surface. Gates input only — capture
         /// is governed by ``hasSurface`` — so a VM with computer use *off* can still render in the
@@ -467,6 +474,9 @@ public actor MacVMEngine {
             // Best-effort NAT IP for the settings-panel display only; never gates readiness.
             let ip = Self.leaseIP(forMAC: mac) ?? ""
             live[spec.name]?.ipAddress = ip.isEmpty ? nil : ip
+            // The guest is now fully usable (agent answered + host paths mounted). Flip the readiness
+            // flag the UI keys "Booting…" → "running" on — decoupled from the (possibly nil) NAT IP.
+            live[spec.name]?.ready = true
             return (spec.name, ip)
         } catch {
             // The VM came up but the agent never answered — tear it back down so a retry starts clean.
@@ -798,7 +808,10 @@ public actor MacVMEngine {
         var entries = live.map { name, vm in
             MacVMEntry(
                 name: name, ipAddress: vm.ipAddress, os: vm.os,
-                paused: vm.paused, resuming: vm.resuming)
+                paused: vm.paused, resuming: vm.resuming,
+                // Still coming up until the agent answered + host paths mounted. Keyed on the real
+                // readiness flag, NOT `ipAddress`, which the vsock control plane no longer populates.
+                booting: !vm.ready)
         }
         for (name, s) in diskSuspended {
             entries.append(
@@ -832,8 +845,10 @@ public actor MacVMEngine {
     public func sampleResourceUsage(name: String) async -> MacVMResourceSample? {
         guard let entry = live[name] else { return nil }
         let total = entry.memoryCeilingBytes
-        // No IP yet → still booting; skip the SSH probe and report the ceiling only.
-        guard entry.ipAddress != nil else {
+        // Still booting → the vsock probe below has nothing to talk to yet; report the ceiling only.
+        // Gate on the real readiness flag, not `ipAddress`: the probe runs over vsock (`run`), not SSH,
+        // so it never needs a NAT IP — which a vsock-ready guest routinely lacks.
+        guard entry.ready else {
             return MacVMResourceSample(cpuPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: total)
         }
         let probe = "vm_stat; echo __CPU__; top -l 2 -n 0 | awk '/CPU usage/{c=$0} END{print c}'"

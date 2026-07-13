@@ -268,9 +268,11 @@ public struct MacVMEntry: Sendable, Equatable {
     public let paused: Bool
     public let resuming: Bool
     public let suspendedToDisk: Bool
+    public let booting: Bool
     public init(
         name: String, ipAddress: String?, os: GuestOS = .macOS,
-        paused: Bool = false, resuming: Bool = false, suspendedToDisk: Bool = false
+        paused: Bool = false, resuming: Bool = false, suspendedToDisk: Bool = false,
+        booting: Bool = false
     ) {
         self.name = name
         self.ipAddress = ipAddress
@@ -278,6 +280,7 @@ public struct MacVMEntry: Sendable, Equatable {
         self.paused = paused
         self.resuming = resuming
         self.suspendedToDisk = suspendedToDisk
+        self.booting = booting
     }
 }
 

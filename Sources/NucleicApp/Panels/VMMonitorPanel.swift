@@ -352,8 +352,10 @@ struct VMMonitorPanel: View {
                     frame = image
                     status = .live
                 } else if frame == nil {
-                    // No frame yet: distinguish "still booting" (no IP) from "up but not capturable".
-                    status = entry.ipAddress == nil ? .booting : .noSignal
+                    // No frame yet: distinguish "still booting" (agent not up) from "up but not
+                    // capturable". Keyed on the real readiness flag, not the NAT IP — a vsock-ready
+                    // guest often has no IP, and treating that as "still booting" wedged this overlay.
+                    status = entry.booting ? .booting : .noSignal
                 }
                 // else: keep showing the last good frame despite this capture miss.
                 // A suspended guest serves the still it froze on: label it "Paused" and don't ask about
