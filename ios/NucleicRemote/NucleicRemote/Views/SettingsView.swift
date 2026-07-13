@@ -116,11 +116,13 @@ struct SettingsView: View {
 
                 Section {
                     Toggle("Show lock events", isOn: $showLockEvents)
-                    Toggle("Show raw events", isOn: $showRaw)
+                    Toggle("Show advanced detail", isOn: $showRaw)
                 } header: {
                     Text("Transcript")
                 } footer: {
-                    Text("")
+                    Text("Advanced detail surfaces per-turn token counts, rate-limit notices, turn "
+                         + "markers, and raw events. Hidden by default so consecutive tool calls "
+                         + "read as one group.")
                 }
 
                 Section {

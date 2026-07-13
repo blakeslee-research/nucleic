@@ -611,6 +611,45 @@ import NucleicProtocol
         assertEquivalent(s.events)
     }
 
+    @Test func usageRowsHiddenAndToolsGroupAcrossThem() {
+        // The reported iOS bug: a run of Bash calls interleaved with per-turn token-usage rows
+        // rendered as separate cards split by "↓ … ↑ …" lines. Those debug rows must be held aside
+        // from the run (via `rendersNothing`) and filtered out by default, so the calls read as one
+        // contiguous block — the desktop's behavior, now mirrored on the phone.
+        let s = Stream()
+        s.started()
+        s.user("u0", "go")
+        for i in 0..<5 {
+            s.toolStart("t\(i)", "Bash", .object(["command": .string("cmd \(i)")]))
+            s.toolComplete("t\(i)", "Bash", .object(["command": .string("cmd \(i)")]))
+            s.result("t\(i)")
+            s.usage()
+        }
+
+        func onlyBlock(_ items: [TranscriptItem]) -> [ToolGroup]? {
+            let blocks = items.compactMap { item -> [ToolGroup]? in
+                if case .toolBlock(let g) = item.kind { return g } else { return nil }
+            }
+            return blocks.count == 1 ? blocks[0] : nil
+        }
+
+        // Default (advanced detail off): no debug rows survive, and the five calls coalesce into
+        // exactly one block instead of five cards split by usage lines.
+        let plain = TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true)
+        #expect(!plain.contains { $0.isDebug })
+        #expect(onlyBlock(plain)?.count == 5)
+
+        // Advanced detail on: the usage rows come back (re-emitted after the block, never
+        // interleaved into it), so the block still reads as one group.
+        let advanced = TranscriptProjection.build(s.events, showRaw: true, showLockEvents: true)
+        #expect(advanced.contains { $0.isDebug })
+        #expect(onlyBlock(advanced)?.count == 5)
+
+        // The incremental projector agrees with the one-shot fold at every prefix, both toggles.
+        assertEquivalent(s.events)
+        assertEquivalent(s.events, showRaw: true)
+    }
+
     @Test func streamingThinkingSurvivesItsEmptyFirstDelta() {
         // The drop is judged on accumulated text, not the first (empty) delta — otherwise a
         // thinking block would vanish for a frame and pop back in as its text streams.
