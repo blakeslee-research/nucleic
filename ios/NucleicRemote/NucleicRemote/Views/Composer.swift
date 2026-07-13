@@ -322,7 +322,10 @@ struct NewChatAffordance: ViewModifier {
             .animation(.spring(response: 0.35, dampingFraction: 0.86), value: isPresented)
             .onChange(of: isPresented) { _, open in
                 if open {
-                    draft = ""
+                    // Restore any unsent prompt — the composer keeps what was typed until it's sent
+                    // or cleared, so dismissing the bar (or backgrounding/locking the phone) never
+                    // discards it.
+                    draft = store.newChatDraft(project?.id)
                     // Focus in the same turn the bar is presented so the keyboard rises immediately,
                     // riding up together with the bar (both animate from the bottom edge at t=0)
                     // instead of waiting for the spring to settle first — no perceptible delay
@@ -330,8 +333,12 @@ struct NewChatAffordance: ViewModifier {
                     draftFocused = true
                 } else {
                     draftFocused = false
-                    draft = ""
                 }
+            }
+            // Durably save the prompt (cleared once the field empties, e.g. on send) so it survives
+            // dismissal and leaving the app — see `RemoteStore.setNewChatDraft`.
+            .onChange(of: draft) { _, text in
+                store.setNewChatDraft(project?.id, text)
             }
     }
 }
