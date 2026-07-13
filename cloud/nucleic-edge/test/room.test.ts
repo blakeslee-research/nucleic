@@ -41,6 +41,16 @@ class FakeWS {
 class FakeState {
   sockets: FakeWS[] = [];
   id = { toString: () => "room-do-id" };
+  /** Map-backed stand-in for DO storage — the room lifecycle log lives here. */
+  storage = {
+    map: new Map<string, unknown>(),
+    async get(key: string): Promise<unknown> {
+      return this.map.get(key);
+    },
+    async put(key: string, value: unknown): Promise<void> {
+      this.map.set(key, value);
+    },
+  };
   add(ws: FakeWS): void {
     ws.tags = [ws.deserializeAttachment().role, ws.deserializeAttachment().deviceId];
     this.sockets.push(ws);
@@ -222,6 +232,31 @@ test("client→host frame is dropped when no host is present", async () => {
   state.add(phoneA);
   await room(state).webSocketMessage(phoneA as never, new Uint8Array([1]).buffer);
   assert.equal(phoneA.sent.length, 0); // nothing to route to; no throw
+});
+
+test("room lifecycle events land in the capped log and /roomlog serves them", async () => {
+  const state = new FakeState();
+  const phone = ws("client", "phone-A");
+  state.add(phone);
+  const r = room(state);
+
+  await r.webSocketClose(phone as never, 1006);
+  await r.webSocketError(phone as never);
+
+  const res = await r.fetch(new Request("https://room/roomlog"));
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { events: Array<{ at: number; ev: string }> };
+  assert.equal(body.events.length, 2);
+  assert.match(body.events[0].ev, /^close client device=phone-A code=1006$/);
+  assert.match(body.events[1].ev, /^error client device=phone-A$/);
+  assert.ok(body.events.every((e) => typeof e.at === "number"));
+
+  // The log is capped: flooding closes never grows it past the cap.
+  for (let i = 0; i < 250; i++) await r.webSocketClose(phone as never, 1000);
+  const capped = (await (await r.fetch(new Request("https://room/roomlog"))).json()) as {
+    events: unknown[];
+  };
+  assert.ok(capped.events.length <= 200);
 });
 
 test("an oversized frame closes the socket with a policy code", async () => {

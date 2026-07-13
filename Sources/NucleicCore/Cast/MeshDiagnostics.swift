@@ -132,6 +132,9 @@ public final class MeshDiagnosticsLog {
         case .error:
             meshLog.error("\(category.rawValue, privacy: .public): \(line, privacy: .public)")
         }
+        // Debug mode (Settings ▸ Carbon ▸ Diagnostics): the same trail, durable on disk —
+        // survives relaunches and ring trimming, and feeds the mesh-log export.
+        MeshDebugLog.append("[\(level.rawValue)] \(category.rawValue): \(line)")
         return event
     }
 

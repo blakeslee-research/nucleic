@@ -113,8 +113,8 @@ public struct RelayPresence: Sendable, Equatable, Decodable {
 
 /// Settles a `connect` exactly once. On Linux the upgrader's completion races the channel's
 /// close (a rejected token never sends 101; the edge just closes) and completing an
-/// `EventLoopPromise` twice traps; on Darwin the ping confirmation races the connect
-/// deadline. Shared by both backends.
+/// `EventLoopPromise` twice traps; on Darwin the pong, the first inbound message, and the
+/// connect deadline all race. Shared by both backends.
 final class OnceResult: @unchecked Sendable {
     private let lock = NSLock()
     private var result: Result<Void, Error>?
@@ -158,8 +158,13 @@ public protocol RelayRoomSocket: AnyObject, Sendable {
 
 /// A connected relay WebSocket: ordered sends, an inbound message stream, and a keepalive
 /// ping loop. Shared by the phone's `RelayFrameChannel` (raw Noise frames) and the host's
-/// room listener (enveloped frames + presence text). `connect` returns only after a
-/// ping/pong round-trip confirms the upgrade was admitted.
+/// room listener (enveloped frames + presence text). `connect` returns once admission is
+/// confirmed — by a ping/pong round-trip *or* by the first inbound message, whichever lands
+/// first. The room broadcasts presence to every socket the moment it accepts it, so the
+/// first message is a deterministic application-level admission signal; requiring the pong
+/// alone stranded healthy sockets whenever the network path ate protocol pings (observed in
+/// production against Cloudflare: upgrade + data flowing, pong never delivered — every
+/// connect "timed out" while the room saw us join).
 ///
 /// Two backends, one surface: `URLSessionWebSocketTask` on Darwin, and SwiftNIO on Linux
 /// (see the second `RelayWebSocket` below) — corelibs-foundation's WebSocket task rides
@@ -179,8 +184,18 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
 
+    /// Liveness bookkeeping for the keepalive loop (lock-guarded: receive and ping-completion
+    /// callbacks land on different queues). `pingSentAt` is the send time of the still-
+    /// unanswered keepalive ping, nil when none is outstanding.
+    private let liveLock = NSLock()
+    private var pingSentAt: Date?
+    private var lastInboundAt = Date()
+    /// Fires exactly once on the first inbound message — `connect`'s admission signal.
+    private var onFirstInbound: (() -> Void)?
+
     /// How often to ping: keeps NAT bindings warm and detects a dead socket well inside the
-    /// reconnect budget. (Cloudflare's edge answers protocol pings without waking the DO.)
+    /// reconnect budget. (Cloudflare's edge answers protocol pings without waking the DO —
+    /// though not on every path, so liveness also counts ordinary inbound traffic.)
     private static let pingInterval: Duration = .seconds(25)
 
     public static func connect(
@@ -188,14 +203,17 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     ) async throws -> RelayWebSocket {
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = WireFraming.maxFrameSize + 64
-        task.resume()
-        // A rejected upgrade (bad/expired token) surfaces as this ping failing; a blackholed
-        // socket (middlebox that accepts the upgrade but drops traffic) surfaces as *nothing*
-        // — URLSession imposes no post-handshake deadline on the pong — so the wait is raced
-        // against a hard timeout. Without it a single wedged connect suspends the caller
-        // forever: the sync-server start path, and every dial loop above this, have no
-        // deadline of their own until the socket is returned.
+        // A rejected upgrade (bad/expired token) surfaces as the ping failing; admission
+        // surfaces as the pong *or* the room's immediate presence broadcast (the receive
+        // pump is already running — the socket is built before resume). A blackholed socket
+        // (middlebox that accepts the upgrade but drops traffic) surfaces as *nothing* —
+        // URLSession imposes no post-handshake deadline — so the wait is raced against a
+        // hard timeout. Without it a single wedged connect suspends the caller forever: the
+        // sync-server start path, and every dial loop above this, have no deadline of their
+        // own until the socket is returned.
         let settled = OnceResult()
+        let socket = RelayWebSocket(task: task, onFirstInbound: { settled.succeed() })
+        task.resume()
         let deadline = Task {
             try? await Task.sleep(for: timeout)
             settled.fail(RelayAPI.Error.connectTimedOut)
@@ -207,15 +225,16 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
             try await settled.value()
         } catch {
             deadline.cancel()
-            task.cancel(with: .goingAway, reason: nil)
+            socket.close()
             throw error
         }
         deadline.cancel()
-        return RelayWebSocket(task: task)
+        return socket
     }
 
-    private init(task: URLSessionWebSocketTask) {
+    private init(task: URLSessionWebSocketTask, onFirstInbound: (() -> Void)? = nil) {
         self.task = task
+        self.onFirstInbound = onFirstInbound
         var inCont: AsyncStream<Message>.Continuation!
         inbound = AsyncStream(bufferingPolicy: .unbounded) { inCont = $0 }
         inboundContinuation = inCont
@@ -233,9 +252,12 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
         receiveTask = Task { [weak self, task] in
             while !Task.isCancelled {
                 do {
-                    switch try await task.receive() {
-                    case .data(let data): self?.inboundContinuation.yield(.binary(data))
-                    case .string(let text): self?.inboundContinuation.yield(.text(text))
+                    let message = try await task.receive()
+                    guard let self else { break }
+                    self.noteInbound()
+                    switch message {
+                    case .data(let data): self.inboundContinuation.yield(.binary(data))
+                    case .string(let text): self.inboundContinuation.yield(.text(text))
                     @unknown default: break
                     }
                 } catch {
@@ -251,12 +273,54 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
                 // dropped without close() (socket died, owner deallocated) would otherwise
                 // leave this loop pinging the dead URLSession task — which URLSession
                 // retains — every 25s forever, one leaked task set per redial.
-                guard !Task.isCancelled, self != nil else { break }
+                guard !Task.isCancelled, let self else { break }
+                // The previous ping is still unanswered and nothing else arrived since it
+                // was sent: the socket is dead in the server→client direction. Without this,
+                // a blackholed socket whose pong handler simply never fires stays "connected"
+                // forever (URLSession puts no deadline on the pong) and the room quietly
+                // loses its host. Inbound traffic counts as life because some network paths
+                // deliver data fine while eating ping/pong frames.
+                if self.pingLooksDead() {
+                    self.close()
+                    break
+                }
+                self.notePingSent()
                 task.sendPing { [weak self] error in
+                    self?.notePingAnswered()
                     if error != nil { self?.close() }
                 }
             }
         }
+    }
+
+    private func noteInbound() {
+        liveLock.lock()
+        lastInboundAt = Date()
+        let first = onFirstInbound
+        onFirstInbound = nil
+        liveLock.unlock()
+        first?()
+    }
+
+    private func notePingSent() {
+        liveLock.lock()
+        pingSentAt = Date()
+        liveLock.unlock()
+    }
+
+    private func notePingAnswered() {
+        liveLock.lock()
+        pingSentAt = nil
+        liveLock.unlock()
+    }
+
+    /// True when a keepalive ping has gone a full interval with neither a pong nor any other
+    /// inbound message — the socket is dead, not merely pong-deprived.
+    private func pingLooksDead() -> Bool {
+        liveLock.lock()
+        defer { liveLock.unlock() }
+        guard let sentAt = pingSentAt else { return false }
+        return lastInboundAt < sentAt
     }
 
     /// Ordered inbound messages; finishes when the socket dies.

@@ -43,6 +43,9 @@ export default {
     if (pathname === "/v1/relay/token") return method(request, "POST", () => mintMembership(request, env));
     if (pathname === "/v1/relay/connect") return method(request, "POST", () => mintConnection(request, env));
     if (pathname === "/v1/relay/revoke") return method(request, "POST", () => revoke(request, env));
+    // The room's structural event trail (accepts/closes/supersedes/wakes) for the host's
+    // mesh-log export — debugging "the relay won't connect" from the cloud's point of view.
+    if (pathname === "/v1/relay/roomlog") return method(request, "POST", () => roomLog(request, env));
 
     // --- push (out-of-band wake; the in-band path is the Room "wake" control frame) ---
     if (pathname === "/v1/host/enroll")
@@ -193,6 +196,17 @@ async function mintConnection(request: Request, env: Env): Promise<Response> {
     ttlSeconds: CONNECTION_TTL,
   });
   return json({ token: await signToken(env.RELAY_TOKEN_SECRET, claims), exp: claims.exp });
+}
+
+/** Return the caller's room-lifecycle event log. Authenticated with the host room
+ * credential (the PoP-enrolled bearer used to mint tokens), so a host can only ever read
+ * its *own* room's trail. The events are structural (roles, short device ids, close codes)
+ * — no frame payloads exist to leak; the data path is E2EE ciphertext. */
+async function roomLog(request: Request, env: Env): Promise<Response> {
+  const host = await authedHostRoom(env.NUCLEIC_RELAY_TOKENS, bearer(request));
+  if (!host) return unauthorized();
+  const stub = env.ROOMS.get(env.ROOMS.idFromName(host.roomId));
+  return stub.fetch(new Request("https://room/roomlog", { method: "GET" }));
 }
 
 /** Revoke a device on unpair (admin). KV TTL outlives the longest membership token. */

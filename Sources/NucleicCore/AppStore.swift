@@ -7828,8 +7828,11 @@ public final class AppStore: ConflictArbiter {
         }
         do {
             try await listener.connect()
+            meshDiag(.peer, "relay room socket connected (first dial)")
             return (access, listener, nil)
         } catch {
+            meshDiag(.peer, level: .warning, "relay first connect failed",
+                detail: error.localizedDescription)
             return (access, listener, "Relay: \(error.localizedDescription) Retrying…")
         }
     }
@@ -7841,6 +7844,10 @@ public final class AppStore: ConflictArbiter {
         if let failure {
             syncTransportHealth[.relay] = "Relay: \(failure) Retrying…"
             syncActiveTransports.remove(.relay)
+            // Every failed dial lands in the diagnostics log (and unified logging): a relay
+            // that "keeps retrying" used to be invisible outside the Settings row, which
+            // made a stalled redial loop indistinguishable from a failing relay.
+            meshDiag(.peer, level: .warning, "relay dial failed", detail: failure)
         } else {
             syncTransportHealth[.relay] = nil
             syncActiveTransports.insert(.relay)
@@ -10570,6 +10577,108 @@ extension AppStore: SyncHostBridge {
         _ message: String, detail: String? = nil
     ) {
         meshDiagnostics.record(category, level: level, message, detail: detail, at: now())
+    }
+
+    /// Assemble the Carbon-mesh diagnostics export (Settings ▸ Carbon ▸ Diagnostics): one
+    /// plain-text report with this host's mesh state, the in-memory diagnostics ring, the
+    /// on-disk debug trail, and the *cloud* side — the relay room's lifecycle log
+    /// (`/v1/relay/roomlog`) and the runner pool's status. Every section is best-effort:
+    /// an unreachable relay or unenrolled pool becomes a note in the report, never a
+    /// failure — this is exactly the tool for when things are broken.
+    public func exportMeshDiagnostics() async -> String {
+        var out: [String] = []
+        let stamp = ISO8601DateFormatter().string(from: now())
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let identity = HostIdentityStore.loadOrCreate()
+
+        out.append("Nucleic Carbon mesh diagnostics — exported \(stamp)")
+        out.append("App: \(version) (\(build))  Host: \(syncHostName)")
+        out.append("Room: \(identity.hostID)")
+        out.append("Relay: \(RelayAccess.resolveBaseURL().absoluteString)")
+        out.append("Mesh debug logging: \(MeshDebugLog.enabled ? "on" : "off")")
+        out.append("")
+
+        out.append("== Mesh state ==")
+        out.append("Carbon running: \(syncRunning)")
+        out.append("Active transports: "
+            + (syncActiveTransports.isEmpty
+                ? "none" : syncActiveTransports.map(\.label).sorted().joined(separator: ", ")))
+        for (transport, failure) in syncTransportHealth.sorted(by: { $0.key.label < $1.key.label }) {
+            out.append("Health \(transport.label): \(failure)")
+        }
+        for peer in meshPeers {
+            out.append("Peer \(peer.label) [\(peer.deviceID.prefix(12))] "
+                + (peer.connected ? "connected via \(peer.transport?.label ?? "?")" : "disconnected"))
+        }
+        out.append("")
+
+        out.append("== Diagnostics events (this launch, newest last) ==")
+        if meshDiagnostics.events.isEmpty { out.append("(none recorded)") }
+        let eventStamp = DateFormatter()
+        eventStamp.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        for event in meshDiagnostics.events {
+            let line = event.detail.map { "\(event.message) — \($0)" } ?? event.message
+            out.append("[\(eventStamp.string(from: event.at))] [\(event.level.rawValue)] "
+                + "\(event.category.rawValue): \(line)")
+        }
+        out.append("")
+
+        out.append("== Debug trail (\(MeshDebugLog.logFileURL.path)) ==")
+        out.append(MeshDebugLog.recentText()
+            ?? "(no debug trail on disk — enable “Mesh debug logging” to start one)")
+        out.append("")
+
+        out.append("== Carbon cloud: relay room log ==")
+        do {
+            let access = relayAccess ?? RelayAccess(identity: identity)
+            let data = try await access.fetchRoomLog()
+            out.append(Self.formatRoomLog(data))
+        } catch {
+            out.append("(unavailable: \(error.localizedDescription))")
+        }
+        out.append("")
+
+        out.append("== Carbon cloud: runner pool ==")
+        do {
+            let status = try await runnerPoolClient().status()
+            out.append("Pool \(status.poolId)  epoch \(status.epoch)  "
+                + "maxContainers \(status.settings.maxContainers)  "
+                + "policy \(status.settings.balancerPolicy)")
+            if status.instances.isEmpty { out.append("(no instances)") }
+            for instance in status.instances {
+                out.append("Instance \(instance.instanceId): \(instance.state)"
+                    + (instance.stale ? " (stale)" : "")
+                    + "  sessions \(instance.sessions)  tier \(instance.tier)  epoch \(instance.epoch)")
+            }
+        } catch {
+            out.append("(unavailable: \(error.localizedDescription))")
+        }
+        out.append("")
+
+        return out.joined(separator: "\n")
+    }
+
+    /// Render the relay's `/v1/relay/roomlog` JSON (`{"events":[{"at":ms,"ev":"…"}]}`) as
+    /// readable timestamped lines; falls back to the raw body on shape drift.
+    private static func formatRoomLog(_ data: Data) -> String {
+        struct RoomLog: Decodable {
+            struct Entry: Decodable {
+                let at: Double
+                let ev: String
+            }
+            let events: [Entry]
+        }
+        guard let log = try? JSONDecoder().decode(RoomLog.self, from: data) else {
+            return String(decoding: data, as: UTF8.self)
+        }
+        guard !log.events.isEmpty else { return "(no room events recorded yet)" }
+        let stamp = ISO8601DateFormatter()
+        stamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return log.events
+            .map { "[\(stamp.string(from: Date(timeIntervalSince1970: $0.at / 1000)))] \($0.ev)" }
+            .joined(separator: "\n")
     }
 
     /// A friendly display label for a mesh host id, for diagnostics rows/log lines: this host's

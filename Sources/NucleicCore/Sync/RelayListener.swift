@@ -33,7 +33,18 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
     private var channels: [Data: RelayRoomChannel] = [:]
     private var continuation: AsyncStream<any FrameChannel>.Continuation?
     private var pumpTask: Task<Void, Never>?
+    private var redialTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    /// True while a redial loop is live — the single-flight guard (two concurrent loops
+    /// would double-dial and double-report status).
+    private var redialing = false
     private var stopped = false
+
+    /// How often the watchdog checks that a disconnected listener is actually redialing.
+    /// Deliberately coarse — it is a backstop for a leaked/died redial loop (seen in the
+    /// field: Settings frozen on "Retrying…" with no dial traffic at all), not the retry
+    /// cadence itself.
+    private let watchdogInterval: Duration
 
     /// Live room-socket health: a failure description per failed (re)dial, nil on each
     /// (re)connect. Fires from the redial task — hop actors as needed. Set it before
@@ -42,10 +53,12 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
 
     public init(
         dial: @escaping Dial,
-        retryDelay: @escaping @Sendable (Int) -> Duration = { .seconds(min(Double($0) * 2, 30)) }
+        retryDelay: @escaping @Sendable (Int) -> Duration = { .seconds(min(Double($0) * 2, 30)) },
+        watchdogInterval: Duration = .seconds(45)
     ) {
         self.dial = dial
         self.retryDelay = retryDelay
+        self.watchdogInterval = watchdogInterval
     }
 
     /// Whether the room socket is currently up (the start commit point reads this to
@@ -79,6 +92,7 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
             // connect() failed (or was never called): self-heal instead of starting dead.
             redial()
         }
+        startWatchdogLocked()
         return stream
     }
 
@@ -93,11 +107,34 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
         self.continuation = nil
         pumpTask?.cancel()
         pumpTask = nil
+        redialTask?.cancel()
+        redialTask = nil
+        watchdogTask?.cancel()
+        watchdogTask = nil
         lock.unlock()
 
         socket?.close()
         for channel in open { channel.finish() }
         continuation?.finish()
+    }
+
+    /// The backstop for a redial loop that died without reconnecting (whatever the path —
+    /// every future leak included): while the listener is started and the room socket is
+    /// down, make sure a redial loop exists. Without this, one lost loop froze the Settings
+    /// row on "Retrying…" forever with zero dial traffic behind it.
+    private func startWatchdogLocked() {
+        guard watchdogTask == nil else { return }
+        let interval = watchdogInterval
+        watchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                let needsRedial = self.locked {
+                    !self.stopped && self.socket == nil && !self.redialing
+                }
+                if needsRedial { self.redial() }
+            }
+        }
     }
 
     // MARK: - Room pump (demux + presence + redial)
@@ -172,15 +209,27 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
 
     /// Dial until a fresh room socket is up (capped backoff, re-minting tokens each attempt
     /// — connection tokens live two minutes), then pump it. Shared by the launch path (the
-    /// first connect lost its race with LAN/tailnet bring-up or network churn) and a room
-    /// socket dying mid-run.
+    /// first connect lost its race with LAN/tailnet bring-up or network churn), a room
+    /// socket dying mid-run, and the watchdog. Single-flight: a second call while a loop is
+    /// live is a no-op.
     private func redial() {
-        Task { [weak self] in
+        lock.lock()
+        defer { lock.unlock() }
+        redialLocked()
+    }
+
+    /// The lock-held half of `redial()` — for callers (`start`) already inside the lock.
+    private func redialLocked() {
+        guard !stopped, !redialing else { return }
+        redialing = true
+        redialTask = Task { [weak self] in
+            defer { self?.locked { self?.redialing = false } }
             var attempt = 0
-            while let self {
+            while let self, !Task.isCancelled {
                 if self.locked({ self.stopped }) { return }
                 attempt += 1
                 try? await Task.sleep(for: self.retryDelay(attempt))
+                if Task.isCancelled { return }
                 do {
                     let socket = try await self.dial()
                     let stillWanted = self.locked {
@@ -195,6 +244,7 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
                     self.statusChanged?(nil)
                     return
                 } catch {
+                    if Task.isCancelled { return }
                     self.statusChanged?(error.localizedDescription)
                     continue
                 }

@@ -2482,7 +2482,9 @@ private struct RemoteSettingsTab: View {
     // ride the same `carbonEnabled` gate as the rest of the pane.
     @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
     @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
+    @AppStorage(MeshDebugLog.enabledKey) private var meshDebugLogging = false
     @State private var confirmReset = false
+    @State private var exportingLogs = false
 
     var body: some View {
         Form {
@@ -2538,6 +2540,25 @@ private struct RemoteSettingsTab: View {
                 Text("Live mesh state, host health, and an event log of dispatch, rebalance, "
                     + "and transfer decisions — for observing Carbon and diagnosing issues.")
                     .font(.caption).foregroundStyle(.secondary)
+                Toggle("Mesh debug logging", isOn: $meshDebugLogging)
+                Text("Writes every mesh event — relay dials and failures, peer connects, "
+                    + "dispatch and transfer decisions — to a rolling log file that survives "
+                    + "relaunches, so problems can be diagnosed after the fact.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    exportMeshLogs()
+                } label: {
+                    if exportingLogs {
+                        Label("Gathering logs…", systemImage: "square.and.arrow.up")
+                    } else {
+                        Label("Export Mesh & Cloud Logs…", systemImage: "square.and.arrow.up")
+                    }
+                }
+                .disabled(exportingLogs)
+                Text("Saves one report with this Mac's mesh state and event trail plus the "
+                    + "Carbon cloud view: the relay room's connection log and the runner "
+                    + "pool's status.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button(role: .destructive) {
                     confirmReset = true
                 } label: {
@@ -2562,6 +2583,23 @@ private struct RemoteSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    /// Gather the mesh + cloud diagnostics report (async — it fetches the relay room log
+    /// and pool status) and hand it to a save panel.
+    private func exportMeshLogs() {
+        exportingLogs = true
+        Task {
+            let report = await store.exportMeshDiagnostics()
+            exportingLogs = false
+            let panel = NSSavePanel()
+            let stamp = Date().formatted(.iso8601.year().month().day().timeSeparator(.omitted))
+            panel.nameFieldStringValue = "nucleic-mesh-logs-\(stamp).txt"
+            panel.canCreateDirectories = true
+            if panel.runModal() == .OK, let url = panel.url {
+                try? report.write(to: url, atomically: true, encoding: .utf8)
+            }
+        }
     }
 }
 

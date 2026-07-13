@@ -216,6 +216,57 @@ import NucleicProtocol
         listener.stop()
     }
 
+    /// The field failure this guards: the redial loop dies without a socket (here: its task
+    /// gets cancelled mid-backoff) and the listener would sit "Retrying…" forever with no
+    /// dial traffic. The watchdog must notice the dead loop and spawn a fresh one.
+    @Test func watchdogRevivesADeadRedialLoop() async throws {
+        let socket = FakeRoomSocket()
+        let attempts = Counter()
+        let listener = RelayListener(
+            dial: { socket },
+            retryDelay: { _ in
+                // First loop: kill the redial task from inside its own backoff — the loop
+                // exits via its cancellation check without ever dialing, exactly like a
+                // leaked/died loop in production.
+                if attempts.next() == 1 {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return .seconds(60)
+                }
+                return .milliseconds(1)
+            },
+            watchdogInterval: .milliseconds(20))
+        _ = try listener.start()  // no connect() — starts disconnected, redialing
+
+        for _ in 0..<200 where !listener.isConnected {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(listener.isConnected)
+
+        listener.stop()
+    }
+
+    /// Redial is single-flight: the watchdog firing while a (slow) redial loop is already
+    /// live must not stack a second loop — concurrent loops double-dial and double-report.
+    @Test func watchdogDoesNotStackRedialLoops() async throws {
+        struct Down: Error {}
+        let attempts = Counter()
+        let listener = RelayListener(
+            dial: {
+                _ = attempts.next()
+                try? await Task.sleep(for: .milliseconds(40))
+                throw Down()
+            },
+            retryDelay: { _ in .milliseconds(40) },
+            watchdogInterval: .milliseconds(10))
+        _ = try listener.start()
+
+        // ~4 watchdog periods per dial cycle: were loops stacking, attempts would multiply
+        // well past the single-loop cadence (~1 per 80ms).
+        try await Task.sleep(for: .milliseconds(400))
+        listener.stop()
+        #expect(attempts.total <= 7)
+    }
+
     final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var value = 0
@@ -224,6 +275,7 @@ import NucleicProtocol
             value += 1
             return value
         }
+        var total: Int { lock.lock(); defer { lock.unlock() }; return value }
     }
 
     final class StatusBox: @unchecked Sendable {
