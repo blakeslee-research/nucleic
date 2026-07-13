@@ -10697,7 +10697,21 @@ extension AppStore: SyncHostBridge {
             lastError = "Starting a Covalence Cloud runner — your chat begins as soon as it's up."
             meshDiag(.dispatch, "no Covalence host free — auto-provisioning a cloud runner",
                 detail: project.name)
-            Task { [weak self] in _ = await self?.provisionAndJoinRunner() }
+            // Await the choreography and surface its failure: a fire-and-forget provision left the
+            // optimistic "Starting…" toast up forever whenever provision/pair/join failed, so the
+            // user saw a chat that "never starts" with no reason. On success the parked dispatch is
+            // landed by `retryQueuedMeshDispatches` (fired on the runner's presence change).
+            Task { [weak self] in
+                guard let self else { return }
+                guard await self.provisionAndJoinRunner() else {
+                    if case .failed(let reason) = self.runnerProvisionPhase {
+                        self.lastError = reason
+                        self.meshDiag(.dispatch, level: .error,
+                            "cloud runner auto-provision failed", detail: reason)
+                    }
+                    return
+                }
+            }
         } else {
             lastError = "No Covalence host is free right now — the chat is queued and starts when one comes online."
             meshDiag(.dispatch, level: .warning,
