@@ -88,6 +88,11 @@ struct Nucleicd {
         // Present on the mesh as a cloud host, not a Mac — so peers pin it as `.cloud`
         // (icon/label) and the transfer picker treats it correctly (COVALENCE_RUNNER §3).
         store.meshSelfKind = .cloud
+        // A headless runner has no operator to answer the "let this Mac join?" confirm, and the
+        // one-shot pairing code it hands the provisioning device already authorizes the join —
+        // so auto-approve inbound pairings. Without this a provisioned runner declines the very
+        // device that provisioned it (120 s timeout) and never enters the mesh (COVALENCE_RUNNER §3).
+        store.meshAutoApprovePairing = true
 
         // The credential-mesh receiving half (COVALENCE_RUNNER §6, item 5): a sealing keypair
         // (minted on first boot, persisted in the secret store) + the landing map. With it set,
