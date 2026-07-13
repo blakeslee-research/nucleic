@@ -333,9 +333,9 @@ struct QuotaCard: View {
 // MARK: - Codex usage card
 
 /// The Codex (ChatGPT-subscription) counterpart to `QuotaCard`: the same card chrome and
-/// labeled window bars, reading `AppStore.codexUsage` — the rolling limits the `codex`
-/// app-server pushes during a turn (`account/rateLimits/updated`). Codex reports two windows
-/// (`primary` ≈ 5-hour, `secondary` ≈ weekly); each renders through the shared `UsageWindowRow`
+/// labeled window bar, reading `AppStore.codexUsage` — the rolling weekly limit the `codex`
+/// app-server pushes during a turn (`account/rateLimits/updated`). Codex retired its short
+/// (~5-hour) window, so only the weekly one renders now, through the shared `UsageWindowRow`
 /// so it reads identically to the Claude card. Until a Codex turn has reported usage there's
 /// nothing to poll, so it falls back to a dimmed placeholder with a "no data yet" note.
 struct CodexUsageCard: View {
@@ -368,12 +368,10 @@ struct CodexUsageCard: View {
     private func content(now: Date) -> some View {
         if let usage = store.codexUsage, usage.hasData {
             VStack(alignment: .leading, spacing: 14) {
-                windowRow(usage.primary, fallbackLabel: "5-hour limit", icon: QuotaFormat.fiveHourIcon, now: now)
-                windowRow(usage.secondary, fallbackLabel: "Weekly limit", icon: QuotaFormat.weeklyIcon, now: now)
+                windowRow(usage.weekly, fallbackLabel: "Weekly limit", icon: QuotaFormat.weeklyIcon, now: now)
             }
         } else {
             VStack(alignment: .leading, spacing: 14) {
-                placeholderRow("5-hour limit", icon: QuotaFormat.fiveHourIcon)
                 placeholderRow("Weekly limit", icon: QuotaFormat.weeklyIcon)
             }
             .opacity(0.5)

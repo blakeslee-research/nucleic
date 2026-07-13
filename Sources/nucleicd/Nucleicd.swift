@@ -6,7 +6,7 @@ import NucleicCore
 import FoundationNetworking
 #endif
 
-/// `nucleicd` — the headless Carbon runner host (docs/CARBON_RUNNER.md §9).
+/// `nucleicd` — the headless Covalence runner host (docs/COVALENCE_RUNNER.md §9).
 ///
 /// The same host-of-record runtime the macOS cockpit drives — one `AppStore` object graph:
 /// single-writer `SessionController`s, `TranscriptWriter` seq authority, `ApprovalCoordinator`,
@@ -22,7 +22,7 @@ import FoundationNetworking
 ///   NUCLEIC_RUNNER_DATA_DIR        store root (default ~/Library/Application Support/NucleicRunner)
 ///   NUCLEIC_RUNNER_NAME            mesh display name (default "<hostname> Runner")
 ///   NUCLEIC_RUNNER_PROJECTS        git URLs (comma/whitespace-separated) to clone + register at
-///                                  boot (CARBON_RUNNER §0.2 item 1a) — the interim seeding
+///                                  boot (COVALENCE_RUNNER §0.2 item 1a) — the interim seeding
 ///                                  path until devices drive `createProject` over the wire.
 ///                                  Idempotent: a URL whose repo is already registered is skipped
 ///   NUCLEIC_SYNC_TRANSPORTS        listener set, e.g. "relay" or "lan,relay" (default relay-only)
@@ -33,7 +33,7 @@ import FoundationNetworking
 ///   NUCLEIC_RUNNER_POOL_ID         owning pool
 ///   NUCLEIC_RUNNER_EPOCH           fencing epoch stamped at boot (heartbeats carry it; a 409
 ///                                  means this instance is a zombie and must exit)
-///   NUCLEIC_RUNNER_INTELLIGENCE_MODE   how soft-AI runs (CARBON_RUNNER §5): "mesh"
+///   NUCLEIC_RUNNER_INTELLIGENCE_MODE   how soft-AI runs (COVALENCE_RUNNER §5): "mesh"
 ///                                  (default — delegate to AFM-capable mesh devices), "agent"
 ///                                  (one-shot `claude -p` on a small SKU), or "heuristic".
 ///                                  Overrides the `nucleic.runner.intelligenceMode` default
@@ -82,10 +82,10 @@ struct Nucleicd {
             store.syncHostName = (Host.current().localizedName ?? "Mac") + " Runner"
         }
         // Present on the mesh as a cloud host, not a Mac — so peers pin it as `.cloud`
-        // (icon/label) and the transfer picker treats it correctly (CARBON_RUNNER §3).
+        // (icon/label) and the transfer picker treats it correctly (COVALENCE_RUNNER §3).
         store.meshSelfKind = .cloud
 
-        // The credential-mesh receiving half (CARBON_RUNNER §6, item 5): a sealing keypair
+        // The credential-mesh receiving half (COVALENCE_RUNNER §6, item 5): a sealing keypair
         // (minted on first boot, persisted in the secret store) + the landing map. With it set,
         // the host advertises `canReceiveSealedCredentials`, asks connecting devices for the
         // kinds it's missing, and lands sealed records as 0600 files the CLIs read directly.
@@ -97,7 +97,7 @@ struct Nucleicd {
             log("credentials missing: \(missing.map(\.rawValue).joined(separator: ", ")) — will ask connecting devices")
         }
 
-        // Intelligence (CARBON_RUNNER §5, item 6): replace the AFMs a headless Linux host
+        // Intelligence (COVALENCE_RUNNER §5, item 6): replace the AFMs a headless Linux host
         // doesn't have with the user's choice. `mesh` (the default) delegates onto the
         // mesh-wide AFM queue — connected Apple-Intelligence devices execute, the highest
         // tiers restricted to desktop-class ones and biased toward the strongest chip; `agent`
@@ -126,7 +126,7 @@ struct Nucleicd {
         await store.recoverInterruptedTransfers()
         await store.loadTodos()
 
-        // Interim project seeding (CARBON_RUNNER §0.2 item 1a): a fresh runner's store is
+        // Interim project seeding (COVALENCE_RUNNER §0.2 item 1a): a fresh runner's store is
         // empty, and neither `startChat` nor a session transfer can target a project that isn't
         // registered — so clone + register the configured repos before the listener comes up.
         // Devices with the `createProject` verb can add more over the wire.
@@ -159,7 +159,7 @@ struct Nucleicd {
             }
         }
 
-        // Loopback control endpoint (CARBON_RUNNER §0.2 item 3d): GET /pairing serves the
+        // Loopback control endpoint (COVALENCE_RUNNER §0.2 item 3d): GET /pairing serves the
         // one-shot provisioning payload the pool's `GET /v1/pool/pairing` proxy expects (the
         // container path's `--print-pairing`); GET /health is local liveness. On automatically
         // in pool/container mode; a self-hosted runner opts in with NUCLEIC_RUNNER_CONTROL_PORT.
@@ -203,7 +203,7 @@ struct Nucleicd {
             }
         }
 
-        // Credential mirror-back sweep (CARBON_RUNNER §6, item 5): a session's CLI refreshes
+        // Credential mirror-back sweep (COVALENCE_RUNNER §6, item 5): a session's CLI refreshes
         // the OAuth token in place during a turn; this periodically pushes any rotation back to
         // the devices that shared their sealing key, sealed per-device — so the group's Keychain
         // stays coherent (the `syncClaudeLoginBack` analogue). Digest-gated, so an unchanged
@@ -269,7 +269,7 @@ struct Nucleicd {
 
     /// The cockpit's object graph (NucleicApp.init), headless: same stores, same backend
     /// factory, no AppKit, no `AppleIntelligenceProvider` — intelligence stays on the Core
-    /// default (heuristics) until the runner providers land (CARBON_RUNNER §5: agent-backed
+    /// default (heuristics) until the runner providers land (COVALENCE_RUNNER §5: agent-backed
     /// or mesh-delegated, both falling back to exactly this default).
     private static func makeStore(support: URL) throws -> AppStore {
         let database = try GRDBMetadataStore(
@@ -339,7 +339,7 @@ struct Nucleicd {
 /// Signal sources must outlive `main`'s scope while the stream is awaited.
 @MainActor private var signalSources: [DispatchSourceSignal] = []
 
-/// The pool-plumbing client (CARBON_RUNNER §8): heartbeats with epoch fencing. Present only
+/// The pool-plumbing client (COVALENCE_RUNNER §8): heartbeats with epoch fencing. Present only
 /// in container mode — a bare self-hosted `nucleicd` has no pool and skips it entirely.
 private struct RunnerControlClient: Sendable {
     let baseURL: URL

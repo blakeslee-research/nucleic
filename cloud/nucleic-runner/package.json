@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Nucleic runner control plane: provisions, scales, caps, and load-balances the Cloudflare Containers a Carbon Cloud runner (headless nucleicd host) runs in. See docs/CARBON_RUNNER.md.",
+  "description": "Nucleic runner control plane: provisions, scales, caps, and load-balances the Cloudflare Containers a Covalence Cloud runner (headless nucleicd host) runs in. See docs/COVALENCE_RUNNER.md.",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

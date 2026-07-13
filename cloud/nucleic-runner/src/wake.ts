@@ -1,4 +1,4 @@
-// Relay presence → pool wake (docs/CARBON_RUNNER.md §3, §0.2 item 3e).
+// Relay presence → pool wake (docs/COVALENCE_RUNNER.md §3, §0.2 item 3e).
 //
 // The mapping problem: the relay knows rooms (roomId = sha256 of the RUNNER's static key,
 // minted inside the container) while this control plane knows pools (poolId = sha256 of the

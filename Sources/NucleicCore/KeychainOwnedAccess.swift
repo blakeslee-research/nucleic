@@ -20,8 +20,9 @@ import Security
 /// and the lookup fails instead. No automatic Nucleic code path is allowed to raise authorization UI.
 ///
 /// The Claude Code item is not an owned secret. `ClaudeLoginKeychain` may use the same no-UI lookup
-/// once to adopt an already-authorized value, but all subsequent reads and writes use a distinct
-/// Nucleic-owned item.
+/// to adopt an already-authorized value and to notice a newer value after an explicit
+/// `claude /login`. Writes still use a distinct Nucleic-owned item; the external item is never
+/// mutated.
 enum KeychainOwnedAccess {
     private static let accessGroup = "L7UDTQ6F5W.xyz.blakeslee.nucleic"
 

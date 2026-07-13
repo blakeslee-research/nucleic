@@ -100,7 +100,7 @@ struct SettingsView: View {
         case .virtualMachines: MacVMSettingsTab()
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
-        case .carbon: RemoteSettingsTab()
+        case .covalence: RemoteSettingsTab()
         }
     }
 }
@@ -118,7 +118,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case virtualMachines = 7
     case control = 8
     case git = 9
-    case carbon = 10
+    case covalence = 10
     case usage = 11
 
     var id: Int { rawValue }
@@ -135,7 +135,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "Virtual Machines"
         case .control: "Control"
         case .git: "Git"
-        case .carbon: "Carbon"
+        case .covalence: "Covalence"
         case .usage: "Usage"
         }
     }
@@ -152,7 +152,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "desktopcomputer"
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
-        case .carbon: "circle.dotted.and.circle"
+        case .covalence: "circle.dotted.and.circle"
         case .usage: "gauge.with.dots.needle.67percent"
         }
     }
@@ -182,7 +182,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .interface: [.general, .appearance, .notifications, .chats]
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines, .control]
-        case .connectivity: [.git, .carbon]
+        case .connectivity: [.git, .covalence]
         }
     }
 }
@@ -297,10 +297,12 @@ private struct GeneralSettingsTab: View {
             }
 
             Section("Power") {
-                Toggle("Smart Sleep", isOn: $blockSleep)
-                    .onChange(of: blockSleep) { _, isOn in
+                Toggle("Smart Sleep", isOn: Binding(
+                    get: { blockSleep },
+                    set: { isOn in
+                        blockSleep = isOn
                         sleepBlocker.setEnabled(isOn)
-                    }
+                    }))
                 Text("Blocks sleep while agents are running, uses DarkWake when no agents are "
                      + "running to preserve power while staying up-to-date.")
                     .settingsCaption()
@@ -308,8 +310,8 @@ private struct GeneralSettingsTab: View {
                     Button("Approve Smart Sleep Helper…") {
                         sleepBlocker.openHelperApprovalSettings()
                     }
-                    Text("Background Item approval is required to keep local agents running "
-                         + "with the lid closed.")
+                    Text("In System Settings, go to General > Login Items & Extensions, then turn "
+                         + "on Nucleic under Allow in the Background.")
                         .settingsCaption()
                 }
                 if blockSleep, let error = sleepBlocker.lastError {
@@ -2470,25 +2472,27 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// The "Carbon" tab: the global Carbon switch plus its mesh, transport, relay, and runner
+/// The "Covalence" tab: the global Covalence switch plus its mesh, transport, relay, and runner
 /// settings.
 private struct RemoteSettingsTab: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(AppStore.remoteEnabledDefaultsKey) private var carbonEnabled = false
+    @AppStorage(AppStore.remoteEnabledDefaultsKey) private var covalenceEnabled = false
     // Mesh participation knobs — moved here from the Agents tab so every cloud/mesh setting
-    // lives on the Carbon tab. Both only take effect while the mesh (Carbon) is on, so they
-    // ride the same `carbonEnabled` gate as the rest of the pane.
+    // lives on the Covalence tab. Both only take effect while the mesh (Covalence) is on, so they
+    // ride the same `covalenceEnabled` gate as the rest of the pane.
     @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
     @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
+    @AppStorage(MeshDebugLog.enabledKey) private var meshDebugLogging = false
     @State private var confirmReset = false
+    @State private var exportingLogs = false
 
     var body: some View {
         Form {
             Section {
-                Toggle("Carbon", isOn: Binding(
-                    get: { carbonEnabled },
+                Toggle("Covalence", isOn: Binding(
+                    get: { covalenceEnabled },
                     set: { enabled in
-                        carbonEnabled = enabled
+                        covalenceEnabled = enabled
                         Task {
                             enabled
                                 ? await store.startSyncServer()
@@ -2499,11 +2503,11 @@ private struct RemoteSettingsTab: View {
             }
 
             Group {
-                Section("Carbon dispatch") {
-                    Toggle("Accept Carbon-dispatched chats", isOn: $acceptsMeshDispatch)
-                    Text("Lets the composer's \"Carbon\" destination on your other devices "
+                Section("Covalence dispatch") {
+                    Toggle("Accept Covalence-dispatched chats", isOn: $acceptsMeshDispatch)
+                    Text("Lets the composer's \"Covalence\" destination on your other devices "
                         + "auto-route new chats here when this host is the best fit — and lets "
-                        + "idle Carbon chats move here between turns when this host frees up.")
+                        + "idle Covalence chats move here between turns when this host frees up.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
@@ -2520,46 +2524,82 @@ private struct RemoteSettingsTab: View {
 
                 RemoteAccessSection()
             }
-            .disabled(!carbonEnabled)
-            .opacity(carbonEnabled ? 1 : 0.5)
+            .disabled(!covalenceEnabled)
+            .opacity(covalenceEnabled ? 1 : 0.5)
 
-            // Left outside the `carbonEnabled` gate on purpose — this is the escape hatch for
-            // when the mesh is stuck or Carbon won't come back up on its own, so it needs to
+            // Left outside the `covalenceEnabled` gate on purpose — this is the escape hatch for
+            // when the mesh is stuck or Covalence won't come back up on its own, so it needs to
             // work whether or not the toggle above currently reads "on". The viewer sits with
             // it for the same reason: diagnosing a stuck mesh is exactly when you need it.
             Section {
                 Button {
-                    CarbonMeshViewerWindowController.shared.open(store: store)
+                    CovalenceMeshViewerWindowController.shared.open(store: store)
                 } label: {
-                    Label("Open Carbon Mesh Viewer", systemImage: "waveform.path.ecg")
+                    Label("Open Covalence Mesh Viewer", systemImage: "waveform.path.ecg")
                 }
                 Text("Live mesh state, host health, and an event log of dispatch, rebalance, "
-                    + "and transfer decisions — for observing Carbon and diagnosing issues.")
+                    + "and transfer decisions — for observing Covalence and diagnosing issues.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Mesh debug logging", isOn: $meshDebugLogging)
+                Text("Writes every mesh event — relay dials and failures, peer connects, "
+                    + "dispatch and transfer decisions — to a rolling log file that survives "
+                    + "relaunches, so problems can be diagnosed after the fact.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    exportMeshLogs()
+                } label: {
+                    if exportingLogs {
+                        Label("Gathering logs…", systemImage: "square.and.arrow.up")
+                    } else {
+                        Label("Export Mesh & Cloud Logs…", systemImage: "square.and.arrow.up")
+                    }
+                }
+                .disabled(exportingLogs)
+                Text("Saves one report with this Mac's mesh state and event trail plus the "
+                    + "Covalence cloud view: the relay room's connection log and the runner "
+                    + "pool's status.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button(role: .destructive) {
                     confirmReset = true
                 } label: {
-                    Label("Reset Carbon…", systemImage: "arrow.counterclockwise")
+                    Label("Reset Covalence…", systemImage: "arrow.counterclockwise")
                 }
             } footer: {
                 Text("Wipes this Mac's local mesh identity, paired devices, and relay credentials, "
-                    + "then turns Carbon off. For debugging, or when the mesh is stuck and nothing "
+                    + "then turns Covalence off. For debugging, or when the mesh is stuck and nothing "
                     + "else fixes it. Every paired device will need to re-pair afterward.")
             }
             .confirmationDialog(
-                "Reset Carbon?", isPresented: $confirmReset, titleVisibility: .visible
+                "Reset Covalence?", isPresented: $confirmReset, titleVisibility: .visible
             ) {
-                Button("Reset Carbon", role: .destructive) {
-                    Task { await store.resetCarbonMeshConfig() }
+                Button("Reset Covalence", role: .destructive) {
+                    Task { await store.resetCovalenceMeshConfig() }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("This forgets every paired phone and Mac, deletes this Mac's mesh identity "
-                    + "and relay credentials, and turns Carbon off. Nothing else on this Mac is "
-                    + "affected. You can re-enable Carbon and re-pair devices anytime.")
+                    + "and relay credentials, and turns Covalence off. Nothing else on this Mac is "
+                    + "affected. You can re-enable Covalence and re-pair devices anytime.")
             }
         }
         .formStyle(.grouped)
+    }
+
+    /// Gather the mesh + cloud diagnostics report (async — it fetches the relay room log
+    /// and pool status) and hand it to a save panel.
+    private func exportMeshLogs() {
+        exportingLogs = true
+        Task {
+            let report = await store.exportMeshDiagnostics()
+            exportingLogs = false
+            let panel = NSSavePanel()
+            let stamp = Date().formatted(.iso8601.year().month().day().timeSeparator(.omitted))
+            panel.nameFieldStringValue = "nucleic-mesh-logs-\(stamp).txt"
+            panel.canCreateDirectories = true
+            if panel.runModal() == .OK, let url = panel.url {
+                try? report.write(to: url, atomically: true, encoding: .utf8)
+            }
+        }
     }
 }
 

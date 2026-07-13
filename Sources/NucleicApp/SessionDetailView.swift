@@ -7,10 +7,8 @@ import NucleicCore
 struct SessionDetailView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
-    /// Panel layout + terminal command channel, used by the in-chat "Log in" button on an
-    /// authentication error to open the built-in terminal and run `claude /login` there.
+    /// Panel layout for the session's side panels.
     @Environment(PanelLayoutStore.self) private var panels
-    @Environment(TerminalCommandBus.self) private var terminalCommands
     @State private var integrating = false
     /// In-flight flag for the nvrsion trunk promotion ("Integrate") action, mirroring
     /// `integrating` for the per-session merge — disables the button while it runs.
@@ -1058,7 +1056,15 @@ struct SessionDetailView: View {
                             // no remote-Skip command yet, so it stays hidden there.
                             onSkip: (isArchived || store.openHostID != nil)
                                 ? nil
-                                : { call in Task { await store.skipOpenSessionToolCall(call) } })
+                                : { call in Task { await store.skipOpenSessionToolCall(call) } },
+                            // Same gating as Skip: a hung-host-command alert's Kill/Keep-waiting act on
+                            // the local session's own in-flight command; hidden for archived or
+                            // peer-owned (mesh-viewed) sessions.
+                            onResolveStall: (isArchived || store.openHostID != nil)
+                                ? nil
+                                : { stallID, kill in
+                                    Task { await store.resolveOpenSessionStall(stallID, kill: kill) }
+                                })
                             .equatable()
                             .id(item.id)
                     }
@@ -1708,13 +1714,10 @@ struct SessionDetailView: View {
         Task { await store.noteToOpenSession("Revealed worktree in Finder", icon: "folder") }
     }
 
-    /// Open the built-in terminal and run `claude /login` in it, so the in-chat "Log in"
-    /// button on an authentication error re-authenticates the host Claude Code login
-    /// (which the next turn re-exports into the sandbox) without a separate terminal.
+    /// Start the official Claude CLI's browser login through Nucleic's credential broker. The
+    /// browser remains Anthropic-owned, but no terminal or manual CLI command is exposed.
     private func startClaudeLogin() {
-        panels.revealTerminal()
-        terminalCommands.run("claude /login")
-        Task { await store.noteToOpenSession("Started claude /login in the terminal", icon: "key.fill") }
+        Task { await store.loginClaude() }
     }
 
     private func copyToClipboard(_ string: String?, note: String) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the fully-static linux/amd64 `nucleicd` for the runner container image
-# (docs/CARBON_RUNNER.md §9; Cloudflare Containers run amd64 only).
+# (docs/COVALENCE_RUNNER.md §9; Cloudflare Containers run amd64 only).
 #
 # Cross-compiles with Swift's Static Linux SDK (musl), so it works at native speed from ANY
 # build host arch — including the arm64 swift container on an Apple-silicon Mac. The one wrinkle

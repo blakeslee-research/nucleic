@@ -5,7 +5,7 @@ import Crypto
 #endif
 import Foundation
 
-/// Sealed-credential crypto (docs/CARBON_RUNNER.md §6): encrypt a credential directly *to*
+/// Sealed-credential crypto (docs/COVALENCE_RUNNER.md §6): encrypt a credential directly *to*
 /// a recipient's X25519 public key so no intermediary — relay, Worker, control plane — ever
 /// holds plaintext. HPKE-shaped with the primitives this package already ships (X25519 +
 /// HKDF-SHA256 + ChaChaPoly), matching the Noise stack's cipher family so the eventual Linux

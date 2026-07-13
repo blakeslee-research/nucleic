@@ -180,6 +180,12 @@ public actor CodexAppServerBackend: AgentBackend {
         await interruptCurrentTurn()
     }
 
+    /// Host commands run through the nested Nucleic tool runtime, so a hang alert (and its Kill) is
+    /// resolved there.
+    public func resolveProcessStall(stallID: String, kill: Bool) async {
+        await platformToolRuntime.resolveProcessStall(stallID: stallID, kill: kill)
+    }
+
     public func shutdown() async {
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")

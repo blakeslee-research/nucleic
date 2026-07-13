@@ -2,9 +2,10 @@ import Foundation
 
 /// One Codex (ChatGPT-subscription) rate-limit window — the shape the `codex` app-server
 /// pushes in its `account/rateLimits/updated` notification: a percentage consumed plus the
-/// window's length and when it refreshes. Codex reports two windows — a short rolling one
-/// (`primary`, typically ~5 hours) and a long one (`secondary`, typically weekly) — so this
-/// is the Codex counterpart to Claude's `UsageWindow`.
+/// window's length and when it refreshes. Codex used to report a short rolling window
+/// (`primary`, ~5 hours) alongside a long one (`secondary`, weekly), but the short window has
+/// been retired — Codex now enforces only the weekly limit — so this is the Codex counterpart
+/// to Claude's `UsageWindow`.
 public struct CodexUsageWindow: Sendable, Codable, Equatable {
     /// Percent of the window consumed, 0–100.
     public let utilization: Double
@@ -45,32 +46,27 @@ public struct CodexUsageWindow: Sendable, Codable, Equatable {
     }
 }
 
-/// Codex subscription usage — the two rolling rate-limit windows the `codex` app-server
+/// Codex subscription usage — the rolling weekly rate-limit window the `codex` app-server
 /// reports for a ChatGPT-authenticated account, the Codex counterpart to Claude's
 /// `SubscriptionUsage`. Unlike Claude's (polled from an OAuth usage endpoint), these arrive
 /// as a push notification (`account/rateLimits/updated`) during a turn, so the newest one
 /// seen is the freshest available (`AppStore.codexUsage`). Codable so it rides both the
 /// normalized `AgentEvent` stream and `DashboardSnapshot` to paired phones unchanged.
 public struct CodexUsage: Sendable, Codable, Equatable {
-    /// The short rolling window (typically ~5 hours).
-    public let primary: CodexUsageWindow?
-    /// The long rolling window (typically weekly).
-    public let secondary: CodexUsageWindow?
+    /// The weekly rolling window — the only limit Codex enforces now that the short
+    /// (~5-hour) window has been retired.
+    public let weekly: CodexUsageWindow?
 
-    public init(primary: CodexUsageWindow?, secondary: CodexUsageWindow?) {
-        self.primary = primary
-        self.secondary = secondary
+    public init(weekly: CodexUsageWindow?) {
+        self.weekly = weekly
     }
 
-    /// The most-constrained window's utilization — the single headline number, since hitting
-    /// *either* window throttles you.
-    public var peakUtilization: Double? {
-        [primary, secondary].compactMap { $0?.utilization }.max()
-    }
+    /// The headline utilization number.
+    public var peakUtilization: Double? { weekly?.utilization }
 
-    /// True when at least one window carries a real reading — lets the UI choose between the
+    /// True when the weekly window carries a real reading — lets the UI choose between the
     /// live card and the "no data yet" placeholder.
-    public var hasData: Bool { primary != nil || secondary != nil }
+    public var hasData: Bool { weekly != nil }
 }
 
 extension CodexUsage {
@@ -78,17 +74,16 @@ extension CodexUsage {
     ///
     /// Deliberately lenient about field naming (camelCase from the app-server, snake_case from
     /// the exec/core wire) and missing fields, since the shape is codex-internal and unversioned:
-    /// returns `nil` only when *no* window can be read at all, so a malformed or empty snapshot
-    /// never displaces a good one already on screen. `now` anchors each window's relative
+    /// returns `nil` only when no window can be read at all, so a malformed or empty snapshot
+    /// never displaces a good one already on screen. `now` anchors the window's relative
     /// `resetsInSeconds` to an absolute `resetsAt` (injectable for tests).
     public static func fromRateLimitsNotification(_ params: JSONValue, now: Date) -> CodexUsage? {
-        // The two windows sit under `rateLimits` (app-server) / `rate_limits` (core), or,
-        // tolerantly, at the params root.
+        // The weekly window sits under `rateLimits` (app-server) / `rate_limits` (core), or,
+        // tolerantly, at the params root. Still keyed `secondary` on the wire — codex dropped
+        // the `primary` (~5-hour) window but kept the `secondary` key for the weekly one.
         let root = params["rateLimits"] ?? params["rate_limits"] ?? params
-        let primary = window(root["primary"], now: now)
-        let secondary = window(root["secondary"], now: now)
-        guard primary != nil || secondary != nil else { return nil }
-        return CodexUsage(primary: primary, secondary: secondary)
+        guard let weekly = window(root["secondary"], now: now) else { return nil }
+        return CodexUsage(weekly: weekly)
     }
 
     /// One window object → `CodexUsageWindow`; `nil` unless it carries a usable percentage.

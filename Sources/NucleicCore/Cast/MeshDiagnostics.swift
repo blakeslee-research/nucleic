@@ -7,12 +7,12 @@ import NucleicProtocol
 import os
 #endif
 
-/// Mesh/Carbon diagnostics tracing — Console.app category "mesh". Every event recorded in the
+/// Mesh/Covalence diagnostics tracing — Console.app category "mesh". Every event recorded in the
 /// in-app `MeshDiagnosticsLog` is mirrored here, so the same trail is available via `log stream`
 /// / sysdiagnose even when the viewer window was never opened.
 let meshLog = Logger(subsystem: "com.nucleic", category: "mesh")
 
-/// One structural mesh-diagnostics event (the Carbon Mesh Viewer's log rows).
+/// One structural mesh-diagnostics event (the Covalence Mesh Viewer's log rows).
 ///
 /// **Redaction invariant** (OBSERVABILITY_AND_TESTING §A.1): events carry structural metadata
 /// only — host names/ids, session ids/titles, channel names, counts, states, errors. Never a
@@ -28,9 +28,9 @@ public struct MeshDiagnosticsEvent: Identifiable, Sendable, Equatable {
         case presence
         /// Cast traffic (publish/ingest) on the mesh channels.
         case cast
-        /// Carbon dispatch: placement attempts, acks, parks, queue retries.
+        /// Covalence dispatch: placement attempts, acks, parks, queue retries.
         case dispatch
-        /// Between-turn Carbon rebalancing: sweep decisions, moves, declines.
+        /// Between-turn Covalence rebalancing: sweep decisions, moves, declines.
         case rebalance
         /// Session transfers (2PC engine), both directions.
         case transfer
@@ -82,7 +82,7 @@ public struct MeshDiagnosticsEvent: Identifiable, Sendable, Equatable {
 }
 
 /// The in-memory mesh-diagnostics event log: a capped ring buffer of structural events the
-/// Carbon Mesh Viewer renders live, fed by `AppStore`'s mesh choke points (`publishCast` /
+/// Covalence Mesh Viewer renders live, fed by `AppStore`'s mesh choke points (`publishCast` /
 /// `ingestPeerCasts` / dispatch / rebalance / transfer / peer-presence folds).
 ///
 /// In-memory by design — this is a live debugging surface, not durable telemetry; the durable
@@ -132,6 +132,9 @@ public final class MeshDiagnosticsLog {
         case .error:
             meshLog.error("\(category.rawValue, privacy: .public): \(line, privacy: .public)")
         }
+        // Debug mode (Settings ▸ Covalence ▸ Diagnostics): the same trail, durable on disk —
+        // survives relaunches and ring trimming, and feeds the mesh-log export.
+        MeshDebugLog.append("[\(level.rawValue)] \(category.rawValue): \(line)")
         return event
     }
 
@@ -141,13 +144,13 @@ public final class MeshDiagnosticsLog {
     }
 }
 
-/// One Carbon-managed session as the viewer shows it: the session plus this host's rebalance
-/// bookkeeping (in-flight flag, cooldown), assembled by `AppStore.carbonSessionDiagnostics()`.
-public struct CarbonSessionDiagnostic: Identifiable, Sendable, Equatable {
+/// One Covalence-managed session as the viewer shows it: the session plus this host's rebalance
+/// bookkeeping (in-flight flag, cooldown), assembled by `AppStore.covalenceSessionDiagnostics()`.
+public struct CovalenceSessionDiagnostic: Identifiable, Sendable, Equatable {
     public let sessionID: SessionID
     public let title: String
     public let projectName: String
-    /// The device the job was issued from — excluded from every rebalance by the Carbon invariant.
+    /// The device the job was issued from — excluded from every rebalance by the Covalence invariant.
     public let originDeviceID: String
     public let status: SessionStatus
     /// A rebalance transfer for this session is in flight right now.

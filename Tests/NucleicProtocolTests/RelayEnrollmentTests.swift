@@ -55,7 +55,7 @@ import Crypto
         #expect(DeviceIdentity.hostID(ofStaticKey: hex(staticPubHex)) == expectedRoomID)
     }
 
-    // MARK: - Runner-pool enrollment (docs/CARBON_RUNNER.md §8)
+    // MARK: - Runner-pool enrollment (docs/COVALENCE_RUNNER.md §8)
 
     // Same key material, the runner Worker's context ("nucleic-runner-enroll-v1:"). Vector
     // produced by the identical X25519+HMAC computation cloud/nucleic-runner/src/enroll.ts

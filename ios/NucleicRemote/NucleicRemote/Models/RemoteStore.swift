@@ -99,7 +99,7 @@ final class RemoteStore: ObservableObject {
     }
 
     /// The mesh's runner-presence cards (Macs / cloud runners advertising capacity), sorted by
-    /// host name — the phone's window into the Carbon dispatch candidate pool. Keyed by the full
+    /// host name — the phone's window into the Covalence dispatch candidate pool. Keyed by the full
     /// `deviceID` (distinct from `PairedHost.fingerprint`), so it's presented as its own section
     /// rather than cross-matched against the directly-paired Macs.
     var meshRunnerCards: [(hostID: String, presence: RunnerPresence)] {
@@ -142,11 +142,11 @@ final class RemoteStore: ObservableObject {
         return (descriptor, candidates)
     }
 
-    /// Dispatch a new chat to the abstract **Carbon** destination from the phone: rank eligible
+    /// Dispatch a new chat to the abstract **Covalence** destination from the phone: rank eligible
     /// hosts by the shared scorer and try them in order, one at a time with a correlated,
     /// idempotent ack (a timeout retries the same candidate once before moving on). On success
     /// routes to the landed session. Mirrors `AppStore.dispatchChatToMesh`. The phone stamps
-    /// itself as the Carbon origin, so the landed session is Carbon-managed (its owner keeps it
+    /// itself as the Covalence origin, so the landed session is Covalence-managed (its owner keeps it
     /// on the optimal host between turns); the phone can't own sessions, so the origin exclusion
     /// is naturally satisfied by every candidate.
     func dispatchChatToMesh(
@@ -165,8 +165,8 @@ final class RemoteStore: ObservableObject {
                     backend: nil, excluding: excluded).first
                 else {
                     showError(tried == 0
-                        ? "No Carbon host can take this chat right now."
-                        : "No Carbon host could take this chat (\(tried) tried).", sessionID: nil)
+                        ? "No Covalence host can take this chat right now."
+                        : "No Covalence host could take this chat (\(tried) tried).", sessionID: nil)
                     return
                 }
                 tried += 1
@@ -179,7 +179,7 @@ final class RemoteStore: ObservableObject {
                 let request = StartChatRequest(
                     projectID: targetProjectID, message: text, model: model, effort: effort,
                     auto: auto, requestID: requestID,
-                    carbonOriginDeviceID: IdentityStore.deviceID())
+                    covalenceOriginDeviceID: IdentityStore.deviceID())
                 var outcome = await sendDispatch(request, on: conn, timeout: .seconds(10))
                 if outcome == nil {
                     outcome = await sendDispatch(request, on: conn, timeout: .seconds(5))
@@ -409,7 +409,7 @@ final class RemoteStore: ObservableObject {
 
     /// "Add a project" (Projects tab): the phone asks a connected host advertising
     /// `canCreateProjects` to clone a git URL and register it (CLOUD_RUNTIME §4.3) — how a
-    /// fresh Carbon runner gets its first project. The outcome arrives asynchronously as
+    /// fresh Covalence runner gets its first project. The outcome arrives asynchronously as
     /// `HostMsg.projectCreated`, correlated by the request id below; the project row itself
     /// rides the dashboard push.
     enum AddProjectState: Equatable {
@@ -633,6 +633,63 @@ final class RemoteStore: ObservableObject {
         UserDefaults.standard.set(raw, forKey: Self.lastOpenedKey)
     }
 
+    // MARK: - Composer drafts (durable)
+
+    // Unsent composer text, kept until the user sends or clears the field. Unlike the ephemeral
+    // mesh typing buffer (`composerPendingText`, which is deliberately never persisted), these
+    // survive backgrounding, locking, view teardown, and a relaunch — so switching apps or
+    // locking the phone mid-message never loses what was typed. Persisted eagerly on every edit
+    // (small strings) so no scene-phase hook is needed to capture the latest value. Keyed by
+    // `SessionID.rawValue` for the in-session follow-up composer, and by project (or "" for the
+    // no-project picker) for the new-chat composer.
+    private static let sessionDraftsKey = "nucleic.composerDrafts"
+    private static let newChatDraftsKey = "nucleic.newChatDrafts"
+    private var sessionDrafts: [SessionID: String] = RemoteStore.loadSessionDrafts()
+    private var newChatDrafts: [String: String] = RemoteStore.loadNewChatDrafts()
+
+    private static func loadSessionDrafts() -> [SessionID: String] {
+        guard let raw = UserDefaults.standard.dictionary(forKey: sessionDraftsKey) else { return [:] }
+        return raw.reduce(into: [:]) { result, entry in
+            if let text = entry.value as? String { result[SessionID(rawValue: entry.key)] = text }
+        }
+    }
+    private static func loadNewChatDrafts() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: newChatDraftsKey) as? [String: String] ?? [:]
+    }
+
+    /// The saved follow-up draft for a session's composer, or "" if none.
+    func sessionDraft(_ id: SessionID) -> String { sessionDrafts[id] ?? "" }
+
+    /// Persist a session composer's draft — or drop it once the field is emptied, so a cleared
+    /// composer restores empty rather than reviving stale text.
+    func setSessionDraft(_ id: SessionID, _ text: String) {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard sessionDrafts[id] != nil else { return }
+            sessionDrafts[id] = nil
+        } else {
+            sessionDrafts[id] = text
+        }
+        let raw = sessionDrafts.reduce(into: [String: String]()) { $0[$1.key.rawValue] = $1.value }
+        UserDefaults.standard.set(raw, forKey: Self.sessionDraftsKey)
+    }
+
+    private func newChatKey(_ project: ProjectID?) -> String { project?.rawValue ?? "" }
+
+    /// The saved new-chat prompt for a project scope (or the no-project picker), or "" if none.
+    func newChatDraft(_ project: ProjectID?) -> String { newChatDrafts[newChatKey(project)] ?? "" }
+
+    /// Persist the new-chat prompt for a project scope — or drop it once the field is emptied.
+    func setNewChatDraft(_ project: ProjectID?, _ text: String) {
+        let key = newChatKey(project)
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard newChatDrafts[key] != nil else { return }
+            newChatDrafts[key] = nil
+        } else {
+            newChatDrafts[key] = text
+        }
+        UserDefaults.standard.set(newChatDrafts, forKey: Self.newChatDraftsKey)
+    }
+
     /// Whether `summary` completed its work after the user last looked at it on this device.
     func unseenCompletion(_ summary: WireSessionSummary) -> Bool {
         let done = summary.status == .finished
@@ -737,6 +794,7 @@ final class RemoteStore: ObservableObject {
 
     var isPaired: Bool { demoMode || IdentityStore.loadPairedHost() != nil }
     var deviceFingerprint: String { identity.fingerprint }
+    var deviceName: String { IdentityStore.deviceName() }
 
     // MARK: - Lifecycle
 
@@ -1588,6 +1646,20 @@ final class RemoteStore: ObservableObject {
         refreshAggregate()
     }
 
+    /// Rename this phone in the mesh. Every live connection is deliberately re-handshaken so each
+    /// Mac updates its paired-device record and republishes the new label to the rest of the mesh.
+    @discardableResult
+    func renameDevice(to name: String) -> Bool {
+        guard IdentityStore.setDeviceName(name) else { return false }
+        guard !demoMode else { return true }
+        for host in IdentityStore.pairedHosts() {
+            connection(for: host).reconnect(to: host)
+        }
+        rebuildAggregate()
+        refreshAggregate()
+        return true
+    }
+
 
     /// Unpair this device entirely — drop every paired Mac and its connection (the "Unpair this
     /// device" button). Nothing left to show, so the app returns to the pairing intro.
@@ -2134,7 +2206,7 @@ final class RemoteStore: ObservableObject {
         // Never originated from here (connection-internal, or handled by dedicated loops).
         // `requestPairingCode`/`cancelPairingCode` are sent straight to the chosen host by
         // `requestPairingCode()`/`cancelPairingCode()`, not through this owner-routing switch.
-        // The runner verbs (intelligence results, credential mesh — CARBON_RUNNER §5–6) will
+        // The runner verbs (intelligence results, credential mesh — COVALENCE_RUNNER §5–6) will
         // ride their own executor/vault loops when the phone side lands; nothing routes them here.
         // `createProject` (CLOUD_RUNTIME §4.3) will go straight to a user-chosen host when the
         // phone grows that UI — a brand-new project has no owner to route by.
@@ -2337,7 +2409,7 @@ final class RemoteStore: ObservableObject {
              // "Add a device" mint is handled directly against a live host, not via demoHandle;
              // the demo path short-circuits in `requestPairingCode()` with a stand-in code.
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
-             // Carbon runner verbs (CARBON_RUNNER §5–6) — demo has no runner host.
+             // Covalence runner verbs (COVALENCE_RUNNER §5–6) — demo has no runner host.
              .intelligenceResult, .credentialManifest, .credentialProvision,
              // Remote project creation (CLOUD_RUNTIME §4.3) — demo has no host to clone on.
              .createProject,

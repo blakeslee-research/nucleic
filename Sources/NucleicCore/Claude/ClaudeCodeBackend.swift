@@ -189,6 +189,11 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// wait (Skip) is the right behavior and the guest is torn down wholesale.
     private var inFlightHostHandles: [UInt64: any ProcessHandle] = [:]
     private var hostCommandSeq: UInt64 = 0
+    /// Host command handles for which a "looks hung" alert is currently live in the transcript, keyed
+    /// by the alert's stall id. Lets the user's Kill button (routed through ``resolveProcessStall``)
+    /// find and tree-kill exactly that command. An entry exists only between the alert firing and its
+    /// resolution (kill/dismiss/exit/resume).
+    private var stalledHostHandles: [String: any ProcessHandle] = [:]
     /// Name of the container the current run executes in (for the `finished` callback).
     private var activeContainerName: String?
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
@@ -2343,6 +2348,32 @@ public actor ClaudeCodeBackend: AgentBackend {
             inFlightHostHandles[commandID] = handle
             defer { inFlightHostHandles[commandID] = nil }
 
+            // Watch for a hang: if this command goes silent with near-zero CPU, raise an in-transcript
+            // alert with a Kill button (``reportHostStall``) so the user isn't stuck waiting out the
+            // 30-minute wall-clock timeout below. The monitor never touches the process — it only
+            // observes and reports; the Kill button (``resolveProcessStall``) does the tree-kill.
+            let stallID = UUID().uuidString
+            let stallLabel = Self.hostCommandLabel(command)
+            let cpuSampler: (@Sendable () -> UInt64)?
+            if handle.supportsHostCPUSampling {
+                let pid = handle.processID
+                cpuSampler = { hostProcessTreeCPUNanos(of: pid) }
+            } else {
+                cpuSampler = nil
+            }
+            let stallMonitor = ProcessStallMonitor(
+                handle: handle,
+                cpuSampler: cpuSampler,
+                onStall: { [weak self] idleSeconds in
+                    await self?.reportHostStall(
+                        stallID: stallID, label: stallLabel, handle: handle, idleSeconds: idleSeconds)
+                },
+                onResolve: { [weak self] resolution in
+                    await self?.resolveHostStallInternal(stallID: stallID, resolution: resolution.rawValue)
+                })
+            stallMonitor.start()
+            defer { stallMonitor.cancel() }
+
             // Drain both pipes concurrently so a full stderr buffer can't deadlock stdout.
             async let out = Self.collect(handle.stdoutLines)
             async let err = Self.collect(handle.stderrLines)
@@ -2371,6 +2402,79 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .ran(
                 exitCode: -1, stdout: "",
                 stderr: "Failed to launch host command: \(error)")
+        }
+    }
+
+    /// A short, human-friendly label for a host command line — the first meaningful token(s), so the
+    /// stall alert reads "…“swift test”…" rather than the whole `zsh -lc` script. Best-effort.
+    static func hostCommandLabel(_ command: String) -> String {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Take the first line, then cap length so a giant one-liner doesn't blow out the note.
+        let firstLine = trimmed.split(whereSeparator: \.isNewline).first.map(String.init) ?? trimmed
+        return firstLine.count > 60 ? String(firstLine.prefix(60)) + "…" : firstLine
+    }
+
+    /// The stall monitor observed this host command go silent + idle-CPU: raise the in-transcript
+    /// alert (a distinct note the UI renders with a Kill button) and remember the handle so the Kill
+    /// button can find it. Runs on the actor (the monitor hops here).
+    private func reportHostStall(
+        stallID: String, label: String, handle: any ProcessHandle, idleSeconds: Int
+    ) {
+        guard stalledHostHandles[stallID] == nil else { return }  // already alerted (re-arm no-op)
+        stalledHostHandles[stallID] = handle
+        let pidCount = 1 + hostDescendantPIDs(of: handle.processID).count
+        let text = "Host command “\(label)” looks hung — no output for \(idleSeconds)s and near-zero "
+            + "CPU. It may be wedged; kill it, or keep waiting."
+        emit(
+            .note(NoteEvent(
+                text: text,
+                icon: "exclamationmark.triangle",
+                processStall: ProcessStallNote(
+                    id: stallID, label: label, pidCount: pidCount, idleSeconds: idleSeconds))),
+            nativeType: nil)
+    }
+
+    /// The stall self-resolved (the command produced output again, or exited before the user acted):
+    /// close out the alert with a follow-up note. Only fires when an alert was actually live.
+    private func resolveHostStallInternal(stallID: String, resolution: String) {
+        guard stalledHostHandles[stallID] != nil else { return }
+        stalledHostHandles[stallID] = nil
+        let text: String = resolution == StallResolution.resumed.rawValue
+            ? "The host command started producing output again — no longer looks hung."
+            : "The host command exited on its own."
+        emit(
+            .note(NoteEvent(
+                text: text,
+                icon: "checkmark.circle",
+                processStall: ProcessStallNote(
+                    id: stallID, label: "", pidCount: 0, idleSeconds: 0, resolution: resolution))),
+            nativeType: nil)
+    }
+
+    /// The user resolved a live stall alert from the transcript: `kill` tears down the command's whole
+    /// process tree (its `runOnHost` `waitForExit` then returns a terminated result), otherwise the
+    /// alert is just dismissed and the command keeps running. Emits the closing resolution note.
+    public func resolveProcessStall(stallID: String, kill: Bool) async {
+        guard let handle = stalledHostHandles[stallID] else { return }  // already resolved
+        stalledHostHandles[stallID] = nil
+        if kill {
+            // Detached, self-bounding SIGTERM→SIGKILL over the whole tree — same reap Stop uses.
+            Task { await handle.terminateTree() }
+            emit(
+                .note(NoteEvent(
+                    text: "Killed the hung host command's process tree.",
+                    icon: "xmark.octagon",
+                    processStall: ProcessStallNote(
+                        id: stallID, label: "", pidCount: 0, idleSeconds: 0, resolution: "killed"))),
+                nativeType: nil)
+        } else {
+            emit(
+                .note(NoteEvent(
+                    text: "Dismissed the hang alert — the host command is still running.",
+                    icon: "bell.slash",
+                    processStall: ProcessStallNote(
+                        id: stallID, label: "", pidCount: 0, idleSeconds: 0, resolution: "dismissed"))),
+                nativeType: nil)
         }
     }
 

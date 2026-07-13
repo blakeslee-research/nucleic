@@ -47,6 +47,17 @@ public protocol ProcessHandle: Sendable {
     /// outlive a killed process (the containerized handle, whose stream closure rides a guest RPC
     /// that can stall); the host pipe handle EOFs reliably on exit, so its default is a no-op.
     func forceCloseStreams()
+
+    /// Monotonic uptime-nanoseconds (`DispatchTime`) of the most recent stdout/stderr chunk this
+    /// process produced — or of launch, before any output. Drives ``ProcessStallMonitor``: a handle
+    /// whose output has gone silent is a hang candidate. Default: "just now", so a handle that
+    /// doesn't track activity never looks stalled.
+    var lastActivityNanos: UInt64 { get }
+
+    /// Whether ``processID`` is a real host pid whose CPU time can be sampled from this machine (a
+    /// host ``ChildProcess``). False for guest/VM handles, whose `processID` is a guest pid or a
+    /// socket fd — for those ``ProcessStallMonitor`` falls back to the output-idle signal alone.
+    var supportsHostCPUSampling: Bool { get }
 }
 
 extension ProcessHandle {
@@ -54,6 +65,27 @@ extension ProcessHandle {
     /// process dies, so the line streams always finish on their own. ``ContainerizedProcessHandle``
     /// overrides this because its streams close only when a guest wait RPC resolves.
     public func forceCloseStreams() {}
+
+    /// Default: treat the handle as perpetually active, so a handle that opts out of activity
+    /// tracking is never mistaken for a hang. The concrete host/container/VM handles override this.
+    public var lastActivityNanos: UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+    /// Default: not host-CPU-samplable. Only the host ``ChildProcess`` overrides this to `true`.
+    public var supportsHostCPUSampling: Bool { false }
+}
+
+/// A thread-safe "last time output was seen" marker for one process, sampled by
+/// ``ProcessStallMonitor`` to tell a busy-but-quiet command from a wedged one. Backed by
+/// `DispatchTime` uptime nanos (monotonic — immune to wall-clock jumps). Bumped from the
+/// stdout/stderr chunk sinks of each ``ProcessHandle`` implementation.
+final class ActivityClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nanos: UInt64 = DispatchTime.now().uptimeNanoseconds
+    func bump() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock(); nanos = now; lock.unlock()
+    }
+    var lastNanos: UInt64 { lock.lock(); defer { lock.unlock() }; return nanos }
 }
 
 /// One-shot claim guard: the first caller to `claim()` wins, the rest get `false`. Lets two racing
@@ -192,8 +224,15 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
     let stdoutLines: AsyncThrowingStream<Data, Error>
     let stderrLines: AsyncThrowingStream<Data, Error>
     private let exitTask: Task<Int32, Never>
+    /// Bumped on every stdout/stderr chunk (both pipes share it) so ``ProcessStallMonitor`` can tell
+    /// how long this command has been silent.
+    private let activity = ActivityClock()
 
     var processID: Int32 { process.processIdentifier }
+    var lastActivityNanos: UInt64 { activity.lastNanos }
+    /// A host `ChildProcess`'s `processID` is a real host pid, so its (and its descendants') CPU time
+    /// can be sampled — the second stall signal alongside output-idle.
+    var supportsHostCPUSampling: Bool { true }
 
     init(spec: ProcessSpec) throws {
         let process = Process()
@@ -239,8 +278,8 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
             return -1
         }
 
-        stdoutLines = Self.lineStream(from: stdoutPipe.fileHandleForReading)
-        stderrLines = Self.lineStream(from: stderrPipe.fileHandleForReading)
+        stdoutLines = Self.lineStream(from: stdoutPipe.fileHandleForReading, activity: activity)
+        stderrLines = Self.lineStream(from: stderrPipe.fileHandleForReading, activity: activity)
 
         do {
             try process.run()
@@ -250,7 +289,9 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
         self.process = process
     }
 
-    private static func lineStream(from handle: FileHandle) -> AsyncThrowingStream<Data, Error> {
+    private static func lineStream(
+        from handle: FileHandle, activity: ActivityClock
+    ) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { continuation in
             // Chunked reads via `readabilityHandler` rather than `FileHandle.bytes`:
             // the byte-by-byte `AsyncBytes` sequence terminates early / drops data on
@@ -265,6 +306,9 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
                     continuation.finish()
                     return
                 }
+                // Any output — even a chunk with no complete line yet — is a sign of life for the
+                // stall monitor.
+                activity.bump()
                 for line in splitter.push(chunk) { continuation.yield(line) }
             }
             continuation.onTermination = { _ in handle.readabilityHandler = nil }
@@ -421,4 +465,53 @@ private func hostProcessTable() -> [(pid: pid_t, ppid: pid_t)] {
 }
 #else
 private func hostProcessTable() -> [(pid: pid_t, ppid: pid_t)] { [] }
+#endif
+
+// MARK: - Process-tree CPU sampling (host)
+
+/// Cumulative CPU time (user + system) in nanoseconds for `root` plus every transitive descendant,
+/// from a single process-table snapshot. `0` when the tree can't be read or `root` is invalid.
+/// ``ProcessStallMonitor`` diffs consecutive samples to get a "% of one core" over the interval —
+/// the signal that tells a wedged (idle-CPU) command apart from one that's quietly working hard.
+/// Reuses ``hostDescendantPIDs(of:)`` so it covers the whole `zsh → make → swift → xctest` fork
+/// tree, not just the shell.
+func hostProcessTreeCPUNanos(of root: pid_t) -> UInt64 {
+    guard root > 0 else { return 0 }
+    var total = hostProcessCPUNanos(root)
+    for pid in hostDescendantPIDs(of: root) where pid > 0 { total &+= hostProcessCPUNanos(pid) }
+    return total
+}
+
+#if canImport(Darwin)
+/// One process's cumulative user+system CPU nanoseconds via `proc_pid_rusage`. `0` on any error
+/// (dead pid, permission) — a dead child just contributes nothing to the tree total.
+private func hostProcessCPUNanos(_ pid: pid_t) -> UInt64 {
+    var info = rusage_info_v4()
+    let rc = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { reb in
+            proc_pid_rusage(pid, RUSAGE_INFO_V4, reb)
+        }
+    }
+    guard rc == 0 else { return 0 }
+    // `ri_user_time` / `ri_system_time` are already in nanoseconds.
+    return info.ri_user_time &+ info.ri_system_time
+}
+#elseif canImport(Glibc)
+/// One process's cumulative user+system CPU nanoseconds from `/proc/<pid>/stat` (utime+stime, in
+/// clock ticks → nanos via `_SC_CLK_TCK`). `0` on any error.
+private func hostProcessCPUNanos(_ pid: pid_t) -> UInt64 {
+    guard let stat = try? String(contentsOfFile: "/proc/\(pid)/stat", encoding: .utf8),
+        let close = stat.lastIndex(of: ")")
+    else { return 0 }
+    // After the final ')', the first token is field 3 (state); utime is field 14 → index 11,
+    // stime is field 15 → index 12 (mirrors the ppid-at-index-1 arithmetic in `hostProcessTable`).
+    let fields = stat[stat.index(after: close)...]
+        .split(separator: " ", omittingEmptySubsequences: true)
+    guard fields.count > 12, let utime = UInt64(fields[11]), let stime = UInt64(fields[12])
+    else { return 0 }
+    let hz = UInt64(max(sysconf(Int32(_SC_CLK_TCK)), 1))
+    return (utime &+ stime) &* 1_000_000_000 / hz
+}
+#else
+private func hostProcessCPUNanos(_ pid: pid_t) -> UInt64 { 0 }
 #endif

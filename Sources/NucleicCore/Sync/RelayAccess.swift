@@ -85,6 +85,23 @@ public actor RelayAccess {
         }
     }
 
+    /// Fetch this host's room-lifecycle event trail from the relay (`/v1/relay/roomlog`) —
+    /// the cloud half of the mesh-log export. Returns the raw JSON body
+    /// (`{"events":[{"at":ms,"ev":"…"}]}`); throws when unenrolled/unreachable — the export
+    /// notes the miss rather than failing.
+    public func fetchRoomLog() async throws -> Data {
+        let credential = try await ensureEnrolled()
+        var request = URLRequest(url: baseURL.appendingPathComponent("/v1/relay/roomlog"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(credential.bearer)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw Error.mintFailed("roomlog status \((response as? HTTPURLResponse)?.statusCode ?? -1)")
+        }
+        return data
+    }
+
     // MARK: - Enrollment (PoP)
 
     private func ensureEnrolled() async throws -> RelayRoomCredential {

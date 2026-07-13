@@ -75,10 +75,10 @@ public actor PeerClient {
         public var releaseChannel: ReleaseChannel?
         /// This device's own mesh kind, advertised in the `Hello.deviceKind` it sends when
         /// dialing sibling peers — `.mac` for a Mac, `.cloud` for a runner
-        /// (docs/CARBON_RUNNER.md §3). Defaults to `.mac` so every existing caller is
+        /// (docs/COVALENCE_RUNNER.md §3). Defaults to `.mac` so every existing caller is
         /// unchanged; a peer pins this device with the kind it claims here.
         public var selfKind: PeerKind
-        /// This device's intelligence-worker profile (CARBON_RUNNER §5), advertised as
+        /// This device's intelligence-worker profile (COVALENCE_RUNNER §5), advertised as
         /// `canProvideIntelligence` + `intelligenceProfile` on every dial when non-nil — how a
         /// Mac offers its Apple Foundation Models to a runner peer's mesh AFM queue. Nil (the
         /// default) never advertises.
@@ -238,11 +238,11 @@ public actor PeerClient {
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
     private var mergeRoster: (@Sendable (MeshRosterPush, String) async -> Void)?
-    /// Where a runner-pool credential a peer shares lands (CARBON_RUNNER item 4). Set by the
+    /// Where a runner-pool credential a peer shares lands (COVALENCE_RUNNER item 4). Set by the
     /// app to route into `AppStore.mergeRunnerPoolCredential` (newest `updatedAt` wins). Nil in
     /// tests/minimal hosts → dropped.
     private var mergePoolCredential: (@Sendable (WireRunnerPoolCredential) async -> Void)?
-    // Credential mesh, device side (CARBON_RUNNER §6, item 5). All nil in tests/minimal
+    // Credential mesh, device side (COVALENCE_RUNNER §6, item 5). All nil in tests/minimal
     // hosts → no credentials offered.
     /// This device's manifest (what it can provide + its sealing key), pushed to a runner peer.
     private var credentialManifest: (@Sendable () async -> CredentialManifest?)?
@@ -250,7 +250,7 @@ public actor PeerClient {
     private var sealCredentials: (@Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?)?
     /// Land a credential a runner mirrored back (`credentialUpdate`) into this device's vault.
     private var landCredentialUpdate: (@Sendable (SealedCredentialEnvelope) async -> Void)?
-    /// Execute a delegated intelligence job a runner peer pushes (CARBON_RUNNER §5) — set
+    /// Execute a delegated intelligence job a runner peer pushes (COVALENCE_RUNNER §5) — set
     /// by the app to render the shared template on this device's provider. Nil in tests/minimal
     /// hosts → answered with an error result so the peer falls back to heuristics immediately.
     private var intelligenceExecutor:
@@ -329,14 +329,14 @@ public actor PeerClient {
     }
 
     /// Route runner-pool credentials shared by peer Macs into the app's merge path
-    /// (CARBON_RUNNER item 4).
+    /// (COVALENCE_RUNNER item 4).
     public func setRunnerPoolCredentialHandler(
         _ handler: @escaping @Sendable (WireRunnerPoolCredential) async -> Void
     ) {
         mergePoolCredential = handler
     }
 
-    /// Wire the credential-mesh device handlers (CARBON_RUNNER §6, item 5): the manifest a
+    /// Wire the credential-mesh device handlers (COVALENCE_RUNNER §6, item 5): the manifest a
     /// runner is told, the sealing responder for its `credentialNeeded`, and the landing of a
     /// `credentialUpdate` it mirrors back. All route into `AppStore`'s `CredentialProvider`.
     public func setCredentialHandlers(
@@ -349,7 +349,7 @@ public actor PeerClient {
         landCredentialUpdate = landUpdate
     }
 
-    /// Route a peer's delegated intelligence requests (CARBON_RUNNER §5) into this
+    /// Route a peer's delegated intelligence requests (COVALENCE_RUNNER §5) into this
     /// device's provider (`IntelligenceDelegateExecutor` over `AppStore.intelligence`).
     public func setIntelligenceExecutor(
         _ handler: @escaping @Sendable (WireIntelligenceRequest) async -> WireIntelligenceResult
@@ -847,7 +847,7 @@ public actor PeerClient {
                 // connected client, incl. peers).
                 await client.send(.listSessions)
                 await client.send(.listDashboard)
-                // Credential mesh (CARBON_RUNNER §6): if the peer ingests sealed credentials
+                // Credential mesh (COVALENCE_RUNNER §6): if the peer ingests sealed credentials
                 // (a runner), tell it what we can provide so it knows what to ask for. The peer
                 // answers with `credentialNeeded`, which we seal + provision below.
                 if welcome.capabilities.canReceiveSealedCredentials,
@@ -872,7 +872,7 @@ public actor PeerClient {
                 // back, sealed to our key — reconcile into our source of truth (newest wins).
                 await landCredentialUpdate?(envelope)
             case .intelligenceRequest(let request):
-                // A runner peer delegated one AFM job here (CARBON_RUNNER §5). Generate off
+                // A runner peer delegated one AFM job here (COVALENCE_RUNNER §5). Generate off
                 // the event loop — a model call takes seconds and must not stall this stream —
                 // and answer with the same id. No executor wired (tests/minimal hosts) answers
                 // an error so the peer falls back to heuristics instead of waiting its deadline.
@@ -887,7 +887,7 @@ public actor PeerClient {
                 // can dial that stable room when the peer's LAN port has gone stale (mesh healing).
                 await persistRelayMembership(membership, for: deviceID)
             case .runnerPoolCredential(let credential):
-                // The peer shared the owner's runner-pool credential (CARBON_RUNNER item 4) —
+                // The peer shared the owner's runner-pool credential (COVALENCE_RUNNER item 4) —
                 // merge it (newest updatedAt wins) so this Mac manages the same pool.
                 await mergePoolCredential?(credential)
             case .chatStarted(let outcome):

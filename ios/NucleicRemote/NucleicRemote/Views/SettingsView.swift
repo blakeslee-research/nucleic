@@ -9,6 +9,9 @@ struct SettingsView: View {
     @State private var showScanner = false
     @State private var showManualPair = false
     @State private var showAddDevice = false
+    @State private var showRenameDevice = false
+    @State private var deviceName = IdentityStore.deviceName()
+    @State private var deviceNameDraft = ""
     /// Bumped after removing a paired Mac so the "Paired Macs" list re-reads the registry (mesh P3).
     @State private var pairedHostsToken = UUID()
     @AppStorage("nucleic.showRawEvents") private var showRaw = false
@@ -72,7 +75,7 @@ struct SettingsView: View {
                 if !pairedHosts.isEmpty {
                     Section("Mesh") {
                         // A read-only diagnostics view of the mesh as this phone sees it — the
-                        // iOS analogue of the Mac's Carbon Mesh Viewer.
+                        // iOS analogue of the Mac's Covalence Mesh Viewer.
                         NavigationLink {
                             MeshInfoView()
                         } label: {
@@ -101,6 +104,11 @@ struct SettingsView: View {
                 }
 
                 Section("This device") {
+                    LabeledContent("Name", value: deviceName)
+                    Button("Rename device") {
+                        deviceNameDraft = deviceName
+                        showRenameDevice = true
+                    }
                     LabeledContent("Scope", value: store.grantedScope.rawValue.capitalized)
                     LabeledContent("Key fingerprint", value: store.deviceFingerprint)
                         .font(.footnote.monospaced())
@@ -108,11 +116,13 @@ struct SettingsView: View {
 
                 Section {
                     Toggle("Show lock events", isOn: $showLockEvents)
-                    Toggle("Show raw events", isOn: $showRaw)
+                    Toggle("Show advanced detail", isOn: $showRaw)
                 } header: {
                     Text("Transcript")
                 } footer: {
-                    Text("")
+                    Text("Advanced detail surfaces per-turn token counts, rate-limit notices, turn "
+                         + "markers, and raw events. Hidden by default so consecutive tool calls "
+                         + "read as one group.")
                 }
 
                 Section {
@@ -137,7 +147,7 @@ struct SettingsView: View {
                     Button {
                         showScanner = true
                     } label: {
-                        Label("Join a Carbon mesh", systemImage: "circle.dotted.and.circle")
+                        Label("Join a Covalence mesh", systemImage: "circle.dotted.and.circle")
                     }
                     Button {
                         showManualPair = true
@@ -169,6 +179,18 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showAddDevice, onDismiss: { store.cancelPairingCode() }) {
                 AddDeviceView()
+            }
+            .alert("Rename this device", isPresented: $showRenameDevice) {
+                TextField("Device name", text: $deviceNameDraft)
+                Button("Cancel", role: .cancel) {}
+                Button("Save") {
+                    if store.renameDevice(to: deviceNameDraft) {
+                        deviceName = store.deviceName
+                    }
+                }
+                .disabled(deviceNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } message: {
+                Text("This name identifies your iPhone or iPad to every Mac in the mesh.")
             }
         }
     }
@@ -438,7 +460,7 @@ struct AddDeviceView: View {
         } header: {
             Text("Scan to join")
         } footer: {
-            Text("On a new iPhone or iPad, open Nucleic Remote ▸ Join a Carbon mesh and scan this. "
+            Text("On a new iPhone or iPad, open Nucleic Remote ▸ Join a Covalence mesh and scan this. "
                  + "It joins the whole group — every Mac and device here.")
         }
 

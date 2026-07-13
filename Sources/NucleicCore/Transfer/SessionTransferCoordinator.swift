@@ -41,7 +41,7 @@ public actor SessionTransferCoordinator {
     private let store: any SessionMetadataStore
     private let worktrees: any WorktreeManaging
     private let config: Config
-    private let package: SessionTransferPackage
+    private let package: SessionCarbonCopy
 
     // Reply FIFO — a detached pump drains the channel's replies; the linear flow pulls them.
     private var pending: [TransferReply] = []
@@ -51,7 +51,7 @@ public actor SessionTransferCoordinator {
 
     public init(
         session: Session, project: Project, worktree: Worktree,
-        destinationDeviceID: String, package: SessionTransferPackage,
+        destinationDeviceID: String, package: SessionCarbonCopy,
         channel: any TransferChannel, store: any SessionMetadataStore,
         worktrees: any WorktreeManaging, config: Config = Config()
     ) {

@@ -32,9 +32,12 @@ public struct ActivityCacheEntry: Sendable, Equatable {
     }
 }
 
-/// The metadata persistence surface (RUNTIME §4). Event bodies stay in the JSONL
-/// transcript; this stores only what must be *queried* — session lists, status,
-/// resume pointers, the live approval queue, and the derived dashboard activity cache.
+/// The metadata persistence surface (RUNTIME §4) — the public API of Nucleic's **Carbon**
+/// layer, the data layer. Event bodies stay in the JSONL transcript; this stores only what must
+/// be *queried* — session lists, status, resume pointers, the live approval queue, and the
+/// derived dashboard activity cache. Together with the append-only transcripts and the
+/// `SessionCarbonCopy` replica, this is the durable "Carbon Copy" of a user's work that the
+/// Covalence (network) layer syncs and the Control layer runs against.
 ///
 /// SessionController depends on this protocol, not on GRDB directly, so the event
 /// pipeline stays storage-agnostic and tests can use an in-memory fake.

@@ -420,24 +420,38 @@ private struct TodoRow: View {
     }
 
     /// "Dispatch" fires an agent on the idea. If a project is tagged, one click runs
-    /// it there; otherwise the user picks a project from the menu.
+    /// it there; otherwise the user picks a project from the menu. A trailing chevron
+    /// lets the user override the model for just this dispatch (see `modelItems`).
     @ViewBuilder
     private var dispatchControl: some View {
         if let project = taggedProject {
-            // A plain button that fires the agent in the tagged project and stays put.
-            Button {
-                Task { await store.dispatchTodo(todo.id, in: project, follow: false) }
-            } label: {
-                Label("Dispatch", systemImage: "paperplane.fill")
+            // Split control: the button fires the agent in the tagged project with the
+            // default model and stays put; the chevron picks a specific model instead.
+            HStack(spacing: 4) {
+                Button {
+                    Task { await store.dispatchTodo(todo.id, in: project, follow: false) }
+                } label: {
+                    Label("Dispatch", systemImage: "paperplane.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                // Pin to gray: .borderedProminent otherwise inherits the teal accent. It read
+                // gray for a while because the old .menuStyle(.button) override suppressed the
+                // prominent tint; that override went away when this stopped being a menu, so the
+                // teal crept back. Tinting gray restores the intended look.
+                .tint(.gray)
+                .help("Start an agent on this in \(project.name)")
+                Menu {
+                    modelItems { model in
+                        Task { await store.dispatchTodo(todo.id, in: project, model: model, follow: false) }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down").font(.caption2)
+                }
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
+                .help("Dispatch to \(project.name) with a specific model")
             }
-            .buttonStyle(.borderedProminent)
-            // Pin to gray: .borderedProminent otherwise inherits the teal accent. It read
-            // gray for a while because the old .menuStyle(.button) override suppressed the
-            // prominent tint; that override went away when this stopped being a menu, so the
-            // teal crept back. Tinting gray restores the intended look.
-            .tint(.gray)
             .fixedSize()
-            .help("Start an agent on this in \(project.name)")
         } else if store.projects.isEmpty {
             Button {} label: { Label("Dispatch", systemImage: "paperplane.fill") }
                 .buttonStyle(.bordered)
@@ -445,9 +459,13 @@ private struct TodoRow: View {
                 .help("Add a project first")
         } else {
             Menu {
+                // Pick a project, then a model for that dispatch. Each project's submenu
+                // leads with the app default so the common path stays a quick two clicks.
                 ForEach(store.projects) { project in
-                    Button(project.name) {
-                        Task { await store.dispatchTodo(todo.id, in: project) }
+                    Menu(project.name) {
+                        modelItems { model in
+                            Task { await store.dispatchTodo(todo.id, in: project, model: model) }
+                        }
                     }
                 }
             } label: {
@@ -462,7 +480,48 @@ private struct TodoRow: View {
             .menuStyle(.button)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("Pick a project to start an agent on this idea")
+            .help("Pick a project and model to start an agent on this idea")
+        }
+    }
+
+    /// The app-wide default model, resolved the same way `startChat` does when no override
+    /// is passed — shown marked in the model menu so the default is discoverable.
+    private var defaultModel: String { store.defaultModel ?? ModelCatalog.fallbackModel }
+
+    /// Menu items for choosing which model to dispatch with. The first entry uses the
+    /// project/app default (`nil`); the rest are the catalog SKUs grouped by provider.
+    /// `dispatch` runs immediately with the picked model, so the chevron reads as
+    /// "dispatch with…" rather than a sticky setting.
+    @ViewBuilder
+    private func modelItems(dispatch: @escaping (String?) -> Void) -> some View {
+        Button {
+            dispatch(nil)
+        } label: {
+            Label("Default (\(ModelCatalog.displayName(defaultModel)))", systemImage: "house")
+        }
+        Divider()
+        ForEach(Array(ModelCatalog.modelGroups.enumerated()), id: \.offset) { index, group in
+            if index > 0 { Divider() }
+            ForEach(group, id: \.self) { sku in
+                Button {
+                    dispatch(sku)
+                } label: {
+                    modelChoiceLabel(sku)
+                }
+            }
+        }
+    }
+
+    /// A model menu row: display name plus its context badge (e.g. "1M"), with a house
+    /// glyph marking the current app default.
+    @ViewBuilder
+    private func modelChoiceLabel(_ sku: String) -> some View {
+        let title = Text(ModelCatalog.displayName(sku))
+            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
+        if sku == defaultModel {
+            Label { title } icon: { Image(systemName: "house") }
+        } else {
+            title
         }
     }
 }

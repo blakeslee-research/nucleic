@@ -28,8 +28,8 @@ env:
   # v5 adds openssh-client (ssh-keygen) so the agent can sign commits with gpg.format=ssh.
   # v6 pins the Codex/Claude Code CLIs to @latest so a rebuild ships the current Codex + its models.
   #    v6 is also the first multi-arch tag: arm64 (Apple-silicon sandbox runs) + amd64 (the
-  #    Carbon runner base — Cloudflare Containers run amd64 only; CLOUD_RUNTIME §3.2 /
-  #    CARBON_RUNNER §0.2 item 3a). The macOS app keeps pulling the same tag and gets the
+  #    Covalence runner base — Cloudflare Containers run amd64 only; CLOUD_RUNTIME §3.2 /
+  #    COVALENCE_RUNNER §0.2 item 3a). The macOS app keeps pulling the same tag and gets the
   #    arm64 slice of the index.
   # v7 adds a headless browser tool — Playwright with a bundled Chromium (both arch slices) — so
   #    agents can drive a real browser in-sandbox (screenshots, PDFs, scraping, e2e web checks).
@@ -67,8 +67,8 @@ jobs:
         with:
           context: containers/nucleic-sandbox
           file: containers/nucleic-sandbox/Dockerfile
-          # arm64: Apple-silicon sandbox runs (the macOS app's pull). amd64: the Carbon
-          # runner base — Cloudflare Containers run amd64 only (CARBON_RUNNER §0.2 item 3a).
+          # arm64: Apple-silicon sandbox runs (the macOS app's pull). amd64: the Covalence
+          # runner base — Cloudflare Containers run amd64 only (COVALENCE_RUNNER §0.2 item 3a).
           # Each CLI install in the Dockerfile resolves its own arch binary and the build fails
           # loudly if one has no amd64 variant (the `--version` checks).
           platforms: linux/arm64,linux/amd64

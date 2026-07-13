@@ -18,9 +18,9 @@ struct StartChatComposer: View {
     /// project page's "+", so the chat always lands in that project.
     var lockedProject: WireProject? = nil
     @State private var projectID: ProjectID?
-    /// Carbon (mesh work queue): run on the project's own Mac (false) or on Carbon (true) —
+    /// Covalence (mesh work queue): run on the project's own Mac (false) or on Covalence (true) —
     /// auto-routed to the best eligible mesh host and kept on the optimal host between turns.
-    /// The phone itself can't run sessions, so every Carbon candidate is already "not here".
+    /// The phone itself can't run sessions, so every Covalence candidate is already "not here".
     /// Shown only when a connected peer could actually take it.
     @State private var runOnMesh = false
     @State private var autoOverride: Bool?
@@ -89,19 +89,19 @@ struct StartChatComposer: View {
                     ? "Auto-approve is always on for Nucleic Control chats — they run autonomously."
                     : "Auto-approve safe actions; destructive ones still ask.")
             }
-            // Carbon (mesh work queue): when an eligible peer holds this repo, offer "Carbon" so
+            // Covalence (mesh work queue): when an eligible peer holds this repo, offer "Covalence" so
             // the chat routes to whichever host fits — and moves between hosts as availability
             // changes — rather than always running on its own owner.
             if meshAvailable {
                 Menu {
                     Picker("Run on", selection: $runOnMesh) {
                         Text("This Mac").tag(false)
-                        Text("Carbon").tag(true)
+                        Text("Covalence").tag(true)
                     }
                     .pickerStyle(.inline)
                 } label: {
                     Label(
-                        runOnMesh ? "Carbon" : "This Mac",
+                        runOnMesh ? "Covalence" : "This Mac",
                         systemImage: runOnMesh ? "antenna.radiowaves.left.and.right" : "desktopcomputer")
                         .font(.caption)
                         .foregroundStyle(Palette.accent)
@@ -322,7 +322,10 @@ struct NewChatAffordance: ViewModifier {
             .animation(.spring(response: 0.35, dampingFraction: 0.86), value: isPresented)
             .onChange(of: isPresented) { _, open in
                 if open {
-                    draft = ""
+                    // Restore any unsent prompt — the composer keeps what was typed until it's sent
+                    // or cleared, so dismissing the bar (or backgrounding/locking the phone) never
+                    // discards it.
+                    draft = store.newChatDraft(project?.id)
                     // Focus in the same turn the bar is presented so the keyboard rises immediately,
                     // riding up together with the bar (both animate from the bottom edge at t=0)
                     // instead of waiting for the spring to settle first — no perceptible delay
@@ -330,8 +333,12 @@ struct NewChatAffordance: ViewModifier {
                     draftFocused = true
                 } else {
                     draftFocused = false
-                    draft = ""
                 }
+            }
+            // Durably save the prompt (cleared once the field empties, e.g. on send) so it survives
+            // dismissal and leaving the app — see `RemoteStore.setNewChatDraft`.
+            .onChange(of: draft) { _, text in
+                store.setNewChatDraft(project?.id, text)
             }
     }
 }

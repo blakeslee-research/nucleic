@@ -921,6 +921,22 @@ import Testing
         #expect(script.contains("chmod 0440 /private/etc/sudoers.d/nucleic-agent"))
     }
 
+    @Test func macOSGuestProvisionerDownloadsMetalAfterImportedApplications() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let provisioner = repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh")
+        let script = try String(contentsOf: provisioner, encoding: .utf8)
+
+        let includedAppsInstalled = try #require(script.range(of: "sudo cp -R \"$app\" \"$dest\""))
+        let commonPackagesInstalled = try #require(
+            script.range(of: "/bin/bash \"$PKG_INSTALLER\""))
+        let metalDownloaded = try #require(
+            script.range(of: "-downloadComponent MetalToolchain", options: .backwards))
+
+        #expect(includedAppsInstalled.upperBound < metalDownloaded.lowerBound)
+        #expect(commonPackagesInstalled.upperBound < metalDownloaded.lowerBound)
+    }
+
     @Test func randomPasswordIsHexAndLongEnough() {
         let a = MacVMEngine.randomPassword()
         let b = MacVMEngine.randomPassword()

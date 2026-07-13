@@ -1,7 +1,7 @@
-# Nucleic — Agent Resuscitation (Carbon)
+# Nucleic — Agent Resuscitation (Covalence)
 
 > **Status (2026-07-13): design draft; nothing built.** This doc specifies automatic failover
-> of live agent sessions across the Carbon mesh: when the host/runner that owns a running
+> of live agent sessions across the Covalence mesh: when the host/runner that owns a running
 > session goes offline, another eligible host reconstructs and resumes that session from the
 > data already streamed over the mesh — the mirrored transcript, the agent's native `--resume`
 > memory, and the durable git state — **without the dead host's cooperation**. Design derived
@@ -15,7 +15,7 @@
 > edits is a scoped follow-up (§7, the mesh worktree-checkpoint) deliberately deferred.
 
 Builds on [MESH_TRANSFER.md](MESH_TRANSFER.md) (the transfer engine whose **destination half** is
-reused verbatim), [CARBON_RUNNER.md](CARBON_RUNNER.md) (the runner-pool epoch fence this
+reused verbatim), [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) (the runner-pool epoch fence this
 generalizes to session grain), and [CLOUD_RUNTIME.md](CLOUD_RUNTIME.md) (§3.5, the R2 checkpoint
 whose mesh analogue §7 becomes). Where MESH_TRANSFER is a *cooperative, source-driven* handoff,
 this doc is its *unilateral, source-dead* counterpart.
@@ -32,7 +32,7 @@ invariant is protected:
 | | Session Transfer (built) | Agent Resuscitation (this doc) |
 |---|---|---|
 | Source host | **alive**, drives a 2-phase commit | **dead / unreachable** |
-| Payload producer | live source packages a git bundle + transcript ([`SessionTransferPackage`](../Sources/NucleicCore/Transfer/SessionTransferPackage.swift)) | a surviving mesh member reconstructs from its **local mirror** + the git **remote** |
+| Payload producer | live source packages a git bundle + transcript ([`SessionCarbonCopy`](../Sources/NucleicCore/Transfer/SessionCarbonCopy.swift)) | a surviving mesh member reconstructs from its **local mirror** + the git **remote** |
 | Trigger | user picks "Move to Mac" | host confirmed **offline** → elected resuscitator claims |
 | Single-writer safety | cooperative `movedToDeviceID` tombstone written by the live source | **new per-session owner-generation fence** — the returning original detects supersession and goes inert *before it writes* |
 | Destination code | importer, staging, `createFromTransfer`, `activateTransferredSession`, stranded-recovery | **the same code, unchanged** |
@@ -241,7 +241,7 @@ observation of a higher value.
 
 ---
 
-## 5. Wire additions (additive, capability-gated — the CARBON_RUNNER §11.4 recipe)
+## 5. Wire additions (additive, capability-gated — the COVALENCE_RUNNER §11.4 recipe)
 
 All changes are additive, decode-defaulted, and gated so old peers bounce cleanly
 (`ClientMsg` throws on unknown tags; `HostMsg` falls back to `.unknown`; new struct fields use
@@ -280,7 +280,7 @@ All changes are additive, decode-defaulted, and gated so old peers bounce cleanl
 
 Per the recipe: each new `ClientMsg`/`SyncClient.Event` case must be handled in all four exhaustive
 switches — `ConnectionHandler.messageLoop`, `SyncClient.messageLoop`, iOS `RemoteStore` (×2), iOS
-`HostConnection` — the iOS ones visible only under `xcodebuild` (CARBON_RUNNER §11.2). On a phone
+`HostConnection` — the iOS ones visible only under `xcodebuild` (COVALENCE_RUNNER §11.2). On a phone
 every new case is **inert** (a phone neither resuscitates nor is resuscitated).
 
 ---
@@ -386,7 +386,7 @@ back to committed+pushed state).
 - **Phones are viewers only.** A phone can *see* a session was resuscitated and *trigger* the manual
   action against an eligible Mac/runner, but never be a source or target (§1 limit 1).
 - **Credentials must already be on the resuscitator.** A rebuilt session's next turn needs the
-  agent credentials; the credential mesh (CARBON_RUNNER §6) already puts them on every eligible host,
+  agent credentials; the credential mesh (COVALENCE_RUNNER §6) already puts them on every eligible host,
   but a resuscitator lacking a kind must surface the existing `credentialNeeded` path, not fail
   silently.
 - **Thundering herd.** N eligible Macs all detecting death at once is bounded by §6.2 election +
@@ -402,7 +402,7 @@ back to committed+pushed state).
 
 ---
 
-## 9. Settings surface (Settings ▸ Carbon ▸ Resuscitation)
+## 9. Settings surface (Settings ▸ Covalence ▸ Resuscitation)
 
 - **Master toggle** `nucleic.resuscitation.enabled` (default off in wave 1; the manual action is
   always available when a host is confirmed offline).
@@ -481,9 +481,9 @@ Everything the four-lane reconnaissance surfaced, so the next agent starts from 
 
 **Trip-wires (learned from transfer's own hardening, MESH_TRANSFER Phase 5):**
 - `ClientMsg` decode **throws** on unknown tags — gate every new client→host verb on an advertised
-  `WireCapabilities` flag, or old hosts disconnect (CARBON_RUNNER §11.2).
+  `WireCapabilities` flag, or old hosts disconnect (COVALENCE_RUNNER §11.2).
 - A new `ClientMsg`/`SyncClient.Event` case breaks **four** exhaustive switches incl. two iOS ones
-  the `swift build` won't catch — build iOS with `xcodebuild` (CARBON_RUNNER §11.1).
+  the `swift build` won't catch — build iOS with `xcodebuild` (COVALENCE_RUNNER §11.1).
 - The "never runs in two places" gap the transfer review found (`transferringSessions`, tombstone
   hides from `sessionSummaries`/`snapshot`, refuses `sendInput`) is *exactly* the property the fence
   must give resuscitation — port that discipline, don't reinvent it (MESH_TRANSFER Phase 5 hardening).

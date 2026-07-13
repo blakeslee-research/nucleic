@@ -100,7 +100,12 @@ struct SessionDetailView: View {
                     Button("Discard", role: .destructive) { store.discard(sessionID) }
                     Button("Cancel", role: .cancel) {}
                 }
-                .onAppear { openToken = store.open(sessionID) }
+                .onAppear {
+                    openToken = store.open(sessionID)
+                    // Restore any unsent follow-up — the composer keeps what was typed across
+                    // backgrounding, locking, or the view being torn down and remounted.
+                    draft = store.sessionDraft(sessionID)
+                }
                 // Pass our own id + token so an iPad split-view A→B switch (which may mount B
                 // before A disappears) unsubscribes A without tearing down B's just-opened state —
                 // and so a covered duplicate of the *same* session tears down nothing at all.
@@ -119,6 +124,9 @@ struct SessionDetailView: View {
                 // and unlocks them. Leaving the detail ends it too.
                 .onChange(of: draft) { _, text in
                     store.composerDraftChanged(sessionID, text: text)
+                    // Durably save the draft (cleared once the field empties, e.g. on send) so it
+                    // survives leaving the app — see `RemoteStore.setSessionDraft`.
+                    store.setSessionDraft(sessionID, text)
                 }
                 .onDisappear { store.composerDraftEnded(sessionID) }
         }

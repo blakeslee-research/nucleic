@@ -63,7 +63,7 @@ public final class CodexAppServerDecoder {
             // `item/completed`, so these are intentional no-ops.
             return []
         case "account/rateLimits/updated":
-            // The account's rolling subscription limits (5-hour + weekly). Carried as `.codexUsage`
+            // The account's rolling weekly subscription limit. Carried as `.codexUsage`
             // telemetry — hidden from the transcript, but folded into the dashboard/settings quota
             // cards via `AppStore.codexUsage`. Drop if the snapshot is empty/unparseable so it's
             // never a `.raw` transcript line.

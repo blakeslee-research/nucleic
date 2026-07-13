@@ -44,6 +44,12 @@ function bytesToHex(bytes: Uint8Array): string {
   return s;
 }
 
+/** Compact deviceId for room-log lines (they're already broadcast full-length in presence;
+ * this just keeps the trail readable). */
+function shortId(id: string): string {
+  return id.length > 12 ? id.slice(0, 12) : id;
+}
+
 /** Routing-envelope version byte + a hard ceiling well above the app's 16 MiB frame cap but
  * under Cloudflare's 32 MiB WebSocket message limit — an oversized frame closes the socket.
  * (Connection-rate abuse is bounded elsewhere: 2-minute connection tokens gate admission, and
@@ -53,6 +59,17 @@ const ENVELOPE_VERSION = 0x01;
 const ENVELOPE_LEN = 9; // 1 version + 8 tag bytes
 const MAX_FRAME_BYTES = 20 * 1024 * 1024;
 const WS_CLOSE_POLICY = 1008; // policy violation (oversized frame)
+
+/** One structural room-lifecycle event, kept in DO storage for `/v1/relay/roomlog` (the
+ * host's mesh-log export pulls these). Structural metadata only — accepts, closes with
+ * codes, supersedes, wake nudges — never frame payloads (which are E2EE ciphertext anyway).
+ * Capped small: this is a debugging trail, not telemetry. */
+export interface RoomLogEntry {
+  at: number; // epoch ms
+  ev: string;
+}
+const ROOM_LOG_KEY = "roomlog";
+const ROOM_LOG_CAP = 200;
 
 /** First 8 bytes of sha256(deviceId) — the routing tag the host addresses a peer by. */
 async function deviceTag(deviceId: string): Promise<Uint8Array> {
@@ -74,6 +91,14 @@ export class Room implements DurableObject {
   // The Worker has already verified the connection token; it forwards the resolved identity in
   // headers. We just accept the socket (hibernatable) and announce presence.
   async fetch(req: Request): Promise<Response> {
+    // Room-log read (the Worker gates it behind the host's room credential — only this
+    // room's owner can pull its trail).
+    if (new URL(req.url).pathname === "/roomlog") {
+      const log = ((await this.state.storage.get(ROOM_LOG_KEY)) as RoomLogEntry[] | undefined) ?? [];
+      return new Response(JSON.stringify({ events: log }), {
+        headers: { "content-type": "application/json" },
+      });
+    }
     if (req.headers.get("upgrade") !== "websocket") {
       return new Response("expected websocket", { status: 426 });
     }
@@ -88,8 +113,8 @@ export class Room implements DurableObject {
       return new Response("reserved deviceId", { status: 403 });
     }
 
-    // Relay presence → runner wake (docs/CARBON_RUNNER.md §3): a client arriving in a room
-    // with no host may mean the host is an Carbon runner whose container is asleep — nudge
+    // Relay presence → runner wake (docs/COVALENCE_RUNNER.md §3): a client arriving in a room
+    // with no host may mean the host is an Covalence runner whose container is asleep — nudge
     // the runner control plane, which wakes the pool that registered this room (or 404s an
     // ordinary Mac's room, which is fine). Fire-and-forget so the connect never waits on it.
     if (role === "client" && this.state.getWebSockets("host").length === 0) {
@@ -107,6 +132,7 @@ export class Room implements DurableObject {
         } catch {
           /* already closing */
         }
+        await this.appendLog(`supersede ${role} device=${shortId(m?.deviceId ?? deviceId)}`);
       }
     }
 
@@ -115,8 +141,24 @@ export class Room implements DurableObject {
     this.state.acceptWebSocket(server, [role, deviceId]);
     server.serializeAttachment({ role, deviceId, tagHex } satisfies SocketMeta);
 
+    await this.appendLog(
+      `accept ${role} device=${shortId(deviceId)} peers=${this.state.getWebSockets().length}`);
     this.broadcastPresence();
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /** Append one structural event to the capped room log (best-effort — a storage hiccup
+   * must never break the data path). */
+  private async appendLog(ev: string): Promise<void> {
+    try {
+      const log =
+        ((await this.state.storage.get(ROOM_LOG_KEY)) as RoomLogEntry[] | undefined) ?? [];
+      log.push({ at: Date.now(), ev });
+      if (log.length > ROOM_LOG_CAP) log.splice(0, log.length - ROOM_LOG_CAP);
+      await this.state.storage.put(ROOM_LOG_KEY, log);
+    } catch {
+      /* log-only path */
+    }
   }
 
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
@@ -197,20 +239,25 @@ export class Room implements DurableObject {
     }
   }
 
-  webSocketClose(ws: WebSocket, code: number): void {
+  async webSocketClose(ws: WebSocket, code: number): Promise<void> {
     try {
       ws.close(code);
     } catch {
       /* already closed */
     }
+    const m = ws.deserializeAttachment() as SocketMeta | null;
+    await this.appendLog(
+      `close ${m?.role ?? "?"} device=${shortId(m?.deviceId ?? "?")} code=${code}`);
     this.broadcastPresence();
   }
 
-  webSocketError(): void {
+  async webSocketError(ws: WebSocket): Promise<void> {
+    const m = ws?.deserializeAttachment?.() as SocketMeta | null;
+    await this.appendLog(`error ${m?.role ?? "?"} device=${shortId(m?.deviceId ?? "?")}`);
     this.broadcastPresence();
   }
 
-  // MARK: - Runner wake (relay presence → pool wake, docs/CARBON_RUNNER.md §3)
+  // MARK: - Runner wake (relay presence → pool wake, docs/COVALENCE_RUNNER.md §3)
 
   /** Last runner-wake attempt (ms) — a reconnect storm from several devices must not hammer
    * the hook; the pool's `/wake` is idempotent anyway, this just saves the round-trips. Plain
@@ -233,6 +280,7 @@ export class Room implements DurableObject {
     if (!url || !secret || !roomId) return false;
     if (now - this.lastRunnerWakeAt < Room.RUNNER_WAKE_THROTTLE_MS) return false;
     this.lastRunnerWakeAt = now;
+    await this.appendLog("runner wake nudge (client arrived, no host)");
     try {
       await fetcher(url, {
         method: "POST",

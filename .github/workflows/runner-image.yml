@@ -1,6 +1,6 @@
 name: Build runner image
 
-# Builds the Carbon runner image (docs/CARBON_RUNNER.md §2, §9 — nucleic-sandbox +
+# Builds the Covalence runner image (docs/COVALENCE_RUNNER.md §2, §9 — nucleic-sandbox +
 # nucleicd) and pushes it to Cloudflare's OWN managed registry
 # (registry.cloudflare.com/<account-id>/nucleic-runner) — the image the `containers` block in
 # cloud/nucleic-runner/wrangler.jsonc references (§0.2 item 3b). NOT GHCR: Wrangler / Cloudflare
@@ -78,7 +78,7 @@ jobs:
       - name: Boot smoke test
         # The §11.1 recipe: the static binary must boot, enroll with the deployed relay, listen,
         # and mint a pairing code before it ships. Native amd64 here — no qemu needed. (This
-        # enrolls a throwaway room on the production relay; harmless per CARBON_RUNNER
+        # enrolls a throwaway room on the production relay; harmless per COVALENCE_RUNNER
         # §11.1 — hash-derived roomIds can't squat and credentials age out.)
         run: |
           chmod +x containers/nucleic-runner/nucleicd

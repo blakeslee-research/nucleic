@@ -11,34 +11,37 @@ import Testing
 
     @Test func parsesCamelCaseAppServerShape() throws {
         let params: JSONValue = ["rateLimits": [
-            "primary": ["usedPercent": 42.5, "windowMinutes": 300, "resetsInSeconds": 3600],
             "secondary": ["usedPercent": 12, "windowMinutes": 10080]]]
         let usage = try #require(CodexUsage.fromRateLimitsNotification(params, now: now))
-        #expect(usage.primary?.utilization == 42.5)
-        #expect(usage.primary?.windowMinutes == 300)
-        #expect(usage.primary?.resetsAt == now.addingTimeInterval(3600))
-        #expect(usage.secondary?.utilization == 12)
-        #expect(usage.secondary?.resetsAt == nil)
-        #expect(usage.peakUtilization == 42.5)
+        #expect(usage.weekly?.utilization == 12)
+        #expect(usage.weekly?.windowMinutes == 10080)
+        #expect(usage.weekly?.resetsAt == nil)
+        #expect(usage.peakUtilization == 12)
         #expect(usage.hasData)
     }
 
     @Test func parsesSnakeCaseCoreShape() throws {
         // The exec/core wire uses snake_case and may nest under `rate_limits`.
         let params: JSONValue = ["rate_limits": [
-            "primary": ["used_percent": 5, "window_minutes": 300, "resets_in_seconds": 60]]]
+            "secondary": ["used_percent": 5, "window_minutes": 10080, "resets_in_seconds": 60]]]
         let usage = try #require(CodexUsage.fromRateLimitsNotification(params, now: now))
-        #expect(usage.primary?.utilization == 5)
-        #expect(usage.primary?.resetsAt == now.addingTimeInterval(60))
-        #expect(usage.secondary == nil)
+        #expect(usage.weekly?.utilization == 5)
+        #expect(usage.weekly?.resetsAt == now.addingTimeInterval(60))
+    }
+
+    @Test func ignoresRetiredPrimaryWindow() {
+        // Codex retired the short (~5-hour) window; a stray `primary` key on the wire is
+        // ignored rather than surfaced, since only the weekly limit is real now.
+        let params: JSONValue = ["rateLimits": ["primary": ["usedPercent": 42.5, "windowMinutes": 300]]]
+        #expect(CodexUsage.fromRateLimitsNotification(params, now: now) == nil)
     }
 
     @Test func clampsUtilizationAndDropsEmptySnapshots() {
-        let over: JSONValue = ["rateLimits": ["primary": ["usedPercent": 140]]]
-        #expect(CodexUsage.fromRateLimitsNotification(over, now: now)?.primary?.utilization == 100)
+        let over: JSONValue = ["rateLimits": ["secondary": ["usedPercent": 140]]]
+        #expect(CodexUsage.fromRateLimitsNotification(over, now: now)?.weekly?.utilization == 100)
         // No usable window ⇒ nil, so a malformed push never displaces a good snapshot.
         #expect(CodexUsage.fromRateLimitsNotification(["rateLimits": [:]], now: now) == nil)
-        #expect(CodexUsage.fromRateLimitsNotification(["rateLimits": ["primary": ["windowMinutes": 300]]], now: now) == nil)
+        #expect(CodexUsage.fromRateLimitsNotification(["rateLimits": ["secondary": ["windowMinutes": 10080]]], now: now) == nil)
     }
 
     @Test func lapsedWindowReadsAsEmpty() {
@@ -58,8 +61,7 @@ import Testing
 
     @Test func codableRoundTrips() throws {
         let usage = CodexUsage(
-            primary: CodexUsageWindow(utilization: 42.5, windowMinutes: 300, resetsAt: now),
-            secondary: CodexUsageWindow(utilization: 12, windowMinutes: 10080, resetsAt: nil))
+            weekly: CodexUsageWindow(utilization: 12, windowMinutes: 10080, resetsAt: nil))
         let data = try JSONEncoder().encode(usage)
         #expect(try JSONDecoder().decode(CodexUsage.self, from: data) == usage)
     }

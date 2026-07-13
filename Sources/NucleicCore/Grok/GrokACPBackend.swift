@@ -186,6 +186,12 @@ public actor ACPBackend: AgentBackend {
         await cancelCurrentSession()
     }
 
+    /// Host commands run through the nested Nucleic tool runtime, so a hang alert (and its Kill) is
+    /// resolved there.
+    public func resolveProcessStall(stallID: String, kill: Bool) async {
+        await nucleicToolRuntime.resolveProcessStall(stallID: stallID, kill: kill)
+    }
+
     public func shutdown() async {
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")

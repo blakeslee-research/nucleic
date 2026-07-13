@@ -118,7 +118,7 @@ public actor SessionTransferImporter {
         let entry = Staging(offer: offer, project: project, sourceDeviceID: deviceID, dir: dir)
         staging[offer.transferID] = entry
         // Mesh-mirror fast path: adopt the transcript from the local full-transcript mirror when
-        // it's current, so the source only streams the git bundle (the Carbon between-turn move).
+        // it's current, so the source only streams the git bundle (the Covalence between-turn move).
         await adoptMirroredTranscript(entry)
         return [.transferAccept(await accept(for: entry))]
     }
@@ -426,8 +426,8 @@ public actor SessionTransferImporter {
             model: record.model, effort: record.effort, lastSeq: record.lastSeq,
             transcriptPath: transcriptPath, nativeTranscriptPath: nativeTranscriptPath,
             arrivedFromDeviceID: arrivedFromDeviceID, arrivedAt: arrivedFromDeviceID == nil ? nil : now(),
-            // Carbon: the management duty rides the transfer — the new owner keeps rebalancing.
-            carbonOriginDeviceID: record.carbonOriginDeviceID,
+            // Covalence: the management duty rides the transfer — the new owner keeps rebalancing.
+            covalenceOriginDeviceID: record.covalenceOriginDeviceID,
             createdAt: record.createdAt, updatedAt: now())
     }
 

@@ -31,6 +31,7 @@ struct ClaudeLoginKeychainTests {
         let json = Self.login(expiresAt: 1_700_000_000_000)
         #expect(ClaudeLoginKeychain.expiresAt(json) == 1_700_000_000_000)
         #expect(ClaudeLoginKeychain.isValidLogin(json))
+        #expect(ClaudeLoginKeychain.accessToken(json) == "acc")
     }
 
     @Test func expiresAtToleratesNumericString() {
@@ -47,6 +48,20 @@ struct ClaudeLoginKeychainTests {
         #expect(!ClaudeLoginKeychain.isValidLogin(#"{"other":{}}"#))
         #expect(!ClaudeLoginKeychain.isValidLogin("not json"))
         #expect(ClaudeLoginKeychain.expiresAt("not json") == nil)
+    }
+
+    @Test func removesFullCredentialAfterBrokerStaging() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-claude-broker-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let credential = directory.appendingPathComponent(".credentials.json")
+        try Self.login(expiresAt: 2_000).write(
+            to: credential, atomically: true, encoding: .utf8)
+
+        ClaudeLoginKeychain.removeExportedCredential(from: directory.path)
+        #expect(!FileManager.default.fileExists(atPath: credential.path))
     }
 
     // MARK: - Newest-wins decision
@@ -121,5 +136,33 @@ struct ClaudeLoginKeychainTests {
         // Can't prove the file is fresher, so fall through to the legacy overwrite behavior.
         #expect(ClaudeLoginKeychain.shouldExport(
             keychain: "not json", toExistingFile: Self.login(expiresAt: 2_000)))
+    }
+
+    // MARK: - Host login reconciliation
+
+    @Test func newerExternalLoginReplacesOwnedSnapshot() {
+        let owned = Self.login(expiresAt: 1_000, refresh: "expired")
+        let external = Self.login(expiresAt: 2_000, refresh: "from-login")
+        #expect(ClaudeLoginKeychain.preferredLogin(owned: owned, external: external) == external)
+    }
+
+    @Test func olderOrEqualExternalLoginDoesNotClobberOwnedSnapshot() {
+        let owned = Self.login(expiresAt: 2_000, refresh: "container-rotated")
+        #expect(ClaudeLoginKeychain.preferredLogin(
+            owned: owned, external: Self.login(expiresAt: 1_000, refresh: "old-host")) == owned)
+        #expect(ClaudeLoginKeychain.preferredLogin(
+            owned: owned, external: Self.login(expiresAt: 2_000, refresh: "ambiguous")) == owned)
+    }
+
+    @Test func validExternalLoginRepairsMissingOrInvalidOwnedSnapshot() {
+        let external = Self.login(expiresAt: 2_000, refresh: "from-login")
+        #expect(ClaudeLoginKeychain.preferredLogin(owned: nil, external: external) == external)
+        #expect(ClaudeLoginKeychain.preferredLogin(owned: "not json", external: external) == external)
+    }
+
+    @Test func missingOrInvalidExternalLoginPreservesOwnedSnapshot() {
+        let owned = Self.login(expiresAt: 2_000, refresh: "live")
+        #expect(ClaudeLoginKeychain.preferredLogin(owned: owned, external: nil) == owned)
+        #expect(ClaudeLoginKeychain.preferredLogin(owned: owned, external: "not json") == owned)
     }
 }

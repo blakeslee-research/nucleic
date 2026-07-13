@@ -68,7 +68,7 @@ public actor SyncClient {
         /// The outcome of this client's `createProject` (CLOUD_RUNTIME §4.3), keyed by its
         /// requestID — success (project id + name) or a human-readable failure.
         case projectCreated(WireProjectCreated)
-        /// The peer shared its runner-pool credential (CARBON_RUNNER item 4) — persist the
+        /// The peer shared its runner-pool credential (COVALENCE_RUNNER item 4) — persist the
         /// newest revision so this device manages the same pool.
         case runnerPoolCredential(WireRunnerPoolCredential)
         /// The definitive outcome of a mesh-dispatched `startChat` this client sent (mesh

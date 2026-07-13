@@ -265,17 +265,31 @@ final class IncrementalTranscriptProjection {
                 spans[result.toolCallID]?.resultSeen = true
             case .toolCallInputDelta, .fileChange, .approvalResolved, .codexUsage:
                 break  // refs (if any) tracked above; creates nothing
-            case .turnCompleted, .runFinished:
+            case .runFinished:
                 creations[r] = .separator
                 lastBoundary = r
-            case .sessionStarted, .usage, .rateLimit, .approvalRequested, .error:
+            case .turnCompleted:
+                // The turn marker is a debug row now (held aside from tool runs by
+                // `rendersNothing`, then filtered from display), so it's transparent to the seam —
+                // like a droppable lock note, a seam can't rest on it. It still closes the ids of
+                // its turn, so keep it as a boundary.
+                creations[r] = .transparent
+                lastBoundary = r
+            case .sessionStarted, .approvalRequested, .error:
                 creations[r] = .separator
+            case .usage, .rateLimit:
+                // Debug rows (token tallies, rate-limit notices): held aside from tool runs and
+                // filtered from display, so — like a droppable lock note — they're transparent to
+                // the seam rather than a hard separator it can rest on.
+                creations[r] = .transparent
             case .note(let note):
                 if note.lockEvent && !showLockEvents { break }
                 if let lock = note.lock, !lock.paths.isEmpty { creations[r] = .transparent }
                 else { creations[r] = .separator }
             case .raw:
-                if showRaw { creations[r] = .separator }
+                // Shown only with advanced detail, and even then a debug row held aside from tool
+                // runs — so transparent to the seam, not a separator.
+                if showRaw { creations[r] = .transparent }
             }
         }
 

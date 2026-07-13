@@ -215,16 +215,13 @@ import Testing
         let out = decoder.decode(
             method: "account/rateLimits/updated",
             params: ["rateLimits": [
-                "primary": ["usedPercent": 42.5, "windowMinutes": 300, "resetsInSeconds": 3600],
-                "secondary": ["usedPercent": 12, "windowMinutes": 10080]]])
+                "secondary": ["usedPercent": 12, "windowMinutes": 10080, "resetsInSeconds": 3600]]])
         #expect(tags(out) == ["codexUsage"])
         guard case .codexUsage(let usage) = out.first?.kind else { Issue.record("not codexUsage"); return }
-        #expect(usage.primary?.utilization == 42.5)
-        #expect(usage.primary?.windowMinutes == 300)
-        #expect(usage.primary?.resetsAt != nil)  // computed from resetsInSeconds
-        #expect(usage.secondary?.utilization == 12)
-        #expect(usage.secondary?.resetsAt == nil)  // no resetsInSeconds reported
-        #expect(usage.peakUtilization == 42.5)
+        #expect(usage.weekly?.utilization == 12)
+        #expect(usage.weekly?.windowMinutes == 10080)
+        #expect(usage.weekly?.resetsAt != nil)  // computed from resetsInSeconds
+        #expect(usage.peakUtilization == 12)
     }
 
     @Test func emptyRateLimitsNotificationIsDropped() {

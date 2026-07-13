@@ -4,9 +4,9 @@ import NucleicProtocol
 
 @testable import NucleicCore
 
-/// The durable mesh-dispatch queue (Carbon): a chat asked to run on Carbon with no eligible
+/// The durable mesh-dispatch queue (Covalence): a chat asked to run on Covalence with no eligible
 /// runner is parked and retried, and cleaned up when its project goes away. The dispatching
-/// device is NEVER its own candidate ("Carbon" means "anywhere on the mesh but here"), so a
+/// device is NEVER its own candidate ("Covalence" means "anywhere on the mesh but here"), so a
 /// peerless host is always the "nowhere to place it now" state.
 @MainActor
 @Suite("Mesh dispatch queue", .serialized, .isolatedContainerSettings)
@@ -47,8 +47,8 @@ struct MeshDispatchQueueTests {
         #expect(store.queuedMeshDispatchCount == 0)
     }
 
-    /// Carbon never selects the dispatching device: even a host that ACCEPTS inbound mesh
-    /// dispatches (the default) won't run its own Carbon job locally — with no peers, the chat
+    /// Covalence never selects the dispatching device: even a host that ACCEPTS inbound mesh
+    /// dispatches (the default) won't run its own Covalence job locally — with no peers, the chat
     /// parks in the durable queue instead of quietly landing "here". ("Here" is the composer's
     /// separate, explicit run target.)
     @Test func neverLandsOnTheDispatchingDeviceItself() async throws {

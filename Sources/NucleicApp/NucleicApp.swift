@@ -65,14 +65,17 @@ struct NucleicApp: App {
             // macOS-guest VM orchestrator (Apple `Virtualization`): one shared instance backs both the
             // `mac_vm_exec` tool (per-session isolated Macs for Xcode/simulator work) and the Virtual
             // Machines settings panel. Dormant unless the macOS-VM service is enabled (docs/MACOS_VM.md).
+            let claudeCredentialBroker = ClaudeCredentialBroker(
+                containerManager: containerManager)
             let macVMManager = MacVMManager()
             // Shared conflict coordinator: every backend consults it from the `check_conflict`
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
             let conflictCoordinator = ConflictCoordinator()
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-                containerManager: containerManager, macVMManager: macVMManager,
-                conflictCoordinator: conflictCoordinator
+                containerManager: containerManager,
+                claudeCredentialBroker: claudeCredentialBroker,
+                macVMManager: macVMManager, conflictCoordinator: conflictCoordinator
             ) { session in
                 switch session.backend {
                 case .codex:
@@ -125,7 +128,7 @@ struct NucleicApp: App {
                 }
             }
             store.intelligence = AppleIntelligenceProvider()
-            // Offer this Mac as a mesh intelligence executor (CARBON_RUNNER §5): a runner
+            // Offer this Mac as a mesh intelligence executor (COVALENCE_RUNNER §5): a runner
             // peer's AFM queue may place delegated work here. Desktop class — eligible for
             // every priority tier — with the chip name driving the queue's power bias. Only
             // where Foundation Models exist; if the model is off/unavailable at request time
@@ -263,6 +266,15 @@ struct NucleicApp: App {
                 ) { _ in
                     Task { await store.reconcileMeshAfterWake() }
                 }
+                // Re-check the Smart Sleep helper whenever the app comes forward. The reconcile loop
+                // stops retrying once the helper needs approval (rather than hammering smd), so this is
+                // what picks the lease back up after the user approves the login item and returns.
+                .onReceive(
+                    NotificationCenter.default.publisher(
+                        for: NSApplication.didBecomeActiveNotification)
+                ) { _ in
+                    SleepBlocker.shared.recheckHelperApproval()
+                }
         }
         .windowToolbarStyle(.unified)
         .commands {
@@ -292,12 +304,12 @@ struct NucleicApp: App {
                 }
                 .keyboardShortcut("t", modifiers: .command)
             }
-            // The Carbon mesh diagnostics window (docs/CARBON_QUEUE.md): live mesh state,
+            // The Covalence mesh diagnostics window (docs/COVALENCE_QUEUE.md): live mesh state,
             // health, and the structural event log. Lives in the Window menu — it's an
             // auxiliary observability surface, not a document.
             CommandGroup(before: .windowList) {
-                Button("Carbon Mesh Viewer") {
-                    CarbonMeshViewerWindowController.shared.open(store: store)
+                Button("Covalence Mesh Viewer") {
+                    CovalenceMeshViewerWindowController.shared.open(store: store)
                 }
                 .keyboardShortcut("m", modifiers: [.command, .option])
             }

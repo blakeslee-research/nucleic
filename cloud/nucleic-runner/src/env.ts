@@ -1,4 +1,4 @@
-// Bindings + secrets for the nucleic-runner Worker. See docs/CARBON_RUNNER.md §8 and
+// Bindings + secrets for the nucleic-runner Worker. See docs/COVALENCE_RUNNER.md §8 and
 // cloud/nucleic-runner/README.md for how each is provisioned.
 
 export interface Env {
@@ -21,7 +21,7 @@ export interface Env {
   RUNNER_TOKEN_SECRET?: string;
   /** Operator override bearer: pool inspection/revocation without the pool credential. */
   RUNNER_ADMIN_SECRET?: string;
-  /** Shared secret the relay presents on `POST /v1/hook/wake` (docs/CARBON_RUNNER.md §3):
+  /** Shared secret the relay presents on `POST /v1/hook/wake` (docs/COVALENCE_RUNNER.md §3):
    * deliberately its own credential — the relay holds it and it grants exactly one power,
    * waking a pool's host container. Unset ⇒ the hook answers 501. Same value as the edge
    * Worker's RUNNER_WAKE_SECRET. */

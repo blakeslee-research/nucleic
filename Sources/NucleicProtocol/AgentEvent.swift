@@ -315,6 +315,32 @@ public struct NoteLock: Sendable, Codable, Equatable {
     }
 }
 
+/// Payload for a "this host command looks hung" alert note (and its later resolution). The harness
+/// raises one when a running host command goes silent with near-zero CPU (see `ProcessStallMonitor`);
+/// `resolution == nil` is the live alert (the transcript renders it with a Kill button), and a
+/// non-nil `resolution` ("killed" / "dismissed" / "exited" / "resumed") is the follow-up marker that
+/// closes it out. `id` correlates the two so the UI can retire the alert's button once resolved.
+public struct ProcessStallNote: Sendable, Codable, Equatable {
+    /// Stable id shared by the alert note and its resolution note.
+    public let id: String
+    /// Short human label for the command (e.g. `swift test`).
+    public let label: String
+    /// How many processes the kill would reap (the command + its descendants), for the alert copy.
+    public let pidCount: Int
+    /// Seconds of silence observed when the alert fired.
+    public let idleSeconds: Int
+    /// `nil` for the live alert; otherwise how it ended.
+    public let resolution: String?
+
+    public init(id: String, label: String, pidCount: Int, idleSeconds: Int, resolution: String? = nil) {
+        self.id = id
+        self.label = label
+        self.pidCount = pidCount
+        self.idleSeconds = idleSeconds
+        self.resolution = resolution
+    }
+}
+
 public struct NoteEvent: Sendable, Codable, Equatable {
     /// The log line to show in the transcript.
     public let text: String
@@ -354,11 +380,15 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     /// card and keeps this line (see `TranscriptProjection.dropNarratedToolCards`). `false` for
     /// every note that isn't standing in for a tool card.
     public let narratesTool: Bool
+    /// Set when this note is a "host command looks hung" alert (or its resolution) — the transcript
+    /// renders it as a distinct alert row with a Kill button while `resolution == nil`, instead of a
+    /// plain log line. `nil` for every other note.
+    public let processStall: ProcessStallNote?
 
     public init(
         text: String, icon: String? = nil, autoshipShipped: Bool = false,
         lockEvent: Bool = false, lock: NoteLock? = nil, toolCallID: String? = nil,
-        vmMonitor: Bool = false, narratesTool: Bool = false
+        vmMonitor: Bool = false, narratesTool: Bool = false, processStall: ProcessStallNote? = nil
     ) {
         self.text = text
         self.icon = icon
@@ -368,10 +398,12 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.toolCallID = toolCallID
         self.vmMonitor = vmMonitor
         self.narratesTool = narratesTool
+        self.processStall = processStall
     }
 
     private enum CodingKeys: String, CodingKey {
         case text, icon, autoshipShipped, lockEvent, lock, toolCallID, vmMonitor, narratesTool
+        case processStall
     }
 
     public init(from decoder: Decoder) throws {
@@ -391,6 +423,8 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         self.vmMonitor = try c.decodeIfPresent(Bool.self, forKey: .vmMonitor) ?? false
         // Notes predating the tool-narration marker default to "not a tool narration".
         self.narratesTool = try c.decodeIfPresent(Bool.self, forKey: .narratesTool) ?? false
+        // Notes predating the stall-alert payload default to "not a stall alert".
+        self.processStall = try c.decodeIfPresent(ProcessStallNote.self, forKey: .processStall)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -404,6 +438,7 @@ public struct NoteEvent: Sendable, Codable, Equatable {
         try c.encodeIfPresent(toolCallID, forKey: .toolCallID)
         if vmMonitor { try c.encode(vmMonitor, forKey: .vmMonitor) }
         if narratesTool { try c.encode(narratesTool, forKey: .narratesTool) }
+        try c.encodeIfPresent(processStall, forKey: .processStall)
     }
 
     /// Prefix shared by every autoship transcript note (merging/merged/conflict/failed).

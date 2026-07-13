@@ -26,6 +26,13 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
     /// The guest process id. Best-effort: the framework exposes it once started.
     public var processID: Int32 { Int32(process.pid) }
 
+    /// Most recent stdout/stderr chunk across both writers (the guest's sign of life). The guest pid
+    /// isn't a host pid, so ``supportsHostCPUSampling`` stays `false` and the stall monitor relies on
+    /// this output-idle signal alone.
+    public var lastActivityNanos: UInt64 {
+        max(stdoutWriter.activityNanos, stderrWriter.activityNanos)
+    }
+
     /// Built by ``ContainerEngine/exec(name:workdir:env:argv:uid:gid:)`` *after* `process.start()`,
     /// handing in the same stdin reader, stdout/stderr line streams, and the ``StreamWriter``s that
     /// were attached to the process configuration. Spins up the exit waiter immediately so `wait()`
@@ -115,12 +122,17 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
 final class StreamWriter: Containerization.Writer, @unchecked Sendable {
     private let splitter = LineSplitter()
     private let continuation: AsyncThrowingStream<Data, Error>.Continuation
+    private let activity = ActivityClock()
+    /// Monotonic uptime-nanos of the last guest chunk, read by ``ContainerizedProcessHandle`` for
+    /// stall detection.
+    var activityNanos: UInt64 { activity.lastNanos }
 
     init(_ continuation: AsyncThrowingStream<Data, Error>.Continuation) {
         self.continuation = continuation
     }
 
     func write(_ data: Data) throws {
+        activity.bump()
         for line in splitter.push(data) { continuation.yield(line) }
     }
 

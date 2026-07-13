@@ -73,6 +73,34 @@ renderers, one source of truth.
 
 ---
 
+## 3b. The three layers — Carbon, Covalence, Control
+
+Under the product, Nucleic is organized into three named layers. They're a useful way to reason
+about the system and a consistent vocabulary for docs and UI; most users never need them, but they
+map cleanly onto the codebase.
+
+- **Carbon — the data layer ("Carbon Copy").** Everything that *is* your work as durable data: the
+  append-only JSONL transcripts, the queryable SQLite metadata (GRDB — session lists, status,
+  resume pointers, the approval queue, the activity cache), and the session **replica** that gets
+  copied between hosts (`SessionCarbonCopy`). Carbon is the source of truth on disk; the name
+  evokes a *carbon copy* — the faithful, replicable record of what happened.
+- **Covalence — the network layer (sync, mesh).** The fabric that moves Carbon data and intents
+  between devices: the Noise/CBOR sync protocol, the LAN/Tailnet transports, pairing, the relay,
+  the mesh **dispatch/work queue** and session **transfer** (a Covalence transport carrying a
+  Carbon Copy), and the headless **Covalence Cloud Runner**. Covalence is how two renderers stay
+  one source of truth, and how a job can run "anywhere on the mesh but here."
+- **Control — the system-control layer (the "brain").** Virtualization and system control: the
+  managed Linux/macOS **VMs and containers** (Apple's containerization framework), the observed-git
+  interceptors and vsock control plane, MDM, and **Autoship**/the merge queue. This is the
+  hardened, Nucleic-managed execution path — **Nucleic Control** projects — where unattended work
+  (Autoship, Orchestra's pre-allowed fan-out) is allowed to run because Nucleic owns and sandboxes
+  the environment. Logically it's the brain that decides *where and how* agents run.
+
+A one-line mnemonic: **Carbon is what you have, Covalence is how it travels, Control is where it
+runs.**
+
+---
+
 ## 4. How it works (the 60-second version)
 
 1. **Start a session.** Pick a project, a base branch, a backend (Claude, Codex, or Grok), a model,
@@ -167,7 +195,9 @@ Nucleic manages the repo and detects git operations directly.
 
 ### ⭐ Nucleic Control — repos Nucleic manages end to end
 A **Nucleic Control** project is one Nucleic clones and owns under `~/.nucleic/control/` — out of
-iCloud and away from manual edits. Control projects get the hardened treatment:
+iCloud and away from manual edits. This is the **Control layer** (§3b) in practice — the
+virtualization + system-control "brain" that owns *where and how* agents run. Control projects get
+the hardened treatment:
 - **Sandboxed.** Their sessions run inside a managed Linux container built on Apple's in-process
   **containerization framework** (daemonless VMs bounded by the app process), so agents run
   contained, not loose on your machine. By default all Control sessions share one **primary**
