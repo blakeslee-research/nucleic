@@ -145,7 +145,7 @@ final class SleepBlocker {
         var assertionID = fullWakeActivityAssertionID
         let result = IOPMAssertionDeclareUserActivity(
             "A local Nucleic agent started during Dark Wake" as CFString,
-            IOPMUserActiveType(kIOPMUserActiveRemote),
+            kIOPMUserActiveRemote,
             &assertionID)
         if result == kIOReturnSuccess {
             fullWakeActivityAssertionID = assertionID
