@@ -311,7 +311,7 @@ struct VMMonitorPanel: View {
             VStack(spacing: 10) {
                 Image(systemName: "hourglass.circle.fill")
                     .font(.system(size: 40, weight: .semibold))
-                Text("Waiting")
+                Text("Waiting…")
                     .font(.title3.weight(.semibold))
             }
             .foregroundStyle(.white)
