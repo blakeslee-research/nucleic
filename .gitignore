@@ -28,3 +28,6 @@ AuthKey*
 # nucleic-smoke scratch (runner smoke tests stage transient state — incl. credentials — here;
 # never tracked).
 .smoke-scratch/
+
+# Developer ID profiles are account-specific signing assets; packaging embeds one by path.
+signing/*.provisionprofile

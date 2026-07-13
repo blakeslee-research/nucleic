@@ -1484,7 +1484,7 @@ private struct ManagedGitSSHConfigSection: View {
 /// (cloning a project, pushing a branch, opening a PR) — pinned via SSH `IdentitiesOnly` so the
 /// host never falls back to the user's personal `~/.ssh` keys — and is optionally injected into
 /// sandboxed sessions ("Make available in sandbox"; Control sessions always get it). The secret
-/// lives in the login Keychain (via `GitHubCredentialStore`), never in UserDefaults; only the mode
+/// lives in Nucleic’s secret store (via `GitHubCredentialStore`), never in UserDefaults; only the mode
 /// and flags are plain preferences. The Nucleic-managed key never surfaces its private half — only
 /// its public key can be copied or exported.
 private struct GitHubAccessSection: View {

@@ -78,8 +78,6 @@ public enum SubscriptionUsageError: Error, Sendable {
 /// Fetches `SubscriptionUsage` from Anthropic's OAuth usage endpoint. `nonisolated`
 /// and stateless: safe to call from the main actor — the network await runs off-main.
 public enum SubscriptionUsageFetcher {
-    /// The keychain generic-password item Claude Code writes its OAuth credentials to.
-    static let keychainService = "Claude Code-credentials"
     private static let endpoint = URL(string: "https://api.anthropic.com/api/oauth/usage")!
     /// The OAuth beta the CLI sends on this endpoint (mirrors claude 2.1.x).
     private static let oauthBeta = "oauth-2025-04-20"
@@ -100,28 +98,8 @@ public enum SubscriptionUsageFetcher {
         return try parse(data)
     }
 
-    #if canImport(Security)
-    /// Reads `claudeAiOauth.accessToken` from Claude Code's keychain item. Reading an
-    /// item another app created may prompt the user for keychain access the first time.
-    static func oauthToken() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let oauth = json["claudeAiOauth"] as? [String: Any],
-              let token = oauth["accessToken"] as? String
-        else { return nil }
-        return token
-    }
-    #else
-    /// Linux (runner): the login lives in Claude's own credentials file — the same hub
-    /// `ClaudeLoginKeychain` reconciles through on this platform.
+    /// Reads the access token from Nucleic's prompt-free credential store. On Linux the same
+    /// abstraction is backed by Claude's runner-side credentials file.
     static func oauthToken() -> String? {
         guard let json = ClaudeLoginKeychain.read(),
               let data = json.data(using: .utf8),
@@ -131,7 +109,6 @@ public enum SubscriptionUsageFetcher {
         else { return nil }
         return token
     }
-    #endif
 
     static func parse(_ data: Data) throws -> SubscriptionUsage {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {

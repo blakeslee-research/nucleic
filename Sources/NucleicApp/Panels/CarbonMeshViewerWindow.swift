@@ -106,6 +106,12 @@ private struct MeshHealthSummaryRow: View {
 
     private var connectedPeers: Int { store.meshPeers.filter(\.connected).count }
 
+    /// Inbound phones/iPads connected right now — the mesh members the peer count misses.
+    private var connectedPhones: Int {
+        let phoneIDs = Set(store.pairedDevices.filter { !$0.kind.canOwnSessions }.map(\.deviceID))
+        return store.inboundConnectedDeviceIDs.intersection(phoneIDs).count
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             chip(
@@ -116,6 +122,11 @@ private struct MeshHealthSummaryRow: View {
                 "Peers \(connectedPeers)/\(store.meshPeers.count)",
                 systemImage: "macbook.and.iphone",
                 tint: connectedPeers > 0 ? .green : .secondary)
+            if connectedPhones > 0 {
+                chip(
+                    "\(connectedPhones) device(s)", systemImage: "iphone",
+                    tint: .green)
+            }
             if !store.syncActiveTransports.isEmpty {
                 chip(
                     store.syncActiveTransports.map(\.label).sorted().joined(separator: " · "),
@@ -146,8 +157,11 @@ private struct MeshHealthSummaryRow: View {
 
 // MARK: - Hosts
 
-/// One row per mesh host: this Mac, every dialed peer, and every host known only through a
-/// mirrored presence card. Merges the three sources the dispatcher itself consults.
+/// One row per mesh host: this Mac, every dialed peer, every host known only through a mirrored
+/// presence card, and every paired device — notably the iPhones/iPads, which only ever connect
+/// *inbound* and never cast a presence card, so the three dispatcher-facing sources miss them.
+/// Rows for the same physical Mac reached through several stale identities (re-pair / "Reset
+/// Carbon…") are collapsed to one, a display-side safety net over `reconcileSupersededMacIdentities`.
 private struct MeshHostsSection: View {
     @Environment(AppStore.self) private var store
 
@@ -155,15 +169,25 @@ private struct MeshHostsSection: View {
         let id: String
         let presence: RunnerPresence?
         let peer: PeerClient.PeerPresence?
+        /// The paired-device record, when we have one — the only source of a phone's kind + name.
+        let device: PairedDevice?
         let isSelf: Bool
         let inbound: Bool
+
+        /// The device family, preferring the richest source that carries it.
+        var kind: PeerKind { presence?.kind ?? peer?.kind ?? device?.kind ?? .mac }
+        /// Reachable right now: this Mac itself, a live outbound dial, or a live inbound connection.
+        var online: Bool { isSelf || peer?.connected == true || inbound }
     }
 
     private var entries: [HostEntry] {
         let selfID = store.syncHostID
+        let deviceByID = Dictionary(
+            store.pairedDevices.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
         var ids: [String] = []
         var seen: Set<String> = []
-        // Self first, then dialed peers, then presence-only hosts.
+        // Self first, then dialed peers, then presence-only hosts, then any other paired device
+        // (iPhones/iPads have no peer entry and no presence card — this is the only way they show).
         if let selfID, seen.insert(selfID).inserted { ids.append(selfID) }
         for peer in store.meshPeers where seen.insert(peer.deviceID).inserted {
             ids.append(peer.deviceID)
@@ -172,14 +196,56 @@ private struct MeshHostsSection: View {
         where seen.insert(hostID).inserted {
             ids.append(hostID)
         }
-        return ids.map { id in
+        for device in store.pairedDevices where seen.insert(device.deviceID).inserted {
+            ids.append(device.deviceID)
+        }
+        let all = ids.map { id in
             HostEntry(
                 id: id,
                 presence: store.runnerPresenceByHost[id],
                 peer: store.meshPeers.first { $0.deviceID == id },
+                device: deviceByID[id],
                 isSelf: id == selfID,
                 inbound: store.inboundConnectedDeviceIDs.contains(id))
         }
+        return collapsed(all)
+    }
+
+    /// Fold a Mac's superseded identities into one row: an offline session-owning host whose name
+    /// matches an *online* one is that same Mac's stale key → hidden; two offline same-named Macs
+    /// collapse to the one with the fresher card. Phones and distinct online Macs are untouched, so
+    /// two genuinely different Macs that share a name (both online) stay separate.
+    private func collapsed(_ entries: [HostEntry]) -> [HostEntry] {
+        func name(_ e: HostEntry) -> String {
+            let raw = e.isSelf ? store.syncHostName
+                : (e.device.map(\.label).flatMap { $0.isEmpty ? nil : $0 } ?? store.meshHostLabel(e.id))
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        func freshness(_ e: HostEntry) -> Date {
+            if let updated = e.presence?.updatedAt { return updated }
+            if let seen = e.device?.lastSeenAt { return seen }
+            return .distantPast
+        }
+        let liveMacNames = Set(entries
+            .filter { $0.kind.canOwnSessions && $0.online }
+            .map(name))
+
+        var result: [HostEntry] = []
+        var offlineIndexByName: [String: Int] = [:]
+        for e in entries {
+            // Keep self, phones, and every online host as-is.
+            guard e.kind.canOwnSessions, !e.online, !e.isSelf else { result.append(e); continue }
+            let n = name(e)
+            guard !n.isEmpty else { result.append(e); continue }
+            if liveMacNames.contains(n) { continue }  // superseded by a live identity — hide it
+            if let idx = offlineIndexByName[n] {
+                if freshness(e) > freshness(result[idx]) { result[idx] = e }  // keep the fresher card
+                continue
+            }
+            offlineIndexByName[n] = result.count
+            result.append(e)
+        }
+        return result
     }
 
     var body: some View {
@@ -192,7 +258,8 @@ private struct MeshHostsSection: View {
             ForEach(entries) { entry in
                 MeshHostRow(
                     hostID: entry.id, presence: entry.presence, peer: entry.peer,
-                    isSelf: entry.isSelf, inbound: entry.inbound)
+                    device: entry.device, kind: entry.kind, isSelf: entry.isSelf,
+                    inbound: entry.inbound)
                 Divider()
             }
         }
@@ -204,6 +271,8 @@ private struct MeshHostRow: View {
     let hostID: String
     let presence: RunnerPresence?
     let peer: PeerClient.PeerPresence?
+    let device: PairedDevice?
+    let kind: PeerKind
     let isSelf: Bool
     let inbound: Bool
 
@@ -212,11 +281,16 @@ private struct MeshHostRow: View {
 
     private var name: String {
         if isSelf { return "\(store.syncHostName) (this Mac)" }
+        // A phone has no presence card / peer label — its paired-device record is the only name.
+        if let label = device?.label, !label.isEmpty,
+           store.meshHostLabel(hostID) == String(hostID.prefix(8)) {
+            return label
+        }
         return store.meshHostLabel(hostID)
     }
 
     private var kindSymbol: String {
-        switch presence?.kind ?? peer?.kind ?? .mac {
+        switch kind {
         case .iphone: "iphone"
         case .cloud: "cloud"
         default: "desktopcomputer"
@@ -243,10 +317,16 @@ private struct MeshHostRow: View {
                 if let presence {
                     capabilityBadges(presence)
                     loadGauge(presence)
-                } else {
+                } else if kind.canOwnSessions {
+                    // A session-owning host (Mac/cloud) with no card can't be a dispatch candidate.
                     Text("no presence card").font(.caption).foregroundStyle(.secondary)
                         .help("This host hasn't cast a runner-presence card yet — "
                             + "it can't be a Carbon dispatch candidate until it does.")
+                } else {
+                    // A phone/iPad is a mesh member and a controller, never a dispatch candidate —
+                    // so "no presence card" would be misleading. Show its role instead.
+                    Text(online ? "connected" : "offline")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             .font(.callout)

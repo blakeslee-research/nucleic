@@ -240,6 +240,8 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// The throwaway containers this session created via `linux_container`, keyed by logical name,
     /// so `list` can enumerate them and `exec` can re-ensure one that idle-stopped between calls.
     private var agentContainerSpecs: [String: ContainerSpec] = [:]
+    /// Event sink used when this actor services platform tools for another provider.
+    private var platformToolEventSink: (@Sendable (AgentEvent.Kind, String?) -> Void)?
     public private(set) var backendSessionID: String?
 
     public init(
@@ -260,6 +262,185 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.approvalServerRegistry = approvalServerRegistry
+    }
+
+    /// Configure this actor as the provider-neutral Nucleic platform-tool runtime.
+    func configurePlatformToolRuntime(
+        for run: RunSpec,
+        eventSink: @escaping @Sendable (AgentEvent.Kind, String?) -> Void
+    ) {
+        sessionID = run.sessionID
+        autoApprove = run.autoApprove
+        platformToolEventSink = eventSink
+    }
+
+    /// Register the host, VM, computer-use, lifecycle, and disposable-container MCP tools.
+    func registerPlatformTools(on server: MCPApprovalServer, token: String, run: RunSpec) async {
+        // Host-exec bridge (HOST_EXEC): when this run opts in, expose the `host_exec`
+        // tool. Its handler is the sole gate — every call surfaces an approval (never
+        // auto-approved) and, once granted, runs on the host outside the container.
+        if run.allowHostExec {
+            let workdir = run.container?.workdir ?? run.worktree
+            await server.registerHostExec(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleHostExecCall(call, workdir: workdir)
+            }
+        }
+        // macOS-VM bridge: when this run opts in AND a VM manager is wired, expose `mac_vm_exec`.
+        // Its handler is the sole gate (every call surfaces an approval, never auto-approved) and,
+        // once granted, boots/reuses this session's isolated macOS VM and runs the command inside
+        // it over SSH — the Mac-native, per-agent alternative to the shared-host `host_exec`.
+        if run.allowMacVMExec, macVMManager != nil {
+            let hostWorktree = run.worktree
+            await server.registerMacVMExec(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleMacVMExecCall(call, hostWorktree: hostWorktree)
+            }
+        }
+        // macOS-VM computer-use bridge: when opted in, expose `mac_vm_computer` so the agent can
+        // see and drive the VM's GUI. Actions run in the VM sandbox and are NOT per-action gated.
+        macVMComputerAllowed = run.allowMacVMComputer
+        if run.allowMacVMComputer, macVMManager != nil {
+            let hostWorktree = run.worktree
+            await server.registerMacVMComputer(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleMacVMComputerCall(call, hostWorktree: hostWorktree)
+            }
+            // Batch sibling: run an ordered sequence of computer-use actions in one call.
+            await server.registerMacVMComputerBatch(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleMacVMComputerBatchCall(call, hostWorktree: hostWorktree)
+            }
+            // macOS-VM operator-assist bridge: rides on computer-use (the interactive host-side
+            // surface only exists for a computer-use VM). Its handler is the sole gate — every
+            // `mac_vm_request_operator` call surfaces an approval (never auto-approved) and, once
+            // the user accepts, hands them an interactive viewer to operate the VM by hand.
+            await server.registerMacVMOperator(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleMacVMOperatorCall(call, hostWorktree: hostWorktree)
+            }
+            // macOS-VM notification-clearing bridge: rides on computer-use (only meaningful when the
+            // agent is looking at the VM's screen). Not gated — a fixed `killall NotificationCenter`
+            // against the agent's own disposable VM.
+            await server.registerMacVMClearNotifications(token: token) { [weak self] _ in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleMacVMClearNotificationsCall(hostWorktree: hostWorktree)
+            }
+        }
+        // macOS-VM lifecycle bridge: expose `mac_vm_control` whenever this session can use the
+        // macOS VM at all (exec or computer-use), so the agent can stop/suspend/resume/restart/kill
+        // the VM it booted. Not gated — it only manages the agent's own disposable VM.
+        if (run.allowMacVMExec || run.allowMacVMComputer), macVMManager != nil {
+            await server.registerMacVMControl(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleMacVMControlCall(call)
+            }
+        }
+        // Linux-VM bridge: exposes `linux_vm_exec` — this session's own isolated Linux VM (the
+        // lighter, faster-booting sibling of the macOS VM), for Linux dev work a container can't do.
+        if run.allowLinuxVMExec, macVMManager != nil {
+            let hostWorktree = run.worktree
+            await server.registerLinuxVMExec(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleLinuxVMExecCall(call, hostWorktree: hostWorktree)
+            }
+        }
+        // Linux-VM computer-use bridge: exposes `linux_vm_computer` (GUI over the Linux VM).
+        linuxVMComputerAllowed = run.allowLinuxVMComputer
+        if run.allowLinuxVMComputer, macVMManager != nil {
+            let hostWorktree = run.worktree
+            await server.registerLinuxVMComputer(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleLinuxVMComputerCall(call, hostWorktree: hostWorktree)
+            }
+            // Batch sibling: run an ordered sequence of computer-use actions in one call.
+            await server.registerLinuxVMComputerBatch(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleLinuxVMComputerBatchCall(call, hostWorktree: hostWorktree)
+            }
+        }
+        // Linux-VM lifecycle bridge: the Linux sibling of `mac_vm_control` above.
+        if (run.allowLinuxVMExec || run.allowLinuxVMComputer), macVMManager != nil {
+            await server.registerLinuxVMControl(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleLinuxVMControlCall(call)
+            }
+        }
+        // Agent-container bridge: exposes `linux_container` so the agent can spin up its own
+        // throwaway Linux containers (the lightest rung). Needs a container manager to run them.
+        if run.allowAgentContainers, containerManager != nil {
+            let sessionImage = run.container?.image ?? ProjectSandbox.defaultImage
+            let hostWorktree = run.worktree
+            await server.registerLinuxContainer(token: token) { [weak self] call in
+                guard let self else { return .denied(message: "Session terminated") }
+                return await self.handleLinuxContainerCall(
+                    call, defaultImage: sessionImage, hostWorktree: hostWorktree)
+            }
+        }
+    }
+
+    /// Register every agent-callable Nucleic tool whose semantics are provider-neutral.
+    func registerNucleicTools(on server: MCPApprovalServer, token: String, run: RunSpec) async {
+        if let conflictCoordinator {
+            let sid = run.sessionID
+            await server.registerConflict(token: token) { call in
+                let outcome = await conflictCoordinator.arbitrate(
+                    sessionID: sid, task: call.task, files: call.files)
+                return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
+            }
+        }
+        await registerPlatformTools(on: server, token: token, run: run)
+        // Orchestra worker bridge: the fan-out tool creates Nucleic sessions instead of opaque
+        // provider-native background tasks, so Nucleic enforces the configured worker model and
+        // observes the worker lifecycle/transcript like any other chat.
+        if run.orchestraActive, let spawner = run.orchestraSubagentSpawner {
+            await server.registerOrchestraSubagent(token: token) { call in
+                let request = OrchestraSubagentRequest(task: call.task, prompt: call.prompt)
+                return await spawner(request)
+            }
+        }
+        // Managed-subagent bridge (non-Orchestra, Nucleic Control projects): the same
+        // `nucleic_subagent` tool in its BLOCKING shape — the call runs a worker session to
+        // completion and returns its final reply inline, a drop-in for the native Task/Agent tool
+        // (which is denied while this is active). Registered on the same handler slot as the
+        // Orchestra spawner; the two are mutually exclusive per run, and the absence of a
+        // `supervise` handler is what makes the tool advertise its blocking description.
+        else if let blockingSpawner = run.blockingSubagentSpawner {
+            await server.registerOrchestraSubagent(token: token) { call in
+                let request = OrchestraSubagentRequest(task: call.task, prompt: call.prompt)
+                return await blockingSpawner(request)
+            }
+        }
+        // Supervisor drive loop: `nucleic_supervise` (block for worker events) and
+        // `nucleic_reply_to_worker` (answer a worker's question). Present for an active supervisor
+        // alongside the spawner.
+        if run.orchestraActive, let supervise = run.orchestraSuperviseHandler {
+            await server.registerOrchestraSupervise(token: token) { await supervise() }
+        }
+        if run.orchestraActive, let replyToWorker = run.orchestraReplyToWorkerHandler {
+            await server.registerOrchestraReplyToWorker(token: token) { call in
+                let request = OrchestraReplyRequest(
+                    workerID: SessionID(rawValue: call.workerID), reply: call.reply)
+                return await replyToWorker(request)
+            }
+        }
+        // Worker-side bridge: `nucleic_ask_supervisor`. Present ONLY for a machine-spawned worker
+        // (the app injects the handler iff this run is a worker), so it's the run's worker marker.
+        if let askSupervisor = run.orchestraAskSupervisorHandler {
+            await server.registerOrchestraAskSupervisor(token: token) { call in
+                await askSupervisor(call.question)
+            }
+        }
+        // Mesh messaging bridge: `nucleic_send_message` + `nucleic_subscribe_topic` (mesh
+        // casting "messages" channel). Present only when the user enabled agent messaging in
+        // Settings; the host stamps sender provenance, so tool args can't forge an identity.
+        if let mesh = run.meshMessaging {
+            await server.registerMeshMessaging(
+                token: token,
+                send: { request in await mesh.send(request) },
+                subscribe: { topic in await mesh.subscribe(topic) },
+                waitForMessage: { topic, timeout in await mesh.waitForMessage(topic, timeout) })
+        }
     }
 
     // MARK: - AgentBackend
@@ -457,171 +638,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 guard let self else { return .deny(message: "Session terminated") }
                 return await self.handleApprovalCall(call)
             }
-            // Conflict-check bridge: the agent's `check_conflict` call suspends here until
-            // detection (and, if needed, the user) resolves it (internal project management).
-            if let conflictCoordinator {
-                let sid = run.sessionID
-                await server.registerConflict(token: token) { call in
-                    // `check_conflict` is the agent's pre-edit probe — the lock for these files isn't
-                    // held yet, so update-on-grant hasn't run and `refreshNotice` is moot here; pass
-                    // the resolution through (the re-ground notice rides the actual-edit gate below).
-                    let outcome = await conflictCoordinator.arbitrate(
-                        sessionID: sid, task: call.task, files: call.files)
-                    return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
-                }
-            }
-            // Host-exec bridge (HOST_EXEC): when this run opts in, expose the `host_exec`
-            // tool. Its handler is the sole gate — every call surfaces an approval (never
-            // auto-approved) and, once granted, runs on the host outside the container.
-            if run.allowHostExec {
-                let workdir = run.container?.workdir ?? run.worktree
-                await server.registerHostExec(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleHostExecCall(call, workdir: workdir)
-                }
-            }
-            // macOS-VM bridge: when this run opts in AND a VM manager is wired, expose `mac_vm_exec`.
-            // Its handler is the sole gate (every call surfaces an approval, never auto-approved) and,
-            // once granted, boots/reuses this session's isolated macOS VM and runs the command inside
-            // it over SSH — the Mac-native, per-agent alternative to the shared-host `host_exec`.
-            if run.allowMacVMExec, macVMManager != nil {
-                let hostWorktree = run.worktree
-                await server.registerMacVMExec(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleMacVMExecCall(call, hostWorktree: hostWorktree)
-                }
-            }
-            // macOS-VM computer-use bridge: when opted in, expose `mac_vm_computer` so the agent can
-            // see and drive the VM's GUI. Actions run in the VM sandbox and are NOT per-action gated.
-            macVMComputerAllowed = run.allowMacVMComputer
-            if run.allowMacVMComputer, macVMManager != nil {
-                let hostWorktree = run.worktree
-                await server.registerMacVMComputer(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleMacVMComputerCall(call, hostWorktree: hostWorktree)
-                }
-                // Batch sibling: run an ordered sequence of computer-use actions in one call.
-                await server.registerMacVMComputerBatch(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleMacVMComputerBatchCall(call, hostWorktree: hostWorktree)
-                }
-                // macOS-VM operator-assist bridge: rides on computer-use (the interactive host-side
-                // surface only exists for a computer-use VM). Its handler is the sole gate — every
-                // `mac_vm_request_operator` call surfaces an approval (never auto-approved) and, once
-                // the user accepts, hands them an interactive viewer to operate the VM by hand.
-                await server.registerMacVMOperator(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleMacVMOperatorCall(call, hostWorktree: hostWorktree)
-                }
-                // macOS-VM notification-clearing bridge: rides on computer-use (only meaningful when the
-                // agent is looking at the VM's screen). Not gated — a fixed `killall NotificationCenter`
-                // against the agent's own disposable VM.
-                await server.registerMacVMClearNotifications(token: token) { [weak self] _ in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleMacVMClearNotificationsCall(hostWorktree: hostWorktree)
-                }
-            }
-            // macOS-VM lifecycle bridge: expose `mac_vm_control` whenever this session can use the
-            // macOS VM at all (exec or computer-use), so the agent can stop/suspend/resume/restart/kill
-            // the VM it booted. Not gated — it only manages the agent's own disposable VM.
-            if (run.allowMacVMExec || run.allowMacVMComputer), macVMManager != nil {
-                await server.registerMacVMControl(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleMacVMControlCall(call)
-                }
-            }
-            // Linux-VM bridge: exposes `linux_vm_exec` — this session's own isolated Linux VM (the
-            // lighter, faster-booting sibling of the macOS VM), for Linux dev work a container can't do.
-            if run.allowLinuxVMExec, macVMManager != nil {
-                let hostWorktree = run.worktree
-                await server.registerLinuxVMExec(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleLinuxVMExecCall(call, hostWorktree: hostWorktree)
-                }
-            }
-            // Linux-VM computer-use bridge: exposes `linux_vm_computer` (GUI over the Linux VM).
-            linuxVMComputerAllowed = run.allowLinuxVMComputer
-            if run.allowLinuxVMComputer, macVMManager != nil {
-                let hostWorktree = run.worktree
-                await server.registerLinuxVMComputer(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleLinuxVMComputerCall(call, hostWorktree: hostWorktree)
-                }
-                // Batch sibling: run an ordered sequence of computer-use actions in one call.
-                await server.registerLinuxVMComputerBatch(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleLinuxVMComputerBatchCall(call, hostWorktree: hostWorktree)
-                }
-            }
-            // Linux-VM lifecycle bridge: the Linux sibling of `mac_vm_control` above.
-            if (run.allowLinuxVMExec || run.allowLinuxVMComputer), macVMManager != nil {
-                await server.registerLinuxVMControl(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleLinuxVMControlCall(call)
-                }
-            }
-            // Agent-container bridge: exposes `linux_container` so the agent can spin up its own
-            // throwaway Linux containers (the lightest rung). Needs a container manager to run them.
-            if run.allowAgentContainers, containerManager != nil {
-                let sessionImage = run.container?.image ?? ProjectSandbox.defaultImage
-                let hostWorktree = run.worktree
-                await server.registerLinuxContainer(token: token) { [weak self] call in
-                    guard let self else { return .denied(message: "Session terminated") }
-                    return await self.handleLinuxContainerCall(
-                        call, defaultImage: sessionImage, hostWorktree: hostWorktree)
-                }
-            }
-            // Orchestra worker bridge: the fan-out tool creates Nucleic sessions instead of opaque
-            // provider-native background tasks, so Nucleic enforces the configured worker model and
-            // observes the worker lifecycle/transcript like any other chat.
-            if run.orchestraActive, let spawner = run.orchestraSubagentSpawner {
-                await server.registerOrchestraSubagent(token: token) { call in
-                    let request = OrchestraSubagentRequest(task: call.task, prompt: call.prompt)
-                    return await spawner(request)
-                }
-            }
-            // Managed-subagent bridge (non-Orchestra, Nucleic Control projects): the same
-            // `nucleic_subagent` tool in its BLOCKING shape — the call runs a worker session to
-            // completion and returns its final reply inline, a drop-in for the native Task/Agent tool
-            // (which is denied while this is active). Registered on the same handler slot as the
-            // Orchestra spawner; the two are mutually exclusive per run, and the absence of a
-            // `supervise` handler is what makes the tool advertise its blocking description.
-            else if let blockingSpawner = run.blockingSubagentSpawner {
-                await server.registerOrchestraSubagent(token: token) { call in
-                    let request = OrchestraSubagentRequest(task: call.task, prompt: call.prompt)
-                    return await blockingSpawner(request)
-                }
-            }
-            // Supervisor drive loop: `nucleic_supervise` (block for worker events) and
-            // `nucleic_reply_to_worker` (answer a worker's question). Present for an active supervisor
-            // alongside the spawner.
-            if run.orchestraActive, let supervise = run.orchestraSuperviseHandler {
-                await server.registerOrchestraSupervise(token: token) { await supervise() }
-            }
-            if run.orchestraActive, let replyToWorker = run.orchestraReplyToWorkerHandler {
-                await server.registerOrchestraReplyToWorker(token: token) { call in
-                    let request = OrchestraReplyRequest(
-                        workerID: SessionID(rawValue: call.workerID), reply: call.reply)
-                    return await replyToWorker(request)
-                }
-            }
-            // Worker-side bridge: `nucleic_ask_supervisor`. Present ONLY for a machine-spawned worker
-            // (the app injects the handler iff this run is a worker), so it's the run's worker marker.
-            if let askSupervisor = run.orchestraAskSupervisorHandler {
-                await server.registerOrchestraAskSupervisor(token: token) { call in
-                    await askSupervisor(call.question)
-                }
-            }
-            // Mesh messaging bridge: `nucleic_send_message` + `nucleic_subscribe_topic` (mesh
-            // casting "messages" channel). Present only when the user enabled agent messaging in
-            // Settings; the host stamps sender provenance, so tool args can't forge an identity.
-            if let mesh = run.meshMessaging {
-                await server.registerMeshMessaging(
-                    token: token,
-                    send: { request in await mesh.send(request) },
-                    subscribe: { topic in await mesh.subscribe(topic) },
-                    waitForMessage: { topic, timeout in await mesh.waitForMessage(topic, timeout) })
-            }
+            await registerNucleicTools(on: server, token: token, run: run)
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
@@ -654,16 +671,13 @@ public actor ClaudeCodeBackend: AgentBackend {
                 args.append("--include-partial-messages")
             }
             args += ["--permission-prompt-tool", MCPApprovalServer.qualifiedToolName]
-            // Pin the mode explicitly: the host machine's defaultMode would otherwise
-            // leak in (M0 live-capture finding, 2026-06-12). With conflict coordination we
-            // force `default` so EVERY tool call flows through our permission server (the
-            // only way to conflict-check edits — Claude's `auto` mode auto-accepts edits
-            // before we ever see them, confirmed empirically); we then reproduce auto-approve
-            // ourselves in `handleApprovalCall`. Without coordination, defer to Claude's own
-            // `auto` classifier as before.
+            // Pin interactive runs to Claude's client-review path. Provider-native auto mode can
+            // execute tools before Nucleic sees them, so Nucleic reproduces Auto with the shared
+            // risk policy in handleApprovalCall instead.
             if case .interactive = run.approvalPolicy {
-                let mode = (conflictCoordinator == nil && run.autoApprove) ? "auto" : "default"
-                args += ["--permission-mode", mode]
+                // Always route provider approvals through Nucleic. Auto mode is evaluated by
+                // NucleicApprovalPolicy below, never by the provider's private classifier.
+                args += ["--permission-mode", "default"]
             }
             args += ["--mcp-config", mcpConfig]
             // Hermetic child: only our approval server, none of the host's global
@@ -1130,12 +1144,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             return ClaudeDecisionMapping.reply(for: cached.decision, originalInput: call.input)
         }
 
-        // Nucleic-managed auto-approve: conflict coordination forces `default` mode (every
-        // call routes here), so we reproduce auto mode ourselves — approve everything except
-        // destructive actions, which still surface for explicit approval. The edit conflict
-        // pre-check above already ran, so an auto-approved edit is conflict-clean.
-        if !collectsUserInput, conflictCoordinator != nil, autoApprove,
-            RiskClassifier.classify(toolName: call.toolName, input: call.input) != .destructive
+        // Nucleic-managed Auto uses the same risk policy as Codex and ACP. Destructive,
+        // unknown, and user-input-collection calls still surface explicitly.
+        if NucleicApprovalPolicy.shouldAutoApprove(
+            autoApprove: autoApprove,
+            risk: RiskClassifier.classify(toolName: call.toolName, input: call.input),
+            requiresUserInput: collectsUserInput)
         {
             return ClaudeDecisionMapping.reply(for: .allow(), originalInput: call.input)
         }
@@ -2437,6 +2451,10 @@ public actor ClaudeCodeBackend: AgentBackend {
     // MARK: - Helpers
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
+        if let platformToolEventSink {
+            platformToolEventSink(kind, nativeType)
+            return
+        }
         provisionalSeq += 1
         let event = AgentEvent(
             sessionID: sessionID ?? SessionID(rawValue: "unknown"),

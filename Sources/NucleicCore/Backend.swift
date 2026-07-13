@@ -384,6 +384,15 @@ public enum ApprovalPolicy: Sendable {
     }
 }
 
+/// One provider-neutral decision policy applied after a backend routes a native approval to Nucleic.
+enum NucleicApprovalPolicy {
+    static func shouldAutoApprove(
+        autoApprove: Bool, risk: Risk, requiresUserInput: Bool = false
+    ) -> Bool {
+        autoApprove && !requiresUserInput && risk != .destructive && risk != .unknown
+    }
+}
+
 public struct RunSpec: Sendable {
     public let sessionID: SessionID
     public let worktree: WorktreePath

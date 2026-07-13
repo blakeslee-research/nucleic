@@ -207,4 +207,25 @@ import Testing
         })
         #expect(events.last?.kind.tag == "runFinished")
     }
+
+    @Test func resumedACPAgentPreservesEveryNucleicCapability() {
+        let resume = ResumeSpec(
+            sessionID: SessionID(rawValue: "acp-resume-tools"), backendSessionID: "session-1",
+            worktree: "/repo", allowHostExec: true, allowMacVMExec: true,
+            allowMacVMComputer: true, allowLinuxVMExec: true,
+            allowLinuxVMComputer: true, allowAgentContainers: true)
+        let run = ACPBackend.runSpec(resuming: resume)
+        #expect(run.allowHostExec && run.allowMacVMExec && run.allowMacVMComputer)
+        #expect(run.allowLinuxVMExec && run.allowLinuxVMComputer && run.allowAgentContainers)
+    }
+
+
+    @Test func acpPromptCarriesNucleicEnvironmentInstructions() {
+        let content = ACPBackend.promptContent(
+            for: AgentInput(text: "Do the work"), systemPrompt: "mac_vm_exec is available")
+        let blocks = content.arrayValue ?? []
+        #expect(blocks.first?["text"]?.stringValue?.contains("mac_vm_exec is available") == true)
+        #expect(blocks.last?["text"]?.stringValue == "Do the work")
+    }
+
 }

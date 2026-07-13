@@ -63,15 +63,16 @@ public actor CodexAppServerBackend: AgentBackend {
     /// always host. Codex's approvals are native (JSON-RPC, no MCP), but a control container still
     /// runs the git/gh/command interceptor, whose reports reach the shared per-container server.
     private let containerManager: ContainerManager?
+    /// Provider-neutral Nucleic platform-tool handlers shared with Claude.
+    private let platformToolRuntime: ClaudeCodeBackend
     /// Name of the container the current run execs in (for the teardown `finished` callback).
     private var activeContainerName: String?
     /// Conflict coordinator (locks + autoship). Joins Codex to the lock/arbitration system: a
     /// file-change approval acquires locks on the edited paths before the patch applies, and the
     /// interceptor reports merges/commands for release + the activity feed. `nil` → not joined.
     private let conflictCoordinator: ConflictCoordinator?
-    /// Vends the shared, token-multiplexed approval server for a control container — Codex uses it
-    /// only for the git/gh/command interceptor report routes (its approvals are native). `nil` → no
-    /// interceptor reporting (host runs, or tests).
+    /// Vends the shared, token-multiplexed Nucleic MCP server for a control container. Native
+    /// command/file approvals still arrive over app-server JSON-RPC; Nucleic-owned tools use MCP.
     private let approvalServerRegistry: ApprovalServerRegistry?
     /// The interceptor server + token for the current containerized run (for teardown unregister).
     private var interceptorServer: MCPApprovalServer?
@@ -86,6 +87,8 @@ public actor CodexAppServerBackend: AgentBackend {
     private var sessionID: SessionID?
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
+    /// Nucleic-owned auto policy for the active turn; provider auto-review is never used.
+    private var autoApprove = false
     private var terminating = false
     private var sawRunFinished = false
     /// The open thread's id (kept across turns so `resume` reattaches the same thread).
@@ -99,6 +102,7 @@ public actor CodexAppServerBackend: AgentBackend {
         processHost: ProcessHost = ProcessHost(),
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
         containerManager: ContainerManager? = nil,
+        macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
@@ -106,6 +110,11 @@ public actor CodexAppServerBackend: AgentBackend {
         self.processHost = processHost
         self.approvals = approvals
         self.containerManager = containerManager
+        self.platformToolRuntime = ClaudeCodeBackend(
+            processHost: processHost, approvals: approvals,
+            containerManager: containerManager, macVMManager: macVMManager,
+            conflictCoordinator: conflictCoordinator,
+            approvalServerRegistry: approvalServerRegistry)
         self.conflictCoordinator = conflictCoordinator
         self.approvalServerRegistry = approvalServerRegistry
     }
@@ -117,7 +126,13 @@ public actor CodexAppServerBackend: AgentBackend {
     }
 
     public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
-        let run = RunSpec(
+        let run = Self.runSpec(resuming: resume)
+        return makeStream(run: run, resumeThreadID: resume.backendSessionID)
+    }
+
+    /// Rebuild every per-turn capability on resume; Codex app-server is a fresh process each turn.
+    nonisolated static func runSpec(resuming resume: ResumeSpec) -> RunSpec {
+        RunSpec(
             sessionID: resume.sessionID,
             worktree: resume.worktree,
             prompt: resume.prompt ?? AgentInput(parts: []),
@@ -126,16 +141,25 @@ public actor CodexAppServerBackend: AgentBackend {
             autoApprove: resume.autoApprove,
             container: resume.container,
             allowHostExec: resume.allowHostExec,
+            allowMacVMExec: resume.allowMacVMExec,
+            allowMacVMComputer: resume.allowMacVMComputer,
+            allowLinuxVMExec: resume.allowLinuxVMExec,
+            allowLinuxVMComputer: resume.allowLinuxVMComputer,
+            allowAgentContainers: resume.allowAgentContainers,
+            orchestraActive: resume.orchestraActive,
+            orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
+            blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
+            meshMessaging: resume.meshMessaging,
             appendSystemPrompt: resume.appendSystemPrompt)
-        return makeStream(run: run, resumeThreadID: resume.backendSessionID)
     }
 
-    /// Codex keeps the approval trigger policy (`on-request`) separate from who reviews
-    /// those requests. `auto_review` invokes Codex's native risk-review subagent; `user`
-    /// preserves Nucleic's interactive approval flow. Kept as a small pure mapping so the
-    /// wire value is covered independently of the process-backed app-server loop.
-    nonisolated static func approvalsReviewer(autoApprove: Bool) -> String {
-        autoApprove ? "auto_review" : "user"
+    /// Always keep Codex's reviewer on the client path. Nucleic applies both interactive and
+    /// auto policy itself so the same UI and risk rules govern every provider.
+    nonisolated static func approvalsReviewer(autoApprove _: Bool) -> String {
+        "user"
     }
 
     public func send(_ input: AgentInput) async throws {
@@ -184,6 +208,7 @@ public actor CodexAppServerBackend: AgentBackend {
         self.sessionID = run.sessionID
         self.sawRunFinished = false
         self.interruptRequested = false
+        self.autoApprove = run.autoApprove
 
         let stderrTail = CodexStderrTail()
         do {
@@ -222,9 +247,7 @@ public actor CodexAppServerBackend: AgentBackend {
                 // bridge), which forwards them to the conflict coordinator (release + activity feed),
                 // exactly as Claude/Grok. Codex's file/command approvals stay native; the same server
                 // also exposes Nucleic's MCP tools (starting with `check_conflict`) at `/mcp`.
-                if cspec.installGitInterceptor, let conflictCoordinator,
-                    let registry = approvalServerRegistry
-                {
+                if let registry = approvalServerRegistry {
                     let server = await registry.server(for: cspec.name)
                     try await server.start(unixSocketPath: controlSock)
                     let token = UUID().uuidString
@@ -239,29 +262,12 @@ public actor CodexAppServerBackend: AgentBackend {
                     await server.registerCommandReport(token: token) { [weak self] call in
                         Task { await self?.handleCommandReport(call) }
                     }
-                    // `check_conflict` MCP tool: the proactive conflict probe Claude has, so Codex can
-                    // avoid colliding with another active session before it starts editing.
-                    let sid = run.sessionID
-                    await server.registerConflict(token: token) { call in
-                        let outcome = await conflictCoordinator.arbitrate(
-                            sessionID: sid, task: call.task, files: call.files)
-                        return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
+                    await platformToolRuntime.configurePlatformToolRuntime(for: run) {
+                        [weak self] kind, nativeType in
+                        Task { await self?.emit(kind, nativeType: nativeType) }
                     }
-                    // Mesh messaging: `nucleic_send_message` / `nucleic_subscribe_topic` /
-                    // `nucleic_wait_for_message` over the "messages" cast channel — the same
-                    // host-mediated bridge Claude exposes, reached over the same `/mcp` endpoint.
-                    // Present only when the user enabled agent messaging in Settings
-                    // (`run.meshMessaging` non-nil); the host stamps sender provenance, so tool
-                    // args can't forge an identity. Cleaned up by `teardownTurn`'s `unregister`.
-                    if let mesh = run.meshMessaging {
-                        await server.registerMeshMessaging(
-                            token: token,
-                            send: { request in await mesh.send(request) },
-                            subscribe: { topic in await mesh.subscribe(topic) },
-                            waitForMessage: { topic, timeout in
-                                await mesh.waitForMessage(topic, timeout)
-                            })
-                    }
+                    await platformToolRuntime.registerNucleicTools(
+                        on: server, token: token, run: run)
                     env.merge(
                         CommandInterceptor.hookEnv(
                             host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
@@ -616,6 +622,13 @@ public actor CodexAppServerBackend: AgentBackend {
         if let cached = await approvals.cachedDecision(toolName: fields.toolName, input: fields.input)
         {
             try? await rpc.reply(to: request.id, result: reply(for: cached.decision))
+            return
+        }
+
+        if NucleicApprovalPolicy.shouldAutoApprove(
+            autoApprove: autoApprove, risk: fields.risk)
+        {
+            try? await rpc.reply(to: request.id, result: reply(for: .allow()))
             return
         }
 

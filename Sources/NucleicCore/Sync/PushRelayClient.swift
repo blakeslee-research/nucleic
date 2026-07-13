@@ -25,7 +25,7 @@ private let pushLog = Logger(subsystem: "com.nucleic", category: "push")
 /// **No shared secret ships with the app.** The host self-enrolls with the relay on first
 /// use (`POST /v1/host/enroll`) and receives its own scoped credential — it can register
 /// and wake only its own devices (the relay stores just the credential's hash). The
-/// credential lives in this Mac's login Keychain. User-facing configuration is therefore a
+/// credential lives in Nucleic’s secret store. User-facing configuration is therefore a
 /// single toggle; the URL/environment knobs exist only for development.
 public struct PushRelayConfig: Sendable {
     public let baseURL: URL
@@ -64,7 +64,7 @@ public struct PushRelayConfig: Sendable {
 }
 
 /// The host's scoped relay credential (`hostId` + secret), minted by `/v1/host/enroll` and
-/// presented as `Bearer <hostId>.<secret>`. Persisted in the login Keychain.
+/// presented as `Bearer <hostId>.<secret>`. Persisted in Nucleic’s secret store.
 struct RelayHostCredential: Sendable {
     let hostID: String
     let secret: String

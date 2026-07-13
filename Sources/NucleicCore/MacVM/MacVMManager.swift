@@ -364,6 +364,14 @@ public actor MacVMManager {
         await engine.isRunning(name)
     }
 
+    /// Whether an agent operation currently holds the named VM. `ensureRunning` reference-counts the
+    /// full lifetime of every VM tool call, so this includes headless commands, computer-use actions,
+    /// and lifecycle work without coupling the monitor to an owning chat's potentially stale snapshot.
+    /// No lifecycle effect.
+    public func isInUse(name: String) -> Bool {
+        (active[name] ?? 0) > 0
+    }
+
     /// Whether the named VM is doing headless `mac_vm_exec` work right now (a command over SSH) with no
     /// computer-use action in flight — i.e. the guest is busy but its screen isn't changing. The live
     /// monitor uses this to lay a translucent "Working in the background…" overlay over the frozen-looking

@@ -99,6 +99,25 @@ struct SessionControllerTests {
         #expect(snap.pendingApprovals.isEmpty)
     }
 
+    @Test func legacyHostRunReceivesNoNucleicPlatformSurface() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, project: uncontrolledProject())
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "hi"))
+        await controller.join()
+
+        let run = backend.lastRun
+        #expect(run?.allowHostExec == false)
+        #expect(run?.allowMacVMExec == false)
+        #expect(run?.allowMacVMComputer == false)
+        #expect(run?.allowLinuxVMExec == false)
+        #expect(run?.allowLinuxVMComputer == false)
+        #expect(run?.allowAgentContainers == false)
+        #expect(run?.appendSystemPrompt == nil)
+    }
+
     @Test func orchestraConsentIsGatedOnNucleicControl() async throws {
         // Run one Orchestra turn against `project` and report the effort, appended prompt, and
         // whether the controller flagged the run Orchestra-active (which pre-allows the

@@ -2,11 +2,34 @@ import Testing
 
 @testable import NucleicCore
 
-/// Codex's approval trigger and reviewer are independent app-server settings. Auto mode
-/// selects the native risk-review subagent; interactive mode keeps requests routed to Nucleic.
+/// Provider approval callbacks remain client-reviewed; Nucleic owns policy and presentation.
 @Suite struct CodexAppServerBackendTests {
-    @Test func autoModeSelectsNativeApprovalReviewer() {
-        #expect(CodexAppServerBackend.approvalsReviewer(autoApprove: true) == "auto_review")
+    @Test func autoModeStillRoutesReviewToNucleic() {
+        #expect(CodexAppServerBackend.approvalsReviewer(autoApprove: true) == "user")
+    }
+
+    @Test func resumePreservesPlatformToolCapabilities() {
+        let resume = ResumeSpec(
+            sessionID: SessionID(rawValue: "resume-tools"), backendSessionID: "thread-1",
+            worktree: "/repo", allowHostExec: true, allowMacVMExec: true,
+            allowMacVMComputer: true, allowLinuxVMExec: true,
+            allowLinuxVMComputer: true, allowAgentContainers: true)
+        let run = CodexAppServerBackend.runSpec(resuming: resume)
+        #expect(run.allowHostExec)
+        #expect(run.allowMacVMExec)
+        #expect(run.allowMacVMComputer)
+        #expect(run.allowLinuxVMExec)
+        #expect(run.allowLinuxVMComputer)
+        #expect(run.allowAgentContainers)
+    }
+
+    @Test func commonAutoPolicyNeverApprovesDestructiveUnknownOrQuestions() {
+        #expect(NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .write))
+        #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .destructive))
+        #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .unknown))
+        #expect(!NucleicApprovalPolicy.shouldAutoApprove(
+            autoApprove: true, risk: .write, requiresUserInput: true))
+        #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: false, risk: .write))
     }
 
     @Test func interactiveModeSelectsUserReviewer() {

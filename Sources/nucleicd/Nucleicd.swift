@@ -292,6 +292,7 @@ struct Nucleicd {
             case .codex:
                 return CodexAppServerBackend(
                     containerManager: containerManager,
+                    macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
                     approvalServerRegistry: approvalServerRegistry)
             case .codexExec:
@@ -312,6 +313,7 @@ struct Nucleicd {
                     configuration: .init(agent: agent),
                     conflictCoordinator: conflictCoordinator,
                     containerManager: containerManager,
+                    macVMManager: macVMManager,
                     approvalServerRegistry: approvalServerRegistry)
             }
         }

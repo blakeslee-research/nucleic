@@ -355,6 +355,31 @@ import Testing
             == #"{"model":"claude-sonnet-5","ok":true,"status":"running","title":"scan","worker_id":"child-1"}"#)
     }
 
+    @Test func providerNeutralRuntimeAdvertisesCompletePlatformToolSurface() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let runtime = ClaudeCodeBackend(
+            containerManager: ContainerManager(), macVMManager: MacVMManager())
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "codex-platform-tools"), worktree: "/repo",
+            prompt: AgentInput(parts: []), allowHostExec: true, allowMacVMExec: true,
+            allowMacVMComputer: true, allowLinuxVMExec: true, allowLinuxVMComputer: true,
+            allowAgentContainers: true)
+        await runtime.registerPlatformTools(on: server, token: "control-token", run: run)
+
+        let listed = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
+            port: port, token: "control-token")
+        let names = Set((listed.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue })
+        #expect(names.isSuperset(of: [
+            "host_exec", "mac_vm_exec", "mac_vm_computer", "mac_vm_control",
+            "linux_vm_exec", "linux_vm_computer", "linux_vm_control", "linux_container",
+        ]))
+    }
+
     @Test func advertisesAndServesHostExecOnlyWhenRegistered() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()

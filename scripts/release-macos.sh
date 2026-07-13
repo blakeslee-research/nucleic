@@ -20,6 +20,8 @@
 #
 # Env:
 #   NUCLEIC_SIGN_ID         signing identity (default: auto-detect Developer ID Application)
+#   NUCLEIC_PROVISIONING_PROFILE  Developer ID profile authorizing the desktop App ID and shared
+#                           Keychain group (default: signing/nucleic.provisionprofile)
 #   NUCLEIC_BUMP            semver bump: minor (default; build on canary/dev) | major | patch | build (build = build number only)
 #   NUCLEIC_VERSION_COMMIT  commit the ./VERSION bump on success (default 1; 0 leaves it unstaged)
 #   NUCLEIC_VERSION         pin the marketing version (overrides ./VERSION; forwarded to package-app.sh)

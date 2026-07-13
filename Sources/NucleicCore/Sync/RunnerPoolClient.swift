@@ -11,7 +11,7 @@ import FoundationNetworking
 /// Settings → pool: the client side of the runner control plane (docs/CARBON_RUNNER.md §7–8,
 /// §0.2 item 4). Mirrors `RelayAccess` exactly: an X25519 proof-of-possession enrollment binds
 /// this Mac to *its* pool (`poolId = sha256(static public key)` — the same string as its
-/// `hostID`/relay roomId), the minted `poolId.poolSecret` credential lives in the login Keychain,
+/// `hostID`/relay roomId), the minted `poolId.poolSecret` credential lives in Nucleic’s secret store,
 /// and the pool-credential routes drive provisioning, the Settings knobs, and the status list.
 ///
 /// A 401 on any authed call means the credential lapsed server-side (KV TTL after a long dark

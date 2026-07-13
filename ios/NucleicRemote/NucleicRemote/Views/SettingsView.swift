@@ -71,6 +71,13 @@ struct SettingsView: View {
                 let pairedHosts = IdentityStore.pairedHosts()
                 if !pairedHosts.isEmpty {
                     Section("Mesh") {
+                        // A read-only diagnostics view of the mesh as this phone sees it — the
+                        // iOS analogue of the Mac's Carbon Mesh Viewer.
+                        NavigationLink {
+                            MeshInfoView()
+                        } label: {
+                            Label("Mesh info", systemImage: "point.3.connected.trianglepath.dotted")
+                        }
                         ForEach(pairedHosts, id: \.fingerprint) { host in
                             HStack(spacing: 10) {
                                 Image(systemName: "desktopcomputer").foregroundStyle(.secondary)

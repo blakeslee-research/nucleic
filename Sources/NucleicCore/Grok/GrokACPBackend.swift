@@ -77,11 +77,12 @@ public actor ACPBackend: AgentBackend {
     /// agent execs inside it (stdio over vsock) instead of on the host — the same per-family control
     /// container isolation Claude gets. `nil` → always host.
     private let containerManager: ContainerManager?
+    /// Provider-neutral Nucleic MCP handlers shared across every agent backend.
+    private let nucleicToolRuntime: ClaudeCodeBackend
     /// Name of the container the current run execs in (for the teardown `finished` callback).
     private var activeContainerName: String?
-    /// Vends the shared, token-multiplexed approval server for a control container — Grok uses it
-    /// only for the git/gh/command interceptor report routes (its approvals are native ACP, not
-    /// MCP). `nil` → no interceptor reporting (host runs, or tests).
+    /// Vends the shared, token-multiplexed Nucleic MCP server for a control container. Native ACP
+    /// approvals still use session/request_permission; Nucleic-owned tools use this MCP server.
     private let approvalServerRegistry: ApprovalServerRegistry?
     /// The interceptor server + token for the current containerized run (for teardown unregister).
     private var interceptorServer: MCPApprovalServer?
@@ -114,6 +115,7 @@ public actor ACPBackend: AgentBackend {
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
         conflictCoordinator: ConflictCoordinator? = nil,
         containerManager: ContainerManager? = nil,
+        macVMManager: MacVMManager? = nil,
         approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
@@ -122,6 +124,11 @@ public actor ACPBackend: AgentBackend {
         self.conflictCoordinator = conflictCoordinator
         self.approvalServerRegistry = approvalServerRegistry
         self.containerManager = containerManager
+        self.nucleicToolRuntime = ClaudeCodeBackend(
+            processHost: processHost, approvals: approvals,
+            containerManager: containerManager, macVMManager: macVMManager,
+            conflictCoordinator: conflictCoordinator,
+            approvalServerRegistry: approvalServerRegistry)
     }
 
     // MARK: - AgentBackend
@@ -131,15 +138,34 @@ public actor ACPBackend: AgentBackend {
     }
 
     public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
-        let run = RunSpec(
+        let run = Self.runSpec(resuming: resume)
+        return makeStream(run: run, resumeSessionID: resume.backendSessionID)
+    }
+
+    /// Rebuild every Nucleic capability because each ACP turn starts a fresh provider process.
+    nonisolated static func runSpec(resuming resume: ResumeSpec) -> RunSpec {
+        RunSpec(
             sessionID: resume.sessionID,
             worktree: resume.worktree,
             prompt: resume.prompt ?? AgentInput(parts: []),
             model: resume.model,
             effort: resume.effort,
             autoApprove: resume.autoApprove,
+            container: resume.container,
+            allowHostExec: resume.allowHostExec,
+            allowMacVMExec: resume.allowMacVMExec,
+            allowMacVMComputer: resume.allowMacVMComputer,
+            allowLinuxVMExec: resume.allowLinuxVMExec,
+            allowLinuxVMComputer: resume.allowLinuxVMComputer,
+            allowAgentContainers: resume.allowAgentContainers,
+            orchestraActive: resume.orchestraActive,
+            orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
+            blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
+            meshMessaging: resume.meshMessaging,
             appendSystemPrompt: resume.appendSystemPrompt)
-        return makeStream(run: run, resumeSessionID: resume.backendSessionID)
     }
 
     public func send(_ input: AgentInput) async throws {
@@ -235,9 +261,7 @@ public actor ACPBackend: AgentBackend {
                 // bridge), which forwards them to the conflict coordinator (locks + autoship) — the
                 // same observation Claude gets. Grok's approvals stay native ACP, so only the report
                 // routes are registered, not the MCP approve tool.
-                if cspec.installGitInterceptor, let conflictCoordinator,
-                    let registry = approvalServerRegistry
-                {
+                if let registry = approvalServerRegistry {
                     let server = await registry.server(for: cspec.name)
                     try await server.start(unixSocketPath: controlSock)
                     let token = UUID().uuidString
@@ -252,31 +276,12 @@ public actor ACPBackend: AgentBackend {
                     await server.registerCommandReport(token: token) { [weak self] call in
                         Task { await self?.handleCommandReport(call) }
                     }
-                    // `check_conflict` MCP tool: the proactive conflict probe Claude has, reached over
-                    // the same `/mcp` endpoint (wired into the ACP session's `mcpServers` in
-                    // `openSession`), so Grok can avoid colliding with another active session.
-                    let sid = run.sessionID
-                    await server.registerConflict(token: token) { call in
-                        let outcome = await conflictCoordinator.arbitrate(
-                            sessionID: sid, task: call.task, files: call.files)
-                        return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
+                    await nucleicToolRuntime.configurePlatformToolRuntime(for: run) {
+                        [weak self] kind, nativeType in
+                        Task { await self?.emit(kind, nativeType: nativeType) }
                     }
-                    // Mesh messaging: `nucleic_send_message` / `nucleic_subscribe_topic` /
-                    // `nucleic_wait_for_message` over the "messages" cast channel — the same
-                    // host-mediated bridge Claude exposes, reached over the same `/mcp` endpoint
-                    // (wired into the ACP session's `mcpServers` in `openSession`). Present only
-                    // when the user enabled agent messaging in Settings (`run.meshMessaging`
-                    // non-nil); the host stamps sender provenance, so tool args can't forge an
-                    // identity. Cleaned up by `teardownTurn`'s `unregister`.
-                    if let mesh = run.meshMessaging {
-                        await server.registerMeshMessaging(
-                            token: token,
-                            send: { request in await mesh.send(request) },
-                            subscribe: { topic in await mesh.subscribe(topic) },
-                            waitForMessage: { topic, timeout in
-                                await mesh.waitForMessage(topic, timeout)
-                            })
-                    }
+                    await nucleicToolRuntime.registerNucleicTools(
+                        on: server, token: token, run: run)
                     env.merge(
                         CommandInterceptor.hookEnv(
                             host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
@@ -366,7 +371,8 @@ public actor ACPBackend: AgentBackend {
                 "session/prompt",
                 params: .object([
                     "sessionId": .string(sessionID),
-                    "prompt": Self.promptContent(for: run.prompt),
+                    "prompt": Self.promptContent(
+                        for: run.prompt, systemPrompt: run.appendSystemPrompt),
                 ]))
             await rpc.endNotifications()
             await drainTask.value
@@ -453,10 +459,8 @@ public actor ACPBackend: AgentBackend {
         return result["sessionId"]?.stringValue ?? resumeSessionID ?? ""
     }
 
-    /// The ACP `mcpServers` array advertising Nucleic's own MCP server to grok — an HTTP transport
-    /// entry pointing at `/mcp` over the in-guest control bridge, authenticated by this run's bearer
-    /// token. Empty when there's no control server (host runs), so grok stays hermetic there. Shape
-    /// follows the ACP HTTP `McpServer` (`type:"http"`, `headers:[{name,value}]`).
+    /// Advertise Nucleic MCP only inside a Control container. The in-guest HTTP endpoint is the
+    /// control bridge, which relays over the session's vsock/Unix-socket control plane.
     private func nucleicMCPServers() -> JSONValue {
         guard let token = interceptorToken else { return .array([]) }
         let url = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
@@ -676,7 +680,7 @@ public actor ACPBackend: AgentBackend {
         // Nucleic-managed auto-approve: approve everything except destructive actions — and except
         // un-classifiable ones (`.unknown`), which surface so an unrecognized/under-specified tool
         // call is never silently auto-approved. The edit conflict pre-check above already ran.
-        if autoApprove, risk != .destructive, risk != .unknown {
+        if NucleicApprovalPolicy.shouldAutoApprove(autoApprove: autoApprove, risk: risk) {
             await reply(.allow())
             return
         }
@@ -725,8 +729,14 @@ public actor ACPBackend: AgentBackend {
     }
 
     /// ACP `ContentBlock[]` for a turn. Context parts render as labeled text blocks.
-    static func promptContent(for input: AgentInput) -> JSONValue {
+    static func promptContent(for input: AgentInput, systemPrompt: String? = nil) -> JSONValue {
         var blocks: [JSONValue] = []
+        if let systemPrompt, !systemPrompt.isEmpty {
+            blocks.append(.object([
+                "type": .string("text"),
+                "text": .string("[Nucleic environment instructions]\n" + systemPrompt),
+            ]))
+        }
         for part in input.parts {
             switch part {
             case .text(let text):

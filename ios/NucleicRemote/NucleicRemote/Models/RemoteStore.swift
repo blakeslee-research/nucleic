@@ -90,6 +90,27 @@ final class RemoteStore: ObservableObject {
             .compactMapValues { RunnerPresence.decode($0) }
     }
 
+    // MARK: Mesh info (read-only projections for the Mesh Info screen)
+
+    /// Live connectivity for a directly-paired Mac, keyed by its `PairedHost.fingerprint` — the
+    /// same id `connections` is keyed by. `nil` when no connection object exists for it yet.
+    func connectivity(forPairedHost fingerprint: String) -> Connectivity? {
+        connections[fingerprint]?.connectivity
+    }
+
+    /// The mesh's runner-presence cards (Macs / cloud runners advertising capacity), sorted by
+    /// host name — the phone's window into the Carbon dispatch candidate pool. Keyed by the full
+    /// `deviceID` (distinct from `PairedHost.fingerprint`), so it's presented as its own section
+    /// rather than cross-matched against the directly-paired Macs.
+    var meshRunnerCards: [(hostID: String, presence: RunnerPresence)] {
+        runnerPresenceByHost
+            .map { (hostID: $0.key, presence: $0.value) }
+            .sorted {
+                $0.presence.hostName.localizedCaseInsensitiveCompare($1.presence.hostName)
+                    == .orderedAscending
+            }
+    }
+
     /// Whether the composer should offer "Auto (Mesh)" for the project the phone has selected:
     /// some connected host advertising `canAcknowledgeDispatch` (other than the project's own
     /// owner) holds a matching repo. The descriptor comes from the owning host's presence card.

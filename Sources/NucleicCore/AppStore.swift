@@ -1168,6 +1168,9 @@ public final class AppStore: ConflictArbiter {
     /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
     /// every mesh change, so the peers list can show presence for a Mac we can't dial back.
     public private(set) var inboundConnectedDeviceIDs: Set<String> = []
+    /// Single-flight guard for `reconcileSupersededMacIdentities` — it tombstones + reconciles,
+    /// which re-enters the mesh-refresh path; the guard keeps two overlapping calls from racing.
+    private var reconcilingSupersededIdentities = false
     /// The destination-side session-transfer importer (mesh P5), built lazily on first inbound
     /// transfer verb. Stages incoming sessions non-runnable and activates them on commit.
     private var _transferImporter: SessionTransferImporter?
@@ -2224,6 +2227,13 @@ public final class AppStore: ConflictArbiter {
     public func macVMWorkingInBackground(name: String) async -> Bool {
         guard let macVMManager else { return false }
         return await macVMManager.isWorkingInBackground(name: name)
+    }
+
+    /// Whether an agent operation currently owns the named per-session VM. The live monitor uses the
+    /// inverse to distinguish a powered-on guest that is simply waiting from one an agent is using.
+    public func macVMIsInUse(name: String) async -> Bool {
+        guard let macVMManager else { return false }
+        return await macVMManager.isInUse(name: name)
     }
 
     /// A rolling tail of the named per-session VM's recent `mac_vm_exec` output — stdout, stderr, and the
@@ -7655,10 +7665,10 @@ public final class AppStore: ConflictArbiter {
             // the room WebSocket, each individually bounded) overlap the tailnet/LAN bring-up
             // below instead of serializing after them — an unreachable relay must cost the
             // start at most its own deadline, never hold LAN/tailnet hostage.
-            var relayStart: Task<(RelayAccess, RelayListener), any Error>?
+            var relayStart: Task<(RelayAccess, RelayListener, String?), Never>?
             if enabled.contains(.relay) {
                 relayStart = Task { [identity] in
-                    try await self.startRelayListener(identity: identity)
+                    await self.startRelayListener(identity: identity)
                 }
             }
 
@@ -7689,15 +7699,14 @@ public final class AppStore: ConflictArbiter {
             }
             #endif
             if let relayStart {
-                do {
-                    let (access, relayListener) = try await relayStart.value
-                    relayAccess = access
-                    syncRelayListener = relayListener
-                    children.append((.relay, relayListener))
-                } catch {
-                    relayAccess = nil
-                    health[.relay] = "Relay: \(error.localizedDescription)"
-                }
+                // The listener joins the composite even when its first connect failed — it
+                // keeps redialing from start() (launch-time churn is transient) and reports
+                // through relayStatusChanged; only the status row records the miss.
+                let (access, relayListener, initialFailure) = await relayStart.value
+                relayAccess = access
+                syncRelayListener = relayListener
+                children.append((.relay, relayListener))
+                if let initialFailure { health[.relay] = initialFailure }
             }
             guard !children.isEmpty else {
                 syncTransportHealth = health
@@ -7757,7 +7766,18 @@ public final class AppStore: ConflictArbiter {
                 for (transport, message) in failed {
                     health[transport] = "\(transport.label): \(message)"
                 }
-                syncActiveTransports = Set(transports).subtracting(failed.keys)
+                var inactive = Set(failed.keys)
+                // The relay's first connect may have lost its launch race (it keeps
+                // redialing) — or won it between the miss and this commit, in which case
+                // the recovery callback was already superseded by this snapshot.
+                if let relayListener = syncRelayListener, health[.relay] != nil {
+                    if relayListener.isConnected {
+                        health[.relay] = nil
+                    } else {
+                        inactive.insert(.relay)
+                    }
+                }
+                syncActiveTransports = Set(transports).subtracting(inactive)
                 syncTransportHealth = health
                 syncRunning = true
                 meshDiag(.peer, "mesh service started",
@@ -7774,10 +7794,13 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Enroll with the Nucleic Private Relay (X25519 proof-of-possession, mesh P2) and open
-    /// this Mac's room socket. Throwing here — relay unreachable, enrollment rejected —
-    /// degrades the method to a Settings status row; the returned listener redials on later
-    /// drops by itself.
-    private func startRelayListener(identity: DeviceIdentity) async throws -> (RelayAccess, RelayListener) {
+    /// this Mac's room socket. The first connect is awaited so the healthy case commits
+    /// green immediately — but a miss (relay unreachable, launch-time network churn: the
+    /// dial deliberately races LAN/tailnet bring-up) comes back as the status-row string
+    /// instead of a throw, and the listener still joins the composite and keeps redialing
+    /// from `start()`. One launch-time blip used to brand the relay "Not reachable" until
+    /// the next restart, with the very next dial attempt never coming.
+    private func startRelayListener(identity: DeviceIdentity) async -> (RelayAccess, RelayListener, String?) {
         let access = RelayAccess(identity: identity)
         let hostDeviceID = identity.hostID
         let listener = RelayListener(dial: {
@@ -7787,8 +7810,34 @@ public final class AppStore: ConflictArbiter {
             return try await RelayWebSocket.connect(
                 url: RelayAPI.webSocketURL(base: base, connectionToken: token))
         })
-        try await listener.connect()
-        return (access, listener)
+        listener.statusChanged = { [weak self, weak listener] failure in
+            Task { @MainActor [weak self] in
+                // Identity-checked so a stopped listener's in-flight dial can't stomp the
+                // row of its replacement from a later start pass.
+                guard let self, let listener, self.syncRelayListener === listener else { return }
+                self.relayStatusChanged(failure)
+            }
+        }
+        do {
+            try await listener.connect()
+            return (access, listener, nil)
+        } catch {
+            return (access, listener, "Relay: \(error.localizedDescription) Retrying…")
+        }
+    }
+
+    /// Live relay room-socket health from `RelayListener`'s redial loop: each failed dial
+    /// refreshes the Settings status row, and a (re)connect clears it and restores the
+    /// method to the active set.
+    private func relayStatusChanged(_ failure: String?) {
+        if let failure {
+            syncTransportHealth[.relay] = "Relay: \(failure) Retrying…"
+            syncActiveTransports.remove(.relay)
+        } else {
+            syncTransportHealth[.relay] = nil
+            syncActiveTransports.insert(.relay)
+            meshDiag(.peer, "relay room socket connected")
+        }
     }
 
     /// Mint a device's relay membership (the `SyncHost` post-hello push and the pairing QR).
@@ -8453,8 +8502,35 @@ public final class AppStore: ConflictArbiter {
     }
 
     private func refreshPairedDevices() async {
+        let previousInbound = inboundConnectedDeviceIDs
         pairedDevices = (await syncHost?.pairedDevices() ?? []).sorted { $0.pairedAt < $1.pairedAt }
         inboundConnectedDeviceIDs = await syncHost?.connectedDeviceIDs() ?? []
+        recordInboundDeviceChanges(from: previousInbound, to: inboundConnectedDeviceIDs)
+    }
+
+    /// Diagnostics: an inbound device (an iPhone/iPad) connected or dropped — the mesh events the
+    /// peer path misses. `recordMeshPeerChanges` only sees the *outbound* Mac dialer, but a phone
+    /// never dials-out and never casts a `runner.presence` card: it only ever connects **inbound**
+    /// (it dials us — SYNC_PROTOCOL §3.2). So without this its comings and goings never reach the
+    /// Carbon Mesh Viewer log at all. Scoped to non-session-owning kinds (phones): a Mac peer's
+    /// connect/disconnect is already logged from the dialer's presence stream, and double-logging an
+    /// inbound+outbound Mac would just be noise. Runs on the main actor alongside `meshDiag`.
+    private func recordInboundDeviceChanges(from old: Set<String>, to new: Set<String>) {
+        guard old != new else { return }
+        let byID = Dictionary(
+            pairedDevices.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
+        func isPhone(_ id: String) -> Bool { byID[id]?.kind.canOwnSessions == false }
+        func label(_ id: String) -> String {
+            let device = byID[id]
+            let name = device?.label.isEmpty == false ? device!.label : String(id.prefix(8))
+            return "\(name) (\(device?.kind.displayName ?? "device"))"
+        }
+        for id in new.subtracting(old) where isPhone(id) {
+            meshDiag(.peer, "device connected: \(label(id))")
+        }
+        for id in old.subtracting(new) where isPhone(id) {
+            meshDiag(.peer, level: .warning, "device disconnected: \(label(id))")
+        }
     }
 
     /// Settings ▸ Carbon ▸ "Reset Carbon…": wipe every trace of this Mac's local mesh config —
@@ -8728,6 +8804,7 @@ extension AppStore: SyncHostBridge {
     public func meshPeersChanged() async {
         guard syncHost != nil else { return }
         await refreshPairedDevices()
+        await reconcileSupersededMacIdentities()
         await peerClient?.reconcile()
         // Mesh "join": membership/addresses changed → gossip the current roster to every connected
         // member so they converge without waiting for a reconnect. Deduped so an unchanged roster
@@ -8738,6 +8815,63 @@ extension AppStore: SyncHostBridge {
         Task { [weak self] in await self?.recoverInterruptedTransfers() }
         // …and to place any chats parked in the durable mesh-dispatch queue on a freed runner.
         Task { [weak self] in await self?.retryQueuedMeshDispatches() }
+    }
+
+    /// Collapse a Mac's **superseded mesh identities** (the "same Mac showing N times" bug). A Mac
+    /// that re-pairs or runs "Reset Carbon…" mints a *fresh* Noise key, so its `deviceID`
+    /// (`sha256(staticKey)`) changes — but its old identity never goes away on its own: the stale
+    /// paired record keeps getting dialed (a perpetually-offline peer row) and its last
+    /// `runner.presence` card is re-seeded from the durable cast store on every launch (a
+    /// presence-only host row). Each dead identity of one physical Mac renders as its own Hosts row.
+    ///
+    /// When a Mac is **live** under one identity, any *other* paired Mac record that shares its host
+    /// name, is offline, and was last seen no later than the live one is that same Mac's prior
+    /// identity — tombstone it (mesh "join" group revoke, so gossip can't resurrect it), drop its
+    /// mirrored transcripts/casts, and clear its in-memory presence card. Conservative by
+    /// construction: only a *connected* identity supersedes, and only an *offline*, same-named,
+    /// not-more-recently-seen sibling is removed — so two genuinely distinct Macs that happen to
+    /// share a name, both online, are never merged.
+    private func reconcileSupersededMacIdentities() async {
+        guard syncHost != nil, !reconcilingSupersededIdentities else { return }
+        let connected = inboundConnectedDeviceIDs
+            .union(meshPeers.filter(\.connected).map(\.deviceID))
+        guard !connected.isEmpty else { return }
+
+        func normalizedName(_ label: String) -> String {
+            label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        let macs = pairedDevices.filter { $0.kind.canOwnSessions }
+        var superseded: Set<String> = []
+        for live in macs where connected.contains(live.deviceID) {
+            let liveName = normalizedName(live.label)
+            let liveSeen = live.lastSeenAt ?? .distantPast
+            guard !liveName.isEmpty else { continue }
+            for other in macs
+            where other.deviceID != live.deviceID
+                && !connected.contains(other.deviceID)
+                && (other.lastSeenAt ?? .distantPast) <= liveSeen
+                && normalizedName(other.label) == liveName {
+                superseded.insert(other.deviceID)
+            }
+        }
+        guard !superseded.isEmpty else { return }
+
+        reconcilingSupersededIdentities = true
+        defer { reconcilingSupersededIdentities = false }
+        for deviceID in superseded {
+            meshDiag(.peer, level: .warning,
+                "superseding a stale identity of \(meshHostLabel(deviceID))",
+                detail: "re-paired under a new key — dropping the leftover \(deviceID.prefix(8))")
+            runnerPresenceByHost.removeValue(forKey: deviceID)
+            await syncHost?.tombstone(deviceID: deviceID)
+            await mirrorStore.removeSource(deviceID)
+            try? await castStore?.removeCasts(origin: deviceID)
+        }
+        // Reconcile our own view + gossip the tombstones onward — but NOT via `meshPeersChanged`,
+        // which would re-enter this method (the single-flight guard also covers that).
+        await refreshPairedDevices()
+        await peerClient?.reconcile()
+        await gossipRosterIfChanged()
     }
 
     // MARK: Mesh "join" — roster gossip

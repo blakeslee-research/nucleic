@@ -14,7 +14,7 @@ import Security
 // personal `~/.ssh` keys; and, when "Make available in sandbox" is on (always for Nucleic Control,
 // whose shared container has no other way out), a sandboxed session's git/gh. The *mode* and the
 // flags live in `UserDefaults`; the actual secrets (token, private key, passphrase) live in the
-// login Keychain, never in defaults and never on a command line.
+// Nucleic-owned secret store, never in defaults and never on a command line.
 //
 // Sandbox provisioning is host-side and mirrors `SessionController.exportLoginCredentials`: the
 // secret files are written into the session's bind-mounted claude-home (0600), and the
@@ -32,7 +32,7 @@ public enum GitHubAuthMode: String, Sendable, Codable, CaseIterable, Identifiabl
     /// A user-supplied SSH private key, injected at a known path with `GIT_SSH_COMMAND` pointed at
     /// it. May be passphrase-protected (the passphrase is unlocked non-interactively via askpass).
     case ssh
-    /// An SSH key Nucleic generates and owns: the private half lives only in the login Keychain and
+    /// An SSH key Nucleic generates and owns: the private half lives only in Nucleic’s secret store and
     /// is never shown to the user (only the public key can be exported). Provisioned exactly like
     /// `.ssh` — same `GIT_SSH_COMMAND` / signing — but with no passphrase, since Nucleic mints it.
     case managed
@@ -174,7 +174,7 @@ public enum GitHubCredentialStore {
 }
 
 /// A Nucleic-owned SSH key (`.managed` mode): Nucleic mints an ed25519 keypair with `ssh-keygen`,
-/// keeps the *private* half in the login Keychain (never shown, only ever provisioned into the
+/// keeps the *private* half in Nucleic’s secret store (never shown, only ever provisioned into the
 /// sandbox), and keeps the *public* half in `UserDefaults` for the UI to display/export. The user
 /// adds the public key to GitHub as an authentication (and, when signing is on, signing) key.
 public enum ManagedSSHKey {
