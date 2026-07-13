@@ -134,7 +134,7 @@ import NucleicProtocol
 
         // Drive the transfer through the real PeerClient channel.
         let channel = try #require(await peerClient.openTransferChannel(to: destDeviceID))
-        let package = try SessionTransferPackage.prepare(
+        let package = try SessionCarbonCopy.prepare(
             transferID: "xfer-1", session: session, project: project,
             projectDescriptor: ProjectDescriptor(
                 projectID: project.id, name: project.name, rootCommitSHA: nil,

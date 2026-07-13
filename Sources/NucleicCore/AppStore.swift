@@ -922,8 +922,8 @@ public final class AppStore: ConflictArbiter {
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac"
 
-    /// This host's mesh kind (docs/CARBON_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
-    /// when running headless as an Carbon runner (`nucleicd` sets this before starting the
+    /// This host's mesh kind (docs/COVALENCE_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
+    /// when running headless as an Covalence runner (`nucleicd` sets this before starting the
     /// sync server). Advertised in `Welcome.hostKind` (direct pairings) and the outbound
     /// `Hello.deviceKind` the peer dialer sends, so peers pin this device with the right kind.
     public var meshSelfKind: PeerKind = .mac
@@ -934,7 +934,7 @@ public final class AppStore: ConflictArbiter {
     /// The child listeners behind `syncListener` (a composite on tailnet), kept for the
     /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
     /// (The LAN listener is Network.framework — absent on a Linux runner, which listens
-    /// relay/tailnet-first; docs/CARBON_RUNNER.md §9.)
+    /// relay/tailnet-first; docs/COVALENCE_RUNNER.md §9.)
     #if canImport(Network)
     private var syncLANListener: LANListener?
     #endif
@@ -1017,12 +1017,12 @@ public final class AppStore: ConflictArbiter {
     public internal(set) var queuedMeshDispatchCount = 0
     /// Single-flight guard for `retryQueuedMeshDispatches`.
     var reconcilingDispatches = false
-    /// Carbon rebalancing (mesh work queue) — per-session cooldown stamps (a session that just
-    /// moved, or just declined to, isn't re-evaluated for `carbonRebalanceCooldown` seconds),
+    /// Covalence rebalancing (mesh work queue) — per-session cooldown stamps (a session that just
+    /// moved, or just declined to, isn't re-evaluated for `covalenceRebalanceCooldown` seconds),
     /// the in-flight guard, and the debounced sweep task armed by turn ends + presence changes.
-    var carbonRebalanceLastAttempt: [SessionID: Date] = [:]
-    var carbonRebalancingSessions: Set<SessionID> = []
-    var carbonRebalanceSweepTask: Task<Void, Never>?
+    var covalenceRebalanceLastAttempt: [SessionID: Date] = [:]
+    var covalenceRebalancingSessions: Set<SessionID> = []
+    var covalenceRebalanceSweepTask: Task<Void, Never>?
     /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
     /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
     /// fingerprint is stable across launches and matches the one peers see for this host, so
@@ -1070,9 +1070,9 @@ public final class AppStore: ConflictArbiter {
     private var lastGossipedRoster: MeshRosterPush?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
     public private(set) var meshPeers: [PeerClient.PeerPresence] = []
-    /// The Carbon mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
+    /// The Covalence mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
     /// of structural mesh events (peer churn, presence folds, dispatch/rebalance decisions,
-    /// transfer phases) the Carbon Mesh Viewer window renders live. Fed by `meshDiag` at the
+    /// transfer phases) the Covalence Mesh Viewer window renders live. Fed by `meshDiag` at the
     /// mesh choke points; every record also lands on the "mesh" unified-logging category.
     public let meshDiagnostics = MeshDiagnosticsLog()
 
@@ -2867,14 +2867,14 @@ public final class AppStore: ConflictArbiter {
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
         attachments: [PendingAttachment] = [], reveal: Bool = true,
-        carbonOriginDeviceID: String? = nil
+        covalenceOriginDeviceID: String? = nil
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let id = try await createSession(
                 in: project, title: RandomName.generate(), prompt: text, base: base,
                 model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip,
-                attachments: attachments, carbonOriginDeviceID: carbonOriginDeviceID)
+                attachments: attachments, covalenceOriginDeviceID: covalenceOriginDeviceID)
             if reveal { openSessionID = id }
             return id
         } catch {
@@ -5220,7 +5220,7 @@ public final class AppStore: ConflictArbiter {
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
         autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
-        spawnedBy: SessionID? = nil, startRun: Bool = true, carbonOriginDeviceID: String? = nil
+        spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil
     ) async throws -> SessionID {
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
@@ -5317,7 +5317,7 @@ public final class AppStore: ConflictArbiter {
             model: resolvedModel, effort: effort ?? defaultEffort,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
-            carbonOriginDeviceID: carbonOriginDeviceID,
+            covalenceOriginDeviceID: covalenceOriginDeviceID,
             createdAt: now(), updatedAt: now())
 
         // Supervisor-side Orchestra channel: spawn workers, then drive them with supervise/reply.
@@ -6584,9 +6584,9 @@ public final class AppStore: ConflictArbiter {
             classifyDisposition(sessionID, controller, outcome: finished.outcome)
             // Mesh dispatch: the active-session count changed — refresh the presence card.
             publishRunnerPresence()
-            // Carbon: a turn just ended — the between-turn window where a managed session may
+            // Covalence: a turn just ended — the between-turn window where a managed session may
             // move to a strictly better host. Debounced; no-ops when nothing here is managed.
-            scheduleCarbonRebalanceSweep()
+            scheduleCovalenceRebalanceSweep()
         }
         // A finished turn is the first point where the agent's actions can sharpen a
         // weak first-message title; attempt the one-time post-run rename.
@@ -7867,7 +7867,7 @@ public final class AppStore: ConflictArbiter {
         return try? await relayAccess.mintMembership(deviceID: deviceID)
     }
 
-    /// The Settings→pool client (docs/CARBON_RUNNER.md §0.2 item 4): PoP-enrolls this Mac's
+    /// The Settings→pool client (docs/COVALENCE_RUNNER.md §0.2 item 4): PoP-enrolls this Mac's
     /// runner pool and drives provision / knob pushes / the status list. Lazily built, and
     /// rebuilt when the dev control-URL override changes so the Settings field takes effect
     /// without a relaunch.
@@ -7881,7 +7881,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The runner-pool credential this device holds, for the post-hello mesh push
-    /// (`HostMsg.runnerPoolCredential` — CARBON_RUNNER item 4).
+    /// (`HostMsg.runnerPoolCredential` — COVALENCE_RUNNER item 4).
     public func runnerPoolCredential() async -> WireRunnerPoolCredential? {
         guard let credential = RunnerPoolCredentialStore.load() else { return nil }
         return WireRunnerPoolCredential(
@@ -7889,12 +7889,12 @@ public final class AppStore: ConflictArbiter {
             url: credential.url, updatedAt: credential.updatedAt)
     }
 
-    /// The runner's credential-mesh receiving half (CARBON_RUNNER §6, item 5): set by
+    /// The runner's credential-mesh receiving half (COVALENCE_RUNNER §6, item 5): set by
     /// nucleicd at boot; nil on a cockpit Mac. Gates `canReceiveSealedCredentials`, the
     /// post-hello `credentialNeeded` push, and the landing of provisioned records.
     public var runnerCredentialVault: RunnerCredentialVault?
 
-    // MARK: Intelligence delegation (CARBON_RUNNER §5, item 6)
+    // MARK: Intelligence delegation (COVALENCE_RUNNER §5, item 6)
 
     /// The mesh-wide AFM queue: connected devices that advertised `canProvideIntelligence`
     /// register as workers, and the mesh-mode provider (`DelegatedIntelligenceProvider.mesh`)
@@ -7925,7 +7925,7 @@ public final class AppStore: ConflictArbiter {
         return WireCredentialNeed(kinds: missing, sealingPublicKey: key)
     }
 
-    /// A connected device offered AFM execution (CARBON_RUNNER §5) — enroll it in the mesh
+    /// A connected device offered AFM execution (COVALENCE_RUNNER §5) — enroll it in the mesh
     /// intelligence queue. Harmless on a host that never delegates (nothing ever submits).
     public func intelligenceWorkerConnected(
         deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile,
@@ -7949,7 +7949,7 @@ public final class AppStore: ConflictArbiter {
         await meshIntelligence.receiveResult(result, from: deviceID)
     }
 
-    /// Land credential records a device sealed to this runner's key (CARBON_RUNNER §6).
+    /// Land credential records a device sealed to this runner's key (COVALENCE_RUNNER §6).
     /// A record that fails to open (sealed to a stale key, replayed AAD) or has no landing
     /// path is skipped — the rest still land; the device re-answers a future `credentialNeeded`.
     public func receiveCredentialProvision(
@@ -7967,7 +7967,7 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Devices that shared a `CredentialManifest` (CARBON_RUNNER §6): their sealing key (so
+    /// Devices that shared a `CredentialManifest` (COVALENCE_RUNNER §6): their sealing key (so
     /// the runner can mirror a rotation back) and the refresh leases they gossiped. Runner side.
     private struct DeviceCredentialRecord {
         var sealingKey: Data?
@@ -7989,7 +7989,7 @@ public final class AppStore: ConflictArbiter {
             sealingKey: manifest.sealingPublicKey, leases: manifest.leases)
     }
 
-    /// The elected refresher for `kind` across the group (CARBON_RUNNER §6): arbitrate every
+    /// The elected refresher for `kind` across the group (COVALENCE_RUNNER §6): arbitrate every
     /// device's gossiped leases with `CredentialRefreshLease.merged` (stable — earliest live
     /// claim wins), so at most one device advances a rotating refresh token. Nil ⇒ no live lease
     /// (the runner's own session CLI is then the de-facto refresher, and newest-wins mirror-back
@@ -8005,7 +8005,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Mirror any credential the runner's session CLI *refreshed* this turn back to connected
-    /// devices, sealed to each device's key (CARBON_RUNNER §6 — the `syncClaudeLoginBack`
+    /// devices, sealed to each device's key (COVALENCE_RUNNER §6 — the `syncClaudeLoginBack`
     /// analogue). Gated on a digest change per kind, so an unchanged credential never re-writes
     /// a device's Keychain. Runner side; driven by a periodic sweep in nucleicd.
     public func mirrorRefreshedCredentials() async {
@@ -8031,7 +8031,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The credential kinds this Mac can currently provide to a runner over the mesh
-    /// (CARBON_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
+    /// (COVALENCE_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
     /// answered with. Drives the Settings "shared with runners" list. Reads the local
     /// Keychain/stores, so call it off a UI refresh, not per frame.
     public func credentialKindsSharedWithRunners() -> [CredentialKind] {
@@ -8040,7 +8040,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// A runner mirrored a rotated credential back and it was written into this Mac's source of
-    /// truth (`credentialUpdate` — CARBON_RUNNER §6). Log for now; a future slice refreshes
+    /// truth (`credentialUpdate` — COVALENCE_RUNNER §6). Log for now; a future slice refreshes
     /// any live sandbox seeding. Hop to the actor so callers can be nonisolated closures.
     private func noteCredentialUpdateLanded(_ kinds: [CredentialKind]) {
         lastError = nil  // touch the actor; no user-facing surface yet
@@ -8198,9 +8198,9 @@ public final class AppStore: ConflictArbiter {
                 deviceID: identity.hostID, deviceLabel: syncHostName,
                 releaseChannel: releaseChannel,
                 // Advertise this device's mesh kind on outbound dials — `.cloud` for a runner
-                // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/CARBON_RUNNER.md §3).
+                // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/COVALENCE_RUNNER.md §3).
                 selfKind: meshSelfKind,
-                // Offer this device as an AFM executor to peers it dials (CARBON_RUNNER §5)
+                // Offer this device as an AFM executor to peers it dials (COVALENCE_RUNNER §5)
                 // — how a Mac serves a runner's mesh intelligence queue. Nil ⇒ never advertised.
                 intelligenceProfile: meshIntelligenceProfile),
             discovery: discovery)
@@ -8208,11 +8208,11 @@ public final class AppStore: ConflictArbiter {
         await client.setMeshRosterHandler { [weak self] push, deviceID in
             await self?.mergeMeshRoster(push, from: deviceID)
         }
-        // Adopt a runner-pool credential a peer shares (CARBON_RUNNER item 4), newest wins.
+        // Adopt a runner-pool credential a peer shares (COVALENCE_RUNNER item 4), newest wins.
         await client.setRunnerPoolCredentialHandler { [weak self] credential in
             await self?.mergeRunnerPoolCredential(credential)
         }
-        // Credential mesh, device side (CARBON_RUNNER §6, item 5): answer a runner peer's
+        // Credential mesh, device side (COVALENCE_RUNNER §6, item 5): answer a runner peer's
         // requests from this Mac's own Keychain/store credentials, and land a mirrored-back
         // rotation. Reads happen on the credential provider (host id = provenance).
         let credentialDeviceID = identity.hostID
@@ -8229,7 +8229,7 @@ public final class AppStore: ConflictArbiter {
                     await self?.noteCredentialUpdateLanded(landed)
                 }
             })
-        // Execute delegated intelligence jobs a runner peer pushes (CARBON_RUNNER §5):
+        // Execute delegated intelligence jobs a runner peer pushes (COVALENCE_RUNNER §5):
         // render the shared template on this Mac's provider (AFM in the app; the heuristic
         // default answers with an error result, so the runner falls back immediately).
         await client.setIntelligenceExecutor { [weak self] request in
@@ -8531,7 +8531,7 @@ public final class AppStore: ConflictArbiter {
     /// peer path misses. `recordMeshPeerChanges` only sees the *outbound* Mac dialer, but a phone
     /// never dials-out and never casts a `runner.presence` card: it only ever connects **inbound**
     /// (it dials us — SYNC_PROTOCOL §3.2). So without this its comings and goings never reach the
-    /// Carbon Mesh Viewer log at all. Scoped to non-session-owning kinds (phones): a Mac peer's
+    /// Covalence Mesh Viewer log at all. Scoped to non-session-owning kinds (phones): a Mac peer's
     /// connect/disconnect is already logged from the dialer's presence stream, and double-logging an
     /// inbound+outbound Mac would just be noise. Runs on the main actor alongside `meshDiag`.
     private func recordInboundDeviceChanges(from old: Set<String>, to new: Set<String>) {
@@ -8552,14 +8552,14 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Settings ▸ Carbon ▸ "Reset Carbon…": wipe every trace of this Mac's local mesh config —
+    /// Settings ▸ Covalence ▸ "Reset Covalence…": wipe every trace of this Mac's local mesh config —
     /// the debugging escape hatch when the mesh is stuck in a state no single revoke/leave fixes.
     /// Broader than `leaveMesh()` (which only forgets sibling Macs): this forgets paired phones
     /// too and mints a fresh host identity, so it's the one action that recovers from a corrupted
-    /// pairing store or a stale identity a peer refuses to talk to. Leaves Carbon off afterward —
+    /// pairing store or a stale identity a peer refuses to talk to. Leaves Covalence off afterward —
     /// every existing pairing QR/relay room is invalidated regardless of what's kept, so a clean
     /// re-enable (fresh identity, empty roster) is safer than silently restarting.
-    public func resetCarbonMeshConfig() async {
+    public func resetCovalenceMeshConfig() async {
         await stopSyncServer()
         for device in pairedDevices {
             await mirrorStore.removeSource(device.deviceID)
@@ -8710,7 +8710,7 @@ extension AppStore: SyncHostBridge {
     }
 
     /// This host's mesh kind, stamped into `Welcome.hostKind` so a device pairing directly with
-    /// it pins the right kind (docs/CARBON_RUNNER.md §3). `.mac` for the cockpit; nucleicd
+    /// it pins the right kind (docs/COVALENCE_RUNNER.md §3). `.mac` for the cockpit; nucleicd
     /// sets `meshSelfKind = .cloud`.
     public var hostKind: PeerKind { meshSelfKind }
 
@@ -8731,10 +8731,10 @@ extension AppStore: SyncHostBridge {
             canPushToStartLiveActivity: true,
             canMintPairingCode: true,
             canReceiveForegroundState: true,
-            // Sealed-credential ingestion (CARBON_RUNNER §6): only a host with a runner
+            // Sealed-credential ingestion (COVALENCE_RUNNER §6): only a host with a runner
             // vault (nucleicd sets one at boot) — a cockpit Mac neither asks for nor lands
             // mesh credentials today.
-            // Intelligence delegation (CARBON_RUNNER §5): a runner in mesh mode solicits
+            // Intelligence delegation (COVALENCE_RUNNER §5): a runner in mesh mode solicits
             // `intelligenceResult`s; a client never sends one at a host that didn't advertise
             // this (an older host throws on the unknown tag).
             canDelegateIntelligence: delegatesIntelligence,
@@ -8857,7 +8857,7 @@ extension AppStore: SyncHostBridge {
     }
 
     /// Collapse a Mac's **superseded mesh identities** (the "same Mac showing N times" bug). A Mac
-    /// that re-pairs or runs "Reset Carbon…" mints a *fresh* Noise key, so its `deviceID`
+    /// that re-pairs or runs "Reset Covalence…" mints a *fresh* Noise key, so its `deviceID`
     /// (`sha256(staticKey)`) changes — but its old identity never goes away on its own: the stale
     /// paired record keeps getting dialed (a perpetually-offline peer row) and its last
     /// `runner.presence` card is re-seeded from the durable cast store on every launch (a
@@ -9159,7 +9159,7 @@ extension AppStore: SyncHostBridge {
     /// Peers this session could be moved to right now: connected session-owning peers (a sibling
     /// Mac or a cloud runner) that advertised the transfer capability. Feeds the "Move to …"
     /// picker. `canOwnSessions` (not `== .mac`) so a runner is a valid destination
-    /// (docs/CARBON_RUNNER.md §3).
+    /// (docs/COVALENCE_RUNNER.md §3).
     public func transferDestinations() -> [PeerClient.PeerPresence] {
         meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind.canOwnSessions }
     }
@@ -9242,9 +9242,9 @@ extension AppStore: SyncHostBridge {
         let stagingRoot = transcriptsDir.deletingLastPathComponent()
             .appendingPathComponent("transfers", isDirectory: true)
 
-        let package: SessionTransferPackage
+        let package: SessionCarbonCopy
         do {
-            package = try SessionTransferPackage.prepare(
+            package = try SessionCarbonCopy.prepare(
                 transferID: UUID().uuidString, session: session, project: project,
                 projectDescriptor: descriptor, worktree: worktree,
                 transcriptURL: URL(fileURLWithPath: session.transcriptPath),
@@ -9602,7 +9602,7 @@ extension AppStore: SyncHostBridge {
             in: project, message: request.message, model: request.model, effort: request.effort,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
             auto: request.auto, attachments: attachments, reveal: false,
-            carbonOriginDeviceID: request.carbonOriginDeviceID)
+            covalenceOriginDeviceID: request.covalenceOriginDeviceID)
         await pushDashboard()
     }
 
@@ -9631,7 +9631,7 @@ extension AppStore: SyncHostBridge {
             in: project, message: request.message, model: request.model, effort: request.effort,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
             auto: request.auto, attachments: attachments, reveal: false,
-            carbonOriginDeviceID: request.carbonOriginDeviceID)
+            covalenceOriginDeviceID: request.covalenceOriginDeviceID)
         else {
             return WireChatStarted(
                 requestID: requestID,
@@ -10019,7 +10019,7 @@ extension AppStore: SyncHostBridge {
     }
 
     /// This host's own presence card — what peers rank us by, and the "current owner" side of a
-    /// Carbon rebalance comparison. Never a candidate for our own Carbon dispatch ("Carbon"
+    /// Covalence rebalance comparison. Never a candidate for our own Covalence dispatch ("Covalence"
     /// excludes the issuing device by definition — the local run is the composer's "Here").
     /// `backends` is left empty in v1 (= unknown; the scorer skips the backend filter for an
     /// empty list) until per-provider availability is threaded in.
@@ -10095,9 +10095,9 @@ extension AppStore: SyncHostBridge {
         if changed, queuedMeshDispatchCount > 0 {
             Task { [weak self] in await self?.retryQueuedMeshDispatches() }
         }
-        // …and the "a more optimal host opened after a turn" moment for idle Carbon-managed
+        // …and the "a more optimal host opened after a turn" moment for idle Covalence-managed
         // sessions sitting here — re-rank them against the fresh card (debounced).
-        if changed { scheduleCarbonRebalanceSweep() }
+        if changed { scheduleCovalenceRebalanceSweep() }
     }
 
     // MARK: Live composer streaming (the "composer.typing" state channel)
@@ -10305,12 +10305,12 @@ extension AppStore: SyncHostBridge {
     /// The durable dispatch queue, when the store provides one.
     private var meshDispatchStore: (any MeshDispatchPersisting)? { database as? MeshDispatchPersisting }
 
-    /// Dispatch a new chat to the abstract **Carbon** destination: the best eligible host on the
-    /// mesh **other than this device** ("Carbon" means "anywhere but here" — the local run is the
+    /// Dispatch a new chat to the abstract **Covalence** destination: the best eligible host on the
+    /// mesh **other than this device** ("Covalence" means "anywhere but here" — the local run is the
     /// composer's separate "Here" target). Routes with a correlated idempotent ack +
     /// timeout-retry + candidate fallback, and **queues the chat durably when no runner is free
     /// right now** — it starts automatically when one comes online
-    /// (`retryQueuedMeshDispatches`). The landed session is stamped Carbon-managed (this device
+    /// (`retryQueuedMeshDispatches`). The landed session is stamped Covalence-managed (this device
     /// as its origin), so its owner keeps it on the optimal host between turns. Returns the
     /// landing (host, session), or nil when it was queued / the project couldn't be identified.
     @discardableResult
@@ -10320,12 +10320,12 @@ extension AppStore: SyncHostBridge {
     ) async -> (hostID: String, sessionID: SessionID)? {
         let descriptors = await projectDescriptors()
         guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
-            lastError = "Carbon dispatch: couldn't identify this project's repository."
+            lastError = "Covalence dispatch: couldn't identify this project's repository."
             meshDiag(.dispatch, level: .error,
                 "dispatch failed: repository unidentifiable", detail: project.name)
             return nil  // permanent — never queued
         }
-        meshDiag(.dispatch, "Carbon dispatch: new chat in \(project.name)")
+        meshDiag(.dispatch, "Covalence dispatch: new chat in \(project.name)")
         if let landed = await attemptMeshDispatch(
             project: project, descriptor: descriptor, message: message,
             model: model, effort: effort, auto: auto, reveal: true) {
@@ -10334,9 +10334,9 @@ extension AppStore: SyncHostBridge {
         // Transient: no runner free now — park it durably and retry when one appears.
         await enqueueMeshDispatch(
             project: project, message: message, model: model, effort: effort, auto: auto)
-        lastError = "No Carbon host is free right now — the chat is queued and starts when one comes online."
+        lastError = "No Covalence host is free right now — the chat is queued and starts when one comes online."
         meshDiag(.dispatch, level: .warning,
-            "no Carbon host free — chat parked durably", detail: project.name)
+            "no Covalence host free — chat parked durably", detail: project.name)
         return nil
     }
 
@@ -10390,9 +10390,9 @@ extension AppStore: SyncHostBridge {
     /// picked). Returns the landing, or nil when nothing could take it (the caller decides whether
     /// to queue). Never queues; never emits the "no runner" error itself.
     ///
-    /// Carbon's exclusion invariant lives here: this device is never a candidate — the composer's
-    /// "Carbon" target means "the best host on the mesh *other than* the one the job was issued
-    /// from", and the origin rides the request (`carbonOriginDeviceID`) so the landed session's
+    /// Covalence's exclusion invariant lives here: this device is never a candidate — the composer's
+    /// "Covalence" target means "the best host on the mesh *other than* the one the job was issued
+    /// from", and the origin rides the request (`covalenceOriginDeviceID`) so the landed session's
     /// between-turn rebalancing keeps honoring it.
     private func attemptMeshDispatch(
         project: Project, descriptor: ProjectDescriptor, message: String,
@@ -10442,7 +10442,7 @@ extension AppStore: SyncHostBridge {
             let requestID = UUID().uuidString
             let request = StartChatRequest(
                 projectID: targetProjectID, message: message, model: model, effort: effort,
-                auto: auto, requestID: requestID, carbonOriginDeviceID: castOriginID)
+                auto: auto, requestID: requestID, covalenceOriginDeviceID: castOriginID)
             // One ack window, then one idempotent re-send to the SAME candidate — never a
             // fresh requestID at a new host while the first could still be starting.
             var outcome = await sendDispatch(request, to: pick.hostID, timeout: .seconds(10))
@@ -10474,59 +10474,59 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    // MARK: Carbon rebalancing — keep managed sessions on the optimal host between turns
+    // MARK: Covalence rebalancing — keep managed sessions on the optimal host between turns
 
-    /// How long a Carbon session rests after a rebalance evaluation (moved or declined) before
+    /// How long a Covalence session rests after a rebalance evaluation (moved or declined) before
     /// it's considered again. Belt-and-braces on top of the scorer's hysteresis margin.
-    static let carbonRebalanceCooldown: TimeInterval = 120
+    static let covalenceRebalanceCooldown: TimeInterval = 120
 
-    /// Arm (or re-arm) the debounced Carbon rebalance sweep. Fired on turn ends and on
+    /// Arm (or re-arm) the debounced Covalence rebalance sweep. Fired on turn ends and on
     /// runner-presence changes ("a more optimal host opened") — the debounce coalesces the
     /// burst both produce and lets the just-finished turn's status/presence settle first.
-    func scheduleCarbonRebalanceSweep() {
-        carbonRebalanceSweepTask?.cancel()
-        carbonRebalanceSweepTask = Task { [weak self] in
+    func scheduleCovalenceRebalanceSweep() {
+        covalenceRebalanceSweepTask?.cancel()
+        covalenceRebalanceSweepTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled else { return }
-            await self?.sweepCarbonRebalance()
+            await self?.sweepCovalenceRebalance()
         }
     }
 
-    /// One sweep: every idle Carbon-managed session on this host is re-ranked against the mesh,
+    /// One sweep: every idle Covalence-managed session on this host is re-ranked against the mesh,
     /// and moves when a strictly better host is open. Never touches a session mid-turn (the
     /// quiescence gates below + the transfer classifier's own re-check).
-    func sweepCarbonRebalance() async {
+    func sweepCovalenceRebalance() async {
         for (id, controller) in controllers where !transferringSessions.contains(id) {
             let session = await controller.snapshot.session
-            guard session.carbonOriginDeviceID != nil else { continue }
-            await rebalanceCarbonSession(session)
+            guard session.covalenceOriginDeviceID != nil else { continue }
+            await rebalanceCovalenceSession(session)
         }
     }
 
-    /// Evaluate one Carbon-managed session for a between-turn move, and run the move when a
+    /// Evaluate one Covalence-managed session for a between-turn move, and run the move when a
     /// strictly better host is open. Gates, in order: not already moving; quiescent
     /// (`awaitingInput` — never mid-turn); nobody on the mesh is typing a follow-up into it
     /// (the `composer.typing` cast — moving a chat out from under a half-typed message would
     /// strand the draft); not an autoship chat (its post-turn merge pipeline must not race a
     /// transfer); past the per-session cooldown. Then the shared scorer decides: candidates are
-    /// every presence-known peer except this host and the session's Carbon origin device, and
+    /// every presence-known peer except this host and the session's Covalence origin device, and
     /// the pick must beat our load by `MeshDispatchScorer.rebalanceMargin`.
     ///
     /// The move itself is the ordinary session transfer (2-phase commit, git bundle + mesh-
-    /// mirrored transcript), and the Carbon marker rides the transfer record — so the new owner
+    /// mirrored transcript), and the Covalence marker rides the transfer record — so the new owner
     /// picks up the management duty and this host keeps only the tombstone.
-    func rebalanceCarbonSession(_ session: Session) async {
+    func rebalanceCovalenceSession(_ session: Session) async {
         let id = session.id
-        guard let originDeviceID = session.carbonOriginDeviceID,
-              !carbonRebalancingSessions.contains(id),
+        guard let originDeviceID = session.covalenceOriginDeviceID,
+              !covalenceRebalancingSessions.contains(id),
               !transferringSessions.contains(id),
               !session.archived,
               session.status == .awaitingInput,
               composerTypingBySession[id] == nil,
               !session.autoShip
         else { return }
-        if let last = carbonRebalanceLastAttempt[id],
-           now().timeIntervalSince(last) < Self.carbonRebalanceCooldown { return }
+        if let last = covalenceRebalanceLastAttempt[id],
+           now().timeIntervalSince(last) < Self.covalenceRebalanceCooldown { return }
         guard let project = projectsByID[session.projectID],
               let descriptor = await projectDescriptors()
                   .first(where: { $0.projectID == project.id }),
@@ -10554,9 +10554,9 @@ extension AppStore: SyncHostBridge {
         }
 
         meshDiag(.rebalance, "rebalancing \"\(session.title)\" → \(meshHostLabel(pick.hostID))")
-        carbonRebalanceLastAttempt[id] = now()
-        carbonRebalancingSessions.insert(id)
-        defer { carbonRebalancingSessions.remove(id) }
+        covalenceRebalanceLastAttempt[id] = now()
+        covalenceRebalancingSessions.insert(id)
+        defer { covalenceRebalancingSessions.remove(id) }
         do {
             try await moveSession(id, to: pick.hostID)
             meshDiag(.rebalance, "\"\(session.title)\" moved to \(meshHostLabel(pick.hostID))")
@@ -10572,7 +10572,7 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    // MARK: Carbon mesh diagnostics (MeshDiagnostics.swift)
+    // MARK: Covalence mesh diagnostics (MeshDiagnostics.swift)
 
     /// Record one structural event on the mesh-diagnostics log (and the "mesh" unified-logging
     /// category). Structural metadata only — never prompt/draft/message content.
@@ -10583,7 +10583,7 @@ extension AppStore: SyncHostBridge {
         meshDiagnostics.record(category, level: level, message, detail: detail, at: now())
     }
 
-    /// Assemble the Carbon-mesh diagnostics export (Settings ▸ Carbon ▸ Diagnostics): one
+    /// Assemble the Covalence-mesh diagnostics export (Settings ▸ Covalence ▸ Diagnostics): one
     /// plain-text report with this host's mesh state, the in-memory diagnostics ring, the
     /// on-disk debug trail, and the *cloud* side — the relay room's lifecycle log
     /// (`/v1/relay/roomlog`) and the runner pool's status. Every section is best-effort:
@@ -10597,7 +10597,7 @@ extension AppStore: SyncHostBridge {
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let identity = HostIdentityStore.loadOrCreate()
 
-        out.append("Nucleic Carbon mesh diagnostics — exported \(stamp)")
+        out.append("Nucleic Covalence mesh diagnostics — exported \(stamp)")
         out.append("App: \(version) (\(build))  Host: \(syncHostName)")
         out.append("Room: \(identity.hostID)")
         out.append("Relay: \(RelayAccess.resolveBaseURL().absoluteString)")
@@ -10605,7 +10605,7 @@ extension AppStore: SyncHostBridge {
         out.append("")
 
         out.append("== Mesh state ==")
-        out.append("Carbon running: \(syncRunning)")
+        out.append("Covalence running: \(syncRunning)")
         out.append("Active transports: "
             + (syncActiveTransports.isEmpty
                 ? "none" : syncActiveTransports.map(\.label).sorted().joined(separator: ", ")))
@@ -10634,7 +10634,7 @@ extension AppStore: SyncHostBridge {
             ?? "(no debug trail on disk — enable “Mesh debug logging” to start one)")
         out.append("")
 
-        out.append("== Carbon cloud: relay room log ==")
+        out.append("== Covalence cloud: relay room log ==")
         do {
             let access = relayAccess ?? RelayAccess(identity: identity)
             let data = try await access.fetchRoomLog()
@@ -10644,7 +10644,7 @@ extension AppStore: SyncHostBridge {
         }
         out.append("")
 
-        out.append("== Carbon cloud: runner pool ==")
+        out.append("== Covalence cloud: runner pool ==")
         do {
             let status = try await runnerPoolClient().status()
             out.append("Pool \(status.poolId)  epoch \(status.epoch)  "
@@ -10708,22 +10708,22 @@ extension AppStore: SyncHostBridge {
         (try? await database.allActiveTransfers()) ?? []
     }
 
-    /// Every Carbon-managed session on this host plus its rebalance bookkeeping, for the
-    /// viewer's Carbon sessions section.
-    public func carbonSessionDiagnostics() async -> [CarbonSessionDiagnostic] {
-        var out: [CarbonSessionDiagnostic] = []
+    /// Every Covalence-managed session on this host plus its rebalance bookkeeping, for the
+    /// viewer's Covalence sessions section.
+    public func covalenceSessionDiagnostics() async -> [CovalenceSessionDiagnostic] {
+        var out: [CovalenceSessionDiagnostic] = []
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
-            guard let origin = session.carbonOriginDeviceID, !session.archived else { continue }
-            let last = carbonRebalanceLastAttempt[id]
+            guard let origin = session.covalenceOriginDeviceID, !session.archived else { continue }
+            let last = covalenceRebalanceLastAttempt[id]
             let remaining = last.map {
-                max(0, Self.carbonRebalanceCooldown - now().timeIntervalSince($0))
+                max(0, Self.covalenceRebalanceCooldown - now().timeIntervalSince($0))
             } ?? 0
-            out.append(CarbonSessionDiagnostic(
+            out.append(CovalenceSessionDiagnostic(
                 sessionID: id, title: session.title,
                 projectName: projectsByID[session.projectID]?.name ?? "",
                 originDeviceID: origin, status: session.status,
-                isRebalancing: carbonRebalancingSessions.contains(id)
+                isRebalancing: covalenceRebalancingSessions.contains(id)
                     || transferringSessions.contains(id),
                 lastRebalanceAttempt: last, cooldownRemaining: remaining))
         }

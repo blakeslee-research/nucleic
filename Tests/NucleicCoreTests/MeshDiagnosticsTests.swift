@@ -3,7 +3,7 @@ import Testing
 
 @testable import NucleicCore
 
-/// Contracts of the Carbon mesh diagnostics ring buffer (MeshDiagnostics.swift): monotonic row
+/// Contracts of the Covalence mesh diagnostics ring buffer (MeshDiagnostics.swift): monotonic row
 /// identity, capacity trimming that keeps the newest rows, lifetime totals that survive both
 /// trimming and `clear()`, and the timestamps the store injects via its `now` clock.
 @MainActor

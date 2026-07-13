@@ -8,11 +8,14 @@ struct StagedTransferItem: Sendable {
     let descriptor: TransferItemDescriptor
 }
 
-/// The source side of a session transfer (mesh P5): gathers the items to send (transcript,
-/// optional native transcript, and — after the destination reports `haveSHAs` — the git bundle),
-/// hashes each, and builds the `TransferOffer`. Everything is staged under a per-transfer temp
-/// directory so a chunk stream can be re-read on resume and cleaned up on completion.
-public final class SessionTransferPackage: @unchecked Sendable {
+/// The **Carbon Copy** of a session — the source-side replica the Covalence mesh streams to a
+/// destination host (mesh P5). This is the Carbon (data) layer's unit of replication: it gathers
+/// the session's data (transcript, optional native transcript, and — after the destination reports
+/// `haveSHAs` — the git bundle), hashes each item, and builds the `TransferOffer`. Everything is
+/// staged under a per-transfer temp directory so a chunk stream can be re-read on resume and
+/// cleaned up on completion. (The *transport* that carries it is Covalence; the copied *data* is
+/// Carbon.)
+public final class SessionCarbonCopy: @unchecked Sendable {
     public let transferID: String
     public let offer: TransferOffer
     let stagingDir: URL
@@ -58,7 +61,7 @@ public final class SessionTransferPackage: @unchecked Sendable {
         transcriptHeaderVersion: Int,
         stagingRoot: URL,
         worktrees: any WorktreeManaging
-    ) throws -> SessionTransferPackage {
+    ) throws -> SessionCarbonCopy {
         let stagingDir = stagingRoot.appendingPathComponent(transferID, isDirectory: true)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
@@ -91,7 +94,7 @@ public final class SessionTransferPackage: @unchecked Sendable {
             branch: worktree.branch, baseSHA: worktree.baseSHA,
             model: session.model, effort: session.effort, lastSeq: session.lastSeq,
             createdAt: session.createdAt,
-            carbonOriginDeviceID: session.carbonOriginDeviceID)
+            covalenceOriginDeviceID: session.covalenceOriginDeviceID)
 
         let offer = TransferOffer(
             transferID: transferID, record: record, project: projectDescriptor,
@@ -99,7 +102,7 @@ public final class SessionTransferPackage: @unchecked Sendable {
             availableBaseSHAs: [worktree.baseSHA, branchTipSHA].filter { !$0.isEmpty },
             knownItems: known)
 
-        return SessionTransferPackage(
+        return SessionCarbonCopy(
             transferID: transferID, offer: offer, stagingDir: stagingDir,
             stagedItems: items, worktree: worktree, project: project, worktrees: worktrees)
     }

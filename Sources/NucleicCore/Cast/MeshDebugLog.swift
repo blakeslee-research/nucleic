@@ -1,6 +1,6 @@
 import Foundation
 
-/// The Carbon-mesh debug trail (Settings ▸ Carbon ▸ Diagnostics): when the toggle is on,
+/// The Covalence-mesh debug trail (Settings ▸ Covalence ▸ Diagnostics): when the toggle is on,
 /// every `MeshDiagnosticsLog` event is also appended to a rolling file, so a failing relay
 /// or mesh can be diagnosed *after the fact* and across relaunches — the in-memory ring
 /// only holds this launch's last 500 events, and unified logging is awkward to pull from a
@@ -10,7 +10,7 @@ import Foundation
 /// generation kept. Appends are serialized on a utility queue so the `@MainActor` recorder
 /// never blocks on disk.
 public enum MeshDebugLog {
-    /// Settings toggle key (Settings ▸ Carbon ▸ Diagnostics ▸ "Mesh debug logging").
+    /// Settings toggle key (Settings ▸ Covalence ▸ Diagnostics ▸ "Mesh debug logging").
     public static let enabledKey = "nucleic.mesh.debugLoggingEnabled"
 
     public static var enabled: Bool {
@@ -18,11 +18,11 @@ public enum MeshDebugLog {
     }
 
     public static var logFileURL: URL {
-        MoveDiagnostics.supportDirectory.appendingPathComponent("CarbonMesh.log")
+        MoveDiagnostics.supportDirectory.appendingPathComponent("CovalenceMesh.log")
     }
 
     public static var previousLogFileURL: URL {
-        MoveDiagnostics.supportDirectory.appendingPathComponent("CarbonMesh.previous.log")
+        MoveDiagnostics.supportDirectory.appendingPathComponent("CovalenceMesh.previous.log")
     }
 
     private static let queue = DispatchQueue(label: "com.nucleic.mesh-debug-log", qos: .utility)

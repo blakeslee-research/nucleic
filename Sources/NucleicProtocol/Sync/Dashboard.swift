@@ -204,19 +204,19 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// nothing), which is what makes timeout-retry safe. Optional/additive: an older host
     /// ignores it (and simply never acks — such hosts aren't Mesh candidates).
     public let requestID: String?
-    /// Carbon (mesh work queue): the device this chat was dispatched FROM when the user chose
-    /// the "Carbon" run target. Non-nil ⇒ the session is *Carbon-managed*: the owning host keeps
+    /// Covalence (mesh work queue): the device this chat was dispatched FROM when the user chose
+    /// the "Covalence" run target. Non-nil ⇒ the session is *Covalence-managed*: the owning host keeps
     /// it on the optimal mesh host between turns (rebalancing via session transfer), and neither
-    /// dispatch nor rebalancing may ever place it on this device — "Carbon" means "anywhere on
+    /// dispatch nor rebalancing may ever place it on this device — "Covalence" means "anywhere on
     /// the mesh but here". Optional/additive: an older host ignores it and simply runs the chat
     /// unmanaged.
-    public let carbonOriginDeviceID: String?
+    public let covalenceOriginDeviceID: String?
 
     public init(
         projectID: ProjectID, message: String, model: String? = nil, effort: String? = nil,
         baseBranch: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
         attachments: [WireAttachment] = [], requestID: String? = nil,
-        carbonOriginDeviceID: String? = nil
+        covalenceOriginDeviceID: String? = nil
     ) {
         self.projectID = projectID
         self.message = message
@@ -227,12 +227,15 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.auto = auto
         self.attachments = attachments
         self.requestID = requestID
-        self.carbonOriginDeviceID = carbonOriginDeviceID
+        self.covalenceOriginDeviceID = covalenceOriginDeviceID
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
-        case requestID, carbonOriginDeviceID
+        case requestID, covalenceOriginDeviceID
+        // Legacy wire key from before the Carbon→Covalence network rename. Decoded as a
+        // fallback and dual-emitted during the transition so a mixed-version mesh interops.
+        case legacyCovalenceOriginDeviceID = "carbonOriginDeviceID"
     }
 
     public init(from decoder: Decoder) throws {
@@ -247,7 +250,8 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         // Older senders omit `attachments` — default to none rather than failing to decode.
         attachments = try c.decodeIfPresent([WireAttachment].self, forKey: .attachments) ?? []
         requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
-        carbonOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .carbonOriginDeviceID)
+        covalenceOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .covalenceOriginDeviceID)
+            ?? c.decodeIfPresent(String.self, forKey: .legacyCovalenceOriginDeviceID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -263,7 +267,9 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         // to the pre-attachment wire form.
         if !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
         try c.encodeIfPresent(requestID, forKey: .requestID)
-        try c.encodeIfPresent(carbonOriginDeviceID, forKey: .carbonOriginDeviceID)
+        try c.encodeIfPresent(covalenceOriginDeviceID, forKey: .covalenceOriginDeviceID)
+        // Dual-emit the legacy key so pre-rename peers still read the origin marker.
+        try c.encodeIfPresent(covalenceOriginDeviceID, forKey: .legacyCovalenceOriginDeviceID)
     }
 }
 

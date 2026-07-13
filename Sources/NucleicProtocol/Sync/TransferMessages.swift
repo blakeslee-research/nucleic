@@ -108,17 +108,17 @@ public struct SessionTransferRecord: Sendable, Codable, Equatable {
     public let effort: String?
     public let lastSeq: UInt64
     public let createdAt: Date
-    /// Carbon (mesh work queue): the device this session was originally dispatched from, when
-    /// Carbon-managed. Rides the transfer so the NEW owner keeps rebalancing the session between
+    /// Covalence (mesh work queue): the device this session was originally dispatched from, when
+    /// Covalence-managed. Rides the transfer so the NEW owner keeps rebalancing the session between
     /// turns (and keeps excluding the origin device). Nil for an ordinary session — and when
     /// decoding an older peer's offer.
-    public let carbonOriginDeviceID: String?
+    public let covalenceOriginDeviceID: String?
 
     public init(
         sessionID: SessionID, backend: BackendID, backendSessionID: String?,
         title: String, branch: String, baseSHA: String,
         model: String?, effort: String?, lastSeq: UInt64, createdAt: Date,
-        carbonOriginDeviceID: String? = nil
+        covalenceOriginDeviceID: String? = nil
     ) {
         self.sessionID = sessionID
         self.backend = backend
@@ -130,12 +130,15 @@ public struct SessionTransferRecord: Sendable, Codable, Equatable {
         self.effort = effort
         self.lastSeq = lastSeq
         self.createdAt = createdAt
-        self.carbonOriginDeviceID = carbonOriginDeviceID
+        self.covalenceOriginDeviceID = covalenceOriginDeviceID
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionID, backend, backendSessionID, title, branch, baseSHA
-        case model, effort, lastSeq, createdAt, carbonOriginDeviceID
+        case model, effort, lastSeq, createdAt, covalenceOriginDeviceID
+        // Legacy wire key from before the Carbon→Covalence network rename. Decoded as a
+        // fallback and dual-emitted during the transition so a mixed-version mesh interops.
+        case legacyCovalenceOriginDeviceID = "carbonOriginDeviceID"
     }
 
     public init(from decoder: Decoder) throws {
@@ -150,8 +153,27 @@ public struct SessionTransferRecord: Sendable, Codable, Equatable {
         effort = try c.decodeIfPresent(String.self, forKey: .effort)
         lastSeq = try c.decode(UInt64.self, forKey: .lastSeq)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
-        // Additive (Carbon) — absent from an older peer's record.
-        carbonOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .carbonOriginDeviceID)
+        // Additive (Covalence) — absent from an older peer's record. Fall back to the pre-rename
+        // "carbonOriginDeviceID" key so a session dispatched by a not-yet-updated peer still lands.
+        covalenceOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .covalenceOriginDeviceID)
+            ?? c.decodeIfPresent(String.self, forKey: .legacyCovalenceOriginDeviceID)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sessionID, forKey: .sessionID)
+        try c.encode(backend, forKey: .backend)
+        try c.encodeIfPresent(backendSessionID, forKey: .backendSessionID)
+        try c.encode(title, forKey: .title)
+        try c.encode(branch, forKey: .branch)
+        try c.encode(baseSHA, forKey: .baseSHA)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(effort, forKey: .effort)
+        try c.encode(lastSeq, forKey: .lastSeq)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encodeIfPresent(covalenceOriginDeviceID, forKey: .covalenceOriginDeviceID)
+        // Dual-emit the legacy key so pre-rename peers still read the origin marker.
+        try c.encodeIfPresent(covalenceOriginDeviceID, forKey: .legacyCovalenceOriginDeviceID)
     }
 }
 
@@ -252,7 +274,7 @@ public struct TransferAccept: Sendable, Codable, Equatable {
     /// Items the destination already holds whole and the source should NOT stream — the
     /// transcript analogue of `haveSHAs`. Today this is the `.transcript` a destination adopted
     /// from its mesh transcript mirror (full-transcript sync keeps active sessions mirrored on
-    /// every Mac, so a between-turn Carbon move usually only streams the git bundle). Additive:
+    /// every Mac, so a between-turn Covalence move usually only streams the git bundle). Additive:
     /// an older destination never claims one; an older source ignores the field and streams
     /// everything (the destination's chunk path tolerates the redundant item).
     public let alreadyHaveItems: [TransferItemKind]

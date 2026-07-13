@@ -125,7 +125,7 @@ struct NucleicApp: App {
                 }
             }
             store.intelligence = AppleIntelligenceProvider()
-            // Offer this Mac as a mesh intelligence executor (CARBON_RUNNER §5): a runner
+            // Offer this Mac as a mesh intelligence executor (COVALENCE_RUNNER §5): a runner
             // peer's AFM queue may place delegated work here. Desktop class — eligible for
             // every priority tier — with the chip name driving the queue's power bias. Only
             // where Foundation Models exist; if the model is off/unavailable at request time
@@ -301,12 +301,12 @@ struct NucleicApp: App {
                 }
                 .keyboardShortcut("t", modifiers: .command)
             }
-            // The Carbon mesh diagnostics window (docs/CARBON_QUEUE.md): live mesh state,
+            // The Covalence mesh diagnostics window (docs/COVALENCE_QUEUE.md): live mesh state,
             // health, and the structural event log. Lives in the Window menu — it's an
             // auxiliary observability surface, not a document.
             CommandGroup(before: .windowList) {
-                Button("Carbon Mesh Viewer") {
-                    CarbonMeshViewerWindowController.shared.open(store: store)
+                Button("Covalence Mesh Viewer") {
+                    CovalenceMeshViewerWindowController.shared.open(store: store)
                 }
                 .keyboardShortcut("m", modifiers: [.command, .option])
             }

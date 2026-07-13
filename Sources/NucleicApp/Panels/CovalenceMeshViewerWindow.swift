@@ -3,16 +3,16 @@ import AppKit
 import NucleicCore
 import NucleicProtocol
 
-/// The **Carbon Mesh Viewer** — a standalone diagnostics window over the mesh (docs/CARBON_QUEUE.md,
-/// OBSERVABILITY §A.4's "in-app Diagnostics panel", scoped to Carbon). Top pane: live mesh state —
-/// every known host's presence card + connection truth, the Carbon-managed sessions on this Mac,
+/// The **Covalence Mesh Viewer** — a standalone diagnostics window over the mesh (docs/COVALENCE_QUEUE.md,
+/// OBSERVABILITY §A.4's "in-app Diagnostics panel", scoped to Covalence). Top pane: live mesh state —
+/// every known host's presence card + connection truth, the Covalence-managed sessions on this Mac,
 /// the parked dispatch queue, and in-flight transfers. Bottom pane: the structural mesh event log
 /// (`AppStore.meshDiagnostics`), filterable by category, for diagnosing why a dispatch parked, a
-/// rebalance declined, or a peer flapped. Read-only by design (the "Reset Carbon…" escape hatch
+/// rebalance declined, or a peer flapped. Read-only by design (the "Reset Covalence…" escape hatch
 /// stays in Settings); structural metadata only — never prompt/draft content.
 @MainActor
-final class CarbonMeshViewerWindowController: NSObject, NSWindowDelegate {
-    static let shared = CarbonMeshViewerWindowController()
+final class CovalenceMeshViewerWindowController: NSObject, NSWindowDelegate {
+    static let shared = CovalenceMeshViewerWindowController()
 
     private var window: NSWindow?
 
@@ -24,14 +24,14 @@ final class CarbonMeshViewerWindowController: NSObject, NSWindowDelegate {
             window.makeKeyAndOrderFront(nil)
             return
         }
-        let content = CarbonMeshViewerView()
+        let content = CovalenceMeshViewerView()
             .environment(store)
             .frame(minWidth: 560, minHeight: 480)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 760, height: 700),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered, defer: false)
-        window.title = "Carbon Mesh Viewer"
+        window.title = "Covalence Mesh Viewer"
         window.contentViewController = NSHostingController(rootView: content)
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -47,16 +47,16 @@ final class CarbonMeshViewerWindowController: NSObject, NSWindowDelegate {
 }
 
 /// The viewer's content: mesh state on top, the event log below, split resizably.
-struct CarbonMeshViewerView: View {
+struct CovalenceMeshViewerView: View {
     @Environment(AppStore.self) private var store
 
     /// Polled (non-observable) snapshot bits: the durable queue, transfer locks, and the
-    /// Carbon-session bookkeeping live behind async store APIs, refreshed on a short cadence
+    /// Covalence-session bookkeeping live behind async store APIs, refreshed on a short cadence
     /// (the AFMActivityMonitor pattern). Observable state (peers, presence, counts) renders
     /// reactively and needs no polling.
     @State private var queued: [MeshDispatchRecord] = []
     @State private var transfers: [SessionTransferLock] = []
-    @State private var carbonSessions: [CarbonSessionDiagnostic] = []
+    @State private var covalenceSessions: [CovalenceSessionDiagnostic] = []
 
     var body: some View {
         VSplitView {
@@ -64,10 +64,10 @@ struct CarbonMeshViewerView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     MeshHealthSummaryRow(
                         queuedCount: queued.count, transferCount: transfers.count,
-                        carbonSessionCount: carbonSessions.count)
+                        covalenceSessionCount: covalenceSessions.count)
                     MeshHostsSection()
-                    if !carbonSessions.isEmpty {
-                        CarbonSessionsSection(sessions: carbonSessions)
+                    if !covalenceSessions.isEmpty {
+                        CovalenceSessionsSection(sessions: covalenceSessions)
                     }
                     if !queued.isEmpty {
                         ParkedDispatchSection(records: queued)
@@ -87,7 +87,7 @@ struct CarbonMeshViewerView: View {
             while !Task.isCancelled {
                 queued = await store.queuedMeshDispatchRecords()
                 transfers = await store.activeTransferDiagnostics()
-                carbonSessions = await store.carbonSessionDiagnostics()
+                covalenceSessions = await store.covalenceSessionDiagnostics()
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -97,12 +97,12 @@ struct CarbonMeshViewerView: View {
 // MARK: - Health summary
 
 /// The one-glance health strip: mesh service state, peer connectivity, and the queue/transfer
-/// counters that most often explain "why isn't my Carbon chat running?".
+/// counters that most often explain "why isn't my Covalence chat running?".
 private struct MeshHealthSummaryRow: View {
     @Environment(AppStore.self) private var store
     let queuedCount: Int
     let transferCount: Int
-    let carbonSessionCount: Int
+    let covalenceSessionCount: Int
 
     private var connectedPeers: Int { store.meshPeers.filter(\.connected).count }
 
@@ -138,8 +138,8 @@ private struct MeshHealthSummaryRow: View {
             if transferCount > 0 {
                 chip("\(transferCount) moving", systemImage: "arrow.left.arrow.right", tint: .blue)
             }
-            if carbonSessionCount > 0 {
-                chip("\(carbonSessionCount) Carbon chat(s)", systemImage: "point.3.connected.trianglepath.dotted", tint: .purple)
+            if covalenceSessionCount > 0 {
+                chip("\(covalenceSessionCount) Covalence chat(s)", systemImage: "point.3.connected.trianglepath.dotted", tint: .purple)
             }
             Spacer()
         }
@@ -161,7 +161,7 @@ private struct MeshHealthSummaryRow: View {
 /// presence card, and every paired device — notably the iPhones/iPads, which only ever connect
 /// *inbound* and never cast a presence card, so the three dispatcher-facing sources miss them.
 /// Rows for the same physical Mac reached through several stale identities (re-pair / "Reset
-/// Carbon…") are collapsed to one, a display-side safety net over `reconcileSupersededMacIdentities`.
+/// Covalence…") are collapsed to one, a display-side safety net over `reconcileSupersededMacIdentities`.
 private struct MeshHostsSection: View {
     @Environment(AppStore.self) private var store
 
@@ -252,7 +252,7 @@ private struct MeshHostsSection: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Hosts").font(.headline)
             if entries.isEmpty {
-                Text("No mesh hosts known yet — is Carbon on and a device paired?")
+                Text("No mesh hosts known yet — is Covalence on and a device paired?")
                     .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(entries) { entry in
@@ -321,7 +321,7 @@ private struct MeshHostRow: View {
                     // A session-owning host (Mac/cloud) with no card can't be a dispatch candidate.
                     Text("no presence card").font(.caption).foregroundStyle(.secondary)
                         .help("This host hasn't cast a runner-presence card yet — "
-                            + "it can't be a Carbon dispatch candidate until it does.")
+                            + "it can't be a Covalence dispatch candidate until it does.")
                 } else {
                     // A phone/iPad is a mesh member and a controller, never a dispatch candidate —
                     // so "no presence card" would be misleading. Show its role instead.
@@ -357,7 +357,7 @@ private struct MeshHostRow: View {
         HStack(spacing: 5) {
             if presence.acceptsMeshDispatch {
                 Image(systemName: "paperplane")
-                    .help("Accepts Carbon-dispatched chats")
+                    .help("Accepts Covalence-dispatched chats")
             }
             if peer?.canReceiveSessionTransfer == true {
                 Image(systemName: "arrow.down.doc")
@@ -390,16 +390,16 @@ private struct MeshHostRow: View {
     }
 }
 
-// MARK: - Carbon sessions
+// MARK: - Covalence sessions
 
-/// The Carbon-managed sessions this Mac currently owns, with their rebalance posture.
-private struct CarbonSessionsSection: View {
+/// The Covalence-managed sessions this Mac currently owns, with their rebalance posture.
+private struct CovalenceSessionsSection: View {
     @Environment(AppStore.self) private var store
-    let sessions: [CarbonSessionDiagnostic]
+    let sessions: [CovalenceSessionDiagnostic]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Carbon chats on this Mac").font(.headline)
+            Text("Covalence chats on this Mac").font(.headline)
             ForEach(sessions) { session in
                 HStack(spacing: 8) {
                     Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -442,7 +442,7 @@ private struct ParkedDispatchSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Parked dispatch queue").font(.headline)
-            Text("Waiting for an eligible Carbon host; retried automatically on presence "
+            Text("Waiting for an eligible Covalence host; retried automatically on presence "
                 + "changes and peer connects.")
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(records, id: \.id) { record in

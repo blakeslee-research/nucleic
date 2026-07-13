@@ -46,7 +46,7 @@ let (appProductName, channelDefine): (String, String) = {
 let appDisableIsolationChecks: [SwiftSetting] =
     channelDefine == "NUCLEIC_DEV" ? [] : [.unsafeFlags(["-disable-dynamic-actor-isolation"])]
 
-// The Linux build (docs/CARBON_RUNNER.md §9, docs/CLOUD_RUNTIME.md Phase 2): the headless
+// The Linux build (docs/COVALENCE_RUNNER.md §9, docs/CLOUD_RUNTIME.md Phase 2): the headless
 // `nucleicd` runner host compiles for Linux with the Apple-only surface gated out — no SwiftUI
 // app or spikes, no Apple containerization (the cloud container IS the sandbox;
 // `RunSpec.container` stays nil), CryptoKit backed by swift-crypto inside NucleicProtocol.
@@ -200,11 +200,11 @@ let package = Package(
         // product because the iPhone client links it directly (NucleicCore is host-only).
         .library(name: "NucleicTailnet", targets: ["NucleicTailnet"]),
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
-        // The headless Carbon runner host (docs/CARBON_RUNNER.md §9): the same
+        // The headless Covalence runner host (docs/COVALENCE_RUNNER.md §9): the same
         // NucleicCore runtime as the app, no UI. Runs on a spare Mac (self-host v0) AND on
         // Linux — the runner-container daemon.
         .executable(name: "nucleicd", targets: ["nucleicd"]),
-        // Headless mesh client for runner smoke tests (docs/CARBON_RUNNER.md §0.2 item 2):
+        // Headless mesh client for runner smoke tests (docs/COVALENCE_RUNNER.md §0.2 item 2):
         // pairs from a pairing code, dials the relay, starts a chat, answers approvals over the
         // wire. NucleicProtocol-only, so it builds everywhere — incl. the static musl target.
         .executable(name: "nucleic-smoke", targets: ["nucleic-smoke"]),
@@ -224,13 +224,13 @@ let package = Package(
     ]),
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
-        // The Noise/CBOR crypto on Linux (docs/CARBON_RUNNER.md §9): swift-crypto is the
+        // The Noise/CBOR crypto on Linux (docs/COVALENCE_RUNNER.md §9): swift-crypto is the
         // cross-platform CryptoKit — NucleicProtocol imports it only where CryptoKit is absent
         // (`#if canImport(CryptoKit)`), and the NucleicProtocolTests Noise/enrollment vectors
         // pin the two backends byte-for-byte. Already in the graph transitively (containerization
         // → grpc-swift), so this adds no new resolution.
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
-        // The relay WebSocket on Linux (docs/CARBON_RUNNER.md §9): corelibs-foundation's
+        // The relay WebSocket on Linux (docs/COVALENCE_RUNNER.md §9): corelibs-foundation's
         // URLSessionWebSocketTask rides libcurl's experimental WS support, absent from distro
         // builds — so the runner's socket is SwiftNIO end to end (TLS via NIOSSL, HTTP/1.1
         // upgrade, RFC 6455 client framing). Darwin/iOS keep URLSessionWebSocketTask; these
@@ -340,7 +340,7 @@ let package = Package(
             // LinuxSupport.swift keep the shared signatures compiling; the pure value/spec
             // files — MacVMSpec/MacVMSurface/MacVMPackage/CommandInterceptor — stay) and the
             // Network.framework LAN transport (a runner listens relay/tailnet-first;
-            // docs/CARBON_RUNNER.md §9).
+            // docs/COVALENCE_RUNNER.md §9).
             exclude: onLinux
                 ? [
                     "Container/ContainerEngine.swift",

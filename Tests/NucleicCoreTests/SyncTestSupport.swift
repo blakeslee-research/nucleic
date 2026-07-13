@@ -183,7 +183,7 @@ actor FakeSyncBridge: SyncHostBridge {
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws { sessionAutoShips.append((id, autoShip)) }
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws { sessionShipBranches.append((id, branch)) }
 
-    // Intelligence delegation instrumentation (CARBON_RUNNER §5, item 6).
+    // Intelligence delegation instrumentation (COVALENCE_RUNNER §5, item 6).
     private(set) var intelligenceWorkers:
         [(deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile)] = []
     private(set) var intelligenceWorkerDisconnects: [(deviceID: String, connectionID: String)] = []

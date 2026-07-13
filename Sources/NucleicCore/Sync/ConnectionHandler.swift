@@ -37,7 +37,7 @@ actor ConnectionHandler {
     /// The channel filter from the subscribe; nil = every channel at the peer's scope.
     private var castChannels: Set<String>?
     /// The intelligence-worker profile the peer advertised (`canProvideIntelligence` +
-    /// `intelligenceProfile`, CARBON_RUNNER §5) — non-nil registers it with the host's
+    /// `intelligenceProfile`, COVALENCE_RUNNER §5) — non-nil registers it with the host's
     /// mesh AFM queue. A capability bit without a profile (an older or minimal client) is
     /// synthesized from the peer kind: a Mac is desktop-class, anything else mobile.
     private var clientIntelligenceProfile: IntelligenceWorkerProfile?
@@ -252,7 +252,7 @@ actor ConnectionHandler {
         self.peerKind = peerKind
         self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
         self.clientCasts = hello.clientCaps?.canCast ?? false
-        // Offered AFM execution (CARBON_RUNNER §5): remember the worker profile so
+        // Offered AFM execution (COVALENCE_RUNNER §5): remember the worker profile so
         // `SyncHost.register` can enroll this device in the mesh intelligence queue.
         if hello.clientCaps?.canProvideIntelligence == true {
             self.clientIntelligenceProfile = hello.clientCaps?.intelligenceProfile
@@ -752,7 +752,7 @@ actor ConnectionHandler {
         send(.relayMembership(membership))
     }
 
-    /// Share the owner's runner-pool credential (CARBON_RUNNER item 4). Control scope
+    /// Share the owner's runner-pool credential (COVALENCE_RUNNER item 4). Control scope
     /// only — the credential grants pool management (provision/stop/cap), the same trust tier
     /// as the other control verbs. Called by `SyncHost` after registration.
     func deliverRunnerPoolCredential(_ credential: WireRunnerPoolCredential) {
@@ -760,7 +760,7 @@ actor ConnectionHandler {
         send(.runnerPoolCredential(credential))
     }
 
-    /// Ask this device for the credentials the runner lacks (CARBON_RUNNER §6). Approve
+    /// Ask this device for the credentials the runner lacks (COVALENCE_RUNNER §6). Approve
     /// scope — the same trust that lets a device answer approvals lets it be asked for (and
     /// volunteer) credentials; the reply only ever carries boxes sealed to the runner's key.
     /// Called by `SyncHost` after registration.
@@ -769,7 +769,7 @@ actor ConnectionHandler {
         send(.credentialNeeded(need))
     }
 
-    /// Enroll this connection in the host's mesh AFM queue (CARBON_RUNNER §5) when the
+    /// Enroll this connection in the host's mesh AFM queue (COVALENCE_RUNNER §5) when the
     /// peer offered execution at hello. Approve scope — the same trust bar as the other runner
     /// verbs, and a request's inputs are digests of the user's own sessions. Runs between the
     /// hello and the message loop; `withdrawIntelligenceWorker` (from `close()`) awaits the
@@ -804,14 +804,14 @@ actor ConnectionHandler {
         }
     }
 
-    /// Push one delegated intelligence job at this device (CARBON_RUNNER §5) — the mesh
+    /// Push one delegated intelligence job at this device (COVALENCE_RUNNER §5) — the mesh
     /// AFM queue's send leg. The device answers `ClientMsg.intelligenceResult` with the same id.
     func deliverIntelligenceRequest(_ request: WireIntelligenceRequest) {
         guard grantedScope >= .approve, session != nil else { return }
         send(.intelligenceRequest(request))
     }
 
-    /// Mirror a rotated credential back to this device (CARBON_RUNNER §6), sealed to that
+    /// Mirror a rotated credential back to this device (COVALENCE_RUNNER §6), sealed to that
     /// device's own sealing key — the cloud analogue of `syncClaudeLoginBack`. Approve scope,
     /// same as the need push. Called by `SyncHost` when the runner's credential changed.
     func deliverCredentialUpdate(_ envelope: SealedCredentialEnvelope) {

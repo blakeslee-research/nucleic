@@ -42,7 +42,7 @@ struct NewChatComposer: View {
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
     @State private var useWorktree = true
-    /// Carbon (mesh work queue): run the new chat Here (false) or on Carbon (true) — auto-routed
+    /// Covalence (mesh work queue): run the new chat Here (false) or on Covalence (true) — auto-routed
     /// to the best eligible host on the mesh *other than this Mac*, and kept on the optimal host
     /// between turns. Shown only when a connected peer could actually take it.
     @State private var runOnMesh = false
@@ -174,9 +174,9 @@ struct NewChatComposer: View {
                             ? "Run on an isolated worktree branched from \(effectiveBranch)."
                             : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                     }
-                    // Carbon (mesh work queue): a local project held by an eligible connected
-                    // peer can run on the mesh — "Here" runs it on this Mac; "Carbon" routes it
-                    // to the best OTHER host on the Carbon mesh (never this Mac) with an
+                    // Covalence (mesh work queue): a local project held by an eligible connected
+                    // peer can run on the mesh — "Here" runs it on this Mac; "Covalence" routes it
+                    // to the best OTHER host on the Covalence mesh (never this Mac) with an
                     // acknowledged, idempotent start, and keeps it on the optimal host between
                     // turns. Hidden when no peer could take it (the common single-Mac case), so
                     // the composer stays uncluttered.
@@ -185,21 +185,21 @@ struct NewChatComposer: View {
                         Menu {
                             Picker("Run on", selection: $runOnMesh) {
                                 Text("Here").tag(false)
-                                Text("Carbon").tag(true)
+                                Text("Covalence").tag(true)
                             }
                             .pickerStyle(.inline)
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: runOnMesh
                                     ? "antenna.radiowaves.left.and.right" : "desktopcomputer")
-                                Text(runOnMesh ? "Carbon" : "Here")
+                                Text(runOnMesh ? "Covalence" : "Here")
                                 Image(systemName: "chevron.down").font(.caption2)
                             }
                         }
                         .menuStyle(.button)
                         .menuIndicator(.hidden)
                         .fixedSize()
-                        .help("Where the new chat runs: Here (this Mac), or Carbon — auto-routed to the best other host on your Carbon mesh and moved between hosts as availability changes.")
+                        .help("Where the new chat runs: Here (this Mac), or Covalence — auto-routed to the best other host on your Covalence mesh and moved between hosts as availability changes.")
                     }
                 }
                 Spacer()

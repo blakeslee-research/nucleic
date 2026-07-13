@@ -67,7 +67,7 @@ COPY control-bridge.js /opt/nucleic/control-bridge.js
 # in-sandbox (screenshots, PDFs, scraping, headless end-to-end web checks) without a host round-trip.
 # The `playwright` CLI is global; `playwright install --with-deps chromium` fetches the browser plus
 # the shared libraries it needs (nss, fonts, libx11, …) — resolving the arch-correct Chromium on both
-# arm64 (Apple-silicon sandbox runs) and amd64 (the Carbon runner base), and the build fails loudly
+# arm64 (Apple-silicon sandbox runs) and amd64 (the Covalence runner base), and the build fails loudly
 # via the trailing `--version` if either slice has no browser. Because the agent runs as a non-root
 # uid (see the Grok note above) — and Playwright otherwise caches browsers under $HOME/.cache — the
 # browsers are pinned to a world-readable /opt path via PLAYWRIGHT_BROWSERS_PATH and made a+rX, so

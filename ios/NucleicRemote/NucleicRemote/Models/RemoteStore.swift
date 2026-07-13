@@ -99,7 +99,7 @@ final class RemoteStore: ObservableObject {
     }
 
     /// The mesh's runner-presence cards (Macs / cloud runners advertising capacity), sorted by
-    /// host name — the phone's window into the Carbon dispatch candidate pool. Keyed by the full
+    /// host name — the phone's window into the Covalence dispatch candidate pool. Keyed by the full
     /// `deviceID` (distinct from `PairedHost.fingerprint`), so it's presented as its own section
     /// rather than cross-matched against the directly-paired Macs.
     var meshRunnerCards: [(hostID: String, presence: RunnerPresence)] {
@@ -142,11 +142,11 @@ final class RemoteStore: ObservableObject {
         return (descriptor, candidates)
     }
 
-    /// Dispatch a new chat to the abstract **Carbon** destination from the phone: rank eligible
+    /// Dispatch a new chat to the abstract **Covalence** destination from the phone: rank eligible
     /// hosts by the shared scorer and try them in order, one at a time with a correlated,
     /// idempotent ack (a timeout retries the same candidate once before moving on). On success
     /// routes to the landed session. Mirrors `AppStore.dispatchChatToMesh`. The phone stamps
-    /// itself as the Carbon origin, so the landed session is Carbon-managed (its owner keeps it
+    /// itself as the Covalence origin, so the landed session is Covalence-managed (its owner keeps it
     /// on the optimal host between turns); the phone can't own sessions, so the origin exclusion
     /// is naturally satisfied by every candidate.
     func dispatchChatToMesh(
@@ -165,8 +165,8 @@ final class RemoteStore: ObservableObject {
                     backend: nil, excluding: excluded).first
                 else {
                     showError(tried == 0
-                        ? "No Carbon host can take this chat right now."
-                        : "No Carbon host could take this chat (\(tried) tried).", sessionID: nil)
+                        ? "No Covalence host can take this chat right now."
+                        : "No Covalence host could take this chat (\(tried) tried).", sessionID: nil)
                     return
                 }
                 tried += 1
@@ -179,7 +179,7 @@ final class RemoteStore: ObservableObject {
                 let request = StartChatRequest(
                     projectID: targetProjectID, message: text, model: model, effort: effort,
                     auto: auto, requestID: requestID,
-                    carbonOriginDeviceID: IdentityStore.deviceID())
+                    covalenceOriginDeviceID: IdentityStore.deviceID())
                 var outcome = await sendDispatch(request, on: conn, timeout: .seconds(10))
                 if outcome == nil {
                     outcome = await sendDispatch(request, on: conn, timeout: .seconds(5))
@@ -409,7 +409,7 @@ final class RemoteStore: ObservableObject {
 
     /// "Add a project" (Projects tab): the phone asks a connected host advertising
     /// `canCreateProjects` to clone a git URL and register it (CLOUD_RUNTIME §4.3) — how a
-    /// fresh Carbon runner gets its first project. The outcome arrives asynchronously as
+    /// fresh Covalence runner gets its first project. The outcome arrives asynchronously as
     /// `HostMsg.projectCreated`, correlated by the request id below; the project row itself
     /// rides the dashboard push.
     enum AddProjectState: Equatable {
@@ -2191,7 +2191,7 @@ final class RemoteStore: ObservableObject {
         // Never originated from here (connection-internal, or handled by dedicated loops).
         // `requestPairingCode`/`cancelPairingCode` are sent straight to the chosen host by
         // `requestPairingCode()`/`cancelPairingCode()`, not through this owner-routing switch.
-        // The runner verbs (intelligence results, credential mesh — CARBON_RUNNER §5–6) will
+        // The runner verbs (intelligence results, credential mesh — COVALENCE_RUNNER §5–6) will
         // ride their own executor/vault loops when the phone side lands; nothing routes them here.
         // `createProject` (CLOUD_RUNTIME §4.3) will go straight to a user-chosen host when the
         // phone grows that UI — a brand-new project has no owner to route by.
@@ -2394,7 +2394,7 @@ final class RemoteStore: ObservableObject {
              // "Add a device" mint is handled directly against a live host, not via demoHandle;
              // the demo path short-circuits in `requestPairingCode()` with a stand-in code.
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
-             // Carbon runner verbs (CARBON_RUNNER §5–6) — demo has no runner host.
+             // Covalence runner verbs (COVALENCE_RUNNER §5–6) — demo has no runner host.
              .intelligenceResult, .credentialManifest, .credentialProvision,
              // Remote project creation (CLOUD_RUNTIME §4.3) — demo has no host to clone on.
              .createProject,

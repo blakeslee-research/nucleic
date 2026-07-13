@@ -1,7 +1,7 @@
 # nucleic-runner container image
 
-The Carbon runner's host-of-record container (design:
-[docs/CARBON_RUNNER.md](../../docs/CARBON_RUNNER.md) §2, §9). Extends the
+The Covalence runner's host-of-record container (design:
+[docs/COVALENCE_RUNNER.md](../../docs/COVALENCE_RUNNER.md) §2, §9). Extends the
 [`nucleic-sandbox`](../nucleic-sandbox) image with the `nucleicd` daemon, so a single container
 is both the sync host of record and the agent sandbox — the CLOUD_RUNTIME `RunSpec.container =
 nil` model, where the container *is* the sandbox.

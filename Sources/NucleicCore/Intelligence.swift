@@ -72,7 +72,7 @@ public protocol IntelligenceProviding: Sendable {
     /// provider overrides it.
     func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit
     /// Run one raw text generation on this provider's model — the primitive a mesh-delegated
-    /// intelligence request executes through (docs/CARBON_RUNNER.md §5): the delegating host
+    /// intelligence request executes through (docs/COVALENCE_RUNNER.md §5): the delegating host
     /// ships a pre-rendered `IntelligenceDelegate` template and this device just generates.
     /// `priority` slots the work on the local AFM queue alongside the device's own soft-AI work.
     /// Has a nil default (no model — the executor answers with an error so the host falls back

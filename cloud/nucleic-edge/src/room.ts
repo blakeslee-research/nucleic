@@ -113,8 +113,8 @@ export class Room implements DurableObject {
       return new Response("reserved deviceId", { status: 403 });
     }
 
-    // Relay presence → runner wake (docs/CARBON_RUNNER.md §3): a client arriving in a room
-    // with no host may mean the host is an Carbon runner whose container is asleep — nudge
+    // Relay presence → runner wake (docs/COVALENCE_RUNNER.md §3): a client arriving in a room
+    // with no host may mean the host is an Covalence runner whose container is asleep — nudge
     // the runner control plane, which wakes the pool that registered this room (or 404s an
     // ordinary Mac's room, which is fine). Fire-and-forget so the connect never waits on it.
     if (role === "client" && this.state.getWebSockets("host").length === 0) {
@@ -257,7 +257,7 @@ export class Room implements DurableObject {
     this.broadcastPresence();
   }
 
-  // MARK: - Runner wake (relay presence → pool wake, docs/CARBON_RUNNER.md §3)
+  // MARK: - Runner wake (relay presence → pool wake, docs/COVALENCE_RUNNER.md §3)
 
   /** Last runner-wake attempt (ms) — a reconnect storm from several devices must not hammer
    * the hook; the pool's `/wake` is idempotent anyway, this just saves the round-trips. Plain

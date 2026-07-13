@@ -10,7 +10,7 @@ import Crypto
 import Security
 #endif
 
-/// The device half of the credential mesh (docs/CARBON_RUNNER.md §6, §0.2 item 5): the seam
+/// The device half of the credential mesh (docs/COVALENCE_RUNNER.md §6, §0.2 item 5): the seam
 /// a Mac (or any holding device) uses to answer a runner's `HostMsg.credentialNeeded` from the
 /// credentials it already holds — the Keychain OAuth blob, the managed GitHub token — sealing
 /// each directly to the runner's key so the relay and control plane only ever carry ciphertext.

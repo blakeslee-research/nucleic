@@ -299,8 +299,8 @@ loopback test (real temp git repos + real GRDB + in-memory channel):
 - **Coordinator/Importer/Package** ([Transfer/](../Sources/NucleicCore/Transfer/)):
   `SessionTransferCoordinator` (source, tombstone-before-commit, windowed chunk acks, typed
   errors), `SessionTransferImporter` (dest, stage-non-runnable → activate-on-commit, best-effort
-  native memory carry with fresh-context fallback), `SessionTransferPackage` (items + per-item
-  sha256, bundle built post-accept vs `haveSHAs`).
+  native memory carry with fresh-context fallback), `SessionCarbonCopy` (the Carbon Copy replica —
+  items + per-item sha256, bundle built post-accept vs `haveSHAs`).
 
 **Destination integration (done + tested):** `ConnectionHandler` dispatches the transfer verbs
 gated on `.control` + mac peer (`peerKind` now persisted); `AppStore` owns the importer via a

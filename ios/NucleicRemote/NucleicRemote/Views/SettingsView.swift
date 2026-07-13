@@ -72,7 +72,7 @@ struct SettingsView: View {
                 if !pairedHosts.isEmpty {
                     Section("Mesh") {
                         // A read-only diagnostics view of the mesh as this phone sees it — the
-                        // iOS analogue of the Mac's Carbon Mesh Viewer.
+                        // iOS analogue of the Mac's Covalence Mesh Viewer.
                         NavigationLink {
                             MeshInfoView()
                         } label: {
@@ -137,7 +137,7 @@ struct SettingsView: View {
                     Button {
                         showScanner = true
                     } label: {
-                        Label("Join a Carbon mesh", systemImage: "circle.dotted.and.circle")
+                        Label("Join a Covalence mesh", systemImage: "circle.dotted.and.circle")
                     }
                     Button {
                         showManualPair = true
@@ -438,7 +438,7 @@ struct AddDeviceView: View {
         } header: {
             Text("Scan to join")
         } footer: {
-            Text("On a new iPhone or iPad, open Nucleic Remote ▸ Join a Carbon mesh and scan this. "
+            Text("On a new iPhone or iPad, open Nucleic Remote ▸ Join a Covalence mesh and scan this. "
                  + "It joins the whole group — every Mac and device here.")
         }
 

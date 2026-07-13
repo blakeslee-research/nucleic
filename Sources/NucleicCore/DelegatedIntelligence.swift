@@ -1,7 +1,7 @@
 import Foundation
 import NucleicProtocol
 
-// The runner's replacement for Apple Foundation Models (docs/CARBON_RUNNER.md §5, item 6):
+// The runner's replacement for Apple Foundation Models (docs/COVALENCE_RUNNER.md §5, item 6):
 // one `IntelligenceProviding` implementation that renders each call into a
 // `WireIntelligenceRequest`, runs it through a text-generation backend — the mesh-wide AFM
 // queue (`nucleic.runner.intelligenceMode = mesh`) or a one-shot agent CLI (`agent`) — and

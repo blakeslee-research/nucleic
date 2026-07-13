@@ -52,7 +52,7 @@ struct ProjectsView: View {
             .refreshable { store.refreshSessions() }
             .toolbar {
                 // "Add a project" (CLOUD_RUNTIME §4.3): clone a git URL on a connected host —
-                // how a fresh Carbon runner gets its first project. Hidden when no live
+                // how a fresh Covalence runner gets its first project. Hidden when no live
                 // host advertises `canCreateProjects` (an older Mac would reject the verb).
                 if store.canCreateProject {
                     ToolbarItem(placement: .primaryAction) {

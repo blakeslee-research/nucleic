@@ -1,6 +1,6 @@
 import Foundation
 
-// Linux substitutes for the Apple-only surface NucleicCore leans on (docs/CARBON_RUNNER.md
+// Linux substitutes for the Apple-only surface NucleicCore leans on (docs/COVALENCE_RUNNER.md
 // §9, CLOUD_RUNTIME §3.1). Everything here is `#if`-gated to compile ONLY where the Apple
 // original is absent, so Darwin builds are untouched.
 
@@ -150,7 +150,7 @@ public struct ContainerKillDiagnosis: Sendable, Equatable {
 /// service is never enabled and the throwing members are never reached; they exist so the
 /// shared object graph (AppStore, backends, SessionController signatures) compiles unchanged.
 /// Tier-1 session sandboxes on Linux arrive later via the RunnerPool acquire seam
-/// (docs/CARBON_RUNNER.md §4), not through this type. The pure naming statics mirror the
+/// (docs/COVALENCE_RUNNER.md §4), not through this type. The pure naming statics mirror the
 /// Darwin originals exactly (same channel defines), so names stay identical cross-platform.
 public actor ContainerManager {
     public struct LinuxUnsupported: Error, CustomStringConvertible {
