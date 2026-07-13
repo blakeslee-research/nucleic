@@ -148,12 +148,18 @@ public actor MacVMManager {
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         // Track this as headless (screen-idle) work for the monitor's background overlay: mark it busy
         // for the whole command and stamp the end time so the overlay lingers briefly after it returns.
+        // On the idle→busy edge (no exec was in flight), reset the guest's background-output ring so this
+        // episode's console starts clean instead of trailing whatever the last one left behind — the ring
+        // is otherwise only cleared when the VM stops, so stale output would resurface every time the
+        // monitor re-reads it (e.g. clicking back into the session).
+        let beginsEpisode = (execInFlight[name] ?? 0) == 0
         execInFlight[name, default: 0] += 1
         lastExecActiveAt[name] = Date()
         defer {
             execInFlight[name] = max(0, (execInFlight[name] ?? 0) - 1)
             lastExecActiveAt[name] = Date()
         }
+        if beginsEpisode { await engine.resetBackgroundLog(name: name) }
         return try await engine.run(name: name, command: command, workdir: workdir, env: env, tap: true)
     }
 

@@ -1069,6 +1069,16 @@ public actor MacVMEngine {
         backgroundLogLines[name] ?? []
     }
 
+    /// Reset the guest's background-output ring so a new headless work episode's console starts clean
+    /// rather than trailing the previous one's output. The manager calls this when a `mac_vm_exec` begins
+    /// with no other exec in flight (an idle→busy edge). Without it the ring is only cleared when the VM
+    /// *stops*, so a long-lived guest's console would accumulate every command it ever ran for its whole
+    /// life — and resurface that backlog (historically including the resource probe's `vm_stat` spam)
+    /// whenever the monitor re-reads it, e.g. when the user clicks back into the session.
+    func resetBackgroundLog(name: String) {
+        clearBackgroundLog(name: name)
+    }
+
     /// Append one line to a guest's rolling background-output tail, assigning it the next per-VM id and
     /// evicting the oldest lines past ``maxBackgroundLogLines``. Over-long lines are clipped so a single
     /// runaway line can't defeat the ring's bound.
