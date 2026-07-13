@@ -109,6 +109,8 @@ private struct RunnerSection: View {
     @State private var poolError: String?
     @State private var poolBusy = false
     @State private var pairingCode: String?
+    /// Progress/outcome of the provision → pair choreography (booting, joined, fallback hints).
+    @State private var pairingNote: String?
     @State private var settingsPush: Task<Void, Never>?
     /// Which credential kinds this Mac can hand a runner (COVALENCE_RUNNER §6, item 5) —
     /// computed off `onAppear`/refresh (it touches the Keychain), not per frame.
@@ -166,6 +168,10 @@ private struct RunnerSection: View {
                         .disabled(poolBusy)
                     Button("Refresh") { Task { await refreshStatus() } }
                         .disabled(poolBusy)
+                    // Recovery escape hatch: marks every instance stopped (and destroys live
+                    // containers), so the next Provision is a clean boot with a fresh epoch.
+                    Button("Stop runner", role: .destructive) { stopPool() }
+                        .disabled(poolBusy || (poolStatus?.instances.allSatisfy { $0.state == "stopped" } ?? true))
                     if poolBusy { ProgressView().controlSize(.small) }
                 }
 
@@ -193,9 +199,15 @@ private struct RunnerSection: View {
                     }
                 }
 
+                if let pairingNote {
+                    Text(pairingNote)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let pairingCode {
-                    // The freshly provisioned runner's one-shot join code: pair any mesh device
-                    // with it (the runner then gossips to the rest). Served exactly once per boot.
+                    // The freshly provisioned runner's one-shot join code. This Mac joins with
+                    // it automatically (COVALENCE_RUNNER §3) and gossip introduces the runner
+                    // to the rest of the mesh; it stays visible as a manual fallback.
                     Text(pairingCode)
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
@@ -233,8 +245,18 @@ private struct RunnerSection: View {
         .onChange(of: maxContainers) { _, _ in pushKnobs() }
         .onChange(of: balancerPolicy) { _, _ in pushKnobs() }
         .onChange(of: intelligenceMode) { _, _ in pushKnobs() }
-        .onChange(of: runnerEnabled) { _, on in if on { refreshSharedCredentials() } }
-        .onAppear { if runnerEnabled { refreshSharedCredentials() } }
+        .onChange(of: runnerEnabled) { _, on in
+            if on {
+                refreshSharedCredentials()
+                Task { await refreshStatus() }
+            }
+        }
+        .onAppear {
+            if runnerEnabled {
+                refreshSharedCredentials()
+                Task { await refreshStatus() }
+            }
+        }
     }
 
     private func refreshSharedCredentials() {
@@ -255,17 +277,92 @@ private struct RunnerSection: View {
         }
     }
 
+    /// Provision → wait for the container's first heartbeat → pull the one-shot pairing
+    /// payload → join the mesh with it (COVALENCE_RUNNER §3: the provisioning device completes
+    /// the Noise handshake itself; roster gossip then introduces the runner to every other
+    /// device). Each stage reports instead of silently vanishing.
     private func provision() {
         poolBusy = true
         poolError = nil
+        pairingNote = nil
         Task {
             defer { poolBusy = false }
             do {
                 let client = store.runnerPoolClient()
                 try await client.provision()
-                // Best-effort: the one-shot pairing payload of the container we just booted.
-                // 409/410 (not running yet / already served) just leaves the row hidden.
-                pairingCode = try? await client.pairingCode()
+                pairingNote = "Runner container booting…"
+                guard await waitForHostReady(client) else {
+                    pairingNote = "The runner hasn't reported ready yet — it may still be "
+                        + "booting. Refresh in a moment, or Stop and re-provision."
+                    return
+                }
+                await pairFreshRunner(client)
+                await refreshStatus()
+            } catch {
+                poolError = error.localizedDescription
+                pairingNote = nil
+            }
+        }
+    }
+
+    /// Poll the pool until the host slot's first heartbeat lands (state `ready`, not stale).
+    /// A cached image boots in seconds; a cold pull can take a couple of minutes.
+    private func waitForHostReady(_ client: RunnerPoolClient) async -> Bool {
+        for _ in 0..<40 {
+            if let status = try? await client.status() {
+                poolStatus = status
+                if let host = status.instances.first(where: { $0.instanceId == "host" }),
+                    host.state == "ready", !host.stale {
+                    return true
+                }
+            }
+            try? await Task.sleep(for: .seconds(3))
+        }
+        return false
+    }
+
+    /// Pull the one-shot pairing payload (retrying while nucleicd's control endpoint comes
+    /// up behind the first heartbeat) and complete the mesh join with it.
+    private func pairFreshRunner(_ client: RunnerPoolClient) async {
+        for _ in 0..<10 {
+            do {
+                let code = try await client.pairingCode()
+                pairingCode = code
+                do {
+                    try await store.joinMesh(with: code)
+                    pairingNote = "Runner paired — it appears in the mesh like a sibling Mac, "
+                        + "and your other devices learn it automatically."
+                } catch {
+                    pairingNote = "Got the pairing code, but auto-join failed "
+                        + "(\(error.localizedDescription)). Paste the code below into "
+                        + "Add device ▸ Join link."
+                }
+                return
+            } catch RunnerPoolClient.Error.pairingUnavailable(let status) where status == 410 {
+                // One-shot already served this boot: either this runner is already paired
+                // (fine) or the earlier consumer lost it — only a restart re-arms it.
+                pairingNote = "This runner's one-shot pairing code was already used. If it "
+                    + "isn't in your mesh, Stop the runner and provision again."
+                return
+            } catch {
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        pairingNote = "Couldn't fetch the pairing code from the runner — Stop and provision "
+            + "again to re-arm it."
+    }
+
+    /// Stop every container in the pool. The recovery path for a wedged/stale host — the next
+    /// Provision then boots clean with a fresh fencing epoch.
+    private func stopPool() {
+        poolBusy = true
+        poolError = nil
+        Task {
+            defer { poolBusy = false }
+            do {
+                try await store.runnerPoolClient().stopAll()
+                pairingCode = nil
+                pairingNote = nil
                 await refreshStatus()
             } catch {
                 poolError = error.localizedDescription

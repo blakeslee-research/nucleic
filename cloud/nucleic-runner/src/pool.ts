@@ -269,11 +269,20 @@ export class RunnerPoolCore {
     return json({ settings: next });
   }
 
-  /** Boot (or confirm) the host-of-record container. Idempotent. */
+  /** Boot (or confirm) the host-of-record container. Idempotent while the host is live —
+   * but a host whose heartbeat has gone stale is dead or wedged (the container crashed,
+   * was evicted, or never really started), and `alreadyRunning` would wedge the pool
+   * forever: nothing else ever restarts the host slot. Treat stale as stopped and re-boot
+   * with a fresh epoch — the bumped epoch fences any zombie that is somehow still writing,
+   * and the container driver's start is a no-op on a container that is actually running. */
   private async provision(): Promise<Response> {
     const instances = await this.instances();
     const existing = instances.find((i) => i.instanceId === "host");
-    if (existing && existing.state !== "stopped") {
+    const hostIsLive =
+      existing &&
+      existing.state !== "stopped" &&
+      this.now() - existing.lastSeenAt <= HEARTBEAT_STALE_MS;
+    if (hostIsLive) {
       return json({ instanceId: "host", epoch: existing.epoch, alreadyRunning: true });
     }
     const settings = await this.settings();
@@ -424,6 +433,14 @@ export class RunnerPoolCore {
     const toStop = new Set<string>();
     for (const sb of sandboxes) {
       const idle = sb.sessions === 0 && now - sb.lastActiveAt >= settings.idleTimeoutSeconds * 1000;
+      // A sandbox that stopped heartbeating is gone or wedged — its reported session count
+      // is a ghost. Reap it regardless of `sessions`, or a dead sandbox that last reported
+      // work holds a maxContainers slot forever.
+      const dead = now - sb.lastSeenAt > HEARTBEAT_STALE_MS;
+      if (dead) {
+        toStop.add(sb.instanceId);
+        continue;
+      }
       if (idle || toStop.size < overCap) {
         if (sb.sessions === 0) toStop.add(sb.instanceId);
       }

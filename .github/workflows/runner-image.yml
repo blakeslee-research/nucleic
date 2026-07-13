@@ -35,6 +35,12 @@ on:
       - containers/nucleic-runner/**
       - scripts/build-nucleicd-linux.sh
       - .github/workflows/runner-image.yml
+      # The image's real payload is the nucleicd binary — a Swift change (nucleicd or the
+      # NucleicCore/NucleicProtocol graph it links) that never rebuilds the image ships a
+      # silently stale daemon to every runner. Package.* pin the dependency graph.
+      - Sources/**
+      - Package.swift
+      - Package.resolved
   workflow_dispatch:
     inputs:
       tag:
@@ -186,3 +192,37 @@ jobs:
         run: |
           docker logout registry.cloudflare.com || true
           rm -rf "$DOCKER_CONFIG"
+
+  # Cloudflare pins the `containers` image DIGEST at Worker deploy time — a re-pushed :v1 tag
+  # reaches production only when the Worker is redeployed. So every successful image publish
+  # rolls the Worker (same steps as runner-deploy.yml; shared concurrency group so the two
+  # never interleave).
+  deploy-worker:
+    needs: build-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: runner-worker-deploy
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: cloud/nucleic-runner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # No lockfile in cloud/nucleic-runner (dev deps only, pinned exactly in package.json).
+      - run: npm install
+      - name: Test + typecheck + dry-run
+        run: npm test && npm run typecheck && npm run check
+      - name: Deploy (rolls out the fresh image digest)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npm run deploy
+      - name: Live health check
+        run: |
+          code=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' https://runner.nucleic.blakeslee.xyz/health)
+          echo "health: HTTP $code"
+          test "$code" = 200

@@ -41,11 +41,17 @@ private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) 
 }
 #endif
 
-/// The runner's loopback control endpoint (docs/COVALENCE_RUNNER.md §0.2 item 3d, §11.3): a
-/// tiny HTTP listener on `127.0.0.1:<port>` (default 9200 — `NUCLEICD_CONTROL_PORT` in
-/// cloud/nucleic-runner/src/container.ts) that the `RunnerContainer` DO proxies into. Never
-/// exposed beyond loopback; inside Cloudflare Containers it is only reachable through the
-/// Worker's authenticated `GET /v1/pool/pairing` route.
+/// The runner's control endpoint (docs/COVALENCE_RUNNER.md §0.2 item 3d, §11.3): a tiny HTTP
+/// listener on `<bindAddress>:<port>` (default port 9200 — `NUCLEICD_CONTROL_PORT` in
+/// cloud/nucleic-runner/src/container.ts) that the `RunnerContainer` DO proxies into.
+///
+/// The bind address matters: inside a Cloudflare Container, the Worker's
+/// `getTcpPort(9200).fetch(…)` arrives over the container's *virtual network interface*, not
+/// loopback — a `127.0.0.1` listener is unreachable from the DO (every pairing proxy call
+/// 500s), so pool mode binds `0.0.0.0`. That is still private: Cloudflare container ports are
+/// only reachable through this DO's authenticated proxy, never the public internet. A
+/// self-hosted runner (no pool, `NUCLEIC_RUNNER_CONTROL_PORT` opt-in) keeps the loopback
+/// default — there the port genuinely would be host-reachable.
 ///
 ///   GET /pairing  → the one-shot `nucleic://pair?d=…` payload for the provisioning channel:
 ///                   mint → serve → **burn** (subsequent calls answer 410 Gone), mirroring
@@ -58,6 +64,7 @@ private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) 
 /// loop.
 final class ControlEndpoint: @unchecked Sendable {
     private let port: UInt16
+    private let bindAddress: String
     private let mintPairing: @Sendable () async -> String?
 
     private let lock = NSLock()
@@ -65,8 +72,12 @@ final class ControlEndpoint: @unchecked Sendable {
     private var pairingServed = false
     private var acceptLoop: Task<Void, Never>?
 
-    init(port: UInt16, mintPairing: @escaping @Sendable () async -> String?) {
+    init(
+        port: UInt16, bindAddress: String = "127.0.0.1",
+        mintPairing: @escaping @Sendable () async -> String?
+    ) {
         self.port = port
+        self.bindAddress = bindAddress
         self.mintPairing = mintPairing
     }
 
@@ -74,7 +85,8 @@ final class ControlEndpoint: @unchecked Sendable {
         let description: String
     }
 
-    /// Bind + listen on loopback, then serve until `stop()`. Throws if the port can't be bound.
+    /// Bind + listen on `bindAddress`, then serve until `stop()`. Throws if the port can't be
+    /// bound.
     func start() throws {
         let fd = socket(AF_INET, sockStreamType, 0)
         guard fd >= 0 else {
@@ -87,7 +99,13 @@ final class ControlEndpoint: @unchecked Sendable {
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_addr.s_addr = inet_addr(bindAddress)
+        // inet_addr's error value (INADDR_NONE, all-ones — a macro that doesn't import
+        // uniformly across the three libcs). 255.255.255.255 isn't a bindable address anyway.
+        guard addr.sin_addr.s_addr != in_addr_t(UInt32.max) else {
+            posixCloseFD(fd)
+            throw ControlEndpointError(description: "invalid bind address \(bindAddress)")
+        }
         let bound = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 posixBind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -95,7 +113,7 @@ final class ControlEndpoint: @unchecked Sendable {
         }
         guard bound == 0 else {
             posixCloseFD(fd)
-            throw ControlEndpointError(description: "bind(127.0.0.1:\(port)) failed: \(String(cString: strerror(errno)))")
+            throw ControlEndpointError(description: "bind(\(bindAddress):\(port)) failed: \(String(cString: strerror(errno)))")
         }
         guard listen(fd, 4) == 0 else {
             posixCloseFD(fd)
