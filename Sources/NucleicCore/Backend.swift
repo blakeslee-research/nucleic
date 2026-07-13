@@ -639,6 +639,13 @@ public protocol AgentBackend: Sendable {
     /// support this; every other call (and any backend without the notion) is a no-op.
     func skipToolCall(_ call: ToolCall) async
 
+    /// Resolve a "host command looks hung" alert the harness raised for an in-flight host command
+    /// (see `ProcessStallMonitor`). `kill` tears down that command's whole process tree — the running
+    /// `host_exec` then returns a real terminated result; otherwise the alert is dismissed and the
+    /// command keeps running. No-op for a `stallID` with no live alert (already resolved / wrong
+    /// backend).
+    func resolveProcessStall(stallID: String, kill: Bool) async
+
     /// Terminate the process/connection and release resources.
     func shutdown() async
 }
@@ -647,6 +654,10 @@ extension AgentBackend {
     /// Default: nothing to skip. Backends without abandonable in-flight tool calls (Codex, Grok)
     /// inherit this no-op.
     public func skipToolCall(_ call: ToolCall) async {}
+
+    /// Default: no host-command stall alerts to resolve. Backends that don't run host commands
+    /// inherit this no-op.
+    public func resolveProcessStall(stallID: String, kill: Bool) async {}
 }
 
 public enum BackendError: Error, Sendable {

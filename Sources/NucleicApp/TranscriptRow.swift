@@ -149,6 +149,10 @@ struct TranscriptRow: View, Equatable {
     /// give up on the (apparently stuck) call. `nil` hides the button (e.g. archived or peer-owned
     /// sessions). Only a running host/VM exec tool row surfaces it.
     var onSkip: ((ToolCall) -> Void)? = nil
+    /// Invoked with a stall alert's id and whether to kill (true) or dismiss (false) when the user
+    /// acts on a "host command looks hung" alert row. `nil` hides the buttons (archived / peer-owned
+    /// sessions). Only the stall-alert note surfaces it.
+    var onResolveStall: ((String, Bool) -> Void)? = nil
 
     /// Row identity for SwiftUI's diff (via `.equatable()` at the transcript's ForEach).
     /// The closure properties make the default structural comparison always-false, so every
@@ -162,6 +166,7 @@ struct TranscriptRow: View, Equatable {
             && (lhs.onLogin == nil) == (rhs.onLogin == nil)
             && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
             && (lhs.onSkip == nil) == (rhs.onSkip == nil)
+            && (lhs.onResolveStall == nil) == (rhs.onResolveStall == nil)
     }
 
     var body: some View {
@@ -537,6 +542,17 @@ struct TranscriptRow: View, Equatable {
             // A "VM opened" note reads as a one-click prompt to surface the monitor panel for this
             // chat, rather than a plain log line — the VM-side sibling of the auth-error "Log in" row.
             VMMonitorNoteRow(text: note.text, icon: note.icon ?? "display", onOpen: onOpenVMMonitor)
+        case .note(let note) where note.processStall.map({ $0.resolution == nil }) ?? false:
+            // A live "host command looks hung" alert: a distinct amber row with a Kill button (reaps
+            // the whole process tree) and a Keep-waiting dismiss — unless it was already resolved (its
+            // resolution note flipped `store.resolvedStalls`), in which case it reads as a plain line.
+            let stall = note.processStall!
+            ProcessStallRow(
+                text: note.text,
+                pidCount: stall.pidCount,
+                resolved: store.resolvedStalls.contains(stall.id),
+                onKill: onResolveStall.map { act in { act(stall.id, true) } },
+                onDismiss: onResolveStall.map { act in { act(stall.id, false) } })
         case .note(let note):
             label(note.icon ?? "arrow.triangle.branch", note.text, .secondary)
         case .raw(let raw):
@@ -681,6 +697,49 @@ private struct VMMonitorNoteRow: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(palette.accent)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// The in-chat rendering for a live "host command looks hung" alert — the harness raised it when a
+/// running `host_exec` command went silent with near-zero CPU (see `ProcessStallMonitor`). It reads
+/// as an amber warning row with **Kill** (tears down the command's whole process tree) and **Keep
+/// waiting** (dismiss the alert; the command runs on). Once resolved — killed, dismissed, or the
+/// command ended on its own — the buttons give way to a muted "resolved" note, and the follow-up
+/// resolution line explains how it ended. Buttons are absent (`onKill == nil`) for archived or
+/// peer-owned sessions, degrading to a plain warning line.
+private struct ProcessStallRow: View {
+    @Environment(\.appPalette) private var palette
+    let text: String
+    let pidCount: Int
+    let resolved: Bool
+    let onKill: (() -> Void)?
+    let onDismiss: (() -> Void)?
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption).foregroundStyle(palette.attention).frame(width: 16)
+            Text(text)
+                .font(.callout).foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            if resolved {
+                Text("resolved").font(.caption).foregroundStyle(.secondary)
+            } else if let onKill, let onDismiss {
+                Button(action: onKill) {
+                    Label(
+                        pidCount > 1 ? "Kill (\(pidCount) processes)" : "Kill",
+                        systemImage: "xmark.octagon")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(palette.danger)
+                Button("Keep waiting", action: onDismiss)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
             Spacer(minLength: 0)
         }

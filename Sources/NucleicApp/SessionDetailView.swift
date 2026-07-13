@@ -1058,7 +1058,15 @@ struct SessionDetailView: View {
                             // no remote-Skip command yet, so it stays hidden there.
                             onSkip: (isArchived || store.openHostID != nil)
                                 ? nil
-                                : { call in Task { await store.skipOpenSessionToolCall(call) } })
+                                : { call in Task { await store.skipOpenSessionToolCall(call) } },
+                            // Same gating as Skip: a hung-host-command alert's Kill/Keep-waiting act on
+                            // the local session's own in-flight command; hidden for archived or
+                            // peer-owned (mesh-viewed) sessions.
+                            onResolveStall: (isArchived || store.openHostID != nil)
+                                ? nil
+                                : { stallID, kill in
+                                    Task { await store.resolveOpenSessionStall(stallID, kill: kill) }
+                                })
                             .equatable()
                             .id(item.id)
                     }

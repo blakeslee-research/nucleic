@@ -2996,6 +2996,21 @@ public final class AppStore: ConflictArbiter {
         await controllers[id]?.interrupt()
     }
 
+    /// Stall ids for which a "host command looks hung" alert has been resolved (killed / dismissed /
+    /// exited / resumed). Read by the transcript's alert row to hide its Kill/Keep-waiting buttons
+    /// once the alert is closed out. Rebuilt from events on session load, so it survives resume.
+    public private(set) var resolvedStalls: Set<String> = []
+
+    /// The user acted on a "host command looks hung" alert in the transcript: `kill` tears down that
+    /// command's whole process tree (the running `host_exec` then returns a terminated result),
+    /// otherwise the alert is dismissed and the command keeps running. Optimistically marks the alert
+    /// resolved so its button retires immediately; the backend then emits the authoritative
+    /// resolution note.
+    public func resolveProcessStall(_ stallID: String, kill: Bool, inSession id: SessionID) async {
+        resolvedStalls.insert(stallID)
+        await controllers[id]?.resolveProcessStall(stallID: stallID, kill: kill)
+    }
+
     /// Local branches in a project's repo, for the new-chat base-branch selector.
     /// Falls back to the project's default branch on any error.
     public func branches(in project: Project) async -> [String] {
@@ -5897,6 +5912,14 @@ public final class AppStore: ConflictArbiter {
         await controller.skipToolCall(call)
     }
 
+    /// Resolve a "host command looks hung" alert in the open session — the transcript row's Kill /
+    /// Keep-waiting buttons. `kill` reaps the command's whole process tree; otherwise the alert is
+    /// dismissed and the command runs on.
+    public func resolveOpenSessionStall(_ stallID: String, kill: Bool) async {
+        guard openHostID == nil, let sessionID = openSessionID else { return }
+        await resolveProcessStall(stallID, kill: kill, inSession: sessionID)
+    }
+
     public func renameOpenSession(to title: String) async {
         if await sendToOpenSessionOwner({ .renameSession($0, title) },
             onSent: { if var s = openSession { s.title = title; openSession = s } }) { return }
@@ -6554,6 +6577,13 @@ public final class AppStore: ConflictArbiter {
     private func ingestUI(_ sessionID: SessionID, _ event: AgentEvent) async {
         guard let controller = controllers[sessionID] else { return }
         await handleNvrsionEvent(sessionID, controller, event)
+        // A "host command looks hung" alert closing out (killed/dismissed/exited/resumed): record its
+        // stall id so the alert row retires its Kill button. Runs on replay too, so a resumed session
+        // shows already-resolved alerts as resolved. Live alerts (resolution == nil) need no state —
+        // the row shows the button until a resolution arrives.
+        if case .note(let note) = event.kind, let stall = note.processStall, stall.resolution != nil {
+            resolvedStalls.insert(stall.id)
+        }
         // The account-wide rate-limit window the CLI reports out of band: mirror the
         // latest one as the coarse fallback for the global quota indicator.
         if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }

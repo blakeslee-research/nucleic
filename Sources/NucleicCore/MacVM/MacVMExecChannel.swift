@@ -30,6 +30,11 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
     private var stdoutAcc = Data()
     private var stderrAcc = Data()
 
+    /// Most recent guest stdout/stderr chunk — the sign of life the stall monitor reads. The remote
+    /// pid lives in the VM, so ``supportsHostCPUSampling`` stays `false` (output-idle only).
+    private let activity = ActivityClock()
+    var lastActivityNanos: UInt64 { activity.lastNanos }
+
     // Guarded by `lock`.
     private var finished = false
     private var exitCode: Int32?
@@ -186,6 +191,7 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
         _ bytes: Data, into cont: AsyncThrowingStream<Data, Error>.Continuation,
         accumulator: inout Data
     ) {
+        activity.bump()
         accumulator.append(bytes)
         while let nl = accumulator.firstIndex(of: 0x0A) {
             let line = accumulator.subdata(in: accumulator.startIndex..<nl)

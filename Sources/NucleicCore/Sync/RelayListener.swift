@@ -89,8 +89,10 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
         if let socket {
             pump(socket)
         } else {
-            // connect() failed (or was never called): self-heal instead of starting dead.
-            redial()
+            // connect() failed (or was never called): self-heal instead of starting dead. We already
+            // hold `lock` here, so use the lock-held half — calling `redial()` (which re-acquires the
+            // non-recursive `lock`) would reentrant-deadlock this thread and wedge the listener.
+            redialLocked()
         }
         startWatchdogLocked()
         return stream

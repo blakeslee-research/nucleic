@@ -1400,6 +1400,12 @@ public actor SessionController {
         await backend.skipToolCall(call)
     }
 
+    /// Resolve a "host command looks hung" alert the harness raised: `kill` tears down the command's
+    /// whole process tree; otherwise the alert is dismissed and the command keeps running.
+    public func resolveProcessStall(stallID: String, kill: Bool) async {
+        await backend.resolveProcessStall(stallID: stallID, kill: kill)
+    }
+
     // MARK: - Config (applies to subsequent turns)
 
     public func rename(_ title: String) async {
