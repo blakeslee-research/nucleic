@@ -332,6 +332,14 @@ public final class AppStore: ConflictArbiter {
     @ObservationIgnored private var imageUpdateCheckTask: Task<Void, Never>?
 
     public private(set) var summaries: [SessionSummary] = []
+
+    /// Every local turn that must keep executing continuously, including provisioning, approval
+    /// waits, subagents, and Scratch chats. The app's Smart Sleep policy observes this count and
+    /// leases the closed-lid override while it is nonzero.
+    public var localTurnInFlightCount: Int {
+        summaries.lazy.filter { $0.hostID == nil && $0.status.hasTurnInFlight }.count
+    }
+
     /// Captured ideas (the home "to-do" inbox), most-recently-updated first.
     public private(set) var todos: [Todo] = []
     /// Drives the global quick-add to-do sheet (toggled by the Cmd-T command).
@@ -8815,6 +8823,26 @@ extension AppStore: SyncHostBridge {
         Task { [weak self] in await self?.recoverInterruptedTransfers() }
         // …and to place any chats parked in the durable mesh-dispatch queue on a freed runner.
         Task { [weak self] in await self?.retryQueuedMeshDispatches() }
+    }
+
+    /// Reconcile all mesh projections after macOS wakes (including a Dark Wake maintenance
+    /// window). Live connections pull replacement session/dashboard snapshots and re-subscribe
+    /// with durable cast cursors; stale LAN/relay sockets are dropped so their normal reconnect
+    /// bootstrap performs the same catch-up. This makes changes accumulated between wake windows
+    /// replay instead of relying on best-effort live broadcasts.
+    public func reconcileMeshAfterWake() async {
+        guard syncHost != nil else { return }
+        await peerClient?.refreshAfterWake()
+        await peerClient?.setLocalAddresses(await currentLocalAddresses())
+        meshDiag(.peer, "mesh reconciliation requested after wake")
+    }
+
+    /// Lightweight counterpart used by Smart Sleep's Dark Wake poll. It requests durable
+    /// snapshots/cast gaps without deliberately cycling healthy sockets; if macOS suspended the
+    /// task, the next Dark Wake simply resumes it and performs the missed catch-up.
+    public func reconcileMeshDuringDarkWake() async {
+        guard syncHost != nil else { return }
+        await peerClient?.refreshAfterWake(reconnectStaleTransports: false)
     }
 
     /// Collapse a Mac's **superseded mesh identities** (the "same Mac showing N times" bug). A Mac
