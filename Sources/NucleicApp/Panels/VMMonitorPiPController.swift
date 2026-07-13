@@ -52,6 +52,9 @@ final class VMMonitorPiPSnapshotStore {
 
     /// Latest still per session, keyed by session id. Republished as grabs land; fan cards read from here.
     private(set) var snapshots: [SessionID: NSImage] = [:]
+    /// Overlay state captured alongside each still. Fan cards are intentionally not live monitors, so the
+    /// cache must explicitly carry this state as well as pixels or they appear active regardless of the VM.
+    private(set) var overlayStates: [SessionID: VMMonitorOverlayState] = [:]
 
     /// The sessions to keep stills for (the deck's non-featured candidates) and the store to capture with.
     private var sessions: [Session] = []
@@ -75,6 +78,7 @@ final class VMMonitorPiPSnapshotStore {
         self.sessions = sessions
         // Drop stills for sessions no longer in the deck so a card can't flash a stale grab from before.
         snapshots = snapshots.filter { ids.contains($0.key) }
+        overlayStates = overlayStates.filter { ids.contains($0.key) }
         guard !sessions.isEmpty else { clear(); return }
         if !unchanged || captureTask == nil { restart() }
     }
@@ -82,12 +86,16 @@ final class VMMonitorPiPSnapshotStore {
     /// The latest still for a session, or `nil` while its first grab is still in flight.
     func image(for id: SessionID) -> NSImage? { snapshots[id] }
 
+    /// The paused/background-working/waiting treatment belonging to the latest candidate-state pass.
+    func overlayState(for id: SessionID) -> VMMonitorOverlayState? { overlayStates[id] }
+
     /// Stop capturing and drop every still — the deck is gone (PiP hidden/closed or down to one VM).
     func clear() {
         captureTask?.cancel()
         captureTask = nil
         sessions = []
         if !snapshots.isEmpty { snapshots = [:] }
+        if !overlayStates.isEmpty { overlayStates = [:] }
     }
 
     private func restart() {
@@ -111,11 +119,21 @@ final class VMMonitorPiPSnapshotStore {
             let names = [MacVMManager.vmName(for: session.id), MacVMManager.linuxVMName(for: session.id)]
             guard let entry = running.first(where: { names.contains($0.name) }) else {
                 snapshots[session.id] = nil
+                overlayStates[session.id] = nil
                 continue
             }
             if let data = await store.captureMacVMScreenData(name: entry.name),
                let image = await Self.decode(data) {
                 snapshots[session.id] = image
+            }
+            if entry.paused {
+                overlayStates[session.id] = .paused
+            } else if await store.macVMWorkingInBackground(name: entry.name) {
+                overlayStates[session.id] = .workingInBackground
+            } else if !(await store.macVMIsInUse(name: entry.name)) {
+                overlayStates[session.id] = .waiting
+            } else {
+                overlayStates[session.id] = nil
             }
         }
     }
@@ -647,10 +665,15 @@ private struct VMMonitorPiPSnapshotCard: View {
     var body: some View {
         ZStack {
             if let image = store.image(for: sessionID) {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.medium)
-                    .aspectRatio(image.size.width / image.size.height, contentMode: .fit)
+                ZStack {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.medium)
+                    if let state = store.overlayState(for: sessionID) {
+                        VMMonitorStateOverlay(state: state)
+                    }
+                }
+                .aspectRatio(image.size.width / image.size.height, contentMode: .fit)
             } else {
                 Color.black
             }

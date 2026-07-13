@@ -260,68 +260,21 @@ struct VMMonitorPanel: View {
     /// moving — shown while a `mac_vm_exec` command runs without any computer-use action driving the UI.
     /// It deliberately matches the paused overlay so both inactive-looking monitor states read alike.
     private var backgroundWorkingOverlay: some View {
-        ZStack {
-            Color(white: 0.08).opacity(0.72)
-            VStack(spacing: 10) {
-                Image(systemName: "apple.terminal.circle.fill")
-                    .font(.system(size: 40, weight: .semibold))
-                Text("Working in the background…")
-                    .font(.title3.weight(.semibold))
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .environment(\.colorScheme, .dark)
-        }
-        .transition(.opacity)
-        .allowsHitTesting(false)  // read-only monitor: never intercept clicks
+        VMMonitorStateOverlay(state: .workingInBackground)
     }
 
     /// The "Paused" state over a suspended guest's frozen still: a much-darker-gray, almost-black wash to
     /// mute the frame (it's stopped, not live) plus a white pause glyph and the word "Paused". The frame
     /// underneath is the screenshot captured the instant the VM was suspended.
     private var pausedOverlay: some View {
-        ZStack {
-            // A much-darker-gray, almost-black wash — opaque enough to clearly read as "paused/inactive"
-            // while still letting the frozen frame show through underneath.
-            Color(white: 0.08).opacity(0.72)
-            VStack(spacing: 10) {
-                Image(systemName: "pause.circle.fill")
-                    .font(.system(size: 40, weight: .semibold))
-                Text("Paused")
-                    .font(.title3.weight(.semibold))
-            }
-            .foregroundStyle(.white)  // white glyph + label for contrast on the dark wash
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .environment(\.colorScheme, .dark)  // keep the badge's material dark so the white text reads
-        }
-        .transition(.opacity)
-        .allowsHitTesting(false)  // read-only monitor: never intercept clicks
+        VMMonitorStateOverlay(state: .paused)
     }
 
     /// A powered-on guest with no agent operation in flight. Matches the Paused treatment so both
     /// inactive states are immediately legible, while the hourglass distinguishes available-and-idle
     /// from deliberately frozen.
     private var waitingOverlay: some View {
-        ZStack {
-            Color(white: 0.08).opacity(0.62)
-            VStack(spacing: 10) {
-                Image(systemName: "hourglass.circle.fill")
-                    .font(.system(size: 40, weight: .semibold))
-                Text("Waiting…")
-                    .font(.title3.weight(.semibold))
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .environment(\.colorScheme, .dark)
-        }
-        .transition(.opacity)
-        .allowsHitTesting(false)
+        VMMonitorStateOverlay(state: .waiting)
     }
 
     /// Poll the VM's state + screen while the panel is on screen. Keeps the last good frame across a
@@ -458,6 +411,55 @@ struct VMMonitorPanel: View {
             ""
         case .handedToPiP:
             "This VM is showing in the floating Picture in Picture window."
+        }
+    }
+}
+
+/// The presentation state laid over a VM framebuffer. Shared by the live monitor and the PiP deck's
+/// lazily refreshed fan cards so an inactive card communicates the same state when it is promoted.
+enum VMMonitorOverlayState: Equatable {
+    case paused
+    case workingInBackground
+    case waiting
+}
+
+/// The shared full-frame treatment for a paused, headless-busy, or idle guest. Keeping this in one view
+/// prevents the optimized snapshot cards from drifting visually from the featured live monitor.
+struct VMMonitorStateOverlay: View {
+    let state: VMMonitorOverlayState
+
+    var body: some View {
+        ZStack {
+            Color(white: 0.08).opacity(state == .waiting ? 0.62 : 0.72)
+            VStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 40, weight: .semibold))
+                Text(label)
+                    .font(.title3.weight(.semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .environment(\.colorScheme, .dark)
+        }
+        .transition(.opacity)
+        .allowsHitTesting(false)
+    }
+
+    private var icon: String {
+        switch state {
+        case .paused: "pause.circle.fill"
+        case .workingInBackground: "apple.terminal.circle.fill"
+        case .waiting: "hourglass.circle.fill"
+        }
+    }
+
+    private var label: String {
+        switch state {
+        case .paused: "Paused"
+        case .workingInBackground: "Working in the background…"
+        case .waiting: "Waiting…"
         }
     }
 }
