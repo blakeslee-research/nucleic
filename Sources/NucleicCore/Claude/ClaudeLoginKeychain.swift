@@ -111,25 +111,28 @@ public enum ClaudeLoginKeychain {
     // MARK: - Keychain I/O
 
     #if canImport(Security)
-    /// Nucleic's private OAuth JSON. On the first read only, an already-authorized Claude Code item
-    /// is adopted without UI; an item that would require a panel is ignored.
+    /// Nucleic's private OAuth JSON, reconciled with Claude Code's own login item when that item is
+    /// already readable without UI. Checking the external item on every read is intentional:
+    /// `claude /login` replaces or refreshes that value, and Nucleic must adopt the newer login
+    /// instead of continuing to export its stale private snapshot into control containers.
     static func read() -> String? {
         guard !disabled else { return nil }
-        if let data = KeychainOwnedAccess.copyData(ownedIdentity) {
-            return String(data: data, encoding: .utf8)
-        }
+        let owned = KeychainOwnedAccess.copyData(ownedIdentity)
+            .flatMap { String(data: $0, encoding: .utf8) }
         let legacyIdentity: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: legacyService,
         ]
-        guard let data = KeychainOwnedAccess.copyLegacyDataWithoutUI(legacyIdentity),
-              let json = String(data: data, encoding: .utf8), isValidLogin(json)
-        else { return nil }
-        var owned = ownedIdentity
-        owned[kSecValueData as String] = data
-        guard KeychainOwnedAccess.set(owned, label: "Nucleic Claude login") == errSecSuccess
-        else { return nil }
-        return json
+        let externalData = KeychainOwnedAccess.copyLegacyDataWithoutUI(legacyIdentity)
+        let external = externalData.flatMap { String(data: $0, encoding: .utf8) }
+        guard let preferred = preferredLogin(owned: owned, external: external) else { return nil }
+
+        if preferred == external, preferred != owned, let externalData {
+            var item = ownedIdentity
+            item[kSecValueData as String] = externalData
+            _ = KeychainOwnedAccess.set(item, label: "Nucleic Claude login")
+        }
+        return preferred
     }
 
     /// Writes only Nucleic's item. Claude Code's external Keychain item is never modified.
@@ -179,4 +182,22 @@ public enum ClaudeLoginKeychain {
         }
     }
     #endif
+
+    /// Select the freshest usable login between Nucleic's private copy and Claude Code's own
+    /// Keychain value. The external value wins only when it is demonstrably newer, which makes a
+    /// completed `claude /login` flow into the next control turn without letting an older host CLI
+    /// snapshot clobber a refresh token advanced by a container. Invalid owned data is repairable
+    /// from a valid external login; equal/unknown expiries preserve the owned lineage.
+    static func preferredLogin(owned: String?, external: String?) -> String? {
+        let ownedValid = owned.flatMap { isValidLogin($0) ? $0 : nil }
+        let externalValid = external.flatMap { isValidLogin($0) ? $0 : nil }
+
+        guard let ownedValid else { return externalValid }
+        guard let externalValid,
+              let ownedExpiry = expiresAt(ownedValid),
+              let externalExpiry = expiresAt(externalValid),
+              externalExpiry > ownedExpiry
+        else { return ownedValid }
+        return externalValid
+    }
 }
