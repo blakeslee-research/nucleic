@@ -296,12 +296,13 @@ private struct GeneralSettingsTab: View {
             }
 
             Section("Power") {
-                Toggle("Keep the Mac awake (block sleep)", isOn: $blockSleep)
+                Toggle("Block Sleep", isOn: $blockSleep)
                     .onChange(of: blockSleep) { _, isOn in
                         SleepBlocker.shared.setEnabled(isOn)  // start/stop the assertion immediately
                     }
                 Text("Prevents your Mac from going to sleep while Nucleic is running, so long chats, "
-                     + "builds, and agent work aren't interrupted. The display can still sleep.")
+                     + "builds, and agent work aren't interrupted, even when the lid is closed. "
+                     + "The display can still sleep.")
                     .settingsCaption()
             }
 
