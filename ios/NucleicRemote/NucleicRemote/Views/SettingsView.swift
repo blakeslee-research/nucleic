@@ -9,6 +9,9 @@ struct SettingsView: View {
     @State private var showScanner = false
     @State private var showManualPair = false
     @State private var showAddDevice = false
+    @State private var showRenameDevice = false
+    @State private var deviceName = IdentityStore.deviceName()
+    @State private var deviceNameDraft = ""
     /// Bumped after removing a paired Mac so the "Paired Macs" list re-reads the registry (mesh P3).
     @State private var pairedHostsToken = UUID()
     @AppStorage("nucleic.showRawEvents") private var showRaw = false
@@ -101,6 +104,11 @@ struct SettingsView: View {
                 }
 
                 Section("This device") {
+                    LabeledContent("Name", value: deviceName)
+                    Button("Rename device") {
+                        deviceNameDraft = deviceName
+                        showRenameDevice = true
+                    }
                     LabeledContent("Scope", value: store.grantedScope.rawValue.capitalized)
                     LabeledContent("Key fingerprint", value: store.deviceFingerprint)
                         .font(.footnote.monospaced())
@@ -169,6 +177,18 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showAddDevice, onDismiss: { store.cancelPairingCode() }) {
                 AddDeviceView()
+            }
+            .alert("Rename this device", isPresented: $showRenameDevice) {
+                TextField("Device name", text: $deviceNameDraft)
+                Button("Cancel", role: .cancel) {}
+                Button("Save") {
+                    if store.renameDevice(to: deviceNameDraft) {
+                        deviceName = store.deviceName
+                    }
+                }
+                .disabled(deviceNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } message: {
+                Text("This name identifies your iPhone or iPad to every Mac in the mesh.")
             }
         }
     }

@@ -794,6 +794,7 @@ final class RemoteStore: ObservableObject {
 
     var isPaired: Bool { demoMode || IdentityStore.loadPairedHost() != nil }
     var deviceFingerprint: String { identity.fingerprint }
+    var deviceName: String { IdentityStore.deviceName() }
 
     // MARK: - Lifecycle
 
@@ -1643,6 +1644,20 @@ final class RemoteStore: ObservableObject {
         }
         rebuildAggregate()
         refreshAggregate()
+    }
+
+    /// Rename this phone in the mesh. Every live connection is deliberately re-handshaken so each
+    /// Mac updates its paired-device record and republishes the new label to the rest of the mesh.
+    @discardableResult
+    func renameDevice(to name: String) -> Bool {
+        guard IdentityStore.setDeviceName(name) else { return false }
+        guard !demoMode else { return true }
+        for host in IdentityStore.pairedHosts() {
+            connection(for: host).reconnect(to: host)
+        }
+        rebuildAggregate()
+        refreshAggregate()
+        return true
     }
 
 

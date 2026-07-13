@@ -401,7 +401,7 @@ final class HostConnection {
         let client = SyncClient(
             channel: channel, identity: identity, hostStaticKey: hostStaticKey,
             mode: mode, deviceID: deviceID,
-            deviceLabel: UIDevice.current.name, pushToken: PushRegistrar.shared.tokenHex,
+            deviceLabel: IdentityStore.deviceName(), pushToken: PushRegistrar.shared.tokenHex,
             // Our own bundle id is the exact APNs topic the relay must address; per-channel
             // TestFlight builds are suffixed (…`.canary`), so a hardcoded topic would `BadTopic`.
             pushTopic: Bundle.main.bundleIdentifier,
@@ -461,7 +461,7 @@ final class HostConnection {
             .appendingPathComponent("Nucleic", isDirectory: true)
             .appendingPathComponent("tailnet", isDirectory: true)
         return TailnetConfig(
-            hostName: TailnetConfig.nodeName(for: UIDevice.current.name),
+            hostName: TailnetConfig.nodeName(for: IdentityStore.deviceName()),
             stateDirectory: base)
     }
 

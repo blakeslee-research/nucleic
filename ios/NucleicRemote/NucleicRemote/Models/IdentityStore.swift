@@ -48,6 +48,7 @@ enum IdentityStore {
     /// connect to all of them.
     private static let pairedHostsKey = "nucleic.pairedHosts"
     private static let deviceIDKey = "nucleic.deviceID"
+    private static let deviceNameKey = "nucleic.deviceName"
 
     static func loadOrCreateIdentity() -> DeviceIdentity {
         if let data = keychainRead(), let identity = try? DeviceIdentity(importingRaw: data) {
@@ -65,6 +66,63 @@ enum IdentityStore {
         let id = deviceIDPrefix + UUID().uuidString.prefix(8).lowercased()
         defaults.set(id, forKey: deviceIDKey)
         return id
+    }
+
+    /// The user-visible name advertised to every Mac in the mesh.
+    ///
+    /// iOS 16+ normally redacts UIDevice.name to the generic "iPhone" / "iPad" for apps
+    /// without Apple's restricted user-assigned-device-name entitlement. Prefer the real name
+    /// when the OS supplies one; otherwise create a short, stable per-install name so two phones
+    /// are distinguishable. The value is persisted separately from deviceID because users may
+    /// rename it without changing the cryptographic/pairing identity.
+    static func deviceName() -> String {
+        let defaults = UserDefaults.standard
+        if let existing = defaults.string(forKey: deviceNameKey), !existing.isEmpty {
+            return existing
+        }
+
+        let name = reportedDeviceName ?? "\(deviceKindName)-\(randomSlug())"
+        defaults.set(name, forKey: deviceNameKey)
+        return name
+    }
+
+    /// Persist a user-supplied mesh label. Returns false for an empty/whitespace-only name.
+    @discardableResult
+    static func setDeviceName(_ proposedName: String) -> Bool {
+        let name = proposedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return false }
+        UserDefaults.standard.set(String(name.prefix(64)), forKey: deviceNameKey)
+        return true
+    }
+
+    /// A non-generic name reported by UIKit, when available. Comparing with the idiom/model names
+    /// avoids treating iOS's privacy placeholder as if it were useful device identity.
+    private static var reportedDeviceName: String? {
+        #if canImport(UIKit)
+        let device = UIDevice.current
+        let name = device.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let genericNames = ["iPhone", "iPad", device.model, device.localizedModel]
+        guard !name.isEmpty,
+              !genericNames.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame })
+        else { return nil }
+        return name
+        #else
+        return nil
+        #endif
+    }
+
+    private static var deviceKindName: String {
+        #if canImport(UIKit)
+        return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        #else
+        return "iPhone"
+        #endif
+    }
+
+    private static func randomSlug() -> String {
+        // Leave out visually ambiguous characters while retaining a 32^4 name space.
+        let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+        return String((0..<4).map { _ in alphabet.randomElement()! })
     }
 
     /// Idiom-tagged prefix so the host lists a paired device with the right kind/icon
