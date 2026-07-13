@@ -460,10 +460,10 @@ public actor MacVMEngine {
         // is quicker.
         do {
             try await awaitAgentReady(name: spec.name)
-            // Re-create the repo's original host path inside the guest (bind-mount on Linux, symlink on
-            // macOS) so build artifacts that hardcode an absolute path still resolve — see
-            // MacVMEngine+HostPaths. Idempotent + best-effort: never fails the boot.
-            await recreateHostPaths(spec)
+            // Re-create the repo's original host path inside the guest (a direct virtiofs mount on
+            // macOS, bind-mount on Linux) so absolute build paths resolve. A macOS mount is required
+            // readiness: without it there is intentionally no `/Volumes` fallback.
+            try await recreateHostPaths(spec)
             // Best-effort NAT IP for the settings-panel display only; never gates readiness.
             let ip = Self.leaseIP(forMAC: mac) ?? ""
             live[spec.name]?.ipAddress = ip.isEmpty ? nil : ip

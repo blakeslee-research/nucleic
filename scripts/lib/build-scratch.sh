@@ -13,26 +13,23 @@
 # at more than one absolute path, which is exactly our situation:
 #
 #     host / sandbox container : /Users/<user>/.nucleic/control/.../trunk
-#     per-session macOS VM     : /Volumes/My Shared Files/workspace   (virtio-fs share of the trunk)
+#     per-session macOS VM     : same /Users/... path (direct virtiofs mount)
 #
-# Both mount points see one physical .build/ (it lives inside the shared trunk). The moment
-# a build runs from the second mount, the embedded paths stop matching the current location:
-# incremental builds thrash or fail outright, and you end up with a .build/ that contains a
-# mix of /Users/... and "/Volumes/My Shared Files/..." strings (grep it — that mixture is
-# the smoking gun of a poisoned cache). On the VM there is a second cost: driving every
-# object file through the virtio-fs share is far slower than the guest's own disk.
+# Both environments see one physical .build/ inside the shared trunk. The direct mount preserves the
+# same absolute source path, but driving every object file
+# through virtiofs is far slower than the guest's own disk, and SwiftPM binary-target extraction
+# needs filesystem operations virtiofs does not provide.
 #
 # The fix
 # -------
 # Give each mount point its own scratch tree:
 #   * Host / container  -> the default in-repo .build/ (this script prints nothing, so the
 #                          existing `swift build` behaviour is untouched — zero risk).
-#   * macOS VM (/Volumes) -> a scratch tree on the GUEST's local disk under $HOME, keyed by a
+#   * macOS VM (virtiofs) -> a scratch tree on the GUEST's local disk under $HOME, keyed by a
 #                          hash of the mount path so distinct shares/worktrees never collide.
 #
-# This is the general recipe for "build artifact embeds a host path that differs across
-# VM/sandbox mounts": don't try to rewrite the baked-in paths after the fact — instead put
-# the artifact where its embedded path will be stable, one location per mount namespace.
+# Keep generated artifacts on the filesystem whose semantics and performance they require, while
+# source remains shared at one stable absolute path.
 #
 # Escape hatch: export NUCLEIC_SCRATCH_PATH=/some/dir to force a specific scratch directory
 # (useful for a throwaway build, or to pin the VM tree somewhere other than $HOME).
@@ -55,36 +52,42 @@ if [ -n "${NUCLEIC_SCRATCH_PATH:-}" ]; then
   exit 0
 fi
 
-# Resolve symlinks before classifying. Inside the macOS guest the repo's ORIGINAL host
-# path (/Users/…) is a symlink to the automounted virtiofs share (/Volumes/My Shared
-# Files/…) — the engine re-creates it (MacVMEngine+HostPaths.swift, see MACOS_VM.md §6.1)
-# so SwiftPM's baked-in /Users/… paths resolve in the guest. mac_vm_exec runs from that
-# /Users path BY DEFAULT, so `$root` is that symlink and the bare "/Volumes/*" match below
-# would miss it — leaving .build/ on the slow virtio-fs share, where SwiftPM's XCFramework
-# extraction (Sparkle's binary target) fails outright because virtio-fs supports neither
-# clonefile() nor the framework symlinks the unpack needs. Look THROUGH the link so a build
-# launched from either path is recognized as being on the share.
+# Resolve symlinks for legacy guests, then classify by the mounted filesystem as well as path.
+# Directly mounted macOS shares keep their /Users/... spelling under pwd -P, so pathname-only
+# detection would incorrectly leave SwiftPM artifacts on virtiofs.
 resolved="$root"
 if cd "$root" 2>/dev/null; then
   resolved="$(pwd -P)"
 fi
 
+on_vm_share=false
 case "$resolved" in
-  /Volumes/*)
-    # On the VM share — reached directly via the /Volumes automount or through the /Users
-    # symlink. Redirect onto the guest's own fast, private disk. Hash the ORIGINAL,
-    # unresolved `$root` (not `$resolved`): a build from the /Users path bakes /Users/… into
-    # its tree while one from the /Volumes path bakes /Volumes/…, so they must NOT share a
-    # scratch tree or they poison each other's absolute paths — the very thing this guards.
-    if command -v shasum >/dev/null 2>&1; then
-      tag="$(printf '%s' "$root" | shasum | cut -c1-12)"
-    else
-      tag="$(printf '%s' "$root" | sha1sum | cut -c1-12)"
-    fi
-    printf -- '--scratch-path %s/.nucleic-scratch/%s' "${HOME:-/tmp}" "$tag"
-    ;;
-  *)
-    # Host / sandbox container: keep the default in-repo .build/. Print nothing.
-    :
-    ;;
+  /Volumes/*) on_vm_share=true ;;
 esac
+
+# A custom-tagged macOS share is mounted directly at the original workdir. Find any enclosing
+# virtiofs mount point from mount(8)'s "<source> on <path> (virtiofs, ...)" output. Process
+# substitution keeps the flag in this shell rather than a pipeline subshell.
+while IFS= read -r line; do
+  case "$line" in
+    *" (virtiofs"*)
+      mountpoint="${line#* on }"
+      mountpoint="${mountpoint% (*}"
+      case "$resolved/" in
+        "$mountpoint/"*) on_vm_share=true ;;
+      esac
+      ;;
+  esac
+done < <(/sbin/mount 2>/dev/null || mount 2>/dev/null || true)
+
+if [ "$on_vm_share" = true ]; then
+  # Keep build products on the guest's private disk: virtiofs is slower and cannot support all
+  # clonefile/framework-symlink operations SwiftPM's binary-target extraction requires. Hash the
+  # spelling used by the build so independently mounted worktrees never share a scratch tree.
+  if command -v shasum >/dev/null 2>&1; then
+    tag="$(printf '%s' "$root" | shasum | cut -c1-12)"
+  else
+    tag="$(printf '%s' "$root" | sha1sum | cut -c1-12)"
+  fi
+  printf -- '--scratch-path %s/.nucleic-scratch/%s' "${HOME:-/tmp}" "$tag"
+fi

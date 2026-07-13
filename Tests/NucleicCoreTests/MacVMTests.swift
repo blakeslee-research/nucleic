@@ -112,18 +112,35 @@ import Testing
 
     // MARK: - Host-path re-creation
 
-    @Test func hostPathScriptMacSymlinksOriginalPathToShare() {
+    @Test func hostPathScriptMacMountsOriginalPathDirectly() {
         let script = MacVMEngine.hostPathRecreationScript(
             os: .macOS,
             mounts: [MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)])
         let s = try! #require(script)
-        // Only creates the link when the path is absent or already a symlink — never clobbers a dir.
-        #expect(s.contains("if [ -L '/Users/me/proj' ] || [ ! -e '/Users/me/proj' ]; then"))
-        // Parent chain created with sudo, then the symlink → the automounted share.
-        #expect(s.contains("sudo mkdir -p '/Users/me'"))
-        #expect(s.contains("sudo ln -sfn '/Volumes/My Shared Files/workspace' '/Users/me/proj'"))
-        // macOS never bind-mounts.
-        #expect(!s.contains("mount --bind"))
+        // A restored VM may already have the mount; the setup is idempotent.
+        #expect(s.contains("/sbin/mount | /usr/bin/grep -Fq ' on /Users/me/proj ('"))
+        // Migrate only the exact symlink produced by the old automount implementation.
+        #expect(s.contains("$(/usr/bin/readlink '/Users/me/proj')"))
+        #expect(s.contains("= '/Volumes/My Shared Files/workspace'"))
+        #expect(s.contains("sudo /bin/rm '/Users/me/proj'"))
+        #expect(s.contains("refusing to replace unrelated symlink"))
+        #expect(s.contains("refusing to hide existing path"))
+        // The custom single-directory device is attached at the real original path.
+        #expect(s.contains("sudo /bin/mkdir -p '/Users/me/proj'"))
+        #expect(s.contains(
+            "sudo /sbin/mount_virtiofs 'nucleic-mount-0' '/Users/me/proj'"))
+        #expect(!s.contains("ln -sfn"))
+    }
+
+    @Test func macShareTagsAreStableShortAndDirectMountPolicyHonorsOptOut() {
+        #expect(MacVMEngine.macOSShareTag(index: 0) == "nucleic-mount-0")
+        #expect(MacVMEngine.macOSShareTag(index: 123).utf8.count < 36)
+        #expect(MacVMEngine.directMacOSMount(
+            MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)))
+        #expect(!MacVMEngine.directMacOSMount(
+            MacVMSpec.Mount(
+                host: "/Users/me/proj", name: "workspace", readOnly: false,
+                recreateHostPath: false)))
     }
 
     @Test func hostPathScriptLinuxBindMountsWithSymlinkFallback() {
@@ -170,8 +187,10 @@ import Testing
                 MacVMSpec.Mount(host: "/opt/data", name: "data", readOnly: true),
             ])
         let s = try! #require(script)
-        #expect(s.contains("'/Volumes/My Shared Files/workspace' '/Users/me/proj'"))
-        #expect(s.contains("'/Volumes/My Shared Files/data' '/opt/data'"))
+        #expect(s.contains(
+            "mount_virtiofs 'nucleic-mount-0' '/Users/me/proj'"))
+        #expect(s.contains(
+            "mount_virtiofs 'nucleic-mount-1' '/opt/data'"))
     }
 
     @Test func workdirPrefixPrefersIdenticalPathThenFallsBack() {
@@ -646,7 +665,7 @@ import Testing
         let on = SessionController.sandboxBuildGuidance(allowHostExec: true, allowMacVMExec: true)
         #expect(!off.contains("mac_vm_exec"))
         #expect(on.contains("mac_vm_exec"))
-        #expect(on.contains("/Volumes/My Shared Files/workspace"))
+        #expect(on.contains("virtiofs is mounted directly there"))
     }
 
     @Test func computerUseGuidanceOnlyWhenEnabled() {

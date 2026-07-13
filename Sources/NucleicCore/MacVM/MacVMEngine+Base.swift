@@ -284,18 +284,32 @@ extension MacVMEngine {
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
 
-        // Shared host directories → virtiofs. The macOS guest auto-mounts the automount-tagged device
-        // under `/Volumes/My Shared Files/<name>/`, no in-guest action required.
+        // Shared host directories → virtiofs. Shares that recreate their host path use one custom-
+        // tagged single-directory device apiece; once the guest agent is ready, `mount_virtiofs`
+        // attaches each device directly at its original absolute host path. That produces a real mount
+        // at `/Users/…`, rather than the old `/Users/…` symlink to `/Volumes/My Shared Files/…`.
+        // Opted-out/auxiliary shares retain Apple's automount behavior under `/Volumes`.
         if !mounts.isEmpty {
-            var shares: [String: VZSharedDirectory] = [:]
-            for m in mounts {
-                shares[m.name] = VZSharedDirectory(
+            var devices: [VZDirectorySharingDeviceConfiguration] = []
+            var automountShares: [String: VZSharedDirectory] = [:]
+            for (index, m) in mounts.enumerated() {
+                let directory = VZSharedDirectory(
                     url: URL(fileURLWithPath: m.host), readOnly: m.readOnly)
+                if directMacOSMount(m) {
+                    let fs = VZVirtioFileSystemDeviceConfiguration(tag: macOSShareTag(index: index))
+                    fs.share = VZSingleDirectoryShare(directory: directory)
+                    devices.append(fs)
+                } else {
+                    automountShares[m.name] = directory
+                }
             }
-            let fs = VZVirtioFileSystemDeviceConfiguration(
-                tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag)
-            fs.share = VZMultipleDirectoryShare(directories: shares)
-            config.directorySharingDevices = [fs]
+            if !automountShares.isEmpty {
+                let fs = VZVirtioFileSystemDeviceConfiguration(
+                    tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag)
+                fs.share = VZMultipleDirectoryShare(directories: automountShares)
+                devices.append(fs)
+            }
+            config.directorySharingDevices = devices
         }
 
         try config.validate()

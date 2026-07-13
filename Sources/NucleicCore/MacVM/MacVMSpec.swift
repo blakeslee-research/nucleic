@@ -26,25 +26,19 @@ public enum GuestOS: String, Sendable, Equatable, Codable {
 /// restore-image install + the toolchain provisioning) happens once; each session gets a fast
 /// copy-on-write clone of it, which is what lets several agents drive independent Macs at once.
 public struct MacVMSpec: Sendable, Equatable {
-    /// One shared host directory made visible inside the guest (virtiofs). Unlike the Linux
-    /// container's identical-path bind mounts, a macOS guest mounts virtiofs shares under
-    /// `/Volumes/My Shared Files/<name>/`, so the guest path is derived from `name`, not `host`.
+    /// One shared host directory made visible inside the guest with virtiofs. Opted-in macOS shares
+    /// are custom-tagged single-directory devices mounted directly at their original host path;
+    /// auxiliary opt-outs retain Apple's `/Volumes/My Shared Files/<name>` automount.
     public struct Mount: Sendable, Equatable {
         /// Host directory to share (the session's repo / worktree).
         public let host: String
-        /// The share name the guest sees it under (the leaf of the guest mount path). Must be a
-        /// filesystem-safe single token; defaults are derived from the host path's last component.
+        /// Logical share name. Used as the automount leaf for opt-outs; direct mounts use the
+        /// original host path. Must be a filesystem-safe single token.
         public let name: String
         public let readOnly: Bool
-        /// Re-create the share's original **host** path (``host``) inside the guest, so build artifacts
-        /// that hardcode an absolute path (SwiftPM `.build`, DerivedData, `compile_commands.json`, `.o`
-        /// files, generated Xcode references, tool caches) resolve to the same repo even though virtiofs
-        /// surfaces it at a different guest path (`/Volumes/My Shared Files/<name>` on macOS,
-        /// `/mnt/nucleic/<name>` on Linux). The engine recreates it once per boot, per-OS: a Linux guest
-        /// **bind-mounts** the share at the identical path (a real directory — highest fidelity); a macOS
-        /// guest **symlinks** it (arbitrary virtiofs mount points aren't supported there). See
-        /// ``MacVMEngine/hostPathRecreationScript(os:mounts:)``. Default on; set false for aux shares
-        /// whose host path shouldn't be reconstructed.
+        /// Re-create the share's original host path inside the guest. Linux bind-mounts the
+        /// multi-directory share's child there; macOS mounts a custom-tagged single-directory share
+        /// there with `mount_virtiofs`. Default on; set false for auxiliary automounted shares.
         public let recreateHostPath: Bool
         public init(host: String, name: String, readOnly: Bool, recreateHostPath: Bool = true) {
             self.host = host
@@ -67,11 +61,9 @@ public struct MacVMSpec: Sendable, Equatable {
     public let memoryGiB: Int
     /// Shared host directories surfaced to the guest over virtiofs (the repo/worktree).
     public let mounts: [Mount]
-    /// Default working directory for `exec` **inside the guest**. Now the **re-created identical host
-    /// path** of the session's repo (see ``workdirPrefix(_:)`` and `MacVMEngine+HostPaths`), so exec runs
-    /// from the same absolute path as the host; callers wrap the command with a resilient `cd` that falls
-    /// back to the guest share path (`/Volumes/My Shared Files/<name>`), so this is advisory. `nil` → the
-    /// agent account's home.
+    /// Default working directory for `exec` inside the guest. For macOS this is the required,
+    /// directly mounted original host path; Linux callers retain a resilient fallback. `nil` selects
+    /// the agent account's home.
     public let workdir: String?
     /// Extra environment exported into every `exec`'d command inside the guest.
     public let env: [String: String]
@@ -111,13 +103,9 @@ public struct MacVMSpec: Sendable, Equatable {
         self.computerUse = computerUse
     }
 
-    /// A resilient shell `cd` prefix for a guest exec: try each candidate working directory in order,
-    /// falling through to the next if it doesn't exist, and never failing (`|| true`). Used so an exec
-    /// runs from the **re-created identical host path** (`/Users/…/proj`) when available — the point of
-    /// the host-path re-creation system, so relative paths and `$PWD`-derived artifacts match the host —
-    /// but degrades to the guest share path (`/Volumes/My Shared Files/<name>` or `/mnt/nucleic/<name>`)
-    /// because that re-creation is best-effort. Each candidate is POSIX-quoted, so a share path with a
-    /// space (`/Volumes/My Shared Files/…`) is handled. Returns `""` for no candidates (no `cd` emitted).
+    /// A resilient shell `cd` prefix that tries candidates in order and never fails. The Linux VM
+    /// uses this to retain its best-effort share-root fallback; it is also useful to generic callers.
+    /// Returns an empty string when no usable candidates are supplied.
     public static func workdirPrefix(_ candidates: [String]) -> String {
         let usable = candidates.filter { !$0.isEmpty }
         guard !usable.isEmpty else { return "" }
