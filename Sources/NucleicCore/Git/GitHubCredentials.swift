@@ -4,6 +4,16 @@ import Foundation
 import Security
 #endif
 
+// os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Managed Git credential tracing (category "gitcred"). Notably logs when a Nucleic-managed key is
+/// configured but can't sign a host commit, so the commit is left deliberately UNSIGNED rather than
+/// signed with the host's own key — the case that otherwise looks like "autoship used the host key".
+let gitCredentialLog = Logger(subsystem: "com.nucleic", category: "gitcred")
+
 // MARK: - Managed Git credentials
 //
 // An app-level choice of how Nucleic's `git` / `gh` reach GitHub: nothing, an HTTPS personal
@@ -247,6 +257,20 @@ public enum ManagedSSHKeyError: Error, LocalizedError {
     }
 }
 
+/// The git author/committer identity Nucleic commits **as** when a Nucleic-managed key is the
+/// configured GitHub credential. A managed key is Nucleic's own git identity, so the harness's own
+/// host-side commits (autoship merge/promotion, worktree auto-commit, nvrsion trunk snapshots, the
+/// repo-seed commit) are authored as Nucleic — and signed with that key — rather than as the host
+/// user. Every other credential mode keeps the human's own `user.name`/`user.email`. Centralized so
+/// the author line, the `Co-authored-by:` trailer, and the `-c user.name`/`user.email` commit flags
+/// all agree on one identity.
+public enum ManagedGitIdentity {
+    public static let name = "Nucleic"
+    public static let email = "nucleic@blakeslee.xyz"
+    /// `Name <email>` form — e.g. for a `Co-authored-by:` trailer.
+    public static var authorLine: String { "\(name) <\(email)>" }
+}
+
 /// A resolved snapshot of the app-level GitHub credential config — the mode, the secret, and
 /// the sign-commits flag — ready to provision into a sandbox. Kept separate from the global
 /// stores so the provisioning logic is pure and unit-testable.
@@ -337,6 +361,17 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
         case .ssh: return signCommits && !(sshPrivateKey ?? "").isEmpty
         case .none, .token: return false
         }
+    }
+
+    /// The author/committer identity a host-side harness commit should carry. Non-nil **only** for a
+    /// Nucleic-managed key — that key is Nucleic's own git identity, so a commit it makes (and signs)
+    /// is attributed to Nucleic (`ManagedGitIdentity`) rather than to the host user. Every other mode
+    /// returns `nil`, leaving the commit on the human's own `user.name`/`user.email` (prior behavior).
+    /// Consumed by `GitHubCredentialProvisioner.commitConfig` as `-c user.name`/`-c user.email`. Note
+    /// it depends only on the *mode* (that the user chose a managed key), not on whether the private
+    /// half is loadable — so Nucleic is credited as author even in the rare case it can't sign.
+    public var commitIdentity: (name: String, email: String)? {
+        mode == .managed ? (ManagedGitIdentity.name, ManagedGitIdentity.email) : nil
     }
 }
 
@@ -610,6 +645,64 @@ public enum GitHubCredentialProvisioner {
             "-c", "tag.gpgsign=true",
         ]
         let cleanup: @Sendable () -> Void = { try? FileManager.default.removeItem(atPath: dir) }
+        return (flags, env, cleanup)
+    }
+
+    /// How a host commit should behave when it is **not** signing with a configured key.
+    public enum UnsignedFallback: Sendable {
+        /// Leave signing to the repo's ambient git config. The worktree finalize/integrate default:
+        /// a user who isn't on a managed key but signs with their *own* key keeps that signature.
+        case ambient
+        /// Force `commit.gpgsign=false`. The nvrsion trunk / repo-seed default: a per-edit land, a
+        /// promotion, or the seed commit stays unsigned (fast, and never blocked or slowed by the
+        /// user's ambient signing config) unless a managed key actually signs it.
+        case forceOff
+    }
+
+    /// The full host-side commit configuration for the Managed Git identity: the `git -c …` flags
+    /// (and any env) that make a host `git commit`/`merge`/`rebase` commit **as Nucleic, signed with
+    /// the Nucleic-managed key**, plus the `cleanup()` that shreds the temp key. Wraps `commitSigning`
+    /// (the key material) and adds the two things it doesn't:
+    ///
+    ///   • **Identity** — when a managed key is configured (`config.commitIdentity`), `user.name`/
+    ///     `user.email` are set to the Managed Git identity, so the shipped commit is attributed to
+    ///     Nucleic rather than the host user (matching the Nucleic-owned key that signs it). A user
+    ///     `.ssh` key keeps the human's own identity, so their attribution is unchanged.
+    ///   • **No host-key fallback** — when a managed key is configured but can't sign right now (its
+    ///     private half isn't loadable), the commit is left explicitly UNSIGNED (`commit.gpgsign=
+    ///     false`) rather than silently falling through to the host's ambient `user.signingkey` — the
+    ///     user's personal / "host" key. This is the fix for autoship commits appearing signed by the
+    ///     host key: once a Nucleic-managed key is chosen, a harness commit signs with THAT key or not
+    ///     at all, never with the host's key.
+    ///
+    /// `unsignedFallback` picks what a *non-managed* mode does when it isn't signing: `.ambient`
+    /// (leave it to the repo config — the worktree default) or `.forceOff` (deterministically
+    /// unsigned — the nvrsion / repo-seed default). For `.none`/`.token` with `.ambient` this returns
+    /// empty flags, so a caller can splice the result in unconditionally with no behavior change.
+    ///
+    /// The caller MUST invoke `cleanup()` once the git command finishes, to shred the temp key.
+    public static func commitConfig(
+        _ config: GitHubCredentialConfig = .current(),
+        unsignedFallback: UnsignedFallback = .ambient
+    ) -> (flags: [String], env: [String: String], cleanup: @Sendable () -> Void) {
+        var flags: [String] = []
+        if let identity = config.commitIdentity {
+            flags += ["-c", "user.name=\(identity.name)", "-c", "user.email=\(identity.email)"]
+        }
+        let (signFlags, env, cleanup) = commitSigning(config)
+        if !signFlags.isEmpty {
+            flags += signFlags
+        } else if config.mode == .managed {
+            // A managed key is Nucleic's own identity, but its private half isn't loadable right now,
+            // so it can't sign. Never let the host's ambient signing key sign in its place — leave the
+            // commit unsigned. This is the guard that keeps a managed-key project off the host key.
+            gitCredentialLog.error(
+                "Managed Git key is configured but unavailable to sign; committing UNSIGNED rather than with the host key.")
+            flags += ["-c", "commit.gpgsign=false"]
+        } else if unsignedFallback == .forceOff {
+            // Non-managed, not signing, and the caller wants a deterministically unsigned commit.
+            flags += ["-c", "commit.gpgsign=false"]
+        }
         return (flags, env, cleanup)
     }
 

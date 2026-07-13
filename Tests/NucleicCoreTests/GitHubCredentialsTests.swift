@@ -476,4 +476,81 @@ struct GitHubCredentialsTests {
         #expect(env["SSH_ASKPASS_REQUIRE"] == "force")
         #expect(FileManager.default.fileExists(atPath: askpass))
     }
+
+    // MARK: - Managed commit identity
+
+    @Test func commitIdentityOnlyForManagedMode() {
+        // A managed key is Nucleic's own git identity, so commits it makes are authored as Nucleic.
+        let managed = GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey)
+        let id = managed.commitIdentity
+        #expect(id?.name == ManagedGitIdentity.name)
+        #expect(id?.email == ManagedGitIdentity.email)
+        // The identity follows the *mode*, not whether the private half is loadable — Nucleic is
+        // credited as author even when the key can't sign.
+        #expect(GitHubCredentialConfig(mode: .managed, sshPrivateKey: "").commitIdentity != nil)
+        // Every other mode keeps the human's own identity (nil ⇒ no `-c user.*` override).
+        #expect(GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey, signCommits: true).commitIdentity == nil)
+        #expect(GitHubCredentialConfig(mode: .token, token: "t").commitIdentity == nil)
+        #expect(GitHubCredentialConfig(mode: .none).commitIdentity == nil)
+    }
+
+    // MARK: - Host-side commit config (identity + signing + no host-key fallback)
+
+    @Test func commitConfigManagedSetsIdentityAndSigns() throws {
+        // Managed mode with a usable key ⇒ author = Nucleic AND signed with the managed key.
+        let (flags, _, cleanup) = GitHubCredentialProvisioner.commitConfig(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey))
+        defer { cleanup() }
+        #expect(flags.contains("user.name=\(ManagedGitIdentity.name)"))
+        #expect(flags.contains("user.email=\(ManagedGitIdentity.email)"))
+        #expect(flags.contains("gpg.format=ssh"))
+        #expect(flags.contains("commit.gpgsign=true"))
+        #expect(flags.contains { $0.hasPrefix("user.signingkey=") })
+        // gpgsign is on, so no explicit disable is emitted.
+        #expect(!flags.contains("commit.gpgsign=false"))
+    }
+
+    @Test func commitConfigManagedWithoutKeyStaysOffHostKey() {
+        // Managed mode chosen but the private half isn't loadable ⇒ still authored as Nucleic, but
+        // NEVER falls through to the host's ambient signing key: signing is explicitly disabled.
+        let (flags, env, cleanup) = GitHubCredentialProvisioner.commitConfig(
+            GitHubCredentialConfig(mode: .managed, sshPrivateKey: ""))
+        defer { cleanup() }
+        #expect(flags.contains("user.name=\(ManagedGitIdentity.name)"))
+        #expect(flags.contains("commit.gpgsign=false"))
+        #expect(!flags.contains("commit.gpgsign=true"))
+        #expect(!flags.contains { $0.hasPrefix("user.signingkey=") })
+        #expect(env.isEmpty)
+    }
+
+    @Test func commitConfigSSHKeepsHumanIdentityAndSigns() {
+        // A user `.ssh` key with signing on ⇒ their own identity (no `-c user.*`), signed with it.
+        let (flags, _, cleanup) = GitHubCredentialProvisioner.commitConfig(
+            GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey, signCommits: true))
+        defer { cleanup() }
+        #expect(!flags.contains { $0.hasPrefix("user.name=") })
+        #expect(!flags.contains { $0.hasPrefix("user.email=") })
+        #expect(flags.contains("commit.gpgsign=true"))
+    }
+
+    @Test func commitConfigAmbientVsForceOffForNonManaged() {
+        // Non-managed, not signing: `.ambient` leaves signing to the repo config (empty flags), while
+        // `.forceOff` deterministically disables it (the nvrsion / repo-seed behavior). Neither ever
+        // routes through the host key on its own — that's the ambient config's call under `.ambient`.
+        let base = GitHubCredentialConfig(mode: .ssh, sshPrivateKey: fakeKey, signCommits: false)
+
+        let (ambient, _, c1) = GitHubCredentialProvisioner.commitConfig(base, unsignedFallback: .ambient)
+        defer { c1() }
+        #expect(ambient.isEmpty)
+
+        let (forced, _, c2) = GitHubCredentialProvisioner.commitConfig(base, unsignedFallback: .forceOff)
+        defer { c2() }
+        #expect(forced == ["-c", "commit.gpgsign=false"])
+
+        // `.none` behaves the same: empty under `.ambient`, forced-off under `.forceOff`.
+        let (noneAmbient, _, c3) = GitHubCredentialProvisioner.commitConfig(
+            GitHubCredentialConfig(mode: .none), unsignedFallback: .ambient)
+        defer { c3() }
+        #expect(noneAmbient.isEmpty)
+    }
 }

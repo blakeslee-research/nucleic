@@ -455,16 +455,16 @@ public actor GitWorktreeManager: WorktreeManaging {
             try await git.checked(["add", "-A"], in: worktree.path)
             let staged = try await git.run(["diff", "--cached", "--quiet"], in: worktree.path)
             if staged.status != 0 {  // 1 ⇒ there are staged changes to commit
-                // Sign the auto-commit with the configured Managed Git key — always for a
-                // Nucleic-managed key (Nucleic's own git identity), or a user `.ssh` key when they
-                // opted in. Without this env the `git commit` falls back to the host's ambient
-                // gitconfig, signing with the user's *personal* key (or not at all) rather than the
-                // Managed Git key — the same gap `integrate`/`promote` close. Empty flags + env when
-                // signing isn't in effect, so the commit runs exactly as before.
-                let (signFlags, signEnv, signCleanup) = GitHubCredentialProvisioner.commitSigning()
-                defer { signCleanup() }
+                // Commit as the Managed Git identity, signed with the configured Managed Git key. For
+                // a Nucleic-managed key that means author = Nucleic, signed with that key; for a user
+                // `.ssh` key it's the human's identity signed with their key when they opted in.
+                // `commitConfig` also guarantees a managed-key project never falls through to the
+                // host's ambient signing key — it signs with the managed key or leaves the commit
+                // unsigned. Empty flags + env for `.none`/`.token`, so the commit runs as before.
+                let (commitFlags, commitEnv, commitCleanup) = GitHubCredentialProvisioner.commitConfig()
+                defer { commitCleanup() }
                 try await git.checked(
-                    signFlags + ["commit", "-m", message], in: worktree.path, env: signEnv)
+                    commitFlags + ["commit", "-m", message], in: worktree.path, env: commitEnv)
                 await onCommit?()
             }
         case .manual:
@@ -528,14 +528,15 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
 
         do {
-            // Sign the integration commit(s) with the configured Managed Git key when "Sign commits
-            // with this SSH key" is on. Without this, the merge/squash/rebase commits run with no
-            // credential env and fall back to the host's ambient gitconfig — signing with the user's
-            // *personal* key (or not at all), never the configured Managed Git key. Empty flags + env
-            // when signing is off, so the commands run exactly as before. (`provisionHost`, used for
-            // the push below, carries the same signing config but reaches no commit — only transport.)
-            let (signFlags, signEnv, signCleanup) = GitHubCredentialProvisioner.commitSigning()
-            defer { signCleanup() }
+            // Commit the integration as the Managed Git identity, signed with the configured Managed
+            // Git key: for a Nucleic-managed key the merge/squash/rebase commit is authored as Nucleic
+            // and signed with that key; for a user `.ssh` key it's the human's identity, signed with
+            // their key when they opted in. `commitConfig` guarantees a managed-key project never
+            // falls through to the host's ambient signing key (it signs with the managed key or leaves
+            // the commit unsigned), and returns empty flags + env for `.none`/`.token` so the commands
+            // run exactly as before. (`provisionHost`, used for the push below, pins only transport.)
+            let (commitFlags, commitEnv, commitCleanup) = GitHubCredentialProvisioner.commitConfig()
+            defer { commitCleanup() }
 
             // When a worktree already holds `target`, mergeDir is on target by construction;
             // only when falling back to root do we need to switch it onto target (safe — clean).
@@ -558,8 +559,8 @@ public actor GitWorktreeManager: WorktreeManaging {
             switch strategy {
             case .merge:
                 let merge = try await git.run(
-                    signFlags + ["merge", "--no-ff", "-m", commitMessage, worktree.branch],
-                    in: mergeDir, env: signEnv)
+                    commitFlags + ["merge", "--no-ff", "-m", commitMessage, worktree.branch],
+                    in: mergeDir, env: commitEnv)
                 if !merge.ok { return try await conflicted(in: mergeDir, abort: ["merge", "--abort"]) }
 
             case .squash:
@@ -572,16 +573,17 @@ public actor GitWorktreeManager: WorktreeManaging {
                 let staged = try await git.run(["diff", "--cached", "--quiet"], in: mergeDir)
                 if staged.status != 0 {
                     try await git.checked(
-                        signFlags + ["commit", "-m", commitMessage], in: mergeDir, env: signEnv)
+                        commitFlags + ["commit", "-m", commitMessage], in: mergeDir, env: commitEnv)
                 }
 
             case .rebase:
                 // Replay the session branch onto target (linear history), then
                 // fast-forward the (clean, checked-out) target to it. The replayed commits are
-                // re-created here, so the signing flags make them carry the Managed Git signature
-                // (git's default merge-backend rebase honors commit.gpgsign).
+                // re-created here, so the commit config makes them carry the Managed Git signature
+                // (and, for a managed key, its committer identity — git's default merge-backend
+                // rebase honors both commit.gpgsign and the `-c user.*` overrides).
                 let rebase = try await git.run(
-                    signFlags + ["rebase", target.value], in: worktree.path, env: signEnv)
+                    commitFlags + ["rebase", target.value], in: worktree.path, env: commitEnv)
                 if !rebase.ok { return try await conflicted(in: worktree.path, abort: ["rebase", "--abort"]) }
                 let ff = try await git.run(["merge", "--ff-only", worktree.branch], in: mergeDir)
                 guard ff.ok else {
