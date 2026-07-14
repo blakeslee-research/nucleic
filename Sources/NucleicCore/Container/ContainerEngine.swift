@@ -172,11 +172,13 @@ public actor ContainerEngine {
     ///
     /// This is Nucleic's **custom** build (not Apple's stock `ghcr.io/apple/containerization/vminit`),
     /// because we carry guest-side patches in `third_party/containerization/vminitd` — see
-    /// `third_party/containerization/PATCHES.md`. It is built and pushed by
-    /// `.github/workflows/vminit-image.yml` FROM the vendored source, so the guest vminitd and the
-    /// host `Containerization` framework compile from the same pinned commit and speak the same vsock
-    /// protocol. **Keep this tag in lockstep with that workflow's `tag` input**; bump the `-nucleicN`
-    /// suffix whenever a guest patch (or the vendored commit) changes, and re-run the workflow.
+    /// `third_party/containerization/PATCHES.md`. It is built locally with `make vminit-image` (root
+    /// Makefile) FROM the vendored source, so the guest vminitd and the host `Containerization`
+    /// framework compile from the same pinned commit and speak the same vsock protocol. (Built locally
+    /// rather than in CI because the host framework needs the macOS 26+ Virtualization SDK that
+    /// GitHub-hosted runners lack.) **Keep this tag in lockstep with the Makefile's `NUCLEIC_VMINIT_REF`**;
+    /// bump the `-nucleicN` suffix whenever a guest patch (or the vendored commit) changes, then re-run
+    /// `make vminit-image` + `make vminit-image-push`.
     /// (`0.34.0` = the upstream vminit version this replaces; `-nucleicN` = our guest-patch revision.)
     public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic1"
 

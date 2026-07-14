@@ -36,9 +36,10 @@ in-tree means the patch can't be lost to a dependency re-resolve.
    stdout is never read (the "no output, just a spinner" symptom in Nucleic Control containers).
    Behavior is unchanged; it only surfaces the failing stream. Marked `[Nucleic vendored patch]`
    (the `import os`, the `nucleicIOLog` static, and the per-stream check in `setupIO`). All three are
-   wrapped in `#if canImport(os)` — the swiftly toolchain used by `.github/workflows/vminit-image.yml`
-   resolves Foundation/Virtualization but not the `os` overlay, so the diagnostic degrades to a no-op
-   there instead of failing the build; Xcode (local) builds keep it.
+   wrapped in `#if canImport(os)` — non-Xcode toolchains (e.g. a swiftly Swift used to cross-build the
+   host framework) resolve Foundation/Virtualization but not the `os` overlay, so the diagnostic
+   degrades to a no-op there instead of failing the build; Xcode (the local `make vminit-image` path)
+   builds keep it.
 
 4. **Trimmed for footprint (no behavior change).** `Tests/`, `docs/`, `examples/`, and `images/`
    were dropped, and the corresponding `.testTarget(...)` entries removed from `Package.swift`. The
@@ -79,9 +80,13 @@ in-tree means the patch can't be lost to a dependency re-resolve.
 Patches #1–#7 are host-side (the `Containerization` library), shipped by a normal `swift build`.
 Patches #8+ live in `vminitd/` (the guest agent), which rides in the initfs OCI image. They are INERT
 until that image is rebuilt from this source and published, and `ContainerEngine.vminitReference`
-points at it. That is now automated: **`.github/workflows/vminit-image.yml`** builds vminitd from this
-vendored tree and pushes `ghcr.io/abkslm/vminit:<tag>`; `vminitReference` is pinned to that custom
-image. Bump the `-nucleicN` tag suffix and re-run the workflow whenever a guest patch changes.
+points at it. Build it with **`make vminit-image`** (root Makefile) — it builds cctl + the guest
+vminitd/vmexec from this vendored tree and packages `ghcr.io/abkslm/vminit:<tag>` into the local cctl
+store; `make vminit-image-push` (with GHCR creds in the environment) publishes it, and `vminitReference`
+is pinned to that custom image. First time on a machine, run `make vminit-image-prep` once (installs
+the swiftly toolchain + musl SDK the guest cross-build needs). Bump the `-nucleicN` tag suffix and
+rebuild whenever a guest patch changes. Built locally, not in CI: the host framework needs the macOS
+26+ Virtualization SDK that GitHub-hosted runners lack.
 
 8. **`vminitd/Sources/VminitdCore/ManagedProcess.swift` — offload the blocking start off the event loop.**
    `ManagedProcess.start()` did synchronous, potentially slow pipe reads (waiting for `vmexec` to
@@ -124,7 +129,7 @@ image. Bump the `-nucleicN` tag suffix and re-run the workflow whenever a guest 
    stdio-or-abort guard in `start()`), patch #7 (the bounded `deleteProcess` timeout in
    `Vminitd.swift`), and patch #8 (the `ManagedProcess.start` event-loop offload in `vminitd/`). Grep
    for `[Nucleic vendored patch]` to find every site. Patch #9 (per-exec cgroups) is design-only so
-   far — see its entry. After re-applying any `vminitd/` patch, re-run `.github/workflows/vminit-image.yml`
-   to rebuild + publish the custom init image, and bump `ContainerEngine.vminitReference`.
+   far — see its entry. After re-applying any `vminitd/` patch, rebuild + publish the custom init image
+   with `make vminit-image` + `make vminit-image-push`, and bump `ContainerEngine.vminitReference`.
 5. Update the commit hash above and in the root `Package.swift` comment.
 6. `swift build` and run the balloon tests.

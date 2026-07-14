@@ -213,3 +213,47 @@ runner-test: $(RUNNER_DIR)/node_modules
 ## runner-deploy: build, then deploy the Worker to Cloudflare (wrangler deploy)
 runner-deploy: runner-build
 	cd $(RUNNER_DIR) && npm run deploy
+
+# --- custom vminitd guest image (third_party/containerization) ---
+# Nucleic boots a CUSTOM vminit initfs (guest PID 1, gRPC over vsock) instead of Apple's stock image,
+# because we carry guest-side patches in third_party/containerization/vminitd (see its PATCHES.md).
+# ContainerEngine.vminitReference points at NUCLEIC_VMINIT_REF — keep the two in lockstep, bumping the
+# `-nucleicN` suffix whenever a guest patch (or the vendored commit) changes. Built locally rather than
+# in CI: the host framework needs the macOS 26+ Virtualization SDK, which GitHub-hosted runners lack.
+#
+# One-time setup on a fresh machine (installs swiftly + the aarch64 musl static SDK the guest
+# cross-build needs; ~1 GB of downloads): make vminit-image-prep
+#
+# WARNINGS_AS_ERRORS=false is forced because Xcode's Swift 6.4 rejects upstream's `-warnings-as-errors`
+# once SwiftPM also passes `-suppress-warnings` to dependencies.
+
+CTZN_DIR := third_party/containerization
+NUCLEIC_VMINIT_REF ?= ghcr.io/abkslm/vminit:0.34.0-nucleic1
+
+.PHONY: vminit-image-prep vminit-image vminit-image-push
+
+## vminit-image-prep: one-time — install swiftly + the musl static SDK for the guest cross-build
+vminit-image-prep:
+	$(MAKE) -C $(CTZN_DIR)/vminitd cross-prep
+
+## vminit-image: build the custom vminit guest image locally into the cctl content store
+vminit-image:
+	$(MAKE) -C $(CTZN_DIR) containerization WARNINGS_AS_ERRORS=false
+	$(MAKE) -C $(CTZN_DIR) vminitd WARNINGS_AS_ERRORS=false
+	rm -f $(CTZN_DIR)/bin/init.rootfs.tar.gz $(CTZN_DIR)/bin/init.block $(CTZN_DIR)/bin/initfs.ext4
+	cd $(CTZN_DIR) && ./bin/cctl rootfs create \
+		--vminitd vminitd/bin/vminitd \
+		--vmexec vminitd/bin/vmexec \
+		--ext4 ./bin/initfs.ext4 \
+		--label org.opencontainers.image.source=https://github.com/apple/containerization \
+		--image $(NUCLEIC_VMINIT_REF) \
+		bin/init.rootfs.tar.gz
+	@echo ""
+	@echo "Built $(NUCLEIC_VMINIT_REF) into the local cctl content store."
+	@echo "Push it (needs a GHCR token with write:packages):"
+	@echo "  REGISTRY_HOST=ghcr.io REGISTRY_USERNAME=<user> REGISTRY_TOKEN=<PAT> make vminit-image-push"
+	@echo "Then set the vminit GHCR package Public."
+
+## vminit-image-push: push the built image to GHCR (set REGISTRY_HOST/USERNAME/TOKEN first)
+vminit-image-push:
+	cd $(CTZN_DIR) && ./bin/cctl images push $(NUCLEIC_VMINIT_REF)
