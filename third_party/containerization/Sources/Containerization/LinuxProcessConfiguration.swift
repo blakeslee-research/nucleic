@@ -388,6 +388,11 @@ public struct LinuxProcessConfiguration: Sendable {
     public var stdout: Writer?
     /// The stderr for the process.
     public var stderr: Writer?
+    /// [Nucleic vendored patch] A hard per-exec memory ceiling in bytes. When set, `LinuxContainer.exec`
+    /// stamps it onto the exec's `spec.linux.resources.memory.limit`, which the guest applies as
+    /// `memory.max` on this exec's own cgroup (see patch #9) — so one session can't consume the whole
+    /// shared container's memory before *its own* OOM. nil → no per-exec ceiling (inherit the container).
+    public var memoryLimitInBytes: UInt64?
 
     public init() {}
 

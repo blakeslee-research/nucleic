@@ -149,6 +149,45 @@ import NucleicProtocol
         await a.host.stop()
     }
 
+    /// Regression (Covalence Cloud runner): pairing over a *relay-only* code — no LAN, no tailnet,
+    /// exactly a headless cloud runner — must leave the manage loop able to reconnect over the relay.
+    /// `pin()` seeds the paired record with the code's relay membership token, so the reconnect has an
+    /// endpoint to dial; without that seed the loop finds zero endpoints and the runner stays
+    /// paired-but-never-connected, so mesh dispatch never sees it and the chat parks forever while
+    /// containers pile up.
+    @Test func pairsOverRelayOnlyCodeAndReconnects() async throws {
+        // Host A advertises no direct address (a cloud runner is relay-only).
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "relay-tok-runner", to: a.listener)  // loopback routes relay by token
+        let (b, bIdentity, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+
+        // A relay-only pairing payload: the sole connection hint is the relay membership.
+        let payload = await a.host.beginPairing(
+            relay: WireRelayMembership(roomID: a.identity.hostID, token: "relay-tok-runner"))
+        try await b.pair(with: payload.qrString())
+
+        // The manage loop re-dials over the relay and reports a live connection — impossible unless
+        // the relay token was persisted at pin time.
+        let connected = await poll {
+            (await b.presences()).filter { $0.connected && $0.transport == .relay }
+        }
+        #expect(connected.first?.deviceID == a.identity.hostID)
+        #expect(dialer.dialed.contains(.relay(baseURLString: nil, membershipToken: "relay-tok-runner")))
+
+        // The pin carries the relay bootstrap for future reconnects too.
+        let pinned = await poll {
+            (await bStore.all()).filter { $0.relayMembershipToken == "relay-tok-runner" }
+        }
+        #expect(pinned.first?.deviceID == a.identity.hostID)
+        #expect(await a.host.connectedDeviceIDs() == [bIdentity.hostID])
+
+        await b.stop()
+        await a.host.stop()
+    }
+
     /// A dropped connection is redialed: presence goes down, then comes back on its own.
     @Test func reconnectsAfterTheChannelDrops() async throws {
         let bridge = FakeSyncBridge(localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))

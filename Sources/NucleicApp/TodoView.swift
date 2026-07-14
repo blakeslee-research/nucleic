@@ -171,14 +171,26 @@ private struct IdeaEditor: View {
 struct TodoSection: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
+    /// Filters the to-do inbox against the separate to-do index (text + summary), independent
+    /// of the sidebar omnisearch.
+    @State private var searchText = ""
 
     var body: some View {
-        let groups = store.todoGroups
+        let allGroups = store.todoGroups
+        let query = SearchQuery(searchText)
+        // Filter each group's ideas to the search, dropping groups left with nothing.
+        let groups: [TodoGroup] = query.isEmpty ? allGroups : allGroups.compactMap { group in
+            let matched = group.todos.filter { store.todoMatches($0, query) }
+            guard !matched.isEmpty else { return nil }
+            var copy = group
+            copy.todos = matched
+            return copy
+        }
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("To-Do").font(.headline)
                 Spacer()
-                if !groups.isEmpty { TriageButton() }
+                if !allGroups.isEmpty { TriageButton() }
                 Button {
                     store.presentQuickTodo()
                 } label: {
@@ -188,8 +200,15 @@ struct TodoSection: View {
                 .font(.callout)
                 .help("Capture a new idea (⌘T)")
             }
-            if groups.isEmpty {
+            // A filter box appears once there's something to search.
+            if !allGroups.isEmpty {
+                SearchField(text: $searchText, placeholder: "Search to-dos")
+            }
+            if allGroups.isEmpty {
                 Text("No ideas yet — press ⌘T to jot one down.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if groups.isEmpty {
+                Text("No to-dos match “\(searchText)”.")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
                 // Lazy so the home page doesn't build every group's rows (each carrying
@@ -211,25 +230,29 @@ struct TodoSection: View {
 struct ProjectTodoSection: View {
     @Environment(AppStore.self) private var store
     let projectID: ProjectID
+    /// Filters this project's ideas against the to-do index (text + summary).
+    @State private var searchText = ""
 
     private var group: TodoGroup? {
         store.todoGroups.first { $0.projectID == projectID }
     }
 
     var body: some View {
-        let todos = group?.todos ?? []
+        let allTodos = group?.todos ?? []
+        let query = SearchQuery(searchText)
+        let todos = query.isEmpty ? allTodos : allTodos.filter { store.todoMatches($0, query) }
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
                 Text("To-Do").font(.headline)
-                if !todos.isEmpty {
-                    Text("\(todos.count)")
+                if !allTodos.isEmpty {
+                    Text("\(allTodos.count)")
                         .font(.caption2.monospacedDigit())
                         .padding(.horizontal, 6).padding(.vertical, 1)
                         .background(.quaternary.opacity(0.6), in: .capsule)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if !todos.isEmpty { TriageButton() }
+                if !allTodos.isEmpty { TriageButton() }
                 Button {
                     store.presentQuickTodo(projectID: projectID)
                 } label: {
@@ -239,11 +262,17 @@ struct ProjectTodoSection: View {
                 .font(.callout)
                 .help("Capture an idea for this project (⌘T)")
             }
-            if todos.isEmpty {
+            if !allTodos.isEmpty {
+                SearchField(text: $searchText, placeholder: "Search to-dos")
+            }
+            if allTodos.isEmpty {
                 Text("No ideas for this project yet — press ⌘T to jot one down.")
                     .font(.callout).foregroundStyle(.secondary)
+            } else if todos.isEmpty {
+                Text("No to-dos match “\(searchText)”.")
+                    .font(.callout).foregroundStyle(.secondary)
             } else {
-                if let summary = group?.summary, !summary.isEmpty {
+                if query.isEmpty, let summary = group?.summary, !summary.isEmpty {
                     Text(summary)
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

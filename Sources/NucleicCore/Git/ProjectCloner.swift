@@ -112,9 +112,13 @@ public struct ProjectCloner: Sendable {
     /// `GitWorktreeManager.create` applies lazily to a directory that isn't yet a repo (which
     /// delegates here), just run eagerly at creation time.
     ///
-    /// The seed commit is authored with the host's configured git identity, falling back to a
-    /// Nucleic placeholder so a machine with no global identity still succeeds, and with
-    /// `commit.gpgsign=false` so a configured-but-unusable signing key can't block it either.
+    /// The seed commit is committed **as the Managed Git identity, signed with the Nucleic-managed
+    /// key** when one is configured (`commitConfig` — name "Nucleic" by default, email left on the
+    /// repo's own `user.email` unless overridden in Settings); otherwise it's authored with the host's
+    /// configured git identity — falling back to a Nucleic placeholder for whichever of name/email the
+    /// machine lacks so a machine with no global identity still succeeds — and left unsigned so a
+    /// configured-but-unusable signing key can't block it either. A managed key that can't sign right
+    /// now also leaves the commit unsigned rather than signing with the host's own key.
     public func initRepo(at destination: String, branch: GitRef = GitRef("main")) async throws {
         let b = branch.value
         let initResult = try await git.run(["init", "-b", b], in: destination)
@@ -123,13 +127,28 @@ public struct ProjectCloner: Sendable {
                 command: "git init -b \(b)", status: initResult.status, stderr: initResult.stderr)
         }
 
-        var commit = ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial commit"]
-        let haveName = try await git.run(["config", "user.name"], in: destination).ok
-        let haveEmail = try await git.run(["config", "user.email"], in: destination).ok
-        if !haveName || !haveEmail {
-            commit = ["-c", "user.name=Nucleic", "-c", "user.email=nucleic@blakeslee.xyz"] + commit
+        // Sign + attribute the seed commit to the Managed Git identity when a managed key is set;
+        // `.forceOff` keeps it unsigned otherwise so a broken ambient signing key can't block init.
+        let config = GitHubCredentialConfig.current()
+        let (managedFlags, managedEnv, managedCleanup) =
+            GitHubCredentialProvisioner.commitConfig(config, unsignedFallback: .forceOff)
+        defer { managedCleanup() }
+        var commit = managedFlags + ["commit", "--allow-empty", "-m", "Initial commit"]
+        // Guarantee the commit has both a name and an email even on a machine with no configured git
+        // identity. `commitConfig` already supplies user.name for a managed key (and user.email only
+        // when overridden in Settings); fill a Nucleic placeholder for whichever piece neither it nor
+        // the repo config provides, so `git commit` never fails with "please tell me who you are".
+        let nameProvided = config.commitIdentity != nil
+        let emailProvided = config.commitIdentity.flatMap { $0.email } != nil
+        if !nameProvided {
+            let haveName = (try await git.run(["config", "user.name"], in: destination)).ok
+            if !haveName { commit = ["-c", "user.name=\(ManagedGitIdentity.name)"] + commit }
         }
-        let commitResult = try await git.run(commit, in: destination)
+        if !emailProvided {
+            let haveEmail = (try await git.run(["config", "user.email"], in: destination)).ok
+            if !haveEmail { commit = ["-c", "user.email=\(ManagedGitIdentity.email)"] + commit }
+        }
+        let commitResult = try await git.run(commit, in: destination, env: managedEnv)
         guard commitResult.ok else {
             throw GitError.commandFailed(
                 command: "git commit --allow-empty -m 'Initial commit'",

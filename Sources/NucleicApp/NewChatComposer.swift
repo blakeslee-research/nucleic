@@ -94,7 +94,11 @@ struct NewChatComposer: View {
                 composerCore
             }
             .padding(20)
-            .frame(width: 640)
+            // The Here/Covalence selector is an extra control on the project row that needs more
+            // horizontal room; widen the panel only while it's actually shown (the common
+            // single-Mac case, where it's hidden, keeps the compact width) so it can't crowd the
+            // row into wrapping the Worktree label or truncating Cancel.
+            .frame(width: showsMeshSelector ? 720 : 640)
         } else {
             composerCore.padding(12)
         }
@@ -170,6 +174,10 @@ struct NewChatComposer: View {
                             Label("Worktree", systemImage: "arrow.triangle.branch")
                         }
                         .toggleStyle(.checkbox)
+                        // Pin to its natural width like every sibling control in this row;
+                        // without it the checkbox toggle is the one flexible child, so an
+                        // over-budget row compresses it and wraps "Worktree" vertically.
+                        .fixedSize()
                         .help(useWorktree
                             ? "Run on an isolated worktree branched from \(effectiveBranch)."
                             : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
@@ -181,8 +189,7 @@ struct NewChatComposer: View {
                     // enabled (`meshDispatchPossible`) — picking Covalence with nothing running
                     // auto-provisions one (§3). Hidden in the common single-Mac case with no cloud
                     // runner configured, so the composer stays uncluttered.
-                    if !isRemoteProject, let project = selectedProject,
-                       store.meshDispatchPossible(for: project) {
+                    if showsMeshSelector, let project = selectedProject {
                         Menu {
                             Picker("Run on", selection: $runOnMesh) {
                                 Text("Here").tag(false)
@@ -332,6 +339,15 @@ struct NewChatComposer: View {
     private var selectedProject: Project? {
         guard let summary = selectedSummary, !summary.isRemote else { return nil }
         return store.project(summary.id)
+    }
+
+    /// Whether the Here/Covalence selector belongs on the project row: a local project this Mac
+    /// could actually dispatch (a live runner, or the Covalence Cloud runner enabled). Single
+    /// source of truth for both the selector's presence and the floating panel's width — the
+    /// extra control needs more room, so the panel widens only when this is true.
+    private var showsMeshSelector: Bool {
+        guard !ephemeralMode, !isRemoteProject, let project = selectedProject else { return false }
+        return store.meshDispatchPossible(for: project)
     }
 
     // Effective concrete values for the chat about to be started: the user's

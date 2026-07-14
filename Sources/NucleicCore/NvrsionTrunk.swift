@@ -49,11 +49,12 @@ public actor NvrsionTrunk {
 
     public init(git: GitRunner = GitRunner()) { self.git = git }
 
-    /// Trailer crediting Nucleic as a co-author on every trunk commit. The commit's **author and
-    /// committer stay the human's own git identity** (inherited from the repo's `user.name`/`.email`,
-    /// NOT forced to "Nucleic") — autoship work is attributed to the person, with Nucleic recorded
-    /// alongside. GitHub recognizes `Co-authored-by:` and shows Nucleic as a co-author of the commit.
-    static let coauthorTrailer = "Co-authored-by: Nucleic <nucleic@blakeslee.xyz>"
+    /// Trailer crediting Nucleic as a co-author on every trunk commit. For a **Nucleic-managed key**
+    /// the commit's author/committer are *also* set to the Managed Git identity (via `commitConfig`),
+    /// so Nucleic is both author and co-author; for every other credential mode the author/committer
+    /// stay the human's own git identity (inherited from the repo's `user.name`/`.email`) with Nucleic
+    /// recorded only alongside. GitHub recognizes `Co-authored-by:` and shows Nucleic as a co-author.
+    static let coauthorTrailer = "Co-authored-by: \(ManagedGitIdentity.authorLine)"
 
     // MARK: Serial gate (reentrancy-safe actor mutex)
 
@@ -140,15 +141,23 @@ public actor NvrsionTrunk {
             }
         }
         return await withGate {
+            // Commit trunk snapshots as the Managed Git identity, signed with the Managed Git key when
+            // one is configured; otherwise keep them explicitly unsigned (`.forceOff`) so a per-edit
+            // land stays fast and can't be blocked/slowed by the user's ambient signing config. A
+            // managed-key project never falls through to the host's own signing key. Built once and
+            // reused across the retry attempts; the temp key is shredded on exit.
+            let (commitFlags, commitEnv, commitCleanup) =
+                GitHubCredentialProvisioner.commitConfig(unsignedFallback: .forceOff)
+            defer { commitCleanup() }
             for attempt in 0..<3 {
                 // Stage adds/mods/deletes scoped to these paths only — never another session's
                 // in-flight file (the per-edit isolation that keeps trunk consistent).
                 let add = try? await git.run(["add", "-A", "--"] + specs, in: trunkPath)
                 let commit = try? await git.run(
-                    ["-c", "commit.gpgsign=false", "commit", "-m", message,
+                    commitFlags + ["commit", "-m", message,
                      "--trailer", "Nucleic-Session: \(session.rawValue)",
                      "--trailer", Self.coauthorTrailer, "--"] + specs,
-                    in: trunkPath)
+                    in: trunkPath, env: commitEnv)
                 guard let commit else {
                     if attempt < 2 { try? await Task.sleep(nanoseconds: 60_000_000); continue }
                     return .failed("git did not run")
@@ -244,12 +253,17 @@ public actor NvrsionTrunk {
                 .stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !status.isEmpty else { return }
             _ = try? await git.run(["add", "-A"], in: trunkPath)
+            // Same commit config as `land`: the Managed Git identity + key when configured, otherwise
+            // deterministically unsigned (`.forceOff`), never the host's own signing key.
+            let (commitFlags, commitEnv, commitCleanup) =
+                GitHubCredentialProvisioner.commitConfig(unsignedFallback: .forceOff)
+            defer { commitCleanup() }
             _ = try? await git.run(
-                ["-c", "commit.gpgsign=false", "commit",
+                commitFlags + ["commit",
                  "-m", "nvrsion: recovered uncommitted work after restart",
                  "--trailer", "Nucleic-Recovery: 1",
                  "--trailer", Self.coauthorTrailer],
-                in: trunkPath)
+                in: trunkPath, env: commitEnv)
             nvrsionLog.notice("nvrsion recovered dirty trunk path=\(trunkPath, privacy: .public)")
         }
     }
@@ -474,19 +488,20 @@ public actor NvrsionTrunk {
             if let staged = try? await git.run(["diff", "--cached", "--quiet"], in: dir), staged.status == 0 {
                 return .nothingToPromote
             }
-            // Sign the promotion with the configured Managed Git key when "Sign commits with this
-            // SSH key" is on; otherwise keep `commit.gpgsign=false` so the user's ambient signing
-            // config can't break/slow this commit (the prior always-off behavior). NVRSION promotions
-            // become real base-branch history, so they're in scope for signing (per-edit trunk
-            // snapshots aren't — those stay unsigned for speed).
-            let (signFlags, signEnv, signCleanup) = GitHubCredentialProvisioner.commitSigning()
-            defer { signCleanup() }
-            let gpgArgs = signFlags.isEmpty ? ["-c", "commit.gpgsign=false"] : signFlags
+            // Commit the promotion as the Managed Git identity, signed with the configured Managed Git
+            // key; otherwise keep it explicitly unsigned (`.forceOff`) so the user's ambient signing
+            // config can't break/slow this commit (the prior always-off behavior), and a managed-key
+            // project never falls through to the host's own signing key. NVRSION promotions become
+            // real base-branch history, so they're in scope for signing + Nucleic attribution (the
+            // per-edit trunk snapshots that `land` writes are too — those `commitConfig` calls match).
+            let (commitFlags, commitEnv, commitCleanup) =
+                GitHubCredentialProvisioner.commitConfig(unsignedFallback: .forceOff)
+            defer { commitCleanup() }
             let commit = try? await git.run(
-                gpgArgs + ["commit", "-m", message,
+                commitFlags + ["commit", "-m", message,
                  "--trailer", "Nucleic-Promote: 1",
                  "--trailer", Self.coauthorTrailer],
-                in: dir, env: signEnv)
+                in: dir, env: commitEnv)
             guard let commit, commit.ok else {
                 _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
                 return .failed(commit?.stderr ?? "commit failed")
@@ -624,16 +639,17 @@ public actor NvrsionTrunk {
                 _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
                 return .nothingToPromote
             }
-            // Sign the per-session promotion with the Managed Git key when signing is enabled (it
-            // lands on the real base branch); otherwise keep `commit.gpgsign=false`. See `promote`.
-            let (signFlags, signEnv, signCleanup) = GitHubCredentialProvisioner.commitSigning()
-            defer { signCleanup() }
-            let gpgArgs = signFlags.isEmpty ? ["-c", "commit.gpgsign=false"] : signFlags
+            // Commit the per-session promotion as the Managed Git identity, signed with the Managed
+            // Git key (it lands on the real base branch); otherwise keep it explicitly unsigned
+            // (`.forceOff`), never the host's own signing key. See `promote`.
+            let (commitFlags, commitEnv, commitCleanup) =
+                GitHubCredentialProvisioner.commitConfig(unsignedFallback: .forceOff)
+            defer { commitCleanup() }
             let commit = try? await git.run(
-                gpgArgs + ["commit", "-m", message,
+                commitFlags + ["commit", "-m", message,
                  "--trailer", "Nucleic-Promote: 1", "--trailer", "Nucleic-Session: \(session.rawValue)",
                  "--trailer", Self.coauthorTrailer],
-                in: dir, env: signEnv)
+                in: dir, env: commitEnv)
             guard let commit, commit.ok else {
                 _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
                 return .failed(commit?.stderr ?? "commit failed")

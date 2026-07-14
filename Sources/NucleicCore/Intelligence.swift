@@ -10,6 +10,12 @@ public protocol IntelligenceProviding: Sendable {
     /// A concise title derived from the session's first user message, or nil to
     /// keep the existing (e.g. randomly generated) name.
     func sessionName(fromFirstMessage message: String) async -> String?
+    /// A handful of search keywords for a session's index — concrete terms (files,
+    /// components, features, error text) distilled from its `title` and a `digest` of what
+    /// the agent did, so a sidebar search matches a chat on more than its literal title.
+    /// Runs as background work on the AFM queue. Has a heuristic default (significant tokens
+    /// of the title + digest); the model-backed provider overrides it with a cleaner set.
+    func sessionKeywords(title: String, digest: String) async -> [String]
     /// A concise title re-derived once the session has actually run, from the opening
     /// request plus a `digest` of what the agent did — used to upgrade a name that the
     /// first message alone got wrong (a vague "continue", pasted error text, etc.).
@@ -105,6 +111,12 @@ extension IntelligenceProviding {
     /// a requirement and an extension default).
     public func sessionName(fromFirstMessage message: String, context digest: String) async -> String? {
         nil
+    }
+
+    /// Default: the significant tokens of the title and digest — a model-free keyword set
+    /// (see `summarizeTodos` for why this is both a requirement and an extension default).
+    public func sessionKeywords(title: String, digest: String) async -> [String] {
+        HeuristicSummary.keywords(title: title, digest: digest)
     }
 
     /// Default: a dependency-free single-line clip (see `summarizeTodos` for why this
@@ -614,6 +626,36 @@ public enum HeuristicSummary {
             words.insert(token)
         }
         return words
+    }
+
+    /// The model-free keyword set for a session's search index: the significant tokens of
+    /// its `title` (first, so a title word always makes the cut) followed by those of the
+    /// `digest` of what the agent did, lowercased, deduped in first-seen order, and capped.
+    /// Splits on non-alphanumerics, drops connective stopwords and very short tokens, and
+    /// keeps ordinary tokens verbatim (no stemming — a search matches by substring, so
+    /// keeping "authentication" beats a stemmed "authent"). The fallback when Intelligence
+    /// is off/unavailable, and the seed the model-backed provider refines.
+    public static func keywords(title: String, digest: String, limit: Int = 12) -> [String] {
+        let stopwords: Set<String> = [
+            "the", "and", "for", "with", "into", "from", "its", "was", "were", "are",
+            "then", "just", "that", "this", "all", "out", "any", "you", "your", "has",
+            "have", "had", "will", "not", "but", "can", "did", "does", "how", "what",
+            "why", "when", "where", "which", "who", "user", "agent", "asked", "ran",
+        ]
+        func tokens(_ string: String) -> [String] {
+            string.lowercased()
+                .split(whereSeparator: { !CharacterSet.alphanumerics.contains($0.unicodeScalars.first!) })
+                .map(String.init)
+        }
+        var seen = Set<String>()
+        var out: [String] = []
+        for token in tokens(title) + tokens(digest) {
+            guard token.count >= 3, !stopwords.contains(token), seen.insert(token).inserted
+            else { continue }
+            out.append(token)
+            if out.count >= limit { break }
+        }
+        return out
     }
 
     /// Renders a Grep pattern for display: a top-level regex alternation reads as a

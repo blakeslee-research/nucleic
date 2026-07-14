@@ -309,6 +309,11 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(
                 sql: "ALTER TABLE session RENAME COLUMN carbon_origin_device_id TO covalence_origin_device_id;")
         }
+        migrator.registerMigration("v31-session-keywords") { db in
+            // Cached search keywords for the sidebar's session index (see `Session.keywords`),
+            // generated as background AFM work and persisted so relaunch reuses them.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN keywords TEXT;")
+        }
         return migrator
     }
 
@@ -652,6 +657,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var auto_ship_failed: Bool
     var auto_ship_conflict: Bool
     var summary: String?
+    var keywords: String?
     var last_turn_disposition: String?
     var last_user_message_at: Date?
     var created_at: Date
@@ -698,6 +704,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         auto_ship_failed = s.autoShipFailed
         auto_ship_conflict = s.autoShipConflict
         summary = s.summary
+        keywords = s.keywords
         last_turn_disposition = s.lastTurnDisposition?.rawValue
         last_user_message_at = s.lastUserMessageAt
         created_at = s.createdAt
@@ -747,6 +754,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             autoShipFailed: auto_ship_failed,
             autoShipConflict: auto_ship_conflict,
             summary: summary,
+            keywords: keywords,
             lastTurnDisposition: last_turn_disposition.flatMap(TurnDisposition.init(rawValue:)),
             lastUserMessageAt: last_user_message_at,
             createdAt: created_at,

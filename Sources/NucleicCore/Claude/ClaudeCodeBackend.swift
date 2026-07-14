@@ -982,6 +982,21 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await approvals.cancelOutstanding(reason: "Run interrupted")
                 await teardownRun()
                 continuation.finish()
+            } else if Self.isStdioStartAbort(error) {
+                // The container aborted the launch because an agent stdio stream never connected from
+                // the guest (vendored containerization patch #6 — atomic stdio-or-abort start). The
+                // run never began, so this is transient and safe to retry. Surface it as a
+                // *recoverable* error and settle the session as resumable — exactly like a spawn stall
+                // — rather than a hard failure that locks the composer.
+                emit(
+                    .error(AgentError(recoverable: true, message: Self.stdioStartAbortMessage)),
+                    nativeType: nil)
+                if !sawRunFinished {
+                    emit(.runFinished(RunFinished(outcome: .errored)), nativeType: nil)
+                }
+                await approvals.cancelOutstanding(reason: "Run failed to start")
+                await teardownRun()
+                continuation.finish()
             } else {
                 // A genuine failure still has to release any approval waiter blocked on this
                 // run, or its MCP serve task (and the connection it holds) leaks until the
@@ -1051,6 +1066,19 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// (e.g. the env-var hint) doesn't silently disable detection. See ``printBackgroundWaitEnv``.
     static func isBackgroundWaitCutoff(_ line: String) -> Bool {
         line.contains("Background tasks still running") && line.contains("terminating")
+    }
+
+    /// User-facing copy for a launch aborted because the agent's stdio channel never established (the
+    /// vendored containerization atomic stdio-or-abort start). The run never began, so it's retryable.
+    static let stdioStartAbortMessage =
+        "The container couldn't establish the agent's I/O channel, so the turn didn't start. "
+        + "This is usually transient — run the turn again."
+
+    /// Whether `error` is the container's atomic stdio-or-abort launch failure (vendored
+    /// containerization patch #6). Matched on the stable sentinel phrase the framework throws
+    /// ("stream never connected from the guest") — keep the two in lockstep if either is reworded.
+    static func isStdioStartAbort(_ error: Error) -> Bool {
+        String(describing: error).contains("stream never connected from the guest")
     }
 
     /// Surface the `claude -p` background-wait cutoff as a *recoverable* error in the transcript: the

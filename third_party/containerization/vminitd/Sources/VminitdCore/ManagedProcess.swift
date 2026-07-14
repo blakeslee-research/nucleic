@@ -57,6 +57,11 @@ final class ManagedProcess: ContainerProcess, Sendable {
     private let command: Command
     private let state: Mutex<State>
     private let owningPid: Int32?
+    // [Nucleic vendored patch] Parent cgroup for this exec's OWN per-exec child (`<parent>/<id>`);
+    // nil means the legacy flat layout (join the container/init cgroup via `owningPid`).
+    private let execCgroupParent: String?
+    // [Nucleic vendored patch] Hard per-exec memory.max (bytes) for this exec's cgroup; nil = none.
+    private let execMemoryLimitBytes: UInt64?
     private let ackPipe: Pipe
     private let syncPipe: Pipe
     private let errorPipe: Pipe
@@ -74,6 +79,8 @@ final class ManagedProcess: ContainerProcess, Sendable {
         stdio: HostStdio,
         bundle: ContainerizationOCI.Bundle,
         owningPid: Int32? = nil,
+        execCgroupParent: String? = nil,  // [Nucleic vendored patch]
+        execMemoryLimitBytes: UInt64? = nil,  // [Nucleic vendored patch]
         log: Logger
     ) throws {
         self.id = id
@@ -81,6 +88,8 @@ final class ManagedProcess: ContainerProcess, Sendable {
         log[metadataKey: "id"] = "\(id)"
         self.log = log
         self.owningPid = owningPid
+        self.execCgroupParent = execCgroupParent
+        self.execMemoryLimitBytes = execMemoryLimitBytes
 
         let syncPipe = Pipe()
         try syncPipe.setCloexec()
@@ -147,7 +156,27 @@ final class ManagedProcess: ContainerProcess, Sendable {
 }
 
 extension ManagedProcess {
+    /// [Nucleic vendored patch] Run the blocking start sequence OFF the cooperative executor / gRPC
+    /// event loop. `startBlocking()` does synchronous, potentially slow pipe reads (waiting for
+    /// `vmexec` to hand back the pid, then for the error pipe to close) while holding `state`'s Mutex.
+    /// Upstream ran that directly on the calling task, so a slow exec start parked the event loop and
+    /// head-of-line-blocked sibling execs' control RPCs multiplexed on the same loop (each host `exec`
+    /// dials its own connection, but NIO pins several connections per loop). Dispatching to a worker
+    /// keeps the loop responsive; the body has no `await` and `ManagedProcess` is `Sendable`, so it is
+    /// safe off-actor, and the per-exec Mutex still serializes only this exec's own operations.
     func start() async throws -> Int32 {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Int32, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    cont.resume(returning: try self.startBlocking())
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func startBlocking() throws -> Int32 {
         do {
             return try self.state.withLock {
                 log.info(
@@ -195,7 +224,30 @@ extension ManagedProcess {
 
                 // This should probably happen in vmexec, but we don't need to set any cgroup
                 // toggles so the problem is much simpler to just do it here.
-                if let owningPid {
+                if let parent = execCgroupParent {
+                    // [Nucleic vendored patch] Per-exec cgroup: place this exec in its OWN child cgroup
+                    // (`<parent>/<id>`) with memory.oom.group (a runaway session's OOM kills only its
+                    // tree), a fair cpu.weight, and a pids.max fork-bomb backstop — so one session can't
+                    // OOM-kill / starve / fork-bomb its siblings in the shared container. Best-effort:
+                    // on ANY error fall back to the container/init cgroup so a cgroup hiccup never blocks
+                    // the exec from starting.
+                    do {
+                        let execCg = Cgroup2Manager(group: URL(filePath: parent + "/" + id), logger: log)
+                        try execCg.create()
+                        try? execCg.setOomGroup(true)
+                        try? execCg.setCpuWeight(100)
+                        try? execCg.setPidsMax(4096)
+                        if let limit = execMemoryLimitBytes, limit > 0 {
+                            try? execCg.setMemoryMax(bytes: limit)  // host-configured hard per-exec ceiling
+                        }
+                        try execCg.addProcess(pid: pid)
+                    } catch {
+                        log.error("per-exec cgroup for \(id) failed; joining the container cgroup: \(error)")
+                        if let owningPid {
+                            try? Cgroup2Manager.loadFromPid(pid: owningPid).addProcess(pid: pid)
+                        }
+                    }
+                } else if let owningPid {
                     let cgManager = try Cgroup2Manager.loadFromPid(pid: owningPid)
                     try cgManager.addProcess(pid: pid)
                 }

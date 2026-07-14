@@ -1472,6 +1472,17 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
+    /// Cache the intelligence provider's search keywords (comma-joined) for the session
+    /// index (persisted so relaunch reuses them). Deliberately does NOT bump `updatedAt`:
+    /// this runs as background backfill across many sessions on load, and touching
+    /// `updatedAt` would reshuffle sidebar ordering and retrigger downstream activity for
+    /// chats the user never touched.
+    public func setKeywords(_ keywords: String) async {
+        guard session.keywords != keywords else { return }
+        session.keywords = keywords
+        try? await metadataStore?.saveSession(session)
+    }
+
     /// Record the Intelligence provider's classification of the last turn. Applied
     /// only while the session is idle at `.awaitingInput` (the state the disposition
     /// refines); ignored if a new turn has since started or the run reached a terminal

@@ -168,10 +168,24 @@ public actor ContainerEngine {
     }
 
     /// The vminitd initial-filesystem OCI image — the guest init (PID 1, gRPC over vsock). Pulled
-    /// at runtime and materialized to an ext4, rather than bundled or cross-compiled. **Must track
-    /// the pinned `containerization` version** (Package.swift) so the host framework and the guest
-    /// vminitd speak the same vsock protocol.
-    public static let vminitReference = "ghcr.io/apple/containerization/vminit:0.34.0"
+    /// at runtime and materialized to an ext4, rather than bundled or cross-compiled.
+    ///
+    /// This is Nucleic's **custom** build (not Apple's stock `ghcr.io/apple/containerization/vminit`),
+    /// because we carry guest-side patches in `third_party/containerization/vminitd` — see
+    /// `third_party/containerization/PATCHES.md`. It is built locally with `make vminit-image` (root
+    /// Makefile) FROM the vendored source, so the guest vminitd and the host `Containerization`
+    /// framework compile from the same pinned commit and speak the same vsock protocol. (Built locally
+    /// rather than in CI because the host framework needs the macOS 26+ Virtualization SDK that
+    /// GitHub-hosted runners lack.)
+    ///
+    /// This is the **currently-deployed, validated** tag (guest patches #1–#8). The workflow for a new
+    /// guest patch: bump the Makefile's `NUCLEIC_VMINIT_REF` (the *next* tag to build), `make
+    /// vminit-image` + `make vminit-image-push`, validate it in a real container, THEN bump this to
+    /// match. So `NUCLEIC_VMINIT_REF` may be one revision ahead of this while a new image is being
+    /// validated — as it is now: `-nucleic2` adds guest patch #9 (per-exec cgroups), which is in the
+    /// source and builds, but this reference stays on `-nucleic1` until `-nucleic2` is runtime-checked.
+    /// (`0.34.0` = the upstream vminit version this replaces; `-nucleicN` = our guest-patch revision.)
+    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic1"
 
     /// In-guest path of the control bridge the init launches when a control socket is relayed in
     /// (loopback TCP → the relayed socket). Shipped by `containers/nucleic-sandbox/Dockerfile`; its
@@ -624,7 +638,7 @@ public actor ContainerEngine {
     /// backend treats it identically to a host spawn. A unique exec id is generated per call.
     public func exec(
         name: String, workdir: String, env: [String: String], argv: [String],
-        uid: Int? = nil, gid: Int? = nil
+        uid: Int? = nil, gid: Int? = nil, memoryLimitBytes: UInt64? = nil
     ) async throws -> any ProcessHandle {
         guard let live = live[name] else { throw ContainerError.notRunning(name) }
 
@@ -644,6 +658,9 @@ public actor ContainerEngine {
             p.stdin = stdin
             p.stdout = outWriter
             p.stderr = errWriter
+            // Hard per-exec memory ceiling → the guest applies it as this exec's own cgroup memory.max
+            // (vendored containerization patch #9 + follow-up). nil = inherit the container's ceiling.
+            p.memoryLimitInBytes = memoryLimitBytes
         }
         try await process.start()
         return ContainerizedProcessHandle(

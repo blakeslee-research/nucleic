@@ -80,7 +80,39 @@ struct RemoteAccessSection: View {
 
         PushRelaySection()
 
+        LockScreenApprovalsSection()
+
         RunnerSection()
+    }
+}
+
+/// Settings ▸ Remote ▸ "Lock-screen approvals". The account-level opt-in (`SyncedSettings`) for
+/// resolving an iPhone Live Activity's inline Allow/Deny over the Nucleic Edge relay instead of
+/// only the local network — the fix for a lock-screen decision never reaching this Mac when the
+/// phone is backgrounded/off-Wi-Fi. Off by default because the path rides Nucleic cloud services.
+/// Synced across the mesh: the host is the source of truth (`AppStore.updateSyncedSettings`
+/// persists, forces the Relay method on, and broadcasts `HostMsg.settings`); every device's
+/// toggle reflects the same value.
+private struct LockScreenApprovalsSection: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage(SyncedSettings.resolveApprovalsViaCloudKey) private var resolveViaCloud = false
+
+    var body: some View {
+        Section("Lock-screen approvals") {
+            Toggle("Resolve over Nucleic Edge", isOn: Binding(
+                get: { resolveViaCloud },
+                set: { on in
+                    // The host is the authority: persist, enforce (force the Relay method on so
+                    // this Mac stays reachable in the relay room), and broadcast to every device.
+                    Task { await store.updateSyncedSettings(SyncedSettings(resolveApprovalsViaCloud: on)) }
+                }))
+            Text("Let your iPhone's Live Activity Approve/Deny reach this Mac through the Nucleic "
+                 + "relay, so a decision lands even when the phone is locked or off your Wi-Fi. "
+                 + "Turning this on keeps the Nucleic Private Relay connection method on. When off, "
+                 + "the lock-screen buttons open Nucleic to approve locally instead.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
@@ -633,6 +665,10 @@ private struct PairMacSheet: View {
 private struct ConnectionTransportSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
+    /// When lock-screen approvals resolve over the Nucleic Edge, this Mac must stay in the relay
+    /// room to receive them — so the Relay method is forced on and locked (host enforces the same
+    /// at the sync layer; the lock just makes it legible and un-uncheckable here).
+    @AppStorage(SyncedSettings.resolveApprovalsViaCloudKey) private var resolveApprovalsViaCloud = false
 
     /// The enabled method set; an empty stored string defers to `resolveEnabled`, which
     /// migrates the legacy single-choice picker value.
@@ -650,7 +686,7 @@ private struct ConnectionTransportSection: View {
                 tailnetDetails
             }
 
-            methodToggle(.relay, title: "Nucleic Private Relay")
+            methodToggle(.relay, title: "Nucleic Private Relay", lockedOn: resolveApprovalsViaCloud)
 
             if enabled == [.lan] {
                 lanOnlyWarning
@@ -664,15 +700,21 @@ private struct ConnectionTransportSection: View {
     }
 
     @ViewBuilder
-    private func methodToggle(_ hint: SyncTransportHint, title: String) -> some View {
+    private func methodToggle(_ hint: SyncTransportHint, title: String, lockedOn: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Toggle(isOn: methodBinding(hint)) {
+            // `lockedOn` pins the toggle checked and disabled (a dependent feature requires it).
+            Toggle(isOn: lockedOn ? .constant(true) : methodBinding(hint)) {
                 HStack(spacing: 6) {
                     Text(title)
                     statusDot(hint)
                 }
             }
-            .disabled(enabled == [hint])  // the last method can't be unchecked
+            .disabled(lockedOn || enabled == [hint])  // locked, or the last method can't be unchecked
+            if lockedOn {
+                Text("Required by lock-screen approvals over the Nucleic Edge (Relay section).")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let failure = store.syncTransportHealth[hint], enabled.contains(hint) {
                 Text(failure)
                     .font(.caption).foregroundStyle(.orange)

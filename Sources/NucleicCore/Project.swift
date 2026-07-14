@@ -392,6 +392,13 @@ public enum ContainerServiceSettings {
     /// --memory Ng`; `0`/unset → the sensible defaults. (`container`'s own defaults are 4 / 1 GiB.)
     public static let controlContainerCPUsKey = "nucleic.container.control.cpus"
     public static let controlContainerMemoryGiBKey = "nucleic.container.control.memoryGiB"
+    /// Hard per-session memory ceiling (GiB) inside the SHARED control container. 0 (default) = off:
+    /// sessions burst freely and a runaway one is contained only by its own cgroup's oom.group (each
+    /// session already has its own cgroup — see the vendored containerization patch #9). Set > 0 to
+    /// also cap each session's `memory.max`, so one session can't consume the whole container's memory
+    /// before *its own* OOM. Only applies to the shared control container (per-session sandbox
+    /// containers already run one session each).
+    public static let controlPerSessionMemoryGiBKey = "nucleic.container.control.perSessionMemoryGiB"
     public static let sessionContainerCPUsKey = "nucleic.container.session.cpus"
     public static let sessionContainerMemoryGiBKey = "nucleic.container.session.memoryGiB"
     /// Per-session defaults (one session per VM) — also the `ContainerSpec` fallback.
@@ -499,6 +506,11 @@ public enum ContainerServiceSettings {
         // Unset → the host-aware recommendation (not the flat floor), so the OOM-prone shared
         // container gets headroom by default on capable hosts.
         resource(controlContainerMemoryGiBKey, default: recommendedControlContainerMemoryGiB())
+    }
+
+    /// Hard per-session memory ceiling (GiB) in the shared control container; 0 = off. See the key doc.
+    public static var controlPerSessionMemoryGiB: Int {
+        resource(controlPerSessionMemoryGiBKey, default: 0)
     }
 
     /// CPUs / memory (GiB) for a per-session container.

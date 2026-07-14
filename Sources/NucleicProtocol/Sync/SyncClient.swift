@@ -80,6 +80,9 @@ public actor SyncClient {
         /// Catch-up for one (origin, channel) of the cast feed — apply batches in order,
         /// honoring `reset`, and advance the cursor to `tipSeq` on `complete`.
         case castCatchUp(CastCatchUp)
+        /// The account-level synced settings changed (`HostMsg.settings`) — replace the local
+        /// mirror. The connect-time value arrives inside `ready(Welcome)`'s `Welcome.settings`.
+        case settings(SyncedSettings)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -324,6 +327,7 @@ public actor SyncClient {
             case .chatStarted(let outcome): emit?.yield(.chatStarted(outcome))
             case .casts(let batch): emit?.yield(.casts(batch))
             case .castCatchUp(let catchUp): emit?.yield(.castCatchUp(catchUp))
+            case .settings(let s): emit?.yield(.settings(s))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

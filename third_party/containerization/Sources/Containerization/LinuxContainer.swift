@@ -911,6 +911,11 @@ extension LinuxContainer {
             var config = LinuxProcessConfiguration()
             try configuration(&config)
             spec.process = config.toOCI()
+            // [Nucleic vendored patch] Per-exec memory ceiling → the exec's OCI resources, which the
+            // guest applies as memory.max on this exec's own cgroup (patch #9).
+            if let limit = config.memoryLimitInBytes {
+                spec.linux?.resources?.memory?.limit = Int64(limit)
+            }
 
             let stdio = IOUtil.setup(
                 portAllocator: self.hostVsockPorts,
@@ -948,6 +953,10 @@ extension LinuxContainer {
 
             var spec = self.generateRuntimeSpec()
             spec.process = configuration.toOCI()
+            // [Nucleic vendored patch] Per-exec memory ceiling → the exec's OCI resources (see above).
+            if let limit = configuration.memoryLimitInBytes {
+                spec.linux?.resources?.memory?.limit = Int64(limit)
+            }
 
             let stdio = IOUtil.setup(
                 portAllocator: self.hostVsockPorts,

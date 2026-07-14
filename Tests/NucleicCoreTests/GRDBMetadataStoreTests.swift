@@ -156,6 +156,7 @@ struct GRDBMetadataStoreTests {
         #expect(loaded?.archivedAt == nil)  // v16 migration column, default null
         #expect(loaded?.spawnedBySessionID == nil)  // v25 migration column, default null
         #expect(loaded?.rootSpawnedBySessionID == nil)  // v26 migration column, default null
+        #expect(loaded?.keywords == nil)  // v31 migration column, default null
 
         // Upsert: change status + lastSeq + diffstat + disposition + archive stamp.
         session.status = .finished
@@ -166,9 +167,11 @@ struct GRDBMetadataStoreTests {
         session.archivedAt = now.addingTimeInterval(3600)
         session.spawnedBySessionID = SessionID(rawValue: "supervisor-1")
         session.rootSpawnedBySessionID = SessionID(rawValue: "root-1")
+        session.keywords = "auth, login, session"
         try await store.saveSession(session)
 
         let reloaded = try await store.loadSession(id: session.id)
+        #expect(reloaded?.keywords == "auth, login, session")  // v31 round-trip
         #expect(reloaded?.status == .finished)
         #expect(reloaded?.lastSeq == 42)
         #expect(reloaded?.diffStat == DiffStat(filesChanged: 3, added: 20, removed: 5))

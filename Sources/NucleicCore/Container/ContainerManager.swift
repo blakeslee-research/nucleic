@@ -253,8 +253,18 @@ public actor ContainerManager {
         name: String, workdir: String, env: [String: String], argv: [String],
         uid: Int? = nil, gid: Int? = nil
     ) async throws -> any ProcessHandle {
-        try await engine.exec(
-            name: physical(name), workdir: workdir, env: env, argv: argv, uid: uid, gid: gid)
+        // Hard per-session memory ceiling, opt-in and ONLY for the shared control container (per-session
+        // sandbox containers already run one session each, so a cap there would just throttle that one
+        // session). When set, each control-session exec gets its own cgroup `memory.max` so one session
+        // can't consume the whole shared box before its own OOM. 0 = off (see `controlPerSessionMemoryGiB`).
+        var memoryLimitBytes: UInt64? = nil
+        if Self.allSharedControlContainerNames.contains(name) {
+            let gib = ContainerServiceSettings.controlPerSessionMemoryGiB
+            if gib > 0 { memoryLimitBytes = UInt64(gib) * 1024 * 1024 * 1024 }
+        }
+        return try await engine.exec(
+            name: physical(name), workdir: workdir, env: env, argv: argv, uid: uid, gid: gid,
+            memoryLimitBytes: memoryLimitBytes)
     }
 
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.

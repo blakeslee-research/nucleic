@@ -61,6 +61,15 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
             let status = try? await process.wait()
             try? stdoutWriter.close()
             try? stderrWriter.close()
+            // Release the guest exec and its per-exec agent connection now that the process has exited
+            // and its stdio has drained. `exec()` dials a DEDICATED vsock/gRPC connection to vminitd
+            // per exec (its own `runConnections()` task on the shared event loop); nothing else ever
+            // calls `delete()`, so without this every turn in the long-lived shared control container
+            // leaks that connection + task + the guest-side exec record — accumulating until the VM is
+            // torn down (app quit) and, over a session's worth of turns, degrading the whole box's I/O.
+            // Detached so a wedged teardown can't delay `wait()`; `LinuxProcess.delete()` is idempotent
+            // (guarded by its `deletionTask`), so the `forceCloseStreams` path may also trigger it.
+            Task.detached { [process] in try? await process.delete() }
             return status?.exitCode ?? -1
         }
     }
@@ -111,6 +120,11 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
     public func forceCloseStreams() {
         try? stdoutWriter.close()
         try? stderrWriter.close()
+        // On the force-kill / stall path `exitTask`'s `process.wait()` may be blocked on a wedged
+        // agent channel, so it never reaches the exit-time `delete()` below. Trigger the (idempotent)
+        // release here too, so the per-exec connection + guest exec record are reclaimed even when the
+        // run is torn down without a clean exit. Detached: on a wedged channel `delete()` may hang.
+        Task.detached { [process] in try? await process.delete() }
     }
 }
 

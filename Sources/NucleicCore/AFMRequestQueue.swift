@@ -1,5 +1,27 @@
 import Foundation
 
+/// The session a piece of soft-AI work serves, so the queue inspector — and the sidebar's
+/// omnisearch — can tie a queued request back to its chat. Threaded as a task-local
+/// (``AFMWorkContext``) rather than through every provider method's signature.
+public struct AFMSessionRef: Sendable, Equatable {
+    public let id: SessionID
+    public let title: String
+    public init(id: SessionID, title: String) {
+        self.id = id
+        self.title = title
+    }
+}
+
+/// Carries the originating session into the shared ``AFMRequestQueue`` without changing any
+/// provider signature. `AppStore` binds it around a session-scoped generation
+/// (``AFMWorkContext/session/withValue(_:_:)``); the queue reads it when it enqueues a request
+/// and stamps the session onto the entry, so a request the search bar filters can be matched to
+/// its chat. Task-locals propagate through the `await` into the queue's actor call, so the value
+/// bound at the call site is visible where the entry is created.
+public enum AFMWorkContext {
+    @TaskLocal public static var session: AFMSessionRef?
+}
+
 /// Serializes on-device Apple Foundation Model (AFM) requests through a small
 /// concurrency limit, so a burst of soft-AI work can't saturate the Neural Engine and
 /// stall the rest of the app. The on-device model is a single shared device resource —
@@ -86,6 +108,10 @@ public actor AFMRequestQueue {
         /// the key (re-triaging the whole backlog covers what a queued triage of an older
         /// snapshot would have). nil for one-off work that never coalesces.
         let coalesceKey: String?
+        /// The session this work serves, captured from ``AFMWorkContext`` at enqueue, so the
+        /// inspector and the sidebar's omnisearch can tie the request to its chat. nil for
+        /// work not scoped to a single session (project-level triage, mesh jobs).
+        let session: AFMSessionRef?
         /// When the request entered the queue.
         let enqueuedAt: Date
         /// When it was handed a slot and began generating; nil while still waiting. Drives
@@ -188,7 +214,8 @@ public actor AFMRequestQueue {
         nextSeq += 1
         let now = Date()
         var entry = Entry(seq: seq, priority: priority, label: label, detail: detail,
-                          coalesceKey: coalesceKey, enqueuedAt: now, startedAt: nil)
+                          coalesceKey: coalesceKey, session: AFMWorkContext.session,
+                          enqueuedAt: now, startedAt: nil)
         // A frozen queue grants no slots, even an idle one — the request queues so the
         // user sees it line up without anything starting to run.
         if !frozen && runningEntries.count < maxConcurrent {
@@ -350,10 +377,15 @@ public actor AFMRequestQueue {
         /// Whether this request ran in Private Cloud Compute rather than on-device — drives
         /// the cloud glyph the merged inspector puts on PCC rows.
         public let isCloud: Bool
+        /// The session this work serves (see ``Entry/session``), so the sidebar's omnisearch
+        /// can filter the queue to requests belonging to matching chats. nil for work not
+        /// scoped to one session.
+        public let session: AFMSessionRef?
 
         public init(id: UInt64, priority: Priority, label: String, detail: String,
                     enqueuedAt: Date, startedAt: Date?, finishedAt: Date? = nil,
-                    result: String? = nil, isCloud: Bool = false) {
+                    result: String? = nil, isCloud: Bool = false,
+                    session: AFMSessionRef? = nil) {
             self.id = id
             self.priority = priority
             self.label = label
@@ -363,6 +395,7 @@ public actor AFMRequestQueue {
             self.finishedAt = finishedAt
             self.result = result
             self.isCloud = isCloud
+            self.session = session
         }
 
         /// A key unique across both queues. The per-queue `id` alone collides between the
@@ -392,7 +425,7 @@ public actor AFMRequestQueue {
         func request(_ e: Entry) -> Request {
             Request(id: e.seq, priority: e.priority, label: e.label, detail: e.detail,
                     enqueuedAt: e.enqueuedAt, startedAt: e.startedAt, finishedAt: e.finishedAt,
-                    result: e.result, isCloud: isCloud)
+                    result: e.result, isCloud: isCloud, session: e.session)
         }
         let running = runningEntries.map(request)
         let ordered = waiters.map(\.entry).sorted {

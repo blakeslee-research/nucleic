@@ -127,6 +127,10 @@ final class HostConnection {
         /// A mesh-dispatch ack from this host (mesh dispatch) — RemoteStore correlates it by
         /// `requestID` to resume the waiting `dispatchChatToMesh`.
         var chatStarted: (WireChatStarted) -> Void = { _ in }
+        /// The account-level synced settings this host advertised — from `Welcome.settings` on
+        /// connect and every `HostMsg.settings` broadcast after. RemoteStore adopts it as the
+        /// account truth (every paired Mac reports the same value).
+        var settingsChanged: (SyncedSettings) -> Void = { _ in }
     }
     private let callbacks: Callbacks
 
@@ -222,7 +226,9 @@ final class HostConnection {
     }
 
     /// Reconnect to the pinned host using IK: LAN when reachable, else the pairing's tailnet hint.
-    func reconnect(to host: PairedHost) {
+    /// `preferRelay` reorders the candidates to try the Nucleic Edge first (a backgrounded/locked
+    /// App Intent resolving an approval — see `buildCandidates`); the direct paths stay as fallbacks.
+    func reconnect(to host: PairedHost, preferRelay: Bool = false) {
         teardown()
         pinnedHost = host
         connectivity = reconnectAttempts == 0 ? .connecting : .reconnecting
@@ -232,7 +238,8 @@ final class HostConnection {
             fingerprint: host.fingerprint,
             lanHost: host.lanHost, lanPort: host.lanPort,
             tailnet: host.transportHint == .tailnet ? (host.tailnetHost, host.tailnetPort) : nil,
-            relay: (host.relayMembershipToken, host.relayURL))
+            relay: (host.relayMembershipToken, host.relayURL),
+            preferRelay: preferRelay)
         guard !candidates.isEmpty else {
             connectivity = .hostOffline
             callbacks.didUpdate()
@@ -302,9 +309,19 @@ final class HostConnection {
     private func buildCandidates(
         fingerprint: String?, lanHost: String?, lanPort: UInt16?,
         tailnet: (host: String?, port: UInt16?)?,
-        relay: (membershipToken: String?, url: String?)? = nil
+        relay: (membershipToken: String?, url: String?)? = nil,
+        preferRelay: Bool = false
     ) -> [TransportAttempt] {
+        let relayCandidate: TransportAttempt? = {
+            guard let relay, let token = relay.membershipToken, !token.isEmpty else { return nil }
+            return .relay(base: RelayAPI.baseURL(relay.url), membershipToken: token)
+        }()
         var candidates: [TransportAttempt] = []
+        // Relay-first: a backgrounded/locked App Intent (a Live Activity approve/deny) can't rely on
+        // the local network — iOS restricts LAN/Bonjour for a process launched into the background,
+        // so the LAN attempt just burns its connect timeout. Dial the Nucleic Edge first and keep the
+        // direct paths as fallbacks. Only when the account opted into cloud approvals (SyncedSettings).
+        if preferRelay, let relayCandidate { candidates.append(relayCandidate) }
         // Only offer LAN when the device actually has a LAN-capable path (Wi-Fi/wired). On cellular
         // the pinned `lanHost:lanPort` is unreachable, so including it here would just burn the
         // connect timeout before falling through — skip it and dial tailnet/relay immediately.
@@ -315,9 +332,9 @@ final class HostConnection {
         if let tailnet, let host = tailnet.host, let port = tailnet.port, TailnetSupport.isBuiltIn {
             candidates.append(.tailnet(host: host, port: port))
         }
-        if let relay, let token = relay.membershipToken, !token.isEmpty {
-            candidates.append(.relay(base: RelayAPI.baseURL(relay.url), membershipToken: token))
-        }
+        // Default order: relay is the last resort — a direct path beats a brokered one when both
+        // exist. `preferRelay` already placed it first, so don't add it twice.
+        if !preferRelay, let relayCandidate { candidates.append(relayCandidate) }
         return candidates
     }
 
@@ -537,6 +554,9 @@ final class HostConnection {
             capabilities = welcome.capabilities
             grantedScope = welcome.grantedScope
             modelCatalog = welcome.modelCatalog
+            // Adopt the host's account-level synced settings (relay-approvals opt-in, …). A host
+            // that predates the field omits it, and we keep whatever we already had.
+            if let settings = welcome.settings { callbacks.settingsChanged(settings) }
             if let payload = pairingPayload, let hostKey = await client?.hostKey() {
                 callbacks.didPair(PairedHost(
                     deviceID: IdentityStore.deviceID(), hostName: welcome.host.hostName,
@@ -736,6 +756,9 @@ final class HostConnection {
         case .castCatchUp(let catchUp):
             // One catch-up batch for one (origin, channel) — `reset` handling lives in the ledger.
             callbacks.castCatchUp(catchUp)
+        case .settings(let settings):
+            // The account-level synced settings changed on the host — adopt the new truth.
+            callbacks.settingsChanged(settings)
         case .credentialNeeded, .credentialUpdate,
              // The owner's runner-pool credential (item 4) — inert until the phone grows a
              // pool-management surface; Macs are the managers today.
