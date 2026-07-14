@@ -4,26 +4,21 @@ import Foundation
 import Security
 #endif
 
-/// Keeps the containerized Claude login coherent with Nucleic's own credential item.
-///
-/// Claude Code normally owns `Claude Code-credentials` in the legacy login Keychain. Reading that
-/// cross-application item can make macOS show an ACL/partition-list authorization panel. Nucleic
-/// adopts it only when it is *already* readable without UI — the read runs with the legacy Keychain's
-/// interaction disabled (`KeychainOwnedAccess.copyLegacyDataWithoutUI`), so it silently fails rather
-/// than prompt — then stores an independent copy through `KeychainOwnedAccess`. It never asks for
-/// access and never mutates Claude's item. Since Nucleic now mints its own OAuth login, this adoption
-/// is only a best-effort migration for users already signed in via the external `claude` CLI.
+/// Nucleic's own Claude subscription credential store.
 ///
 /// Nucleic mediates the OAuth flow itself (``ClaudeOAuth`` via ``ClaudeCredentialBroker``): sign-in
-/// and refresh both write the rotated result here with newest-wins reconciliation, and the broker
-/// briefly exports a 0600 `.credentials.json` into a session home only to seed the container, then
-/// removes it. Legacy sandbox credentials — and a login completed by the external `claude` CLI —
-/// remain adoptable for crash recovery and migration from older builds.
+/// and refresh both write the rotated result into *Nucleic's own* Keychain item with newest-wins
+/// reconciliation, and the broker briefly exports a 0600 `.credentials.json` into a session home
+/// only to seed the container, then removes it.
+///
+/// Nucleic reads and writes ONLY its own item (`xyz.blakeslee.nucleic.credentials`). It never reads
+/// Claude Code's `Claude Code-credentials` — or any other application's — Keychain item: that would
+/// raise a cross-application authorization prompt and would mean depending on a credential Nucleic
+/// didn't mint. The login it needs is always the one it minted, so no external adoption is required.
 public enum ClaudeLoginKeychain {
     #if canImport(Security)
     private static let ownedService = "xyz.blakeslee.nucleic.credentials"
     private static let ownedAccount = "claude-oauth"
-    private static let legacyService = "Claude Code-credentials"
 
     private static var ownedIdentity: [String: Any] {
         [
@@ -145,28 +140,17 @@ public enum ClaudeLoginKeychain {
     // MARK: - Keychain I/O
 
     #if canImport(Security)
-    /// Nucleic's private OAuth JSON, reconciled with Claude Code's own login item when that item is
-    /// already readable without UI. Checking the external item on every read is intentional:
-    /// `claude /login` replaces or refreshes that value, and Nucleic must adopt the newer login
-    /// instead of continuing to export its stale private snapshot into control containers.
+    /// Nucleic's own OAuth credential — the one its mediated login (`ClaudeCredentialBroker`) writes.
+    ///
+    /// Nucleic reads ONLY this item. It never reaches into Claude Code's `Claude Code-credentials`
+    /// (or any other application's) Keychain item: doing so raises a cross-application authorization
+    /// prompt and, more fundamentally, would mean depending on a credential Nucleic didn't mint.
+    /// Since Nucleic now mediates the OAuth flow end to end, the login it needs is always in its own
+    /// store — signing in through Nucleic is the supported path, not adopting an external CLI login.
     static func read() -> String? {
         guard !disabled else { return nil }
-        let owned = KeychainOwnedAccess.copyData(ownedIdentity)
+        return KeychainOwnedAccess.copyData(ownedIdentity)
             .flatMap { String(data: $0, encoding: .utf8) }
-        let legacyIdentity: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: legacyService,
-        ]
-        let externalData = KeychainOwnedAccess.copyLegacyDataWithoutUI(legacyIdentity)
-        let external = externalData.flatMap { String(data: $0, encoding: .utf8) }
-        guard let preferred = preferredLogin(owned: owned, external: external) else { return nil }
-
-        if preferred == external, preferred != owned, let externalData {
-            var item = ownedIdentity
-            item[kSecValueData as String] = externalData
-            _ = KeychainOwnedAccess.set(item, label: "Nucleic Claude login")
-        }
-        return preferred
     }
 
     /// Writes only Nucleic's item. Claude Code's external Keychain item is never modified.
@@ -217,40 +201,4 @@ public enum ClaudeLoginKeychain {
     }
     #endif
 
-    /// Adopt the external credential after an explicit, successful CLI login. Unlike background
-    /// reconciliation, the user's account switch is authoritative even when expiry does not increase.
-    static func adoptExternalLoginAfterExplicitLogin() -> String? {
-        guard !disabled else { return nil }
-        #if canImport(Security)
-        let identity: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: legacyService,
-        ]
-        guard let data = KeychainOwnedAccess.copyLegacyDataWithoutUI(identity),
-              let json = String(data: data, encoding: .utf8), isValidLogin(json),
-              write(json)
-        else { return nil }
-        return json
-        #else
-        return read()
-        #endif
-    }
-
-    /// Select the freshest usable login between Nucleic's private copy and Claude Code's own
-    /// Keychain value. The external value wins only when it is demonstrably newer, which makes a
-    /// completed `claude /login` flow into the next control turn without letting an older host CLI
-    /// snapshot clobber a refresh token advanced by a container. Invalid owned data is repairable
-    /// from a valid external login; equal/unknown expiries preserve the owned lineage.
-    static func preferredLogin(owned: String?, external: String?) -> String? {
-        let ownedValid = owned.flatMap { isValidLogin($0) ? $0 : nil }
-        let externalValid = external.flatMap { isValidLogin($0) ? $0 : nil }
-
-        guard let ownedValid else { return externalValid }
-        guard let externalValid,
-              let ownedExpiry = expiresAt(ownedValid),
-              let externalExpiry = expiresAt(externalValid),
-              externalExpiry > ownedExpiry
-        else { return ownedValid }
-        return externalValid
-    }
 }
