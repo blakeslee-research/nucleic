@@ -57,6 +57,9 @@ final class ManagedProcess: ContainerProcess, Sendable {
     private let command: Command
     private let state: Mutex<State>
     private let owningPid: Int32?
+    // [Nucleic vendored patch] Parent cgroup for this exec's OWN per-exec child (`<parent>/<id>`);
+    // nil means the legacy flat layout (join the container/init cgroup via `owningPid`).
+    private let execCgroupParent: String?
     private let ackPipe: Pipe
     private let syncPipe: Pipe
     private let errorPipe: Pipe
@@ -74,6 +77,7 @@ final class ManagedProcess: ContainerProcess, Sendable {
         stdio: HostStdio,
         bundle: ContainerizationOCI.Bundle,
         owningPid: Int32? = nil,
+        execCgroupParent: String? = nil,  // [Nucleic vendored patch]
         log: Logger
     ) throws {
         self.id = id
@@ -81,6 +85,7 @@ final class ManagedProcess: ContainerProcess, Sendable {
         log[metadataKey: "id"] = "\(id)"
         self.log = log
         self.owningPid = owningPid
+        self.execCgroupParent = execCgroupParent
 
         let syncPipe = Pipe()
         try syncPipe.setCloexec()
@@ -215,7 +220,27 @@ extension ManagedProcess {
 
                 // This should probably happen in vmexec, but we don't need to set any cgroup
                 // toggles so the problem is much simpler to just do it here.
-                if let owningPid {
+                if let parent = execCgroupParent {
+                    // [Nucleic vendored patch] Per-exec cgroup: place this exec in its OWN child cgroup
+                    // (`<parent>/<id>`) with memory.oom.group (a runaway session's OOM kills only its
+                    // tree), a fair cpu.weight, and a pids.max fork-bomb backstop — so one session can't
+                    // OOM-kill / starve / fork-bomb its siblings in the shared container. Best-effort:
+                    // on ANY error fall back to the container/init cgroup so a cgroup hiccup never blocks
+                    // the exec from starting.
+                    do {
+                        let execCg = Cgroup2Manager(group: URL(filePath: parent + "/" + id), logger: log)
+                        try execCg.create()
+                        try? execCg.setOomGroup(true)
+                        try? execCg.setCpuWeight(100)
+                        try? execCg.setPidsMax(4096)
+                        try execCg.addProcess(pid: pid)
+                    } catch {
+                        log.error("per-exec cgroup for \(id) failed; joining the container cgroup: \(error)")
+                        if let owningPid {
+                            try? Cgroup2Manager.loadFromPid(pid: owningPid).addProcess(pid: pid)
+                        }
+                    }
+                } else if let owningPid {
                     let cgManager = try Cgroup2Manager.loadFromPid(pid: owningPid)
                     try cgManager.addProcess(pid: pid)
                 }

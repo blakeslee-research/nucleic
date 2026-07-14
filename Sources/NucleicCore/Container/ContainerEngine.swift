@@ -176,9 +176,14 @@ public actor ContainerEngine {
     /// Makefile) FROM the vendored source, so the guest vminitd and the host `Containerization`
     /// framework compile from the same pinned commit and speak the same vsock protocol. (Built locally
     /// rather than in CI because the host framework needs the macOS 26+ Virtualization SDK that
-    /// GitHub-hosted runners lack.) **Keep this tag in lockstep with the Makefile's `NUCLEIC_VMINIT_REF`**;
-    /// bump the `-nucleicN` suffix whenever a guest patch (or the vendored commit) changes, then re-run
-    /// `make vminit-image` + `make vminit-image-push`.
+    /// GitHub-hosted runners lack.)
+    ///
+    /// This is the **currently-deployed, validated** tag (guest patches #1–#8). The workflow for a new
+    /// guest patch: bump the Makefile's `NUCLEIC_VMINIT_REF` (the *next* tag to build), `make
+    /// vminit-image` + `make vminit-image-push`, validate it in a real container, THEN bump this to
+    /// match. So `NUCLEIC_VMINIT_REF` may be one revision ahead of this while a new image is being
+    /// validated — as it is now: `-nucleic2` adds guest patch #9 (per-exec cgroups), which is in the
+    /// source and builds, but this reference stays on `-nucleic1` until `-nucleic2` is runtime-checked.
     /// (`0.34.0` = the upstream vminit version this replaces; `-nucleicN` = our guest-patch revision.)
     public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic1"
 

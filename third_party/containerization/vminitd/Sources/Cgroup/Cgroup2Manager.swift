@@ -267,6 +267,33 @@ public struct Cgroup2Manager: Sendable {
             fileName: "memory.low")
     }
 
+    /// [Nucleic vendored patch] Make the kernel OOM-killer treat this cgroup as an atomic unit: when a
+    /// memory limit (this cgroup's or an ancestor's) forces an OOM, the whole cgroup's process tree is
+    /// killed together rather than one victim. Used to scope a runaway exec's OOM to that exec so
+    /// sibling execs in the same container survive.
+    package func setOomGroup(_ enabled: Bool) throws {
+        try Self.writeValue(path: self.path, value: enabled ? "1" : "0", fileName: "memory.oom.group")
+    }
+
+    /// [Nucleic vendored patch] Relative CPU share under contention (cgroup v2 `cpu.weight`, 1…10000,
+    /// default 100). Equal weights give each exec a fair slice so one busy session can't starve
+    /// siblings of CPU.
+    package func setCpuWeight(_ weight: UInt64) throws {
+        try Self.writeValue(path: self.path, value: String(weight), fileName: "cpu.weight")
+    }
+
+    /// [Nucleic vendored patch] Cap the pids in this cgroup (`pids.max`) — a fork-bomb backstop so one
+    /// exec can't exhaust the pid space and wedge its siblings.
+    package func setPidsMax(_ max: UInt64) throws {
+        try Self.writeValue(path: self.path, value: String(max), fileName: "pids.max")
+    }
+
+    /// [Nucleic vendored patch] Remove this cgroup directory (rmdir). The cgroup must already be empty
+    /// of processes and child cgroups. Best-effort partial-setup cleanup for the per-exec layout.
+    package func remove() throws {
+        try FileManager.default.removeItem(at: self.path)
+    }
+
     package func getMemoryEvents() throws -> MemoryEvents {
         let content = try readFileContent(fileName: "memory.events")
         let values = parseKeyValuePairs(content)

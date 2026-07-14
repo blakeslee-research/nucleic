@@ -217,9 +217,11 @@ runner-deploy: runner-build
 # --- custom vminitd guest image (third_party/containerization) ---
 # Nucleic boots a CUSTOM vminit initfs (guest PID 1, gRPC over vsock) instead of Apple's stock image,
 # because we carry guest-side patches in third_party/containerization/vminitd (see its PATCHES.md).
-# ContainerEngine.vminitReference points at NUCLEIC_VMINIT_REF — keep the two in lockstep, bumping the
-# `-nucleicN` suffix whenever a guest patch (or the vendored commit) changes. Built locally rather than
-# in CI: the host framework needs the macOS 26+ Virtualization SDK, which GitHub-hosted runners lack.
+# NUCLEIC_VMINIT_REF is the tag this builds — the NEXT image. ContainerEngine.vminitReference is the
+# currently-deployed/validated tag. On a new guest patch: bump the `-nucleicN` suffix here, `make
+# vminit-image` + `make vminit-image-push`, validate in a real container, THEN set vminitReference to
+# match — so this may be one revision ahead while a build is validated. Built locally rather than in
+# CI: the host framework needs the macOS 26+ Virtualization SDK, which GitHub-hosted runners lack.
 #
 # One-time setup on a fresh machine (installs swiftly + the aarch64 musl static SDK the guest
 # cross-build needs; ~1 GB of downloads): make vminit-image-prep
@@ -228,7 +230,7 @@ runner-deploy: runner-build
 # once SwiftPM also passes `-suppress-warnings` to dependencies.
 
 CTZN_DIR := third_party/containerization
-NUCLEIC_VMINIT_REF ?= ghcr.io/abkslm/vminit:0.34.0-nucleic1
+NUCLEIC_VMINIT_REF ?= ghcr.io/abkslm/vminit:0.34.0-nucleic2
 
 .PHONY: vminit-image-prep vminit-image vminit-image-login vminit-image-push
 
