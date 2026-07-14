@@ -432,7 +432,7 @@ struct RootView: View {
             // Recents/Queue/Control tab bar below it. Typing here filters the session rows, the
             // active Recents/Queue/Control pane, and surfaces matching to-dos.
             SearchField(text: $searchText, placeholder: "Search chats & to-dos")
-                .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
+                .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
