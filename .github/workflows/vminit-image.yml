@@ -10,10 +10,17 @@ name: Publish custom vminitd init image
 # the guest vminitd and the host `Containerization` framework are compiled from the same tree and are
 # guaranteed protocol-compatible — a stock `vminit:0.34.0` could drift from our vendored commit.
 #
-# Runner: macОS arm64. `cctl images push` is macOS-only (`#if os(macOS)` in cctl/ImageCommand.swift),
-# and the Makefile `init` flow is a Darwin flow (it codesigns cctl). The guest binaries are cross-built
-# for aarch64-linux-musl via the Swift static SDK, so no Linux runner or nested virt is needed — this
-# only packages + pushes an image, it does not boot a VM.
+# Runner: macOS 26 arm64. This must be macOS (not Linux like the rest of our CI) because `cctl images
+# push` is macOS-only (`#if os(macOS)` in cctl/ImageCommand.swift) and the Makefile `init` flow is a
+# Darwin flow (it codesigns cctl). It must be macOS *26* specifically: `make containerization` compiles
+# the whole host framework, and Sources/Containerization/{VmnetNetwork,NATNetworkInterface}.swift use
+# vmnet_network_ref / VZVmnetNetworkDeviceAttachment — symbols that exist only in the macOS 26 SDK, so
+# an older runner (macos-15) fails with "cannot find type 'vmnet_network_ref' in scope". The guest
+# binaries are cross-built for aarch64-linux-musl via the Swift static SDK; this job only packages +
+# pushes an image, it does not boot a VM.
+#
+# If GitHub-hosted `macos-26` isn't available in this org yet, switch to a self-hosted macOS 26 runner
+# (the dev machines already run macOS 26 / Darwin 27, which is why local `swift build` succeeds).
 #
 # Manual + on-change. FIRST publish only: set the `vminit` GHCR package to Public (GitHub → Packages)
 # so it can be pulled anonymously while the repo stays private — exactly like nucleic-kernel /
@@ -44,7 +51,7 @@ on:
 jobs:
   vminit:
     name: Build + push custom vminit image
-    runs-on: macos-15 # arm64 — the guest is arm64; matches the Darwin `make init` flow
+    runs-on: macos-26 # macOS 26 arm64 — needs the macOS 26 SDK (vmnet_network_* symbols); see header
     timeout-minutes: 45
     permissions:
       contents: read
