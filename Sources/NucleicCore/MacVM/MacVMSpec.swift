@@ -163,19 +163,22 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case let .unavailable(why): return "macOS VM runtime unavailable: \(why)"
-        case let .notRunning(name): return "macOS VM \"\(name)\" isn't running."
-        case let .baseImageMissing(why): return "No base macOS image available: \(why)"
-        case let .installFailed(msg): return "Failed to install macOS into the base VM: \(msg)"
-        case let .provisionFailed(msg): return "Failed to provision the base macOS VM: \(msg)"
-        case let .cloneFailed(msg): return "Failed to clone the base macOS VM: \(msg)"
-        case let .startFailed(msg): return "Failed to start the macOS VM: \(msg)"
-        case let .agentUnavailable(msg): return "The macOS guest agent never became reachable: \(msg)"
+        // OS-neutral wording: these cases are shared by the macOS *and* Linux base builds (the type
+        // is "the VM service"; see the note at the top of this file). The specific OS is already named
+        // in the wrapped detail, so the prefixes must not hardcode "macOS".
+        case let .unavailable(why): return "VM runtime unavailable: \(why)"
+        case let .notRunning(name): return "VM \"\(name)\" isn't running."
+        case let .baseImageMissing(why): return "No base image available: \(why)"
+        case let .installFailed(msg): return "Failed to build the base VM: \(msg)"
+        case let .provisionFailed(msg): return "Failed to provision the base VM: \(msg)"
+        case let .cloneFailed(msg): return "Failed to clone the base VM: \(msg)"
+        case let .startFailed(msg): return "Failed to start the VM: \(msg)"
+        case let .agentUnavailable(msg): return "The guest agent never became reachable: \(msg)"
         case let .concurrencyLimit(n):
             return "The maximum number of VMs (\(n)) is already running. Stop one or wait for a "
                 + "running VM to free up before starting another."
-        case let .baseBusy(why): return "The base macOS image is busy: \(why)"
-        case let .appInstallFailed(msg): return "Failed to copy apps into the macOS VM: \(msg)"
+        case let .baseBusy(why): return "The base image is busy: \(why)"
+        case let .appInstallFailed(msg): return "Failed to copy apps into the VM: \(msg)"
         case let .kernelMissing(why): return "No Linux boot artifacts available: \(why)"
         }
     }
@@ -233,15 +236,26 @@ public struct MacVMBaseProgress: Sendable, Equatable {
         self.detail = detail
     }
 
-    public var label: String {
-        switch phase {
-        case .downloadingRestoreImage: return "Downloading macOS restore image"
-        case .installing: return "Installing macOS into the base VM"
-        case .firstBootSetup: return "Setting up the guest account (first boot, unattended)"
-        case .provisioning: return "Installing the dev toolchain (Xcode, simulators, node, python)"
-        case .installingAgent: return "Installing the in-guest agent + computer-use permissions"
-        case .finalizing: return "Finalizing the base image"
-        case .ready: return "Base macOS image ready"
+    /// The macOS-worded label (default). Retained for the macOS base build and back-compat; the Linux
+    /// build must use ``label(for:)`` so its checklist doesn't read "macOS".
+    public var label: String { label(for: .macOS) }
+
+    /// The phase's checklist label, phrased for the guest OS being built. The settings panel renders
+    /// this for **both** the macOS and Linux base builds, so the Linux phrasings keep the Linux flow
+    /// from mislabelling itself as macOS (`firstBootSetup`/`installingAgent` are macOS-only phases).
+    public func label(for os: GuestOS) -> String {
+        switch (phase, os) {
+        case (.downloadingRestoreImage, .macOS): return "Downloading macOS restore image"
+        case (.downloadingRestoreImage, .linux): return "Downloading the Linux kernel + root filesystem"
+        case (.installing, .macOS): return "Installing macOS into the base VM"
+        case (.installing, .linux): return "Assembling the root filesystem"
+        case (.firstBootSetup, _): return "Setting up the guest account (first boot, unattended)"
+        case (.provisioning, .macOS): return "Installing the dev toolchain (Xcode, simulators, node, python)"
+        case (.provisioning, .linux): return "Installing the Linux desktop + toolchain"
+        case (.installingAgent, _): return "Installing the in-guest agent + computer-use permissions"
+        case (.finalizing, _): return "Finalizing the base image"
+        case (.ready, .macOS): return "Base macOS image ready"
+        case (.ready, .linux): return "Base Linux image ready"
         }
     }
 }

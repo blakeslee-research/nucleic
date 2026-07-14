@@ -690,7 +690,7 @@ private struct MacVMSettingsTab: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(seenBuildPhases, id: \.self) { phase in
                         buildStageRow(
-                            phase,
+                            phase, os: .macOS,
                             active: phase == baseProgress.phase && phase != .ready,
                             fraction: baseProgress.fraction,
                             detail: phase == baseProgress.phase ? baseProgress.detail : nil)
@@ -948,7 +948,7 @@ private struct MacVMSettingsTab: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(seenBuildPhases, id: \.self) { phase in
                         buildStageRow(
-                            phase,
+                            phase, os: .linux,
                             active: phase == baseProgress.phase && phase != .ready,
                             fraction: baseProgress.fraction,
                             detail: phase == baseProgress.phase ? baseProgress.detail : nil)
@@ -1434,7 +1434,8 @@ private struct MacVMSettingsTab: View {
     /// the stage in progress.
     @ViewBuilder
     private func buildStageRow(
-        _ phase: MacVMBaseProgress.Phase, active: Bool, fraction: Double?, detail: String? = nil
+        _ phase: MacVMBaseProgress.Phase, os: GuestOS, active: Bool, fraction: Double?,
+        detail: String? = nil
     ) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: active ? "circle.fill" : "checkmark.circle.fill")
@@ -1443,7 +1444,7 @@ private struct MacVMSettingsTab: View {
                 .frame(width: 14)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 4) {
-                Text(MacVMBaseProgress(phase: phase).label)
+                Text(MacVMBaseProgress(phase: phase).label(for: os))
                     .font(.caption)
                     .fontWeight(active ? .semibold : .regular)
                     .foregroundStyle(active ? .primary : .secondary)

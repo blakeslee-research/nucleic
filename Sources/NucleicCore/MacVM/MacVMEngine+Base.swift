@@ -410,18 +410,15 @@ extension MacVMEngine {
         // install and (re)run only the toolchain/agent provisioning pass. This is the "disable SIP,
         // click Build again" path, and lets a user re-provision after enabling computer use.
         let existingBase = MacVMBundle(root: builtBaseDir)
-        if existingBase.isComplete, MacVMSettings.basePrebuiltPath == nil {
-            let status = readBaseStatus(existingBase)
-            guard status.accountProvisioned else {
-                throw MacVMError.provisionFailed(
-                    "the installed base has no key-authorized `agent` account yet — finish account "
-                        + "setup first (docs/MACOS_VM.md §4).")
-            }
+        if existingBase.isComplete, MacVMSettings.basePrebuiltPath == nil,
+            readBaseStatus(existingBase).accountProvisioned
+        {
             // Reentrant re-provision: the account already exists, so this is a normal boot (no
             // declarative first-boot options). Carry this base's own recorded apps/packages forward so
             // re-provisioning re-stages anything the user installed here that's since been dropped from
             // the live Settings list. (A carry stash from an aborted delete is folded in too, then
             // cleared once the pass succeeds.)
+            let status = readBaseStatus(existingBase)
             try await provisionAndFinalize(
                 bundle: existingBase, base: status, declarativeFirstBoot: false,
                 carryAppPaths: Self.orderedUnion(
@@ -430,6 +427,17 @@ extension MacVMEngine {
                     status.installedPackageIDs, MacVMSettings.pendingBaseCarryPackages))
             MacVMSettings.clearPendingBaseCarry()
             return
+        }
+        // If a base is installed but has no key-authorized `agent` account, the macOS-27 declarative
+        // first-boot slot (the only unattended way to create it) was already consumed — there's no
+        // in-place fix. Rather than dumping the user out to docs, fall through to a clean reinstall
+        // below: it re-runs install + declarative first boot end-to-end and carries this base's
+        // apps/packages forward (`priorBase`, further down). The IPSW is cached, so it's a reinstall,
+        // not a re-download.
+        if existingBase.isComplete, MacVMSettings.basePrebuiltPath == nil {
+            baseProgress = MacVMBaseProgress(
+                phase: .installing, fraction: nil,
+                detail: "Reinstalling — the previous install had no agent account")
         }
 
         try fm.createDirectory(at: restoreDir, withIntermediateDirectories: true)
