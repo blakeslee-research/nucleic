@@ -395,6 +395,7 @@ extension MacVMEngine {
                     : "a base image build is already in progress")
         }
         baseBuilding = true
+        baseBuildGuest = .macOS
         // Hold the anti-nap assertion for the whole build/provision pass: the base VM booted below never
         // enters `live`, so without this an auto-rebuild that fires at launch (e.g. after an update,
         // while the app is still backgrounded) would be App-Napped, freezing the main-queue provisioning
@@ -402,6 +403,7 @@ extension MacVMEngine {
         syncBackgroundActivity()
         defer {
             baseBuilding = false
+            baseBuildGuest = nil
             syncBackgroundActivity()
         }
         let fm = FileManager.default

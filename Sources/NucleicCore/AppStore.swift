@@ -2171,6 +2171,13 @@ public final class AppStore: ConflictArbiter {
         await macVMManager?.baseProgress()
     }
 
+    /// Which guest OS the in-flight base build is for (`nil` when none is / no manager is wired). Lets
+    /// the settings panel re-derive whether a macOS or Linux base is building after the user navigates
+    /// out of and back into Settings — which resets the panel's view-local flags but not this state.
+    public func macVMBaseBuildGuest() async -> GuestOS? {
+        await macVMManager?.baseBuildGuest() ?? nil
+    }
+
     /// The installed guest macOS version of the base image (e.g. "27.0"), for the panel. `nil` when no
     /// base exists or it lacks version metadata.
     public func macVMBaseOSVersion() async -> String? {

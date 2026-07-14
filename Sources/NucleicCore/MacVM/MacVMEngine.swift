@@ -185,6 +185,12 @@ public actor MacVMEngine {
     /// True while a base-image build is in flight, so a second ``buildBaseImage`` call can't remove the
     /// shared `base.building` temp bundle out from under the running installer. Actor-guarded.
     var baseBuilding = false
+    /// Which guest OS the in-flight base build is for (`nil` when no build is running). The settings
+    /// panel reads this (via ``currentBaseBuildGuest()``) to route the shared ``baseProgress`` to the
+    /// right section and to keep showing the "Starting…" state after the user navigates out of and back
+    /// into Settings — which resets the view-local build flags but not this actor state. Set alongside
+    /// ``baseBuilding`` at each build's start and cleared in its `defer`.
+    var baseBuildGuest: GuestOS?
     /// True while the base is booted writable for a **Recovery** session (`csrutil disable`), set via
     /// ``beginBaseRecovery()``/``endBaseRecovery()``. Both flags block cutting a fresh session clone
     /// from the base, since cloning reads the base disk that would then be mid-write.
@@ -281,6 +287,11 @@ public actor MacVMEngine {
     /// The one-time base-image build currently in flight, for the VM settings panel. `nil` once the
     /// golden base exists. A trivial property read (no I/O).
     public func currentBaseProgress() -> MacVMBaseProgress? { baseProgress }
+
+    /// The guest OS of the base build currently in flight, or `nil` when none is. Lets the settings
+    /// panel re-derive which section a shared ``baseProgress`` belongs to after its view-local state was
+    /// torn down (navigating out of and back into Settings).
+    public func currentBaseBuildGuest() -> GuestOS? { baseBuildGuest }
 
     // MARK: - Lifecycle
 

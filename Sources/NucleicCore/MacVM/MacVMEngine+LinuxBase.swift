@@ -91,12 +91,14 @@ extension MacVMEngine {
             return
         }
         baseBuilding = true
+        baseBuildGuest = .linux
         // Hold the anti-nap assertion for the whole build (the assemble/provision VMs never enter
         // `live`), so a Linux base rebuild that fires at launch after an update isn't App-Napped or
         // auto-terminated mid-build. Released in the defer.
         syncBackgroundActivity()
         defer {
             baseBuilding = false
+            baseBuildGuest = nil
             syncBackgroundActivity()
         }
         let fm = FileManager.default

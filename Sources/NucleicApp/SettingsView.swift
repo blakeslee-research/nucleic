@@ -1403,6 +1403,14 @@ private struct MacVMSettingsTab: View {
             let progress = await store.macVMBaseProgress()
             recordBuildPhase(progress)
             baseProgress = progress
+            // Re-derive which section the shared build belongs to from engine state, not just the
+            // view-local flags: those are set optimistically on click but reset to `false` whenever the
+            // user navigates out of and back into Settings (the tab's `@State` is torn down), which used
+            // to make an in-flight build's progress vanish — or worse, a live Linux build re-render under
+            // the macOS section. The engine flag outlives the view, so a returning tab re-adopts it.
+            let buildingGuest = await store.macVMBaseBuildGuest()
+            building = buildingGuest == .macOS
+            linuxBuilding = buildingGuest == .linux
             // The build ended (surface detached, monitor auto-hidden) — reset the toggle to match.
             if progress == nil, observingBaseVM {
                 observingBaseVM = false
