@@ -765,6 +765,7 @@ public final class AppStore: ConflictArbiter {
     private let containerManager: ContainerManager?
     /// Serialized owner of Claude subscription refresh and browser login.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
+    private let codexCredentialBroker: CodexCredentialBroker?
     /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
     /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
     let macVMManager: MacVMManager?
@@ -1311,8 +1312,10 @@ public final class AppStore: ConflictArbiter {
     /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
     /// it as the cause of a slow first response). Refreshed by `refreshContainerDownload()`.
     public private(set) var containerDownload: ContainerDownloadProgress?
-    /// True while the official Claude CLI is driving a browser sign-in for Nucleic.
+    /// True while Nucleic is driving a Claude browser sign-in.
     public private(set) var claudeLoginInProgress = false
+    /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
+    public private(set) var codexLoginInProgress = false
 
     /// Sessions whose current landed work has already been recorded as an agent-performed ship
     /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
@@ -1336,6 +1339,7 @@ public final class AppStore: ConflictArbiter {
         transcriptsDir: URL,
         containerManager: ContainerManager? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
+        codexCredentialBroker: CodexCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
@@ -1346,6 +1350,7 @@ public final class AppStore: ConflictArbiter {
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
         self.claudeCredentialBroker = claudeCredentialBroker
+        self.codexCredentialBroker = codexCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.now = now
@@ -1355,8 +1360,9 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Claude authentication
 
-    /// Drive the official Claude browser login as a background child process. The CLI owns OAuth;
-    /// Nucleic owns progress, error presentation, and importing the resulting credential.
+    /// Sign in to Claude through Nucleic's own OAuth flow (PKCE + loopback redirect capture). The
+    /// browser stays Anthropic-owned; Nucleic owns the exchange, persistence, progress, and errors —
+    /// no external terminal or `claude` CLI login. The stored credential feeds the Covalence mesh.
     public func loginClaude() async {
         guard !claudeLoginInProgress else { return }
         guard let claudeCredentialBroker else {
@@ -1371,6 +1377,29 @@ public final class AppStore: ConflictArbiter {
         case .connected:
             await noteToOpenSession(
                 "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
+        case .failed(let message):
+            lastError = message
+            await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
+        }
+    }
+
+    /// Sign in to Codex (ChatGPT subscription) through Nucleic's own OAuth flow (PKCE + the fixed
+    /// localhost:1455 redirect capture). No external `codex login` terminal step; the resulting
+    /// `~/.codex/auth.json` is what every container and the Covalence mesh already reconcile.
+    public func loginCodex() async {
+        guard !codexLoginInProgress else { return }
+        guard let codexCredentialBroker else {
+            lastError = "Codex sign-in is unavailable in this build."
+            return
+        }
+        codexLoginInProgress = true
+        defer { codexLoginInProgress = false }
+
+        await noteToOpenSession("Opening Codex sign-in in your browser\u{2026}", icon: "key.fill")
+        switch await codexCredentialBroker.loginInteractively() {
+        case .connected:
+            await noteToOpenSession(
+                "Codex sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -6182,6 +6211,15 @@ public final class AppStore: ConflictArbiter {
         await setSessionArchived(summary.id, archived)
     }
 
+    public func renameSession(_ summary: SessionSummary, to title: String) async {
+        if let hostID = summary.hostID {
+            await sendToPeer(.renameSession(summary.id, title), host: hostID, about: summary.title)
+            if openSessionID == summary.id, openHostID == hostID { openSession?.title = title }
+            return
+        }
+        await mutateSession(summary.id) { await $0.rename(title) }
+    }
+
     /// Acknowledge (dismiss) the autoship alarm on a sidebar row. Local-only for now: a peer
     /// Mac owns its own autoship markers and the mesh wire has no acknowledge verb yet, so a
     /// remote row falls through to a no-op rather than silently doing nothing surprising —
@@ -6786,8 +6824,10 @@ public final class AppStore: ConflictArbiter {
         // keep the channel and queue an automatic follow-up whenever live workers or undrained
         // terminal events remain. `sendInput` sees the controller's closing `runTask` and queues the
         // continuation; `finishRun` starts it as soon as the stream actually closes, with all
-        // Orchestra tools re-applied. Stop/error/max-turn endings still tear down immediately, as does
-        // a clean turn that really drained its workers.
+        // Orchestra tools re-applied. Injected backend-only (`echoToTranscript: false`) so this
+        // machine nudge steers the supervisor without surfacing in chat as a user message. Stop/
+        // error/max-turn endings still tear down immediately, as does a clean turn that really
+        // drained its workers.
         if case .runFinished(let finished) = event.kind,
            let coordinator = orchestraCoordinators[sessionID] {
             if finished.outcome == .completed, await coordinator.needsSupervision() {
@@ -6795,7 +6835,7 @@ public final class AppStore: ConflictArbiter {
                     + "Continue the supervise loop now: call `nucleic_supervise`, handle every event, "
                     + "and do not finish until it reports that no workers remain running and you have "
                     + "incorporated their results."
-                try? await controller.sendInput(AgentInput(text: prompt))
+                try? await controller.sendInput(AgentInput(text: prompt), echoToTranscript: false)
             } else {
                 await teardownOrchestra(supervisor: sessionID)
             }
@@ -7487,8 +7527,10 @@ public final class AppStore: ConflictArbiter {
     /// The one automatic continuation injected when a turn dead-ends in an external-wait posture
     /// (see `classifyDisposition`). Steers the agent to wait *inside* a turn or finish now, because
     /// Nucleic's single-shot turn model (`ClaudeCodeBackend.closeStdinAfterPrompt`) has no
-    /// background loop to resume a deferred wait. Prefixed like the Orchestra continuation so the
-    /// transcript-visible message reads as a Nucleic injection, not something the user typed.
+    /// background loop to resume a deferred wait. Injected as a backend-only steering turn
+    /// (`echoToTranscript: false`), so it drives the agent without surfacing in chat as if the user
+    /// typed it — a machine nudge shouldn't clutter the transcript. Still prefixed `[Nucleic]` so
+    /// the agent reads it as a system injection.
     static let deadWaitContinuationPrompt = """
         [Nucleic] Your turn ended while waiting for something to happen on its own, but this \
         environment runs each turn as a single foreground turn — there is no background loop that \
@@ -7537,7 +7579,10 @@ public final class AppStore: ConflictArbiter {
                 // Not `.completed`: keep the chat out of the ship/teardown path while the
                 // continuation spins a fresh turn back up.
                 await controller.setDisposition(.awaitingInput)
-                try? await controller.sendInput(AgentInput(text: Self.deadWaitContinuationPrompt))
+                // Backend-only: steers the next turn without echoing into the transcript as a
+                // user message.
+                try? await controller.sendInput(
+                    AgentInput(text: Self.deadWaitContinuationPrompt), echoToTranscript: false)
                 return
             }
             // A non-waiting ending is real progress — clear the one-nudge guard so a *later*

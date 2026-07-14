@@ -1,12 +1,22 @@
 import Foundation
 
-/// Serializes Claude subscription authentication for every Nucleic session.
+/// Mediates Claude subscription authentication for every Nucleic session — Nucleic drives the OAuth
+/// flow itself, so no external terminal or `claude` CLI login is ever required.
 ///
-/// Containerized Claude processes cannot read the macOS Keychain, so before a turn this broker
-/// briefly stages Nucleic's canonical OAuth credential and checks its expiry. Near expiry, it asks
-/// the official Claude CLI to exchange the refresh token. The staged full credential is then
-/// removed, and the session receives only its short-lived access token. Only the CLI speaks
-/// Anthropic's OAuth protocol; Nucleic owns coordination, persistence, and the user experience.
+/// **Sign-in.** ``loginInteractively()`` runs the Authorization-Code-with-PKCE flow through
+/// ``ClaudeOAuth``: it opens Anthropic's consent page in the browser, catches the redirect on a
+/// localhost loopback (falling back to a pasted code), exchanges it for the access/refresh pair, and
+/// writes the credential straight into ``ClaudeLoginKeychain`` — the same store the credential mesh
+/// seals to runners and paired devices over Covalence. The moment a user signs in through Nucleic,
+/// every device sharing that mesh can use the login.
+///
+/// **Per-turn preparation.** Containerized Claude processes cannot read the Keychain, so before a
+/// turn this broker checks the canonical credential's expiry and, near expiry, refreshes it *itself*
+/// against the token endpoint (again via ``ClaudeOAuth``). The rotating refresh token never leaves
+/// the broker; the session receives only its short-lived access token in `CLAUDE_CODE_OAUTH_TOKEN`.
+///
+/// Calls are actor-isolated and further serialized by an explicit FIFO gate, so two sessions can
+/// never exchange the same rotating refresh token concurrently.
 public actor ClaudeCredentialBroker {
     public enum Preparation: Sendable, Equatable {
         case ready(accessToken: String?)
@@ -26,18 +36,23 @@ public actor ClaudeCredentialBroker {
         let expiresAt: Double
     }
 
-    private struct CommandResult: Sendable {
-        let exitCode: Int32
-        let output: String
-        let timedOut: Bool
-    }
+    /// Opens a URL in the user's browser. Injected by the app (`NSWorkspace`); defaults to `open(1)`
+    /// so the broker works headlessly and in tests.
+    public typealias URLOpener = @Sendable (URL) -> Void
+    /// Presents the copy-paste fallback: given the consent URL, returns the code the user pasted (or
+    /// nil if they cancelled). Injected by the app; nil disables the fallback (loopback-only).
+    public typealias CodePrompt = @Sendable (URL) async -> String?
 
-    private let containerManager: ContainerManager?
+    private let oauth: ClaudeOAuth
     private let processHost: ProcessHost
+    private let openURL: URLOpener?
+    private let promptForCode: CodePrompt?
     private let now: @Sendable () -> Date
     private let refreshLeeway: TimeInterval
-    private let refreshTimeoutNanos: UInt64
     private let loginTimeoutNanos: UInt64
+    /// Reserved for future container-side operations; the OAuth flow no longer needs it, but the
+    /// app still constructs the broker with it and tests may exercise container paths.
+    private let containerManager: ContainerManager?
     /// Swift actors are reentrant across awaits, so actor isolation alone does not serialize a
     /// networked refresh. This explicit FIFO gate keeps one credential lineage in flight at a time.
     private var operationInProgress = false
@@ -45,19 +60,25 @@ public actor ClaudeCredentialBroker {
 
     public init(
         containerManager: ContainerManager?,
+        oauth: ClaudeOAuth = ClaudeOAuth(),
         processHost: ProcessHost = ProcessHost(),
+        openURL: URLOpener? = nil,
+        promptForCode: CodePrompt? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         refreshLeeway: TimeInterval = 30 * 60,
-        refreshTimeoutNanos: UInt64 = 60 * 1_000_000_000,
         loginTimeoutNanos: UInt64 = 10 * 60 * 1_000_000_000
     ) {
         self.containerManager = containerManager
+        self.oauth = oauth
         self.processHost = processHost
+        self.openURL = openURL
+        self.promptForCode = promptForCode
         self.now = now
         self.refreshLeeway = refreshLeeway
-        self.refreshTimeoutNanos = refreshTimeoutNanos
         self.loginTimeoutNanos = loginTimeoutNanos
     }
+
+    // MARK: - Per-turn preparation
 
     /// Prepare one container home for a Claude turn. Calls are actor-serialized, so two sessions
     /// can never exchange the same rotating refresh token concurrently.
@@ -96,99 +117,128 @@ public actor ClaudeCredentialBroker {
             ClaudeLoginKeychain.reconcileAndExport(into: home)
             return .ready(accessToken: currentAccessToken)
         }
-        guard let containerManager else {
-            return .unavailable("The Claude credential broker has no container service")
+
+        // Near expiry: rotate the token ourselves against Anthropic's endpoint. No container, no
+        // CLI — the same code path a runner or paired device can use to keep the mesh fresh.
+        guard let refreshedJSON = await oauth.refresh(refreshToken: material.refreshToken),
+              ClaudeLoginKeychain.isValidLogin(refreshedJSON)
+        else {
+            return .loginRequired("Claude could not refresh the login — sign in again")
         }
+        persistRefreshed(refreshedJSON)
+        ClaudeLoginKeychain.reconcileAndExport(into: home)
 
-        let env = [
-            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "HOME": spec.env["HOME"] ?? home,
-            "CLAUDE_CONFIG_DIR": home,
-            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN": material.refreshToken,
-            "CLAUDE_CODE_OAUTH_SCOPES": material.scopes.joined(separator: " "),
-            "DISABLE_AUTOUPDATER": "1",
-            "NO_UPDATE_NOTIFIER": "1",
-        ]
-
-        do {
-            let (name, _) = try await containerManager.ensureRunning(spec)
-            let result: CommandResult
-            do {
-                let handle = try await containerManager.exec(
-                    name: name, workdir: spec.workdir, env: env,
-                    argv: ["claude", "auth", "login"],
-                    uid: spec.runAsUID, gid: spec.runAsGID)
-                handle.closeStdin()
-                result = await Self.collect(handle, timeoutNanos: refreshTimeoutNanos)
-            } catch {
-                await containerManager.finished(name: name)
-                return .unavailable("Could not run Claude credential refresh: \(error)")
-            }
-            await containerManager.finished(name: name)
-
-            guard !result.timedOut else {
-                return .unavailable("Claude credential refresh timed out")
-            }
-            guard result.exitCode == 0 else {
-                return .loginRequired(Self.failureMessage(
-                    prefix: "Claude could not refresh the login", output: result.output))
-            }
-
-            let file = (home as NSString).appendingPathComponent(".credentials.json")
-            ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: file)
-            ClaudeLoginKeychain.reconcileAndExport(into: home)
-
-            guard let refreshed = ClaudeLoginKeychain.read(),
-                  let refreshedAccessToken = ClaudeLoginKeychain.accessToken(refreshed),
-                  let refreshedExpiry = ClaudeLoginKeychain.expiresAt(refreshed),
-                  !Self.needsRefresh(
-                    expiresAt: refreshedExpiry, now: now(), leeway: refreshLeeway)
-            else {
-                return .loginRequired("Claude did not return a usable refreshed login")
-            }
-            return .refreshed(accessToken: refreshedAccessToken)
-        } catch {
-            return .unavailable("Could not start the Claude credential broker: \(error)")
+        guard let refreshed = ClaudeLoginKeychain.read(),
+              let refreshedAccessToken = ClaudeLoginKeychain.accessToken(refreshed),
+              let refreshedExpiry = ClaudeLoginKeychain.expiresAt(refreshed),
+              !Self.needsRefresh(expiresAt: refreshedExpiry, now: now(), leeway: refreshLeeway)
+        else {
+            return .loginRequired("Claude did not return a usable refreshed login")
         }
+        return .refreshed(accessToken: refreshedAccessToken)
     }
 
-    /// Launch Claude's supported browser login without exposing a terminal. The CLI owns the OAuth
-    /// callback and writes its normal macOS Keychain item; Nucleic then silently reconciles the newer
-    /// credential into its private canonical store.
+    /// Persist a freshly-minted credential, newest-wins, so a token another session or a paired
+    /// device landed in the meantime is never downgraded (mirrors `CredentialProvider.landUpdate`).
+    private func persistRefreshed(_ json: String) {
+        guard ClaudeLoginKeychain.shouldWriteBack(
+            candidate: json, current: ClaudeLoginKeychain.read())
+        else { return }
+        ClaudeLoginKeychain.write(json)
+    }
+
+    // MARK: - Interactive sign-in
+
+    /// Run the Claude subscription sign-in end to end inside Nucleic. Opens Anthropic's browser
+    /// consent page, captures the redirect (loopback preferred, pasted code as fallback), exchanges
+    /// the authorization code for the credential, and stores it. The browser stays Anthropic-owned;
+    /// everything else — PKCE, the redirect capture, the token exchange, persistence — is Nucleic's.
     public func loginInteractively() async -> LoginResult {
         await acquireOperation()
         defer { releaseOperation() }
 
-        let handle: any ProcessHandle
-        do {
-            handle = try await processHost.launch(ProcessSpec(
-                executable: "claude", args: ["auth", "login"],
-                cwd: FileManager.default.homeDirectoryForCurrentUser.path,
-                env: ["DISABLE_AUTOUPDATER": "1", "NO_UPDATE_NOTIFIER": "1"],
-                stdinMode: .pipe))
-        } catch {
-            return .failed("Could not start Claude sign-in: \(error)")
-        }
+        let pkce = ClaudeOAuth.PKCE.generate()
+        let timeout = Double(loginTimeoutNanos) / 1_000_000_000
 
-        let result = await Self.collect(handle, timeoutNanos: loginTimeoutNanos)
-        guard !result.timedOut else {
-            return .failed("Claude sign-in timed out")
+        #if canImport(Network)
+        if let loopback = OAuthLoopback.start() {
+            defer { loopback.stop() }
+            let url = ClaudeOAuth.authorizeURL(redirectURI: loopback.redirectURI, pkce: pkce)
+            await open(url)
+            do {
+                let callback = try await loopback.waitForCallback(timeout: timeout)
+                guard callback.state == pkce.state else {
+                    return .failed("Claude sign-in response did not match this request")
+                }
+                return await finishLogin(
+                    rawCode: callback.code, pkce: pkce, redirectURI: loopback.redirectURI)
+            } catch {
+                // Loopback timed out or was cancelled — fall through to the paste fallback below so
+                // a blocked local port never strands the user.
+            }
         }
-        guard result.exitCode == 0 else {
-            return .failed(Self.failureMessage(
-                prefix: "Claude sign-in did not complete", output: result.output))
-        }
+        #endif
 
-        guard let credential = ClaudeLoginKeychain.adoptExternalLoginAfterExplicitLogin(),
-              ClaudeLoginKeychain.isValidLogin(credential),
-              let expiry = ClaudeLoginKeychain.expiresAt(credential),
-              expiry > now().timeIntervalSince1970 * 1_000
-        else {
+        // Fallback: consent page renders the code for the user to paste back into Nucleic.
+        guard let promptForCode else {
             return .failed(
-                "Claude signed in, but Nucleic could not import the refreshed credential")
+                "Nucleic could not open a local sign-in listener. Try again, or configure an "
+                + "ANTHROPIC_API_KEY.")
+        }
+        let url = ClaudeOAuth.authorizeURL(redirectURI: ClaudeOAuth.consoleRedirect, pkce: pkce)
+        await open(url)
+        guard let pasted = await promptForCode(url),
+              !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return .failed("Claude sign-in was cancelled")
+        }
+        return await finishLogin(
+            rawCode: pasted, pkce: pkce, redirectURI: ClaudeOAuth.consoleRedirect)
+    }
+
+    /// Exchange the captured code and persist the resulting credential.
+    private func finishLogin(
+        rawCode: String, pkce: ClaudeOAuth.PKCE, redirectURI: String
+    ) async -> LoginResult {
+        let json: String
+        do {
+            json = try await oauth.exchange(rawCode: rawCode, pkce: pkce, redirectURI: redirectURI)
+        } catch {
+            return .failed(Self.loginErrorMessage(error))
+        }
+        guard ClaudeLoginKeychain.isValidLogin(json),
+              let expiry = ClaudeLoginKeychain.expiresAt(json),
+              expiry > now().timeIntervalSince1970 * 1_000,
+              ClaudeLoginKeychain.write(json)
+        else {
+            return .failed("Claude signed in, but Nucleic could not store the credential")
         }
         return .connected
     }
+
+    /// Open a URL in the browser via the injected opener, or `open(1)` when none was supplied.
+    private func open(_ url: URL) async {
+        if let openURL {
+            openURL(url)
+            return
+        }
+        #if os(macOS)
+        let handle = try? await processHost.launch(ProcessSpec(
+            executable: "/usr/bin/open", args: [url.absoluteString],
+            cwd: FileManager.default.homeDirectoryForCurrentUser.path, stdinMode: .closed))
+        handle?.closeStdin()
+        #endif
+    }
+
+    /// A user-facing sign-in error that never leaks an OAuth URL or token.
+    private static func loginErrorMessage(_ error: Error) -> String {
+        if let oauthError = error as? ClaudeOAuth.OAuthError {
+            return "Claude sign-in did not complete — \(oauthError.description)"
+        }
+        return "Claude sign-in did not complete"
+    }
+
+    // MARK: - Pure parsing (shared with tests)
 
     static func refreshMaterial(from json: String) -> RefreshMaterial? {
         guard let data = json.data(using: .utf8),
@@ -218,6 +268,8 @@ public actor ClaudeCredentialBroker {
         expiresAt <= (now.timeIntervalSince1970 + leeway) * 1_000
     }
 
+    // MARK: - Operation gate
+
     private func acquireOperation() async {
         if !operationInProgress {
             operationInProgress = true
@@ -234,43 +286,5 @@ public actor ClaudeCredentialBroker {
         } else {
             operationWaiters.removeFirst().resume()
         }
-    }
-
-    private static func collect(
-        _ handle: any ProcessHandle, timeoutNanos: UInt64
-    ) async -> CommandResult {
-        async let stdout = drain(handle.stdoutLines)
-        async let stderr = drain(handle.stderrLines)
-
-        let exited = await handle.waitForExit(within: timeoutNanos)
-        if !exited { await handle.terminate() }
-        let exitCode = await handle.wait()
-        let stdoutText = await stdout
-        let stderrText = await stderr
-        let output = [stdoutText, stderrText]
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
-        return CommandResult(exitCode: exitCode, output: output, timedOut: !exited)
-    }
-
-    private static func drain(_ stream: AsyncThrowingStream<Data, Error>) async -> String {
-        var lines: [String] = []
-        do {
-            for try await line in stream where lines.count < 200 {
-                lines.append(String(decoding: line, as: UTF8.self))
-            }
-        } catch { /* preserve the output collected before the stream failed */ }
-        return lines.suffix(30).joined(separator: "\n")
-    }
-
-    private static func failureMessage(prefix: String, output: String) -> String {
-        let detail = output
-            .split(whereSeparator: \.isNewline)
-            .map(String.init)
-            .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
-        guard let detail else { return prefix }
-        // OAuth URLs and tokens never belong in app errors or transcripts.
-        if detail.contains("://") || detail.lowercased().contains("token") { return prefix }
-        return "\(prefix): \(detail)"
     }
 }

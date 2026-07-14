@@ -984,6 +984,19 @@ public enum MacVMSettings {
         "https://cloud-images.ubuntu.com/releases/resolute/release/"
         + "ubuntu-26.04-server-cloudimg-arm64-root.tar.xz"
 
+    /// GHCR image references for the prebuilt **Linux guest agents** — the arm64 Linux binaries the
+    /// Mac host can't compile itself, published by `.github/workflows/linux-vm-agents.yml` as
+    /// single-blob OCI artifacts. The base build auto-downloads these (cached like the kernel/rootfs)
+    /// when a locally built/bundled copy is absent, so no manual `build.sh` step is ever required.
+    /// Override the ref (e.g. to pin a tag) via the keys below; empty → the pinned defaults.
+    ///   • `nucleic-linux-agent` — the static-C control agent (vsock ping/exec).
+    ///   • `nucleic-a11y-agent`  — the Rust AT-SPI semantic agent (optional; base ships without it).
+    /// (TODO: the CI default push is `:latest`; pin a versioned tag once the agents are released.)
+    public static let linuxAgentImageKey = "nucleic.linuxvm.agentImage"
+    public static let linuxA11yAgentImageKey = "nucleic.linuxvm.a11yAgentImage"
+    public static let defaultLinuxAgentImage = "ghcr.io/abkslm/nucleic-linux-agent:latest"
+    public static let defaultLinuxA11yAgentImage = "ghcr.io/abkslm/nucleic-a11y-agent:latest"
+
     /// Whether the Linux-VM service is enabled app-wide.
     public static var linuxServiceEnabled: Bool { defaults.bool(forKey: linuxServiceEnabledKey) }
 
@@ -1012,6 +1025,10 @@ public enum MacVMSettings {
     public static var linuxKernelURL: String { linuxURL(linuxKernelURLKey, default: defaultLinuxKernelURL) }
     public static var linuxInitrdURL: String { linuxURL(linuxInitrdURLKey, default: defaultLinuxInitrdURL) }
     public static var linuxRootfsURL: String { linuxURL(linuxRootfsURLKey, default: defaultLinuxRootfsURL) }
+    public static var linuxAgentImage: String { linuxURL(linuxAgentImageKey, default: defaultLinuxAgentImage) }
+    public static var linuxA11yAgentImage: String {
+        linuxURL(linuxA11yAgentImageKey, default: defaultLinuxA11yAgentImage)
+    }
 
     /// Configured prebuilt Linux base path, or `nil`/empty when unset.
     public static var linuxBasePrebuiltPath: String? {

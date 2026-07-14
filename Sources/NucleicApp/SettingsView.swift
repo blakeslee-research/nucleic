@@ -690,7 +690,7 @@ private struct MacVMSettingsTab: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(seenBuildPhases, id: \.self) { phase in
                         buildStageRow(
-                            phase,
+                            phase, os: .macOS,
                             active: phase == baseProgress.phase && phase != .ready,
                             fraction: baseProgress.fraction,
                             detail: phase == baseProgress.phase ? baseProgress.detail : nil)
@@ -948,7 +948,7 @@ private struct MacVMSettingsTab: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(seenBuildPhases, id: \.self) { phase in
                         buildStageRow(
-                            phase,
+                            phase, os: .linux,
                             active: phase == baseProgress.phase && phase != .ready,
                             fraction: baseProgress.fraction,
                             detail: phase == baseProgress.phase ? baseProgress.detail : nil)
@@ -1434,7 +1434,8 @@ private struct MacVMSettingsTab: View {
     /// the stage in progress.
     @ViewBuilder
     private func buildStageRow(
-        _ phase: MacVMBaseProgress.Phase, active: Bool, fraction: Double?, detail: String? = nil
+        _ phase: MacVMBaseProgress.Phase, os: GuestOS, active: Bool, fraction: Double?,
+        detail: String? = nil
     ) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: active ? "circle.fill" : "checkmark.circle.fill")
@@ -1443,7 +1444,7 @@ private struct MacVMSettingsTab: View {
                 .frame(width: 14)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 4) {
-                Text(MacVMBaseProgress(phase: phase).label)
+                Text(MacVMBaseProgress(phase: phase).label(for: os))
                     .font(.caption)
                     .fontWeight(active ? .semibold : .regular)
                     .foregroundStyle(active ? .primary : .secondary)
@@ -1966,7 +1967,14 @@ private struct ControlSettingsTab: View {
                         }
                     }
                 } else {
-                    Text("Reused from your host `~/.codex` login and kept in sync after each turn, so host and container no longer revoke each other's refresh token.")
+                    HStack(spacing: 10) {
+                        Button(store.codexLoginInProgress ? "Signing in\u{2026}" : "Sign in to Codex") {
+                            Task { await store.loginCodex() }
+                        }
+                        .disabled(!containerServiceEnabled || store.codexLoginInProgress)
+                        if store.codexLoginInProgress { ProgressView().controlSize(.small) }
+                    }
+                    Text("Nucleic signs you in through your browser and writes `~/.codex/auth.json` \u{2014} no separate `codex login` terminal step. The login is kept in sync after each turn and shared to your other devices over Covalence.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

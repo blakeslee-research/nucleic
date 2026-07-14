@@ -344,84 +344,22 @@ public actor ContainerEngine {
     /// private). When the package is private it authenticates with the same GitHub token used for the
     /// sandbox image. Resolution mirrors `registryAuth`.
     private func downloadKernel(to dest: URL) async throws {
-        let (host, repo, tag) = try Self.parseImageRef(ProjectSandbox.kernelImage)
-
-        let env = ProcessInfo.processInfo.environment
-        let token: String? = env["NUCLEIC_REGISTRY_TOKEN"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? GitHubCredentialStore.loadToken().flatMap { $0.isEmpty ? nil : $0 }
-        let owner = repo.split(separator: "/").first.map(String.init)
-        let username = env["NUCLEIC_REGISTRY_USER"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? ContainerServiceSettings.registryUsername
-            ?? owner
-            ?? "x-access-token"
-
-        // 1. Exchange credentials for a pull-scoped bearer token (anonymous when none are supplied —
-        //    GHCR hands back an anonymous read token for a public package).
-        var tokenReq = URLRequest(url: URL(string:
-            "https://\(host)/token?service=\(host)&scope=repository:\(repo):pull")!)
-        if let token {
-            let basic = Data("\(username):\(token)".utf8).base64EncodedString()
-            tokenReq.setValue("Basic \(basic)", forHTTPHeaderField: "Authorization")
-        }
-        let (tokData, tokResp) = try await URLSession.shared.data(for: tokenReq)
-        guard (tokResp as? HTTPURLResponse)?.statusCode == 200,
-            let tokJSON = try? JSONSerialization.jsonObject(with: tokData) as? [String: Any],
-            let bearer = (tokJSON["token"] ?? tokJSON["access_token"]) as? String
-        else {
-            throw ContainerError.unavailable(token != nil
-                ? "could not authenticate to \(host)/\(repo) for the sandbox kernel — check the token's "
-                    + "`read:packages` scope, or set NUCLEIC_KERNEL_PATH to a local kernel."
-                : "the sandbox kernel package \(host)/\(repo) appears private and no GitHub token is "
-                    + "configured. Make the package public, add a token (Settings → Git access, "
-                    + "`read:packages`), or set NUCLEIC_KERNEL_PATH to a local kernel.")
-        }
-
-        func authed(_ url: URL, accept: String) -> URLRequest {
-            var r = URLRequest(url: url)
-            r.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-            r.setValue(accept, forHTTPHeaderField: "Accept")
-            return r
-        }
-
-        // 2. Fetch the manifest and resolve the single layer's digest. ORAS pushes a plain image
-        //    manifest for a one-file artifact; tolerate a multi-platform index by following its first
-        //    entry.
-        let manifestAccept = "application/vnd.oci.image.manifest.v1+json,"
-            + "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.v2+json"
-        func fetchManifest(_ ref: String) async throws -> [String: Any] {
-            let url = URL(string: "https://\(host)/v2/\(repo)/manifests/\(ref)")!
-            let (data, resp) = try await URLSession.shared.data(for: authed(url, accept: manifestAccept))
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else {
-                throw ContainerError.imagePullFailed(
-                    "kernel manifest \(repo):\(ref) not found "
-                    + "(HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1))")
+        do {
+            try await OCIArtifact.fetchSingleBlob(imageRef: ProjectSandbox.kernelImage, to: dest)
+        } catch let e as OCIArtifact.FetchError {
+            // Re-wrap with the kernel-specific recovery hint (a local `NUCLEIC_KERNEL_PATH`).
+            switch e {
+            case let .authFailed(ref, hadToken):
+                throw ContainerError.unavailable(hadToken
+                    ? "could not authenticate to \(ref) for the sandbox kernel — check the token's "
+                        + "`read:packages` scope, or set NUCLEIC_KERNEL_PATH to a local kernel."
+                    : "the sandbox kernel package \(ref) appears private and no GitHub token is "
+                        + "configured. Make the package public, add a token (Settings → Git access, "
+                        + "`read:packages`), or set NUCLEIC_KERNEL_PATH to a local kernel.")
+            default:
+                throw ContainerError.imagePullFailed("sandbox kernel: \(e)")
             }
-            return json
         }
-        var manifest = try await fetchManifest(tag)
-        if let entries = manifest["manifests"] as? [[String: Any]],
-            let first = entries.first?["digest"] as? String
-        {
-            manifest = try await fetchManifest(first)
-        }
-        guard let layers = manifest["layers"] as? [[String: Any]],
-            let digest = layers.first?["digest"] as? String
-        else {
-            throw ContainerError.imagePullFailed("kernel package \(repo):\(tag) has no layer to download")
-        }
-
-        // 3. Download the layer blob — the raw kernel bytes (URLSession follows the redirect to storage).
-        let blobURL = URL(string: "https://\(host)/v2/\(repo)/blobs/\(digest)")!
-        let (tmpFile, dlResp) = try await URLSession.shared.download(
-            for: authed(blobURL, accept: "application/octet-stream"))
-        guard (dlResp as? HTTPURLResponse)?.statusCode == 200 else {
-            throw ContainerError.imagePullFailed(
-                "kernel blob download failed (HTTP \((dlResp as? HTTPURLResponse)?.statusCode ?? -1))")
-        }
-        try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.moveItem(at: tmpFile, to: dest)
     }
 
     /// Split a registry reference `host/path…/name[:tag]` into its host, repository (`path…/name`),
@@ -440,16 +378,31 @@ public actor ContainerEngine {
         return (host, remainder, "latest")
     }
 
-    /// The vminitd initial filesystem, pulled (once, from `vminitReference`) and materialized to a
+    /// The vminitd initial filesystem, pulled (once per `vminitReference`) and materialized to a
     /// cached ext4. Mirrors the framework `ContainerManager`'s own caching: materialize via
     /// `InitImage.initBlock` when the cache is absent, otherwise reconstruct the read-only block
     /// mount over the cached file. No bundling, no cross-compile — just a registry pull.
+    ///
+    /// The cache is keyed on the image reference via a sidecar file: a bare `vminit.ext4` used to be
+    /// trusted forever, so repointing `vminitReference` at a new guest revision silently kept booting
+    /// whatever initfs was materialized first — a guest-patch rollout that never actually deployed.
+    /// A reference mismatch (or missing sidecar, the pre-sidecar installs) re-pulls; if that pull
+    /// fails (offline, unpublished tag) an existing cache is still used — a stale guest beats no
+    /// containers at all — and the sidecar stays unwritten so the next launch retries.
     private func ensureInitfs() async throws -> Containerization.Mount {
         let dir = storageRoot.appendingPathComponent("initfs", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let cacheURL = dir.appendingPathComponent("vminit.ext4")
-        if FileManager.default.fileExists(atPath: cacheURL.path) {
-            return .block(format: "ext4", source: cacheURL.path, destination: "/", options: ["ro"])
+        let refURL = dir.appendingPathComponent("vminit.ext4.reference")
+        let cachedMount = Containerization.Mount.block(
+            format: "ext4", source: cacheURL.path, destination: "/", options: ["ro"])
+        let haveCache = FileManager.default.fileExists(atPath: cacheURL.path)
+        if haveCache {
+            let cachedRef = (try? String(contentsOf: refURL, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if cachedRef == Self.vminitReference {
+                return cachedMount
+            }
         }
         beginDownload(.initfs)
         defer { endDownload() }
@@ -458,11 +411,16 @@ public actor ContainerEngine {
         do {
             initImage = try await store.getInitImage(
                 reference: Self.vminitReference,
+                auth: registryAuth(for: Self.vminitReference),
                 progress: { [self] events in await advanceDownload(events, phase: .initfs) })
         } catch {
+            if haveCache { return cachedMount }
             throw ContainerError.imagePullFailed("vminit (\(Self.vminitReference)): \(error)")
         }
-        return try await initImage.initBlock(at: cacheURL, for: .linuxArm)
+        try? FileManager.default.removeItem(at: cacheURL)
+        let mount = try await initImage.initBlock(at: cacheURL, for: .linuxArm)
+        try? Self.vminitReference.write(to: refURL, atomically: true, encoding: .utf8)
+        return mount
     }
 
     /// Build (once) the image store, content-addressed under the engine's storage root.

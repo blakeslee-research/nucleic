@@ -25,14 +25,6 @@ struct RemoteAccessSection: View {
             // pairing UI blink out during the restart. `beginPairing` needs the live host,
             // so the button stays put but disables until the restart commits.
             if store.syncRunning || store.syncStartInFlight {
-                Button {
-                    showPairing = true
-                    Task { await store.beginPairing() }
-                } label: {
-                    Label("Add device…", systemImage: "qrcode")
-                }
-                .disabled(!store.syncRunning)
-
                 if store.syncStartInFlight && !store.syncRunning {
                     Text("Reconnecting…")
                         .font(.caption).foregroundStyle(.secondary)
@@ -63,7 +55,7 @@ struct RemoteAccessSection: View {
                 // The sibling Macs meshed with this one (mesh P4): join, live presence,
                 // and leaving — folded into this section now that "Remote access" and
                 // "Mesh" are one. Only meaningful while the meshing service runs.
-                MeshMacsView()
+                MeshMacsView(showPairing: $showPairing)
             }
         }
         .sheet(isPresented: $showPairing, onDismiss: { Task { await store.endPairing() } }) {
@@ -78,28 +70,55 @@ struct RemoteAccessSection: View {
 
         ConnectionTransportSection()
 
-        PushRelaySection()
-
-        LockScreenApprovalsSection()
+        CovalentEdgeSection()
 
         RunnerSection()
     }
 }
 
-/// Settings ▸ Remote ▸ "Lock-screen approvals". The account-level opt-in (`SyncedSettings`) for
-/// resolving an iPhone Live Activity's inline Allow/Deny over the Nucleic Edge relay instead of
-/// only the local network — the fix for a lock-screen decision never reaching this Mac when the
-/// phone is backgrounded/off-Wi-Fi. Off by default because the path rides Nucleic cloud services.
-/// Synced across the mesh: the host is the source of truth (`AppStore.updateSyncedSettings`
-/// persists, forces the Relay method on, and broadcasts `HostMsg.settings`); every device's
-/// toggle reflects the same value.
-private struct LockScreenApprovalsSection: View {
+/// Settings ▸ Covalence ▸ "Covalent Edge": the two features that ride Nucleic's edge software —
+/// push notifications (the relay that wakes the phone) and lock-screen approvals (resolving an
+/// iPhone Live Activity's inline Allow/Deny through the relay). Both depend on the edge software
+/// to function, so they share one section.
+///
+/// **Push notifications** (`nucleic.relay.enabled`): read when the sync server starts, so the
+/// toggle bounces remote access to take effect immediately. Dev builds expose relay-URL / APNS
+/// overrides.
+///
+/// **Lock Screen approvals** (`SyncedSettings.resolveApprovalsViaCloud`): the account-level opt-in
+/// for resolving a lock-screen decision over the Nucleic Edge relay instead of only the local
+/// network — the fix for a decision never reaching this Mac when the phone is backgrounded/off
+/// Wi-Fi. Off by default because the path rides Nucleic cloud services. Synced across the mesh:
+/// the host is the source of truth (`AppStore.updateSyncedSettings` persists, forces the Relay
+/// method on, and broadcasts `HostMsg.settings`); every device's toggle reflects the same value.
+private struct CovalentEdgeSection: View {
     @Environment(AppStore.self) private var store
+    @AppStorage("nucleic.relay.enabled") private var relayEnabled = false
     @AppStorage(SyncedSettings.resolveApprovalsViaCloudKey) private var resolveViaCloud = false
+    // Dev-build-only overrides (env vars of the same names win, for scripted runs).
+    @AppStorage("NUCLEIC_RELAY_URL") private var relayURL = ""
+    @AppStorage("NUCLEIC_APNS_ENV") private var apnsEnv = "production"
+
+    private var isDevBuild: Bool { BuildInfo.current.channel == .local }
 
     var body: some View {
-        Section("Lock-screen approvals") {
-            Toggle("Resolve over Nucleic Edge", isOn: Binding(
+        Section("Covalent Edge") {
+            Toggle("Push notifications", isOn: $relayEnabled)
+                .onChange(of: relayEnabled) { restartIfRunning() }
+
+            if isDevBuild {
+                TextField("Relay URL (dev)", text: $relayURL,
+                          prompt: Text(PushRelayConfig.defaultBaseURL.absoluteString))
+                    .autocorrectionDisabled()
+                    .onSubmit { restartIfRunning() }
+                Picker("APNS environment (dev)", selection: $apnsEnv) {
+                    Text("Production (TestFlight / App Store)").tag("production")
+                    Text("Sandbox (Xcode installs)").tag("sandbox")
+                }
+                .onChange(of: apnsEnv) { restartIfRunning() }
+            }
+
+            Toggle("Lock Screen approvals", isOn: Binding(
                 get: { resolveViaCloud },
                 set: { on in
                     // The host is the authority: persist, enforce (force the Relay method on so
@@ -112,6 +131,16 @@ private struct LockScreenApprovalsSection: View {
                  + "the lock-screen buttons open Nucleic to approve locally instead.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Settings are read when the sync server starts; make the push toggle take effect
+    /// immediately by bouncing remote access when it's on.
+    private func restartIfRunning() {
+        guard store.syncRunning else { return }
+        Task {
+            await store.stopSyncServer()
+            await store.startSyncServer()
         }
     }
 }
@@ -424,6 +453,7 @@ private struct InterruptedArrivalsSection: View {
 /// lives elsewhere now, so there's no per-peer "Hand off…" here.
 private struct MeshMacsView: View {
     @Environment(AppStore.self) private var store
+    @Binding var showPairing: Bool
     @State private var showPairMac = false
     @State private var confirmLeave = false
 
@@ -431,17 +461,35 @@ private struct MeshMacsView: View {
         store.pairedDevices.filter { $0.kind == .mac }
     }
 
+    /// A cloud runner is also a mesh member, even though it is not rendered in the Mac list.
+    /// Use the membership predicate here so it cannot expose a redundant join action.
+    private var isMeshMember: Bool {
+        store.pairedDevices.contains { $0.kind.canOwnSessions }
+    }
+
     var body: some View {
         Group {
-            // Only offer joining when this Mac isn't already in a mesh — a member grows the
-            // group by having *new* Macs join it (scan/paste its code), not by joining outward
-            // again, which would be joining a group it's already in.
-            if pairedMacs.isEmpty {
+            HStack {
                 Button {
-                    showPairMac = true
+                    showPairing = true
+                    Task { await store.beginPairing() }
                 } label: {
-                    Label("Join mesh…", systemImage: "link")
+                    Label("Add device…", systemImage: "qrcode")
                 }
+                .disabled(!store.syncRunning)
+
+                // Only offer joining when this Mac isn't already in a mesh — a member grows the
+                // group by having *new* Macs join it (scan/paste its code), not by joining outward
+                // again, which would be joining a group it's already in.
+                if !isMeshMember {
+                    Button {
+                        showPairMac = true
+                    } label: {
+                        Label("Join mesh…", systemImage: "link")
+                    }
+                }
+
+                Spacer()
             }
 
             ForEach(pairedMacs, id: \.deviceID) { mac in
@@ -809,52 +857,6 @@ private struct ConnectionTransportSection: View {
 
     /// Settings are read when the sync server starts; make a method change take effect
     /// immediately by bouncing remote access when it's running (same as the Relay toggle).
-    private func restartIfRunning() {
-        guard store.syncRunning else { return }
-        Task {
-            await store.stopSyncServer()
-            await store.startSyncServer()
-        }
-    }
-}
-
-/// The Relay section (docs/PUSH_SETUP.md §4): one toggle. Turning it on lets the Mac ask
-/// the relay to wake paired iPhones for approvals when they aren't connected. There is
-/// nothing to configure — the host self-enrolls with the relay for its own scoped
-/// credential (Keychain-held, invisible here), the relay holds the APNS key in its Worker
-/// secrets, and the push is a content-free tickle. The relay URL and APNS-environment
-/// overrides surface only in local development builds; distributed builds use the
-/// production relay and production APNS.
-private struct PushRelaySection: View {
-    @Environment(AppStore.self) private var store
-    @AppStorage("nucleic.relay.enabled") private var relayEnabled = false
-    // Dev-build-only overrides (env vars of the same names win, for scripted runs).
-    @AppStorage("NUCLEIC_RELAY_URL") private var relayURL = ""
-    @AppStorage("NUCLEIC_APNS_ENV") private var apnsEnv = "production"
-
-    private var isDevBuild: Bool { BuildInfo.current.channel == .local }
-
-    var body: some View {
-        Section("Relay") {
-            Toggle("Push notifications", isOn: $relayEnabled)
-                .onChange(of: relayEnabled) { restartIfRunning() }
-
-            if isDevBuild {
-                TextField("Relay URL (dev)", text: $relayURL,
-                          prompt: Text(PushRelayConfig.defaultBaseURL.absoluteString))
-                    .autocorrectionDisabled()
-                    .onSubmit { restartIfRunning() }
-                Picker("APNS environment (dev)", selection: $apnsEnv) {
-                    Text("Production (TestFlight / App Store)").tag("production")
-                    Text("Sandbox (Xcode installs)").tag("sandbox")
-                }
-                .onChange(of: apnsEnv) { restartIfRunning() }
-            }
-        }
-    }
-
-    /// Settings are read when the sync server starts; make the toggle take effect
-    /// immediately by bouncing remote access when it's on.
     private func restartIfRunning() {
         guard store.syncRunning else { return }
         Task {
