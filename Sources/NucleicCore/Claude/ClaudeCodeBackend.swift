@@ -2382,7 +2382,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             args: ["-lc", command],
             cwd: workdir,
             env: env,
-            stdinMode: .closed)
+            stdinMode: .closed,
+            // No Nucleic subprocess may use a credential Nucleic didn't mediate. Strip any ambient
+            // Claude/Codex API key the app happened to inherit so it can't reach a host command
+            // (the login shell may still re-export one from the user's own dotfiles — that's the
+            // user's host, outside Nucleic's control).
+            removeFromEnvironment: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"])
         do {
             let handle = try await processHost.launch(spec)
             // Track it so Stop / session teardown can reap this command (and its process tree).
