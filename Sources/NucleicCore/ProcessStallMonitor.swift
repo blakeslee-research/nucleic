@@ -1,28 +1,33 @@
 import Foundation
 
-/// Thresholds for ``ProcessStallMonitor``. A sample is "stalled" when the process has produced no
-/// output for `idleThreshold` **and** (when CPU is samplable) is burning less than
-/// `cpuFractionThreshold` of one core. Alert only after `consecutiveStalledSamples` such samples in
-/// a row, so a brief quiet stretch mid-command doesn't trip it. Defaults aim at ~90–105s of genuine
-/// silence + near-zero CPU before the user is bothered.
+/// Thresholds for ``ProcessStallMonitor``. Two independent conditions must both hold before the user
+/// is bothered: the process has produced no output for at least `idleThreshold`, **and** (when CPU is
+/// samplable) it has been burning less than `cpuFractionThreshold` of one core continuously for at
+/// least `lowCPUSustainNanos`. The idle threshold is the "no output" timer; the CPU-sustain window is
+/// a confirmation guard so a command that goes quiet on stdout but is still busy (or that briefly
+/// dips) never trips it. Defaults aim at 300s of genuine silence with ≥60s of near-zero CPU.
 public struct ProcessStallConfig: Sendable {
     public var sampleIntervalNanos: UInt64
     public var idleThresholdNanos: UInt64
     /// Fraction of a single core (0…1). 0.02 ≈ 2% — high enough to ignore a mostly-idle process
     /// that still ticks (a poll loop), low enough that a genuinely working command clears it.
     public var cpuFractionThreshold: Double
-    public var consecutiveStalledSamples: Int
+    /// The process must stay under `cpuFractionThreshold` continuously for at least this long before
+    /// an alert fires. A single sample over the threshold resets the window. When the pid isn't
+    /// CPU-samplable (guest/VM handles) this is trivially satisfied and detection falls back to
+    /// output-idle alone.
+    public var lowCPUSustainNanos: UInt64
 
     public init(
         sampleIntervalNanos: UInt64 = 5 * 1_000_000_000,
-        idleThresholdNanos: UInt64 = 90 * 1_000_000_000,
+        idleThresholdNanos: UInt64 = 300 * 1_000_000_000,
         cpuFractionThreshold: Double = 0.02,
-        consecutiveStalledSamples: Int = 3
+        lowCPUSustainNanos: UInt64 = 60 * 1_000_000_000
     ) {
         self.sampleIntervalNanos = sampleIntervalNanos
         self.idleThresholdNanos = idleThresholdNanos
         self.cpuFractionThreshold = cpuFractionThreshold
-        self.consecutiveStalledSamples = consecutiveStalledSamples
+        self.lowCPUSustainNanos = lowCPUSustainNanos
     }
 
     public static let `default` = ProcessStallConfig()
@@ -98,7 +103,11 @@ public final class ProcessStallMonitor: @unchecked Sendable {
     }
 
     private func runLoop() async {
-        var streak = 0
+        // How many consecutive under-threshold CPU samples make up the sustain window. At least one,
+        // so a sub-interval sustain setting still requires a real sample.
+        let lowCPUSamplesNeeded = max(
+            1, Int(config.lowCPUSustainNanos / max(1, config.sampleIntervalNanos)))
+        var lowCPUStreak = 0
         var lastCPU: UInt64? = cpuSampler?()
         while true {
             try? await Task.sleep(nanoseconds: config.sampleIntervalNanos)
@@ -113,20 +122,21 @@ public final class ProcessStallMonitor: @unchecked Sendable {
                 let fraction = Double(delta) / Double(config.sampleIntervalNanos)
                 lowCPU = fraction < config.cpuFractionThreshold
             }
+            // A single busy sample resets the CPU-sustain window, so we only alert once CPU has been
+            // near-zero continuously long enough. Idle is monotonic in real output, so its own
+            // threshold needs no such streak.
+            lowCPUStreak = lowCPU ? lowCPUStreak + 1 : 0
 
-            let stalled = idleNanos >= config.idleThresholdNanos && lowCPU
+            let stalled = idleNanos >= config.idleThresholdNanos
+                && lowCPUStreak >= lowCPUSamplesNeeded
             if stalled {
-                streak += 1
-                if streak >= config.consecutiveStalledSamples {
-                    let fire = lock.withLock { () -> Bool in
-                        guard !finished, !alerted else { return false }
-                        alerted = true
-                        return true
-                    }
-                    if fire { await onStall(Int(idleNanos / 1_000_000_000)) }
+                let fire = lock.withLock { () -> Bool in
+                    guard !finished, !alerted else { return false }
+                    alerted = true
+                    return true
                 }
+                if fire { await onStall(Int(idleNanos / 1_000_000_000)) }
             } else {
-                streak = 0
                 let recovered = lock.withLock { () -> Bool in
                     guard alerted else { return false }
                     alerted = false
