@@ -323,7 +323,16 @@ extension Vminitd: VirtualMachineAgent {
                 $0.containerID = containerID
             }
         }
-        _ = try await client.deleteProcess(request)
+        // [Nucleic vendored patch] Bound the teardown RPC so a wedged agent channel can't hang an
+        // exec's cleanup forever. Nucleic fires `LinuxProcess.delete()` after every turn to reclaim
+        // the per-exec connection; if `deleteProcess` never returned, that reclaim task would leak
+        // and the connection would stay open — reintroducing the very accumulation the delete exists
+        // to prevent. Generous: a healthy delete returns in milliseconds, so this only trips a
+        // genuinely stuck channel, and `LinuxProcess.performDeletion` still closes the agent
+        // connection on the thrown deadline.
+        var callOpts = GRPCCore.CallOptions.defaults
+        callOpts.timeout = .seconds(30)
+        _ = try await client.deleteProcess(request, options: callOpts)
     }
 
     public func closeProcessStdin(id: String, containerID: String?) async throws {

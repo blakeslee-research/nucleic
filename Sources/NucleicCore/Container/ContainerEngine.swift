@@ -168,10 +168,17 @@ public actor ContainerEngine {
     }
 
     /// The vminitd initial-filesystem OCI image — the guest init (PID 1, gRPC over vsock). Pulled
-    /// at runtime and materialized to an ext4, rather than bundled or cross-compiled. **Must track
-    /// the pinned `containerization` version** (Package.swift) so the host framework and the guest
-    /// vminitd speak the same vsock protocol.
-    public static let vminitReference = "ghcr.io/apple/containerization/vminit:0.34.0"
+    /// at runtime and materialized to an ext4, rather than bundled or cross-compiled.
+    ///
+    /// This is Nucleic's **custom** build (not Apple's stock `ghcr.io/apple/containerization/vminit`),
+    /// because we carry guest-side patches in `third_party/containerization/vminitd` — see
+    /// `third_party/containerization/PATCHES.md`. It is built and pushed by
+    /// `.github/workflows/vminit-image.yml` FROM the vendored source, so the guest vminitd and the
+    /// host `Containerization` framework compile from the same pinned commit and speak the same vsock
+    /// protocol. **Keep this tag in lockstep with that workflow's `tag` input**; bump the `-nucleicN`
+    /// suffix whenever a guest patch (or the vendored commit) changes, and re-run the workflow.
+    /// (`0.34.0` = the upstream vminit version this replaces; `-nucleicN` = our guest-patch revision.)
+    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic1"
 
     /// In-guest path of the control bridge the init launches when a control socket is relayed in
     /// (loopback TCP → the relayed socket). Shipped by `containers/nucleic-sandbox/Dockerfile`; its

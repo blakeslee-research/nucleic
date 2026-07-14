@@ -147,7 +147,27 @@ final class ManagedProcess: ContainerProcess, Sendable {
 }
 
 extension ManagedProcess {
+    /// [Nucleic vendored patch] Run the blocking start sequence OFF the cooperative executor / gRPC
+    /// event loop. `startBlocking()` does synchronous, potentially slow pipe reads (waiting for
+    /// `vmexec` to hand back the pid, then for the error pipe to close) while holding `state`'s Mutex.
+    /// Upstream ran that directly on the calling task, so a slow exec start parked the event loop and
+    /// head-of-line-blocked sibling execs' control RPCs multiplexed on the same loop (each host `exec`
+    /// dials its own connection, but NIO pins several connections per loop). Dispatching to a worker
+    /// keeps the loop responsive; the body has no `await` and `ManagedProcess` is `Sendable`, so it is
+    /// safe off-actor, and the per-exec Mutex still serializes only this exec's own operations.
     func start() async throws -> Int32 {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Int32, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    cont.resume(returning: try self.startBlocking())
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func startBlocking() throws -> Int32 {
         do {
             return try self.state.withLock {
                 log.info(
