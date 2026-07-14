@@ -1,5 +1,6 @@
 import SwiftUI
 import NucleicCore
+import IOKit.ps
 
 /// The "start a new chat" composer: pick a project (with its model, effort, auto/ship,
 /// and base branch/worktree), type the first message, and start a chat. Shared by two
@@ -94,11 +95,11 @@ struct NewChatComposer: View {
                 composerCore
             }
             .padding(20)
-            // The Here/Covalence selector is an extra control on the project row that needs more
-            // horizontal room; widen the panel only while it's actually shown (the common
-            // single-Mac case, where it's hidden, keeps the compact width) so it can't crowd the
-            // row into wrapping the Worktree label or truncating Cancel.
-            .frame(width: showsMeshSelector ? 720 : 640)
+            .frame(width: 640)
+            // The destination selector replaced the Cancel button on the project row, so carry
+            // Cancel's Escape-to-dismiss here (clicking outside the panel also dismisses — see
+            // NewChatComposerSheet).
+            .onExitCommand { dismiss() }
         } else {
             composerCore.padding(12)
         }
@@ -117,6 +118,37 @@ struct NewChatComposer: View {
         .help(ephemeralMode
             ? "Chat mode: starts a throwaway, out-of-project chat in a scratch workspace (its own window). Click to return to a project chat."
             : "Start a throwaway, out-of-project chat in a scratch workspace instead of a project.")
+    }
+
+    /// Destination selector (Covalence mesh work queue): "Here" runs the new chat on this Mac —
+    /// its glyph tracks this Mac's form factor so it reads as *this* machine; "Covalence" routes
+    /// it to the best OTHER host on the Covalence mesh (never this Mac) with an acknowledged,
+    /// idempotent start, and keeps it on the optimal host between turns. Offered whenever a runner
+    /// is live OR the Covalence Cloud runner is enabled (`showsMeshSelector`) — picking Covalence
+    /// with nothing running auto-provisions one. Hidden in the common single-Mac case so the
+    /// composer stays uncluttered. Rendered inline on the project row for the pinned home bar, and
+    /// on the row's trailing edge (in place of the old Cancel button) for the floating panel.
+    @ViewBuilder
+    private var destinationMenu: some View {
+        if showsMeshSelector {
+            Menu {
+                Picker("Run on", selection: $runOnMesh) {
+                    Text("Here").tag(false)
+                    Text("Covalence").tag(true)
+                }
+                .pickerStyle(.inline)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: runOnMesh ? "circle.dotted.and.circle" : LocalMachine.symbolName)
+                    Text(runOnMesh ? "Covalence" : "Here")
+                    Image(systemName: "chevron.down").font(.caption2)
+                }
+            }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Where the new chat runs: Here (this Mac), or Covalence — auto-routed to the best other host on your Covalence mesh and moved between hosts as availability changes.")
+        }
     }
 
     /// The composer proper — the project/branch row, the text field with its send button,
@@ -182,43 +214,19 @@ struct NewChatComposer: View {
                             ? "Run on an isolated worktree branched from \(effectiveBranch)."
                             : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
                     }
-                    // Covalence (mesh work queue): "Here" runs the chat on this Mac; "Covalence"
-                    // routes it to the best OTHER host on the Covalence mesh (never this Mac) with
-                    // an acknowledged, idempotent start, and keeps it on the optimal host between
-                    // turns. Offered whenever a runner is live OR the Covalence Cloud runner is
-                    // enabled (`meshDispatchPossible`) — picking Covalence with nothing running
-                    // auto-provisions one (§3). Hidden in the common single-Mac case with no cloud
-                    // runner configured, so the composer stays uncluttered.
-                    if showsMeshSelector, let project = selectedProject {
-                        Menu {
-                            Picker("Run on", selection: $runOnMesh) {
-                                Text("Here").tag(false)
-                                Text("Covalence").tag(true)
-                            }
-                            .pickerStyle(.inline)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: runOnMesh
-                                    ? "antenna.radiowaves.left.and.right" : "desktopcomputer")
-                                Text(runOnMesh ? "Covalence" : "Here")
-                                Image(systemName: "chevron.down").font(.caption2)
-                            }
-                        }
-                        .menuStyle(.button)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .help("Where the new chat runs: Here (this Mac), or Covalence — auto-routed to the best other host on your Covalence mesh and moved between hosts as availability changes.")
-                    }
+                    // The destination (Here/Covalence) selector sits inline here only for the
+                    // pinned home bar; the floating panel renders it on the row's trailing edge in
+                    // place of Cancel, so keep it off the left cluster there.
+                    if !floating { destinationMenu }
                 }
                 Spacer()
-                // Floating presentation only: the Ephemeral/Cancel cluster lives here on the
-                // project row (having traded places with the status pill, now up in the header).
-                // Inline (no header) the status pill stays put at the row's trailing edge.
+                // Floating presentation only: the Ephemeral toggle and the destination selector
+                // (which replaced the old Cancel button) live here on the project row's trailing
+                // edge, having traded places with the status pill now up in the header. Inline
+                // (no header) the status pill stays put at the row's trailing edge.
                 if floating {
                     ephemeralToggle
-                    Button("Cancel", role: .cancel) { dismiss() }
-                        .keyboardShortcut(.cancelAction)
-                        .tint(nil)  // drop the inherited app accent; dimmed teal is hard to read in dark mode
+                    destinationMenu
                 } else {
                     // Provider service status (Claude / OpenAI / xAI) — a glanceable health pill,
                     // expanding to the current incidents on click/hover. Trailing-inset so its right
@@ -341,10 +349,9 @@ struct NewChatComposer: View {
         return store.project(summary.id)
     }
 
-    /// Whether the Here/Covalence selector belongs on the project row: a local project this Mac
-    /// could actually dispatch (a live runner, or the Covalence Cloud runner enabled). Single
-    /// source of truth for both the selector's presence and the floating panel's width — the
-    /// extra control needs more room, so the panel widens only when this is true.
+    /// Whether the destination (Here/Covalence) selector is offered for the current selection: a
+    /// local project this Mac could actually dispatch — a live runner, or the Covalence Cloud
+    /// runner enabled. Single source of truth for the selector's presence in both presentations.
     private var showsMeshSelector: Bool {
         guard !ephemeralMode, !isRemoteProject, let project = selectedProject else { return false }
         return store.meshDispatchPossible(for: project)
@@ -752,5 +759,58 @@ struct NewChatComposerSheet: View {
             // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
             // around the floating panel instead of a full-window sheet fill.
             .presentationBackground(.clear)
+    }
+}
+
+/// The SF Symbol for the Mac this app runs on, used by the composer's "Here" (run locally)
+/// destination so it reads as *this* machine rather than a generic box. Resolved once and cached —
+/// the hardware can't change while the app is running.
+///
+/// Laptops are detected by the presence of an internal battery, which is reliable across every
+/// generation. Desktops are told apart by `hw.model`; Apple's post-2022 "MacN,M" identifiers no
+/// longer name the family, so the distinctive desktops (mini/Studio/Pro) are matched against a
+/// small table of known boards, and anything unrecognized — an iMac, or a future model — falls
+/// back to the generic desktop glyph.
+enum LocalMachine {
+    static let symbolName: String = resolveSymbol()
+
+    private static func resolveSymbol() -> String {
+        if hasInternalBattery { return "macbook" }
+        let model = hardwareModel
+        if model.hasPrefix("Macmini") || miniBoards.contains(model) { return "macmini.fill" }
+        if studioBoards.contains(model) { return "macstudio.fill" }
+        if model.hasPrefix("MacPro") || proBoards.contains(model) { return "macpro.gen3.fill" }
+        // iMac (its glyph) and any unrecognized desktop share the generic desktop symbol.
+        return "desktopcomputer"
+    }
+
+    // Apple Silicon desktop board identifiers, grouped by form factor. Laptops never reach this
+    // table — the battery check catches them first.
+    private static let miniBoards: Set<String> = ["Mac14,3", "Mac14,12", "Mac16,10", "Mac16,11"]
+    private static let studioBoards: Set<String> = [
+        "Mac13,1", "Mac13,2", "Mac14,13", "Mac14,14", "Mac15,14", "Mac16,9",
+    ]
+    private static let proBoards: Set<String> = ["Mac14,8"]
+
+    private static var hardwareModel: String {
+        var size = 0
+        guard sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 0 else { return "" }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname("hw.model", &buffer, &size, nil, 0) == 0 else { return "" }
+        // sysctl writes a null-terminated C string; decode up to (not including) the terminator.
+        return String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+    }
+
+    private static var hasInternalBattery: Bool {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
+        else { return false }
+        return sources.contains { source in
+            guard let desc = IOPSGetPowerSourceDescription(snapshot, source)?
+                .takeUnretainedValue() as? [String: Any],
+                let type = desc[kIOPSTypeKey] as? String
+            else { return false }
+            return type == kIOPSInternalBatteryType
+        }
     }
 }
