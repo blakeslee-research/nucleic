@@ -6,11 +6,13 @@ import Security
 
 /// Keeps the containerized Claude login coherent with Nucleic's own credential item.
 ///
-/// Claude Code normally owns `Claude Code-credentials` in the legacy login Keychain. Repeatedly
-/// reading or updating that cross-application item made macOS show authorization panels after
-/// Nucleic updates. Nucleic now adopts it only when `kSecUseAuthenticationUIFail` says it is already
-/// readable, then stores an independent copy through `KeychainOwnedAccess`. It never asks for access
-/// and never mutates Claude's item.
+/// Claude Code normally owns `Claude Code-credentials` in the legacy login Keychain. Reading that
+/// cross-application item can make macOS show an ACL/partition-list authorization panel. Nucleic
+/// adopts it only when it is *already* readable without UI — the read runs with the legacy Keychain's
+/// interaction disabled (`KeychainOwnedAccess.copyLegacyDataWithoutUI`), so it silently fails rather
+/// than prompt — then stores an independent copy through `KeychainOwnedAccess`. It never asks for
+/// access and never mutates Claude's item. Since Nucleic now mints its own OAuth login, this adoption
+/// is only a best-effort migration for users already signed in via the external `claude` CLI.
 ///
 /// Nucleic mediates the OAuth flow itself (``ClaudeOAuth`` via ``ClaudeCredentialBroker``): sign-in
 /// and refresh both write the rotated result here with newest-wins reconciliation, and the broker

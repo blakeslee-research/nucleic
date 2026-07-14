@@ -15,9 +15,10 @@ import Security
 /// Ad-hoc dev builds have no Team ID and cannot claim that group. They use a Nucleic-owned 0600 file
 /// under a 0700 Application Support directory; this is stable across constant ad-hoc re-signing.
 ///
-/// For pre-migration items, a lookup with `kSecUseAuthenticationUIFail` adopts an already-readable
-/// login-Keychain value. If macOS would need to ask for a password, the old item is left untouched
-/// and the lookup fails instead. No automatic Nucleic code path is allowed to raise authorization UI.
+/// For pre-migration items, `copyLegacyDataWithoutUI` adopts an already-readable login-Keychain
+/// value while `SecKeychainSetUserInteractionAllowed(false)` guarantees the read can never present
+/// the legacy ACL/partition-list password panel: if macOS would need to ask, the lookup fails and
+/// the old item is left untouched. No automatic Nucleic code path is allowed to raise authorization UI.
 ///
 /// The Claude Code item is not an owned secret. `ClaudeLoginKeychain` may use the same no-UI lookup
 /// to adopt an already-authorized value and to notice a newer value after an explicit
@@ -75,10 +76,32 @@ enum KeychainOwnedAccess {
         return legacy
     }
 
-    /// Reads a legacy login-Keychain item only when it is already authorized. This is also the
-    /// one narrow seam used to adopt Claude's external item without ever showing a password panel.
+    /// Reads a legacy login-Keychain item ONLY when this app is already trusted for it — never
+    /// showing a password panel.
+    ///
+    /// The legacy (file-based) login Keychain shows an ACL / partition-list authorization panel
+    /// ("<app> wants to use … in your keychain") when an app that isn't already in an item's access
+    /// list reads it — e.g. Nucleic reading Claude Code's `Claude Code-credentials`. The
+    /// data-protection flags (`kSecUseAuthenticationUI*`) govern only that Keychain's user-*presence*
+    /// (Touch ID / passcode) and do NOT suppress the legacy ACL panel. The one switch that does is
+    /// `SecKeychainSetUserInteractionAllowed(false)`: a read that would need the panel returns an
+    /// error instead of prompting. We flip it off around the read and restore it immediately, so
+    /// Nucleic can NEVER raise a Keychain password prompt — an already-trusted item still reads
+    /// silently; anything else fails silently and Nucleic falls back to its own mediated credential.
     static func copyLegacyDataWithoutUI(_ identity: [String: Any]) -> Data? {
-        rawRead(identity, authenticationUI: kSecUseAuthenticationUIFail)
+        withoutLegacyKeychainUI { rawRead(identity) }
+    }
+
+    /// Run `body` with the legacy Keychain's interactive authorization panel disabled, restoring the
+    /// prior setting afterward. `SecKeychain*` is formally deprecated (its three uses below emit
+    /// expected deprecation warnings) but remains the ONLY API that suppresses that panel — its
+    /// data-protection successors don't govern the legacy ACL dialog at all.
+    private static func withoutLegacyKeychainUI<T>(_ body: () -> T) -> T {
+        var previous = DarwinBoolean(true)
+        SecKeychainGetUserInteractionAllowed(&previous)
+        SecKeychainSetUserInteractionAllowed(false)
+        defer { SecKeychainSetUserInteractionAllowed(previous.boolValue) }
+        return body()
     }
 
     /// Replaces the owned value. Neither backend is capable of presenting authorization UI.
