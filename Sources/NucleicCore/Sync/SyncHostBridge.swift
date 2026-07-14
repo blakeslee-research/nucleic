@@ -225,6 +225,21 @@ public protocol SyncHostBridge: Sendable {
     /// failure outcome so bridges that don't dispatch keep compiling — they just shouldn't
     /// advertise `canAcknowledgeDispatch`.
     func startChatAcknowledged(_ request: StartChatRequest, requestID: String) async -> WireChatStarted
+
+    // MARK: Account-level synced settings (SyncedSettings)
+
+    /// The account-level synced settings this host currently holds — stamped into
+    /// `Welcome.settings` on connect so a device starts from the host's truth. Defaulted to
+    /// `.default` for bridges that don't sync settings (they shouldn't advertise
+    /// `canSyncSettings`).
+    var syncedSettings: SyncedSettings { get async }
+
+    /// Apply a device's requested settings change (`ClientMsg.updateSettings`): persist it,
+    /// enforce any dependent host state (e.g. force the Nucleic Private Relay method on so the
+    /// relayed lock-screen approval can actually reach this Mac), then broadcast the authoritative
+    /// result as `HostMsg.settings` so every device converges. Defaulted no-op so bridges that
+    /// don't sync settings keep compiling — they just shouldn't advertise `canSyncSettings`.
+    func updateSyncedSettings(_ settings: SyncedSettings) async
 }
 
 extension SyncHostBridge {
@@ -289,6 +304,9 @@ extension SyncHostBridge {
     ) async -> WireChatStarted {
         WireChatStarted(requestID: requestID, error: "This host can't accept mesh dispatches.")
     }
+
+    public var syncedSettings: SyncedSettings { get async { .default } }
+    public func updateSyncedSettings(_ settings: SyncedSettings) async {}
 }
 
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's
@@ -321,4 +339,8 @@ public enum HostBroadcast: Sendable {
     /// inserted subset of a peer's casts being re-forwarded. Per-connection filtering (client
     /// opt-in, channel scope, echo suppression) happens in `ConnectionHandler.deliver`.
     case casts([WireCast])
+    /// The account-level synced settings changed (`SyncedSettings`) — fanned out to every
+    /// connected device as `HostMsg.settings` so the mesh converges on one truth (the value
+    /// also rides `Welcome.settings` at connect time).
+    case settings(SyncedSettings)
 }

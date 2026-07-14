@@ -13,6 +13,9 @@ enum IntentError: Error, CustomLocalizedStringResourceConvertible {
     /// A high-risk approval (destructive/network/host-exec) can't be allowed inline — it must be
     /// confirmed on the app's guarded card (docs/APP_INTENTS_OPPORTUNITIES §3.3).
     case needsAppConfirmation
+    /// Cloud lock-screen approvals are off (SyncedSettings.resolveApprovalsViaCloud) — the decision
+    /// won't be sent over Nucleic's relay, so open the app to resolve it locally instead.
+    case resolveInApp
 
     var localizedStringResource: LocalizedStringResource {
         switch self {
@@ -24,6 +27,8 @@ enum IntentError: Error, CustomLocalizedStringResourceConvertible {
             "This device can view and approve, but isn't allowed to control sessions."
         case .needsAppConfirmation:
             "This one's high-risk — open Nucleic to confirm it on the approval card."
+        case .resolveInApp:
+            "Open Nucleic to approve. Turn on relay approvals in Settings to answer from the lock screen."
         }
     }
 }

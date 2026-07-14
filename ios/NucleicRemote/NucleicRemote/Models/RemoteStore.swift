@@ -348,6 +348,15 @@ final class RemoteStore: ObservableObject {
     private var transcriptPersistTask: Task<Void, Never>?
     @Published private(set) var capabilities = WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: [])
     @Published private(set) var grantedScope: DeviceScope = .approve
+
+    /// The account-level synced settings (`SyncedSettings`) — the host is the source of truth; this
+    /// mirrors it. Seeded from a local `UserDefaults` cache so it's correct even before any host
+    /// connects (a cold background App Intent reads the same key directly via
+    /// `SyncedSettings.resolveApprovalsViaCloud(from:)`), then replaced by `Welcome.settings` /
+    /// `HostMsg.settings`. Drives the Settings toggle and the Live-Activity relay-first routing.
+    @Published private(set) var syncedSettings: SyncedSettings =
+        SyncedSettings(resolveApprovalsViaCloud:
+            UserDefaults.standard.bool(forKey: SyncedSettings.resolveApprovalsViaCloudKey))
     /// The host's model/effort catalog (SYNC §5.2), driving the composer + session-header pickers.
     /// `.empty` until `Welcome` arrives; the pickers fall back to the built-in effort list.
     @Published private(set) var modelCatalog: WireModelCatalog = .empty
@@ -1326,6 +1335,11 @@ final class RemoteStore: ObservableObject {
                 self.addProject = .created(outcome.name ?? "Project")
             }
         }
+        cb.settingsChanged = { [weak self] settings in
+            // Account-level truth from a host (`Welcome.settings` or a `HostMsg.settings` broadcast).
+            // Every paired Mac reports the same value, so last-writer-wins is correct here.
+            self?.adoptSyncedSettings(settings)
+        }
         return cb
     }
 
@@ -1633,14 +1647,17 @@ final class RemoteStore: ObservableObject {
     /// switcher flips between them instantly. Idempotent — an already-live connection is left alone;
     /// an offline one (re)dials. Connections for since-unpaired Macs are dropped. The launch +
     /// "Reconnect" path.
-    func reconnect() {
+    /// `preferRelay` reorders each dialing host's candidates to try the Nucleic Edge first — set
+    /// only from a backgrounded/locked App Intent (a Live Activity approve/deny) where the local
+    /// network is unreliable. The normal launch/foreground path leaves it false (direct-first).
+    func reconnect(preferRelay: Bool = false) {
         let hosts = IdentityStore.pairedHosts()
         guard !hosts.isEmpty else { connectivity = .unpaired; return }
         let paired = Set(hosts.map(\.fingerprint))
         for (id, conn) in connections where !paired.contains(id) { conn.teardown(); connections[id] = nil }
         for host in hosts {
             let conn = connection(for: host)
-            if !conn.connectivity.isLive { conn.reconnect(to: host) }
+            if !conn.connectivity.isLive { conn.reconnect(to: host, preferRelay: preferRelay) }
         }
         rebuildAggregate()
         refreshAggregate()
@@ -2100,14 +2117,14 @@ final class RemoteStore: ObservableObject {
     /// background process (Siri / Shortcuts / a widget or Live Activity button), where the SwiftUI
     /// scene never mounts and `onAppear` never fires. Mirrors the push handler's silent-launch
     /// bootstrap (`startNetworkingIfNeeded` + `reconnect`). Idempotent; a no-op in demo mode.
-    func bootstrapForIntent() {
+    func bootstrapForIntent(preferRelay: Bool = false) {
         guard !demoMode else { return }
         startNetworkingIfNeeded()
         if isPaired {
             // Show the persisted session list immediately so a cold intent query (Siri/Spotlight)
             // has data to answer with before any host connects — same seed as `onAppear`.
             if sessions.isEmpty { sessions = cachedSummaries }
-            reconnect()
+            reconnect(preferRelay: preferRelay)
         }
     }
 
@@ -2117,9 +2134,14 @@ final class RemoteStore: ObservableObject {
     /// Await a live connection to any paired Mac, up to `timeout` seconds — an intent must act over a
     /// *live* channel or fail clean (UX_IOS §6, §3.1). Brings networking up first if it's cold, then
     /// polls until a link comes up or the deadline passes. Returns whether a link is live.
-    func awaitLiveConnection(timeout: TimeInterval = 6) async -> Bool {
+    ///
+    /// `preferRelay` dials the Nucleic Edge first (a Live Activity approve/deny from a
+    /// backgrounded/locked device, where LAN is unreliable). The relay handshake — mint a
+    /// connection token, upgrade the WebSocket, run Noise — costs more than a LAN dial, so the
+    /// caller gives it a longer budget.
+    func awaitLiveConnection(timeout: TimeInterval = 6, preferRelay: Bool = false) async -> Bool {
         if demoMode || hasLiveConnection { return true }
-        bootstrapForIntent()
+        bootstrapForIntent(preferRelay: preferRelay)
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             try? await Task.sleep(for: .milliseconds(200))
@@ -2150,6 +2172,34 @@ final class RemoteStore: ObservableObject {
         pendingNotificationDecision = (id, decision, Date())
         reconnect()
         return false
+    }
+
+    // MARK: - Account-level synced settings (SyncedSettings)
+
+    /// Adopt an account-level settings value the host advertised (`Welcome.settings` /
+    /// `HostMsg.settings`). Mirrors it to the local `UserDefaults` cache so a cold background App
+    /// Intent — which never mounts this store — reads the same truth directly. Idempotent.
+    private func adoptSyncedSettings(_ settings: SyncedSettings) {
+        UserDefaults.standard.set(
+            settings.resolveApprovalsViaCloud, forKey: SyncedSettings.resolveApprovalsViaCloudKey)
+        if syncedSettings != settings { syncedSettings = settings }
+    }
+
+    /// Request an account-level settings change from the phone (the Settings toggle). The host is
+    /// the source of truth, so this optimistically adopts the value (and caches it for the intent),
+    /// then sends `ClientMsg.updateSettings` to every live Mac that can sync settings; the host
+    /// applies, enforces, and echoes the authoritative value back as `HostMsg.settings`. A no-op
+    /// with no live control-scope host that syncs settings — returns whether it went out.
+    @discardableResult
+    func updateSyncedSettings(_ settings: SyncedSettings) -> Bool {
+        adoptSyncedSettings(settings)
+        if demoMode { return true }
+        let targets = connections.values.filter {
+            $0.connectivity.isLive && $0.grantedScope >= .approve && $0.capabilities.canSyncSettings
+        }
+        guard !targets.isEmpty else { return false }
+        for conn in targets { conn.send(.updateSettings(settings)) }
+        return true
     }
 
     // MARK: - Plumbing
@@ -2221,7 +2271,10 @@ final class RemoteStore: ObservableObject {
              // Composer typing goes straight to the owning connection from
              // `composerDraftChanged`/`flushComposerDraft` — ephemeral by design, it must
              // never be queued for optimistic replay, so it skips this router entirely.
-             .composerTyping:
+             .composerTyping,
+             // Account-level settings go straight to every eligible host from
+             // `updateSyncedSettings`, not through this owner-routing switch.
+             .updateSettings:
             break
         }
     }
@@ -2417,7 +2470,10 @@ final class RemoteStore: ObservableObject {
              .castSubscribe,
              // Live composer streaming — demo has no other devices to stream to, and
              // `composerDraftChanged` already no-ops in demo mode before routing.
-             .composerTyping:
+             .composerTyping,
+             // Account-level settings sync — demo has no host to persist/enforce them; the local
+             // `syncedSettings` mirror is already updated optimistically by `updateSyncedSettings`.
+             .updateSettings:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }

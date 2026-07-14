@@ -215,6 +215,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// treats hosts advertising this as Mesh candidates; an older host stays manually
     /// targetable but is never auto-routed to. Omitted ⇒ `false`.
     public let canAcknowledgeDispatch: Bool
+    /// Whether this host syncs account-level settings (`SyncedSettings`) — it stamps the current
+    /// value into `Welcome.settings` and understands `ClientMsg.updateSettings`, broadcasting the
+    /// result as `HostMsg.settings`. A client must not send `updateSettings` unless this is set;
+    /// an older host throws on the unknown tag (same gating contract as `canAcknowledgeDispatch`).
+    /// Omitted ⇒ `false`.
+    public let canSyncSettings: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -226,7 +232,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canDelegateIntelligence: Bool = false, canReceiveSealedCredentials: Bool = false,
         canCreateProjects: Bool = false, canCast: Bool = false,
         canStreamComposer: Bool = false,
-        canAcknowledgeDispatch: Bool = false
+        canAcknowledgeDispatch: Bool = false,
+        canSyncSettings: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -246,6 +253,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canCast = canCast
         self.canStreamComposer = canStreamComposer
         self.canAcknowledgeDispatch = canAcknowledgeDispatch
+        self.canSyncSettings = canSyncSettings
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -255,7 +263,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canReceiveForegroundState
         case canDelegateIntelligence, canReceiveSealedCredentials
         case canCreateProjects
-        case canCast, canStreamComposer, canAcknowledgeDispatch
+        case canCast, canStreamComposer, canAcknowledgeDispatch, canSyncSettings
     }
 
     public init(from decoder: Decoder) throws {
@@ -291,6 +299,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canStreamComposer) ?? false
         self.canAcknowledgeDispatch =
             try c.decodeIfPresent(Bool.self, forKey: .canAcknowledgeDispatch) ?? false
+        self.canSyncSettings =
+            try c.decodeIfPresent(Bool.self, forKey: .canSyncSettings) ?? false
     }
 }
 
@@ -330,12 +340,19 @@ public struct Welcome: Sendable, Codable, Equatable {
     /// decodes as `nil` and the peer keeps its `.mac` default; an unknown future kind round-trips
     /// as its raw value.
     public let hostKind: String?
+    /// The account-level synced settings the host currently holds (`SyncedSettings`), stamped in
+    /// so a device that connects mid-session starts from the host's truth without waiting for a
+    /// `HostMsg.settings` broadcast. Optional/decode-if-present: a host that predates the field
+    /// (or one that doesn't advertise `canSyncSettings`) omits it and the device keeps
+    /// `SyncedSettings.default`.
+    public let settings: SyncedSettings?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
         grantedScope: DeviceScope, host: HostInfo, capabilities: WireCapabilities,
         modelCatalog: WireModelCatalog = .empty, channel: ReleaseChannel? = nil,
-        addresses: PeerAddresses? = nil, hostKind: String? = nil
+        addresses: PeerAddresses? = nil, hostKind: String? = nil,
+        settings: SyncedSettings? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.grantedScope = grantedScope
@@ -345,11 +362,12 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.channel = channel
         self.addresses = addresses
         self.hostKind = hostKind
+        self.settings = settings
     }
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion, grantedScope, host, capabilities, modelCatalog, channel, addresses
-        case hostKind
+        case hostKind, settings
     }
 
     public init(from decoder: Decoder) throws {
@@ -362,6 +380,7 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
         self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
         self.hostKind = try c.decodeIfPresent(String.self, forKey: .hostKind)
+        self.settings = try c.decodeIfPresent(SyncedSettings.self, forKey: .settings)
     }
 
     /// The host's kind, defaulting to `.mac` for a host that predates the field.

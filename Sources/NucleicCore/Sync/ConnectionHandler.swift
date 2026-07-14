@@ -337,7 +337,10 @@ actor ConnectionHandler {
             modelCatalog: await bridge.modelCatalog,
             channel: hostChannel,
             addresses: await bridge.localAddresses,
-            hostKind: (await bridge.hostKind).rawValue)
+            hostKind: (await bridge.hostKind).rawValue,
+            // Stamp the account-level synced settings so a device starts from the host's truth
+            // without waiting for a `HostMsg.settings` broadcast. Only when we actually sync them.
+            settings: capabilities.canSyncSettings ? await bridge.syncedSettings : nil)
         send(.welcome(welcome))
 
         // Mesh "join": push our roster right after the welcome so a device that scanned a
@@ -598,6 +601,16 @@ actor ConnectionHandler {
                 return
             }
             await bridge.receiveComposerTyping(typing, from: deviceID)
+        case .updateSettings(let settings):
+            // Account-level settings today govern how *approvals* behave (resolve a lock-screen
+            // Allow/Deny over the Nucleic Edge), so a device trusted to answer approvals is trusted
+            // to opt into answering them over the relay — approve scope, matching `approvalRespond`.
+            // The host persists, enforces (forces the relay method on), and re-broadcasts the
+            // authoritative value as `HostMsg.settings`. Gated client-side on `canSyncSettings`.
+            guard grantedScope >= .approve else {
+                send(.error(WireError(code: .unauthorized, message: "scope too low"))); return
+            }
+            await bridge.updateSyncedSettings(settings)
         }
     }
 
@@ -742,6 +755,10 @@ actor ConnectionHandler {
                     && grantedScope >= CastChannelRegistry.minimumScope(for: cast.channel)
             }
             if !filtered.isEmpty { send(.casts(CastBatch(casts: filtered))) }
+        case .settings(let settings):
+            // Account-level; every device converges on the host's truth regardless of scope or
+            // subscriptions. An older client ignores the unknown `settings` tag.
+            send(.settings(settings))
         }
     }
 

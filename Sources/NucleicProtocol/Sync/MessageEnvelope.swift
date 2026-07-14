@@ -152,6 +152,14 @@ public enum ClientMsg: Sendable, Equatable {
     /// only when the host advertised `WireCapabilities.canStreamComposer`; an older host throws
     /// on the unknown tag.
     case composerTyping(WireComposerTyping)
+
+    /// Ask the host to change the account-level synced settings (`SyncedSettings`) — e.g. toggle
+    /// whether Live-Activity approvals resolve over the Nucleic Edge. The host is the source of
+    /// truth: it applies, persists, enforces (a change here can force the relay method on), and
+    /// re-broadcasts the result as `HostMsg.settings`. Approve scope (these settings govern how
+    /// approvals behave, matching `approvalRespond`). Send only when the host advertised
+    /// `WireCapabilities.canSyncSettings`; an older host throws on the unknown tag.
+    case updateSettings(SyncedSettings)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -272,6 +280,14 @@ public enum HostMsg: Sendable, Equatable {
     /// `complete: true` with the holder's tip. Same forward-compat notes as `casts`.
     case castCatchUp(CastCatchUp)
 
+    /// The account-level synced settings changed (`SyncedSettings`) — broadcast to every connected
+    /// device whenever the host applies an `updateSettings` or changes the value locally, so the
+    /// mesh converges on one truth. The connect-time value also rides in `Welcome.settings`. Sent
+    /// only to clients whose host advertised `WireCapabilities.canSyncSettings`. Safe as a new tag
+    /// (`.unknown` fallback), but a client that acts on it ALSO needs a `SyncClient.Event.settings`
+    /// case + `messageLoop` branch.
+    case settings(SyncedSettings)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -312,6 +328,8 @@ private enum EnvelopeKey: String, CodingKey {
     case composerTyping
     // Mesh dispatch.
     case chatStarted
+    // Account-level synced settings (SyncedSettings).
+    case settings
 }
 
 extension ClientMsg: Codable {
@@ -432,6 +450,8 @@ extension ClientMsg: Codable {
             self = .castSubscribe(try c.decode(CastSubscribe.self, forKey: .castSub))
         case "composerTyping":
             self = .composerTyping(try c.decode(WireComposerTyping.self, forKey: .composerTyping))
+        case "updateSettings":
+            self = .updateSettings(try c.decode(SyncedSettings.self, forKey: .settings))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -580,6 +600,9 @@ extension ClientMsg: Codable {
         case .composerTyping(let typing):
             try c.encode("composerTyping", forKey: .t)
             try c.encode(typing, forKey: .composerTyping)
+        case .updateSettings(let settings):
+            try c.encode("updateSettings", forKey: .t)
+            try c.encode(settings, forKey: .settings)
         }
     }
 }
@@ -644,6 +667,8 @@ extension HostMsg: Codable {
             self = .casts(try c.decode(CastBatch.self, forKey: .castBatch))
         case "castCatchUp":
             self = .castCatchUp(try c.decode(CastCatchUp.self, forKey: .castCatchUp))
+        case "settings":
+            self = .settings(try c.decode(SyncedSettings.self, forKey: .settings))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -731,6 +756,9 @@ extension HostMsg: Codable {
         case .castCatchUp(let catchUp):
             try c.encode("castCatchUp", forKey: .t)
             try c.encode(catchUp, forKey: .castCatchUp)
+        case .settings(let settings):
+            try c.encode("settings", forKey: .t)
+            try c.encode(settings, forKey: .settings)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:
