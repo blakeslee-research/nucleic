@@ -638,7 +638,7 @@ public actor ContainerEngine {
     /// backend treats it identically to a host spawn. A unique exec id is generated per call.
     public func exec(
         name: String, workdir: String, env: [String: String], argv: [String],
-        uid: Int? = nil, gid: Int? = nil
+        uid: Int? = nil, gid: Int? = nil, memoryLimitBytes: UInt64? = nil
     ) async throws -> any ProcessHandle {
         guard let live = live[name] else { throw ContainerError.notRunning(name) }
 
@@ -658,6 +658,9 @@ public actor ContainerEngine {
             p.stdin = stdin
             p.stdout = outWriter
             p.stderr = errWriter
+            // Hard per-exec memory ceiling → the guest applies it as this exec's own cgroup memory.max
+            // (vendored containerization patch #9 + follow-up). nil = inherit the container's ceiling.
+            p.memoryLimitInBytes = memoryLimitBytes
         }
         try await process.start()
         return ContainerizedProcessHandle(

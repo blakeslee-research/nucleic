@@ -288,6 +288,12 @@ public struct Cgroup2Manager: Sendable {
         try Self.writeValue(path: self.path, value: String(max), fileName: "pids.max")
     }
 
+    /// [Nucleic vendored patch] Hard memory ceiling (`memory.max`) — a host-configured per-exec cap so
+    /// one session can't consume the whole container's memory before its own (oom.group-scoped) OOM.
+    package func setMemoryMax(bytes: UInt64) throws {
+        try Self.writeValue(path: self.path, value: String(bytes), fileName: "memory.max")
+    }
+
     /// [Nucleic vendored patch] Remove this cgroup directory (rmdir). The cgroup must already be empty
     /// of processes and child cgroups. Best-effort partial-setup cleanup for the per-exec layout.
     package func remove() throws {

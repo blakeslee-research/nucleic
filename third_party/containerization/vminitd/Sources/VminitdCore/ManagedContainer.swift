@@ -201,7 +201,8 @@ extension ManagedContainer {
     func createExec(
         id: String,
         stdio: HostStdio,
-        process: ContainerizationOCI.Process
+        process: ContainerizationOCI.Process,
+        memoryLimitBytes: UInt64? = nil  // [Nucleic vendored patch] hard per-exec memory.max
     ) throws {
         log.debug("creating exec process with \(process)")
 
@@ -217,6 +218,7 @@ extension ManagedContainer {
             bundle: self.bundle,
             owningPid: self.initProcess.pid,
             execCgroupParent: self.execCgroupParent,  // [Nucleic vendored patch] per-exec cgroup
+            execMemoryLimitBytes: memoryLimitBytes,   // [Nucleic vendored patch]
             log: self.log
         )
         self.execs[id] = process
