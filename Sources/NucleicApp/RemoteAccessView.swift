@@ -70,40 +70,77 @@ struct RemoteAccessSection: View {
 
         ConnectionTransportSection()
 
-        PushRelaySection()
-
-        LockScreenApprovalsSection()
+        CovalentEdgeSection()
 
         RunnerSection()
     }
 }
 
-/// Settings ▸ Remote ▸ "Lock-screen approvals". The account-level opt-in (`SyncedSettings`) for
-/// resolving an iPhone Live Activity's inline Allow/Deny over the Nucleic Edge relay instead of
-/// only the local network — the fix for a lock-screen decision never reaching this Mac when the
-/// phone is backgrounded/off-Wi-Fi. Off by default because the path rides Nucleic cloud services.
-/// Synced across the mesh: the host is the source of truth (`AppStore.updateSyncedSettings`
-/// persists, forces the Relay method on, and broadcasts `HostMsg.settings`); every device's
-/// toggle reflects the same value.
-private struct LockScreenApprovalsSection: View {
+/// Settings ▸ Covalence ▸ "Covalent Edge": the two features that ride Nucleic's edge software —
+/// push notifications (the relay that wakes the phone) and lock-screen approvals (resolving an
+/// iPhone Live Activity's inline Allow/Deny through the relay). Both depend on the edge software
+/// to function, so they share one section.
+///
+/// **Push notifications** (`nucleic.relay.enabled`): read when the sync server starts, so the
+/// toggle bounces remote access to take effect immediately. Dev builds expose relay-URL / APNS
+/// overrides.
+///
+/// **Lock Screen approvals** (`SyncedSettings.resolveApprovalsViaCloud`): the account-level opt-in
+/// for resolving a lock-screen decision over the Nucleic Edge relay instead of only the local
+/// network — the fix for a decision never reaching this Mac when the phone is backgrounded/off
+/// Wi-Fi. Off by default because the path rides Nucleic cloud services. Synced across the mesh:
+/// the host is the source of truth (`AppStore.updateSyncedSettings` persists, forces the Relay
+/// method on, and broadcasts `HostMsg.settings`); every device's toggle reflects the same value.
+private struct CovalentEdgeSection: View {
     @Environment(AppStore.self) private var store
+    @AppStorage("nucleic.relay.enabled") private var relayEnabled = false
     @AppStorage(SyncedSettings.resolveApprovalsViaCloudKey) private var resolveViaCloud = false
+    // Dev-build-only overrides (env vars of the same names win, for scripted runs).
+    @AppStorage("NUCLEIC_RELAY_URL") private var relayURL = ""
+    @AppStorage("NUCLEIC_APNS_ENV") private var apnsEnv = "production"
+
+    private var isDevBuild: Bool { BuildInfo.current.channel == .local }
 
     var body: some View {
-        Section("Lock-screen approvals") {
-            Toggle("Resolve over Nucleic Edge", isOn: Binding(
+        Section("Covalent Edge") {
+            Toggle("Push notifications", isOn: $relayEnabled)
+                .onChange(of: relayEnabled) { restartIfRunning() }
+
+            if isDevBuild {
+                TextField("Relay URL (dev)", text: $relayURL,
+                          prompt: Text(PushRelayConfig.defaultBaseURL.absoluteString))
+                    .autocorrectionDisabled()
+                    .onSubmit { restartIfRunning() }
+                Picker("APNS environment (dev)", selection: $apnsEnv) {
+                    Text("Production (TestFlight / App Store)").tag("production")
+                    Text("Sandbox (Xcode installs)").tag("sandbox")
+                }
+                .onChange(of: apnsEnv) { restartIfRunning() }
+            }
+
+            Toggle("Lock Screen approvals", isOn: Binding(
                 get: { resolveViaCloud },
                 set: { on in
                     // The host is the authority: persist, enforce (force the Relay method on so
                     // this Mac stays reachable in the relay room), and broadcast to every device.
                     Task { await store.updateSyncedSettings(SyncedSettings(resolveApprovalsViaCloud: on)) }
                 }))
-            Text("Let your iPhone's Live Activity Approve/Deny reach this Mac through the Nucleic "
-                 + "relay, so a decision lands even when the phone is locked or off your Wi-Fi. "
-                 + "Turning this on keeps the Nucleic Private Relay connection method on. When off, "
+            Text("Let your iPhone's Live Activity Approve/Deny reach this Mac through the Covalence "
+                 + "Relay, so a decision lands even when the phone is locked or off your Wi-Fi. "
+                 + "Turning this on keeps the Covalence connection method on. When off, "
                  + "the lock-screen buttons open Nucleic to approve locally instead.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Settings are read when the sync server starts; make the push toggle take effect
+    /// immediately by bouncing remote access when it's on.
+    private func restartIfRunning() {
+        guard store.syncRunning else { return }
+        Task {
+            await store.stopSyncServer()
+            await store.startSyncServer()
         }
     }
 }
@@ -668,11 +705,11 @@ private struct PairMacSheet: View {
 /// over — a multi-select, not a picker; the sync server listens on every enabled method
 /// at once and clients dial whichever they can reach. Local network is the zero-config
 /// default. Tailnet runs an embedded Tailscale node (TailscaleKit) so devices connect
-/// from anywhere on the user's tailnet — no relay in the path, same Noise E2EE. Nucleic
-/// Private Relay (SYNC_PROTOCOL §3.2) is the zero-config fallback: both sides dial out to
-/// a Cloudflare room that only ever sees ciphertext. When only Local network is on, a
-/// banner strongly recommends adding Tailnet or Relay — devices lose each other
-/// off-network otherwise.
+/// from anywhere on the user's tailnet — no relay in the path, same Noise E2EE. Covalence
+/// (SYNC_PROTOCOL §3.2) is the zero-config internet path: direct peer-to-peer when the
+/// network allows, otherwise the Covalence Relay — a Cloudflare room both sides dial out
+/// to that only ever sees ciphertext. When only Local network is on, a banner strongly
+/// recommends adding Tailnet or Covalence — devices lose each other off-network otherwise.
 private struct ConnectionTransportSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
@@ -697,7 +734,11 @@ private struct ConnectionTransportSection: View {
                 tailnetDetails
             }
 
-            methodToggle(.relay, title: "Nucleic Private Relay", lockedOn: resolveApprovalsViaCloud)
+            methodToggle(
+                .relay, title: "Covalence", lockedOn: resolveApprovalsViaCloud,
+                description: "Connects your devices over the internet — directly when possible, "
+                    + "or through the end-to-end encrypted Covalence Relay when a direct path "
+                    + "isn't available.")
 
             if enabled == [.lan] {
                 lanOnlyWarning
@@ -711,7 +752,9 @@ private struct ConnectionTransportSection: View {
     }
 
     @ViewBuilder
-    private func methodToggle(_ hint: SyncTransportHint, title: String, lockedOn: Bool = false) -> some View {
+    private func methodToggle(
+        _ hint: SyncTransportHint, title: String, lockedOn: Bool = false, description: String? = nil
+    ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             // `lockedOn` pins the toggle checked and disabled (a dependent feature requires it).
             Toggle(isOn: lockedOn ? .constant(true) : methodBinding(hint)) {
@@ -721,8 +764,13 @@ private struct ConnectionTransportSection: View {
                 }
             }
             .disabled(lockedOn || enabled == [hint])  // locked, or the last method can't be unchecked
+            if let description {
+                Text(description)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if lockedOn {
-                Text("Required by lock-screen approvals over the Nucleic Edge (Relay section).")
+                Text("Required by lock-screen approvals over the Nucleic Edge (keeps Covalence on).")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -788,11 +836,11 @@ private struct ConnectionTransportSection: View {
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(.orange)
             Text("Your devices will lose each other the moment they leave this network. "
-                 + "Add Tailnet or Nucleic Private Relay so they can always reconnect.")
+                 + "Add Tailnet or Covalence so they can always reconnect.")
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("Use Nucleic Private Relay") { methodBinding(.relay).wrappedValue = true }
+                Button("Use Covalence") { methodBinding(.relay).wrappedValue = true }
                 Button("Use my Tailnet") { methodBinding(.tailnet).wrappedValue = true }
             }
         }
@@ -820,52 +868,6 @@ private struct ConnectionTransportSection: View {
 
     /// Settings are read when the sync server starts; make a method change take effect
     /// immediately by bouncing remote access when it's running (same as the Relay toggle).
-    private func restartIfRunning() {
-        guard store.syncRunning else { return }
-        Task {
-            await store.stopSyncServer()
-            await store.startSyncServer()
-        }
-    }
-}
-
-/// The Relay section (docs/PUSH_SETUP.md §4): one toggle. Turning it on lets the Mac ask
-/// the relay to wake paired iPhones for approvals when they aren't connected. There is
-/// nothing to configure — the host self-enrolls with the relay for its own scoped
-/// credential (Keychain-held, invisible here), the relay holds the APNS key in its Worker
-/// secrets, and the push is a content-free tickle. The relay URL and APNS-environment
-/// overrides surface only in local development builds; distributed builds use the
-/// production relay and production APNS.
-private struct PushRelaySection: View {
-    @Environment(AppStore.self) private var store
-    @AppStorage("nucleic.relay.enabled") private var relayEnabled = false
-    // Dev-build-only overrides (env vars of the same names win, for scripted runs).
-    @AppStorage("NUCLEIC_RELAY_URL") private var relayURL = ""
-    @AppStorage("NUCLEIC_APNS_ENV") private var apnsEnv = "production"
-
-    private var isDevBuild: Bool { BuildInfo.current.channel == .local }
-
-    var body: some View {
-        Section("Relay") {
-            Toggle("Push notifications", isOn: $relayEnabled)
-                .onChange(of: relayEnabled) { restartIfRunning() }
-
-            if isDevBuild {
-                TextField("Relay URL (dev)", text: $relayURL,
-                          prompt: Text(PushRelayConfig.defaultBaseURL.absoluteString))
-                    .autocorrectionDisabled()
-                    .onSubmit { restartIfRunning() }
-                Picker("APNS environment (dev)", selection: $apnsEnv) {
-                    Text("Production (TestFlight / App Store)").tag("production")
-                    Text("Sandbox (Xcode installs)").tag("sandbox")
-                }
-                .onChange(of: apnsEnv) { restartIfRunning() }
-            }
-        }
-    }
-
-    /// Settings are read when the sync server starts; make the toggle take effect
-    /// immediately by bouncing remote access when it's on.
     private func restartIfRunning() {
         guard store.syncRunning else { return }
         Task {

@@ -44,6 +44,13 @@ container" concern applies only to the container's init/lifecycle agent, not to 
 - **Guest-side** patches live in `third_party/containerization/vminitd/` (the guest agent, PID 1). They
   ride the **vminit initfs OCI image** and are **inert until that image is rebuilt and published** and
   `ContainerEngine.vminitReference` points at it. This is the offload (#8) and the cgroups work (#9).
+  The materialized initfs (`…/Nucleic/containers/initfs/vminit.ext4`) is cached **keyed on the image
+  reference** (a `vminit.ext4.reference` sidecar): repointing `vminitReference` re-pulls on next launch.
+  (Before the sidecar existed the first-ever materialized initfs was trusted forever, so a repoint
+  silently kept booting the old guest — verify a rollout actually landed by checking the sidecar's
+  contents.) The pull authenticates with the app's GitHub token when the image is on ghcr.io, so the
+  package can stay private; if the pull fails and a cached initfs exists, the cache is used and the
+  pull retries next launch.
 
 ## 3. The per-exec cgroup layout (#9)
 

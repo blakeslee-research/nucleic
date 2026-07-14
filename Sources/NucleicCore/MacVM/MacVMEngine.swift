@@ -185,6 +185,12 @@ public actor MacVMEngine {
     /// True while a base-image build is in flight, so a second ``buildBaseImage`` call can't remove the
     /// shared `base.building` temp bundle out from under the running installer. Actor-guarded.
     var baseBuilding = false
+    /// Which guest OS the in-flight base build is for (`nil` when no build is running). The settings
+    /// panel reads this (via ``currentBaseBuildGuest()``) to route the shared ``baseProgress`` to the
+    /// right section and to keep showing the "Starting…" state after the user navigates out of and back
+    /// into Settings — which resets the view-local build flags but not this actor state. Set alongside
+    /// ``baseBuilding`` at each build's start and cleared in its `defer`.
+    var baseBuildGuest: GuestOS?
     /// True while the base is booted writable for a **Recovery** session (`csrutil disable`), set via
     /// ``beginBaseRecovery()``/``endBaseRecovery()``. Both flags block cutting a fresh session clone
     /// from the base, since cloning reads the base disk that would then be mid-write.
@@ -282,6 +288,11 @@ public actor MacVMEngine {
     /// golden base exists. A trivial property read (no I/O).
     public func currentBaseProgress() -> MacVMBaseProgress? { baseProgress }
 
+    /// The guest OS of the base build currently in flight, or `nil` when none is. Lets the settings
+    /// panel re-derive which section a shared ``baseProgress`` belongs to after its view-local state was
+    /// torn down (navigating out of and back into Settings).
+    public func currentBaseBuildGuest() -> GuestOS? { baseBuildGuest }
+
     // MARK: - Lifecycle
 
     /// Ensure the named macOS VM is running and return its name plus the guest's SSH-reachable IP.
@@ -295,11 +306,14 @@ public actor MacVMEngine {
     @discardableResult
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         lastSpec[spec.name] = spec
-        if let existing = live[spec.name], let ip = existing.ipAddress {
+        // Reuse keys on `ready` — NOT on `ipAddress`. The control plane is vsock-only, so a fully
+        // usable guest routinely has no NAT lease for its whole life; gating reuse on the IP would
+        // send every follow-up call for a live VM into `performBoot`, double-booting its own disk.
+        if let existing = live[spec.name], existing.ready {
             // Transparently thaw a VM the agent suspended (`*_vm_control suspend`) before handing it
             // back, so exec/computer-use never has to know it was frozen.
             if existing.paused { _ = await resume(name: spec.name) }
-            return (spec.name, ip)
+            return (spec.name, existing.ipAddress ?? "")
         }
         // Join an in-flight boot for the same name rather than starting a second one.
         if let inFlight = boots[spec.name] {
@@ -327,9 +341,10 @@ public actor MacVMEngine {
         while live.count + boots.count >= limit {
             // Another call may have booted or joined this exact VM while we were parked — re-honor the
             // dedup/reuse fast paths before consuming a slot for a duplicate of a VM that now exists.
-            if let existing = live[spec.name], let ip = existing.ipAddress {
+            // Same rule as the fast path above: reuse keys on `ready`, never on the NAT IP.
+            if let existing = live[spec.name], existing.ready {
                 if existing.paused { _ = await resume(name: spec.name) }
-                return (spec.name, ip)
+                return (spec.name, existing.ipAddress ?? "")
             }
             if let inFlight = boots[spec.name] { return try await inFlight.value }
             // Reclaim the stalest done chat's VM if the policy offers one. Prefer **suspend-to-disk**:

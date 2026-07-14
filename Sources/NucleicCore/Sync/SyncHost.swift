@@ -15,7 +15,7 @@ public actor SyncHost {
     /// is readable by the machine owner), so pushes are always sent by the relay, which
     /// keeps the key in Worker secrets.
     private let pushRelay: PushRelayClient?
-    /// Mints a device's relay membership (mesh P2); nil while the Nucleic Private Relay
+    /// Mints a device's relay membership (mesh P2); nil while the Covalence
     /// method is off. Called after every registration so already-paired devices adopt the
     /// relay and the ~90-day token refreshes on each connect — over any transport.
     private let relayMembership: (@Sendable (_ deviceID: String) async -> WireRelayMembership?)?
@@ -108,6 +108,9 @@ public actor SyncHost {
     private var pairingSecret: Data?
     private var acceptTask: Task<Void, Never>?
     private var broadcastTask: Task<Void, Never>?
+    /// In-flight direct-path upgrades (Covalence direct, SYNC §3.3), keyed by connection
+    /// handler — one attempt per connection, torn down with it on unregister.
+    private var directUpgraders: [UUID: DirectHostUpgrader] = [:]
 
     public init(
         identity: DeviceIdentity,
@@ -159,11 +162,55 @@ public actor SyncHost {
     }
 
     private func accept(_ connection: any FrameChannel) {
+        // Relay connections get the multipath wrapper (Covalence direct, SYNC §3.3) — a pure
+        // passthrough until both ends advertise the capability and the handler arms it, so a
+        // never-upgrading session behaves byte-for-byte as before. `transport` still reads
+        // `.relay` through the mux, so nothing downstream (LAN-drop nudge, dedup) changes.
+        var channel: any FrameChannel = connection
+        if connection.transport == .relay, DirectPathSetting.enabled() {
+            channel = MultipathFrameChannel(primary: connection)
+        }
         let handler = ConnectionHandler(
-            connection: connection, bridge: bridge,
+            connection: channel, bridge: bridge,
             identity: identity, store: store, host: self,
             livenessDeadline: connectionLivenessDeadline)
         Task { await handler.run() }
+    }
+
+    // MARK: - Direct-path upgrade (Covalence direct, SYNC §3.3)
+
+    /// A client on this relay connection offered its punch candidates. Start (at most one)
+    /// upgrade attempt for the connection; every reply routes back through the handler's
+    /// sealed sender so the signaling never leaves the Noise session.
+    func handleDirectOffer(_ offer: DirectPunchOffer, from handler: ConnectionHandler) async {
+        guard DirectPathSetting.enabled(),
+              let mux = handler.muxChannel, mux.canAttachDirect,
+              directUpgraders[handler.id] == nil
+        else {
+            await handler.deliverDirectDecline("direct upgrade unavailable")
+            return
+        }
+        let upgrader = DirectHostUpgrader(
+            mux: mux,
+            sendAnswer: { [weak handler] in await handler?.deliverDirectAnswer($0) },
+            sendGo: { [weak handler] in await handler?.deliverDirectGo() },
+            sendDecline: { [weak handler] in await handler?.deliverDirectDecline($0) })
+        directUpgraders[handler.id] = upgrader
+        // Detached: `start` punches (and `select` below verifies) for seconds; awaiting them
+        // here would stall this connection's message loop. `sendGo` still travels to the
+        // client immediately from inside `select`, so the client's verify runs concurrently
+        // with ours.
+        Task { await upgrader.start(remoteOffer: offer) }
+    }
+
+    /// The client proved a round trip to one of our candidates — bring up RUDP over the
+    /// punched socket toward it and tell the client we're ready.
+    func handleDirectSelect(_ selected: DirectSelect, from handler: ConnectionHandler) async {
+        guard let upgrader = directUpgraders[handler.id] else {
+            await handler.deliverDirectDecline("no direct attempt in flight")
+            return
+        }
+        Task { await upgrader.select(selected) }
     }
 
     // MARK: - Handler registry (called by ConnectionHandler)
@@ -220,6 +267,9 @@ public actor SyncHost {
 
     func unregister(_ handler: ConnectionHandler, deviceID: String) {
         handlers.remove(handler)
+        if let upgrader = directUpgraders.removeValue(forKey: handler.id) {
+            Task { await upgrader.cancel() }
+        }
         // Whether this device still has a *current* live handler: a reconnect may have already
         // superseded this one (mesh P4 dedup keeps the newest in the map), in which case the drop
         // isn't a real disconnect and must not trigger a reconnect nudge.

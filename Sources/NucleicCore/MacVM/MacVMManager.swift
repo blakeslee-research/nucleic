@@ -442,6 +442,13 @@ public actor MacVMManager {
         await engine.currentBaseProgress()
     }
 
+    /// Which guest OS the in-flight base build is for (`nil` when none is), so the settings panel can
+    /// route the shared ``baseProgress()`` to the right section even after its view-local state was
+    /// reset by navigating out of and back into Settings.
+    public func baseBuildGuest() async -> GuestOS? {
+        await engine.currentBaseBuildGuest()
+    }
+
     /// The installed guest macOS version of the current base bundle, for the settings panel.
     public func baseImageOSVersion() async -> String? {
         await engine.baseImageOSVersion()

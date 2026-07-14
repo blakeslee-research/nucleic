@@ -44,6 +44,18 @@ extension MacVMEngine {
         }
     }
 
+    /// Whether a base's recorded status marks its last provisioning pass as having landed everything
+    /// clones depend on. For macOS that is the toolchain pass **and** the in-guest agent (the vsock
+    /// control plane rides it — without the agent no clone is ever reachable); a Linux base bakes its
+    /// agent into the rootfs during the provision build, so `provisioned` alone is the signal. Pure,
+    /// unit-tested; drives the launch staleness check's retry-on-failed-pass behavior.
+    static func baseIsUsable(_ status: MacVMBaseStatus, os: GuestOS) -> Bool {
+        switch os {
+        case .macOS: return status.provisioned && status.agentInstalled
+        case .linux: return status.provisioned
+        }
+    }
+
     /// The outcome of a staleness check, for logging/telemetry.
     public enum BaseRecipeCheck: Sendable, Equatable {
         case noBase              // nothing built to check
@@ -76,15 +88,35 @@ extension MacVMEngine {
         var status = readBaseStatus(bundle)
         status.os = os
 
-        // Grandfather a pre-tracking base: record the current recipe, don't reprovision.
+        // A recipe stamp — matching or absent — proves nothing for an unusable base: a failed pass
+        // must be retried regardless, or every clone boots unreachable and sits at "Booting…" until
+        // the vsock deadline.
+        let usable = Self.baseIsUsable(status, os: os)
+
+        // Grandfather a pre-tracking base: record the current recipe, don't reprovision. Only for a
+        // usable base — grandfathering a half-provisioned one (e.g. a fresh install whose provisioning
+        // pass failed before ever stamping a recipe) would permanently wedge it as "up to date".
         guard let recorded = status.provisioningRecipe else {
+            guard usable else {
+                return await reprovision(os: os, bundle: bundle, status: status)
+            }
             status.provisioningRecipe = current
             writeBaseStatus(bundle, status)
             return .grandfathered
         }
-        if recorded == current { return .upToDate }
+        if recorded == current, usable { return .upToDate }
 
-        // Stale. Don't stomp an in-flight build/Recovery; the next launch will catch it.
+        return await reprovision(os: os, bundle: bundle, status: status)
+    }
+
+    /// Run the actual re-provision for a base found stale (recipe behind) or unusable (last pass never
+    /// landed the control plane). Split from ``reprovisionStaleBaseIfNeeded(for:)`` so both triggers
+    /// share the busy guard and the per-OS build path.
+    private func reprovision(
+        os: GuestOS, bundle: MacVMBundle, status: MacVMBaseStatus
+    ) async -> BaseRecipeCheck {
+        var status = status
+        // Don't stomp an in-flight build/Recovery; the next launch will catch it.
         guard !baseIsBusy else { return .busy }
 
         #if arch(arm64)
@@ -93,11 +125,10 @@ extension MacVMEngine {
             case .macOS:
                 // The reentrant `buildBaseImage` path skips the multi-GB reinstall on a complete base
                 // and re-runs only the provisioning pass, which re-stages the *current* bundled script
-                // + agent and re-stamps the recipe (see `provisionAndFinalize`). It needs the account
-                // already provisioned; a base that never got that far can't be reprovisioned unattended.
-                guard status.accountProvisioned else {
-                    return .reprovisionFailed("the base has no provisioned agent account yet")
-                }
+                // + agent and re-stamps the recipe (see `provisionAndFinalize`). A base with no
+                // provisioned agent account falls through to `buildBaseImage`'s clean-reinstall path
+                // (the macOS-27 declarative first-boot slot was consumed; reinstall is the only
+                // unattended fix, and the cached IPSW makes it a reinstall, not a re-download).
                 try await buildBaseImage()
             case .linux:
                 // A Linux base bakes the agent + toolchain into the rootfs at build time, so a genuine

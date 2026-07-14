@@ -6,7 +6,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-// The Nucleic Private Relay data path (SYNC_PROTOCOL §3.2, mesh P2): a WebSocket per device
+// The Covalence Relay data path (SYNC_PROTOCOL §3.2, mesh P2): a WebSocket per device
 // into the host's relay room (`cloud/nucleic-edge`), carrying the same length-prefixed Noise
 // frames as every other transport. The relay only ever sees ciphertext — admission is a
 // two-tier token (long-lived membership → 2-minute connection token, `relayToken.ts`), never

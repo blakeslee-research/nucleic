@@ -127,6 +127,7 @@ private struct ActivityFeedRow: View {
         case .finished: "Finished"
         case .needsInput: "Waiting for you"
         case .needsApproval: event.detail.map { "Needs approval: \($0)" } ?? "Needs approval"
+        case .responded: event.detail ?? "Answered"
         case .shipped: event.detail.map { "Shipped · \($0)" } ?? "Shipped"
         case .transferredOut: "Moved to \(event.counterpartHostName ?? "another Mac")"
         case .transferredIn: "Arrived from \(event.counterpartHostName ?? "another Mac")"
@@ -141,6 +142,7 @@ private struct ActivityFeedRow: View {
         case .finished: "checkmark.circle"
         case .needsInput: "bubble.left.and.exclamationmark.bubble.right"
         case .needsApproval: "hand.raised"
+        case .responded: "hand.thumbsup"
         case .shipped: "arrow.triangle.merge"
         case .transferredOut: "arrow.up.right.square"
         case .transferredIn: "arrow.down.left.square"
@@ -152,7 +154,7 @@ private struct ActivityFeedRow: View {
 
     static func tint(for kind: FeedEvent.Kind) -> Color {
         switch kind {
-        case .finished, .shipped: .green
+        case .finished, .shipped, .responded: .green
         case .needsInput, .needsApproval: .orange
         case .error: .red
         default: .secondary

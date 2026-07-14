@@ -19,7 +19,7 @@ public struct SyncedSettings: Sendable, Codable, Equatable {
     /// the local network. **Off by default**: the path uses Nucleic cloud services, which some
     /// users prefer to avoid, so it is strictly opt-in.
     ///
-    /// When on, the host forces the **Nucleic Private Relay** transport on and keeps it locked
+    /// When on, the host forces the **Covalence** transport on and keeps it locked
     /// (the relayed action can't reach a Mac that isn't in the relay room), and the phone routes
     /// Live-Activity-originated approvals relay-first — the local network is unreliable for a
     /// backgrounded/locked App Intent. When off, the inline buttons deep-link into the app to

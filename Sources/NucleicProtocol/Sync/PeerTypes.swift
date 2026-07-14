@@ -136,12 +136,18 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// `HostMsg.casts`/`castCatchUp` to clients that set this (the `.unknown` fallback already
     /// protects old clients; this bit saves the metered relay bytes). Omitted ⇒ `false`.
     public let canCast: Bool
+    /// Whether this device runs the direct-path upgrade of a relay session (Covalence direct,
+    /// SYNC_PROTOCOL §3.3) — it may send `ClientMsg.directOffer`/`directSelect` and it acts on
+    /// `HostMsg.directAnswer`/`directGo`. A host only answers offers from devices that set this
+    /// (and only sends `directAnswer` to them). Omitted ⇒ `false`.
+    public let canDirectConnect: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
         canSyncRoster: Bool = false, canProvideIntelligence: Bool = false,
         intelligenceProfile: IntelligenceWorkerProfile? = nil,
-        canCast: Bool = false
+        canCast: Bool = false,
+        canDirectConnect: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -150,12 +156,14 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canProvideIntelligence = canProvideIntelligence
         self.intelligenceProfile = intelligenceProfile
         self.canCast = canCast
+        self.canDirectConnect = canDirectConnect
     }
 
     private enum CodingKeys: String, CodingKey {
         case mesh, canHost, canRunAgents, canSyncRoster, canProvideIntelligence
         case intelligenceProfile
         case canCast
+        case canDirectConnect
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -168,6 +176,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.intelligenceProfile =
             try c.decodeIfPresent(IntelligenceWorkerProfile.self, forKey: .intelligenceProfile)
         self.canCast = try c.decodeIfPresent(Bool.self, forKey: .canCast) ?? false
+        self.canDirectConnect = try c.decodeIfPresent(Bool.self, forKey: .canDirectConnect) ?? false
     }
 }
 

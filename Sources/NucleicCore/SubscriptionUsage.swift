@@ -35,11 +35,12 @@ public struct UsageWindow: Sendable, Equatable {
 /// `claude` CLI's `/usage` screen shows: how much of your rolling 5-hour and weekly
 /// windows you've consumed. This is plan usage, *not* API billing.
 ///
-/// Sourced from the undocumented `GET /api/oauth/usage` endpoint, authenticated with
-/// the OAuth token Claude Code stores in the login keychain. Both the endpoint and the
-/// keychain layout are internal to Claude Code and may change without notice, so every
-/// caller must tolerate `SubscriptionUsageFetcher.fetch()` throwing and fall back to
-/// the coarser `rate_limit_event` status (see `AppStore.latestRateLimit`).
+/// Sourced from the undocumented `GET /api/oauth/usage` endpoint, authenticated with the
+/// subscription OAuth token from Nucleic's mediated credential store (`ClaudeLoginKeychain`) —
+/// refreshed on demand by `ClaudeCredentialBroker.freshAccessToken()`. The endpoint is internal to
+/// Claude Code and may change without notice, so every caller must tolerate
+/// `SubscriptionUsageFetcher.fetch()` throwing and fall back to the coarser `rate_limit_event`
+/// status (see `AppStore.latestRateLimit`).
 public struct SubscriptionUsage: Sendable, Equatable {
     /// The rolling 5-hour ("session") limit.
     public let fiveHour: UsageWindow?
@@ -82,8 +83,17 @@ public enum SubscriptionUsageFetcher {
     /// The OAuth beta the CLI sends on this endpoint (mirrors claude 2.1.x).
     private static let oauthBeta = "oauth-2025-04-20"
 
+    /// Fetch using whatever token is currently in the mediated store. Prefer ``fetch(token:)`` with
+    /// a broker-refreshed token so an expired access token self-heals instead of silently failing.
     public static func fetch() async throws -> SubscriptionUsage {
         guard let token = oauthToken() else { throw SubscriptionUsageError.noToken }
+        return try await fetch(token: token)
+    }
+
+    /// Fetch with an explicit access token — the one ``ClaudeCredentialBroker/freshAccessToken()``
+    /// returns after refreshing through Nucleic's own OAuth. Keeps usage polling self-sufficient:
+    /// it no longer needs a session turn (or the external CLI) to rotate the keychain token first.
+    public static func fetch(token: String) async throws -> SubscriptionUsage {
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = 10
         request.httpMethod = "GET"

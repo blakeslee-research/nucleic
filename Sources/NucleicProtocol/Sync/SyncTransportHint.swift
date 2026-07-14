@@ -12,10 +12,15 @@ public enum SyncTransportHint: String, Sendable, Codable, CaseIterable {
     /// The user's tailnet: both devices run an embedded tsnet node (NucleicTailnet) and the
     /// phone dials the Mac's tailnet IP. Works from anywhere the tailnet reaches.
     case tailnet
-    /// The Nucleic Private Relay (SYNC_PROTOCOL §3.2): a Cloudflare Worker room the host and
+    /// The Covalence Relay (SYNC_PROTOCOL §3.2): a Cloudflare Worker room the host and
     /// its devices all dial out to (`RelayFrameChannel` / the host's room listener). The
     /// zero-config fallback when no direct path exists; E2EE-opaque to the relay.
     case relay
+    /// A hole-punched peer-to-peer path (Covalence direct, SYNC_PROTOCOL §3.3): a relay
+    /// session that upgraded to a direct QUIC connection between the peers. A *runtime*
+    /// state only — never written to `nucleic.sync.transports`, never a pairing-QR hint;
+    /// the enabled-method that produces it is `.relay` (the Covalence toggle).
+    case direct
 
     /// Short user-facing name ("Connected · LAN", the Settings picker, …).
     public var label: String {
@@ -23,6 +28,7 @@ public enum SyncTransportHint: String, Sendable, Codable, CaseIterable {
         case .lan: "LAN"
         case .tailnet: "Tailnet"
         case .relay: "Relay"
+        case .direct: "Direct"
         }
     }
 }

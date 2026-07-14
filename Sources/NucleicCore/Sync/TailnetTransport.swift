@@ -48,7 +48,8 @@ public enum SyncTransportSetting {
         }
         switch resolve(environment: environment, defaults: defaults) {
         case .tailnet: return [.lan, .tailnet]
-        case .lan, .relay: return [.lan]
+        // `.direct` is a runtime upgrade state, never a stored method — unreachable here.
+        case .lan, .relay, .direct: return [.lan]
         }
     }
 

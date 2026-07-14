@@ -591,6 +591,7 @@ private struct MeshEventRow: View {
         case .peer: .green
         case .presence: .teal
         case .cast: .gray
+        case .approval: .orange
         case .dispatch: .blue
         case .rebalance: .purple
         case .transfer: .indigo

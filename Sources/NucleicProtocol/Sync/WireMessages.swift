@@ -221,6 +221,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// an older host throws on the unknown tag (same gating contract as `canAcknowledgeDispatch`).
     /// Omitted ⇒ `false`.
     public let canSyncSettings: Bool
+    /// Whether this host upgrades relay sessions to a hole-punched direct path (Covalence
+    /// direct, SYNC_PROTOCOL §3.3) — it accepts `ClientMsg.directOffer`/`directSelect` and
+    /// answers `HostMsg.directAnswer`/`directGo`/`directDecline`. A client must not send either
+    /// verb unless this is set; an older host throws on the unknown tag (same gating contract as
+    /// `canSyncSettings`). Omitted ⇒ `false`.
+    public let canDirectConnect: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -233,7 +239,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canCreateProjects: Bool = false, canCast: Bool = false,
         canStreamComposer: Bool = false,
         canAcknowledgeDispatch: Bool = false,
-        canSyncSettings: Bool = false
+        canSyncSettings: Bool = false,
+        canDirectConnect: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -254,6 +261,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canStreamComposer = canStreamComposer
         self.canAcknowledgeDispatch = canAcknowledgeDispatch
         self.canSyncSettings = canSyncSettings
+        self.canDirectConnect = canDirectConnect
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -264,6 +272,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canDelegateIntelligence, canReceiveSealedCredentials
         case canCreateProjects
         case canCast, canStreamComposer, canAcknowledgeDispatch, canSyncSettings
+        case canDirectConnect
     }
 
     public init(from decoder: Decoder) throws {
@@ -301,6 +310,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canAcknowledgeDispatch) ?? false
         self.canSyncSettings =
             try c.decodeIfPresent(Bool.self, forKey: .canSyncSettings) ?? false
+        self.canDirectConnect =
+            try c.decodeIfPresent(Bool.self, forKey: .canDirectConnect) ?? false
     }
 }
 

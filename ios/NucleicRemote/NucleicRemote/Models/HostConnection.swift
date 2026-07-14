@@ -154,6 +154,15 @@ final class HostConnection {
     private var reconnectAttempts = 0
     private var seenSeq: Set<UInt64> = []
 
+    // Covalence direct (SYNC §3.3): when the current attempt is over the relay, its channel is
+    // wrapped in a `MultipathFrameChannel` so a background hole punch can migrate the session
+    // off the relay. `directBox` routes the host's `directAnswer`/`directGo`/`directDecline`
+    // replies to the driver; `directTask` is the background upgrade attempt.
+    private var directMux: MultipathFrameChannel?
+    private var directBox: DirectReplyBox?
+    private var directTask: Task<Void, Never>?
+    private var directEnabled: Bool { DirectPathSetting.enabled() }
+
     /// The relay's short-lived connection token, cached for reuse across reconnects. The token is a
     /// stateless HMAC bearer that isn't enforced single-use (`handleRelay` re-verifies it every
     /// upgrade with no per-token state), so within its TTL a reconnect reuses it and skips the
@@ -167,7 +176,7 @@ final class HostConnection {
     private enum TransportAttempt {
         case lan(NWEndpoint)
         case tailnet(host: String, port: UInt16)
-        /// Nucleic Private Relay (mesh P2) — always the last candidate: works from anywhere,
+        /// Covalence Relay (mesh P2) — always the last candidate: works from anywhere,
         /// but a direct path beats a brokered one when both exist.
         case relay(base: URL, membershipToken: String)
     }
@@ -381,16 +390,27 @@ final class HostConnection {
             connectTask = Task { [weak self] in
                 guard let self else { return }
                 do {
-                    let channel = try await self.dialRelay(
+                    let relayChannel = try await self.dialRelay(
                         base: base, membershipToken: membershipToken)
-                    guard !Task.isCancelled else { channel.close(); return }
+                    guard !Task.isCancelled else { relayChannel.close(); return }
+                    // Wrap the relay leg in the multipath mux (passthrough until armed at
+                    // `.ready`) so the session can migrate to a hole-punched direct path.
+                    let channel: any FrameChannel
+                    if self.directEnabled {
+                        let mux = MultipathFrameChannel(primary: relayChannel)
+                        self.directMux = mux
+                        channel = mux
+                    } else {
+                        self.directMux = nil
+                        channel = relayChannel
+                    }
                     // A room with no live host swallows frames silently until presence says
                     // otherwise — bound the handshake like the LAN path does.
                     self.lanConnectTimeout?.cancel()
-                    self.lanConnectTimeout = Task { [weak self, weak channel] in
+                    self.lanConnectTimeout = Task { [weak self, weak relayChannel] in
                         try? await Task.sleep(for: .seconds(10))
                         guard !Task.isCancelled, let self, !self.connectivity.isLive else { return }
-                        channel?.close()
+                        relayChannel?.close()
                     }
                     self.startClient(
                         channel: channel, hostStaticKey: plan.hostStaticKey,
@@ -466,7 +486,9 @@ final class HostConnection {
                 canProvideIntelligence: PhoneIntelligenceExecutor.isSupported,
                 intelligenceProfile: PhoneIntelligenceExecutor.profile,
                 // Mesh casting: receive the activity feed / messages / runner presence.
-                canCast: true))
+                canCast: true,
+                // Covalence direct (SYNC §3.3): this phone runs the relay→direct upgrade.
+                canDirectConnect: directEnabled))
         self.client = client
         consume(client, pairingPayload: pairingPayload)
     }
@@ -569,6 +591,7 @@ final class HostConnection {
                     relayURL: payload.relayURL))
             }
             callbacks.didUpdate()
+            await startDirectUpgradeIfPossible(welcome: welcome)
             send(.listSessions)
             send(.listDashboard)
             // Mesh casting: subscribe with the merged ledger's cursors (every origin we hold) —
@@ -759,6 +782,12 @@ final class HostConnection {
         case .settings(let settings):
             // The account-level synced settings changed on the host — adopt the new truth.
             callbacks.settingsChanged(settings)
+        case .directAnswer(let offer):
+            directBox?.deliver(.answer(offer))
+        case .directGo:
+            directBox?.deliver(.go)
+        case .directDecline(let reason):
+            directBox?.deliver(.decline(reason))
         case .credentialNeeded, .credentialUpdate,
              // The owner's runner-pool credential (item 4) — inert until the phone grows a
              // pool-management surface; Macs are the managers today.
@@ -803,6 +832,46 @@ final class HostConnection {
             callbacks.didUpdate()
             scheduleRetry(host: pinnedHost)
         }
+    }
+
+    // MARK: - Covalence direct upgrade (SYNC §3.3)
+
+    /// Once a relay session is live, arm its mux and start the background hole-punch upgrade.
+    /// The relay stays the session's spine; a successful punch just moves the frames off it.
+    /// `onPathChanged` flips the "Connected · Direct" chip (and back on failback). No-op unless
+    /// this is a relay session, both ends advertise the capability, and the kill switch is off.
+    private func startDirectUpgradeIfPossible(welcome: Welcome) async {
+        guard directEnabled, activeTransport == .relay, directTask == nil,
+              let mux = directMux, welcome.capabilities.canDirectConnect,
+              let hash = await client?.handshakeHash()
+        else { return }
+        mux.arm(bindingKey: MultipathFrameChannel.bindingKey(handshakeHash: hash))
+        mux.onPathChanged = { [weak self] hint in
+            Task { @MainActor in self?.directPathChanged(hint) }
+        }
+        let box = DirectReplyBox()
+        directBox = box
+        let client = self.client
+        directTask = Task { [box, mux, client] in
+            _ = await DirectUpgradeDriver.run(mux: mux, replies: box) { msg in
+                await client?.send(msg)
+            }
+        }
+    }
+
+    /// The live data path migrated (direct upgrade / failback). Reflect it in the status chip
+    /// without disturbing the relay-backed session underneath.
+    private func directPathChanged(_ hint: SyncTransportHint) {
+        guard connectivity.isLive else { return }
+        activeTransport = hint
+        connectivity = .connected(hint)
+        callbacks.didUpdate()
+    }
+
+    private func teardownDirect() {
+        directTask?.cancel(); directTask = nil
+        directBox?.finish(); directBox = nil
+        directMux = nil
     }
 
     // MARK: - Send / retry / teardown
@@ -1005,6 +1074,7 @@ final class HostConnection {
     private func teardownClient() {
         lanConnectTimeout?.cancel(); lanConnectTimeout = nil
         eventTask?.cancel(); eventTask = nil
+        teardownDirect()
         if let client { Task { await client.disconnect() } }
         client = nil
         // A dropped connection loses the in-flight prefetch's remaining chunks — settle it empty

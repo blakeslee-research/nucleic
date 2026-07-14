@@ -998,7 +998,7 @@ public final class AppStore: ConflictArbiter {
     private var meshPathMonitor: MeshPathMonitor?
     #endif
     /// The host's relay account (mesh P2): PoP enrollment + membership minting. Built when
-    /// the sync server starts with the Nucleic Private Relay method enabled; nil otherwise —
+    /// the sync server starts with the Covalence method enabled; nil otherwise —
     /// the membership provider passed to `SyncHost` reads it, so it mints only while the
     /// method is on.
     private var relayAccess: RelayAccess?
@@ -2171,6 +2171,13 @@ public final class AppStore: ConflictArbiter {
         await macVMManager?.baseProgress()
     }
 
+    /// Which guest OS the in-flight base build is for (`nil` when none is / no manager is wired). Lets
+    /// the settings panel re-derive whether a macOS or Linux base is building after the user navigates
+    /// out of and back into Settings — which resets the panel's view-local flags but not this state.
+    public func macVMBaseBuildGuest() async -> GuestOS? {
+        await macVMManager?.baseBuildGuest() ?? nil
+    }
+
     /// The installed guest macOS version of the base image (e.g. "27.0"), for the panel. `nil` when no
     /// base exists or it lacks version metadata.
     public func macVMBaseOSVersion() async -> String? {
@@ -3106,6 +3113,12 @@ public final class AppStore: ConflictArbiter {
     /// exited / resumed). Read by the transcript's alert row to hide its Kill/Keep-waiting buttons
     /// once the alert is closed out. Rebuilt from events on session load, so it survives resume.
     public private(set) var resolvedStalls: Set<String> = []
+
+    /// The title + question-ness of each surfaced approval, kept from `approvalRequested` until
+    /// `approvalResolved` so the response bookend (mesh cast + diagnostics row) can name what was
+    /// answered without re-fetching the (already-dropped) request. Structural metadata only —
+    /// the title is the same one-liner already broadcast when the approval surfaced.
+    private var approvalMetaByID: [ApprovalID: (title: String, isQuestion: Bool)] = [:]
 
     /// The user acted on a "host command looks hung" alert in the transcript: `kill` tears down that
     /// command's whole process tree (the running `host_exec` then returns a terminated result),
@@ -6736,8 +6749,9 @@ public final class AppStore: ConflictArbiter {
     /// `minInterval` (coalesces the per-turn refreshes that parallel sessions fire) or if
     /// we're in a post-429 backoff. On a 429 it backs off for 5 minutes; any other
     /// failure (logged out, offline, token expired, endpoint change) just leaves the last
-    /// good value in place — the next `claude` run refreshes the keychain token and the
-    /// next poll recovers.
+    /// good value in place. Nucleic refreshes the subscription token itself through the credential
+    /// broker before each fetch, so usage self-heals across token expiry without waiting on a
+    /// session turn or the external CLI.
     public func refreshSubscriptionUsage(minInterval: TimeInterval = 90) async {
         let now = Date()
         if let backoff = usageBackoffUntil, now < backoff { return }
@@ -6745,7 +6759,13 @@ public final class AppStore: ConflictArbiter {
         lastUsageFetchAt = now
         do {
             let before = subscriptionUsage
-            subscriptionUsage = try await SubscriptionUsageFetcher.fetch()
+            // Route through the broker so an access token near/past expiry is refreshed via
+            // Nucleic's own OAuth first; fall back to the raw mediated token if no broker is wired.
+            if let token = await claudeCredentialBroker?.freshAccessToken() {
+                subscriptionUsage = try await SubscriptionUsageFetcher.fetch(token: token)
+            } else {
+                subscriptionUsage = try await SubscriptionUsageFetcher.fetch()
+            }
             usageBackoffUntil = nil
             // Paired phones mirror these gauges off the dashboard; re-push on change only,
             // so the steady-state poll doesn't re-send an identical snapshot every 2 min.
@@ -6856,6 +6876,17 @@ public final class AppStore: ConflictArbiter {
         if case .approvalRequested(let req) = event.kind {
             recordFeedEvent(
                 .needsApproval, session: snapshot.session, detail: req.title, approvalID: req.id)
+            // Remember what was asked so the matching `approvalResolved` can name it.
+            approvalMetaByID[req.id] = (
+                title: req.title, isQuestion: req.toolName == AskUserQuestion.toolName)
+        }
+        // The closing bookend to `needsApproval`: a user answered an approval — approved/denied it
+        // or answered its question. Cast it onto the mesh (fleet feed, mesh-wide) and log a
+        // structural diagnostics row so both halves of the exchange show in the Covalence Mesh
+        // Viewer. Sentinel resolvers (session teardown's "system" deny, an always-rule) aren't user
+        // responses — skip them so the feed only reflects deliberate human answers.
+        if case .approvalResolved(let res) = event.kind {
+            recordApprovalResponse(res, session: snapshot.session)
         }
         if case .runFinished(let finished) = event.kind, finished.outcome == .errored {
             recordFeedEvent(
@@ -7928,7 +7959,7 @@ public final class AppStore: ConflictArbiter {
         while true {
             var enabled = SyncTransportSetting.resolveEnabled()
             // Cloud lock-screen approvals (SyncedSettings.resolveApprovalsViaCloud) require this
-            // Mac to be reachable in the relay room, so force the Nucleic Private Relay data-path
+            // Mac to be reachable in the relay room, so force the Covalence data-path
             // on whenever the account opted in — the macOS Settings checkbox locks to match, and
             // the phone routes Live-Activity approvals relay-first.
             if UserDefaults.standard.bool(forKey: SyncedSettings.resolveApprovalsViaCloudKey) {
@@ -8069,7 +8100,7 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Enroll with the Nucleic Private Relay (X25519 proof-of-possession, mesh P2) and open
+    /// Enroll with the Covalence Relay (X25519 proof-of-possession, mesh P2) and open
     /// this Mac's room socket. The first connect is awaited so the healthy case commits
     /// green immediately — but a miss (relay unreachable, launch-time network churn: the
     /// dial deliberately races LAN/tailnet bring-up) comes back as the status-row string
@@ -9022,7 +9053,7 @@ public final class AppStore: ConflictArbiter {
         broadcast(.settings(settings))
     }
 
-    /// Force the Nucleic Private Relay data-path (`SyncTransportHint.relay`) into the enabled
+    /// Force the Covalence data-path (`SyncTransportHint.relay`) into the enabled
     /// method set so this Mac joins its relay room, then bounce remote access if it's running so
     /// the relay leg comes up immediately (the listener set is read at start). A no-op when the
     /// relay is already enabled.
@@ -9190,7 +9221,11 @@ extension AppStore: SyncHostBridge {
             // Account-level settings sync: this host stamps `SyncedSettings` into `Welcome`,
             // applies `updateSettings`, and broadcasts `HostMsg.settings`. Every AppStore-backed
             // host (cockpit or runner) speaks it.
-            canSyncSettings: true)
+            canSyncSettings: true,
+            // Covalence direct (SYNC §3.3): relay sessions may upgrade to a hole-punched QUIC
+            // path. Platform-gated (Linux nucleicd has no Network.framework QUIC) and subject
+            // to the NUCLEIC_DIRECT kill switch; the policy is re-checked per offer too.
+            canDirectConnect: DirectPathSetting.platformSupported && DirectPathSetting.enabled())
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -11417,6 +11452,31 @@ extension AppStore: SyncHostBridge {
             await publishCast(
                 channel: MeshCastChannel.activity, typeID: FeedEvent.typeID, payload: payload)
         }
+    }
+
+    /// A user answered an approval (`approvalResolved`): cast the outcome onto the mesh — the
+    /// `responded` bookend to the `needsApproval` feed item — and log a structural diagnostics row
+    /// so the exchange shows in the Covalence Mesh Viewer. Consumes the remembered request meta so
+    /// the row can name what was answered without the (already-dropped) request. Sentinel resolvers
+    /// (session teardown's "system" deny, an always-rule auto-allow) carry no device identity and
+    /// aren't deliberate human answers — dropped so the feed and viewer reflect only real responses.
+    private func recordApprovalResponse(_ res: ApprovalResolved, session: Session) {
+        let meta = approvalMetaByID.removeValue(forKey: res.id)
+        guard res.decidedBy != "system", res.decidedBy != "always-rule" else { return }
+        let isQuestion = meta?.isQuestion ?? false
+        let verb: String = switch res.decision {
+        case .allow, .allowAlways: isQuestion ? "answered" : "approved"
+        case .deny: "denied"
+        case .cancelRun: "cancelled"
+        }
+        // The title is the same one-liner already broadcast when the approval surfaced — structural,
+        // never the tool input or the chosen answer text.
+        let title = meta?.title
+        let subject = isQuestion ? "question" : "approval"
+        let feedDetail = title.map { "\(verb.capitalized): \($0)" } ?? verb.capitalized
+        recordFeedEvent(.responded, session: session, detail: feedDetail, approvalID: res.id)
+        let responder = ResponderLabel.split(res.decidedBy).name
+        meshDiag(.approval, "\(subject) \(verb) by \(responder)", detail: title)
     }
 
     /// The cursors this device's peer dials subscribe with — the tips of every (origin,

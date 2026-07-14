@@ -235,7 +235,7 @@ public protocol SyncHostBridge: Sendable {
     var syncedSettings: SyncedSettings { get async }
 
     /// Apply a device's requested settings change (`ClientMsg.updateSettings`): persist it,
-    /// enforce any dependent host state (e.g. force the Nucleic Private Relay method on so the
+    /// enforce any dependent host state (e.g. force the Covalence method on so the
     /// relayed lock-screen approval can actually reach this Mac), then broadcast the authoritative
     /// result as `HostMsg.settings` so every device converges. Defaulted no-op so bridges that
     /// don't sync settings keep compiling — they just shouldn't advertise `canSyncSettings`.

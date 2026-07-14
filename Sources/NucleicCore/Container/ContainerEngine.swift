@@ -378,16 +378,31 @@ public actor ContainerEngine {
         return (host, remainder, "latest")
     }
 
-    /// The vminitd initial filesystem, pulled (once, from `vminitReference`) and materialized to a
+    /// The vminitd initial filesystem, pulled (once per `vminitReference`) and materialized to a
     /// cached ext4. Mirrors the framework `ContainerManager`'s own caching: materialize via
     /// `InitImage.initBlock` when the cache is absent, otherwise reconstruct the read-only block
     /// mount over the cached file. No bundling, no cross-compile — just a registry pull.
+    ///
+    /// The cache is keyed on the image reference via a sidecar file: a bare `vminit.ext4` used to be
+    /// trusted forever, so repointing `vminitReference` at a new guest revision silently kept booting
+    /// whatever initfs was materialized first — a guest-patch rollout that never actually deployed.
+    /// A reference mismatch (or missing sidecar, the pre-sidecar installs) re-pulls; if that pull
+    /// fails (offline, unpublished tag) an existing cache is still used — a stale guest beats no
+    /// containers at all — and the sidecar stays unwritten so the next launch retries.
     private func ensureInitfs() async throws -> Containerization.Mount {
         let dir = storageRoot.appendingPathComponent("initfs", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let cacheURL = dir.appendingPathComponent("vminit.ext4")
-        if FileManager.default.fileExists(atPath: cacheURL.path) {
-            return .block(format: "ext4", source: cacheURL.path, destination: "/", options: ["ro"])
+        let refURL = dir.appendingPathComponent("vminit.ext4.reference")
+        let cachedMount = Containerization.Mount.block(
+            format: "ext4", source: cacheURL.path, destination: "/", options: ["ro"])
+        let haveCache = FileManager.default.fileExists(atPath: cacheURL.path)
+        if haveCache {
+            let cachedRef = (try? String(contentsOf: refURL, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if cachedRef == Self.vminitReference {
+                return cachedMount
+            }
         }
         beginDownload(.initfs)
         defer { endDownload() }
@@ -396,11 +411,16 @@ public actor ContainerEngine {
         do {
             initImage = try await store.getInitImage(
                 reference: Self.vminitReference,
+                auth: registryAuth(for: Self.vminitReference),
                 progress: { [self] events in await advanceDownload(events, phase: .initfs) })
         } catch {
+            if haveCache { return cachedMount }
             throw ContainerError.imagePullFailed("vminit (\(Self.vminitReference)): \(error)")
         }
-        return try await initImage.initBlock(at: cacheURL, for: .linuxArm)
+        try? FileManager.default.removeItem(at: cacheURL)
+        let mount = try await initImage.initBlock(at: cacheURL, for: .linuxArm)
+        try? Self.vminitReference.write(to: refURL, atomically: true, encoding: .utf8)
+        return mount
     }
 
     /// Build (once) the image store, content-addressed under the engine's storage root.

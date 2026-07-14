@@ -61,6 +61,19 @@ import Testing
         #expect(payload.transportHint == nil)
     }
 
+    /// `.direct` is a runtime upgrade state of a relay session (Covalence direct), never a
+    /// stored method or QR hint — but it must still be a well-formed wire value with a label,
+    /// so a peer that *reports* it in presence renders "Connected · Direct" everywhere.
+    @Test func directHintIsAdditiveAndLabeled() {
+        #expect(SyncTransportHint(rawValue: "direct") == .direct)
+        #expect(SyncTransportHint.direct.label == "Direct")
+        // Older builds treat it like any unknown future transport: nil, not a LAN fallback.
+        let payload = PairingPayload(
+            hostName: "Mac", hostStaticKey: key, pairingSecret: secret,
+            transport: SyncTransportHint.direct.rawValue)
+        #expect(payload.transportHint == .direct)
+    }
+
     // MARK: Relay bootstrap fields (mesh P2)
 
     @Test func relayFieldsRoundTripThroughQR() throws {
