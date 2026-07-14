@@ -75,6 +75,12 @@ struct NucleicApp: App {
                     Task { @MainActor in NSWorkspace.shared.open(url) }
                 },
                 promptForCode: { url in await ClaudeLoginPrompt.requestCode(consentURL: url) })
+            // Codex (ChatGPT) sign-in — same Nucleic-mediated OAuth, writing ~/.codex/auth.json.
+            // Codex's client mandates the fixed localhost:1455 redirect, so there's no paste fallback.
+            let codexCredentialBroker = CodexCredentialBroker(
+                openURL: { url in
+                    Task { @MainActor in NSWorkspace.shared.open(url) }
+                })
             let macVMManager = MacVMManager()
             // Shared conflict coordinator: every backend consults it from the `check_conflict`
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
@@ -83,6 +89,7 @@ struct NucleicApp: App {
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 containerManager: containerManager,
                 claudeCredentialBroker: claudeCredentialBroker,
+                codexCredentialBroker: codexCredentialBroker,
                 macVMManager: macVMManager, conflictCoordinator: conflictCoordinator
             ) { session in
                 switch session.backend {

@@ -1714,10 +1714,16 @@ struct SessionDetailView: View {
         Task { await store.noteToOpenSession("Revealed worktree in Finder", icon: "folder") }
     }
 
-    /// Start the official Claude CLI's browser login through Nucleic's credential broker. The
-    /// browser remains Anthropic-owned, but no terminal or manual CLI command is exposed.
+    /// Start the browser sign-in for this chat's provider through Nucleic's credential broker —
+    /// Codex (ChatGPT) for the Codex backends, Claude otherwise. The provider's browser page is
+    /// theirs; no terminal or manual CLI command is exposed.
     private func startClaudeLogin() {
-        Task { await store.loginClaude() }
+        switch session?.backend {
+        case .codex, .codexExec:
+            Task { await store.loginCodex() }
+        default:
+            Task { await store.loginClaude() }
+        }
     }
 
     private func copyToClipboard(_ string: String?, note: String) {
