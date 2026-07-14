@@ -765,6 +765,7 @@ public final class AppStore: ConflictArbiter {
     private let containerManager: ContainerManager?
     /// Serialized owner of Claude subscription refresh and browser login.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
+    private let codexCredentialBroker: CodexCredentialBroker?
     /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
     /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
     let macVMManager: MacVMManager?
@@ -1311,8 +1312,10 @@ public final class AppStore: ConflictArbiter {
     /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
     /// it as the cause of a slow first response). Refreshed by `refreshContainerDownload()`.
     public private(set) var containerDownload: ContainerDownloadProgress?
-    /// True while the official Claude CLI is driving a browser sign-in for Nucleic.
+    /// True while Nucleic is driving a Claude browser sign-in.
     public private(set) var claudeLoginInProgress = false
+    /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
+    public private(set) var codexLoginInProgress = false
 
     /// Sessions whose current landed work has already been recorded as an agent-performed ship
     /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
@@ -1336,6 +1339,7 @@ public final class AppStore: ConflictArbiter {
         transcriptsDir: URL,
         containerManager: ContainerManager? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
+        codexCredentialBroker: CodexCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
@@ -1346,6 +1350,7 @@ public final class AppStore: ConflictArbiter {
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
         self.claudeCredentialBroker = claudeCredentialBroker
+        self.codexCredentialBroker = codexCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.now = now
@@ -1372,6 +1377,29 @@ public final class AppStore: ConflictArbiter {
         case .connected:
             await noteToOpenSession(
                 "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
+        case .failed(let message):
+            lastError = message
+            await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
+        }
+    }
+
+    /// Sign in to Codex (ChatGPT subscription) through Nucleic's own OAuth flow (PKCE + the fixed
+    /// localhost:1455 redirect capture). No external `codex login` terminal step; the resulting
+    /// `~/.codex/auth.json` is what every container and the Covalence mesh already reconcile.
+    public func loginCodex() async {
+        guard !codexLoginInProgress else { return }
+        guard let codexCredentialBroker else {
+            lastError = "Codex sign-in is unavailable in this build."
+            return
+        }
+        codexLoginInProgress = true
+        defer { codexLoginInProgress = false }
+
+        await noteToOpenSession("Opening Codex sign-in in your browser\u{2026}", icon: "key.fill")
+        switch await codexCredentialBroker.loginInteractively() {
+        case .connected:
+            await noteToOpenSession(
+                "Codex sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
