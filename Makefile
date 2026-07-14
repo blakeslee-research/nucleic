@@ -230,7 +230,7 @@ runner-deploy: runner-build
 CTZN_DIR := third_party/containerization
 NUCLEIC_VMINIT_REF ?= ghcr.io/abkslm/vminit:0.34.0-nucleic1
 
-.PHONY: vminit-image-prep vminit-image vminit-image-push
+.PHONY: vminit-image-prep vminit-image vminit-image-login vminit-image-push
 
 ## vminit-image-prep: one-time — install swiftly + the musl static SDK for the guest cross-build
 vminit-image-prep:
@@ -250,10 +250,15 @@ vminit-image:
 		bin/init.rootfs.tar.gz
 	@echo ""
 	@echo "Built $(NUCLEIC_VMINIT_REF) into the local cctl content store."
-	@echo "Push it (needs a GHCR token with write:packages):"
-	@echo "  REGISTRY_HOST=ghcr.io REGISTRY_USERNAME=<user> REGISTRY_TOKEN=<PAT> make vminit-image-push"
-	@echo "Then set the vminit GHCR package Public."
+	@echo "Auth once with 'make vminit-image-login' (stores a GHCR token in your Keychain), then"
+	@echo "'make vminit-image-push'. Finally set the vminit GHCR package Public."
 
-## vminit-image-push: push the built image to GHCR (set REGISTRY_HOST/USERNAME/TOKEN first)
+## vminit-image-login: one-time — store a GHCR credential in the macOS Keychain (prompts for a
+## username + a write:packages PAT; cctl push then authenticates from the Keychain, no env vars)
+vminit-image-login:
+	cd $(CTZN_DIR) && ./bin/cctl login ghcr.io
+
+## vminit-image-push: push the built image to GHCR (auth from the Keychain via vminit-image-login,
+## or REGISTRY_HOST/USERNAME/TOKEN env as a fallback)
 vminit-image-push:
 	cd $(CTZN_DIR) && ./bin/cctl images push $(NUCLEIC_VMINIT_REF)
