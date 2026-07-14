@@ -3,15 +3,17 @@ import Foundation
 #if canImport(Network)
 import Network
 
-/// A single-shot localhost HTTP listener that catches the OAuth redirect during a Claude sign-in.
+/// A single-shot localhost HTTP listener that catches an OAuth redirect during a browser sign-in.
 ///
-/// Nucleic advertises `http://localhost:<port>/callback` as the `redirect_uri`, opens the consent
+/// Nucleic advertises `http://localhost:<port><path>` as the `redirect_uri`, opens the consent
 /// page, and the browser is redirected here with `?code=…&state=…` the moment the user approves.
-/// This is what makes the flow feel Nucleic-mediated: no code to copy, no terminal. It binds an
-/// ephemeral port on the loopback interface only, answers exactly one request with a tiny "you can
-/// close this tab" page, then tears down. If binding fails the broker falls back to the
-/// copy-paste flow, so this is strictly best-effort.
-final class ClaudeOAuthLoopback: @unchecked Sendable {
+/// This is what makes sign-in feel Nucleic-mediated: no code to copy, no terminal. It answers
+/// exactly one request with a tiny "you can close this tab" page, then tears down.
+///
+/// Claude binds an *ephemeral* loopback port (`start()`); Codex requires a *fixed* one — its public
+/// OAuth client only allows `http://localhost:1455/auth/callback` — so `start(port:path:)` takes the
+/// concrete port. A failed bind returns nil, and the caller reports it rather than hanging.
+final class OAuthLoopback: @unchecked Sendable {
     /// The captured redirect parameters.
     struct Callback: Sendable {
         let code: String
@@ -25,23 +27,27 @@ final class ClaudeOAuthLoopback: @unchecked Sendable {
     private var pending: Callback?
     private var finished = false
 
-    /// The loopback URL to hand Anthropic as `redirect_uri`.
+    /// The loopback URL to hand the provider as `redirect_uri`.
     let redirectURI: String
 
     enum LoopbackError: Error { case cancelled, timedOut }
 
-    private init(listener: NWListener, port: UInt16) {
+    private init(listener: NWListener, port: UInt16, path: String) {
         self.listener = listener
-        self.redirectURI = "http://localhost:\(port)/callback"
+        self.redirectURI = "http://localhost:\(port)\(path)"
     }
 
-    /// Bind an ephemeral loopback port and begin listening. Returns nil when the OS won't grant one
-    /// (the broker then uses the paste fallback). The connection handler is wired before `start`, so
-    /// a redirect that races ahead of ``waitForCallback`` is buffered rather than lost.
-    static func start() -> ClaudeOAuthLoopback? {
+    /// Bind a loopback port and begin listening. Pass `port` to require a specific one (Codex's
+    /// fixed 1455); omit it for an ephemeral port (Claude). `path` is the redirect path advertised
+    /// in `redirectURI` — the request path itself isn't matched, only its `code`/`state` query. The
+    /// connection handler is wired before `start`, so a redirect that races ahead of
+    /// ``waitForCallback`` is buffered rather than lost. Returns nil when the OS won't grant the port
+    /// (e.g. 1455 already held by a running `codex login`).
+    static func start(port desiredPort: UInt16? = nil, path: String = "/callback") -> OAuthLoopback? {
         let params = NWParameters.tcp
         // Bind loopback only — this port must never be reachable off-box.
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        let endpointPort: NWEndpoint.Port = desiredPort.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: endpointPort)
         params.allowLocalEndpointReuse = true
         guard let listener = try? NWListener(using: params) else { return nil }
 
@@ -71,7 +77,7 @@ final class ClaudeOAuthLoopback: @unchecked Sendable {
             listener.cancel()
             return nil
         }
-        let loopback = ClaudeOAuthLoopback(listener: listener, port: port)
+        let loopback = OAuthLoopback(listener: listener, port: port, path: path)
         handlerBox.owner = loopback
         return loopback
     }
@@ -144,9 +150,9 @@ final class ClaudeOAuthLoopback: @unchecked Sendable {
     }
 
     private static func httpResponse(success: Bool) -> Data {
-        let title = success ? "Signed in to Claude" : "Sign-in error"
+        let title = success ? "Signed in" : "Sign-in error"
         let message = success
-            ? "Nucleic captured your Claude sign-in. You can close this tab and return to Nucleic."
+            ? "Nucleic captured your sign-in. You can close this tab and return to Nucleic."
             : "Nucleic could not read the sign-in response. Return to Nucleic and try again."
         let html = """
         <!doctype html><html><head><meta charset="utf-8"><title>\(title)</title>
@@ -193,8 +199,8 @@ final class ClaudeOAuthLoopback: @unchecked Sendable {
 /// once its port is known.
 private final class ConnectionHandlerBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var _owner: ClaudeOAuthLoopback?
-    var owner: ClaudeOAuthLoopback? {
+    private var _owner: OAuthLoopback?
+    var owner: OAuthLoopback? {
         get { lock.lock(); defer { lock.unlock() }; return _owner }
         set { lock.lock(); _owner = newValue; lock.unlock() }
     }

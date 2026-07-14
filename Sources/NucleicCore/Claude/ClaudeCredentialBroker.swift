@@ -161,7 +161,7 @@ public actor ClaudeCredentialBroker {
         let timeout = Double(loginTimeoutNanos) / 1_000_000_000
 
         #if canImport(Network)
-        if let loopback = ClaudeOAuthLoopback.start() {
+        if let loopback = OAuthLoopback.start() {
             defer { loopback.stop() }
             let url = ClaudeOAuth.authorizeURL(redirectURI: loopback.redirectURI, pkce: pkce)
             await open(url)

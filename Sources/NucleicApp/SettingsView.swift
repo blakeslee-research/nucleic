@@ -1967,7 +1967,14 @@ private struct ControlSettingsTab: View {
                         }
                     }
                 } else {
-                    Text("Reused from your host `~/.codex` login and kept in sync after each turn, so host and container no longer revoke each other's refresh token.")
+                    HStack(spacing: 10) {
+                        Button(store.codexLoginInProgress ? "Signing in\u{2026}" : "Sign in to Codex") {
+                            Task { await store.loginCodex() }
+                        }
+                        .disabled(!containerServiceEnabled || store.codexLoginInProgress)
+                        if store.codexLoginInProgress { ProgressView().controlSize(.small) }
+                    }
+                    Text("Nucleic signs you in through your browser and writes `~/.codex/auth.json` \u{2014} no separate `codex login` terminal step. The login is kept in sync after each turn and shared to your other devices over Covalence.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
