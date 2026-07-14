@@ -65,8 +65,16 @@ struct NucleicApp: App {
             // macOS-guest VM orchestrator (Apple `Virtualization`): one shared instance backs both the
             // `mac_vm_exec` tool (per-session isolated Macs for Xcode/simulator work) and the Virtual
             // Machines settings panel. Dormant unless the macOS-VM service is enabled (docs/MACOS_VM.md).
+            // Nucleic mediates the Claude OAuth flow itself (no external terminal / CLI login).
+            // The broker owns PKCE, the loopback redirect capture, and the token exchange; the app
+            // only supplies the two UI seams it can't reach from NucleicCore: opening the consent
+            // page in the browser, and the copy-paste fallback when a loopback port can't bind.
             let claudeCredentialBroker = ClaudeCredentialBroker(
-                containerManager: containerManager)
+                containerManager: containerManager,
+                openURL: { url in
+                    Task { @MainActor in NSWorkspace.shared.open(url) }
+                },
+                promptForCode: { url in await ClaudeLoginPrompt.requestCode(consentURL: url) })
             let macVMManager = MacVMManager()
             // Shared conflict coordinator: every backend consults it from the `check_conflict`
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
