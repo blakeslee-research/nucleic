@@ -25,14 +25,6 @@ struct RemoteAccessSection: View {
             // pairing UI blink out during the restart. `beginPairing` needs the live host,
             // so the button stays put but disables until the restart commits.
             if store.syncRunning || store.syncStartInFlight {
-                Button {
-                    showPairing = true
-                    Task { await store.beginPairing() }
-                } label: {
-                    Label("Add device…", systemImage: "qrcode")
-                }
-                .disabled(!store.syncRunning)
-
                 if store.syncStartInFlight && !store.syncRunning {
                     Text("Reconnecting…")
                         .font(.caption).foregroundStyle(.secondary)
@@ -63,7 +55,7 @@ struct RemoteAccessSection: View {
                 // The sibling Macs meshed with this one (mesh P4): join, live presence,
                 // and leaving — folded into this section now that "Remote access" and
                 // "Mesh" are one. Only meaningful while the meshing service runs.
-                MeshMacsView()
+                MeshMacsView(showPairing: $showPairing)
             }
         }
         .sheet(isPresented: $showPairing, onDismiss: { Task { await store.endPairing() } }) {
@@ -424,6 +416,7 @@ private struct InterruptedArrivalsSection: View {
 /// lives elsewhere now, so there's no per-peer "Hand off…" here.
 private struct MeshMacsView: View {
     @Environment(AppStore.self) private var store
+    @Binding var showPairing: Bool
     @State private var showPairMac = false
     @State private var confirmLeave = false
 
@@ -431,17 +424,35 @@ private struct MeshMacsView: View {
         store.pairedDevices.filter { $0.kind == .mac }
     }
 
+    /// A cloud runner is also a mesh member, even though it is not rendered in the Mac list.
+    /// Use the membership predicate here so it cannot expose a redundant join action.
+    private var isMeshMember: Bool {
+        store.pairedDevices.contains { $0.kind.canOwnSessions }
+    }
+
     var body: some View {
         Group {
-            // Only offer joining when this Mac isn't already in a mesh — a member grows the
-            // group by having *new* Macs join it (scan/paste its code), not by joining outward
-            // again, which would be joining a group it's already in.
-            if pairedMacs.isEmpty {
+            HStack {
                 Button {
-                    showPairMac = true
+                    showPairing = true
+                    Task { await store.beginPairing() }
                 } label: {
-                    Label("Join mesh…", systemImage: "link")
+                    Label("Add device…", systemImage: "qrcode")
                 }
+                .disabled(!store.syncRunning)
+
+                // Only offer joining when this Mac isn't already in a mesh — a member grows the
+                // group by having *new* Macs join it (scan/paste its code), not by joining outward
+                // again, which would be joining a group it's already in.
+                if !isMeshMember {
+                    Button {
+                        showPairMac = true
+                    } label: {
+                        Label("Join mesh…", systemImage: "link")
+                    }
+                }
+
+                Spacer()
             }
 
             ForEach(pairedMacs, id: \.deviceID) { mac in
