@@ -80,7 +80,27 @@ extension MacVMEngine {
                 "the configured prebuilt base at \(prebuilt) is missing its VM artifacts")
         }
         let built = MacVMBundle(root: builtBaseDir)
-        if built.isComplete { return built }
+        if built.isComplete {
+            // Refuse to clone a base whose provisioning never landed the in-guest agent: the control
+            // plane is vsock-only, so such a clone can NEVER become reachable — it would sit at
+            // "Booting…" for the whole agent deadline and then fail opaquely. Fail fast and say why.
+            // Only bundles that recorded a provisioning status are judged; a pre-metadata bundle
+            // passes through as before. The launch staleness check auto-repairs an unusable base;
+            // this error covers the window until that (or a manual rebuild) completes.
+            let status = readBaseStatus(built)
+            if status.installed, !status.agentInstalled {
+                if baseIsBusy {
+                    throw MacVMError.baseBusy(
+                        "the base image is being (re)provisioned right now — retry once it finishes")
+                }
+                throw MacVMError.baseImageMissing(
+                    "the base macOS image exists, but its provisioning pass didn't complete (the "
+                        + "in-guest agent is not installed), so VMs cloned from it can never be "
+                        + "reached. It will be re-provisioned automatically at the next app launch, "
+                        + "or run Settings ▸ Virtual Machines ▸ Build base image now.")
+            }
+            return built
+        }
         throw MacVMError.baseImageMissing(
             "no base macOS image has been built yet. Build it once via Settings ▸ Virtual Machines ▸ "
                 + "Build base image, or `scripts/build-macos-base.sh`.")

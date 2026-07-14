@@ -37,7 +37,7 @@ set -euo pipefail
 # The account Nucleic logs in as. Must match MacVMSettings.defaultSSHUser; also the account you
 # created in Setup Assistant. Provision under this user even if invoked via sudo.
 AGENT_USER="agent"
-AGENT_HOME="$(/usr/bin/dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+AGENT_HOME="$(/usr/bin/dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
 AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 
 # Nucleic's host PUBLIC key to authorize. Prefer the script argument; else a copy dropped next to the
@@ -143,11 +143,14 @@ else
 
   # Find the CLT label — each query bounded so a wedged softwareupdate can't hang us. Match the
   # "* Label: Command Line Tools …" line specifically (NOT the "Title:" line), newest version last.
+  # The trailing `|| true` is load-bearing under `set -euo pipefail`: on a beta/VM guest whose SU
+  # catalog lists no CLT at all, `grep` exits 1 and would otherwise abort the WHOLE provision run
+  # right here — before the on-demand-installer fallback below ever gets a chance.
   CLT_LABEL=""
   for attempt in 1 2 3; do
     CLT_LABEL="$(run_timeout 180 softwareupdate -l 2>/dev/null \
       | grep -E 'Label:.*Command Line Tools' \
-      | sed -E 's/^.*Label: *//' | sort -V | tail -1)"
+      | sed -E 's/^.*Label: *//' | sort -V | tail -1 || true)"
     [ -n "$CLT_LABEL" ] && break
     echo "  (softwareupdate hasn't listed the CLT package yet — attempt $attempt) …"
   done
@@ -497,7 +500,7 @@ else
   grant_tcc() {  # $1=service  $2=abs-binary-path
     local req hexreq
     # Extract the designated requirement; on some platform binaries this yields nothing usable.
-    req=$(codesign -d -r- "$2" 2>&1 | sed -n 's/^designated => //p')
+    req=$(codesign -d -r- "$2" 2>&1 | sed -n 's/^designated => //p' || true)
     if [ -n "$req" ] && echo "$req" | csreq -r- -b /tmp/csreq.bin 2>/dev/null; then
       hexreq="X'$(xxd -p /tmp/csreq.bin | tr -d '\n')'"
       echo "      • $1 ← $2  (with code requirement)"
@@ -609,7 +612,9 @@ PLIST
   else
     TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
     AGENT_HEXREQ="NULL"
-    AGENT_REQ=$(codesign -d -r- "$AGENT_APP_DEST" 2>&1 | sed -n 's/^designated => //p')
+    # `|| true`: an unsigned/odd bundle makes codesign exit nonzero, which under pipefail would
+    # abort the whole run; an empty AGENT_REQ already degrades gracefully to csreq NULL below.
+    AGENT_REQ=$(codesign -d -r- "$AGENT_APP_DEST" 2>&1 | sed -n 's/^designated => //p' || true)
     if [ -n "$AGENT_REQ" ] && echo "$AGENT_REQ" | csreq -r- -b /tmp/csreq-vmagent.bin 2>/dev/null; then
       AGENT_HEXREQ="X'$(xxd -p /tmp/csreq-vmagent.bin | tr -d '\n')'"
     else

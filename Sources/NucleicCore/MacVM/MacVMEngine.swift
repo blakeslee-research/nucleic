@@ -306,11 +306,14 @@ public actor MacVMEngine {
     @discardableResult
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         lastSpec[spec.name] = spec
-        if let existing = live[spec.name], let ip = existing.ipAddress {
+        // Reuse keys on `ready` — NOT on `ipAddress`. The control plane is vsock-only, so a fully
+        // usable guest routinely has no NAT lease for its whole life; gating reuse on the IP would
+        // send every follow-up call for a live VM into `performBoot`, double-booting its own disk.
+        if let existing = live[spec.name], existing.ready {
             // Transparently thaw a VM the agent suspended (`*_vm_control suspend`) before handing it
             // back, so exec/computer-use never has to know it was frozen.
             if existing.paused { _ = await resume(name: spec.name) }
-            return (spec.name, ip)
+            return (spec.name, existing.ipAddress ?? "")
         }
         // Join an in-flight boot for the same name rather than starting a second one.
         if let inFlight = boots[spec.name] {
@@ -338,9 +341,10 @@ public actor MacVMEngine {
         while live.count + boots.count >= limit {
             // Another call may have booted or joined this exact VM while we were parked — re-honor the
             // dedup/reuse fast paths before consuming a slot for a duplicate of a VM that now exists.
-            if let existing = live[spec.name], let ip = existing.ipAddress {
+            // Same rule as the fast path above: reuse keys on `ready`, never on the NAT IP.
+            if let existing = live[spec.name], existing.ready {
                 if existing.paused { _ = await resume(name: spec.name) }
-                return (spec.name, ip)
+                return (spec.name, existing.ipAddress ?? "")
             }
             if let inFlight = boots[spec.name] { return try await inFlight.value }
             // Reclaim the stalest done chat's VM if the policy offers one. Prefer **suspend-to-disk**:
