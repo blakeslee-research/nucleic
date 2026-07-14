@@ -6183,6 +6183,15 @@ public final class AppStore: ConflictArbiter {
         await setSessionArchived(summary.id, archived)
     }
 
+    public func renameSession(_ summary: SessionSummary, to title: String) async {
+        if let hostID = summary.hostID {
+            await sendToPeer(.renameSession(summary.id, title), host: hostID, about: summary.title)
+            if openSessionID == summary.id, openHostID == hostID { openSession?.title = title }
+            return
+        }
+        await mutateSession(summary.id) { await $0.rename(title) }
+    }
+
     /// Acknowledge (dismiss) the autoship alarm on a sidebar row. Local-only for now: a peer
     /// Mac owns its own autoship markers and the mesh wire has no acknowledge verb yet, so a
     /// remote row falls through to a no-op rather than silently doing nothing surprising —
