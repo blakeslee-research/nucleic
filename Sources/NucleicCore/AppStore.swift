@@ -6787,8 +6787,10 @@ public final class AppStore: ConflictArbiter {
         // keep the channel and queue an automatic follow-up whenever live workers or undrained
         // terminal events remain. `sendInput` sees the controller's closing `runTask` and queues the
         // continuation; `finishRun` starts it as soon as the stream actually closes, with all
-        // Orchestra tools re-applied. Stop/error/max-turn endings still tear down immediately, as does
-        // a clean turn that really drained its workers.
+        // Orchestra tools re-applied. Injected backend-only (`echoToTranscript: false`) so this
+        // machine nudge steers the supervisor without surfacing in chat as a user message. Stop/
+        // error/max-turn endings still tear down immediately, as does a clean turn that really
+        // drained its workers.
         if case .runFinished(let finished) = event.kind,
            let coordinator = orchestraCoordinators[sessionID] {
             if finished.outcome == .completed, await coordinator.needsSupervision() {
@@ -6796,7 +6798,7 @@ public final class AppStore: ConflictArbiter {
                     + "Continue the supervise loop now: call `nucleic_supervise`, handle every event, "
                     + "and do not finish until it reports that no workers remain running and you have "
                     + "incorporated their results."
-                try? await controller.sendInput(AgentInput(text: prompt))
+                try? await controller.sendInput(AgentInput(text: prompt), echoToTranscript: false)
             } else {
                 await teardownOrchestra(supervisor: sessionID)
             }
@@ -7488,8 +7490,10 @@ public final class AppStore: ConflictArbiter {
     /// The one automatic continuation injected when a turn dead-ends in an external-wait posture
     /// (see `classifyDisposition`). Steers the agent to wait *inside* a turn or finish now, because
     /// Nucleic's single-shot turn model (`ClaudeCodeBackend.closeStdinAfterPrompt`) has no
-    /// background loop to resume a deferred wait. Prefixed like the Orchestra continuation so the
-    /// transcript-visible message reads as a Nucleic injection, not something the user typed.
+    /// background loop to resume a deferred wait. Injected as a backend-only steering turn
+    /// (`echoToTranscript: false`), so it drives the agent without surfacing in chat as if the user
+    /// typed it — a machine nudge shouldn't clutter the transcript. Still prefixed `[Nucleic]` so
+    /// the agent reads it as a system injection.
     static let deadWaitContinuationPrompt = """
         [Nucleic] Your turn ended while waiting for something to happen on its own, but this \
         environment runs each turn as a single foreground turn — there is no background loop that \
@@ -7538,7 +7542,10 @@ public final class AppStore: ConflictArbiter {
                 // Not `.completed`: keep the chat out of the ship/teardown path while the
                 // continuation spins a fresh turn back up.
                 await controller.setDisposition(.awaitingInput)
-                try? await controller.sendInput(AgentInput(text: Self.deadWaitContinuationPrompt))
+                // Backend-only: steers the next turn without echoing into the transcript as a
+                // user message.
+                try? await controller.sendInput(
+                    AgentInput(text: Self.deadWaitContinuationPrompt), echoToTranscript: false)
                 return
             }
             // A non-waiting ending is real progress — clear the one-nudge guard so a *later*

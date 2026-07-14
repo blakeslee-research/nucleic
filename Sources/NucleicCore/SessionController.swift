@@ -67,7 +67,7 @@ public actor SessionController {
     /// Kept as discrete items (not one merged input) so the composer can show and cancel each
     /// queued message individually. `input` is the agent-facing text (attachment paths already
     /// folded in); `display` is the original text + attachments for the composer's indicator.
-    private var pendingQueue: [(input: AgentInput, display: QueuedMessage)] = []
+    private var pendingQueue: [(input: AgentInput, display: QueuedMessage, silent: Bool)] = []
 
     public init(
         session: Session,
@@ -1095,9 +1095,18 @@ public actor SessionController {
     /// attachment path references are folded into `input`, plus its attachments) — used only
     /// when the message is queued, so the composer can show and cancel it individually. When the
     /// message sends immediately it's ignored; when omitted, a text-only item is synthesized.
-    public func sendInput(_ input: AgentInput, display: QueuedMessage? = nil) async throws {
+    ///
+    /// `echoToTranscript: false` sends `input` to the backend as a steering turn *without*
+    /// synthesizing the `.userText` transcript event, so a machine-injected nudge (e.g. the
+    /// dead-wait continuation) drives a fresh turn but never surfaces in chat as if the user typed
+    /// it. Such a message also doesn't count as user activity (`lastUserMessageAt`) or show in the
+    /// composer's queued list. Whether it sends immediately or is queued behind a closing turn, the
+    /// echo is suppressed either way (see `finishRun`).
+    public func sendInput(
+        _ input: AgentInput, display: QueuedMessage? = nil, echoToTranscript: Bool = true
+    ) async throws {
         session.lastTurnDisposition = nil  // a new user turn invalidates the prior disposition
-        if input.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
+        if echoToTranscript, input.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
 
         if conversational {
             // A turn is still in flight (or wrapping up). The backend emits the turn's
@@ -1111,20 +1120,20 @@ public actor SessionController {
             // message never interleaves with the in-flight turn's streaming output.
             if runTask != nil || preparingTurn {
                 let item = display ?? QueuedMessage(text: input.plainText ?? "")
-                pendingQueue.append((input: input, display: item))
+                pendingQueue.append((input: input, display: item, silent: !echoToTranscript))
                 refreshQueuedState()
                 session.status = .running
                 session.updatedAt = now()
                 return
             }
-            if let text = input.plainText, !text.isEmpty {
+            if echoToTranscript, let text = input.plainText, !text.isEmpty {
                 await ingest(synthetic(.userText(makeUserChunk(text))))
             }
             await startConversationalTurn(input)
             return
         }
 
-        if let text = input.plainText, !text.isEmpty {
+        if echoToTranscript, let text = input.plainText, !text.isEmpty {
             await ingest(synthetic(.userText(makeUserChunk(text))))
         }
         try await backend.send(input)
@@ -1138,8 +1147,11 @@ public actor SessionController {
     /// composer renders, and the newline-joined text summary kept for the wire summary / iOS
     /// remote (which still shows the queue as a single string).
     private func refreshQueuedState() {
-        session.queuedMessages = pendingQueue.map(\.display)
-        let joined = pendingQueue.map { summaryLine(for: $0.display) }
+        // Silent (machine-injected) items drive a turn but are never user-visible, so they're
+        // excluded from the composer's queued list and the plain-text summary.
+        let visible = pendingQueue.filter { !$0.silent }
+        session.queuedMessages = visible.map(\.display)
+        let joined = visible.map { summaryLine(for: $0.display) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
         session.queuedMessage = joined.isEmpty ? nil : joined
@@ -1885,13 +1897,20 @@ public actor SessionController {
             // composer's per-message display; the agent still sees a single follow-up.
             if !pendingQueue.isEmpty, !session.status.isTerminal {
                 let combined = AgentInput(parts: pendingQueue.flatMap { $0.input.parts })
+                // Silent (machine-injected) items steer the backend but are never echoed, so the
+                // transcript reflects only what the user actually sent.
+                let visibleText = pendingQueue
+                    .filter { !$0.silent }
+                    .compactMap { $0.input.plainText }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
                 pendingQueue.removeAll()
                 refreshQueuedState()
                 // The queued messages weren't injected when they arrived (so they wouldn't
                 // interleave with the just-finished turn). Inject the combined text now, as the
                 // turn it actually drives begins.
-                if let text = combined.plainText, !text.isEmpty {
-                    await ingest(synthetic(.userText(makeUserChunk(text))))
+                if !visibleText.isEmpty {
+                    await ingest(synthetic(.userText(makeUserChunk(visibleText))))
                 }
                 await startConversationalTurn(combined)
                 return
