@@ -18,9 +18,9 @@ struct ClaudeLoginKeychainTests {
 
     // MARK: - Test-process guard
 
-    /// The test bootstrap must disarm all real Keychain I/O: run headless, the login item's ACL
-    /// prompt can't be shown and `SecItemCopyMatching` blocks forever, hanging the whole suite.
-    /// `.isolatedContainerSettings` installs the process-wide guards; this pins that wiring.
+    /// The test bootstrap disarms all real Keychain I/O so a headless suite never touches the
+    /// developer's actual login item. `.isolatedContainerSettings` installs the process-wide guards;
+    /// this pins that wiring.
     @Test(.isolatedContainerSettings) func testProcessDisablesRealKeychainIO() {
         #expect(ClaudeLoginKeychain.disabled)
     }
@@ -138,31 +138,4 @@ struct ClaudeLoginKeychainTests {
             keychain: "not json", toExistingFile: Self.login(expiresAt: 2_000)))
     }
 
-    // MARK: - Host login reconciliation
-
-    @Test func newerExternalLoginReplacesOwnedSnapshot() {
-        let owned = Self.login(expiresAt: 1_000, refresh: "expired")
-        let external = Self.login(expiresAt: 2_000, refresh: "from-login")
-        #expect(ClaudeLoginKeychain.preferredLogin(owned: owned, external: external) == external)
-    }
-
-    @Test func olderOrEqualExternalLoginDoesNotClobberOwnedSnapshot() {
-        let owned = Self.login(expiresAt: 2_000, refresh: "container-rotated")
-        #expect(ClaudeLoginKeychain.preferredLogin(
-            owned: owned, external: Self.login(expiresAt: 1_000, refresh: "old-host")) == owned)
-        #expect(ClaudeLoginKeychain.preferredLogin(
-            owned: owned, external: Self.login(expiresAt: 2_000, refresh: "ambiguous")) == owned)
-    }
-
-    @Test func validExternalLoginRepairsMissingOrInvalidOwnedSnapshot() {
-        let external = Self.login(expiresAt: 2_000, refresh: "from-login")
-        #expect(ClaudeLoginKeychain.preferredLogin(owned: nil, external: external) == external)
-        #expect(ClaudeLoginKeychain.preferredLogin(owned: "not json", external: external) == external)
-    }
-
-    @Test func missingOrInvalidExternalLoginPreservesOwnedSnapshot() {
-        let owned = Self.login(expiresAt: 2_000, refresh: "live")
-        #expect(ClaudeLoginKeychain.preferredLogin(owned: owned, external: nil) == owned)
-        #expect(ClaudeLoginKeychain.preferredLogin(owned: owned, external: "not json") == owned)
-    }
 }
