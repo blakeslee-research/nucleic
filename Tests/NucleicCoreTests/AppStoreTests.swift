@@ -154,6 +154,60 @@ struct AppStoreTests {
         }
     }
 
+    /// Answering an approval rides the mesh: the `responded` bookend casts onto the activity
+    /// channel (mesh-wide, alongside the `needsApproval` request) and the answer shows in the
+    /// Covalence Mesh Viewer as an `approval` diagnostics row.
+    @Test func approvalResponseCastsAndLogsToMesh() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: now)
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let store = AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir, now: now
+        ) { session in
+            ScriptedBackend { e, approvals in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-approval", model: "m",
+                    cwd: session.worktreePath ?? "/tmp", toolNames: ["Write"])))
+                let req = ApprovalRequest(
+                    id: .generate(), sessionID: e.sessionID, toolCallID: "t1", toolName: "Write",
+                    input: .object(["path": .string("a.txt")]), title: "Write a.txt", risk: .write,
+                    createdAt: now())
+                e.emit(.approvalRequested(req))
+                let resolved = await approvals.waitForDecision(req)
+                e.emit(.approvalResolved(resolved))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        let project = await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "approve me", prompt: "go")
+        store.openSessionID = sessionID
+
+        // Wait until the request has surfaced (the coordinator's waiter is registered), then
+        // answer it exactly as the approval bar does.
+        await waitFor { !store.openApprovals.isEmpty }
+        let approvalID = try #require(store.openApprovals.first?.id)
+        await store.respondToApproval(approvalID, .allow(), inSession: sessionID)
+
+        // The response rides the activity channel (mesh-wide) as a `responded` feed item…
+        await waitFor { store.activityFeed.contains { $0.event.kind == .responded } }
+        let responded = try #require(store.activityFeed.first { $0.event.kind == .responded })
+        #expect(responded.event.approvalID == approvalID)
+        #expect(responded.event.detail == "Approved: Write a.txt")
+        // …and shows in the Covalence Mesh Viewer as an `approval` diagnostics row.
+        #expect(store.meshDiagnostics.events.contains {
+            $0.category == .approval && $0.message.contains("approved")
+        })
+    }
+
     @Test func createSessionRunsAndSummarizes() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

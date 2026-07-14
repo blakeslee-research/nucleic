@@ -118,6 +118,9 @@ public struct FeedEvent: CastPayload, Equatable {
         public static let needsInput = Kind(rawValue: "needsInput")
         /// An approval surfaced (once per `ApprovalID`).
         public static let needsApproval = Kind(rawValue: "needsApproval")
+        /// A user answered an approval — approved/denied it, or answered its question
+        /// (once per resolved `ApprovalID`). The closing bookend to `needsApproval`.
+        public static let responded = Kind(rawValue: "responded")
         /// The session's branch merged/landed.
         public static let shipped = Kind(rawValue: "shipped")
         /// The session moved to another Mac (source side).
