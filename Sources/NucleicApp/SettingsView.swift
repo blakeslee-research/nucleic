@@ -1514,6 +1514,11 @@ private struct GitHubAccessSection: View {
     @AppStorage(GitHubCredentialSettings.ghForceSSHKey) private var ghForceSSH = false
     @AppStorage(GitHubCredentialSettings.gitForceSSHKey) private var gitForceSSH = false
     @AppStorage(GitHubCredentialSettings.availableInSandboxKey) private var availableInSandbox = true
+    /// Optional overrides for the git identity a Nucleic-managed key commits as. Empty name → the
+    /// default "Nucleic"; empty email → keep the repo's own `user.email` (so GitHub can verify the
+    /// commit against the account whose signing key the managed key is).
+    @AppStorage(GitHubCredentialSettings.managedCommitNameKey) private var commitName = ""
+    @AppStorage(GitHubCredentialSettings.managedCommitEmailKey) private var commitEmail = ""
 
     /// Draft input for the secret being entered; never pre-filled from the Keychain (we don't
     /// read secrets back into the UI). `tokenStored` / `keyStored` reflect whether one is saved.
@@ -1564,6 +1569,7 @@ private struct GitHubAccessSection: View {
                 sshOptions
             case .managed:
                 managedKeyEntry
+                commitIdentityEntry
                 sshOptions
             }
 
@@ -1727,6 +1733,30 @@ private struct GitHubAccessSection: View {
                     .foregroundStyle(.orange)
             }
         }
+    }
+
+    // MARK: Managed commit identity (author/committer overrides)
+
+    /// Overrides for the git identity a Nucleic-managed key commits as. By default a managed-key
+    /// commit is authored as "Nucleic" but keeps the repo's own `user.email`, so GitHub can verify it
+    /// against the account the managed key belongs to. These fields let the user pin a specific
+    /// name/email instead; blank means "use the default".
+    @ViewBuilder private var commitIdentityEntry: some View {
+        LabeledContent("Commit name") {
+            TextField("Nucleic", text: $commitName)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 220)
+        }
+        LabeledContent("Commit email") {
+            TextField("your git config email", text: $commitEmail)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 220)
+        }
+        Text("Commits Nucleic makes with the managed key are authored as this name; a blank email "
+            + "keeps the repository's own git email so GitHub can verify them against the account the "
+            + "key belongs to.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
     }
 
     private func generateManagedKey() {

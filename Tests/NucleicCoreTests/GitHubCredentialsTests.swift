@@ -479,12 +479,20 @@ struct GitHubCredentialsTests {
 
     // MARK: - Managed commit identity
 
-    @Test func commitIdentityOnlyForManagedMode() {
-        // A managed key is Nucleic's own git identity, so commits it makes are authored as Nucleic.
-        let managed = GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey)
-        let id = managed.commitIdentity
-        #expect(id?.name == ManagedGitIdentity.name)
-        #expect(id?.email == ManagedGitIdentity.email)
+    @Test func commitIdentityOnlyForManagedMode() throws {
+        // A managed key is Nucleic's own git identity, so commits it makes are authored as Nucleic —
+        // by default the *name* only, leaving the email on the repo's own `user.email` (nil override).
+        let id = try #require(GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey).commitIdentity)
+        #expect(id.name == ManagedGitIdentity.name)
+        #expect(id.email == nil)
+
+        // Settings overrides flow through to name and email.
+        let ov = try #require(GitHubCredentialConfig(
+            mode: .managed, sshPrivateKey: fakeKey,
+            commitName: "Ship Bot", commitEmail: "bot@example.com").commitIdentity)
+        #expect(ov.name == "Ship Bot")
+        #expect(ov.email == "bot@example.com")
+
         // The identity follows the *mode*, not whether the private half is loadable — Nucleic is
         // credited as author even when the key can't sign.
         #expect(GitHubCredentialConfig(mode: .managed, sshPrivateKey: "").commitIdentity != nil)
@@ -497,17 +505,30 @@ struct GitHubCredentialsTests {
     // MARK: - Host-side commit config (identity + signing + no host-key fallback)
 
     @Test func commitConfigManagedSetsIdentityAndSigns() throws {
-        // Managed mode with a usable key ⇒ author = Nucleic AND signed with the managed key.
+        // Managed mode with a usable key ⇒ author *name* = Nucleic AND signed with the managed key.
+        // The email is NOT overridden by default, so the commit keeps the repo's own `user.email`.
         let (flags, _, cleanup) = GitHubCredentialProvisioner.commitConfig(
             GitHubCredentialConfig(mode: .managed, sshPrivateKey: fakeKey))
         defer { cleanup() }
         #expect(flags.contains("user.name=\(ManagedGitIdentity.name)"))
-        #expect(flags.contains("user.email=\(ManagedGitIdentity.email)"))
+        #expect(!flags.contains { $0.hasPrefix("user.email=") })
         #expect(flags.contains("gpg.format=ssh"))
         #expect(flags.contains("commit.gpgsign=true"))
         #expect(flags.contains { $0.hasPrefix("user.signingkey=") })
         // gpgsign is on, so no explicit disable is emitted.
         #expect(!flags.contains("commit.gpgsign=false"))
+    }
+
+    @Test func commitConfigManagedEmailOverrideIsEmitted() {
+        // A Settings email override forces a specific committer email (e.g. to attribute to a bot
+        // account that owns the signing key); the name override applies too.
+        let (flags, _, cleanup) = GitHubCredentialProvisioner.commitConfig(
+            GitHubCredentialConfig(
+                mode: .managed, sshPrivateKey: fakeKey,
+                commitName: "Ship Bot", commitEmail: "bot@example.com"))
+        defer { cleanup() }
+        #expect(flags.contains("user.name=Ship Bot"))
+        #expect(flags.contains("user.email=bot@example.com"))
     }
 
     @Test func commitConfigManagedWithoutKeyStaysOffHostKey() {
