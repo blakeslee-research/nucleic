@@ -11,8 +11,8 @@ import Testing
     @Test func productionDefaultsAllowLongQuietPhases() {
         let config = ProcessStallConfig.default
         #expect(config.sampleIntervalNanos == 5 * 1_000_000_000)
-        #expect(config.idleThresholdNanos == 90 * 1_000_000_000)
-        #expect(config.consecutiveStalledSamples == 3)
+        #expect(config.idleThresholdNanos == 300 * 1_000_000_000)
+        #expect(config.lowCPUSustainNanos == 60 * 1_000_000_000)
     }
 
     /// A `ProcessHandle` whose `lastActivityNanos` and exit are driven by the test.
@@ -96,12 +96,12 @@ import Testing
         return latch.didFire
     }
 
-    /// Fast config for the tests: sample every 20ms, consider ≥10ms of silence idle, alert after 2
-    /// consecutive stalled samples.
+    /// Fast config for the tests: sample every 20ms, consider ≥10ms of silence idle, require ~40ms
+    /// (2 samples) of sustained near-zero CPU before alerting.
     private var fastConfig: ProcessStallConfig {
         ProcessStallConfig(
             sampleIntervalNanos: 20_000_000, idleThresholdNanos: 10_000_000,
-            cpuFractionThreshold: 0.02, consecutiveStalledSamples: 2)
+            cpuFractionThreshold: 0.02, lowCPUSustainNanos: 40_000_000)
     }
 
     @Test func alertsWhenSilentAndIdleCPU() async {
@@ -156,7 +156,7 @@ import Testing
         // clears the idle window for the next sample and the monitor sees recovery.
         let config = ProcessStallConfig(
             sampleIntervalNanos: 20_000_000, idleThresholdNanos: 300_000_000,
-            cpuFractionThreshold: 0.02, consecutiveStalledSamples: 2)
+            cpuFractionThreshold: 0.02, lowCPUSustainNanos: 40_000_000)
         let monitor = ProcessStallMonitor(
             handle: handle, config: config, cpuSampler: nil,
             onStall: { _ in stalled.fire() },

@@ -36,6 +36,9 @@ struct RootView: View {
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
+    /// The sidebar session row whose "Rename" alert is open (nil = none), plus its draft text.
+    @State private var renamingSession: SessionSummary?
+    @State private var renameSessionDraft = ""
     /// The project whose "Convert to Nucleic Control…" sheet is open (nil = none).
     @State private var convertingProject: Project?
     /// Global panel-layout state (left/right/bottom panels around the chat), shared
@@ -314,6 +317,19 @@ struct RootView: View {
                 renamingProject = nil
             }
         }
+        .alert("Rename chat", isPresented: .init(
+            get: { renamingSession != nil },
+            set: { if !$0 { renamingSession = nil } })
+        ) {
+            TextField("Name", text: $renameSessionDraft)
+            Button("Cancel", role: .cancel) { renamingSession = nil }
+            Button("Rename") {
+                if let summary = renamingSession {
+                    Task { await store.renameSession(summary, to: renameSessionDraft) }
+                }
+                renamingSession = nil
+            }
+        }
         .confirmationDialog(
             "Delete “\(deletingProject?.name ?? "")”?",
             isPresented: .init(get: { deletingProject != nil }, set: { if !$0 { deletingProject = nil } }),
@@ -426,20 +442,20 @@ struct RootView: View {
         // capsule in the *system* accent color (a saturated blue), which `.tint`
         // cannot override and which drowns out each row's status dot and icons.
         List {
-            // The omnisearch bar leads the list, directly above the mode switcher. Using the
-            // same 8pt horizontal row inset as the switcher (and sitting inside the same list,
-            // so it inherits the list's `safeAreaPadding`) makes it exactly as wide as the
-            // Recents/Queue/Control tab bar below it. Typing here filters the session rows, the
-            // active Recents/Queue/Control pane, and surfaces matching to-dos.
+            // The omnisearch bar leads the list, directly above the mode switcher. It takes no
+            // horizontal row inset of its own, so (sitting inside the same list, inheriting the
+            // list's `safeAreaPadding`) it spans the full row width — exactly as wide as the
+            // pane divider lines below and the mode switcher. Typing here filters the session
+            // rows, the active Recents/Queue/Control pane, and surfaces matching to-dos.
             SearchField(text: $searchText, placeholder: "Search chats & to-dos")
-                .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 8)
+                .padding(.top, 8).padding(.bottom, 8)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
             // The mode switcher rides as a list row (rather than pinned in the VStack above) so
-            // it scrolls away with the content. Match the session rows' content inset (8 — see
-            // `SessionRow` and the embedded queue panels) so the bar's edges line up with
-            // everything below.
+            // it scrolls away with the content. Like the search bar, it takes no horizontal row
+            // inset of its own, so its edges span the full row width and line up with the pane
+            // divider lines below.
             SidebarModeSwitcher(
                 mode: sidebarMode,
                 afmActive: afmActivity.hasActivity,
@@ -447,7 +463,7 @@ struct RootView: View {
                 afmFrozen: afmActivity.frozen,
                 deadlocked: !store.deadlockedSessions.isEmpty
             ) { selectMode($0) }
-                .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 8)
+                .padding(.top, 2).padding(.bottom, 8)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -1217,6 +1233,10 @@ struct RootView: View {
                             Task { await store.markSessionDone(summary.id) }
                         }
                         Divider()
+                    }
+                    Button("Rename…", systemImage: "pencil") {
+                        renameSessionDraft = summary.title
+                        renamingSession = summary
                     }
                     Button(summary.favorite ? "Unfavorite" : "Favorite",
                            systemImage: summary.favorite ? "star.slash" : "star") {

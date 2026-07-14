@@ -45,7 +45,7 @@ extension MacVMEngine {
     /// console (the console log lands next to the bundle for diagnosis).
     func runLinuxBootstrapBoot(bundle: MacVMBundle, artifacts: LinuxArtifacts) async throws {
         let initramfs = try ensureBootstrapInitramfs()
-        let payloadDir = try stageProvisioningPayload(rootfsTarball: artifacts.rootfsTarball)
+        let payloadDir = try await stageProvisioningPayload(rootfsTarball: artifacts.rootfsTarball)
         defer { try? FileManager.default.removeItem(at: payloadDir) }
         // The payload rides in as a raw tar on a second virtio-blk disk (not virtiofs): modern Ubuntu
         // arm64 kernels ship virtiofs as a module absent from the busybox initramfs, but virtio_blk is
@@ -170,7 +170,7 @@ extension MacVMEngine {
     /// ``makePayloadDiskImage``): the Ubuntu rootfs tarball, the vsock agent binary, the provisioning
     /// script + systemd units, and the **kernel modules** matching the external kernel (baked into the
     /// rootfs by the bootstrap — the cloud rootfs ships none, and modern kernels modularize vsock/gpu).
-    func stageProvisioningPayload(rootfsTarball: URL) throws -> URL {
+    func stageProvisioningPayload(rootfsTarball: URL) async throws -> URL {
         let fm = FileManager.default
         let dir = storageRoot.appendingPathComponent("linux-prov-payload", isDirectory: true)
         try? fm.removeItem(at: dir)
@@ -180,7 +180,8 @@ extension MacVMEngine {
         let rootfsName = rootfsTarball.pathExtension == "gz" ? "rootfs.tar.gz" : "rootfs.tar.xz"
         try fm.copyItem(at: rootfsTarball, to: dir.appendingPathComponent(rootfsName))
 
-        try fm.copyItem(at: linuxAgentBinaryURL(), to: dir.appendingPathComponent("nucleic-linux-agent"))
+        try fm.copyItem(
+            at: try await ensureLinuxAgentBinary(), to: dir.appendingPathComponent("nucleic-linux-agent"))
         try fm.copyItem(
             at: linuxAsset("guest/nucleic-linux-agent/systemd/nucleic-linux-agent.service"),
             to: dir.appendingPathComponent("nucleic-linux-agent.service"))
@@ -196,7 +197,7 @@ extension MacVMEngine {
         // The AT-SPI semantic agent (docs/LINUX_VM_SEMANTIC_AGENT.md Phase 1): a prebuilt Rust binary +
         // its systemd *user* unit. Optional — if the binary isn't built yet, the base still ships (the
         // host falls back to screenshot + pixel actions), so a missing artifact is a warning, not fatal.
-        if let a11y = try? linuxA11yAgentBinaryURL() {
+        if let a11y = await ensureLinuxA11yAgentBinary() {
             try fm.copyItem(at: a11y, to: dir.appendingPathComponent("nucleic-a11y-agent"))
             try fm.copyItem(
                 at: linuxAsset("guest/nucleic-a11y-agent/systemd/nucleic-a11y-agent.service"),
@@ -269,30 +270,52 @@ extension MacVMEngine {
         return out
     }
 
-    /// Resolve the prebuilt Linux **agent binary**. The Mac host can't compile a Linux binary, so this
-    /// is a build/CI artifact: an explicit path, a bundled resource, or the repo build output. Throws a
-    /// clear, actionable error when absent.
-    func linuxAgentBinaryURL() throws -> URL {
+    /// Resolve the prebuilt Linux **agent binary** (static-C control agent), fetching it if needed. The
+    /// Mac host can't compile a Linux binary, so it's a CI-published artifact: prefer a locally
+    /// built/bundled copy (dev / `LinuxAssets`), else the cached download, else pull it from its GHCR
+    /// image (`MacVMSettings.linuxAgentImage`) and cache it — no manual `build.sh` step required. Throws
+    /// a concise, self-contained error only when the download itself fails (offline / private package).
+    func ensureLinuxAgentBinary() async throws -> URL {
         let fm = FileManager.default
-        let candidates = [
-            linuxAsset("guest/nucleic-linux-agent/build/nucleic-linux-agent"),
-        ]
-        for c in candidates where fm.fileExists(atPath: c.path) { return c }
-        throw MacVMError.provisionFailed(
-            "the Linux guest agent binary is missing. Build it once (in the Linux build container / CI): "
-                + "`guest/nucleic-linux-agent/build.sh`, then rebuild the base.")
+        // 1. A locally built/bundled binary wins (a fresh dev build, or a shipped resource).
+        let local = linuxAsset("guest/nucleic-linux-agent/build/nucleic-linux-agent")
+        if fm.fileExists(atPath: local.path) { return local }
+        // 2. A previously cached download.
+        let cached = linuxArtifactsDir.appendingPathComponent("nucleic-linux-agent")
+        if fm.fileExists(atPath: cached.path) { return cached }
+        // 3. Fetch from GHCR and cache.
+        baseProgress = MacVMBaseProgress(
+            phase: .installing, fraction: nil, detail: "Downloading the Linux guest agent")
+        try fm.createDirectory(at: linuxArtifactsDir, withIntermediateDirectories: true)
+        do {
+            try await OCIArtifact.fetchSingleBlob(imageRef: MacVMSettings.linuxAgentImage, to: cached)
+        } catch {
+            throw MacVMError.provisionFailed(
+                "couldn't download the Linux guest agent from \(MacVMSettings.linuxAgentImage): "
+                    + "\(error). Check your network connection and try again.")
+        }
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cached.path)
+        return cached
     }
 
-    /// Resolve the prebuilt Linux **a11y (AT-SPI) agent binary** (Rust). Also a build/CI artifact; its
-    /// absence is non-fatal (the caller ships the base without semantic ax_* and the host falls back to
-    /// pixels), so this returns `nil` rather than throwing when it isn't built.
-    func linuxA11yAgentBinaryURL() throws -> URL {
+    /// Resolve the prebuilt Linux **a11y (AT-SPI) agent binary** (Rust), fetching it if needed. Like
+    /// ``ensureLinuxAgentBinary`` but **best-effort**: its absence is non-fatal (the base ships without
+    /// semantic ax_* and the host falls back to pixels), so a missing local copy *and* a failed
+    /// download both yield `nil` rather than throwing.
+    func ensureLinuxA11yAgentBinary() async -> URL? {
         let fm = FileManager.default
-        let candidate = linuxAsset("guest/nucleic-a11y-agent/build/nucleic-a11y-agent")
-        guard fm.fileExists(atPath: candidate.path) else {
-            throw MacVMError.provisionFailed("the Linux a11y agent binary is not built")
+        let local = linuxAsset("guest/nucleic-a11y-agent/build/nucleic-a11y-agent")
+        if fm.fileExists(atPath: local.path) { return local }
+        let cached = linuxArtifactsDir.appendingPathComponent("nucleic-a11y-agent")
+        if fm.fileExists(atPath: cached.path) { return cached }
+        try? fm.createDirectory(at: linuxArtifactsDir, withIntermediateDirectories: true)
+        do {
+            try await OCIArtifact.fetchSingleBlob(imageRef: MacVMSettings.linuxA11yAgentImage, to: cached)
+        } catch {
+            return nil  // best-effort: ship the base without the semantic agent
         }
-        return candidate
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cached.path)
+        return cached
     }
 
     /// Resolve a repo-relative Linux asset. Order: `NUCLEIC_LINUX_ASSETS` override, a bundled

@@ -300,6 +300,28 @@ import Testing
         #expect(labels.allSatisfy { !$0.isEmpty })
     }
 
+    @Test func linuxBaseProgressLabelsAreLinuxWordedNotMacOS() {
+        // The settings checklist renders these for a Linux build too; they must not say "macOS".
+        let phases: [MacVMBaseProgress.Phase] = [.downloadingRestoreImage, .installing, .provisioning, .ready]
+        for phase in phases {
+            let label = MacVMBaseProgress(phase: phase).label(for: .linux)
+            #expect(!label.isEmpty)
+            #expect(!label.contains("macOS"))
+            #expect(!label.contains("restore image"))
+        }
+        #expect(MacVMBaseProgress(phase: .ready).label(for: .linux) == "Base Linux image ready")
+        // The macOS phrasing stays macOS-worded.
+        #expect(MacVMBaseProgress(phase: .ready).label(for: .macOS) == "Base macOS image ready")
+    }
+
+    @Test func provisionErrorDescriptionIsOSNeutral() {
+        // A Linux base-build failure flows through the shared MacVMError, so its prefix must not
+        // hardcode "macOS" (the wrapped detail names the OS).
+        let desc = String(describing: MacVMError.provisionFailed("the Linux guest agent is missing"))
+        #expect(!desc.contains("macOS"))
+        #expect(desc.hasPrefix("Failed to provision the base VM:"))
+    }
+
     // MARK: - Base status (bundle.json ⇄ MacVMBaseStatus, provisioning readback)
 
     @Test func baseStatusJSONRoundTripsAndDefaultsMissingKeys() {
