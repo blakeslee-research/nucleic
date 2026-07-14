@@ -12,10 +12,11 @@ import Security
 /// readable, then stores an independent copy through `KeychainOwnedAccess`. It never asks for access
 /// and never mutates Claude's item.
 ///
-/// The broker temporarily stages a 0600 `.credentials.json` for the official CLI's refresh command,
-/// adopts the rotated result with newest-wins reconciliation, then removes the file before starting
-/// a user session. Legacy sandbox credentials remain adoptable for crash recovery and migration from
-/// older builds.
+/// Nucleic mediates the OAuth flow itself (``ClaudeOAuth`` via ``ClaudeCredentialBroker``): sign-in
+/// and refresh both write the rotated result here with newest-wins reconciliation, and the broker
+/// briefly exports a 0600 `.credentials.json` into a session home only to seed the container, then
+/// removes it. Legacy sandbox credentials — and a login completed by the external `claude` CLI —
+/// remain adoptable for crash recovery and migration from older builds.
 public enum ClaudeLoginKeychain {
     #if canImport(Security)
     private static let ownedService = "xyz.blakeslee.nucleic.credentials"

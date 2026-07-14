@@ -1355,8 +1355,9 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Claude authentication
 
-    /// Drive the official Claude browser login as a background child process. The CLI owns OAuth;
-    /// Nucleic owns progress, error presentation, and importing the resulting credential.
+    /// Sign in to Claude through Nucleic's own OAuth flow (PKCE + loopback redirect capture). The
+    /// browser stays Anthropic-owned; Nucleic owns the exchange, persistence, progress, and errors —
+    /// no external terminal or `claude` CLI login. The stored credential feeds the Covalence mesh.
     public func loginClaude() async {
         guard !claudeLoginInProgress else { return }
         guard let claudeCredentialBroker else {
