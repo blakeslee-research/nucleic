@@ -6749,8 +6749,9 @@ public final class AppStore: ConflictArbiter {
     /// `minInterval` (coalesces the per-turn refreshes that parallel sessions fire) or if
     /// we're in a post-429 backoff. On a 429 it backs off for 5 minutes; any other
     /// failure (logged out, offline, token expired, endpoint change) just leaves the last
-    /// good value in place — the next `claude` run refreshes the keychain token and the
-    /// next poll recovers.
+    /// good value in place. Nucleic refreshes the subscription token itself through the credential
+    /// broker before each fetch, so usage self-heals across token expiry without waiting on a
+    /// session turn or the external CLI.
     public func refreshSubscriptionUsage(minInterval: TimeInterval = 90) async {
         let now = Date()
         if let backoff = usageBackoffUntil, now < backoff { return }
@@ -6758,7 +6759,13 @@ public final class AppStore: ConflictArbiter {
         lastUsageFetchAt = now
         do {
             let before = subscriptionUsage
-            subscriptionUsage = try await SubscriptionUsageFetcher.fetch()
+            // Route through the broker so an access token near/past expiry is refreshed via
+            // Nucleic's own OAuth first; fall back to the raw mediated token if no broker is wired.
+            if let token = await claudeCredentialBroker?.freshAccessToken() {
+                subscriptionUsage = try await SubscriptionUsageFetcher.fetch(token: token)
+            } else {
+                subscriptionUsage = try await SubscriptionUsageFetcher.fetch()
+            }
             usageBackoffUntil = nil
             // Paired phones mirror these gauges off the dashboard; re-push on change only,
             // so the steady-state poll doesn't re-send an identical snapshot every 2 min.
