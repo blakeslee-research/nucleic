@@ -3292,6 +3292,18 @@ private final class NWByteConn: ByteConn, @unchecked Sendable {
 /// suspended on an approval holds no thread (no read is in flight between request and response). The
 /// control plane's live connection count is small (one MCP connection plus short-lived interceptor
 /// posts per container), so a thread parked on `read` per live connection is acceptable.
+///
+/// **fd lifetime (load-bearing).** `close()` only `shutdown(2)`s the socket; the descriptor itself
+/// is released exactly once, in `deinit`, and every offloaded read/write block captures `self` — so
+/// the fd *number* cannot be recycled while any block that could still pass it to the kernel is in
+/// flight. A straggler `receive`/`send` after `close()` sees the shut-down socket (instant EOF /
+/// EPIPE), never a stranger's descriptor. The previous revision `close(2)`d in `close()`: the serve
+/// loop's next `receive` — dispatched concurrently with an SSE handler's mid-loop `close()` (see
+/// `respondStreamingToolCall`) — could then issue a blocking `read(2)` on a number the kernel had
+/// already handed to a NEW fd (another session's MCP socket, a container's stdio channel…), parking
+/// a global-queue thread forever on — and stealing bytes from — an unrelated stream. Those zombie
+/// threads/reads accumulated until every container session's stdio stalled at once (the "produced
+/// no output within 60s / stdio transport stalled" lockup).
 private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
@@ -3308,37 +3320,61 @@ private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
         #endif
     }
 
+    deinit {
+        // The sole close(2) of the descriptor. Every offloaded block strongly captures `self`, so
+        // deinit is ordered after the last kernel call that could reference this fd number.
+        posixCloseFD(fd)
+    }
+
+    private var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
     func receive(maxLength: Int) async throws -> Data? {
-        let fd = self.fd
-        return try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                var buffer = [UInt8](repeating: 0, count: maxLength)
-                while true {
-                    let n = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, maxLength) }
-                    if n > 0 {
-                        cont.resume(returning: Data(buffer[0..<n]))
-                    } else if n == 0 {
-                        cont.resume(returning: nil)
-                    } else if errno == EINTR {
-                        continue
-                    } else {
-                        cont.resume(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+        // Fast EOF once closed (the serve loop re-enters receive after an SSE handler's mid-loop
+        // close). Racing closes are safe regardless: the fd stays valid until deinit, and shutdown
+        // makes a late read return 0.
+        guard !isClosed else { return nil }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var buffer = [UInt8](repeating: 0, count: maxLength)
+                    while true {
+                        let n = buffer.withUnsafeMutableBytes {
+                            read(self.fd, $0.baseAddress, maxLength)
+                        }
+                        if n > 0 {
+                            cont.resume(returning: Data(buffer[0..<n]))
+                        } else if n == 0 {
+                            cont.resume(returning: nil)
+                        } else if errno == EINTR {
+                            continue
+                        } else {
+                            cont.resume(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+                        }
+                        return
                     }
-                    return
                 }
             }
+        } onCancel: {
+            // Task cancellation (server stop / connection teardown) can't interrupt a blocking
+            // read(2); shutting the socket down wakes the parked read with EOF so the serve loop
+            // actually exits instead of stranding the thread until the peer hangs up.
+            self.close()
         }
     }
 
     func send(_ data: Data) async throws {
-        let fd = self.fd
+        guard !isClosed else { throw POSIXError(.EPIPE) }
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 let result: Result<Void, Error> = data.withUnsafeBytes { raw in
                     guard let base = raw.baseAddress else { return .success(()) }
                     var offset = 0
                     while offset < raw.count {
-                        let n = writeNoSigpipe(fd, base + offset, raw.count - offset)
+                        let n = writeNoSigpipe(self.fd, base + offset, raw.count - offset)
                         if n > 0 {
                             offset += n
                         } else if n < 0 && errno == EINTR {
@@ -3359,8 +3395,9 @@ private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
         defer { lock.unlock() }
         guard !closed else { return }
         closed = true
+        // Wakes any parked read with EOF and fails later writes with EPIPE/ENOTCONN. Deliberately
+        // NO close(2) here — deinit releases the descriptor (see the class comment).
         shutdown(fd, Int32(SHUT_RDWR))  // Glibc spells the constant as Int; Int32 on both platforms
-        posixCloseFD(fd)
     }
 }
 

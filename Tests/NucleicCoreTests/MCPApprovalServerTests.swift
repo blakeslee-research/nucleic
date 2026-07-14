@@ -739,6 +739,113 @@ import Testing
         #expect(await captured.argv == ["merge", "feature/x"])
     }
 
+    /// Like ``unixRequest`` but an SSE-eliciting `tools/call`: keep-alive request (no
+    /// `Connection: close`) with `Accept: text/event-stream`, so the server answers as a stream and
+    /// closes the connection itself (`respondStreamingToolCall`). Reads to EOF; returns the raw text.
+    func unixSSEToolCall(
+        socketPath: String, token: String, id: Int
+    ) async throws -> String {
+        let body: JSONValue = [
+            "jsonrpc": "2.0", "id": .number(Double(id)), "method": "tools/call",
+            "params": [
+                "name": "approve",
+                "arguments": [
+                    "tool_name": "Bash", "input": ["command": "true"],
+                    "tool_use_id": .string("t\(id)"),
+                ],
+            ],
+        ]
+        let bodyData = try body.encodedData()
+        var head = "POST /mcp HTTP/1.1\r\nHost: nucleic\r\n"
+        head += "Content-Type: application/json\r\n"
+        head += "Accept: application/json, text/event-stream\r\n"
+        head += "Authorization: Bearer \(token)\r\n"
+        head += "Content-Length: \(bodyData.count)\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(bodyData)
+
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+                guard fd >= 0 else {
+                    cont.resume(throwing: POSIXError(.EIO))
+                    return
+                }
+                defer { close(fd) }
+                var addr = sockaddr_un()
+                addr.sun_family = sa_family_t(AF_UNIX)
+                let pathBytes = Array(socketPath.utf8)
+                let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+                withUnsafeMutablePointer(to: &addr.sun_path) { raw in
+                    raw.withMemoryRebound(to: CChar.self, capacity: capacity) { dst in
+                        for (i, b) in pathBytes.enumerated() { dst[i] = CChar(bitPattern: b) }
+                        dst[pathBytes.count] = 0
+                    }
+                }
+                let rc = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+                guard rc == 0 else {
+                    cont.resume(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+                    return
+                }
+                payload.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var off = 0
+                    while off < raw.count {
+                        let n = write(fd, base + off, raw.count - off)
+                        if n > 0 { off += n } else { break }
+                    }
+                }
+                var received = Data()
+                var buf = [UInt8](repeating: 0, count: 1 << 16)
+                while true {
+                    let n = buf.withUnsafeMutableBytes { read(fd, $0.baseAddress, 1 << 16) }
+                    if n > 0 { received.append(contentsOf: buf[0..<n]) } else { break }
+                }
+                cont.resume(returning: String(decoding: received, as: UTF8.self))
+            }
+        }
+    }
+
+    @Test func unixSocketSurvivesSSECloseReceiveRace() async throws {
+        // Regression for the "container stdio transport stalled" lockup. An SSE-streamed
+        // `tools/call` closes its connection server-side mid-serve-loop
+        // (`respondStreamingToolCall` → `conn.close()`), racing the loop's next `receive`. The old
+        // `UnixSocketByteConn.close()` released the fd NUMBER immediately, so that racing receive
+        // could issue a blocking read(2) on a *recycled* descriptor — parking a global-queue thread
+        // forever on (and stealing bytes from) whatever unrelated stream inherited the number:
+        // another session's MCP socket, a container's stdout vsock channel. Zombie threads/reads
+        // accumulated until every container session stalled at once. Now `close()` only shuts the
+        // socket down (the fd is released at deinit, pinned by any in-flight block), so a straggler
+        // read gets EOF and fresh connections keep serving. Each round does an SSE call and then
+        // IMMEDIATELY dials a new connection — the window where fd-number reuse was likeliest;
+        // under the old code this loop wedged (stolen request bytes → the client never gets EOF).
+        let socket = "/tmp/nuc-sse-\(UUID().uuidString.prefix(8)).sock"
+        let server = MCPApprovalServer()
+        _ = try await server.start(unixSocketPath: socket)
+        defer { Task { await server.stop() } }
+        // An instant decision: the faster the handler, the wider the old close-vs-receive race.
+        await server.register(token: "sse") { _ in .deny(message: "n/a") }
+
+        for round in 0..<10 {
+            let sse = try await unixSSEToolCall(socketPath: socket, token: "sse", id: round)
+            #expect(sse.contains("text/event-stream"), "round \(round): \(sse)")
+            // The decision rides as a JSON-stringified object inside the MCP text content block,
+            // so in the raw SSE bytes its quotes arrive escaped.
+            #expect(sse.contains(#"\"behavior\":\"deny\""#), "round \(round): \(sse)")
+            let follow = try await unixRequest(
+                socketPath: socket, route: "/mcp", token: "sse",
+                body: ["jsonrpc": "2.0", "id": 1, "method": "initialize"])
+            #expect(follow.status == 200, "round \(round)")
+            #expect(
+                follow.body?["result"]?["serverInfo"]?["name"]?.stringValue == "nucleic-approval",
+                "round \(round)")
+        }
+    }
+
     @Test func unixSocketStartSelfHealsAfterFileRemoved() async throws {
         // The core self-heal: the shared control server is long-lived, so if its socket file is
         // unlinked out from under it (a `/tmp`-style reaper, a container teardown), the next session's
