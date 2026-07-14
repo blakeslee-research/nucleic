@@ -235,6 +235,54 @@ import Testing
         #expect(cc.canSyncRoster == false)
     }
 
+    // MARK: Account-level synced settings (SyncedSettings)
+
+    @Test func syncedSettingsRoundTrips() throws {
+        #expect(try roundTrip(SyncedSettings(resolveApprovalsViaCloud: true)).resolveApprovalsViaCloud == true)
+        #expect(try roundTrip(SyncedSettings(resolveApprovalsViaCloud: false)).resolveApprovalsViaCloud == false)
+    }
+
+    /// A peer that predates the field decodes it as the resting default (feature off).
+    @Test func syncedSettingsTolerateMissingField() throws {
+        struct Empty: Codable {}
+        let decoded = try CBORDecoder().decode(SyncedSettings.self, from: CBOREncoder().encode(Empty()))
+        #expect(decoded == .default)
+        #expect(decoded.resolveApprovalsViaCloud == false)
+    }
+
+    @Test func settingsMessagesRoundTripBothDirections() throws {
+        let on = SyncedSettings(resolveApprovalsViaCloud: true)
+        #expect(try roundTrip(ClientMsg.updateSettings(on)) == .updateSettings(on))
+        #expect(try roundTrip(HostMsg.settings(on)) == .settings(on))
+    }
+
+    @Test func welcomeCarriesSettings() throws {
+        let welcome = Welcome(
+            grantedScope: .approve, host: HostInfo(hostID: "h", hostName: "Mac"),
+            capabilities: WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: []),
+            settings: SyncedSettings(resolveApprovalsViaCloud: true))
+        #expect(try roundTrip(welcome).settings?.resolveApprovalsViaCloud == true)
+        // A host that predates the field omits it → the device keeps its own default.
+        let bare = Welcome(
+            grantedScope: .approve, host: HostInfo(hostID: "h", hostName: "Mac"),
+            capabilities: WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: []))
+        #expect(try roundTrip(bare).settings == nil)
+    }
+
+    @Test func capabilitiesCarryCanSyncSettings() throws {
+        let caps = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canSyncSettings: true)
+        #expect(try roundTrip(caps).canSyncSettings == true)
+    }
+
+    /// A host that predates `canSyncSettings` decodes it as false → the client never sends
+    /// `updateSettings` and never expects `HostMsg.settings`.
+    @Test func capabilitiesTolerateMissingCanSyncSettings() throws {
+        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        let decoded = try CBORDecoder().decode(WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
+        #expect(decoded.canSyncSettings == false)
+    }
+
     // MARK: Mesh P4 remainder — PeerAddresses, Hello/Welcome addresses, addressUpdate
 
     private let addresses = PeerAddresses(

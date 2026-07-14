@@ -82,6 +82,16 @@ public enum GitHubCredentialSettings {
     /// connectivity they need (a custom `Hostname`/`Port`, a `ProxyCommand`, etc.) without reopening
     /// the door to their identities. Plain text, not a secret; empty/absent → none.
     public static let sshConfigKey = "nucleic.github.sshConfig"
+    /// Optional override for the git author/committer **name** a host commit uses when a Nucleic-managed
+    /// key is configured. Empty/absent → the Managed Git identity's default name (`ManagedGitIdentity
+    /// .name`, "Nucleic"). Only meaningful in `.managed` mode. Plain text, not a secret.
+    public static let managedCommitNameKey = "nucleic.github.managedCommitName"
+    /// Optional override for the git author/committer **email** a host commit uses when a Nucleic-managed
+    /// key is configured. Empty/absent → the commit keeps the repo's own configured `user.email` (Nucleic
+    /// doesn't override it), so a managed-key commit is attributed to — and verifiable against — the
+    /// user's own GitHub account (whose signing key the managed key is). Set this only to force a
+    /// specific committer email. Only meaningful in `.managed` mode. Plain text, not a secret.
+    public static let managedCommitEmailKey = "nucleic.github.managedCommitEmail"
 
     public static var authMode: GitHubAuthMode {
         GitHubAuthMode(rawValue: UserDefaults.standard.string(forKey: authModeKey) ?? "") ?? .none
@@ -103,6 +113,21 @@ public enum GitHubCredentialSettings {
     /// The user's extra OpenSSH config for Managed Git, or `nil` when none is set.
     public static var sshConfig: String? {
         let v = (UserDefaults.standard.string(forKey: sshConfigKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
+    /// The Managed Git author/committer name override, or `nil` when unset (use the default "Nucleic").
+    public static var managedCommitName: String? {
+        let v = (UserDefaults.standard.string(forKey: managedCommitNameKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
+    /// The Managed Git author/committer email override, or `nil` when unset (keep the repo's own
+    /// `user.email`).
+    public static var managedCommitEmail: String? {
+        let v = (UserDefaults.standard.string(forKey: managedCommitEmailKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
     }
@@ -264,6 +289,11 @@ public enum ManagedSSHKeyError: Error, LocalizedError {
 /// user. Every other credential mode keeps the human's own `user.name`/`user.email`. Centralized so
 /// the author line, the `Co-authored-by:` trailer, and the `-c user.name`/`user.email` commit flags
 /// all agree on one identity.
+///
+/// `name`/`email` here are the built-in *defaults*; the user can override either in Settings
+/// (`GitHubCredentialSettings.managedCommitName`/`managedCommitEmail`). By default the email is left
+/// unset so a managed-key commit keeps the repo's own configured `user.email` — that way the commit is
+/// attributed to, and verifiable against, the GitHub account whose signing key the managed key is.
 public enum ManagedGitIdentity {
     public static let name = "Nucleic"
     public static let email = "nucleic@blakeslee.xyz"
@@ -290,6 +320,12 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
     /// `nil`/empty for none. Applied in `.ssh`/`.managed` mode: written to a file `ssh -F` points at,
     /// so connectivity directives are honored while identity/agent stay pinned on the command line.
     public var sshConfig: String?
+    /// Override for the Managed Git author/committer **name** (`.managed` mode). `nil` → the default
+    /// `ManagedGitIdentity.name`.
+    public var commitName: String?
+    /// Override for the Managed Git author/committer **email** (`.managed` mode). `nil` → don't
+    /// override, so the commit keeps the repo's own `user.email` (attributed to the user's account).
+    public var commitEmail: String?
 
     public init(
         mode: GitHubAuthMode,
@@ -299,7 +335,9 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
         signCommits: Bool = false,
         ghForceSSH: Bool = false,
         gitForceSSH: Bool = false,
-        sshConfig: String? = nil
+        sshConfig: String? = nil,
+        commitName: String? = nil,
+        commitEmail: String? = nil
     ) {
         self.mode = mode
         self.token = token
@@ -309,6 +347,8 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
         self.ghForceSSH = ghForceSSH
         self.gitForceSSH = gitForceSSH
         self.sshConfig = sshConfig
+        self.commitName = commitName
+        self.commitEmail = commitEmail
     }
 
     /// Read the live app-level config from `UserDefaults` + the Keychain. The SSH secret is sourced
@@ -337,7 +377,9 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
             signCommits: GitHubCredentialSettings.signCommitsWithSSHKey,
             ghForceSSH: GitHubCredentialSettings.ghForceSSH,
             gitForceSSH: GitHubCredentialSettings.gitForceSSH,
-            sshConfig: GitHubCredentialSettings.sshConfig)
+            sshConfig: GitHubCredentialSettings.sshConfig,
+            commitName: GitHubCredentialSettings.managedCommitName,
+            commitEmail: GitHubCredentialSettings.managedCommitEmail)
     }
 
     /// True when the selected mode actually has a usable secret behind it.
@@ -367,11 +409,16 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
     /// Nucleic-managed key — that key is Nucleic's own git identity, so a commit it makes (and signs)
     /// is attributed to Nucleic (`ManagedGitIdentity`) rather than to the host user. Every other mode
     /// returns `nil`, leaving the commit on the human's own `user.name`/`user.email` (prior behavior).
-    /// Consumed by `GitHubCredentialProvisioner.commitConfig` as `-c user.name`/`-c user.email`. Note
-    /// it depends only on the *mode* (that the user chose a managed key), not on whether the private
-    /// half is loadable — so Nucleic is credited as author even in the rare case it can't sign.
-    public var commitIdentity: (name: String, email: String)? {
-        mode == .managed ? (ManagedGitIdentity.name, ManagedGitIdentity.email) : nil
+    ///
+    /// `name` is always resolved (the `commitName` override, else the default "Nucleic"). `email` is
+    /// **optional**: `nil` means *don't* override the email, so the commit keeps the repo's own
+    /// configured `user.email` — attributing the commit to, and letting GitHub verify it against, the
+    /// account whose signing key the managed key is. A non-nil `email` (the `commitEmail` override)
+    /// forces a specific committer email instead. Consumed by `commitConfig` as `-c user.name` (and
+    /// `-c user.email` only when non-nil). Depends only on the *mode* (that the user chose a managed
+    /// key), not on whether the private half is loadable — so Nucleic is credited even if it can't sign.
+    public var commitIdentity: (name: String, email: String?)? {
+        mode == .managed ? (name: commitName ?? ManagedGitIdentity.name, email: commitEmail) : nil
     }
 }
 
@@ -664,10 +711,12 @@ public enum GitHubCredentialProvisioner {
     /// the Nucleic-managed key**, plus the `cleanup()` that shreds the temp key. Wraps `commitSigning`
     /// (the key material) and adds the two things it doesn't:
     ///
-    ///   • **Identity** — when a managed key is configured (`config.commitIdentity`), `user.name`/
-    ///     `user.email` are set to the Managed Git identity, so the shipped commit is attributed to
-    ///     Nucleic rather than the host user (matching the Nucleic-owned key that signs it). A user
-    ///     `.ssh` key keeps the human's own identity, so their attribution is unchanged.
+    ///   • **Identity** — when a managed key is configured (`config.commitIdentity`), `user.name` is
+    ///     set to the Managed Git identity (default "Nucleic", overridable in Settings), so the shipped
+    ///     commit is attributed to Nucleic rather than the host user. The committer **email** is left on
+    ///     the repo's own `user.email` by default (so GitHub can verify the commit against the account
+    ///     whose signing key the managed key is); a Settings override forces a specific email. A user
+    ///     `.ssh` key keeps the human's own identity entirely, so their attribution is unchanged.
     ///   • **No host-key fallback** — when a managed key is configured but can't sign right now (its
     ///     private half isn't loadable), the commit is left explicitly UNSIGNED (`commit.gpgsign=
     ///     false`) rather than silently falling through to the host's ambient `user.signingkey` — the
@@ -687,7 +736,12 @@ public enum GitHubCredentialProvisioner {
     ) -> (flags: [String], env: [String: String], cleanup: @Sendable () -> Void) {
         var flags: [String] = []
         if let identity = config.commitIdentity {
-            flags += ["-c", "user.name=\(identity.name)", "-c", "user.email=\(identity.email)"]
+            flags += ["-c", "user.name=\(identity.name)"]
+            // Only override the email when the user set an explicit one; otherwise leave the commit on
+            // the repo's own `user.email`, so it's attributed to / verifiable against their account.
+            if let email = identity.email {
+                flags += ["-c", "user.email=\(email)"]
+            }
         }
         let (signFlags, env, cleanup) = commitSigning(config)
         if !signFlags.isEmpty {

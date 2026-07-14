@@ -7881,7 +7881,14 @@ public final class AppStore: ConflictArbiter {
             })
 
         while true {
-            let enabled = SyncTransportSetting.resolveEnabled()
+            var enabled = SyncTransportSetting.resolveEnabled()
+            // Cloud lock-screen approvals (SyncedSettings.resolveApprovalsViaCloud) require this
+            // Mac to be reachable in the relay room, so force the Nucleic Private Relay data-path
+            // on whenever the account opted in — the macOS Settings checkbox locks to match, and
+            // the phone routes Live-Activity approvals relay-first.
+            if UserDefaults.standard.bool(forKey: SyncedSettings.resolveApprovalsViaCloudKey) {
+                enabled.insert(.relay)
+            }
             var health: [SyncTransportHint: String] = [:]
             var children: [(transport: SyncTransportHint, listener: any SyncListener)] = []
 
@@ -8943,6 +8950,46 @@ public final class AppStore: ConflictArbiter {
         syncBroadcastContinuation?.yield(event)
     }
 
+    // MARK: - Account-level synced settings (SyncedSettings)
+
+    /// The account-level synced settings this host holds, backed by `UserDefaults` so the value
+    /// survives a restart and the macOS Settings toggle, the sync layer, and this bridge all read
+    /// the one source of truth (`SyncedSettings.resolveApprovalsViaCloudKey`).
+    public var syncedSettings: SyncedSettings {
+        SyncedSettings(
+            resolveApprovalsViaCloud:
+                UserDefaults.standard.bool(forKey: SyncedSettings.resolveApprovalsViaCloudKey))
+    }
+
+    /// Apply a device's requested `SyncedSettings` change (`ClientMsg.updateSettings`): persist it,
+    /// enforce the dependent host state, and broadcast the authoritative value so every device
+    /// converges. The one dependent today is the relay: a lock-screen approval resolved over the
+    /// Nucleic Edge can only reach this Mac if it's actually in the relay room, so turning the
+    /// feature on forces the relay data-path method on (and bounces remote access to bring the
+    /// listener up now); `startSyncServer` re-applies the same union on every start so it stays on.
+    public func updateSyncedSettings(_ settings: SyncedSettings) async {
+        UserDefaults.standard.set(
+            settings.resolveApprovalsViaCloud, forKey: SyncedSettings.resolveApprovalsViaCloudKey)
+        if settings.resolveApprovalsViaCloud { enforceRelayForCloudApprovals() }
+        // Fan the new value out to every connected device. A device that misses this (e.g. its
+        // link bounced with the relay restart below) re-reads the authoritative value from
+        // `Welcome.settings` on reconnect, so convergence doesn't depend on this broadcast landing.
+        broadcast(.settings(settings))
+    }
+
+    /// Force the Nucleic Private Relay data-path (`SyncTransportHint.relay`) into the enabled
+    /// method set so this Mac joins its relay room, then bounce remote access if it's running so
+    /// the relay leg comes up immediately (the listener set is read at start). A no-op when the
+    /// relay is already enabled.
+    private func enforceRelayForCloudApprovals() {
+        var set = SyncTransportSetting.resolveEnabled()
+        guard !set.contains(.relay) else { return }
+        set.insert(.relay)
+        SyncTransportSetting.saveEnabled(set)
+        guard syncRunning else { return }
+        Task { await self.stopSyncServer(); await self.startSyncServer() }
+    }
+
     /// The model/effort catalog projected to paired phones. Injected by the app layer at
     /// startup because `ModelCatalog` lives in NucleicApp; `.empty` until then (a phone that
     /// receives an empty catalog falls back to its built-in effort list).
@@ -9094,7 +9141,11 @@ extension AppStore: SyncHostBridge {
             // Mesh dispatch: this host answers `startChat(requestID:)` with a correlated,
             // idempotent `chatStarted` (whether it *accepts* is the Settings toggle, checked
             // per request — the capability is the protocol contract, not the policy).
-            canAcknowledgeDispatch: true)
+            canAcknowledgeDispatch: true,
+            // Account-level settings sync: this host stamps `SyncedSettings` into `Welcome`,
+            // applies `updateSettings`, and broadcasts `HostMsg.settings`. Every AppStore-backed
+            // host (cockpit or runner) speaks it.
+            canSyncSettings: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg

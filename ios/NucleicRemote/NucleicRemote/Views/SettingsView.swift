@@ -115,6 +115,20 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("Resolve over Nucleic Edge", isOn: Binding(
+                        get: { store.syncedSettings.resolveApprovalsViaCloud },
+                        set: { store.updateSyncedSettings(
+                            SyncedSettings(resolveApprovalsViaCloud: $0)) }))
+                } header: {
+                    Text("Lock-screen approvals")
+                } footer: {
+                    Text("Send Approve/Deny from the Live Activity to your Mac through the Nucleic "
+                         + "relay, so a decision lands even when this iPhone is locked or off your "
+                         + "Wi-Fi. When off, the lock-screen buttons open Nucleic to approve "
+                         + "locally instead. Synced with your Mac.")
+                }
+
+                Section {
                     Toggle("Show lock events", isOn: $showLockEvents)
                     Toggle("Show advanced detail", isOn: $showRaw)
                 } header: {
