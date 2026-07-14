@@ -998,7 +998,7 @@ public final class AppStore: ConflictArbiter {
     private var meshPathMonitor: MeshPathMonitor?
     #endif
     /// The host's relay account (mesh P2): PoP enrollment + membership minting. Built when
-    /// the sync server starts with the Nucleic Private Relay method enabled; nil otherwise —
+    /// the sync server starts with the Covalence method enabled; nil otherwise —
     /// the membership provider passed to `SyncHost` reads it, so it mints only while the
     /// method is on.
     private var relayAccess: RelayAccess?
@@ -7928,7 +7928,7 @@ public final class AppStore: ConflictArbiter {
         while true {
             var enabled = SyncTransportSetting.resolveEnabled()
             // Cloud lock-screen approvals (SyncedSettings.resolveApprovalsViaCloud) require this
-            // Mac to be reachable in the relay room, so force the Nucleic Private Relay data-path
+            // Mac to be reachable in the relay room, so force the Covalence data-path
             // on whenever the account opted in — the macOS Settings checkbox locks to match, and
             // the phone routes Live-Activity approvals relay-first.
             if UserDefaults.standard.bool(forKey: SyncedSettings.resolveApprovalsViaCloudKey) {
@@ -8069,7 +8069,7 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Enroll with the Nucleic Private Relay (X25519 proof-of-possession, mesh P2) and open
+    /// Enroll with the Covalence Relay (X25519 proof-of-possession, mesh P2) and open
     /// this Mac's room socket. The first connect is awaited so the healthy case commits
     /// green immediately — but a miss (relay unreachable, launch-time network churn: the
     /// dial deliberately races LAN/tailnet bring-up) comes back as the status-row string
@@ -9022,7 +9022,7 @@ public final class AppStore: ConflictArbiter {
         broadcast(.settings(settings))
     }
 
-    /// Force the Nucleic Private Relay data-path (`SyncTransportHint.relay`) into the enabled
+    /// Force the Covalence data-path (`SyncTransportHint.relay`) into the enabled
     /// method set so this Mac joins its relay room, then bounce remote access if it's running so
     /// the relay leg comes up immediately (the listener set is read at start). A no-op when the
     /// relay is already enabled.
@@ -9190,7 +9190,11 @@ extension AppStore: SyncHostBridge {
             // Account-level settings sync: this host stamps `SyncedSettings` into `Welcome`,
             // applies `updateSettings`, and broadcasts `HostMsg.settings`. Every AppStore-backed
             // host (cockpit or runner) speaks it.
-            canSyncSettings: true)
+            canSyncSettings: true,
+            // Covalence direct (SYNC §3.3): relay sessions may upgrade to a hole-punched QUIC
+            // path. Platform-gated (Linux nucleicd has no Network.framework QUIC) and subject
+            // to the NUCLEIC_DIRECT kill switch; the policy is re-checked per offer too.
+            canDirectConnect: DirectPathSetting.platformSupported && DirectPathSetting.enabled())
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg

@@ -69,6 +69,42 @@ a dumb pipe and LAN gets the same guarantees. Swapping transports never touches 
   with the relay whenever reachable. A session can migrate transports mid-stream because
   `SecureChannel` + `seq` cursors make reconnection seamless.
 
+### 3.3 Direct upgrade (Covalence direct)
+
+The relay is a metered pipe, so a relay session **upgrades in the background to a direct
+peer-to-peer path** when the network allows — "Covalence" is the whole internet path (direct
+preferred, relay fallback), and the relay only brokers the first seconds of a session.
+
+- **Relay-first, then upgrade.** The session connects and completes the Noise handshake over
+  the relay exactly as §3.2. Once live, both ends (when both advertised
+  `WireCapabilities.canDirectConnect` / `WireClientCapabilities.canDirectConnect`, the session
+  rides the relay, and the `NUCLEIC_DIRECT` kill switch is off) run a hole punch in the
+  background and migrate the frames to the direct path when it's proven.
+- **Signaling inside Noise.** Candidates (STUN-reflexive + local + global IPv6), NAT class,
+  and a per-attempt secret token are exchanged as `ClientMsg.directOffer`/`.directSelect` and
+  `HostMsg.directAnswer`/`.directGo`/`.directDecline` — over the established E2EE channel, so
+  the relay never sees an address. STUN reflexive addresses come from public STUN servers
+  (`NUCLEIC_STUN_SERVERS`, default Cloudflare + Google); two servers classify the NAT so a
+  symmetric↔symmetric pair skips punching.
+- **Punch + transport.** Both sides UDP-hole-punch each other's candidates (`PunchEngine`);
+  the punch token, exchanged only inside Noise, authenticates the path. The validated,
+  *live* socket then carries a reliable ordered byte stream — **RUDP** (`RUDPFrameChannel`:
+  go-back-N window, cumulative ACKs, keepalives, address-latching) — wrapped as a
+  `FrameChannel`. Noise still rides on top, so the direct path is E2EE like every transport;
+  RUDP is plaintext-below-Noise and needs no TLS. (An earlier cut used Network.framework QUIC
+  over a close-punch-socket-then-rebind handoff; RUDP replaced it — pure POSIX so Linux
+  `nucleicd` gets a direct path too, no port-handoff race, no TLS identity to manage.)
+- **One Noise session across two paths.** `MultipathFrameChannel` wraps the relay channel and
+  is a pure passthrough until armed (so a never-upgrading session is byte-identical). It keeps
+  ONE active outbound path per direction, flipped by an HMAC-authenticated `SWITCH` marker
+  (key = HKDF of the Noise handshake hash, so the relay can't forge it), sequences direct-leg
+  frames with a retransmit buffer, and on direct-path failure runs a lossless `RESYNC`
+  exchange over the still-open relay leg — refilling exactly the frames the peer hadn't
+  processed, in order, with **no re-handshake**. The relay WebSocket stays open and idle after
+  the upgrade (Durable Object hibernation makes it ≈free) for instant failback.
+- **Scope.** Only relay sessions upgrade (LAN/tailnet are already free and direct). The status
+  chip reads `Connected · Direct` while frames bypass the relay, and reverts on failback.
+
 ---
 
 ## 4. Security: pairing & SecureChannel

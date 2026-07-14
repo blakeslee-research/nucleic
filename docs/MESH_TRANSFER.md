@@ -15,7 +15,7 @@
 
 Any Nucleic device (Mac, iPhone, future cloud `nucleicd`) connects to any other over the
 user-selected set of connection methods, picking the best available path automatically — the user
-chooses methods via multi-select (Local network / Tailnet / Nucleic Private Relay), and the UI
+chooses methods via multi-select (Local network / Tailnet / Covalence), and the UI
 strongly recommends at least Tailnet or Relay. Plus **session transfer between Macs** (take the
 laptop to work → hand sessions to a Mac that stays home). A stepping stone toward Nucleic Cloud
 ([CLOUD_RUNTIME.md](CLOUD_RUNTIME.md)), not a fork.
@@ -63,7 +63,7 @@ key `nucleic.pairedHosts`.
   method at once; per-method health in `syncActiveTransports` / `syncTransportHealth`; pairing QR
   carries all live hints; `HostInfo.hostID` fixed to `DeviceIdentity.hostID`.
 - [RemoteAccessView.swift](../Sources/NucleicApp/RemoteAccessView.swift): three method toggles
-  (Local network / Tailnet / Nucleic Private Relay — relay disabled until Phase 2), status dots, a
+  (Local network / Tailnet / Covalence — relay disabled until Phase 2), status dots, a
   non-removable last method, and a persistent **LAN-only recommendation banner**.
 - Tests: `SyncTransportSettingTests`, `CompositeSyncListenerTests`.
 

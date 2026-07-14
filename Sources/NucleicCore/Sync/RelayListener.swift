@@ -1,7 +1,7 @@
 import Foundation
 import NucleicProtocol
 
-/// The host's Nucleic Private Relay listener (SYNC_PROTOCOL §3.2, mesh P2): one outbound
+/// The host's Covalence Relay listener (SYNC_PROTOCOL §3.2, mesh P2): one outbound
 /// WebSocket into this Mac's relay room, demultiplexed into a per-device virtual
 /// `FrameChannel` per `RelayEnvelope` routing tag — so the `SyncHost` accept loop sees the
 /// relay exactly like LAN or tailnet.
