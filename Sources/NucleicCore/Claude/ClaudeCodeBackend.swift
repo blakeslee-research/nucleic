@@ -134,14 +134,29 @@ public actor ClaudeCodeBackend: AgentBackend {
         "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "0",
     ]
 
+    /// `BASH_DEFAULT_TIMEOUT_MS` / `BASH_MAX_TIMEOUT_MS` — the Bash tool's per-call default and hard
+    /// ceiling. Unlike the human-in-the-loop MCP calls above (pinned effectively infinite because a
+    /// person legitimately suspends them), a Bash command runs unattended, so a hang — a wedged build,
+    /// a command waiting on input that never comes — must be reaped rather than left to run until the
+    /// container idle timeout. The CLI's own defaults (2 min default / 10 min max) apply only when
+    /// these are unset; we pin BOTH to 270000 ms (4m30s) so every Bash call defaults to that timeout
+    /// AND cannot exceed it (a per-call `timeout` argument is clamped to the max). A command that
+    /// genuinely needs longer should run through `host_exec` (bounded instead by
+    /// ``Configuration/hostCommandTimeoutNanos``). An explicit ``RunSpec/extraEnv`` still wins.
+    static let bashTimeoutEnv: [String: String] = [
+        "BASH_DEFAULT_TIMEOUT_MS": "270000",
+        "BASH_MAX_TIMEOUT_MS": "270000",
+    ]
+
     /// The full environment pinned onto every spawned `claude` (host spawn or container exec): the MCP
-    /// timeouts (connection, tool wall-clock, and tool idle) plus the background-wait ceiling. Both
-    /// spawn sites start from this and then merge ``RunSpec/extraEnv`` (and, host-side, the Managed Git
-    /// env) on top, so a per-run override wins.
+    /// timeouts (connection, tool wall-clock, and tool idle), the background-wait ceiling, and the Bash
+    /// tool timeout. Both spawn sites start from this and then merge ``RunSpec/extraEnv`` (and,
+    /// host-side, the Managed Git env) on top, so a per-run override wins.
     static var pinnedChildEnv: [String: String] {
         mcpTimeoutEnv
             .merging(printBackgroundWaitEnv) { _, new in new }
             .merging(mcpToolIdleTimeoutEnv) { _, new in new }
+            .merging(bashTimeoutEnv) { _, new in new }
     }
 
     /// How long a *containerized* run may produce NO stdout before it's declared a stalled spawn.

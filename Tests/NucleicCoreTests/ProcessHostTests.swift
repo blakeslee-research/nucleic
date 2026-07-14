@@ -145,6 +145,20 @@ import Testing
         #expect(pinned["MCP_TOOL_TIMEOUT"] == "2147483647")
     }
 
+    /// A Bash tool call runs unattended, so its timeout must be enforced (not left effectively
+    /// infinite like the human-in-the-loop MCP calls). We pin both the per-call default and the hard
+    /// ceiling to 270000 ms (4m30s) on every spawn, and the pinned env must still carry the other
+    /// timeouts so no pin is dropped when the dictionaries are merged.
+    @Test func bashTimeoutIsPinnedTo4m30s() {
+        #expect(ClaudeCodeBackend.bashTimeoutEnv["BASH_DEFAULT_TIMEOUT_MS"] == "270000")
+        #expect(ClaudeCodeBackend.bashTimeoutEnv["BASH_MAX_TIMEOUT_MS"] == "270000")
+        let pinned = ClaudeCodeBackend.pinnedChildEnv
+        #expect(pinned["BASH_DEFAULT_TIMEOUT_MS"] == "270000")
+        #expect(pinned["BASH_MAX_TIMEOUT_MS"] == "270000")
+        #expect(pinned["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] == "0")
+        #expect(pinned["MCP_TOOL_TIMEOUT"] == "2147483647")
+    }
+
     /// The background-wait cutoff detector matches the CLI's actual warning (so the loss is surfaced)
     /// but not unrelated stderr chatter that merely mentions one of the words.
     @Test func detectsBackgroundWaitCutoffWarning() {
