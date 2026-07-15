@@ -1406,6 +1406,20 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Sign in for whichever provider backs `backend`, through Nucleic's mediated OAuth. Claude and
+    /// Codex are the two subscription providers Nucleic can drive; anything else is a no-op (its CLI
+    /// owns its own auth). Used by the in-chat "Log in" rows and Settings › Agents.
+    public func login(forBackend backend: BackendID) async {
+        switch backend {
+        case .codex, .codexExec:
+            await loginCodex()
+        case .claudeCode:
+            await loginClaude()
+        default:
+            break
+        }
+    }
+
     // MARK: - Projects
 
     public func loadProjects() async {

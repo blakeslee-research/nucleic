@@ -518,16 +518,25 @@ struct TranscriptRow: View, Equatable {
         case .turnCompleted:
             label("circle.dotted", "Turn completed", .secondary)
         case .runFinished(let finished):
-            switch finished.outcome {
-            case .interrupted:
-                // A deliberate manual stop, not a failure: stop-sign octagon in amber.
-                label("octagon", "Run stopped", palette.attention)
-            case .errored:
-                label("exclamationmark.triangle", "Run errored", palette.danger)
-            case .completed:
-                label("flag.checkered", "Run completed", palette.success)
-            case .maxTurns:
-                label("flag.checkered", "Run maxTurns", palette.success)
+            // A run that dead-ends on authentication (a fatal "Not logged in" / expired OAuth)
+            // arrives as an errored result carrying the reason in `finalText` — there is no separate
+            // `.error` event to catch — so surface the same one-click "Log in" row here rather than a
+            // bare "Run errored" line.
+            if finished.outcome == .errored,
+               let text = finished.finalText, Self.isAuthError(text) {
+                AuthErrorRow(rawMessage: text, onLogin: onLogin)
+            } else {
+                switch finished.outcome {
+                case .interrupted:
+                    // A deliberate manual stop, not a failure: stop-sign octagon in amber.
+                    label("octagon", "Run stopped", palette.attention)
+                case .errored:
+                    label("exclamationmark.triangle", "Run errored", palette.danger)
+                case .completed:
+                    label("flag.checkered", "Run completed", palette.success)
+                case .maxTurns:
+                    label("flag.checkered", "Run maxTurns", palette.success)
+                }
             }
         case .error(let error):
             // An authentication failure (an expired/missing Claude Code login, or a bad
@@ -604,9 +613,15 @@ struct TranscriptRow: View, Equatable {
             || m.contains("invalid x-api-key")
             || m.contains("invalid bearer token")
             || m.contains("oauth token has expired")
+            || m.contains("oauth session expired")
+            || m.contains("session expired")
+            || m.contains("could not be refreshed")
+            || m.contains("failed to authenticate")
             || m.contains("unauthorized")
             || m.contains("not logged in")
             || m.contains("please run /login")
+            || m.contains("please run `/login`")
+            || m.contains("run /login")
     }
 
     private func usageText(_ usage: Usage) -> String {
