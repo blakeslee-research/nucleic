@@ -25,6 +25,52 @@ extension MacVMEngine {
     /// framework stall cannot leave the MCP request (and therefore the chat turn) waiting forever.
     static let surfaceComputerActionTimeoutSeconds: TimeInterval = 15
 
+    // MARK: - Post-action settle (repaint is async; grabbing immediately hands back a pre-action frame)
+
+    /// Minimum quiet time after injecting an input before the first post-action grab, so the guest has
+    /// begun painting the result. Below this even the surface's adaptive wait can only see a pre-action
+    /// frame, so it's the floor for every path.
+    static let settleFloorNanos: UInt64 = 120_000_000  // 120 ms
+    /// Spacing between the surface path's adaptive re-grabs while it waits for the framebuffer to change.
+    static let settlePollIntervalNanos: UInt64 = 60_000_000  // 60 ms
+    /// Upper bound on how long the surface path waits for a visible change before returning the latest
+    /// frame anyway (a click on empty space, or a genuinely slow app, may never repaint in this window).
+    static let settleCapNanos: UInt64 = 800_000_000  // 800 ms
+    /// Fixed settle for the vsock capture paths (agent / shell), where re-grabbing to detect a change is
+    /// too expensive to poll — one delay long enough to clear the common repaint latency, then capture.
+    static let settleFixedNanos: UInt64 = 250_000_000  // 250 ms
+
+    /// Whether `action` injects input and so needs a repaint settle before the post-action grab.
+    /// `screenshot` has nothing to settle, `cursor_position` returns text, and `wait` manages its own
+    /// timing (it sleeps, then wants the settled frame directly) — none of those wait here.
+    static func actionNeedsSettle(_ action: String) -> Bool {
+        switch action {
+        case "screenshot", "cursor_position", "wait": return false
+        default: return true
+        }
+    }
+
+    /// Grab the surface **once the framebuffer has actually changed** from `before` (the frame captured
+    /// before the input was injected), so the agent sees the action's effect instead of a pre-repaint
+    /// frame. Waits the floor, then polls the cheap host-side grab until the JPEG bytes differ from
+    /// `before` or the cap elapses; returns base64 JPEG. JPEG encoding of an unchanged framebuffer is
+    /// deterministic, so byte-equality means "not yet painted"; any nondeterminism only makes this
+    /// return at the floor (never worse than a fixed delay). Falls back to a plain grab with no
+    /// reference frame.
+    func settledSurfaceCapture(name: String, before: Data?) async -> String? {
+        try? await Task.sleep(nanoseconds: Self.settleFloorNanos)
+        guard let before else { return await captureSurfaceBase64(name: name) }
+        var waited = Self.settleFloorNanos
+        var latest = await captureSurfaceData(name: name)
+        while waited < Self.settleCapNanos {
+            if let latest, latest != before { return latest.base64EncodedString() }
+            try? await Task.sleep(nanoseconds: Self.settlePollIntervalNanos)
+            waited += Self.settlePollIntervalNanos
+            latest = await captureSurfaceData(name: name)
+        }
+        return (latest ?? before).base64EncodedString()
+    }
+
     /// Perform one computer-use action in the named guest and return the post-action screenshot
     /// (base64 JPEG, ready for the MCP image block) plus a short text summary. `screenshot` just
     /// captures; `cursor_position` returns the pointer location as text; `wait` pauses then captures.
@@ -107,6 +153,11 @@ extension MacVMEngine {
         name: String, action: String, x: Int?, y: Int?, text: String?,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async -> (imageBase64: String?, summary: String) {
+        // Grab a reference frame BEFORE injecting the input so the post-action capture can wait for the
+        // framebuffer to actually change — repaint is async, and an immediate grab returns the
+        // pre-action frame (the agent then thinks the action did nothing until it re-screenshots).
+        let settle = Self.actionNeedsSettle(action)
+        let before: Data? = settle ? await captureSurfaceData(name: name) : nil
         switch action {
         case "screenshot":
             break
@@ -180,7 +231,9 @@ extension MacVMEngine {
         }
 
         let shot = await withTimeout(Self.surfaceComputerActionTimeoutSeconds) { [self] in
-            await captureSurfaceBase64(name: name)
+            settle
+                ? await settledSurfaceCapture(name: name, before: before)
+                : await captureSurfaceBase64(name: name)
         }
         if let shot {
             return (shot, screenSummary(for: action))
@@ -297,6 +350,12 @@ extension MacVMEngine {
             return (nil, "Unknown action '\(action)'.")
         }
 
+        // Let the guest repaint before grabbing (async repaint, else the screenshot is a pre-action
+        // frame). This path captures over the vsock exec channel — too costly to poll for a change — so
+        // it uses one fixed settle rather than the surface path's adaptive wait.
+        if Self.actionNeedsSettle(action) {
+            try? await Task.sleep(nanoseconds: Self.settleFixedNanos)
+        }
         // Every screen-affecting action returns a fresh screenshot so the agent can see the result.
         if let shot = try await captureScreenshotBase64(name: name) {
             return (shot, screenSummary(for: action))
