@@ -624,6 +624,43 @@ struct TranscriptRow: View, Equatable {
             || m.contains("run /login")
     }
 
+    /// Whether an event, rendered on its own, is an auth-failure "log in" prompt row (either an
+    /// `.error` whose message reads as an auth failure, or a run that dead-ended on one).
+    static func isAuthPromptEvent(_ kind: AgentEvent.Kind) -> Bool {
+        switch kind {
+        case .error(let error):
+            return isAuthError(error.message)
+        case .runFinished(let finished):
+            return finished.outcome == .errored && (finished.finalText.map(isAuthError) ?? false)
+        default:
+            return false
+        }
+    }
+
+    /// Drop auth artifacts a later successful sign-in has made stale: the "Unauthenticated — log in
+    /// to continue." row (with its Log in button) and the "Opening … sign-in in your browser…"
+    /// progress note that precede the newest "sign-in complete" note. The completion note itself and
+    /// any *newer* auth failure (a sign-in that later lapsed again) are kept, so the affordance still
+    /// appears when it's actually needed.
+    static func hidingResolvedAuthArtifacts(_ items: [TranscriptItem]) -> [TranscriptItem] {
+        var resolvedSeq: UInt64?
+        for item in items {
+            guard case .event(let event) = item, case .note(let note) = event.kind,
+                  note.text.range(of: "sign-in complete", options: .caseInsensitive) != nil
+            else { continue }
+            resolvedSeq = max(resolvedSeq ?? UInt64.min, event.seq)
+        }
+        guard let resolvedSeq else { return items }
+        return items.filter { item in
+            guard case .event(let event) = item, event.seq < resolvedSeq else { return true }
+            if case .note(let note) = event.kind,
+               note.text.range(of: "sign-in in your browser", options: .caseInsensitive) != nil {
+                return false
+            }
+            return !isAuthPromptEvent(event.kind)
+        }
+    }
+
     private func usageText(_ usage: Usage) -> String {
         var parts: [String] = []
         if let i = usage.inputTokens { parts.append("in \(i)") }

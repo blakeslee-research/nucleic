@@ -123,7 +123,10 @@ struct NucleicApp: App {
                         containerManager: containerManager,
                         macVMManager: macVMManager,
                         conflictCoordinator: conflictCoordinator,
-                        approvalServerRegistry: approvalServerRegistry)
+                        approvalServerRegistry: approvalServerRegistry,
+                        // A host-run turn authenticates with the login the user signed into through
+                        // Nucleic (refreshed on demand), not `claude`'s own credential store.
+                        oauthTokenProvider: { await claudeCredentialBroker.freshAccessToken() })
                 case .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp:
                     // ACP agents (`grok agent stdio`, `opencode acp`, `openclaw acp`, `hermes acp`,
                     // `cursor-agent acp`): standards JSON-RPC over stdio with a native
