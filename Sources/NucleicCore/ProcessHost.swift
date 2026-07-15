@@ -19,16 +19,23 @@ public struct ProcessSpec: Sendable {
     public let cwd: String
     public let env: [String: String]
     public let stdinMode: StdinMode
+    /// Keys to strip from the *inherited* app environment before the child launches. A launched
+    /// child normally inherits Nucleic's own process environment; this lets a caller guarantee a
+    /// credential the app happened to inherit (e.g. an ambient `ANTHROPIC_API_KEY`) never reaches a
+    /// subprocess. `env` still wins over the inherited value; removal applies after that merge.
+    public let removeFromEnvironment: Set<String>
 
     public init(
         executable: String, args: [String], cwd: String,
-        env: [String: String] = [:], stdinMode: StdinMode = .pipe
+        env: [String: String] = [:], stdinMode: StdinMode = .pipe,
+        removeFromEnvironment: Set<String> = []
     ) {
         self.executable = executable
         self.args = args
         self.cwd = cwd
         self.env = env
         self.stdinMode = stdinMode
+        self.removeFromEnvironment = removeFromEnvironment
     }
 }
 
@@ -249,8 +256,9 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
         // A GUI-launched app inherits launchd's minimal PATH, which omits where `claude`/`codex`/
         // `grok` install — so resolving a bare name via `/usr/bin/env` would fail with
         // `env: <name>: No such file or directory` (exit 127). See ``LoginShellPATH``.
-        process.environment = LoginShellPATH.augment(
-            ProcessInfo.processInfo.environment.merging(spec.env) { _, new in new })
+        var childEnv = ProcessInfo.processInfo.environment.merging(spec.env) { _, new in new }
+        for key in spec.removeFromEnvironment { childEnv.removeValue(forKey: key) }
+        process.environment = LoginShellPATH.augment(childEnv)
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()

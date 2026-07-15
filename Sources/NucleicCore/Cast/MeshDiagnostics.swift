@@ -28,6 +28,8 @@ public struct MeshDiagnosticsEvent: Identifiable, Sendable, Equatable {
         case presence
         /// Cast traffic (publish/ingest) on the mesh channels.
         case cast
+        /// User responses to approvals — approve/deny and question answers — as they ride the mesh.
+        case approval
         /// Covalence dispatch: placement attempts, acks, parks, queue retries.
         case dispatch
         /// Between-turn Covalence rebalancing: sweep decisions, moves, declines.
@@ -41,6 +43,7 @@ public struct MeshDiagnosticsEvent: Identifiable, Sendable, Equatable {
             case .peer: "Peers"
             case .presence: "Presence"
             case .cast: "Casts"
+            case .approval: "Approvals"
             case .dispatch: "Dispatch"
             case .rebalance: "Rebalance"
             case .transfer: "Transfers"

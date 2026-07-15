@@ -134,14 +134,29 @@ public actor ClaudeCodeBackend: AgentBackend {
         "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "0",
     ]
 
+    /// `BASH_DEFAULT_TIMEOUT_MS` / `BASH_MAX_TIMEOUT_MS` — the Bash tool's per-call default and hard
+    /// ceiling. Unlike the human-in-the-loop MCP calls above (pinned effectively infinite because a
+    /// person legitimately suspends them), a Bash command runs unattended, so a hang — a wedged build,
+    /// a command waiting on input that never comes — must be reaped rather than left to run until the
+    /// container idle timeout. The CLI's own defaults (2 min default / 10 min max) apply only when
+    /// these are unset; we pin BOTH to 270000 ms (4m30s) so every Bash call defaults to that timeout
+    /// AND cannot exceed it (a per-call `timeout` argument is clamped to the max). A command that
+    /// genuinely needs longer should run through `host_exec` (bounded instead by
+    /// ``Configuration/hostCommandTimeoutNanos``). An explicit ``RunSpec/extraEnv`` still wins.
+    static let bashTimeoutEnv: [String: String] = [
+        "BASH_DEFAULT_TIMEOUT_MS": "270000",
+        "BASH_MAX_TIMEOUT_MS": "270000",
+    ]
+
     /// The full environment pinned onto every spawned `claude` (host spawn or container exec): the MCP
-    /// timeouts (connection, tool wall-clock, and tool idle) plus the background-wait ceiling. Both
-    /// spawn sites start from this and then merge ``RunSpec/extraEnv`` (and, host-side, the Managed Git
-    /// env) on top, so a per-run override wins.
+    /// timeouts (connection, tool wall-clock, and tool idle), the background-wait ceiling, and the Bash
+    /// tool timeout. Both spawn sites start from this and then merge ``RunSpec/extraEnv`` (and,
+    /// host-side, the Managed Git env) on top, so a per-run override wins.
     static var pinnedChildEnv: [String: String] {
         mcpTimeoutEnv
             .merging(printBackgroundWaitEnv) { _, new in new }
             .merging(mcpToolIdleTimeoutEnv) { _, new in new }
+            .merging(bashTimeoutEnv) { _, new in new }
     }
 
     /// How long a *containerized* run may produce NO stdout before it's declared a stalled spawn.
@@ -180,6 +195,14 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Optional conflict coordinator. When set, the `check_conflict` MCP tool is exposed and
     /// the agent is instructed to consult it before editing (internal project management).
     private let conflictCoordinator: ConflictCoordinator?
+    /// Optional provider for Nucleic's mediated Claude subscription access token, refreshed on
+    /// demand. A HOST-run turn (no container) would otherwise let `claude` read its OWN credential
+    /// store (the macOS Keychain / `~/.claude`), which is NOT the login the user signed into through
+    /// Nucleic — so it fails with "OAuth session expired and could not be refreshed" when that
+    /// external login is stale. This supplies the mediated token as `CLAUDE_CODE_OAUTH_TOKEN`. `nil`
+    /// (tests / no broker) or a nil result → claude keeps its own auth. Container runs are unaffected
+    /// (the broker seeds their token via the container spec).
+    private let oauthTokenProvider: (@Sendable () async -> String?)?
 
     private var handle: (any ProcessHandle)?
     /// In-flight host `host_exec` command handles, keyed by a monotonic id. Tracked so Stop
@@ -257,7 +280,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         containerManager: ContainerManager? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
-        approvalServerRegistry: ApprovalServerRegistry? = nil
+        approvalServerRegistry: ApprovalServerRegistry? = nil,
+        oauthTokenProvider: (@Sendable () async -> String?)? = nil
     ) {
         self.configuration = configuration
         self.processHost = processHost
@@ -267,6 +291,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.approvalServerRegistry = approvalServerRegistry
+        self.oauthTokenProvider = oauthTokenProvider
     }
 
     /// Configure this actor as the provider-neutral Nucleic platform-tool runtime.
@@ -831,13 +856,23 @@ public actor ClaudeCodeBackend: AgentBackend {
                     argv: [configuration.executable] + args,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
+                var hostEnv = Self.pinnedChildEnv
+                    .merging(run.extraEnv) { _, new in new }
+                    .merging(hostManagedGitEnv) { _, new in new }
+                // Host-run `claude` reads its OWN credential store, not Nucleic's mediated login, so a
+                // stale external login fails auth ("OAuth session expired and could not be refreshed").
+                // Inject the token the user signed into through Nucleic (refreshed on demand) so a
+                // host-run turn authenticates with the mediated credential. Skipped when there's no
+                // Nucleic login (nil) — claude then falls back to its own auth / surfaces the login row.
+                if let oauthTokenProvider, let token = await oauthTokenProvider(),
+                   !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    hostEnv["CLAUDE_CODE_OAUTH_TOKEN"] = token
+                }
                 let spec = ProcessSpec(
                     executable: configuration.executable,
                     args: args,
                     cwd: run.worktree,
-                    env: Self.pinnedChildEnv
-                        .merging(run.extraEnv) { _, new in new }
-                        .merging(hostManagedGitEnv) { _, new in new },
+                    env: hostEnv,
                     stdinMode: .pipe)
                 handle = try await processHost.launch(spec)
             }
@@ -2367,7 +2402,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             args: ["-lc", command],
             cwd: workdir,
             env: env,
-            stdinMode: .closed)
+            stdinMode: .closed,
+            // No Nucleic subprocess may use a credential Nucleic didn't mediate. Strip any ambient
+            // Claude/Codex API key the app happened to inherit so it can't reach a host command
+            // (the login shell may still re-export one from the user's own dotfiles — that's the
+            // user's host, outside Nucleic's control).
+            removeFromEnvironment: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"])
         do {
             let handle = try await processHost.launch(spec)
             // Track it so Stop / session teardown can reap this command (and its process tree).

@@ -691,20 +691,20 @@ public actor SessionController {
         let stagingPath = "/nucleic/host-claude"
         var mounts: [ContainerSpec.Mount] = []
         var env: [String: String] = [:]
-        // Forward a real API key (API-key auth), but NOT a present-but-blank one. A blank
-        // ANTHROPIC_API_KEY inherited from the launchd environment would otherwise reach claude,
-        // which prefers it over the OAuth credentials and then fails auth with 401 (see
-        // `isBlankAPIKey`). The app also purges a blank key from its own environment at launch
-        // (covering host-spawned sessions); this is the matching guard for the container.
-        if let key = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"], !Self.isBlankAPIKey(key) {
-            env["ANTHROPIC_API_KEY"] = key
-        }
-        // The Codex/Grok/ACP headless-auth path is an env key too; forward each non-blank one
-        // (harmless for a Claude container). Codex reads OPENAI_API_KEY (CODEX_API_KEY is `codex
-        // exec`-only); Grok reads XAI_API_KEY / GROK_CODE_XAI_API_KEY; the ACP wrapper agents read
-        // their own keys (OpenCode/Cursor/Hermes) plus, being model-agnostic, provider keys above.
+        // Credential policy (mesh consistency): Claude and Codex agents authenticate ONLY with
+        // credentials Nucleic itself mediates — the OAuth login seeded/refreshed above, or an API
+        // key the user configured IN Nucleic (Control settings, applied below via
+        // `ControlAPIKeyStore` / `codexAPIKey`). We deliberately do NOT inherit an ambient
+        // ANTHROPIC_API_KEY / OPENAI_API_KEY / CODEX_API_KEY from the app's launchd environment:
+        // Claude/Codex prefer an API key over OAuth, so a stray host key would silently override the
+        // mediated login — and, never having been captured/sealed, it can't be reproduced on the
+        // machines the mesh transfers credentials to. Managed keys flow through `CredentialProvider`.
+        //
+        // The ACP wrapper agents (Grok/OpenCode/Cursor/Hermes) still authenticate only via their own
+        // env keys today (no in-Nucleic store yet), so those remain forwarded — outside the
+        // Claude/Codex OAuth policy.
         for key in [
-            "OPENAI_API_KEY", "CODEX_API_KEY", "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
+            "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
             "OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "NOUS_API_KEY",
         ] {
             if let value = ProcessInfo.processInfo.environment[key], !Self.isBlankAPIKey(value) {

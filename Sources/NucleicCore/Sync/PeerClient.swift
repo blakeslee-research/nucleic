@@ -87,13 +87,17 @@ public actor PeerClient {
         public var maxReconnectDelay: Duration
         /// How long a peer with no known addresses waits before re-checking the store.
         public var idleRecheckDelay: Duration
+        /// Whether relay sessions attempt the direct-path upgrade (Covalence direct, SYNC
+        /// §3.3). Defaults to the platform + kill-switch truth; tests can force it off.
+        public var directEnabled: Bool
 
         public init(
             deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
             selfKind: PeerKind = .mac,
             intelligenceProfile: IntelligenceWorkerProfile? = nil,
             maxReconnectDelay: Duration = .seconds(30),
-            idleRecheckDelay: Duration = .seconds(30)
+            idleRecheckDelay: Duration = .seconds(30),
+            directEnabled: Bool = DirectPathSetting.platformSupported && DirectPathSetting.enabled()
         ) {
             self.deviceID = deviceID
             self.deviceLabel = deviceLabel
@@ -102,6 +106,7 @@ public actor PeerClient {
             self.intelligenceProfile = intelligenceProfile
             self.maxReconnectDelay = maxReconnectDelay
             self.idleRecheckDelay = idleRecheckDelay
+            self.directEnabled = directEnabled
         }
 
         /// The `WireClientCapabilities` every dial advertises (pair + reconnect share it).
@@ -110,7 +115,8 @@ public actor PeerClient {
                 mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true,
                 canProvideIntelligence: intelligenceProfile != nil,
                 intelligenceProfile: intelligenceProfile,
-                canCast: true)
+                canCast: true,
+                canDirectConnect: directEnabled)
         }
     }
 
@@ -424,7 +430,9 @@ public actor PeerClient {
     public func networkPathChanged() async {
         for (deviceID, client) in liveClients {
             switch presence[deviceID]?.transport {
-            case .lan, .relay:
+            // A direct (hole-punched) path is interface-pinned like LAN/relay; dropping it
+            // reconnects via relay, and the upgrade re-runs on the new network.
+            case .lan, .relay, .direct:
                 await client.disconnect()
             case .tailnet, .none:
                 break
@@ -768,7 +776,17 @@ public actor PeerClient {
 
             var sawSession = false
             for endpoint in endpoints {
-                guard let channel = try? await dialer.dial(endpoint) else { continue }
+                guard let dialed = try? await dialer.dial(endpoint) else { continue }
+                // Relay sessions ride the multipath mux (Covalence direct, SYNC §3.3) so a
+                // background hole punch can migrate their frames off the relay. Passthrough
+                // until armed at `.ready`, so a non-upgrading session is byte-identical.
+                var channel: any FrameChannel = dialed
+                var mux: MultipathFrameChannel?
+                if endpoint.transport == .relay, config.directEnabled {
+                    let wrapped = MultipathFrameChannel(primary: dialed)
+                    channel = wrapped
+                    mux = wrapped
+                }
                 let client = SyncClient(
                     channel: channel, identity: identity,
                     hostStaticKey: record.staticPublicKey,
@@ -779,7 +797,9 @@ public actor PeerClient {
                     deviceKind: config.selfKind.rawValue,
                     clientCaps: config.clientCaps,
                     addresses: localAddresses)
-                if await consume(client: client, deviceID: deviceID, transport: endpoint.transport) {
+                if await consume(
+                    client: client, deviceID: deviceID, transport: endpoint.transport, mux: mux)
+                {
                     sawSession = true
                     break  // session lived and died; restart the candidate list fresh
                 }
@@ -805,9 +825,14 @@ public actor PeerClient {
     /// Run one established channel to completion. Returns whether a welcome ever arrived —
     /// a false return means this endpoint never yielded a session (dead port, revoked pin).
     private func consume(
-        client: SyncClient, deviceID: String, transport: SyncTransportHint
+        client: SyncClient, deviceID: String, transport: SyncTransportHint,
+        mux: MultipathFrameChannel? = nil
     ) async -> Bool {
         var becameReady = false
+        // Direct-path upgrade plumbing (Covalence direct, SYNC §3.3): the driver task runs
+        // beside this event loop; host replies route to it through the box.
+        var directBox: DirectReplyBox?
+        var directTask: Task<Void, Never>?
         let events = await client.start()
         // `SyncClient` has no handshake/hello deadline — a connected-but-silent host would block
         // `for await` forever. Disconnect if no welcome lands in time; the stream then ends and
@@ -868,6 +893,27 @@ public actor PeerClient {
                 // catch-up leg in one subscribe.
                 if welcome.capabilities.canCast, let cursors = castCursorProvider {
                     await client.send(.castSubscribe(CastSubscribe(cursors: await cursors())))
+                }
+                // Covalence direct (SYNC §3.3): arm the mux with the session's channel binding
+                // and start the background upgrade — relay-first stays untouched; a successful
+                // punch just migrates this session's frames off the relay. `onPathChanged`
+                // drives the presence chip ("Connected · Direct" and back on failback).
+                if let mux, welcome.capabilities.canDirectConnect, config.directEnabled,
+                   directTask == nil, let hash = await client.handshakeHash()
+                {
+                    mux.arm(bindingKey: MultipathFrameChannel.bindingKey(handshakeHash: hash))
+                    mux.onPathChanged = { [weak self] hint in
+                        Task { await self?.noteDirectPathChanged(deviceID: deviceID, hint: hint) }
+                    }
+                    let box = DirectReplyBox()
+                    directBox = box
+                    // Strong, immutable captures: the task is cancelled and the box finished on
+                    // teardown (below), so `run` returns and releases `client` promptly — no leak.
+                    directTask = Task { [box, mux, client] in
+                        _ = await DirectUpgradeDriver.run(mux: mux, replies: box) { msg in
+                            await client.send(msg)
+                        }
+                    }
                 }
             case .credentialNeeded(let need):
                 // A runner lacks credentials — seal each kind we hold to its key and provision.
@@ -969,6 +1015,12 @@ public actor PeerClient {
             case .transcriptUnavailable(let un):
                 fetchSinks[un.requestID]?.continuation.yield(.unavailable(un))
                 finishFetch(un.requestID)
+            case .directAnswer(let hostOffer):
+                directBox?.deliver(.answer(hostOffer))
+            case .directGo:
+                directBox?.deliver(.go)
+            case .directDecline(let reason):
+                directBox?.deliver(.decline(reason))
             case .wireError(let wire):
                 // Pre-session failures ("handshake closed" from a one-sided revoke or a host
                 // mid-restart) arrive here too, not just as `.failed` — gate them the same way
@@ -990,6 +1042,9 @@ public actor PeerClient {
             }
         }
         deadline.cancel()
+        // The upgrade driver (if any) dies with the connection — its mux is closed below.
+        directTask?.cancel()
+        directBox?.finish()
         // The event stream ends on disconnect *or* on our own task's cancellation — make
         // sure the channel is really down in the second case.
         await client.disconnect()
@@ -1011,6 +1066,15 @@ public actor PeerClient {
             openSessionSub = nil
         }
         return becameReady
+    }
+
+    /// The live data path of a peer session changed (direct upgrade / failback) — reflect it
+    /// in presence so the UI reads "Connected · Direct" while frames bypass the relay.
+    private func noteDirectPathChanged(deviceID: String, hint: SyncTransportHint) {
+        setPresence(deviceID) {
+            guard $0.connected else { return }
+            $0.transport = hint
+        }
     }
 
     /// Persist a relay membership a peer pushed (`HostMsg.relayMembership`) so a later reconnect can

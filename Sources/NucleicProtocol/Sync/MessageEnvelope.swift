@@ -160,6 +160,18 @@ public enum ClientMsg: Sendable, Equatable {
     /// approvals behave, matching `approvalRespond`). Send only when the host advertised
     /// `WireCapabilities.canSyncSettings`; an older host throws on the unknown tag.
     case updateSettings(SyncedSettings)
+
+    /// Start a direct-path upgrade of this relay session (Covalence direct, SYNC_PROTOCOL §3.3):
+    /// the client's punch candidates, NAT class, probe token, and QUIC cert pin — exchanged
+    /// inside Noise so the relay never sees an address. The host answers `directAnswer` (and
+    /// both sides start punching) or `directDecline`. Read-only in effect (it changes the byte
+    /// path, not any state). Send only when the host advertised
+    /// `WireCapabilities.canDirectConnect` AND the session rides the relay; an older host
+    /// throws on the unknown tag.
+    case directOffer(DirectPunchOffer)
+    /// The client proved a round trip to this host candidate: stop punching, rebind the punch
+    /// socket as the QUIC listener, answer `directGo`. Same gating as `directOffer`.
+    case directSelect(DirectSelect)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -214,7 +226,7 @@ public enum HostMsg: Sendable, Equatable {
     case toolSummaries(ToolSummaryBatch)
 
     /// This device's relay credential (mesh P2), pushed after every hello when the host has
-    /// the Nucleic Private Relay method enabled. Devices persist it and use the relay as a
+    /// the Covalence method enabled. Devices persist it and use the relay as a
     /// dial fallback; devices paired before the relay adopt it from this push alone.
     case relayMembership(WireRelayMembership)
 
@@ -288,6 +300,19 @@ public enum HostMsg: Sendable, Equatable {
     /// case + `messageLoop` branch.
     case settings(SyncedSettings)
 
+    /// The host's half of a direct-path upgrade (Covalence direct, SYNC_PROTOCOL §3.3),
+    /// answering `ClientMsg.directOffer` — its own candidates, NAT class, probe token, and
+    /// QUIC cert pin. Both sides punch on receipt. Safe as a new tag (`.unknown` fallback),
+    /// but an upgrading client ALSO needs the `SyncClient.Event.directAnswer` case +
+    /// `messageLoop` branch, or the upgrade silently never starts.
+    case directAnswer(DirectPunchOffer)
+    /// The host's QUIC listener is up on the selected candidate — dial now. Same
+    /// forward-compat notes as `directAnswer`.
+    case directGo
+    /// The host won't upgrade this session (setting off, punch pointless, attempt already
+    /// in flight, …) — the client stays on relay and backs off. Same forward-compat notes.
+    case directDecline(String)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -330,6 +355,8 @@ private enum EnvelopeKey: String, CodingKey {
     case chatStarted
     // Account-level synced settings (SyncedSettings).
     case settings
+    // Direct-path upgrade (Covalence direct, SYNC_PROTOCOL §3.3).
+    case direct, reason
 }
 
 extension ClientMsg: Codable {
@@ -452,6 +479,10 @@ extension ClientMsg: Codable {
             self = .composerTyping(try c.decode(WireComposerTyping.self, forKey: .composerTyping))
         case "updateSettings":
             self = .updateSettings(try c.decode(SyncedSettings.self, forKey: .settings))
+        case "directOffer":
+            self = .directOffer(try c.decode(DirectPunchOffer.self, forKey: .direct))
+        case "directSelect":
+            self = .directSelect(try c.decode(DirectSelect.self, forKey: .direct))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -603,6 +634,12 @@ extension ClientMsg: Codable {
         case .updateSettings(let settings):
             try c.encode("updateSettings", forKey: .t)
             try c.encode(settings, forKey: .settings)
+        case .directOffer(let offer):
+            try c.encode("directOffer", forKey: .t)
+            try c.encode(offer, forKey: .direct)
+        case .directSelect(let select):
+            try c.encode("directSelect", forKey: .t)
+            try c.encode(select, forKey: .direct)
         }
     }
 }
@@ -669,6 +706,11 @@ extension HostMsg: Codable {
             self = .castCatchUp(try c.decode(CastCatchUp.self, forKey: .castCatchUp))
         case "settings":
             self = .settings(try c.decode(SyncedSettings.self, forKey: .settings))
+        case "directAnswer":
+            self = .directAnswer(try c.decode(DirectPunchOffer.self, forKey: .direct))
+        case "directGo": self = .directGo
+        case "directDecline":
+            self = .directDecline(try c.decode(String.self, forKey: .reason))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -759,6 +801,14 @@ extension HostMsg: Codable {
         case .settings(let settings):
             try c.encode("settings", forKey: .t)
             try c.encode(settings, forKey: .settings)
+        case .directAnswer(let offer):
+            try c.encode("directAnswer", forKey: .t)
+            try c.encode(offer, forKey: .direct)
+        case .directGo:
+            try c.encode("directGo", forKey: .t)
+        case .directDecline(let reason):
+            try c.encode("directDecline", forKey: .t)
+            try c.encode(reason, forKey: .reason)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

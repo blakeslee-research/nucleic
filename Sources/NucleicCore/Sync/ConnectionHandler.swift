@@ -31,6 +31,11 @@ actor ConnectionHandler {
     /// casting). An old client would `.unknown`-drop a cast anyway; the gate saves the metered
     /// relay bytes.
     private var clientCasts = false
+    /// Whether both ends of this connection can run the direct-path upgrade (Covalence direct,
+    /// SYNC §3.3): the peer advertised `canDirectConnect`, we advertise it, and the connection
+    /// arrived on the relay wrapped in a `MultipathFrameChannel`. Set (and the mux armed) at
+    /// hello; gates the `directOffer`/`directSelect` verbs.
+    private var clientDirectConnects = false
     /// Set once the peer sent `castSubscribe` — live casts flow only after the subscribe, so
     /// the catch-up pass and the live tail share one starting point.
     private var castSubscribed = false
@@ -106,6 +111,11 @@ actor ConnectionHandler {
     }
 
     var peerDescription: String { connection.peerDescription }
+
+    /// The multipath mux this connection rides, when `SyncHost.accept` wrapped it (relay
+    /// connections with the direct path enabled). `nonisolated`: `connection` is immutable,
+    /// and `SyncHost`'s upgrade coordinator reads this without hopping the actor.
+    nonisolated var muxChannel: MultipathFrameChannel? { connection as? MultipathFrameChannel }
 
     /// The authenticated device id (set during the handshake preamble) — the host uses it
     /// to skip pushing to phones that already hold a live socket.
@@ -348,6 +358,17 @@ actor ConnectionHandler {
         // only when we serve rosters and the client advertised it can merge them.
         if capabilities.canSyncRoster, clientSyncsRoster {
             send(.meshRoster(await bridge.meshRoster()))
+        }
+
+        // Covalence direct (SYNC §3.3): arm the mux's control layer when both ends advertise
+        // the upgrade and this connection actually rides one. The binding key is derived from
+        // the Noise handshake hash, so the relay can't forge a switch/resync. Explicit
+        // both-ways gating (not send-and-see): old hosts *error* on unknown ClientMsg tags.
+        if capabilities.canDirectConnect, hello.clientCaps?.canDirectConnect == true,
+           let mux = muxChannel, let session
+        {
+            mux.arm(bindingKey: MultipathFrameChannel.bindingKey(handshakeHash: session.handshakeHash))
+            clientDirectConnects = true
         }
     }
 
@@ -611,7 +632,37 @@ actor ConnectionHandler {
                 send(.error(WireError(code: .unauthorized, message: "scope too low"))); return
             }
             await bridge.updateSyncedSettings(settings)
+        case .directOffer(let offer):
+            // Direct-path upgrade (SYNC §3.3). Read-only in effect — it changes which wire
+            // carries the frames, not any host state — so no scope gate beyond authentication.
+            // Gated client-side on `canDirectConnect`; both-ways gate + armed mux checked here.
+            guard clientDirectConnects, muxChannel != nil else {
+                send(.directDecline("direct upgrade unavailable on this connection")); return
+            }
+            await host?.handleDirectOffer(offer, from: self)
+        case .directSelect(let selected):
+            guard clientDirectConnects, muxChannel != nil else {
+                send(.directDecline("direct upgrade unavailable on this connection")); return
+            }
+            await host?.handleDirectSelect(selected, from: self)
         }
+    }
+
+    // MARK: - Direct-path replies (called by SyncHost's DirectHostUpgrader)
+
+    func deliverDirectAnswer(_ offer: DirectPunchOffer) {
+        guard session != nil else { return }
+        send(.directAnswer(offer))
+    }
+
+    func deliverDirectGo() {
+        guard session != nil else { return }
+        send(.directGo)
+    }
+
+    func deliverDirectDecline(_ reason: String) {
+        guard session != nil else { return }
+        send(.directDecline(reason))
     }
 
     /// Gate a control-scope action; emits an `unauthorized` error and returns false if denied.

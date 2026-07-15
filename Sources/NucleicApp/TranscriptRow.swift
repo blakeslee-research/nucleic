@@ -518,16 +518,25 @@ struct TranscriptRow: View, Equatable {
         case .turnCompleted:
             label("circle.dotted", "Turn completed", .secondary)
         case .runFinished(let finished):
-            switch finished.outcome {
-            case .interrupted:
-                // A deliberate manual stop, not a failure: stop-sign octagon in amber.
-                label("octagon", "Run stopped", palette.attention)
-            case .errored:
-                label("exclamationmark.triangle", "Run errored", palette.danger)
-            case .completed:
-                label("flag.checkered", "Run completed", palette.success)
-            case .maxTurns:
-                label("flag.checkered", "Run maxTurns", palette.success)
+            // A run that dead-ends on authentication (a fatal "Not logged in" / expired OAuth)
+            // arrives as an errored result carrying the reason in `finalText` — there is no separate
+            // `.error` event to catch — so surface the same one-click "Log in" row here rather than a
+            // bare "Run errored" line.
+            if finished.outcome == .errored,
+               let text = finished.finalText, Self.isAuthError(text) {
+                AuthErrorRow(rawMessage: text, onLogin: onLogin)
+            } else {
+                switch finished.outcome {
+                case .interrupted:
+                    // A deliberate manual stop, not a failure: stop-sign octagon in amber.
+                    label("octagon", "Run stopped", palette.attention)
+                case .errored:
+                    label("exclamationmark.triangle", "Run errored", palette.danger)
+                case .completed:
+                    label("flag.checkered", "Run completed", palette.success)
+                case .maxTurns:
+                    label("flag.checkered", "Run maxTurns", palette.success)
+                }
             }
         case .error(let error):
             // An authentication failure (an expired/missing Claude Code login, or a bad
@@ -604,9 +613,52 @@ struct TranscriptRow: View, Equatable {
             || m.contains("invalid x-api-key")
             || m.contains("invalid bearer token")
             || m.contains("oauth token has expired")
+            || m.contains("oauth session expired")
+            || m.contains("session expired")
+            || m.contains("could not be refreshed")
+            || m.contains("failed to authenticate")
             || m.contains("unauthorized")
             || m.contains("not logged in")
             || m.contains("please run /login")
+            || m.contains("please run `/login`")
+            || m.contains("run /login")
+    }
+
+    /// Whether an event, rendered on its own, is an auth-failure "log in" prompt row (either an
+    /// `.error` whose message reads as an auth failure, or a run that dead-ended on one).
+    static func isAuthPromptEvent(_ kind: AgentEvent.Kind) -> Bool {
+        switch kind {
+        case .error(let error):
+            return isAuthError(error.message)
+        case .runFinished(let finished):
+            return finished.outcome == .errored && (finished.finalText.map(isAuthError) ?? false)
+        default:
+            return false
+        }
+    }
+
+    /// Drop auth artifacts a later successful sign-in has made stale: the "Unauthenticated — log in
+    /// to continue." row (with its Log in button) and the "Opening … sign-in in your browser…"
+    /// progress note that precede the newest "sign-in complete" note. The completion note itself and
+    /// any *newer* auth failure (a sign-in that later lapsed again) are kept, so the affordance still
+    /// appears when it's actually needed.
+    static func hidingResolvedAuthArtifacts(_ items: [TranscriptItem]) -> [TranscriptItem] {
+        var resolvedSeq: UInt64?
+        for item in items {
+            guard case .event(let event) = item, case .note(let note) = event.kind,
+                  note.text.range(of: "sign-in complete", options: .caseInsensitive) != nil
+            else { continue }
+            resolvedSeq = max(resolvedSeq ?? UInt64.min, event.seq)
+        }
+        guard let resolvedSeq else { return items }
+        return items.filter { item in
+            guard case .event(let event) = item, event.seq < resolvedSeq else { return true }
+            if case .note(let note) = event.kind,
+               note.text.range(of: "sign-in in your browser", options: .caseInsensitive) != nil {
+                return false
+            }
+            return !isAuthPromptEvent(event.kind)
+        }
     }
 
     private func usageText(_ usage: Usage) -> String {

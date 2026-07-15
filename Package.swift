@@ -208,6 +208,11 @@ let package = Package(
         // pairs from a pairing code, dials the relay, starts a chat, answers approvals over the
         // wire. NucleicProtocol-only, so it builds everywhere — incl. the static musl target.
         .executable(name: "nucleic-smoke", targets: ["nucleic-smoke"]),
+        // NAT-traversal test harness (Covalence direct, SYNC §3.3): drives the real STUN +
+        // punch core (`NucleicProtocol/Sync/Direct`) so `scripts/nat-sim` can exercise it
+        // across simulated NATs (netns + nftables masquerade). NucleicProtocol-only, so it
+        // builds everywhere the punch core does — including inside the sim's network namespaces.
+        .executable(name: "nucleic-punch-harness", targets: ["nucleic-punch-harness"]),
     ] + (onLinux ? [] : [
         // Product (binary / process) name varies by channel — see `appProductName`.
         .executable(name: appProductName, targets: ["NucleicApp"]),
@@ -376,6 +381,7 @@ let package = Package(
             swiftSettings: [.define(channelDefine)]),
         .executableTarget(name: "nucleicd", dependencies: ["NucleicCore"]),
         .executableTarget(name: "nucleic-smoke", dependencies: ["NucleicProtocol"]),
+        .executableTarget(name: "nucleic-punch-harness", dependencies: ["NucleicProtocol"]),
         .testTarget(
             name: "NucleicProtocolTests",
             dependencies: ["NucleicProtocol"]

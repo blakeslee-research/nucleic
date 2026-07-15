@@ -125,9 +125,9 @@ private struct CovalentEdgeSection: View {
                     // this Mac stays reachable in the relay room), and broadcast to every device.
                     Task { await store.updateSyncedSettings(SyncedSettings(resolveApprovalsViaCloud: on)) }
                 }))
-            Text("Let your iPhone's Live Activity Approve/Deny reach this Mac through the Nucleic "
-                 + "relay, so a decision lands even when the phone is locked or off your Wi-Fi. "
-                 + "Turning this on keeps the Nucleic Private Relay connection method on. When off, "
+            Text("Let your iPhone's Live Activity Approve/Deny reach this Mac through the Covalence "
+                 + "Relay, so a decision lands even when the phone is locked or off your Wi-Fi. "
+                 + "Turning this on keeps the Covalence connection method on. When off, "
                  + "the lock-screen buttons open Nucleic to approve locally instead.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -705,11 +705,11 @@ private struct PairMacSheet: View {
 /// over — a multi-select, not a picker; the sync server listens on every enabled method
 /// at once and clients dial whichever they can reach. Local network is the zero-config
 /// default. Tailnet runs an embedded Tailscale node (TailscaleKit) so devices connect
-/// from anywhere on the user's tailnet — no relay in the path, same Noise E2EE. Nucleic
-/// Private Relay (SYNC_PROTOCOL §3.2) is the zero-config fallback: both sides dial out to
-/// a Cloudflare room that only ever sees ciphertext. When only Local network is on, a
-/// banner strongly recommends adding Tailnet or Relay — devices lose each other
-/// off-network otherwise.
+/// from anywhere on the user's tailnet — no relay in the path, same Noise E2EE. Covalence
+/// (SYNC_PROTOCOL §3.2) is the zero-config internet path: direct peer-to-peer when the
+/// network allows, otherwise the Covalence Relay — a Cloudflare room both sides dial out
+/// to that only ever sees ciphertext. When only Local network is on, a banner strongly
+/// recommends adding Tailnet or Covalence — devices lose each other off-network otherwise.
 private struct ConnectionTransportSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
@@ -734,7 +734,11 @@ private struct ConnectionTransportSection: View {
                 tailnetDetails
             }
 
-            methodToggle(.relay, title: "Nucleic Private Relay", lockedOn: resolveApprovalsViaCloud)
+            methodToggle(
+                .relay, title: "Covalence", lockedOn: resolveApprovalsViaCloud,
+                description: "Connects your devices over the internet — directly when possible, "
+                    + "or through the end-to-end encrypted Covalence Relay when a direct path "
+                    + "isn't available.")
 
             if enabled == [.lan] {
                 lanOnlyWarning
@@ -748,7 +752,9 @@ private struct ConnectionTransportSection: View {
     }
 
     @ViewBuilder
-    private func methodToggle(_ hint: SyncTransportHint, title: String, lockedOn: Bool = false) -> some View {
+    private func methodToggle(
+        _ hint: SyncTransportHint, title: String, lockedOn: Bool = false, description: String? = nil
+    ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             // `lockedOn` pins the toggle checked and disabled (a dependent feature requires it).
             Toggle(isOn: lockedOn ? .constant(true) : methodBinding(hint)) {
@@ -758,8 +764,13 @@ private struct ConnectionTransportSection: View {
                 }
             }
             .disabled(lockedOn || enabled == [hint])  // locked, or the last method can't be unchecked
+            if let description {
+                Text(description)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if lockedOn {
-                Text("Required by lock-screen approvals over the Nucleic Edge (Relay section).")
+                Text("Required by lock-screen approvals over the Nucleic Edge (keeps Covalence on).")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -825,11 +836,11 @@ private struct ConnectionTransportSection: View {
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(.orange)
             Text("Your devices will lose each other the moment they leave this network. "
-                 + "Add Tailnet or Nucleic Private Relay so they can always reconnect.")
+                 + "Add Tailnet or Covalence so they can always reconnect.")
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("Use Nucleic Private Relay") { methodBinding(.relay).wrappedValue = true }
+                Button("Use Covalence") { methodBinding(.relay).wrappedValue = true }
                 Button("Use my Tailnet") { methodBinding(.tailnet).wrappedValue = true }
             }
         }

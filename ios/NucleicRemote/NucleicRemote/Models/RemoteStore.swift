@@ -2274,7 +2274,10 @@ final class RemoteStore: ObservableObject {
              .composerTyping,
              // Account-level settings go straight to every eligible host from
              // `updateSyncedSettings`, not through this owner-routing switch.
-             .updateSettings:
+             .updateSettings,
+             // Covalence direct handshake (SYNC §3.3) goes straight to the owning
+             // `HostConnection`'s `SyncClient` from the upgrade driver — never routed here.
+             .directOffer, .directSelect:
             break
         }
     }
@@ -2473,7 +2476,9 @@ final class RemoteStore: ObservableObject {
              .composerTyping,
              // Account-level settings sync — demo has no host to persist/enforce them; the local
              // `syncedSettings` mirror is already updated optimistically by `updateSyncedSettings`.
-             .updateSettings:
+             .updateSettings,
+             // Covalence direct handshake (SYNC §3.3) — demo has no real relay session to upgrade.
+             .directOffer, .directSelect:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }

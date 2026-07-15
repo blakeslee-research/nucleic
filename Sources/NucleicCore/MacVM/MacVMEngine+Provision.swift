@@ -141,33 +141,49 @@ extension MacVMEngine {
     ) async throws {
         baseProgress = MacVMBaseProgress(
             phase: declarativeFirstBoot ? .firstBootSetup : .provisioning, fraction: nil)
+        let result: ProvisionResult
         do {
             // The native agent is the sole host↔guest control channel now, so it is ALWAYS installed
             // (exec + computer-use ride it). Its AX *TCC grants* remain SIP-gated and are the only part
             // `MacVMSettings.axAgentEnabled` affects downstream (see `axAgentReady`).
-            let result = try await provisionBase(
+            result = try await provisionBase(
                 bundle: bundle, installAgent: true, declarativeFirstBoot: declarativeFirstBoot,
                 carryAppPaths: carryAppPaths, carryPackageIDs: carryPackageIDs)
-            var status = base
-            // Reaching a shell + running the bootstrap means the account exists and auto-login works.
-            status.accountProvisioned = status.accountProvisioned || declarativeFirstBoot
-            status.provisioned = result.provisioned
-            status.agentInstalled = result.agentInstalled
-            status.sipDisabled = result.sipDisabled
-            status.axAgentReady = result.axAgentReady
-            // Stamp the recipe this pass provisioned under, so a later app update that bumps the recipe
-            // can detect this base as stale and force a re-provision (MacVMEngine+Reprovision).
-            status.provisioningRecipe = Self.macOSProvisioningRecipe
-            // Record what was actually staged (Settings ∪ carried-forward), so the NEXT rebuild that
-            // replaces this base can carry these apps/packages forward in turn.
-            status.installedAppPaths = result.installedAppPaths
-            status.installedPackageIDs = result.installedPackageIDs
-            writeBaseStatus(bundle, status)
-            baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
         } catch {
             baseProgress = nil
             throw MacVMError.provisionFailed(String(describing: error))
         }
+        var status = base
+        // Reaching a shell + running the bootstrap means the account exists and auto-login works.
+        status.accountProvisioned = status.accountProvisioned || declarativeFirstBoot
+        status.provisioned = result.provisioned
+        status.agentInstalled = result.agentInstalled
+        status.sipDisabled = result.sipDisabled
+        status.axAgentReady = result.axAgentReady
+        // Stamp the recipe this pass provisioned under — ONLY when the pass actually landed the
+        // in-guest agent. The agent is the sole host↔guest control plane, so a pass without it left
+        // the base unusable for exec/computer-use; stamping it anyway is what once wedged bases at
+        // "recipe up to date" + `provisioned: false` — the launch staleness check saw nothing to
+        // redo, and every clone booted agentless, pinned at "Booting…" until the vsock deadline.
+        // Leaving the old stamp keeps the base detectably stale so the next launch retries.
+        if result.agentInstalled {
+            status.provisioningRecipe = Self.macOSProvisioningRecipe
+        }
+        // Record what was actually staged (Settings ∪ carried-forward), so the NEXT rebuild that
+        // replaces this base can carry these apps/packages forward in turn. Written even for a failed
+        // pass — the settings panel shows the partial flags rather than pretending nothing ran.
+        status.installedAppPaths = result.installedAppPaths
+        status.installedPackageIDs = result.installedPackageIDs
+        writeBaseStatus(bundle, status)
+        guard result.agentInstalled else {
+            baseProgress = nil
+            throw MacVMError.provisionFailed(
+                "the pass finished without installing the in-guest agent"
+                    + (result.provisioned ? "" : " (the provision script exited nonzero)")
+                    + " — clones of this base would be unreachable. Check the build monitor / "
+                    + "provision log and run Settings ▸ Virtual Machines ▸ Build base image again.")
+        }
+        baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
     }
 
     /// Provision the base **entirely host-side + VirtioFS, no network** (docs/MACOS_VM.md §4.4):

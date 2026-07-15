@@ -83,6 +83,13 @@ public actor SyncClient {
         /// The account-level synced settings changed (`HostMsg.settings`) — replace the local
         /// mirror. The connect-time value arrives inside `ready(Welcome)`'s `Welcome.settings`.
         case settings(SyncedSettings)
+        /// The host answered this client's `directOffer` (Covalence direct, SYNC §3.3) with its
+        /// own candidates/NAT/token — start punching.
+        case directAnswer(DirectPunchOffer)
+        /// The host's QUIC listener is up on the selected candidate — dial the direct leg now.
+        case directGo
+        /// The host declined the direct upgrade — stay on relay, back off.
+        case directDecline(String)
         case wireError(WireError)
         case failed(String)
         case closed
@@ -149,6 +156,11 @@ public actor SyncClient {
 
     /// The session's static public key once established — pin this at pairing.
     public func hostKey() -> Data? { session?.remoteStaticKey }
+
+    /// The established session's channel-binding hash (nil before the handshake completes) —
+    /// what the direct-path upgrade derives the multipath mux's control key from
+    /// (`MultipathFrameChannel.bindingKey(handshakeHash:)`, SYNC §3.3).
+    public func handshakeHash() -> Data? { session?.handshakeHash }
 
     public func start() -> AsyncStream<Event> {
         AsyncStream { continuation in
@@ -328,6 +340,9 @@ public actor SyncClient {
             case .casts(let batch): emit?.yield(.casts(batch))
             case .castCatchUp(let catchUp): emit?.yield(.castCatchUp(catchUp))
             case .settings(let s): emit?.yield(.settings(s))
+            case .directAnswer(let offer): emit?.yield(.directAnswer(offer))
+            case .directGo: emit?.yield(.directGo)
+            case .directDecline(let reason): emit?.yield(.directDecline(reason))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong, .unknown: break
             }

@@ -138,6 +138,33 @@ public actor ClaudeCredentialBroker {
         return .refreshed(accessToken: refreshedAccessToken)
     }
 
+    /// The current subscription access token, refreshed through Nucleic's own OAuth when near
+    /// expiry — so *out-of-turn* consumers (subscription-usage polling, provider availability) get a
+    /// live token without depending on a session turn or the external `claude` CLI to rotate it.
+    /// Returns nil when there is no subscription login (API-key mode or signed out). Serialized with
+    /// `prepare`/`loginInteractively` via the same gate, so it never forks the refresh lineage.
+    public func freshAccessToken() async -> String? {
+        await acquireOperation()
+        defer { releaseOperation() }
+
+        guard let credential = ClaudeLoginKeychain.read(),
+              ClaudeLoginKeychain.isValidLogin(credential),
+              let material = Self.refreshMaterial(from: credential)
+        else { return nil }
+
+        guard Self.needsRefresh(expiresAt: material.expiresAt, now: now(), leeway: refreshLeeway)
+        else { return ClaudeLoginKeychain.accessToken(credential) }
+
+        // Near expiry: rotate ourselves. On failure (revoked/offline) fall back to the current
+        // token — the caller's fetch may still succeed or will surface the 401.
+        guard let refreshedJSON = await oauth.refresh(refreshToken: material.refreshToken),
+              ClaudeLoginKeychain.isValidLogin(refreshedJSON)
+        else { return ClaudeLoginKeychain.accessToken(credential) }
+        persistRefreshed(refreshedJSON)
+        let current = ClaudeLoginKeychain.read() ?? refreshedJSON
+        return ClaudeLoginKeychain.accessToken(current)
+    }
+
     /// Persist a freshly-minted credential, newest-wins, so a token another session or a paired
     /// device landed in the meantime is never downgraded (mirrors `CredentialProvider.landUpdate`).
     private func persistRefreshed(_ json: String) {

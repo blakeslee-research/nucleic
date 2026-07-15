@@ -1134,4 +1134,85 @@ import Testing
             #expect(MacVMSettings.selectedPackageIDs == ["chrome"])
         }
     }
+
+    // MARK: - Failed-provisioning wedge (base without the in-guest agent)
+
+    /// Regression: on a macOS beta guest `softwareupdate -l` lists no Command Line Tools, so the CLT
+    /// label lookup's `grep` matches nothing. Under the script's `set -euo pipefail` an unguarded
+    /// pipeline there aborts the ENTIRE provision run — before the on-demand-installer fallback —
+    /// which is exactly how the 2026-07-14 base ended up published with no in-guest agent (every
+    /// clone then sat at "Booting…" until the vsock deadline). The `|| true` guards are load-bearing.
+    @Test func macOSGuestProvisionerSurvivesEmptyCLTCatalog() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let provisioner = repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh")
+        let script = try String(contentsOf: provisioner, encoding: .utf8)
+        #expect(script.contains("set -euo pipefail"))  // the hazard the guards exist for
+        // CLT label lookup: no match must yield an empty label, not a dead script.
+        #expect(script.contains("sort -V | tail -1 || true"))
+        // codesign → designated-requirement extraction: an unsigned bundle degrades to csreq NULL.
+        #expect(script.contains("sed -n 's/^designated => //p' || true"))
+    }
+
+    /// The launch staleness check must treat a base whose last pass failed as needing re-provisioning
+    /// even when its recipe stamp matches — a stamp proves nothing about a pass that didn't land the
+    /// control plane. macOS needs the toolchain AND the in-guest agent (exec/computer-use are
+    /// vsock-only); Linux bakes its agent during the provision build, so `provisioned` is the signal.
+    @Test func baseUsabilityRequiresTheControlPlane() {
+        func status(provisioned: Bool, agent: Bool) -> MacVMBaseStatus {
+            var s = MacVMBaseStatus()
+            s.installed = true
+            s.accountProvisioned = true
+            s.provisioned = provisioned
+            s.agentInstalled = agent
+            return s
+        }
+        #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: true), os: .macOS))
+        #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .macOS))
+        #expect(!MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .macOS))
+        #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: true), os: .macOS))
+        #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
+        #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
+    }
+
+    /// A complete-on-disk base whose provisioning never installed the in-guest agent must be refused
+    /// at clone time with an actionable error — a clone of it can never answer the vsock readiness
+    /// probe, so booting it would burn the whole agent deadline stuck at "Booting…". Once the status
+    /// records the agent, the same bundle resolves normally.
+    @Test func ensureBaseBundleRefusesAgentlessBase() async throws {
+        // A fresh defaults suite so a developer machine's `basePrebuiltPath` can't reroute the lookup.
+        let suite = UserDefaults(suiteName: "macvm-base-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("macvm-base-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let engine = MacVMEngine(storageRoot: root)
+            let baseDir = root.appendingPathComponent("base", isDirectory: true)
+            try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+            let bundle = MacVMBundle(root: baseDir)
+            for artifact in [
+                bundle.hardwareModelURL, bundle.machineIdentifierURL,
+                bundle.auxiliaryStorageURL, bundle.diskImageURL,
+            ] {
+                try Data().write(to: artifact)
+            }
+
+            func writeStatus(agentInstalled: Bool) throws {
+                let json: [String: Any] = [
+                    "installed": true, "accountProvisioned": true, "provisioned": false,
+                    "agentInstalled": agentInstalled, "provisioningRecipe": 4,
+                ]
+                try JSONSerialization.data(withJSONObject: json).write(to: bundle.metadataURL)
+            }
+
+            try writeStatus(agentInstalled: false)
+            await #expect(throws: MacVMError.self) {
+                _ = try await engine.ensureBaseBundle(for: .macOS)
+            }
+
+            try writeStatus(agentInstalled: true)
+            let resolved = try await engine.ensureBaseBundle(for: .macOS)
+            #expect(resolved.root == baseDir)
+        }
+    }
 }

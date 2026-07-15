@@ -283,6 +283,60 @@ import Testing
         #expect(decoded.canSyncSettings == false)
     }
 
+    // MARK: Covalence direct (SYNC §3.3) — candidate exchange + capability gating
+
+    private var punchOffer: DirectPunchOffer {
+        DirectPunchOffer(
+            candidates: [
+                DirectCandidate(kind: .ipv6, ip: "2001:db8::7", port: 61_000),
+                DirectCandidate(kind: .reflexive, ip: "203.0.113.9", port: 42_113),
+                DirectCandidate(kind: .local, ip: "192.168.1.20", port: 61_001),
+            ],
+            natClass: .cone,
+            token: Data(repeating: 0xAB, count: 16))
+    }
+
+    @Test func directMessagesRoundTripBothDirections() throws {
+        #expect(try roundTrip(ClientMsg.directOffer(punchOffer)) == .directOffer(punchOffer))
+        let select = DirectSelect(ip: "203.0.113.9", port: 42_113)
+        #expect(try roundTrip(ClientMsg.directSelect(select)) == .directSelect(select))
+        #expect(try roundTrip(HostMsg.directAnswer(punchOffer)) == .directAnswer(punchOffer))
+        #expect(try roundTrip(HostMsg.directGo) == .directGo)
+        #expect(try roundTrip(HostMsg.directDecline("both symmetric")) == .directDecline("both symmetric"))
+    }
+
+    /// An old client decoding a host message with a tag it doesn't know must degrade to
+    /// `.unknown`, not throw — that fallback is what makes the direct replies safe to add
+    /// (SYNC §9). Exercised with a future tag, which an old decoder treats exactly like it
+    /// treats today's direct tags.
+    @Test func unknownHostTagsDegradeNotThrow() throws {
+        struct TagOnly: Codable { let t: String }
+        let decoded = try CBORDecoder().decode(
+            HostMsg.self, from: CBOREncoder().encode(TagOnly(t: "directWarp")))
+        #expect(decoded == .unknown("directWarp"))
+    }
+
+    @Test func capabilitiesCarryCanDirectConnectBothWays() throws {
+        let host = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canDirectConnect: true)
+        #expect(try roundTrip(host).canDirectConnect == true)
+        let client = WireClientCapabilities(mesh: 1, canDirectConnect: true)
+        #expect(try roundTrip(client).canDirectConnect == true)
+    }
+
+    /// Peers that predate the capability decode it as false — neither side ever sends a
+    /// direct verb at them (old hosts *error* on unknown ClientMsg tags, so this gate is
+    /// what keeps the upgrade invisible to them).
+    @Test func capabilitiesTolerateMissingCanDirectConnect() throws {
+        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        let host = try CBORDecoder().decode(WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
+        #expect(host.canDirectConnect == false)
+        struct LegacyClientCaps: Codable { let mesh = 1 }
+        let client = try CBORDecoder().decode(
+            WireClientCapabilities.self, from: CBOREncoder().encode(LegacyClientCaps()))
+        #expect(client.canDirectConnect == false)
+    }
+
     // MARK: Mesh P4 remainder — PeerAddresses, Hello/Welcome addresses, addressUpdate
 
     private let addresses = PeerAddresses(

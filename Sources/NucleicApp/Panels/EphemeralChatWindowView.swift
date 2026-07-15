@@ -150,8 +150,13 @@ struct EphemeralChatWindowView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(TranscriptProjection.items(model.events, worktreeRoot: model.session?.worktreePath).items) { item in
-                        TranscriptRow(item: item)
+                    ForEach(TranscriptRow.hidingResolvedAuthArtifacts(
+                        TranscriptProjection.items(
+                            model.events, worktreeRoot: model.session?.worktreePath).items)) { item in
+                        TranscriptRow(item: item, onLogin: {
+                            let backend = model.session?.backend ?? .claudeCode
+                            Task { await store.login(forBackend: backend) }
+                        })
                             .id(item.id)
                     }
                     if model.isWorking {
