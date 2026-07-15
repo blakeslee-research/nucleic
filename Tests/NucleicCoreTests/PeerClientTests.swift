@@ -27,15 +27,52 @@ import NucleicProtocol
     private func makePeerClient(
         dialer: LoopbackPeerDialer, identity: DeviceIdentity = DeviceIdentity(),
         store: any PairedDeviceStore = InMemoryPairedDeviceStore(), label: String = "Mac B",
-        discovery: (any PeerLANBrowsing)? = nil
+        discovery: (any PeerLANBrowsing)? = nil, directEnabled: Bool = false
     ) -> (client: PeerClient, identity: DeviceIdentity, store: any PairedDeviceStore) {
         let client = PeerClient(
             identity: identity, store: store, dialer: dialer,
             config: PeerClient.Config(
                 deviceID: identity.hostID, deviceLabel: label,
-                maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50)),
+                maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50),
+                directEnabled: directEnabled),
             discovery: discovery)
         return (client, identity, store)
+    }
+
+    /// Relay is the immediate baseline even when a valid LAN address is known. Once authenticated,
+    /// the client probes LAN without dropping Relay, then promotes the session to that proven path.
+    @Test func connectsRelayFirstThenPromotesToLAN() async throws {
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        let a = try await HostEnd(bridge: bridge)
+        let bIdentity = DeviceIdentity()
+        await a.store.upsert(PairedDevice(
+            deviceID: bIdentity.hostID, label: "Mac B", staticPublicKey: bIdentity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents))
+        let bStore = InMemoryPairedDeviceStore()
+        await bStore.upsert(PairedDevice(
+            deviceID: a.identity.hostID, label: "Mac A", staticPublicKey: a.identity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents,
+            addresses: PeerAddresses(lanHint: "mac-a.local:41000"),
+            relayMembershipToken: "relay-tok-a"))
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "relay-tok-a", to: a.listener)
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, _) = makePeerClient(
+            dialer: dialer, identity: bIdentity, store: bStore, directEnabled: false)
+        _ = await b.start()
+
+        let connected = await poll {
+            (await b.presences()).filter { $0.connected && $0.transport == .lan }
+        }
+        #expect(connected.first?.deviceID == a.identity.hostID)
+        #expect(dialer.dialed.count >= 3)
+        #expect(dialer.dialed[0] == .relay(
+            baseURLString: nil, membershipToken: "relay-tok-a"))
+        #expect(dialer.dialed[1] == .lan(host: "mac-a.local", port: 41000)) // reachability probe
+        #expect(dialer.dialed[2] == .lan(host: "mac-a.local", port: 41000)) // promoted session
+
+        await b.stop()
+        await a.host.stop()
     }
 
     /// A peer already known to us but with no dialable direct address (its LAN port churned and no
@@ -572,5 +609,19 @@ import NucleicProtocol
         #expect(PeerClient.endpoints(for: nil).isEmpty)
         #expect(PeerClient.endpoints(for: PeerAddresses()).isEmpty)
         #expect(PeerClient.endpoints(for: PeerAddresses(lanHint: "no-port")).isEmpty)
+    }
+
+    @Test func pairingEndpointDerivationIsRelayFirst() {
+        let payload = PairingPayload(
+            hostName: "Mac A", hostStaticKey: Data(repeating: 1, count: 32),
+            pairingSecret: Data(repeating: 2, count: 32),
+            lanHost: "10.0.0.4", lanPort: 51000,
+            tailnetHost: "100.64.0.9", tailnetPort: SyncTransportSetting.tailnetPort,
+            relayMembershipToken: "relay-token")
+        #expect(PeerClient.endpoints(fromPayload: payload) == [
+            .relay(baseURLString: nil, membershipToken: "relay-token"),
+            .lan(host: "10.0.0.4", port: 51000),
+            .tailnet(host: "100.64.0.9", port: SyncTransportSetting.tailnetPort),
+        ])
     }
 }

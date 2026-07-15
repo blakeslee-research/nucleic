@@ -222,6 +222,12 @@ public actor PeerClient {
     private var running = false
     private var localAddresses: PeerAddresses?
     private var loops: [String: Task<Void, Never>] = [:]
+    /// A LAN endpoint proven while the peer stayed live over Relay. Its next manage pass tries
+    /// this endpoint first, then falls straight back to Relay if the authenticated LAN dial fails.
+    private var promotedLANEndpoints: [String: PeerEndpoint] = [:]
+    /// Avoid repeatedly probing an endpoint that accepted TCP but failed the full Noise session.
+    /// One Relay pass consumes the suppression and proceeds directly to STUN.
+    private var skipLANOptimization: Set<String> = []
     private var liveClients: [String: SyncClient] = [:]
     private var peerCapabilities: [String: WireCapabilities] = [:]
     private var presence: [String: PeerPresence] = [:]
@@ -305,6 +311,8 @@ public actor PeerClient {
         running = false
         for task in loops.values { task.cancel() }
         loops.removeAll()
+        promotedLANEndpoints.removeAll()
+        skipLANOptimization.removeAll()
         for client in liveClients.values {
             Task { await client.disconnect() }
         }
@@ -426,7 +434,8 @@ public actor PeerClient {
     /// makes it a guaranteed stall — drop it. A tailnet connection rides tsnet's userspace WireGuard,
     /// which re-homes onto the new interface itself, so it's left intact (dropping a working tunnel
     /// would only cost a needless reconnect). Disconnecting ends the channel's stream, which returns
-    /// `consume` and lets `manage` rebuild its candidate list — LAN first, then the tailnet fallback.
+    /// `consume` and lets `manage` rebuild its candidate list — Relay first when available, then
+    /// direct fallbacks if that baseline cannot be opened.
     public func networkPathChanged() async {
         for (deviceID, client) in liveClients {
             switch presence[deviceID]?.transport {
@@ -738,9 +747,9 @@ public actor PeerClient {
 
     // MARK: - Per-peer connection management
 
-    /// One peer's dial-forever loop: serial candidates (LAN, then tailnet) with a connect
-    /// timeout each, then consume the session until it drops, then back off and redial. The
-    /// same serial-with-reorder-later shape the iPhone uses — no racing (cut from v1).
+    /// One peer's dial-forever loop. When Relay is available it is always the first baseline:
+    /// connect quickly, then probe LAN and attempt STUN in the background. Direct endpoints remain
+    /// fallback candidates when Relay itself cannot be opened.
     private func manage(deviceID: String) async {
         var consecutiveFailures = 0
         while running, !Task.isCancelled {
@@ -748,21 +757,31 @@ public actor PeerClient {
                   record.kind.canOwnSessions
             else { return }
 
-            var endpoints = Self.endpoints(for: record.addresses)
+            var directEndpoints = Self.endpoints(for: record.addresses)
             // Bonjour rediscovery first: if the peer is advertising on this LAN right now, its live
             // endpoint beats any stored `lanHint`, which goes stale the moment the peer relaunches
             // onto a new OS-assigned port. Matched on the peer's static-key fingerprint.
             if let discovery {
                 let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: record.staticPublicKey)
                 if let bonjour = await discovery.endpoint(forFingerprint: fingerprint) {
-                    endpoints.insert(bonjour, at: 0)
+                    directEndpoints.insert(bonjour, at: 0)
                 }
             }
-            // The relay room is a stable, port-independent last resort: try it after LAN + tailnet
-            // so a sibling whose LAN port churned on relaunch still reconnects (and, once up, its
-            // `addressUpdate` refreshes the LAN hint for future direct dials).
+            let lanEndpoints = directEndpoints.filter { $0.transport == .lan }
+            var endpoints: [PeerEndpoint] = []
+            // The relay room is the stable, port-independent baseline. Getting authenticated first
+            // makes the peer usable immediately; `consume` then checks these LAN endpoints before
+            // it starts STUN, leaving the relay untouched when neither optimization works.
             if let token = record.relayMembershipToken {
                 endpoints.append(.relay(baseURLString: record.relayURL, membershipToken: token))
+            }
+            endpoints.append(contentsOf: directEndpoints)
+            // A LAN probe succeeded on the preceding Relay session. Try the proven endpoint before
+            // Relay exactly once; if its authenticated session fails, Relay is the next candidate.
+            if let promoted = promotedLANEndpoints.removeValue(forKey: deviceID) {
+                endpoints.removeAll { $0 == promoted }
+                endpoints.insert(promoted, at: 0)
+                skipLANOptimization.insert(deviceID)
             }
             guard !endpoints.isEmpty else {
                 setPresence(deviceID) {
@@ -798,7 +817,8 @@ public actor PeerClient {
                     clientCaps: config.clientCaps,
                     addresses: localAddresses)
                 if await consume(
-                    client: client, deviceID: deviceID, transport: endpoint.transport, mux: mux)
+                    client: client, deviceID: deviceID, transport: endpoint.transport, mux: mux,
+                    lanEndpoints: endpoint.transport == .relay ? lanEndpoints : [])
                 {
                     sawSession = true
                     break  // session lived and died; restart the candidate list fresh
@@ -826,13 +846,14 @@ public actor PeerClient {
     /// a false return means this endpoint never yielded a session (dead port, revoked pin).
     private func consume(
         client: SyncClient, deviceID: String, transport: SyncTransportHint,
-        mux: MultipathFrameChannel? = nil
+        mux: MultipathFrameChannel? = nil, lanEndpoints: [PeerEndpoint] = []
     ) async -> Bool {
         var becameReady = false
         // Direct-path upgrade plumbing (Covalence direct, SYNC §3.3): the driver task runs
         // beside this event loop; host replies route to it through the box.
         var directBox: DirectReplyBox?
         var directTask: Task<Void, Never>?
+        var optimizationTask: Task<Void, Never>?
         let events = await client.start()
         // `SyncClient` has no handshake/hello deadline — a connected-but-silent host would block
         // `for await` forever. Disconnect if no welcome lands in time; the stream then ends and
@@ -859,6 +880,7 @@ public actor PeerClient {
                     $0.canAcknowledgeDispatch = welcome.capabilities.canAcknowledgeDispatch
                     $0.lastError = nil
                 }
+                if transport == .lan { skipLANOptimization.remove(deviceID) }
                 // Re-advertise where *we* can be dialed now the session is live: our hello may
                 // have carried a stale snapshot (the LAN port binds after startup, so a just-
                 // relaunched Mac dials out before it knows its own new port). This is the peer's
@@ -894,12 +916,46 @@ public actor PeerClient {
                 if welcome.capabilities.canCast, let cursors = castCursorProvider {
                     await client.send(.castSubscribe(CastSubscribe(cursors: await cursors())))
                 }
-                // Covalence direct (SYNC §3.3): arm the mux with the session's channel binding
-                // and start the background upgrade — relay-first stays untouched; a successful
-                // punch just migrates this session's frames off the relay. `onPathChanged`
-                // drives the presence chip ("Connected · Direct" and back on failback).
-                if let mux, welcome.capabilities.canDirectConnect, config.directEnabled,
-                   directTask == nil, let hash = await client.handshakeHash()
+                // Covalence optimization order: once Relay is live, first see whether this peer is
+                // on the LAN. Only when that fails do we start STUN. Both checks run beside the live
+                // session; a failed punch needs no recovery because Relay never went away.
+                if transport == .relay, optimizationTask == nil {
+                    let skipLAN = skipLANOptimization.remove(deviceID) != nil
+                    var directUpgrade: (
+                        mux: MultipathFrameChannel, box: DirectReplyBox
+                    )?
+                    if let mux, welcome.capabilities.canDirectConnect, config.directEnabled,
+                       let hash = await client.handshakeHash()
+                    {
+                        mux.arm(bindingKey: MultipathFrameChannel.bindingKey(handshakeHash: hash))
+                        mux.onPathChanged = { [weak self] hint in
+                            Task { await self?.noteDirectPathChanged(deviceID: deviceID, hint: hint) }
+                        }
+                        let box = DirectReplyBox()
+                        directBox = box
+                        directUpgrade = (mux, box)
+                    }
+                    let dialer = self.dialer
+                    optimizationTask = Task { [weak self, client] in
+                        if !skipLAN {
+                            for endpoint in lanEndpoints where !Task.isCancelled {
+                                if await dialer.isReachable(endpoint) {
+                                    await self?.promoteRelaySessionToLAN(
+                                        deviceID: deviceID, endpoint: endpoint, client: client)
+                                    return
+                                }
+                            }
+                        }
+                        guard !Task.isCancelled, let directUpgrade else { return }
+                        _ = await DirectUpgradeDriver.run(
+                            mux: directUpgrade.mux, replies: directUpgrade.box
+                        ) { msg in
+                            await client.send(msg)
+                        }
+                    }
+                    directTask = optimizationTask
+                } else if let mux, welcome.capabilities.canDirectConnect, config.directEnabled,
+                          directTask == nil, let hash = await client.handshakeHash()
                 {
                     mux.arm(bindingKey: MultipathFrameChannel.bindingKey(handshakeHash: hash))
                     mux.onPathChanged = { [weak self] hint in
@@ -1044,6 +1100,7 @@ public actor PeerClient {
         deadline.cancel()
         // The upgrade driver (if any) dies with the connection — its mux is closed below.
         directTask?.cancel()
+        optimizationTask?.cancel()
         directBox?.finish()
         // The event stream ends on disconnect *or* on our own task's cancellation — make
         // sure the channel is really down in the second case.
@@ -1066,6 +1123,16 @@ public actor PeerClient {
             openSessionSub = nil
         }
         return becameReady
+    }
+
+    /// Complete the relay→LAN optimization only if this is still the current live client. The
+    /// manage loop immediately reconnects on the proven endpoint; Relay remains its first fallback.
+    private func promoteRelaySessionToLAN(
+        deviceID: String, endpoint: PeerEndpoint, client: SyncClient
+    ) async {
+        guard liveClients[deviceID] === client, presence[deviceID]?.transport == .relay else { return }
+        promotedLANEndpoints[deviceID] = endpoint
+        await client.disconnect()
     }
 
     /// The live data path of a peer session changed (direct upgrade / failback) — reflect it
@@ -1141,19 +1208,18 @@ public actor PeerClient {
         return result
     }
 
-    /// Dial candidates from a pairing payload's explicit hints (ports included). Relay last,
-    /// mirroring the reconnect ordering — direct paths win, but a code pasted across networks
-    /// (no shared LAN, no tailnet) can still complete the pairing through the host's room.
+    /// Dial candidates from a pairing payload's explicit hints (ports included). When the code
+    /// carries Relay admission, use it first so pairing becomes live before optimizing paths.
     static func endpoints(fromPayload payload: PairingPayload) -> [PeerEndpoint] {
         var result: [PeerEndpoint] = []
+        if let token = payload.relayMembershipToken, !token.isEmpty {
+            result.append(.relay(baseURLString: payload.relayURL, membershipToken: token))
+        }
         if let host = payload.lanHost, let port = payload.lanPort {
             result.append(.lan(host: host, port: port))
         }
         if let host = payload.tailnetHost, let port = payload.tailnetPort {
             result.append(.tailnet(host: host, port: port))
-        }
-        if let token = payload.relayMembershipToken, !token.isEmpty {
-            result.append(.relay(baseURLString: payload.relayURL, membershipToken: token))
         }
         return result
     }
