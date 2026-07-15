@@ -1039,7 +1039,7 @@ struct SessionDetailView: View {
                             .hidden()
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    ForEach(projection.items) { item in
+                    ForEach(TranscriptRow.hidingResolvedAuthArtifacts(projection.items)) { item in
                         // Revert is a transcript rewrite, so it's only offered while idle —
                         // never mid-turn (the controller also refuses then) and never in an
                         // archived chat, where messages are read-only until unarchived.
