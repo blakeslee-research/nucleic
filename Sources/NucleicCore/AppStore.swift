@@ -2364,11 +2364,14 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.isWorkingInBackground(name: name)
     }
 
-    /// Whether an agent operation currently owns the named per-session VM. The live monitor uses the
-    /// inverse to distinguish a powered-on guest that is simply waiting from one an agent is using.
-    public func macVMIsInUse(name: String) async -> Bool {
+    /// Whether the named per-session VM should read as **Waiting…** on the live monitor: powered on but
+    /// idle, with no agent operation holding it and no recent `mac_vm_computer` action. The linger on the
+    /// latter holds the live screen through the think-gaps between an agent's back-to-back computer-use
+    /// actions, so the overlay surfaces only when the agent has genuinely stopped driving the guest.
+    /// `false` when the service isn't wired.
+    public func macVMIsWaiting(name: String) async -> Bool {
         guard let macVMManager else { return false }
-        return await macVMManager.isInUse(name: name)
+        return await macVMManager.isWaiting(name: name)
     }
 
     /// A rolling tail of the named per-session VM's recent `mac_vm_exec` output — stdout, stderr, and the

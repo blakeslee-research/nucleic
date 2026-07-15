@@ -363,7 +363,7 @@ struct VMMonitorPanel: View {
                 // headless SSH work. Recompute each tick so both flags follow the VM's real state.
                 paused = frame != nil && entry.paused
                 waiting = frame != nil && !paused
-                    ? !(await store.macVMIsInUse(name: entry.name))
+                    ? await store.macVMIsWaiting(name: entry.name)
                     : false
                 workingInBackground = frame != nil && !paused
                     ? await store.macVMWorkingInBackground(name: entry.name)
