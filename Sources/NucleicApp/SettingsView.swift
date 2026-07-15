@@ -2256,6 +2256,30 @@ private struct AgentsSettingsTab: View {
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
     @State private var providers: [ProviderStatus] = []
 
+    /// Three-state status dot: green = connected, orange = installed-but-unauthenticated, red = not
+    /// installed. The middle state is the one that pairs with the "Log in" button.
+    private static func backendStatusColor(_ p: ProviderStatus) -> Color {
+        if p.isConnected { return .green }
+        if p.installed { return .orange }
+        return .red
+    }
+
+    /// The three-state label shown at the trailing edge of a backend row.
+    private static func backendStatusText(_ p: ProviderStatus) -> String {
+        if p.isConnected { return "Connected" }
+        if p.installed { return "Unauthenticated" }
+        return "Not Connected"
+    }
+
+    /// Providers Nucleic can sign in for via its mediated OAuth — Claude and Codex. Others own their
+    /// own auth, so no in-app button is offered for them.
+    private static func canLogIn(_ backend: BackendID) -> Bool {
+        switch backend {
+        case .claudeCode, .codex, .codexExec: return true
+        default: return false
+        }
+    }
+
     var body: some View {
         Form {
             Section("New chats") {
@@ -2321,11 +2345,23 @@ private struct AgentsSettingsTab: View {
                 ForEach(providers) { provider in
                     HStack(spacing: 8) {
                         Circle()
-                            .fill(provider.isConnected ? Color.green : Color.red)
+                            .fill(Self.backendStatusColor(provider))
                             .frame(width: 8, height: 8)
                         Text(provider.name)
                         Spacer()
-                        Text(provider.isConnected ? "Connected" : "Not Connected")
+                        // Installed but not signed in, for a provider Nucleic can drive → a one-click
+                        // browser sign-in (Claude/Codex OAuth). Re-probe after so the row updates.
+                        if provider.installed, !provider.authenticated,
+                           Self.canLogIn(provider.backend) {
+                            Button("Log in") {
+                                Task {
+                                    await store.login(forBackend: provider.backend)
+                                    providers = await ProviderAvailability.probeAll()
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                        Text(Self.backendStatusText(provider))
                             .foregroundStyle(.secondary)
                     }
                     .help(provider.detail)
