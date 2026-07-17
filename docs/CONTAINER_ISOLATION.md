@@ -2,13 +2,15 @@
 
 > **Status (2026-07-15):** host-side fixes are **live** (any `dev` build) — now including the
 > control-plane accept-loop hardening (#10/#11) behind the recurring all-sessions "produced no output
-> within 60s" stall. Guest-side offload (#8) is in the **deployed** custom vminit image `-nucleic1`.
-> Per-exec cgroups (#9) and the guest halves of the control-plane hardening (#10/#12 — the VsockProxy
-> fd-leak and black-hole-listener fixes) are **committed and compile-verified but NOT yet
-> runtime-validated** — they ride the pending image `-nucleic3`; `ContainerEngine.vminitReference`
-> stays on `-nucleic1` until `-nucleic3` is booted and checked. See §5 for the validation gate. Until
-> the image ships, the spawn-stall watchdog's probe + container auto-recovery (below) is what converts
-> a guest-side control-plane wedge from "restart the app" into "retry the turn".
+> within 60s" stall. The custom vminit image **`-nucleic3` is built, pushed, and DEPLOYED**
+> (`ContainerEngine.vminitReference` points at it): it carries the offload (#8), per-exec cgroups
+> (#9, with the graceful flat-layout fallback), and the guest halves of the control-plane hardening
+> (#10/#12 — the VsockProxy fd-leak and black-hole-listener fixes). #9/#10/#12 are compile-verified
+> but were deployed ahead of the §5 runtime validation by explicit decision — if containers
+> misbehave, revert `vminitReference` to `-nucleic1` (the previous validated tag); the
+> reference-keyed initfs cache re-pulls on next launch either way. The spawn-stall watchdog's probe +
+> container auto-recovery (below) additionally converts any control-plane wedge from "restart the
+> app" into "retry the turn".
 
 Why this exists: Nucleic Control runs several agent sessions concurrently, and to keep that affordable
 on an average Mac it runs them as separate `exec`s inside **one shared control container** (per agent
@@ -31,11 +33,11 @@ to build/validate" overview.
 | --- | --- | --- | --- |
 | **stdio wedge** — a stuck stream freezes *sibling* sessions' relays | Non-blocking per-exec stdio relay (`O_NONBLOCK` + `nucleicDrainNonBlocking`) replacing blocking `FileHandle.availableData`; **atomic stdio-or-abort start** (fail fast + retryable instead of a silent 60s stall) | vendored `LinuxProcess.swift` (patches #5, #6); recoverable-error mapping in `ClaudeCodeBackend` | **live** (host build) |
 | **per-turn connection leak** — the "degrades until you quit the app" driver | `exec()` already dials a DEDICATED per-exec vsock/gRPC agent connection; the leak was that **Nucleic never called `LinuxProcess.delete()`**, so each turn leaked a connection + `runConnections()` task + guest exec record. Now `ContainerizedProcessHandle` fires `delete()` on exit and on force-close; `deleteProcess` is bounded by a 30s deadline (patch #7) | `ContainerizedProcessHandle.swift`; vendored `Vminitd.swift` | **live** (host build) |
-| **control-plane head-of-line block** — a slow exec start stalls sibling RPCs on the shared event loop | Offload `ManagedProcess.start`'s blocking pipe reads off the gRPC event loop (`DispatchQueue.global` + continuation) | vendored `vminitd/ManagedProcess.swift` (patch #8) | in deployed **`-nucleic1`** |
-| **OOM cross-kill** — a runaway session's OOM kills a *random* sibling | Per-exec cgroup with `memory.oom.group=1` so an OOM kills only the offending session's process tree | vendored `vminitd/…` (patch #9) | **`-nucleic2`, runtime-pending** |
-| **CPU starvation / fork bomb** | Per-exec `cpu.weight` (fair share) + `pids.max` (backstop) | vendored `vminitd/…` (patch #9) | **`-nucleic2`, runtime-pending** |
-| **one session eating all memory** before its own OOM | Opt-in host-configured per-exec `memory.max` (rides the exec's OCI spec — no protobuf change) | vendored host + guest + `ContainerManager`/`ContainerEngine`; setting `controlPerSessionMemoryGiB` | **`-nucleic3`, runtime-pending** |
-| **control-plane black hole** — one bad accept/connect permanently kills the shared control socket's relay while it stays bound; every session then hangs in MCP init ("produced no output within 60s") until an app restart | Accept loops tolerate transient `accept(2)` errors (#10); host relay contains per-connection failures + closes both ends on failure (#11); guest `VsockProxy` cleanup is leak-proof/once-guarded, registrations aren't `try!`, and a dead accept loop closes its listener so peers fail fast (#12). Backstops: `listen` backlog 16→`SOMAXCONN`, the in-guest bridge is supervised (restart loop), and the spawn-stall watchdog now **probes the control plane from inside the guest** and **auto-recreates the container** when the probe confirms it dead | vendored `Socket.swift` / `UnixSocketRelay.swift` / `vminitd/VsockProxy.swift`; `MCPApprovalServer` / `ContainerEngine` / `ContainerManager` / `ClaudeCodeBackend` | host halves + probe/recovery **live** (host build); guest halves **`-nucleic3`, runtime-pending** |
+| **control-plane head-of-line block** — a slow exec start stalls sibling RPCs on the shared event loop | Offload `ManagedProcess.start`'s blocking pipe reads off the gRPC event loop (`DispatchQueue.global` + continuation) | vendored `vminitd/ManagedProcess.swift` (patch #8) | in deployed **`-nucleic3`** |
+| **OOM cross-kill** — a runaway session's OOM kills a *random* sibling | Per-exec cgroup with `memory.oom.group=1` so an OOM kills only the offending session's process tree | vendored `vminitd/…` (patch #9) | deployed in **`-nucleic3`** (runtime validation pending) |
+| **CPU starvation / fork bomb** | Per-exec `cpu.weight` (fair share) + `pids.max` (backstop) | vendored `vminitd/…` (patch #9) | deployed in **`-nucleic3`** (runtime validation pending) |
+| **one session eating all memory** before its own OOM | Opt-in host-configured per-exec `memory.max` (rides the exec's OCI spec — no protobuf change) | vendored host + guest + `ContainerManager`/`ContainerEngine`; setting `controlPerSessionMemoryGiB` | deployed in **`-nucleic3`** (runtime validation pending) |
+| **control-plane black hole** — one bad accept/connect permanently kills the shared control socket's relay while it stays bound; every session then hangs in MCP init ("produced no output within 60s") until an app restart | Accept loops tolerate transient `accept(2)` errors (#10); host relay contains per-connection failures + closes both ends on failure (#11); guest `VsockProxy` cleanup is leak-proof/once-guarded, registrations aren't `try!`, and a dead accept loop closes its listener so peers fail fast (#12). Backstops: `listen` backlog 16→`SOMAXCONN`, the in-guest bridge is supervised (restart loop), and the spawn-stall watchdog now **probes the control plane from inside the guest** and **auto-recreates the container** when the probe confirms it dead | vendored `Socket.swift` / `UnixSocketRelay.swift` / `vminitd/VsockProxy.swift`; `MCPApprovalServer` / `ContainerEngine` / `ContainerManager` / `ClaudeCodeBackend` | host halves + probe/recovery **live** (host build); guest halves deployed in **`-nucleic3`** (runtime validation pending) |
 
 Note the connection-leak finding also settled a design question: **per-exec control channels already
 exist** — every `LinuxContainer.exec()` dials its own agent connection. The "one shared channel per
@@ -126,8 +128,9 @@ from a fresh checkout.)
 - `ContainerEngine.vminitReference` = the **currently deployed, validated** tag.
 - On a new guest patch: bump `NUCLEIC_VMINIT_REF`, `make vminit-image` + `make vminit-image-push`,
   **validate**, then set `vminitReference` to match. So `NUCLEIC_VMINIT_REF` may be one revision ahead
-  while a build is validated — as it is now (`-nucleic3` = #9 + the #10/#12 control-plane hardening,
-  not yet built/validated; `vminitReference` on `-nucleic1`).
+  while a build is validated. Currently both are on `-nucleic3` (#9 + the #10/#12 control-plane
+  hardening), deployed ahead of full validation by explicit decision — revert `vminitReference` to
+  `-nucleic1` if it misbehaves.
 
 **Validation gate (before pointing a shipping build at a new guest image):** boot a real Control
 session and confirm (a) sessions start normally, (b) `/sys/fs/cgroup/container/<id>/<execID>` exists per

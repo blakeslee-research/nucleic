@@ -178,16 +178,19 @@ public actor ContainerEngine {
     /// rather than in CI because the host framework needs the macOS 26+ Virtualization SDK that
     /// GitHub-hosted runners lack.)
     ///
-    /// This is the **currently-deployed, validated** tag (guest patches #1–#8). The workflow for a new
-    /// guest patch: bump the Makefile's `NUCLEIC_VMINIT_REF` (the *next* tag to build), `make
-    /// vminit-image` + `make vminit-image-push`, validate it in a real container, THEN bump this to
-    /// match. So `NUCLEIC_VMINIT_REF` may be one revision ahead of this while a new image is being
-    /// validated — as it is now: `-nucleic3` adds guest patch #9 (per-exec cgroups) plus the
-    /// control-plane hardening of patches #10/#12 (transient-accept tolerance; the VsockProxy fd-leak
-    /// / black-hole-listener fixes behind the all-sessions "produced no output within 60s" stall).
-    /// This reference stays on `-nucleic1` until `-nucleic3` is built, pushed, and runtime-checked.
+    /// This is the **currently-deployed** tag. The workflow for a new guest patch: bump the
+    /// Makefile's `NUCLEIC_VMINIT_REF` (the *next* tag to build), `make vminit-image` + `make
+    /// vminit-image-push`, validate it in a real container, THEN bump this to match — so
+    /// `NUCLEIC_VMINIT_REF` may be one revision ahead of this while a new image is being validated.
+    ///
+    /// `-nucleic3` = guest patches #1–#8 plus #9 (per-exec cgroups, with its graceful flat-layout
+    /// fallback) and the control-plane hardening of patches #10/#12 (transient-accept tolerance; the
+    /// VsockProxy fd-leak / black-hole-listener fixes behind the all-sessions "produced no output
+    /// within 60s" stall). Deployed ahead of full runtime validation by explicit decision — if a
+    /// container misbehaves on it, revert this constant to `…-nucleic1` (the previous validated tag);
+    /// the reference-keyed initfs cache re-pulls on next launch either way.
     /// (`0.34.0` = the upstream vminit version this replaces; `-nucleicN` = our guest-patch revision.)
-    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic1"
+    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic3"
 
     /// In-guest path of the control bridge the init launches when a control socket is relayed in
     /// (loopback TCP → the relayed socket). Shipped by `containers/nucleic-sandbox/Dockerfile`; its
