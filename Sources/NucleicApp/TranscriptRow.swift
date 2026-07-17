@@ -703,7 +703,9 @@ private struct AuthErrorRow: View {
                     .tint(palette.accent)
                 }
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { showingDetails.toggle() }
+                    // Un-animated: a height-changing disclosure inside the eager transcript
+                    // (see ToolCallRow's tap handler for the full rationale).
+                    showingDetails.toggle()
                 } label: {
                     Text(showingDetails ? "Hide details" : "Details")
                         .font(.caption).foregroundStyle(.secondary)
@@ -872,7 +874,9 @@ private struct UserMessageBubble: View {
             }
             if isTruncated {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                    // Un-animated: a height-changing disclosure inside the eager transcript
+                    // (see ToolCallRow's tap handler for the full rationale).
+                    expanded.toggle()
                 } label: {
                     Text(expanded ? "Show less" : "Show more")
                         .font(.caption.weight(.medium))
@@ -1206,7 +1210,14 @@ private struct ToolCallRow: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     guard expandable else { return }
-                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                    // Deliberately NOT animated (here and in every transcript disclosure):
+                    // the transcript's VStack lays out eagerly, so animating a row's height
+                    // re-lays the whole chat once per animation frame — a click on a card in
+                    // a long chat stalled the main thread for seconds (spin report, Jul 12),
+                    // and the per-frame layout/commit storm is implicated in a permanent
+                    // main-thread wedge on macOS 26 beta (Jul 14). One un-animated pass is
+                    // the cheap, safe shape for a disclosure inside this eager stack.
+                    expanded.toggle()
                 }
             if !locks.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
@@ -1548,7 +1559,8 @@ private struct ToolGroupRow: View {
             header
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.15)) { blockExpanded.toggle() }
+                    // Un-animated: see ToolCallRow's tap handler for the rationale.
+                    blockExpanded.toggle()
                 }
             if blockExpanded {
                 let visible = min(shownRows, calls.count)
@@ -1694,7 +1706,7 @@ private struct ToolGroupRow: View {
 
     private var collapseFooter: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.15)) { blockExpanded = false }
+            blockExpanded = false  // un-animated: see ToolCallRow's tap handler
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.up")
@@ -1712,7 +1724,7 @@ private struct ToolGroupRow: View {
 
     private var seeMore: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.15)) { blockExpanded = true }
+            blockExpanded = true  // un-animated: see ToolCallRow's tap handler
         } label: {
             Text("See \(hiddenLineCount) more…")
                 .font(.caption.weight(.medium))
@@ -1728,7 +1740,7 @@ private struct ToolGroupRow: View {
     private func revealMoreRows(remaining: Int) -> some View {
         let next = min(Self.rowBatch, remaining)
         return Button {
-            withAnimation(.easeInOut(duration: 0.15)) { shownRows += Self.rowBatch }
+            shownRows += Self.rowBatch  // un-animated: see ToolCallRow's tap handler
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.down")
@@ -2036,7 +2048,7 @@ private struct SubagentCard: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     guard hasDetail else { return }
-                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                    expanded.toggle()  // un-animated: see ToolCallRow's tap handler
                 }
             if expanded, hasDetail {
                 Divider().overlay(accent.opacity(0.2))
@@ -2131,7 +2143,7 @@ private struct SubagentActivityStream: View {
     private func revealMore(remaining: Int) -> some View {
         let next = min(Self.stepBatch, remaining)
         return Button {
-            withAnimation(.easeInOut(duration: 0.15)) { shown += Self.stepBatch }
+            shown += Self.stepBatch  // un-animated: see ToolCallRow's tap handler
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.down")
@@ -2224,7 +2236,7 @@ private struct OrchestrationAgentRow: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     guard hasDetail else { return }
-                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                    expanded.toggle()  // un-animated: see ToolCallRow's tap handler
                 }
             if expanded, hasDetail {
                 SubagentActivityStream(children: entry.children, fallbackReport: report)

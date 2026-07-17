@@ -8474,11 +8474,19 @@ public final class AppStore: ConflictArbiter {
 
     /// The credential kinds this Mac can currently provide to a runner over the mesh
     /// (COVALENCE_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
-    /// answered with. Drives the Settings "shared with runners" list. Reads the local
-    /// Keychain/stores, so call it off a UI refresh, not per frame.
-    public func credentialKindsSharedWithRunners() -> [CredentialKind] {
-        let deviceID = syncHostID ?? HostIdentityStore.loadOrCreate().hostID
-        return CredentialProvider(deviceID: deviceID).manifest().records.map(\.kind)
+    /// answered with. Drives the Settings "shared with runners" list.
+    ///
+    /// Async because it reads the local Keychain: `SecItemCopyMatching` is a synchronous
+    /// IPC to securityd that can stall for seconds (or indefinitely, waiting on an unlock).
+    /// Settings once beach-balled inside this very read when it ran on the main thread
+    /// during window layout (spin report, Jul 13) — so the Keychain work hops off the main
+    /// actor and only the result comes back.
+    public func credentialKindsSharedWithRunners() async -> [CredentialKind] {
+        let hostID = syncHostID
+        return await Task.detached(priority: .userInitiated) {
+            let deviceID = hostID ?? HostIdentityStore.loadOrCreate().hostID
+            return CredentialProvider(deviceID: deviceID).manifest().records.map(\.kind)
+        }.value
     }
 
     /// A runner mirrored a rotated credential back and it was written into this Mac's source of
