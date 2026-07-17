@@ -11239,6 +11239,15 @@ extension AppStore: SyncHostBridge {
         return (try? await store.queuedMeshDispatches()) ?? []
     }
 
+    /// Drop a single parked dispatch from the durable queue — the viewer's per-row remove action.
+    /// The job is abandoned (never retried); the discarded prompt is gone with it.
+    public func removeQueuedMeshDispatch(id: String) async {
+        guard let store = meshDispatchStore else { return }
+        try? await store.removeMeshDispatch(id: id)
+        meshDiag(.dispatch, "parked dispatch removed by user")
+        await refreshQueuedDispatchCount()
+    }
+
     /// Every in-flight transfer lock (both directions), for the viewer's transfers section.
     public func activeTransferDiagnostics() async -> [SessionTransferLock] {
         (try? await database.allActiveTransfers()) ?? []
