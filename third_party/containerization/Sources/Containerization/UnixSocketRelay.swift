@@ -109,12 +109,24 @@ extension UnixSocketRelay {
             $0.t = Task {
                 do {
                     for try await connection in connectionStream {
-                        try await self.handleHostUnixConn(
-                            hostConn: connection,
-                            port: self.port,
-                            vm: self.vm,
-                            log: self.log
-                        )
+                        // [Nucleic vendored patch] Contain per-connection failures. A thrown dial
+                        // (guest listener briefly absent, transient vsock error) used to propagate
+                        // out of the loop and end the relay for the CONTAINER'S LIFETIME — every
+                        // later client of this socket then failed, unrecoverably. One bad
+                        // connection must only fail that connection. Handled on its own task so a
+                        // slow dial can't head-of-line-block later connections either.
+                        Task {
+                            do {
+                                try await self.handleHostUnixConn(
+                                    hostConn: connection,
+                                    port: self.port,
+                                    vm: self.vm,
+                                    log: self.log
+                                )
+                            } catch {
+                                self.log?.error("failed to relay host unix connection: \(error)")
+                            }
+                        }
                     }
                 } catch {
                     log?.error("failed in unix socket relay loop: \(error)")
@@ -138,18 +150,30 @@ extension UnixSocketRelay {
         state.withLock {
             $0.listener = listener
             $0.t = Task {
-                do {
-                    defer { try? listener.finish() }
-                    for await connection in listener {
-                        try await self.handleGuestVsockConn(
-                            vsockConn: connection,
-                            hostConnectionPath: hostPath,
-                            port: self.port,
-                            log: self.log
-                        )
+                defer { try? listener.finish() }
+                for await connection in listener {
+                    // [Nucleic vendored patch] Contain per-connection failures. This loop is the
+                    // host half of a container's relayed control socket: a single thrown connect
+                    // (host server rebinding, listen backlog momentarily full → ECONNREFUSED, fd
+                    // pressure) used to propagate out of the loop, whose defer then tore down the
+                    // vsock listener — permanently severing EVERY session in the container from the
+                    // host control plane until the container was recreated (an app restart). One
+                    // bad connection must only fail that connection; the client retries. Handled on
+                    // its own task so a slow host connect can't head-of-line-block later guest
+                    // connections.
+                    Task {
+                        do {
+                            try await self.handleGuestVsockConn(
+                                vsockConn: connection,
+                                hostConnectionPath: hostPath,
+                                port: self.port,
+                                log: self.log
+                            )
+                        } catch {
+                            self.log?.error(
+                                "failed to relay between vsock \(self.port) and \(hostPath.path): \(error)")
+                        }
                     }
-                } catch {
-                    self.log?.error("failed to setup relay between vsock \(self.port) and \(hostPath.path): \(error)")
                 }
             }
         }
@@ -176,6 +200,10 @@ extension UnixSocketRelay {
             )
         } catch {
             log?.error("failed to relay between vsock \(port) and \(hostConn)")
+            // [Nucleic vendored patch] Close the accepted client connection on failure so the peer
+            // sees a prompt EOF (fail fast, retryable) instead of a half-open socket, and its fd
+            // isn't leaked (acceptStream vends closeOnDeinit: false).
+            try? hostConn.close()
             throw error
         }
     }
@@ -186,12 +214,22 @@ extension UnixSocketRelay {
         port: UInt32,
         log: Logger?
     ) async throws {
+        // [Nucleic vendored patch] Any failure before the relay owns the fds must close BOTH ends:
+        // the guest connection so the in-guest client sees a prompt EOF (fail fast, retryable — not
+        // a half-open socket it waits on forever), and the freshly-made host socket so its fd isn't
+        // leaked (closeOnDeinit is false).
         let hostPath = hostConnectionPath.path
-        let socketType = try UnixType(path: hostPath)
-        let hostSocket = try Socket(
-            type: socketType,
-            closeOnDeinit: false
-        )
+        let hostSocket: Socket
+        do {
+            let socketType = try UnixType(path: hostPath)
+            hostSocket = try Socket(
+                type: socketType,
+                closeOnDeinit: false
+            )
+        } catch {
+            try? vsockConn.close()
+            throw error
+        }
         log?.debug(
             "initiating connection from guest to host",
             metadata: [
@@ -199,7 +237,13 @@ extension UnixSocketRelay {
                 "hostFd": "\(hostSocket.fileDescriptor)",
                 "guestFd": "\(vsockConn.fileDescriptor)",
             ])
-        try hostSocket.connect()
+        do {
+            try hostSocket.connect()
+        } catch {
+            try? hostSocket.close()
+            try? vsockConn.close()
+            throw error
+        }
 
         do {
             try await self.relay(
@@ -208,6 +252,8 @@ extension UnixSocketRelay {
             )
         } catch {
             log?.error("failed to relay between vsock \(port) and \(hostPath)")
+            try? hostSocket.close()
+            try? vsockConn.close()
         }
     }
 

@@ -160,12 +160,13 @@ public actor ClaudeCodeBackend: AgentBackend {
     }
 
     /// How long a *containerized* run may produce NO stdout before it's declared a stalled spawn.
-    /// The first event (`system/init`) is emitted within seconds of launch, before any model call,
-    /// so a containerized run silent this long has hit a stdio-transport failure: the agent is
-    /// running (it reached the approval server) but its stdout/stdin isn't getting through the
-    /// guest⇄host vsock relay. Generous enough never to false-fire on a slow cold container start;
-    /// host runs are exempt (a host pipe either works at once or the spawn throws). See
-    /// ``reportStalledSpawnIfSilent(stderrTail:)``.
+    /// The first event (`system/init`) lands within seconds of launch — after the CLI finishes MCP
+    /// init against the approval server, before any model call — so a containerized run silent this
+    /// long is almost always hanging in MCP connect against a wedged control plane (a hop that
+    /// accepts connections it never answers). The watchdog probes that path and recovers the
+    /// container when the probe confirms it dead. Generous enough never to false-fire on a slow
+    /// cold container start; host runs are exempt (a host pipe either works at once or the spawn
+    /// throws). See ``reportStalledSpawnIfSilent(stderrTail:)``.
     static let firstOutputTimeoutNanos: UInt64 = 60 * 1_000_000_000
 
     private let configuration: Configuration
@@ -1062,12 +1063,17 @@ public actor ClaudeCodeBackend: AgentBackend {
     }
 
     /// Spawn-watchdog handler (containerized runs). Fires `firstOutputTimeoutNanos` after launch; if
-    /// the agent STILL hasn't produced any stdout, the spawn has stalled — the agent is running (it
-    /// reached the approval server) but its stdout/stdin isn't crossing the guest⇄host vsock relay,
-    /// so it sits idle forever and the UI spins "Working…" with nothing to show. Convert that dead
-    /// end into an actionable, *recoverable* error (the session stays resumable) and SIGKILL the
-    /// wedged process group so its stdio closes, the decode loop ends, and the run settles. No-op if
-    /// output has since arrived or the run is already interrupting/terminating/finished.
+    /// the agent STILL hasn't produced any stdout, the spawn has stalled. The CLI's first event only
+    /// comes after it finishes MCP init against the approval server, so total silence this long
+    /// almost always means the container's CONTROL PLANE is wedged (the bridge is down, or a relay
+    /// hop accepts connections it never answers) and the CLI is hanging in MCP connect. Probe that
+    /// path end-to-end and say which hop is dead rather than guessing; when the probe confirms a
+    /// dead control plane, recreate the container so the user's retry actually works (the old
+    /// behavior left the box bricked until an app restart — every session in it stalling the same
+    /// way). Convert the dead end into an actionable, *recoverable* error (the session stays
+    /// resumable) and SIGKILL the wedged process group so its stdio closes, the decode loop ends,
+    /// and the run settles. No-op if output has since arrived or the run is already
+    /// interrupting/terminating/finished.
     private func reportStalledSpawnIfSilent(stderrTail: StderrTail) async {
         guard !sawFirstOutput, !sawRunFinished, !interruptRequested, !terminating,
             let handle
@@ -1075,23 +1081,54 @@ public actor ClaudeCodeBackend: AgentBackend {
         spawnStalled = true
         var message =
             "The agent started inside the container but produced no output within "
-            + "\(Self.firstOutputTimeoutNanos / 1_000_000_000)s. It reached the approval server, so "
-            + "it is running, but its output never streamed back — the container's stdio transport "
-            + "stalled. This is usually transient; run the turn again."
+            + "\(Self.firstOutputTimeoutNanos / 1_000_000_000)s."
         let tail = stderrTail.joined()
         if !tail.isEmpty { message += "\n\nLast container stderr:\n\(tail)" }
+        var controlPlaneDead = false
         if let name = activeContainerName, let containerManager {
             let diagnosis = await containerManager.diagnoseContainerKill(name: name)
-            message += diagnosis.containerRunning
-                ? "\n\n(The container is still running — this is a stdio relay stall, not an "
-                    + "out-of-memory kill.)"
-                : "\n\n(The container is no longer reachable — it may have stopped or crashed.)"
+            if !diagnosis.containerRunning {
+                message += "\n\n(The container is no longer reachable — it may have stopped or "
+                    + "crashed. Run the turn again to start a fresh one.)"
+            } else {
+                switch await containerManager.probeControlPlane(name: name) {
+                case .responsive:
+                    message += "\n\n(The container and its control plane are healthy — the agent "
+                        + "process itself never wrote anything. This may be transient; run the "
+                        + "turn again.)"
+                case .bridgeUnreachable(let detail):
+                    controlPlaneDead = true
+                    message += "\n\n(The container's control bridge is not accepting connections "
+                        + "(\(detail)), so the agent could never reach the approval server and "
+                        + "hung before its first event. The container is being restarted to "
+                        + "recover — run the turn again.)"
+                case .unresponsive:
+                    controlPlaneDead = true
+                    message += "\n\n(The container's control plane accepts connections but never "
+                        + "answers — a wedged relay. The agent hung waiting on it before its "
+                        + "first event. The container is being restarted to recover — run the "
+                        + "turn again.)"
+                case .probeFailed(let why):
+                    message += "\n\n(The container is still running, but the control-plane probe "
+                        + "couldn't run: \(why). Run the turn again.)"
+                }
+                if let kills = diagnosis.oomKills, kills > 0 {
+                    message += " (Kernel OOM kills inside this container so far: \(kills).)"
+                }
+            }
+        } else {
+            message += " This is usually transient; run the turn again."
         }
         emit(.error(AgentError(recoverable: true, message: message)), nativeType: nil)
         // Force the wedged process group down, then finish the line streams host-side so the decode
         // loop ends (EOF) and the run settles even if the guest's wait/stdio RPC is itself stalled.
         handle.sendSignal(SIGKILL)
         handle.forceCloseStreams()
+        // Recreate the bricked container off-actor so the run settles immediately; the engine
+        // serializes a concurrent retry's ensureRunning behind the restart.
+        if controlPlaneDead, let name = activeContainerName, let containerManager {
+            Task.detached { await containerManager.recoverControlPlane(name: name) }
+        }
     }
 
     /// Whether a stderr line is the `claude -p` background-wait cutoff warning — the CLI announcing it

@@ -1,10 +1,14 @@
 # Nucleic — Container session isolation
 
-> **Status (2026-07-13):** host-side fixes are **live** (any `dev` build). Guest-side offload (#8) is in
-> the **deployed** custom vminit image `-nucleic1`. Per-exec cgroups (#9) + the host-configured
-> `memory.max` follow-up are **committed and compile-verified (host + musl guest) but NOT yet
-> runtime-validated** — they ride the pending image `-nucleic2`; `ContainerEngine.vminitReference` stays
-> on `-nucleic1` until `-nucleic2` is booted and checked. See §5 for the validation gate.
+> **Status (2026-07-15):** host-side fixes are **live** (any `dev` build) — now including the
+> control-plane accept-loop hardening (#10/#11) behind the recurring all-sessions "produced no output
+> within 60s" stall. Guest-side offload (#8) is in the **deployed** custom vminit image `-nucleic1`.
+> Per-exec cgroups (#9) and the guest halves of the control-plane hardening (#10/#12 — the VsockProxy
+> fd-leak and black-hole-listener fixes) are **committed and compile-verified but NOT yet
+> runtime-validated** — they ride the pending image `-nucleic3`; `ContainerEngine.vminitReference`
+> stays on `-nucleic1` until `-nucleic3` is booted and checked. See §5 for the validation gate. Until
+> the image ships, the spawn-stall watchdog's probe + container auto-recovery (below) is what converts
+> a guest-side control-plane wedge from "restart the app" into "retry the turn".
 
 Why this exists: Nucleic Control runs several agent sessions concurrently, and to keep that affordable
 on an average Mac it runs them as separate `exec`s inside **one shared control container** (per agent
@@ -18,7 +22,7 @@ the *shared control* container).
 
 The low-level per-patch detail lives in
 [`third_party/containerization/PATCHES.md`](../third_party/containerization/PATCHES.md) (the vendored
-Apple `containerization` framework carries Nucleic patches #1–#9). This doc is the "why + where + how
+Apple `containerization` framework carries Nucleic patches #1–#12). This doc is the "why + where + how
 to build/validate" overview.
 
 ## 1. The vectors and the fixes
@@ -30,7 +34,8 @@ to build/validate" overview.
 | **control-plane head-of-line block** — a slow exec start stalls sibling RPCs on the shared event loop | Offload `ManagedProcess.start`'s blocking pipe reads off the gRPC event loop (`DispatchQueue.global` + continuation) | vendored `vminitd/ManagedProcess.swift` (patch #8) | in deployed **`-nucleic1`** |
 | **OOM cross-kill** — a runaway session's OOM kills a *random* sibling | Per-exec cgroup with `memory.oom.group=1` so an OOM kills only the offending session's process tree | vendored `vminitd/…` (patch #9) | **`-nucleic2`, runtime-pending** |
 | **CPU starvation / fork bomb** | Per-exec `cpu.weight` (fair share) + `pids.max` (backstop) | vendored `vminitd/…` (patch #9) | **`-nucleic2`, runtime-pending** |
-| **one session eating all memory** before its own OOM | Opt-in host-configured per-exec `memory.max` (rides the exec's OCI spec — no protobuf change) | vendored host + guest + `ContainerManager`/`ContainerEngine`; setting `controlPerSessionMemoryGiB` | **`-nucleic2`, runtime-pending** |
+| **one session eating all memory** before its own OOM | Opt-in host-configured per-exec `memory.max` (rides the exec's OCI spec — no protobuf change) | vendored host + guest + `ContainerManager`/`ContainerEngine`; setting `controlPerSessionMemoryGiB` | **`-nucleic3`, runtime-pending** |
+| **control-plane black hole** — one bad accept/connect permanently kills the shared control socket's relay while it stays bound; every session then hangs in MCP init ("produced no output within 60s") until an app restart | Accept loops tolerate transient `accept(2)` errors (#10); host relay contains per-connection failures + closes both ends on failure (#11); guest `VsockProxy` cleanup is leak-proof/once-guarded, registrations aren't `try!`, and a dead accept loop closes its listener so peers fail fast (#12). Backstops: `listen` backlog 16→`SOMAXCONN`, the in-guest bridge is supervised (restart loop), and the spawn-stall watchdog now **probes the control plane from inside the guest** and **auto-recreates the container** when the probe confirms it dead | vendored `Socket.swift` / `UnixSocketRelay.swift` / `vminitd/VsockProxy.swift`; `MCPApprovalServer` / `ContainerEngine` / `ContainerManager` / `ClaudeCodeBackend` | host halves + probe/recovery **live** (host build); guest halves **`-nucleic3`, runtime-pending** |
 
 Note the connection-leak finding also settled a design question: **per-exec control channels already
 exist** — every `LinuxContainer.exec()` dials its own agent connection. The "one shared channel per
@@ -121,8 +126,8 @@ from a fresh checkout.)
 - `ContainerEngine.vminitReference` = the **currently deployed, validated** tag.
 - On a new guest patch: bump `NUCLEIC_VMINIT_REF`, `make vminit-image` + `make vminit-image-push`,
   **validate**, then set `vminitReference` to match. So `NUCLEIC_VMINIT_REF` may be one revision ahead
-  while a build is validated — as it is now (`-nucleic2` built-but-unvalidated; `vminitReference` on
-  `-nucleic1`).
+  while a build is validated — as it is now (`-nucleic3` = #9 + the #10/#12 control-plane hardening,
+  not yet built/validated; `vminitReference` on `-nucleic1`).
 
 **Validation gate (before pointing a shipping build at a new guest image):** boot a real Control
 session and confirm (a) sessions start normally, (b) `/sys/fs/cgroup/container/<id>/<execID>` exists per
@@ -132,7 +137,7 @@ still running (just flat) and you stay on the previous tag.
 
 ## 6. Re-vendoring note
 
-The Apple `containerization` framework is vendored at a pinned commit with Nucleic patches #1–#9. When
+The Apple `containerization` framework is vendored at a pinned commit with Nucleic patches #1–#12. When
 re-vendoring a newer upstream, re-apply every `[Nucleic vendored patch]` site (grep for that marker) per
 [`PATCHES.md`](../third_party/containerization/PATCHES.md), then rebuild + publish the image and bump
 `vminitReference`.

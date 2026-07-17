@@ -182,8 +182,10 @@ public actor ContainerEngine {
     /// guest patch: bump the Makefile's `NUCLEIC_VMINIT_REF` (the *next* tag to build), `make
     /// vminit-image` + `make vminit-image-push`, validate it in a real container, THEN bump this to
     /// match. So `NUCLEIC_VMINIT_REF` may be one revision ahead of this while a new image is being
-    /// validated — as it is now: `-nucleic2` adds guest patch #9 (per-exec cgroups), which is in the
-    /// source and builds, but this reference stays on `-nucleic1` until `-nucleic2` is runtime-checked.
+    /// validated — as it is now: `-nucleic3` adds guest patch #9 (per-exec cgroups) plus the
+    /// control-plane hardening of patches #10/#12 (transient-accept tolerance; the VsockProxy fd-leak
+    /// / black-hole-listener fixes behind the all-sessions "produced no output within 60s" stall).
+    /// This reference stays on `-nucleic1` until `-nucleic3` is built, pushed, and runtime-checked.
     /// (`0.34.0` = the upstream vminit version this replaces; `-nucleicN` = our guest-patch revision.)
     public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic1"
 
@@ -518,9 +520,16 @@ public actor ContainerEngine {
                 // lives exactly as long as the container; the root init can reach the root-owned
                 // relayed socket while the non-root agent only ever touches loopback TCP.
                 if spec.controlSocketHostPath != nil {
+                    // The bridge is SUPERVISED, not fire-and-forget: it is the single in-guest hop
+                    // every session's MCP/control traffic crosses, so a bridge that dies (guest OOM
+                    // kill, a crash) without a restart would sever the whole container's control
+                    // plane until the container is recreated. The loop restarts it a beat after any
+                    // exit; init (PID 1) still owns the whole arrangement, so container teardown
+                    // reaps it as before.
                     config.process.arguments = [
                         "/bin/sh", "-c",
-                        "node \(Self.controlBridgeGuestPath) & exec /bin/sleep infinity",
+                        "(while true; do node \(Self.controlBridgeGuestPath); sleep 1; done) & "
+                            + "exec /bin/sleep infinity",
                     ]
                 } else {
                     config.process.arguments = ["/bin/sleep", "infinity"]
@@ -812,6 +821,49 @@ public actor ContainerEngine {
     /// wait for the next scheduled tick. No-op when ballooning is off.
     public func reclaimMemoryNow() async {
         _ = await adjustBalloons()
+    }
+
+    /// End-to-end health of a container's control plane — the loopback-TCP → control-bridge →
+    /// relayed-unix-socket → host-approval-server path every agent's MCP traffic crosses.
+    public enum ControlPlaneProbe: Sendable, Equatable {
+        /// A probe request got response bytes back: bridge, relay, and approval server all work.
+        case responsive
+        /// TCP connect to the bridge failed — the in-guest bridge is down (crashed / not started).
+        case bridgeUnreachable(String)
+        /// TCP connect succeeded but no bytes came back within the deadline: something past the
+        /// bridge (the guest relay listener, the vsock hop, or the host server's accept path) is
+        /// accepting connections it never services — the black-hole wedge.
+        case unresponsive
+        /// The probe itself couldn't run (exec failed / container gone); no verdict.
+        case probeFailed(String)
+    }
+
+    /// Probe the named container's control plane from INSIDE the guest, exactly the way an agent
+    /// reaches it: TCP to the loopback bridge port, one plain HTTP request, then wait briefly for
+    /// ANY response bytes (an unauthenticated request still gets an HTTP error line — bytes back
+    /// prove the whole path). Runs via `exec`, whose per-exec vsock stdio is independent of the
+    /// control plane, so the probe works precisely when the control plane doesn't. Used by the
+    /// spawn-stall watchdog to say WHICH hop is dead instead of guessing.
+    public func probeControlPlane(name: String) async -> ControlPlaneProbe {
+        let script = """
+            const net = require('net');
+            let done = false;
+            const finish = (code, msg) => { if (done) return; done = true; console.log(msg); process.exit(code); };
+            const s = net.connect(\(ContainerSpec.controlBridgePort), '127.0.0.1');
+            s.on('connect', () => { s.write('GET /mcp HTTP/1.1\\r\\nHost: nucleic\\r\\nConnection: close\\r\\n\\r\\n'); });
+            s.on('data', () => finish(0, 'RESPONSIVE'));
+            s.on('error', (e) => finish(2, 'REFUSED:' + (e && e.code)));
+            setTimeout(() => finish(3, 'SILENT'), 3000);
+            """
+        guard let result = await runCapturing(name: name, argv: ["node", "-e", script]) else {
+            return .probeFailed("container isn't running")
+        }
+        switch result.exitCode {
+        case 0: return .responsive
+        case 2: return .bridgeUnreachable(result.output)
+        case 3: return .unresponsive
+        default: return .probeFailed("exit \(result.exitCode): \(result.output)")
+        }
     }
 
     /// Post-mortem probe the moment an agent exits 137/SIGKILL, to tell apart the causes that all
