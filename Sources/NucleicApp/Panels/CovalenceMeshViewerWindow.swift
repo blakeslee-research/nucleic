@@ -70,7 +70,10 @@ struct CovalenceMeshViewerView: View {
                         CovalenceSessionsSection(sessions: covalenceSessions)
                     }
                     if !queued.isEmpty {
-                        ParkedDispatchSection(records: queued)
+                        ParkedDispatchSection(records: queued) { id in
+                            await store.removeQueuedMeshDispatch(id: id)
+                            queued = await store.queuedMeshDispatchRecords()
+                        }
                     }
                     if !transfers.isEmpty {
                         ActiveTransfersSection(transfers: transfers)
@@ -438,6 +441,11 @@ private struct CovalenceSessionsSection: View {
 private struct ParkedDispatchSection: View {
     @Environment(AppStore.self) private var store
     let records: [MeshDispatchRecord]
+    /// Remove a parked job from the durable queue, then refresh the section's snapshot.
+    let onRemove: (String) async -> Void
+
+    /// The row awaiting a confirmed removal (guards against a double-tap re-firing the async work).
+    @State private var removing: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -455,6 +463,19 @@ private struct ParkedDispatchSection: View {
                     Spacer()
                     (Text("parked ") + Text(record.createdAt, style: .relative) + Text(" ago"))
                         .font(.caption).foregroundStyle(.secondary)
+                    Button {
+                        guard removing.insert(record.id).inserted else { return }
+                        Task {
+                            await onRemove(record.id)
+                            removing.remove(record.id)
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .disabled(removing.contains(record.id))
+                    .help("Remove this parked chat from the queue — it won't be dispatched.")
                 }
                 .font(.callout)
             }

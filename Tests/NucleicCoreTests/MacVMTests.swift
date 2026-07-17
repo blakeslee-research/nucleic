@@ -440,6 +440,18 @@ import Testing
         #expect(MacVMEngine.scrollDeltas(direction: "right", amount: 2) == (-2, 0))
     }
 
+    @Test func actionNeedsSettleGatesOnlyInputActions() {
+        // Input actions repaint asynchronously, so they wait for the guest to settle before capture.
+        for action in ["left_click", "right_click", "double_click", "mouse_move", "left_click_drag",
+            "type", "key", "scroll", "launch_app"] {
+            #expect(MacVMEngine.actionNeedsSettle(action), "\(action) should settle before capture")
+        }
+        // These don't inject input (or manage their own timing), so they capture without a settle.
+        for action in ["screenshot", "cursor_position", "wait"] {
+            #expect(!MacVMEngine.actionNeedsSettle(action), "\(action) should not settle")
+        }
+    }
+
     // MARK: - Resource probe parsing (Control panel VM meters)
 
     @Test func parseResourceProbeComputesUsedMemoryAndCPUFromIdle() {

@@ -575,7 +575,13 @@ One tool, an `action` discriminator:
 - `wait` — sleep briefly to let the UI settle between actions.
 
 Every acting variant follows the act with a fresh screenshot, so the model always closes the loop on
-what it actually did.
+what it actually did. Because a guest repaints **asynchronously**, an immediate grab would race the
+paint and hand back the *pre-action* frame — so each acting variant settles before capturing: the
+host-side surface path grabs a reference frame before injecting the input, then waits (a short floor,
+then polling the cheap framebuffer up to a cap) until the frame actually changes; the vsock capture
+paths (native agent / in-guest `screencapture`) use one fixed delay since re-grabbing to detect a
+change is too costly there. See `MacVMEngine.settledSurfaceCapture` / `actionNeedsSettle`. `wait` and
+`step_delay_ms` remain for cases needing *extra* settling beyond that (a long window animation).
 
 ### 12.1.1 Batching: `mac_vm_computer_batch`
 

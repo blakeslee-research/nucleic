@@ -85,6 +85,62 @@ else
     log "WARN: could not fetch Mozilla signing key; skipping Firefox"
 fi
 
+# Pre-complete Firefox's first-run experience so the computer-use / semantic agent opens straight to a
+# usable window instead of burning a turn dismissing onboarding. A fresh Firefox otherwise greets you
+# with the "import your data" / "make Firefox your default browser" prompt, a multi-card onboarding tab,
+# a post-update "what's new" tab, and a telemetry data-collection notice — all of which the agent would
+# have to click through on EVERY disposable clone.
+#
+# We use Firefox's supported enterprise policy engine (policies.json) rather than seeding a per-user
+# profile: policies apply to any profile the agent creates, need no pre-launched profile to exist, and
+# survive a profile reset. The Mozilla .deb reads /etc/firefox/policies/policies.json; we also drop a
+# copy in the app's distribution dir (read relative to the binary) so it applies no matter how Firefox
+# resolves its policy path. These suppress the setup UI ONLY — sign-in and normal browsing stay intact.
+log "pre-completing Firefox first-run (enterprise policies.json)"
+progress "Configuring Firefox"
+read -r -d '' NUCLEIC_FIREFOX_POLICIES <<'EOF' || true
+{
+  "policies": {
+    "OverrideFirstRunPage": "",
+    "OverridePostUpdatePage": "",
+    "DisableProfileImport": true,
+    "DontCheckDefaultBrowser": true,
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DisableFeedbackCommands": true,
+    "DisablePocket": true,
+    "NoDefaultBookmarks": true,
+    "UserMessaging": {
+      "WhatsNew": false,
+      "ExtensionRecommendations": false,
+      "FeatureRecommendations": false,
+      "UrlbarInterventions": false,
+      "MoreFromMozilla": false,
+      "SkipOnboarding": true
+    },
+    "FirefoxHome": {
+      "Highlights": false,
+      "Pocket": false,
+      "Snippets": false,
+      "SponsoredTopSites": false,
+      "SponsoredPocket": false
+    },
+    "Preferences": {
+      "browser.aboutwelcome.enabled": { "Value": false, "Status": "locked" },
+      "browser.startup.homepage_override.mstone": { "Value": "ignore", "Status": "locked" },
+      "datareporting.policy.dataSubmissionEnabled": { "Value": false, "Status": "locked" }
+    }
+  }
+}
+EOF
+for pol_dir in /etc/firefox/policies /usr/lib/firefox/distribution; do
+    if mkdir -p "$pol_dir" 2>/dev/null; then
+        printf '%s\n' "$NUCLEIC_FIREFOX_POLICIES" > "$pol_dir/policies.json" \
+            && log "wrote $pol_dir/policies.json" \
+            || log "WARN: could not write $pol_dir/policies.json"
+    fi
+done
+
 # The interactive desktop account GDM auto-logs into.
 log "creating the nucleic account"
 progress "Configuring the desktop session"

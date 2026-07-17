@@ -932,10 +932,15 @@ public actor MacVMEngine {
     /// Host-side framebuffer capture (JPEG base64, 1920×1200) from the guest's display driver, or `nil`.
     /// Keyed off ``hasCaptureSurface`` (not drive permission) so the monitor captures any running VM.
     func captureSurfaceBase64(name: String) async -> String? {
-        guard hasCaptureSurface(name), let data = await surfaceHost?.capture(name: name) else {
-            return nil
-        }
-        return data.base64EncodedString()
+        await captureSurfaceData(name: name)?.base64EncodedString()
+    }
+
+    /// Raw JPEG `Data` of the host-side framebuffer grab — the bytes behind ``captureSurfaceBase64``,
+    /// exposed so the computer-use settle can byte-compare consecutive frames to detect a repaint
+    /// without a base64 round-trip. `nil` when the VM has no capture surface or the grab is empty.
+    func captureSurfaceData(name: String) async -> Data? {
+        guard hasCaptureSurface(name) else { return nil }
+        return await surfaceHost?.capture(name: name)
     }
 
     /// Inject one host-side input action into a computer-use VM (no-op without a surface).

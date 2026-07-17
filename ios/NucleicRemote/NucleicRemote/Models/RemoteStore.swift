@@ -957,8 +957,8 @@ final class RemoteStore: ObservableObject {
     /// drop and is asking us to re-dial over a non-local transport before the connection silently
     /// goes dark. Called from `PushAppDelegate` on a `content-available` background push, which may
     /// relaunch the app with no scene, so this does the setup `onAppear` normally would. Re-running
-    /// `reconnect()` walks each host's LAN→tailnet→relay candidate loop — LAN just failed, so it
-    /// lands on tailnet or relay from wherever the phone now is. Holds a background-task assertion
+    /// `reconnect()` establishes Relay first when available, so it avoids retrying the LAN link that
+    /// just failed and becomes usable from wherever the phone now is. Holds a background-task assertion
     /// until a host is live again or the window closes. Best-effort: iOS may deny background runtime
     /// (budget, force-quit), in which case the reconnect simply happens on the next foreground.
     func handleReconnectWake(completion: @escaping () -> Void) {
@@ -1643,13 +1643,12 @@ final class RemoteStore: ObservableObject {
     }
 
     /// Connect to every paired Mac at once (mesh P3 multiplexer): each `HostConnection` runs its own
-    /// IK reconnect (LAN→tailnet, with backoff), so all your Macs are live simultaneously and the
+    /// IK reconnect (Relay-first when configured, with backoff), so all your Macs are live simultaneously and the
     /// switcher flips between them instantly. Idempotent — an already-live connection is left alone;
     /// an offline one (re)dials. Connections for since-unpaired Macs are dropped. The launch +
     /// "Reconnect" path.
-    /// `preferRelay` reorders each dialing host's candidates to try the Nucleic Edge first — set
-    /// only from a backgrounded/locked App Intent (a Live Activity approve/deny) where the local
-    /// network is unreliable. The normal launch/foreground path leaves it false (direct-first).
+    /// `preferRelay` remains as a source-compatible hint for App Intent callers; Relay-enabled
+    /// hosts now use that fast baseline for foreground and background reconnects alike.
     func reconnect(preferRelay: Bool = false) {
         let hosts = IdentityStore.pairedHosts()
         guard !hosts.isEmpty else { connectivity = .unpaired; return }

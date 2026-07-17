@@ -310,8 +310,12 @@ private struct RunnerSection: View {
         }
     }
 
+    /// Refreshes the shared-credentials list without touching the Keychain on the main
+    /// thread — the store hops the securityd reads off the main actor, and only the result
+    /// lands back here. Opening Settings once beach-balled inside a synchronous version of
+    /// this read (it ran mid window-layout), so it must stay async.
     private func refreshSharedCredentials() {
-        sharedCredentials = store.credentialKindsSharedWithRunners()
+        Task { sharedCredentials = await store.credentialKindsSharedWithRunners() }
     }
 
     /// A friendly label for a credential kind in the shared list.

@@ -269,7 +269,9 @@ struct HostExecToolCard: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     guard canExpand else { return }
-                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                    // Un-animated: a height-changing disclosure inside the eager transcript
+                    // (see ToolCallRow's tap handler in TranscriptRow.swift for the rationale).
+                    expanded.toggle()
                 }
             if expanded {
                 if hasBreakdown, let parsed {

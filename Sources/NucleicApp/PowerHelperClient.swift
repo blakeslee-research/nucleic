@@ -68,7 +68,22 @@ final class PowerHelperClient {
     nonisolated static func registerIfNeeded() async -> PowerHelperState {
         await Task.detached(priority: .utility) {
             let service = SMAppService.daemon(plistName: NucleicPowerHelperConstants.plistName)
-            guard service.status == .notRegistered else { return Self.map(service.status) }
+            // Already usable, or already waiting on the user — nothing left to (re)register.
+            switch service.status {
+            case .enabled, .requiresApproval:
+                return Self.map(service.status)
+            default:
+                break
+            }
+            // Everything else — `.notRegistered` AND `.notFound` — is a pre-registration state, so
+            // attempt `register()`. This is load-bearing: for a *bundled* daemon that macOS hasn't
+            // registered yet, `status` frequently reports `.notFound` (not `.notRegistered`) until the
+            // first `register()` call introduces the bundled plist to BTM/LaunchServices — typically on
+            // the first launch after install. Gating registration on `status == .notRegistered` there
+            // skips `register()` forever: no approval prompt, no Login Items entry, no error, and no
+            // `smd` activity at all (the exact "Smart Sleep never registers" failure). Always call
+            // `register()` and let it either advance the service to `.requiresApproval` (surfacing the
+            // prompt) or throw a concrete `.failed` we can show — never silently no-op on `.notFound`.
             do {
                 try service.register()
                 return Self.map(service.status)

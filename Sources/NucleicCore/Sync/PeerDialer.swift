@@ -44,6 +44,17 @@ public protocol PeerDialer: Sendable {
     func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel
 }
 
+extension PeerDialer {
+    /// Test whether an endpoint can be opened without replacing the caller's live session.
+    /// Relay-first connection management uses this for its LAN optimization pass: the relay
+    /// remains usable while the short-lived LAN channel proves that the peer is actually local.
+    public func isReachable(_ endpoint: PeerEndpoint) async -> Bool {
+        guard let channel = try? await dial(endpoint) else { return false }
+        channel.close()
+        return true
+    }
+}
+
 public enum PeerDialError: Error, Equatable {
     case timedOut
     case unreachable(String)

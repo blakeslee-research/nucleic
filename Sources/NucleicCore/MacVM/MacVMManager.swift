@@ -93,11 +93,21 @@ public actor MacVMManager {
     private var execInFlight: [String: Int] = [:]        // concurrent `run` (exec) calls, by VM name
     private var computerInFlight: [String: Int] = [:]    // concurrent computer-use actions, by VM name
     private var lastExecActiveAt: [String: Date] = [:]   // when a `run` last started/ended, by VM name
+    private var lastComputerActiveAt: [String: Date] = [:] // when a computer-use action last ran, by VM name
 
     /// How long the "working in the background" signal lingers past the last `mac_vm_exec` command, so
     /// the brief gap between back-to-back commands (while the agent thinks) doesn't flicker the overlay
     /// off and on. Comfortably longer than the monitor's ~1.2 s poll so a single missed poll can't drop it.
     private static let backgroundExecLinger: TimeInterval = 2.5
+
+    /// How long a VM keeps reading as *in use by computer-use* past its last `mac_vm_computer` action, so
+    /// the monitor holds the live screen through the think-gap between an agent's back-to-back actions
+    /// instead of flashing the "Waiting…" overlay. An agent that just drove the screen almost always
+    /// drives it again in short order, so we treat a lull as continued interactive use and only fall back
+    /// to "Waiting…" once computer use has been quiet this long (the agent has moved on to headless or
+    /// background work). Far longer than the exec linger: inter-action gaps span a full model round-trip
+    /// (screenshot → think → next action), which can run to tens of seconds.
+    private static let computerUseLinger: TimeInterval = 45
 
     public init(engine: MacVMEngine = MacVMEngine()) {
         self.engine = engine
@@ -180,9 +190,15 @@ public actor MacVMManager {
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
         // A computer-use action drives the screen directly, so suppress the background overlay while one
-        // is in flight — the user is watching the guest change, not waiting on invisible work.
+        // is in flight — the user is watching the guest change, not waiting on invisible work. Stamp the
+        // action's start and end so ``isWaiting(name:)`` keeps the monitor's live screen up across the
+        // think-gap before the agent's next action instead of flashing "Waiting…".
         computerInFlight[name, default: 0] += 1
-        defer { computerInFlight[name] = max(0, (computerInFlight[name] ?? 0) - 1) }
+        lastComputerActiveAt[name] = Date()
+        defer {
+            computerInFlight[name] = max(0, (computerInFlight[name] ?? 0) - 1)
+            lastComputerActiveAt[name] = Date()
+        }
         return try await engine.performComputerAction(
             name: name, action: action, x: x, y: y, text: text, ref: ref, value: value,
             scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
@@ -383,6 +399,21 @@ public actor MacVMManager {
     /// No lifecycle effect.
     public func isInUse(name: String) -> Bool {
         (active[name] ?? 0) > 0
+    }
+
+    /// Whether the named VM should read as **Waiting…** on the live monitor: powered on but idle — no
+    /// agent operation currently holds it (`!isInUse`) *and* no `mac_vm_computer` action ran within the
+    /// last ``computerUseLinger``. That second clause is the gate: an agent stepping through the guest
+    /// releases the VM between each action while it thinks, so a bare `!isInUse` check flashes the overlay
+    /// on every sub-second lull. Treating a recent action as continued interactive use holds the live
+    /// screen across those gaps, so "Waiting…" surfaces only once the agent has genuinely stopped driving
+    /// the screen (e.g. it's now working headless in the background, or done with the VM). No lifecycle
+    /// effect.
+    public func isWaiting(name: String) -> Bool {
+        if isInUse(name: name) { return false }
+        if let last = lastComputerActiveAt[name],
+            Date().timeIntervalSince(last) < Self.computerUseLinger { return false }
+        return true
     }
 
     /// Whether the named VM is doing headless `mac_vm_exec` work right now (a command over SSH) with no

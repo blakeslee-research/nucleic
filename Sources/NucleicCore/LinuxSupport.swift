@@ -369,6 +369,7 @@ public actor MacVMManager {
     public func isPaused(name: String) async -> Bool { false }
     public func isRunning(name: String) async -> Bool { false }
     public func isInUse(name: String) -> Bool { false }
+    public func isWaiting(name: String) -> Bool { false }
     public func isWorkingInBackground(name: String) -> Bool { false }
     public func backgroundLog(name: String) async -> [MacVMLogLine] { [] }
     public func runningVMs() async -> [MacVMEntry] { [] }
@@ -377,6 +378,7 @@ public actor MacVMManager {
     public func captureScreenData(name: String) async -> Data? { nil }
     public func sampleResourceUsage(name: String) async -> MacVMResourceSample? { nil }
     public func baseProgress() async -> MacVMBaseProgress? { nil }
+    public func baseBuildGuest() async -> GuestOS? { nil }
     public func baseImageOSVersion() async -> String? { nil }
     public func baseStatus() async -> MacVMBaseStatus { MacVMBaseStatus() }
     public func linuxBaseStatus() async -> MacVMBaseStatus { MacVMBaseStatus() }

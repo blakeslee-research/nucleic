@@ -75,6 +75,28 @@ extension MacVMPackage {
         /bin/cp -R "$MNT/Google Chrome.app" "$DEST/"
         /usr/bin/xattr -dr com.apple.quarantine "$DEST/Google Chrome.app" 2>/dev/null || true
         echo "  ✓ Google Chrome installed."
+        # Pre-complete Chrome's first-run so a computer-use clone opens straight to a usable window
+        # instead of the "Welcome to Chrome" tab + "make Chrome your default" / import / sign-in prompts.
+        # The presence of the "First Run" sentinel in the user-data dir tells Chromium first-run already
+        # happened, so it skips that whole flow; the seeded Default/Preferences then keeps the recurring
+        # "make default" bubble off and marks a clean prior exit (no "restore pages?" bubble on first
+        # launch). Seeds ONLY the setup state — sign-in stays available for tasks that need it. Targets
+        # the GUI user's home ($HOME under provisioning/vsock exec; console-user fallback if run as root)
+        # so it lands in the profile the agent actually drives. Best effort: never fail the install here.
+        CHROME_HOME="${HOME:-}"
+        case "$CHROME_HOME" in
+          ""|/var/root|/) CHROME_HOME="/Users/$(/usr/bin/stat -f%Su /dev/console 2>/dev/null)";;
+        esac
+        CHROME_DIR="$CHROME_HOME/Library/Application Support/Google/Chrome"
+        if /bin/mkdir -p "$CHROME_DIR/Default" 2>/dev/null; then
+          /usr/bin/touch "$CHROME_DIR/First Run" 2>/dev/null || true
+          /bin/cat > "$CHROME_DIR/Default/Preferences" <<'PREFS' 2>/dev/null || true
+        {"browser":{"check_default_browser":false,"has_seen_welcome_page":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}
+        PREFS
+          echo "  ✓ Chrome first-run pre-completed for $CHROME_HOME."
+        else
+          echo "  ⚠ could not seed Chrome first-run state under $CHROME_HOME (continuing)." >&2
+        fi
         """)
 
     /// Full **Xcode** + iOS simulators. **Placeholder for now** (`available: false`): a macOS 27 guest

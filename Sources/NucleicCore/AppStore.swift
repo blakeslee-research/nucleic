@@ -2364,11 +2364,14 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.isWorkingInBackground(name: name)
     }
 
-    /// Whether an agent operation currently owns the named per-session VM. The live monitor uses the
-    /// inverse to distinguish a powered-on guest that is simply waiting from one an agent is using.
-    public func macVMIsInUse(name: String) async -> Bool {
+    /// Whether the named per-session VM should read as **Waiting…** on the live monitor: powered on but
+    /// idle, with no agent operation holding it and no recent `mac_vm_computer` action. The linger on the
+    /// latter holds the live screen through the think-gaps between an agent's back-to-back computer-use
+    /// actions, so the overlay surfaces only when the agent has genuinely stopped driving the guest.
+    /// `false` when the service isn't wired.
+    public func macVMIsWaiting(name: String) async -> Bool {
         guard let macVMManager else { return false }
-        return await macVMManager.isInUse(name: name)
+        return await macVMManager.isWaiting(name: name)
     }
 
     /// A rolling tail of the named per-session VM's recent `mac_vm_exec` output — stdout, stderr, and the
@@ -8471,11 +8474,19 @@ public final class AppStore: ConflictArbiter {
 
     /// The credential kinds this Mac can currently provide to a runner over the mesh
     /// (COVALENCE_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
-    /// answered with. Drives the Settings "shared with runners" list. Reads the local
-    /// Keychain/stores, so call it off a UI refresh, not per frame.
-    public func credentialKindsSharedWithRunners() -> [CredentialKind] {
-        let deviceID = syncHostID ?? HostIdentityStore.loadOrCreate().hostID
-        return CredentialProvider(deviceID: deviceID).manifest().records.map(\.kind)
+    /// answered with. Drives the Settings "shared with runners" list.
+    ///
+    /// Async because it reads the local Keychain: `SecItemCopyMatching` is a synchronous
+    /// IPC to securityd that can stall for seconds (or indefinitely, waiting on an unlock).
+    /// Settings once beach-balled inside this very read when it ran on the main thread
+    /// during window layout (spin report, Jul 13) — so the Keychain work hops off the main
+    /// actor and only the result comes back.
+    public func credentialKindsSharedWithRunners() async -> [CredentialKind] {
+        let hostID = syncHostID
+        return await Task.detached(priority: .userInitiated) {
+            let deviceID = hostID ?? HostIdentityStore.loadOrCreate().hostID
+            return CredentialProvider(deviceID: deviceID).manifest().records.map(\.kind)
+        }.value
     }
 
     /// A runner mirrored a rotated credential back and it was written into this Mac's source of
@@ -11226,6 +11237,15 @@ extension AppStore: SyncHostBridge {
     public func queuedMeshDispatchRecords() async -> [MeshDispatchRecord] {
         guard let store = meshDispatchStore else { return [] }
         return (try? await store.queuedMeshDispatches()) ?? []
+    }
+
+    /// Drop a single parked dispatch from the durable queue — the viewer's per-row remove action.
+    /// The job is abandoned (never retried); the discarded prompt is gone with it.
+    public func removeQueuedMeshDispatch(id: String) async {
+        guard let store = meshDispatchStore else { return }
+        try? await store.removeMeshDispatch(id: id)
+        meshDiag(.dispatch, "parked dispatch removed by user")
+        await refreshQueuedDispatchCount()
     }
 
     /// Every in-flight transfer lock (both directions), for the viewer's transfers section.

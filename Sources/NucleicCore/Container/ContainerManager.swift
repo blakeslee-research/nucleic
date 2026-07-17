@@ -402,6 +402,24 @@ public actor ContainerManager {
         await engine.diagnoseKill(name: physical(name))
     }
 
+    /// End-to-end probe of the container's control plane (loopback bridge → relayed socket → host
+    /// approval server), run from inside the guest. Pure lookup, no lifecycle effect. Used by the
+    /// spawn-stall watchdog to identify which hop is dead instead of guessing.
+    public func probeControlPlane(name: String) async -> ContainerEngine.ControlPlaneProbe {
+        await engine.probeControlPlane(name: physical(name))
+    }
+
+    /// Recover a container whose control plane was probed dead: stop and recreate it in place (the
+    /// rootfs clone and its instrumentation persist, so this is fast and loses no working files).
+    /// A dead control plane starves EVERY session in the box identically — no gated tool can
+    /// resolve and no new agent can complete MCP init — so recreating the VM (fresh relay, fresh
+    /// bridge, fresh guest agent) is strictly better than the old failure mode, which wedged the
+    /// container until the whole app was restarted. Callers gate this on a failed
+    /// ``probeControlPlane(name:)``, never on a bare stall.
+    public func recoverControlPlane(name: String) async {
+        await engine.restart(name: physical(name))
+    }
+
     /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
     /// turn can't block cleanup forever). Awaiting releases the actor, letting `finished`
     /// run and decrement the count.

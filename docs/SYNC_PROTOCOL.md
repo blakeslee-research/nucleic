@@ -65,9 +65,11 @@ a dumb pipe and LAN gets the same guarantees. Swapping transports never touches 
   sees only `roomID`, frame sizes, and timing.
 - Relay admission: a short-lived `relayToken` (issued at pairing, rotatable) gates who may
   occupy a room, so strangers can't squat or flood. It authorizes routing, not content.
-- Selection: client tries LAN first (Bonjour hit) and falls back to relay; host registers
-  with the relay whenever reachable. A session can migrate transports mid-stream because
-  `SecureChannel` + `seq` cursors make reconnection seamless.
+- Selection: when Relay is enabled, the client connects there first to establish a dependable
+  session immediately. It then checks LAN and switches when the authenticated peer is local;
+  otherwise it attempts the §3.3 STUN/direct upgrade and remains on Relay if punching fails.
+  Without Relay admission, LAN and tailnet remain the ordinary direct candidates. The host
+  registers with the relay whenever reachable.
 
 ### 3.3 Direct upgrade (Covalence direct)
 

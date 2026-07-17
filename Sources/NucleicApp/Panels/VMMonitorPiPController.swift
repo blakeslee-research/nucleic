@@ -130,7 +130,7 @@ final class VMMonitorPiPSnapshotStore {
                 overlayStates[session.id] = .paused
             } else if await store.macVMWorkingInBackground(name: entry.name) {
                 overlayStates[session.id] = .workingInBackground
-            } else if !(await store.macVMIsInUse(name: entry.name)) {
+            } else if await store.macVMIsWaiting(name: entry.name) {
                 overlayStates[session.id] = .waiting
             } else {
                 overlayStates[session.id] = nil

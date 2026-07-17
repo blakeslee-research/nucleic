@@ -922,7 +922,7 @@ public actor MCPApprovalServer {
             posixCloseFD(fd)
             throw UnixSocketError("bind(\(host):0) failed: \(err)")
         }
-        guard listen(fd, 16) == 0 else {
+        guard listen(fd, SOMAXCONN) == 0 else {
             let err = String(cString: strerror(errno))
             posixCloseFD(fd)
             throw UnixSocketError("listen(\(host)) failed: \(err)")
@@ -1037,7 +1037,13 @@ public actor MCPApprovalServer {
         }
         // Only the host-side relay connects here; lock the socket to the owner.
         chmod(path, 0o600)
-        guard listen(fd, 16) == 0 else {
+        // Backlog sized for the shared control container: EVERY session in the box reaches us
+        // through this one socket, and the traffic is connection-churny by design — each SSE-
+        // streamed tools/call closes its connection, and every intercepted git/gh/command event is
+        // a short-lived POST — so parallel sessions easily burst past the old backlog of 16.
+        // Overflow makes the relay's connect(2) fail ECONNREFUSED, surfacing to the agent as MCP
+        // errors during the burst. SOMAXCONN (128) absorbs bursts; the kernel clamps it anyway.
+        guard listen(fd, SOMAXCONN) == 0 else {
             let err = String(cString: strerror(errno))
             close(fd)
             try? fm.removeItem(atPath: path)

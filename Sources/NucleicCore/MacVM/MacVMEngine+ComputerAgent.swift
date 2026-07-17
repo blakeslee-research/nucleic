@@ -86,6 +86,12 @@ extension MacVMEngine {
             return nil  // the op failed before any side effect — safe to re-run over SSH
         }
 
+        // Let the guest repaint before grabbing (async repaint, else the frame is pre-action). The
+        // native screenshot is a vsock round-trip — too costly to poll for a change — so this uses one
+        // fixed settle rather than the surface path's adaptive wait.
+        if Self.actionNeedsSettle(action) {
+            try? await Task.sleep(nanoseconds: Self.settleFixedNanos)
+        }
         // The action ran natively; capture the post-action frame. Capture-only fallbacks from here
         // (the action itself must never re-run).
         if let shot = await agentScreenshot(name: name, client: client) {

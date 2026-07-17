@@ -41,6 +41,11 @@ struct NucleicApp: App {
         // Show a Dock icon + foreground window when launched from the terminal.
         NSApplication.shared.setActivationPolicy(.regular)
 
+        // Watch for main-thread hangs from launch on: a wedged main thread self-samples into
+        // Application Support/Nucleic/hang-reports so a beach-ball leaves a stack to diagnose
+        // instead of vanishing with the force-quit (see MainThreadHangReporter).
+        MainThreadHangReporter.shared.start()
+
         let support = Self.supportDirectory()
         do {
             let database = try GRDBMetadataStore(

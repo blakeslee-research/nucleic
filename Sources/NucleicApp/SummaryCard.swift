@@ -23,7 +23,10 @@ struct ConversationSummaryCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                withAnimation(.easeInOut(duration: 0.15)) { isExpanded.toggle() }
+                // Un-animated: the card's hidden twin reserves its height inside the eager
+                // transcript stack, so animating this resize re-lays the whole chat per frame
+                // (see ToolCallRow's tap handler in TranscriptRow.swift for the rationale).
+                isExpanded.toggle()
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: working ? "gearshape" : (completed ? "checkmark.circle.fill" : "sparkles"))
