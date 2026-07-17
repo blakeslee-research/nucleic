@@ -102,11 +102,37 @@ public actor CodexExecBackend: AgentBackend {
     }
 
     public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
-        let run = RunSpec(
-            sessionID: resume.sessionID, worktree: resume.worktree,
+        return makeStream(run: Self.runSpec(resuming: resume), resumeSessionID: resume.backendSessionID)
+    }
+
+    /// Rebuild every per-turn capability on resume. `codex exec` is single-shot, so every
+    /// conversational follow-up arrives here as a fresh run — this must carry the SAME platform-tool
+    /// opt-ins, orchestra/mesh handlers, auto-approve, and appended guidance as the initial `start`,
+    /// or a resumed turn would silently lose `host_exec`/VM/`linux_container`/subagent/mesh tools (and
+    /// the system-prompt guidance announcing them). Mirrors `CodexAppServerBackend.runSpec(resuming:)`.
+    nonisolated static func runSpec(resuming resume: ResumeSpec) -> RunSpec {
+        RunSpec(
+            sessionID: resume.sessionID,
+            worktree: resume.worktree,
             prompt: resume.prompt ?? AgentInput(parts: []),
-            model: resume.model, effort: resume.effort, container: resume.container)
-        return makeStream(run: run, resumeSessionID: resume.backendSessionID)
+            model: resume.model,
+            effort: resume.effort,
+            autoApprove: resume.autoApprove,
+            container: resume.container,
+            allowHostExec: resume.allowHostExec,
+            allowMacVMExec: resume.allowMacVMExec,
+            allowMacVMComputer: resume.allowMacVMComputer,
+            allowLinuxVMExec: resume.allowLinuxVMExec,
+            allowLinuxVMComputer: resume.allowLinuxVMComputer,
+            allowAgentContainers: resume.allowAgentContainers,
+            orchestraActive: resume.orchestraActive,
+            orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
+            blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
+            meshMessaging: resume.meshMessaging,
+            appendSystemPrompt: resume.appendSystemPrompt)
     }
 
     public func send(_ input: AgentInput) async throws {
