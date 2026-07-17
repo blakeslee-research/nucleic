@@ -2,6 +2,8 @@ import Foundation
 
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import Musl
 #elseif canImport(Glibc)
 import Glibc
 #endif
@@ -452,7 +454,7 @@ private func hostProcessTable() -> [(pid: pid_t, ppid: pid_t)] {
         (pid: procs[i].kp_proc.p_pid, ppid: procs[i].kp_eproc.e_ppid)
     }
 }
-#elseif canImport(Glibc)
+#elseif os(Linux)
 /// (pid, ppid) for every process, from `/proc/<pid>/stat`. The `comm` field (field 2) can contain
 /// spaces and parentheses, so ppid is read as the second whitespace token AFTER the final ')'.
 private func hostProcessTable() -> [(pid: pid_t, ppid: pid_t)] {
@@ -504,7 +506,7 @@ private func hostProcessCPUNanos(_ pid: pid_t) -> UInt64 {
     // `ri_user_time` / `ri_system_time` are already in nanoseconds.
     return info.ri_user_time &+ info.ri_system_time
 }
-#elseif canImport(Glibc)
+#elseif os(Linux)
 /// One process's cumulative user+system CPU nanoseconds from `/proc/<pid>/stat` (utime+stime, in
 /// clock ticks → nanos via `_SC_CLK_TCK`). `0` on any error.
 private func hostProcessCPUNanos(_ pid: pid_t) -> UInt64 {

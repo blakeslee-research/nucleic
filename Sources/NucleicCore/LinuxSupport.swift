@@ -378,6 +378,7 @@ public actor MacVMManager {
     public func captureScreenData(name: String) async -> Data? { nil }
     public func sampleResourceUsage(name: String) async -> MacVMResourceSample? { nil }
     public func baseProgress() async -> MacVMBaseProgress? { nil }
+    public func baseBuildGuest() async -> GuestOS? { nil }
     public func baseImageOSVersion() async -> String? { nil }
     public func baseStatus() async -> MacVMBaseStatus { MacVMBaseStatus() }
     public func linuxBaseStatus() async -> MacVMBaseStatus { MacVMBaseStatus() }

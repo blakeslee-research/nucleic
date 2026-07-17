@@ -350,6 +350,7 @@ let package = Package(
                 ? [
                     "Container/ContainerEngine.swift",
                     "Container/ContainerEngine+Rootfs.swift",
+                    "Container/OCIArtifact.swift",
                     "Container/ContainerManager.swift",
                     "Container/ContainerizedProcessHandle.swift",
                     "Container/MemoryBalloon.swift",

@@ -2,6 +2,8 @@ import Foundation
 
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import Musl
 #else
 import Glibc
 #endif
@@ -222,6 +224,8 @@ public enum StunClient {
             hints.ai_family = ipv6 ? AF_INET6 : AF_INET
             #if canImport(Darwin)
             hints.ai_socktype = SOCK_DGRAM
+            #elseif canImport(Musl)
+            hints.ai_socktype = Int32(SOCK_DGRAM)
             #else
             hints.ai_socktype = Int32(SOCK_DGRAM.rawValue)
             #endif

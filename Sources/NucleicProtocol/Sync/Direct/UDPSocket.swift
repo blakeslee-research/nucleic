@@ -2,6 +2,8 @@ import Foundation
 
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import Musl
 #else
 import Glibc
 #endif
@@ -73,6 +75,8 @@ public final class UDPSocket: @unchecked Sendable {
         let family: Int32 = ipv6 ? AF_INET6 : AF_INET
         #if canImport(Darwin)
         let fd = socket(family, SOCK_DGRAM, 0)
+        #elseif canImport(Musl)
+        let fd = socket(family, Int32(SOCK_DGRAM), 0)
         #else
         let fd = socket(family, Int32(SOCK_DGRAM.rawValue), 0)
         #endif
