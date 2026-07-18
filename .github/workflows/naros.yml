@@ -80,8 +80,8 @@ jobs:
       # checks into env flags here (allowed) and test the flags below.
       HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
       HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
-      RCLONE_VERSION: 1.74.2
-      RCLONE_LINUX_AMD64_SHA256: 72a806370072015ccbe4d81bcd348cc5eaf3beca6c65ba693fd43fb31fcca5b1
+      NAROS_RCLONE_VERSION: 1.74.2
+      NAROS_RCLONE_LINUX_AMD64_SHA256: 72a806370072015ccbe4d81bcd348cc5eaf3beca6c65ba693fd43fb31fcca5b1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -113,15 +113,15 @@ jobs:
         if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
         run: |
           set -euo pipefail
-          archive="rclone-v${RCLONE_VERSION}-linux-amd64.zip"
+          archive="rclone-v${NAROS_RCLONE_VERSION}-linux-amd64.zip"
           curl --fail --location --retry 5 --retry-all-errors \
             --output "$RUNNER_TEMP/$archive" \
-            "https://downloads.rclone.org/v${RCLONE_VERSION}/$archive"
-          echo "$RCLONE_LINUX_AMD64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+            "https://downloads.rclone.org/v${NAROS_RCLONE_VERSION}/$archive"
+          echo "$NAROS_RCLONE_LINUX_AMD64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
           unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
           mkdir -p "$RUNNER_TEMP/bin"
           install -m 0755 \
-            "$RUNNER_TEMP/rclone-v${RCLONE_VERSION}-linux-amd64/rclone" \
+            "$RUNNER_TEMP/rclone-v${NAROS_RCLONE_VERSION}-linux-amd64/rclone" \
             "$RUNNER_TEMP/bin/rclone"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/rclone" version
