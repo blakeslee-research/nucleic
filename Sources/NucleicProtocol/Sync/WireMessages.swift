@@ -695,6 +695,22 @@ public struct EventBatch: Sendable, Codable, Equatable {
     }
 }
 
+/// A transcript was truncated in place — the user reverted (undid) the chat to just before a
+/// prior message, dropping that message and everything after it. `throughSeq` is the transcript's
+/// new tip: a receiver drops every event with `seq > throughSeq` from the session (0 ⇒ the whole
+/// transcript was cleared). Unlike `EventBatch`, which only ever *grows* a mirrored transcript,
+/// this is the one wire message that *shrinks* it — so a revert converges across the mesh the way
+/// a new message does, instead of leaving receivers on a stale transcript until a manual refetch.
+public struct TranscriptReverted: Sendable, Codable, Equatable {
+    public let sessionID: SessionID
+    public let throughSeq: UInt64
+
+    public init(sessionID: SessionID, throughSeq: UInt64) {
+        self.sessionID = sessionID
+        self.throughSeq = throughSeq
+    }
+}
+
 // MARK: - Errors (SYNC §8)
 
 public struct WireError: Sendable, Codable, Equatable, Error {

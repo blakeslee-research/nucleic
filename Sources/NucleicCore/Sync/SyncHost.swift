@@ -605,8 +605,8 @@ public actor SyncHost {
             if !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty {
                 scheduleLiveActivityPush()
             }
-        case .events, .dashboard, .toolSummaries, .macPairRequested, .macPairResolved, .casts,
-             .settings:
+        case .events, .dashboard, .toolSummaries, .transcriptReverted, .macPairRequested,
+             .macPairResolved, .casts, .settings:
             break
         }
     }

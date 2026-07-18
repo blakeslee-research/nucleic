@@ -1226,6 +1226,22 @@ final class RemoteStore: ObservableObject {
             self.openEvents = Self.mergedEvents(self.openEvents, batch.events)
             self.persistOpenTranscript()
         }
+        cb.openReverted = { [weak self] sessionID, throughSeq in
+            guard let self, hostID == self.openSessionHostID, sessionID == self.openSessionID else { return }
+            // A revert/undo on the owner truncated the transcript. Drain buffered deltas first (they
+            // belong to the transcript being truncated), then drop every event past the new tip —
+            // the one path that *shrinks* the on-screen transcript rather than growing it.
+            self.drainPendingOpenEvents()
+            self.openEvents = self.openEvents.filter { $0.seq <= throughSeq }
+            if self.openEvents.isEmpty {
+                // A full revert cleared the transcript — drop the cache too, else a later
+                // reopen-from-cache (offline) would resurrect the reverted events via the grow-only
+                // seed merge (`saveEvents` refuses an empty write, so it can't clear it for us).
+                SessionCache.removeEvents(for: sessionID)
+            } else {
+                self.persistOpenTranscript()
+            }
+        }
         cb.transcriptPrefetched = { [weak self] sessionID, events in
             guard let self else { return }
             self.prefetchInFlight = nil

@@ -305,6 +305,17 @@ import Testing
         #expect(try roundTrip(HostMsg.directDecline("both symmetric")) == .directDecline("both symmetric"))
     }
 
+    /// Transcript revert/undo fan-out (a truncate-to-tip): the `HostMsg` and its payload must
+    /// survive the wire so a subscribed device shrinks its transcript to the new tip. `throughSeq
+    /// == 0` (the whole transcript cleared) round-trips too.
+    @Test func transcriptRevertedRoundTrips() throws {
+        let reverted = TranscriptReverted(sessionID: SessionID(rawValue: "s1"), throughSeq: 42)
+        #expect(try roundTrip(reverted) == reverted)
+        #expect(try roundTrip(HostMsg.transcriptReverted(reverted)) == .transcriptReverted(reverted))
+        let cleared = TranscriptReverted(sessionID: SessionID(rawValue: "s1"), throughSeq: 0)
+        #expect(try roundTrip(HostMsg.transcriptReverted(cleared)) == .transcriptReverted(cleared))
+    }
+
     /// An old client decoding a host message with a tag it doesn't know must degrade to
     /// `.unknown`, not throw — that fallback is what makes the direct replies safe to add
     /// (SYNC §9). Exercised with a future tag, which an old decoder treats exactly like it

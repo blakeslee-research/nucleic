@@ -83,6 +83,10 @@ final class HostConnection {
         /// Backfilled history for the open session (the full-transcript fetch). Merged into the
         /// transcript by seq, not appended — these events precede the tail already on screen.
         var openBackfill: (EventBatch) -> Void = { _ in }
+        /// The open session was reverted/undone on the owner — drop every event past `throughSeq`
+        /// (the one callback that *shrinks* the on-screen transcript). Carries the sessionID so
+        /// RemoteStore can confirm it's still the open one before mutating.
+        var openReverted: (SessionID, UInt64) -> Void = { _, _ in }
         /// A background transcript prefetch finished — everything it fetched (empty when the
         /// host had nothing / the fetch died with the connection). RemoteStore merges it into
         /// the offline cache and starts the next queued prefetch either way.
@@ -740,6 +744,20 @@ final class HostConnection {
             // Collapsed Bash summary lines the owner pushes to peer *Macs* (mesh session sync).
             // The phone renders its own deterministic command summaries, so it ignores these.
             break
+        case .transcriptReverted(let reverted):
+            // The owner reverted/undid this chat — the transcript was truncated to `throughSeq`.
+            if reverted.sessionID == openSessionID {
+                // On screen: drop our cursor/dedup state for the dropped seqs (so a warm-resubscribe
+                // replays from the new tip, not the stale one) and have RemoteStore shrink the live
+                // transcript + rewrite its cache to match.
+                seenSeq = seenSeq.filter { $0 <= reverted.throughSeq }
+                openMaxSeq = reverted.throughSeq == 0 ? nil : reverted.throughSeq
+                callbacks.openReverted(reverted.sessionID, reverted.throughSeq)
+            } else {
+                // Not on screen: nothing live to shrink, but truncate the offline cache so a later
+                // open doesn't re-seed the dropped tail via the grow-only seed merge.
+                SessionCache.truncateEvents(for: reverted.sessionID, throughSeq: reverted.throughSeq)
+            }
         case .relayMembership(let membership):
             // The host issued/refreshed this device's relay credential (mesh P2). Persist it
             // in place (no reordering — this can arrive from a non-active Mac) so the relay

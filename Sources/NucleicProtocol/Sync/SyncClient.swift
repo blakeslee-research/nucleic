@@ -43,6 +43,9 @@ public actor SyncClient {
         /// The owner pushed the current collapsed Bash summaries for a subscribed session (mesh
         /// session sync) — a viewer drops each line onto its matching card.
         case toolSummaries(ToolSummaryBatch)
+        /// A subscribed session's transcript was truncated in place (undo/revert) — the viewer
+        /// drops every event past `throughSeq` so its transcript shrinks to match the owner's.
+        case transcriptReverted(TranscriptReverted)
         /// The host issued (or refreshed) this device's relay credential (mesh P2) — persist
         /// it so the relay is dialable as a fallback on the next reconnect.
         case relayMembership(WireRelayMembership)
@@ -327,6 +330,7 @@ public actor SyncClient {
             case .transcriptFetchComplete(let done): emit?.yield(.transcriptFetchComplete(done))
             case .transcriptUnavailable(let un): emit?.yield(.transcriptUnavailable(un))
             case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
+            case .transcriptReverted(let r): emit?.yield(.transcriptReverted(r))
             case .relayMembership(let m): emit?.yield(.relayMembership(m))
             case .pairingCode(let qr): emit?.yield(.pairingCode(qr))
             case .macPairRequested(let req): emit?.yield(.macPairRequested(req))

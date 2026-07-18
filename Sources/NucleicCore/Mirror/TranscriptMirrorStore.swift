@@ -99,6 +99,35 @@ public actor TranscriptMirrorStore {
         return held
     }
 
+    /// Truncate the mirror for `id` to `throughSeq` — drop every event with `seq > throughSeq`,
+    /// so a peer's revert/undo (full-transcript mesh sync) converges here instead of leaving the
+    /// mirror holding the reverted tail. Rewrites the file in place, preserving line 0 (the header)
+    /// and the retained events, and resets the held cursor. A no-op (returns the current held seq)
+    /// when no mirror exists or it's already at/below `throughSeq`. `throughSeq == 0` keeps only the
+    /// header. Throws only on a read/rewrite failure — the caller can leave the stale mirror in
+    /// place and let the next full refetch overwrite it.
+    @discardableResult
+    public func truncate(_ id: SessionID, throughSeq: UInt64) async throws -> UInt64 {
+        var map = ensureIndex()
+        guard let entry = map[id], entry.heldSeq > throughSeq else { return map[id]?.heldSeq ?? 0 }
+        let (header, events) = try TranscriptReader(url: entry.url).read()
+        let retained = events.filter { $0.seq <= throughSeq }
+        // Rewrite from scratch: `TranscriptWriter(url:header:)` recreates the file with the header
+        // as line 0, then the retained events are re-appended verbatim (their canonical seqs stand).
+        let writer = try TranscriptWriter(url: entry.url, header: header)
+        var held: UInt64 = 0
+        for event in retained.sorted(by: { $0.seq < $1.seq }) {
+            try await writer.appendVerbatim(event)
+            held = event.seq
+        }
+        try await writer.close()
+        var updated = entry
+        updated.heldSeq = held
+        map[id] = updated
+        index = map
+        return held
+    }
+
     /// Drop the mirror for one session (it was archived, moved away, or is now owned here).
     public func remove(_ id: SessionID) {
         var map = ensureIndex()

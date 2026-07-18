@@ -788,6 +788,13 @@ actor ConnectionHandler {
             if subscriptions[sid] != nil, !summaries.isEmpty {
                 send(.toolSummaries(ToolSummaryBatch(sessionID: sid, summaries: summaries)))
             }
+        case .transcriptReverted(let sid, let throughSeq):
+            // A revert/undo truncated the transcript. Only viewers subscribed to this session care;
+            // scope it like `.events`. Verbosity is irrelevant — a revert is a structural change
+            // every subscriber must apply, so even a statusOnly subscriber gets it.
+            if subscriptions[sid] != nil {
+                send(.transcriptReverted(TranscriptReverted(sessionID: sid, throughSeq: throughSeq)))
+            }
         case .macPairRequested(let req):
             // Forward a Mac-pair confirm to control-scope clients so the phone that shared the join
             // code can approve it. Old clients ignore the unknown tag; a view/approve-scope client

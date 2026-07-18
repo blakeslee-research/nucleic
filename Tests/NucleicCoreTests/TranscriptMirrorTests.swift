@@ -59,6 +59,62 @@ private func tempRoot() -> URL {
         #expect(try TranscriptReader(url: url).read().events.map(\.seq) == [1, 2, 3, 4, 5])
     }
 
+    @Test func truncateDropsTailAndResetsHeld() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TranscriptMirrorStore(root: root)
+        let sid = SessionID(rawValue: "s1")
+        _ = try await store.writeFull(
+            sid, sourceDeviceID: "devA", header: mirrorHeader(),
+            events: (1...5).map { mirrorEvent(UInt64($0)) })
+
+        // A peer reverted the chat to a tip of 3 — everything past seq 3 must drop.
+        let held = try await store.truncate(sid, throughSeq: 3)
+        #expect(held == 3)
+        #expect(await store.heldSeq(sid) == 3)
+        let url = try #require(await store.url(sid))
+        let read = try TranscriptReader(url: url).read()
+        #expect(read.events.map(\.seq) == [1, 2, 3])
+        #expect(read.header.sessionID == sid)  // header preserved
+
+        // A fresh cold store recovers the truncated cursor from disk (no resurrected tail).
+        #expect(await TranscriptMirrorStore(root: root).heldSeq(sid) == 3)
+    }
+
+    @Test func truncateToZeroKeepsOnlyHeader() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TranscriptMirrorStore(root: root)
+        let sid = SessionID(rawValue: "s1")
+        _ = try await store.writeFull(
+            sid, sourceDeviceID: "devA", header: mirrorHeader(),
+            events: (1...4).map { mirrorEvent(UInt64($0)) })
+
+        // Reverting the very first message clears every event; line 0 (the header) stays.
+        let held = try await store.truncate(sid, throughSeq: 0)
+        #expect(held == 0)
+        #expect(await store.heldSeq(sid) == 0)
+        let read = try TranscriptReader(url: #require(await store.url(sid))).read()
+        #expect(read.events.isEmpty)
+        #expect(read.header.sessionID == sid)
+    }
+
+    @Test func truncateAtOrAboveHeldIsNoOp() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TranscriptMirrorStore(root: root)
+        let sid = SessionID(rawValue: "s1")
+        _ = try await store.writeFull(
+            sid, sourceDeviceID: "devA", header: mirrorHeader(),
+            events: (1...3).map { mirrorEvent(UInt64($0)) })
+
+        // A tip at/above what we hold drops nothing (a stale/duplicate revert can't grow it back).
+        #expect(try await store.truncate(sid, throughSeq: 3) == 3)
+        #expect(try await store.truncate(sid, throughSeq: 9) == 3)
+        #expect(await store.heldSeq(sid) == 3)
+        #expect(try TranscriptReader(url: #require(await store.url(sid))).read().events.map(\.seq) == [1, 2, 3])
+    }
+
     @Test func heldSeqRecoveredByScanningFreshStore() async throws {
         let root = tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }

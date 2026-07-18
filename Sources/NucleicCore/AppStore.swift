@@ -6077,6 +6077,13 @@ public final class AppStore: ConflictArbiter {
         openApprovals = snapshot.pendingApprovals
         lastIngestedSeq[sessionID] = snapshot.session.lastSeq
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
+        // Fan the revert out to the mesh so subscribed devices (phones + peer Macs) shrink their
+        // transcript to the new tip, the same way a new message reaches them — instead of leaving
+        // them on the pre-revert transcript until a manual refresh. `.events` can only *grow* a
+        // mirrored transcript, so the truncate rides its own `.transcriptReverted`; the trailing
+        // `.sessionUpdated` carries the now-lower `lastSeq` so the sidebar/cursor converge too.
+        broadcast(.transcriptReverted(sessionID, throughSeq: snapshot.session.lastSeq))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         return text
     }
 
@@ -7147,11 +7154,27 @@ public final class AppStore: ConflictArbiter {
             case .toolSummaries(let lines):
                 // Live update as the owner (re)computes a line for this session.
                 applyRemoteToolSummaries(lines, for: sessionID)
+            case .reverted(let throughSeq):
+                // The owner reverted/undid the chat — the transcript shrank. `applyOpenTranscript`
+                // only ever grows, so set the shrunk history directly (a deliberate, owner-initiated
+                // rewrite, mirroring the local `revertOpenSession` path).
+                openTranscript = openTranscript.filter { $0.seq <= throughSeq }
+                openTranscriptVersion &+= 1
             case .disconnected:
                 lastError = "\(openSession?.title ?? "That chat")'s Mac went offline."
                 return
             }
         }
+    }
+
+    /// Apply a peer's transcript revert/undo to our on-disk mirror (full-transcript mesh sync):
+    /// truncate the mirror for `sessionID` down to `throughSeq` so a later open doesn't re-seed the
+    /// dropped tail. An actively-open peer session's on-screen view is shrunk separately by
+    /// `streamRemoteSession`'s `.reverted` branch; this keeps the persistent mirror in step even for
+    /// sessions that aren't being viewed. Best-effort — a rewrite failure leaves the stale mirror,
+    /// which the next full refetch overwrites.
+    private func applyPeerRevert(_ sessionID: SessionID, throughSeq: UInt64, from deviceID: String) async {
+        _ = try? await mirrorStore.truncate(sessionID, throughSeq: throughSeq)
     }
 
     /// A display-only `Session` reconstructed from a peer's mirrored summary (mesh session sync) — it
@@ -8720,6 +8743,11 @@ public final class AppStore: ConflictArbiter {
             ingest: { [weak self] event, deviceID in
                 await self?.ingestPeerCasts(event, from: deviceID)
             })
+        // Transcript revert/undo (full-transcript mesh sync): when a peer reverts a session, drop
+        // the reverted tail from any mirror we hold for it so a later open doesn't re-seed it.
+        await client.setRevertHandler { [weak self] sessionID, throughSeq, deviceID in
+            await self?.applyPeerRevert(sessionID, throughSeq: throughSeq, from: deviceID)
+        }
         // Mesh dispatch: route peers' `chatStarted` acks into the requestID correlation map.
         await client.setChatStartedHandler { [weak self] outcome in
             await self?.handleChatStarted(outcome)

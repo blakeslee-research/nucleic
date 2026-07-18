@@ -225,6 +225,13 @@ public enum HostMsg: Sendable, Equatable {
     /// case + `messageLoop` branch, or it silently drops them.
     case toolSummaries(ToolSummaryBatch)
 
+    /// A subscribed session's transcript was truncated in place — the owner reverted (undid) the
+    /// chat to just before a prior message. A viewer drops every event with `seq > throughSeq`, so
+    /// its transcript shrinks to match instead of waiting for a manual refetch. Safe as a new tag
+    /// (`.unknown` fallback), but a client that acts on it ALSO needs a
+    /// `SyncClient.Event.transcriptReverted` case + `messageLoop` branch, or it silently drops it.
+    case transcriptReverted(TranscriptReverted)
+
     /// This device's relay credential (mesh P2), pushed after every hello when the host has
     /// the Covalence method enabled. Devices persist it and use the relay as a
     /// dial fallback; devices paired before the relay adopt it from this push alone.
@@ -331,6 +338,8 @@ private enum EnvelopeKey: String, CodingKey {
     case fetch, transcriptChunk, transcriptComplete, transcriptUnavailable
     // Collapsed tool-call summaries (mesh session sync).
     case toolSummaries
+    // Transcript revert/undo fan-out (a truncate-to-tip across the mesh).
+    case reverted
     // Relay membership push (mesh P2).
     case membership
     // Mesh roster gossip (mesh "join").
@@ -675,6 +684,8 @@ extension HostMsg: Codable {
                 try c.decode(TranscriptUnavailable.self, forKey: .transcriptUnavailable))
         case "toolSummaries":
             self = .toolSummaries(try c.decode(ToolSummaryBatch.self, forKey: .toolSummaries))
+        case "transcriptReverted":
+            self = .transcriptReverted(try c.decode(TranscriptReverted.self, forKey: .reverted))
         case "relayMembership":
             self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
         case "pairingCode":
@@ -764,6 +775,9 @@ extension HostMsg: Codable {
         case .toolSummaries(let batch):
             try c.encode("toolSummaries", forKey: .t)
             try c.encode(batch, forKey: .toolSummaries)
+        case .transcriptReverted(let reverted):
+            try c.encode("transcriptReverted", forKey: .t)
+            try c.encode(reverted, forKey: .reverted)
         case .relayMembership(let m):
             try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
         case .pairingCode(let qr):

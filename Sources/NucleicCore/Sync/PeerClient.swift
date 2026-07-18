@@ -196,6 +196,9 @@ public actor PeerClient {
         /// The owner's current collapsed Bash summary lines for this session (mesh session sync) —
         /// the viewer drops each onto its matching card, resolving the loading placeholder.
         case toolSummaries([ToolSummaryLine])
+        /// The owner reverted (undid) the chat — the transcript was truncated to `throughSeq`, so
+        /// the viewer drops every event past it (the one update that *shrinks* the transcript).
+        case reverted(throughSeq: UInt64)
         /// The peer Mac dropped — the open remote session is no longer live.
         case disconnected
     }
@@ -271,6 +274,12 @@ public actor PeerClient {
     /// (`AppStore.ingestPeerCasts`: dedup on identity, re-broadcast only fresh rows). Nil in
     /// tests/minimal hosts → dropped.
     private var castHandler: (@Sendable (PeerCastEvent, String) async -> Void)?
+    /// Where a peer's transcript revert/undo lands — truncate any mirror we hold for that session
+    /// so a later open doesn't re-seed the reverted tail (`AppStore.applyPeerRevert`). Independent
+    /// of the open-remote-session stream (which shrinks the on-screen view via `.reverted`); this
+    /// converges the on-disk mirror even when the session isn't the one being viewed. Nil in
+    /// tests/minimal hosts → the mirror is left for the next full refetch to overwrite.
+    private var revertHandler: (@Sendable (SessionID, UInt64, String) async -> Void)?
     /// The cursors this device subscribes with — tips for **every origin it holds**, not just
     /// the dialed peer, so any holder tops up any origin (convergence-via-any-holder: B catches
     /// up on A's casts from C while A is offline). Nil → subscribe from zero.
@@ -393,6 +402,15 @@ public actor PeerClient {
     ) {
         castCursorProvider = cursors
         castHandler = ingest
+    }
+
+    /// Route a peer's transcript revert/undo into the app so it can truncate any mirror it holds
+    /// for that session (full-transcript mesh sync). The open-remote-session view is shrunk
+    /// separately via the `.reverted` stream update; this keeps the on-disk mirror in step.
+    public func setRevertHandler(
+        _ handler: @escaping @Sendable (SessionID, UInt64, String) async -> Void
+    ) {
+        revertHandler = handler
     }
 
     /// Push a fresh roster to every connected peer Mac that speaks roster gossip (mesh "join").
@@ -1054,6 +1072,14 @@ public actor PeerClient {
                 if let sub = openSessionSub, sub.deviceID == deviceID, sub.sessionID == batch.sessionID {
                     sub.continuation.yield(.toolSummaries(batch.summaries))
                 }
+            case .transcriptReverted(let r):
+                // The owner reverted/undid this session. Shrink the on-screen view if it's the one
+                // open here, and truncate any mirror we hold so a later open (which seeds from the
+                // mirror) doesn't resurrect the dropped tail.
+                if let sub = openSessionSub, sub.deviceID == deviceID, sub.sessionID == r.sessionID {
+                    sub.continuation.yield(.reverted(throughSeq: r.throughSeq))
+                }
+                await revertHandler?(r.sessionID, r.throughSeq, deviceID)
             // Session transfer replies (mesh P5) — route to the active transfer channel for this
             // peer, if one is open. Dropped otherwise (no transfer in flight).
             case .transferAccept(let a): transferSinks[deviceID]?.yield(.accept(a))
