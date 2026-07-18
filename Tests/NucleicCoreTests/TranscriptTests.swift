@@ -465,6 +465,62 @@ import Testing
         #expect(inner2Result != nil)  // the inner call's result folds into its nested row
     }
 
+    /// A wave of subagent spawns followed by the main agent's *own* tool calls must not
+    /// coalesce into one mixed group: the run splits at the subagent/ordinary boundary so the
+    /// spawns form the all-subagent fan-out group (the orchestration card) and the Bash calls
+    /// form their own tool group. A single merged group would fail the view's
+    /// `allSatisfy(isSubagentCall)` gate and render as a generic block titled by the first
+    /// spawn — silently swallowing the fan-out.
+    @Test func subagentSpawnsDoNotCoalesceWithFollowingToolCalls() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "task1", name: "Agent", input: ["description": "A"]))),
+            makeEvent(seq: 1, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "task2", name: "Agent", input: ["description": "B"]))),
+            makeEvent(seq: 2, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "task3", name: "Agent", input: ["description": "C"]))),
+            // The main agent's own follow-up work — these must break the run, not join it.
+            makeEvent(seq: 3, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "b1", name: "Bash", input: ["command": "ls docs"]))),
+            makeEvent(seq: 4, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "b2", name: "Bash", input: ["command": "head PLAN.md"]))),
+        ])
+        #expect(items.count == 2)
+        guard case .toolGroup(_, _, let spawns) = items[0] else {
+            Issue.record("expected the three Agent spawns to form their own fan-out group"); return
+        }
+        #expect(spawns.count == 3)
+        #expect(spawns.allSatisfy { TranscriptProjection.isSubagentSpawn($0.call) })
+        guard case .toolGroup(_, _, let bashes) = items[1] else {
+            Issue.record("expected the two Bash calls to form their own tool group"); return
+        }
+        #expect(bashes.count == 2)
+        #expect(bashes.allSatisfy { $0.call.name == "Bash" })
+    }
+
+    /// The inverse ordering — the agent's own tool calls first, then a subagent spawn — splits
+    /// at the same boundary: the leading Bash calls group, and the lone spawn drops out as its
+    /// own subagent row rather than tailing the tool group.
+    @Test func toolCallsDoNotCoalesceWithFollowingSubagentSpawn() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "b1", name: "Bash", input: ["command": "ls"]))),
+            makeEvent(seq: 1, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "b2", name: "Bash", input: ["command": "pwd"]))),
+            makeEvent(seq: 2, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "task1", name: "Task", input: ["description": "A"]))),
+        ])
+        #expect(items.count == 2)
+        guard case .toolGroup(_, _, let bashes) = items[0] else {
+            Issue.record("expected the two Bash calls to coalesce"); return
+        }
+        #expect(bashes.count == 2)
+        guard case .tool(_, let spawn, _, _, _) = items[1] else {
+            Issue.record("expected the lone spawn to render as its own subagent row"); return
+        }
+        #expect(spawn.name == "Task")
+    }
+
     @Test func loneSubagentNestsInnerCallsAndKeepsItsReport() {
         let items = TranscriptProjection.items([
             makeEvent(seq: 0, kind: .toolCallCompleted(
