@@ -1,0 +1,7 @@
+# naros-base Debian package list (NAROS.md §4). Kept deliberately small — the agent
+# toolchain lives in the agent tier. apt itself comes from --variant=apt.
+ca-certificates
+curl
+git
+openssh-client
+iproute2

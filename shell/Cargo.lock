@@ -1367,6 +1367,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "naros-init"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "nash"
 version = "0.1.0"
 dependencies = [

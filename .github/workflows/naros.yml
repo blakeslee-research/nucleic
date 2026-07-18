@@ -1,0 +1,187 @@
+name: Build narOS
+
+# narOS build pipeline (docs/NAROS.md §8): Rust binaries (nash, naros-init) → Nucleic
+# .debs → signed apt repo (R2) → mmdebstrap rootfs per tier × arch → OCI images on GHCR.
+#
+# Channels: pushes to dev build `edge`; the weekly cron refreshes `edge` with a new
+# snapshot date implicitly only when SNAPSHOT is bumped (snapshot stays pinned in-tree —
+# reproducibility over freshness); `stable` is cut via workflow_dispatch. Images push
+# only from dev/main/dispatch, never from PRs.
+#
+# Secrets (all optional — jobs degrade to unsigned/unpublished artifacts without them):
+#   NAROS_APT_SIGNING_KEY / NAROS_APT_KEYID   ascii-armored private key + key id
+#   R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - os/**
+      - shell/**
+      - .github/workflows/naros.yml
+  schedule:
+    - cron: "17 6 * * 1" # weekly edge rebuild
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel"
+        type: choice
+        options: [edge, stable]
+        default: edge
+
+env:
+  CHANNEL: ${{ inputs.channel || 'edge' }}
+
+jobs:
+  binaries:
+    name: nash + naros-init (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # cargo-zigbuild (zig as the musl cross-linker) instead of `cross`: cross mounts
+      # only the cargo workspace (shell/) into its build container, which would hide the
+      # ../third_party/brush path dependencies.
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Install zig
+        run: pip3 install ziglang
+      - name: Build (musl static)
+        working-directory: shell
+        run: cargo zigbuild --release --target ${{ matrix.target }} -p nash -p naros-init
+      - name: Collect
+        run: |
+          mkdir -p os/dist/bin
+          cp shell/target/${{ matrix.target }}/release/nash os/dist/bin/nash-${{ matrix.arch }}
+          cp shell/target/${{ matrix.target }}/release/naros-init os/dist/bin/naros-init-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: naros-bin-${{ matrix.arch }}
+          path: os/dist/bin/*
+
+  packages:
+    name: debs + apt repo
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: naros-bin-*
+          merge-multiple: true
+          path: os/dist/bin
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils
+      - name: Import signing key
+        if: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
+        env:
+          NAROS_APT_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY }}
+          NAROS_APT_KEYID: ${{ secrets.NAROS_APT_KEYID }}
+        run: |
+          echo "$NAROS_APT_SIGNING_KEY" | gpg --batch --import
+          mkdir -p os/repo/keys
+          gpg --batch --export "$NAROS_APT_KEYID" > os/repo/keys/naros-archive-keyring.gpg
+          echo "NAROS_APT_KEYID=$NAROS_APT_KEYID" >> "$GITHUB_ENV"
+      - name: Build packages
+        run: |
+          chmod +x os/dist/bin/* || true
+          os/packages/build-all.sh --arch arm64,amd64 --channel "$CHANNEL"
+      - name: Publish apt tree
+        run: os/repo/publish.sh --channel "$CHANNEL" ${NAROS_APT_KEYID:+--sign "$NAROS_APT_KEYID"}
+      - name: Sync to R2
+        if: ${{ github.event_name != 'pull_request' && secrets.R2_ACCOUNT_ID != '' }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          sudo apt-get install -y rclone
+          os/repo/r2-sync.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: naros-pool
+          path: os/dist/pool/
+
+  rootfs:
+    name: naros-base rootfs (${{ matrix.arch }})
+    needs: packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: naros-pool
+          path: os/dist/pool
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mmdebstrap dpkg-dev \
+            qemu-user-static binfmt-support skopeo
+      - name: Build rootfs
+        # Strict only when the keyring can exist (signing key provisioned); until then a
+        # keyring-less pool is expected and must not fail the build.
+        run: sudo -E env NAROS_STRICT=${{ secrets.NAROS_APT_SIGNING_KEY != '' && '1' || '0' }} \
+          os/mkimage/build-rootfs.sh base ${{ matrix.arch }} --pool os/dist/pool --channel "$CHANNEL"
+      - name: Smoke test
+        run: |
+          VER="$(cat os/VERSION)"
+          docker import "os/dist/naros-base-$VER-${{ matrix.arch }}.tar" naros-test
+          docker run --rm --platform linux/${{ matrix.arch }} naros-test /usr/bin/nash -lc '
+            set -e
+            . /etc/os-release; test "$ID" = naros
+            readlink /bin/sh | grep -q nash
+            test -x /usr/bin/bash.real
+            naros version
+            naros info --json > /dev/null'
+      - name: Push to GHCR
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="$(cat os/VERSION)"
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          skopeo login ghcr.io -u '${{ github.actor }}' -p "$GH_TOKEN"
+          skopeo copy "docker-archive:/dev/stdin" \
+            "docker://ghcr.io/${owner}/naros-base:${VER}-${{ matrix.arch }}" \
+            < <(docker save naros-test)
+
+  index:
+    name: multi-arch index
+    needs: rootfs
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create index
+        run: |
+          VER="$(cat os/VERSION)"
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          img="ghcr.io/${owner}/naros-base"
+          docker buildx imagetools create -t "$img:$VER" -t "$img:$CHANNEL" \
+            "$img:$VER-amd64" "$img:$VER-arm64"

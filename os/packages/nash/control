@@ -1,0 +1,12 @@
+Package: nash
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Nucleic <accounts@abkslm.com>
+Section: shells
+Priority: optional
+Description: Nucleic agent shell (brush fork)
+ Bourne/bash-compatible shell whose job is to make every shell action an agent
+ takes observable by construction (docs/NASH.md). Static musl binary; installs
+ as /usr/bin/nash with the locked /usr/local/bin/nash path provided as a
+ symlink. This package does NOT change the default shell — that is
+ nash-default-shell's job.

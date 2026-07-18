@@ -1,6 +1,19 @@
 # narOS — the Nucleic Agent Runtime OS
 
-**Status: plan.** narOS ("**n**ucleic **a**gent **r**untime OS") is a Debian-derived Linux
+**Status: N0–N1 built and validated end-to-end (arm64, local).** The `os/` build tree
+works for real: nash 0.4.0 + naros-init compiled musl-static from `shell/`, all nine
+buildable packages produced as `.deb`s, the apt tree published
+(`dists/edge` + per-arch indexes), and `mmdebstrap` assembled a **289 MB `naros-base`
+rootfs from the pinned trixie snapshot + pool in 127 s** — smoke-tested in chroot:
+`ID=naros`, `/bin/{sh,bash,dash} → nash` with `.real` preserved, `NUCLEIC_NASH=1` under
+`/bin/sh`, `naros version`/`info` green, every package configured. Two findings baked
+into the build: the **divert must be the image's final configure step** (apt's configure
+order otherwise runs remaining Debian postinsts under nash — hence
+`profiles/<tier>.late-pkgs` + the dpkg-i finish hook), and a real nash byte-mangling
+divergence (**D2**, `shell/corpus/DIVERGENCES.md`: non-ASCII bytes re-encoded through
+`read`/`echo` — found when `ca-certificates`' postinst broke; blocks the M3 forcing
+gates until fixed). Remaining for N0/N1 exit: first CI run green (incl. amd64),
+R2/apt.naros.dev hosting + signing key provisioned, D2 fixed + corpus case added. narOS ("**n**ucleic **a**gent **r**untime OS") is a Debian-derived Linux
 distribution purpose-built as the home for Nucleic's agents: the OS inside sandbox
 containers, the cloud runner, agent-created `linux_container`s, and (in a later phase) the
 Linux VM guest. It ships **nash** ([NASH.md](NASH.md)) as the forced default shell, a
@@ -376,17 +389,23 @@ Mutter build) moves from being a *gate on shipping* to being N5's **acceptance t
 
 ```
 os/
-  VERSION                      # single source of truth for the release version
-  mkimage/                     # mmdebstrap profiles + hooks (identity, divert, user, manifest)
-    naros-base.profile  naros-agent.profile  naros-runner.profile  naros-vm.profile
-  packages/                    # debian/ source trees: nash, nash-default-shell, naros-init,
-                               #   naros, nucleic-bridge, nucleic-linux-agent, naros-keyring,
-                               #   naros-tier-*
-  repo/                        # aptly/reprepro config + R2 publish scripts
-  images/                      # per-tier extras (agent CLI install layer, playwright layer,
-                               #   runner Dockerfile once rebased)
+  VERSION                      # single source of truth for the release version (26.MM)
+  SNAPSHOT                     # pinned snapshot.debian.org timestamp for this release
+  README.md                    # build-tree guide
+  mkimage/
+    build-rootfs.sh            # mmdebstrap driver: <tier> <arch> [--pool] → rootfs tar
+    hooks/00-identity.sh       # /etc/os-release (ID=naros) + /etc/naros/{manifest,…}
+    profiles/<tier>.pkgs       # Debian package list per tier
+    profiles/<tier>.naros-pkgs # Nucleic packages per tier (from the pool)
+  packages/                    # one dir per package: control (+files/, stage.sh,
+    build-all.sh               #   maintainer scripts); built with dpkg-deb into dist/pool
+  repo/
+    publish.sh                 # pool → apt tree (dists/<channel>), signs when keyed
+    r2-sync.sh                 # apt tree → Cloudflare R2 (apt.naros.dev)
+  images/                      # (N2) per-tier extras: agent CLI layer, playwright layer,
+                               #   runner Dockerfile once rebased
 shell/naros-init/              # init crate, in the existing cargo workspace
-.github/workflows/naros.yml
+.github/workflows/naros.yml    # binaries → debs → repo → rootfs → smoke → GHCR index
 docs/NAROS.md                  # this doc
 ```
 
