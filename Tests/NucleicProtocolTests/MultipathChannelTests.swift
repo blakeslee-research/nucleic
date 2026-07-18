@@ -1,5 +1,10 @@
 import Foundation
 import Testing
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 
 @testable import NucleicProtocol
 

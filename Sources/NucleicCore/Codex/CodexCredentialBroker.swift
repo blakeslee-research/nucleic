@@ -96,6 +96,48 @@ public actor CodexCredentialBroker {
         #endif
     }
 
+    /// Run the Codex sign-in with a REMOTE browser + redirect capture (remote agent sign-in,
+    /// docs/REMOTE_AGENT_LOGIN.md). The Codex OAuth client only permits the fixed
+    /// `localhost:1455` redirect and the browser runs on the initiating device — so the device
+    /// MUST have bound 1455 (it reports what it bound in `agentLoginBegin`); there is no paste
+    /// fallback. This host keeps PKCE, the exchange, and persistence; `capture` suspends for the
+    /// browser round-trip, backstopped by the login timeout. Notably this path needs no local
+    /// loopback, so — unlike `loginInteractively` — it works on Linux runners too.
+    public func loginRemotely(
+        boundLoopbackPort: UInt16?, capture: @escaping RemoteLoginCapture
+    ) async -> LoginResult {
+        await acquireOperation()
+        defer { releaseOperation() }
+
+        guard boundLoopbackPort == CodexOAuth.loopbackPort else {
+            return .failed(
+                "Codex sign-in needs your device to listen on port 1455 and it couldn't — "
+                + "close anything using that port and try again.")
+        }
+        let pkce = CodexOAuth.PKCE.generate()
+        let challenge = RemoteLoginChallenge(
+            authorizeURL: CodexOAuth.authorizeURL(pkce: pkce),
+            capture: .loopback(port: CodexOAuth.loopbackPort, path: CodexOAuth.loopbackPath))
+
+        guard let captured = await remoteCaptureWithDeadline(
+            challenge, capture: capture, timeoutNanos: loginTimeoutNanos)
+        else { return .failed("Codex sign-in was cancelled") }
+        guard captured.state == pkce.state else {
+            return .failed("Codex sign-in response did not match this request")
+        }
+
+        let json: String
+        do {
+            json = try await oauth.exchange(code: captured.code, pkce: pkce)
+        } catch {
+            return .failed(Self.loginErrorMessage(error))
+        }
+        guard CodexAuthFile.isValidLogin(json), persist(json) else {
+            return .failed("Codex signed in, but Nucleic could not store the credential")
+        }
+        return .connected
+    }
+
     /// Write the freshly-minted login to `~/.codex/auth.json`, 0600 under a 0700 parent. An explicit
     /// user sign-in is authoritative (it may switch accounts), so it overwrites unconditionally —
     /// exactly as `codex login` itself does; the newest-wins reconciliation governs *background*

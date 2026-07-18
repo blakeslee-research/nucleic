@@ -4,6 +4,16 @@
 import Foundation
 import Security
 
+// `SecKeychainGet/SetUserInteractionAllowed` are formally deprecated but remain the ONLY API that
+// suppresses the legacy Keychain ACL/partition-list password panel (the data-protection
+// `kSecUseAuthenticationUI*` flags govern only Touch ID / passcode presence, not that dialog). Bind
+// the C symbols directly — the deprecation rides on their Swift imports, not the raw symbols — so
+// the required calls in `withoutLegacyKeychainUI` compile without deprecation warnings.
+@_silgen_name("SecKeychainGetUserInteractionAllowed")
+private func nucleic_SecKeychainGetUserInteractionAllowed(_ state: UnsafeMutablePointer<DarwinBoolean>) -> OSStatus
+@_silgen_name("SecKeychainSetUserInteractionAllowed")
+private func nucleic_SecKeychainSetUserInteractionAllowed(_ state: DarwinBoolean) -> OSStatus
+
 /// Shared persistence for Nucleic's own secrets that is structurally incapable of presenting a
 /// Keychain authorization panel.
 ///
@@ -93,14 +103,15 @@ enum KeychainOwnedAccess {
     }
 
     /// Run `body` with the legacy Keychain's interactive authorization panel disabled, restoring the
-    /// prior setting afterward. `SecKeychain*` is formally deprecated (its three uses below emit
-    /// expected deprecation warnings) but remains the ONLY API that suppresses that panel — its
-    /// data-protection successors don't govern the legacy ACL dialog at all.
+    /// prior setting afterward. `SecKeychain*` is formally deprecated but remains the ONLY API that
+    /// suppresses that panel — its data-protection successors don't govern the legacy ACL dialog at
+    /// all. The three symbols are bound directly (`nucleic_SecKeychain*`, top of file) so the
+    /// required calls compile without deprecation warnings.
     private static func withoutLegacyKeychainUI<T>(_ body: () -> T) -> T {
         var previous = DarwinBoolean(true)
-        SecKeychainGetUserInteractionAllowed(&previous)
-        SecKeychainSetUserInteractionAllowed(false)
-        defer { SecKeychainSetUserInteractionAllowed(previous.boolValue) }
+        _ = nucleic_SecKeychainGetUserInteractionAllowed(&previous)
+        _ = nucleic_SecKeychainSetUserInteractionAllowed(false)
+        defer { _ = nucleic_SecKeychainSetUserInteractionAllowed(previous) }
         return body()
     }
 

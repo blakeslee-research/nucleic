@@ -766,6 +766,12 @@ public final class AppStore: ConflictArbiter {
     /// Serialized owner of Claude subscription refresh and browser login.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
     private let codexCredentialBroker: CodexCredentialBroker?
+    /// Runs remote sign-in attempts a device begins over the wire (remote agent sign-in,
+    /// docs/REMOTE_AGENT_LOGIN.md) — the brokers do the OAuth; this correlates challenge ↔
+    /// callback per requestID and enforces one flow per provider. Ignored by observation
+    /// (it's plumbing, not UI state — and `@Observable` rejects `lazy` otherwise).
+    @ObservationIgnored private lazy var agentLoginCoordinator = AgentLoginCoordinator(
+        claude: claudeCredentialBroker, codex: codexCredentialBroker)
     /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
     /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
     let macVMManager: MacVMManager?
@@ -1377,6 +1383,7 @@ public final class AppStore: ConflictArbiter {
         case .connected:
             await noteToOpenSession(
                 "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
+            await rebroadcastAgentAuthStatus()
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -1400,6 +1407,7 @@ public final class AppStore: ConflictArbiter {
         case .connected:
             await noteToOpenSession(
                 "Codex sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
+            await rebroadcastAgentAuthStatus()
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -4232,7 +4240,7 @@ public final class AppStore: ConflictArbiter {
                 if Task.isCancelled { break }
                 if await self.runNvrsionSweep() { break }  // nothing left warm → park
             }
-            await self?.clearNvrsionKeepWarmTask()
+            self?.clearNvrsionKeepWarmTask()
         }
     }
     private func clearNvrsionKeepWarmTask() { nvrsionKeepWarmTask = nil }
@@ -6077,6 +6085,13 @@ public final class AppStore: ConflictArbiter {
         openApprovals = snapshot.pendingApprovals
         lastIngestedSeq[sessionID] = snapshot.session.lastSeq
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
+        // Fan the revert out to the mesh so subscribed devices (phones + peer Macs) shrink their
+        // transcript to the new tip, the same way a new message reaches them — instead of leaving
+        // them on the pre-revert transcript until a manual refresh. `.events` can only *grow* a
+        // mirrored transcript, so the truncate rides its own `.transcriptReverted`; the trailing
+        // `.sessionUpdated` carries the now-lower `lastSeq` so the sidebar/cursor converge too.
+        broadcast(.transcriptReverted(sessionID, throughSeq: snapshot.session.lastSeq))
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         return text
     }
 
@@ -7147,11 +7162,27 @@ public final class AppStore: ConflictArbiter {
             case .toolSummaries(let lines):
                 // Live update as the owner (re)computes a line for this session.
                 applyRemoteToolSummaries(lines, for: sessionID)
+            case .reverted(let throughSeq):
+                // The owner reverted/undid the chat — the transcript shrank. `applyOpenTranscript`
+                // only ever grows, so set the shrunk history directly (a deliberate, owner-initiated
+                // rewrite, mirroring the local `revertOpenSession` path).
+                openTranscript = openTranscript.filter { $0.seq <= throughSeq }
+                openTranscriptVersion &+= 1
             case .disconnected:
                 lastError = "\(openSession?.title ?? "That chat")'s Mac went offline."
                 return
             }
         }
+    }
+
+    /// Apply a peer's transcript revert/undo to our on-disk mirror (full-transcript mesh sync):
+    /// truncate the mirror for `sessionID` down to `throughSeq` so a later open doesn't re-seed the
+    /// dropped tail. An actively-open peer session's on-screen view is shrunk separately by
+    /// `streamRemoteSession`'s `.reverted` branch; this keeps the persistent mirror in step even for
+    /// sessions that aren't being viewed. Best-effort — a rewrite failure leaves the stale mirror,
+    /// which the next full refetch overwrites.
+    private func applyPeerRevert(_ sessionID: SessionID, throughSeq: UInt64, from deviceID: String) async {
+        _ = try? await mirrorStore.truncate(sessionID, throughSeq: throughSeq)
     }
 
     /// A display-only `Session` reconstructed from a peer's mirrored summary (mesh session sync) — it
@@ -8220,12 +8251,24 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Boot (or confirm) the Covalence Cloud host container and complete the mesh join hands-free
-    /// (docs/COVALENCE_RUNNER.md §3): provision → wait for the host's first heartbeat → pull the
-    /// one-shot pairing payload (retrying while nucleicd's control endpoint comes up) → `joinMesh`
-    /// with it. Single-flight, so the Settings "Provision" button and an auto-provision from the
-    /// composer collapse into one run. Returns true once the runner is in the mesh (or already
-    /// was); `runnerProvisionPhase` carries progress/failure for the UI.
+    /// How many Covalence Cloud runner peers are presence-live right now. Each runner is its own
+    /// `.cloud` mesh peer, so this is the current fleet size — the demand-driven scale-up boots one
+    /// more (up to `RunnerSettings.maxRunners`) only while this is below the cap.
+    public var liveCloudRunnerCount: Int {
+        runnerPresenceByHost.reduce(into: 0) { count, entry in
+            let (hostID, presence) = entry
+            guard hostID != castOriginID, presence.kind == .cloud else { return }
+            if meshPeers.first(where: { $0.deviceID == hostID })?.connected ?? false { count += 1 }
+        }
+    }
+
+    /// Add one Covalence Cloud runner to the fleet and complete its mesh join hands-free
+    /// (docs/COVALENCE_RUNNER.md §3): provision one more runner (demand-driven scale-up, up to
+    /// `RunnerSettings.maxRunners`) → wait for that runner's first heartbeat → pull its one-shot
+    /// pairing payload (retrying while nucleicd's control endpoint comes up) → `joinMesh` with it.
+    /// Single-flight, so the Settings "Provision" button and an auto-provision from the composer
+    /// collapse into one run. Returns true once the new runner is in the mesh;
+    /// `runnerProvisionPhase` carries progress/failure for the UI.
     @discardableResult
     public func provisionAndJoinRunner() async -> Bool {
         if let existing = runnerProvisionTask { return await existing.value }
@@ -8242,28 +8285,36 @@ public final class AppStore: ConflictArbiter {
     private func runProvisionAndJoin() async -> Bool {
         let client = runnerPoolClient()
         runnerProvisionPhase = .booting
+        let instanceId: String
         do {
-            try await client.provision()
+            guard let booted = try await client.provision() else {
+                // The pool is already at the `maxRunners` cap — not an error, just no room to grow.
+                runnerProvisionPhase = .failed(
+                    "The Covalence Cloud runner fleet is at its maximum. Raise “Maximum runners” in "
+                    + "Settings to add another.")
+                return false
+            }
+            instanceId = booted
         } catch {
             runnerProvisionPhase = .failed(error.localizedDescription)
             return false
         }
-        guard await waitForRunnerHostReady(client) else {
+        guard await waitForRunnerReady(client, instance: instanceId) else {
             runnerProvisionPhase = .failed(
                 "The runner hasn't reported ready yet — it may still be booting. Try again in a moment.")
             return false
         }
         runnerProvisionPhase = .pairing
-        return await pairAndJoinRunner(client)
+        return await pairAndJoinRunner(client, instance: instanceId)
     }
 
-    /// Poll the pool until the host slot's first heartbeat lands (`ready`, not stale). A cached
-    /// image boots in seconds; a cold pull can take a couple of minutes.
-    private func waitForRunnerHostReady(_ client: RunnerPoolClient) async -> Bool {
+    /// Poll the pool until the given runner slot's first heartbeat lands (`ready`, not stale). A
+    /// cached image boots in seconds; a cold pull can take a couple of minutes.
+    private func waitForRunnerReady(_ client: RunnerPoolClient, instance: String) async -> Bool {
         for _ in 0..<40 {
             if let status = try? await client.status(),
-               let host = status.instances.first(where: { $0.instanceId == "host" }),
-               host.state == "ready", !host.stale {
+               let runner = status.instances.first(where: { $0.instanceId == instance }),
+               runner.state == "ready", !runner.stale {
                 return true
             }
             try? await Task.sleep(for: .seconds(3))
@@ -8271,12 +8322,12 @@ public final class AppStore: ConflictArbiter {
         return false
     }
 
-    /// Pull the one-shot pairing payload (retrying while nucleicd's control endpoint comes up
-    /// behind the first heartbeat) and complete the mesh join with it. Returns true on join.
-    private func pairAndJoinRunner(_ client: RunnerPoolClient) async -> Bool {
+    /// Pull a runner's one-shot pairing payload (retrying while nucleicd's control endpoint comes
+    /// up behind the first heartbeat) and complete the mesh join with it. Returns true on join.
+    private func pairAndJoinRunner(_ client: RunnerPoolClient, instance: String) async -> Bool {
         for _ in 0..<10 {
             do {
-                let code = try await client.pairingCode()
+                let code = try await client.pairingCode(instance: instance)
                 do {
                     try await joinMesh(with: code)
                     await pruneStaleCloudRunnerPeers()
@@ -8307,9 +8358,12 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Per-boot identity rotation (docs/COVALENCE_RUNNER.md §3: the runner's Noise private key
-    /// stays inside the container) means each cold-started runner joins as a *new* `.cloud` peer,
-    /// leaving the prior one an offline tombstone. Keep only the freshest cloud peer: revoke any
-    /// older, currently-offline `.cloud` device so the roster doesn't accumulate dead runners.
+    /// stays inside its ephemeral container) means a runner that sleeps and is later woken comes
+    /// back as a *new* `.cloud` peer, leaving its prior identity an offline tombstone — an offline
+    /// cloud identity therefore never reconnects. With a fleet of runners, **keep every live one**
+    /// (each is its own mesh peer) and revoke the dead tombstones. A currently-connected peer is
+    /// never revoked, and the freshest peer is spared too so this — called right after a join —
+    /// can't race-revoke a runner that just joined but whose presence hasn't propagated yet.
     private func pruneStaleCloudRunnerPeers() async {
         let cloud = pairedDevices.filter { $0.kind == .cloud }
         guard cloud.count > 1 else { return }
@@ -8359,12 +8413,26 @@ public final class AppStore: ConflictArbiter {
     /// What this host asks connected devices for (`HostMsg.credentialNeeded`): the missing
     /// kinds + the sealing key. Nil when there's no vault (a Mac) or nothing is missing.
     public func credentialNeed() async -> WireCredentialNeed? {
-        guard let vault = runnerCredentialVault else { return nil }
-        let missing = vault.missingKinds()
-        guard !missing.isEmpty else { return nil }
-        let key = vault.sealingPublicKey
+        // A runner asks for what it's missing; it now pushes even with nothing missing, because
+        // the carried sealing key is ALSO how a phone learns where to seal an API key it wants
+        // to set/replace (REMOTE_AGENT_LOGIN §8). A device seals only requested kinds, so an
+        // empty `kinds` solicits nothing.
+        if let vault = runnerCredentialVault {
+            let key = vault.sealingPublicKey
+            guard !key.isEmpty else { return nil }
+            return WireCredentialNeed(kinds: vault.missingKinds(), sealingPublicKey: key)
+        }
+        // A cockpit Mac never *asks* (it's the holder — kinds stays empty so no peer answers),
+        // but it advertises its device sealing key so a phone can push an API key at it; the
+        // sealed box lands through `CredentialProvider.landUpdate` into the Keychain stores.
+        let deviceID = syncHostID ?? syncHostName
+        let key = await Task.detached(priority: .userInitiated) {
+            // Keychain read (`SecItemCopyMatching`) — off the main actor, like every other
+            // credential read (the Settings beach-ball lesson).
+            CredentialProvider(deviceID: deviceID).sealingPublicKey
+        }.value
         guard !key.isEmpty else { return nil }
-        return WireCredentialNeed(kinds: missing, sealingPublicKey: key)
+        return WireCredentialNeed(kinds: [], sealingPublicKey: key)
     }
 
     /// A connected device offered AFM execution (COVALENCE_RUNNER §5) — enroll it in the mesh
@@ -8397,16 +8465,34 @@ public final class AppStore: ConflictArbiter {
     public func receiveCredentialProvision(
         _ envelope: SealedCredentialEnvelope, from deviceID: String
     ) async {
-        guard let vault = runnerCredentialVault else { return }
-        for record in envelope.records {
-            do {
-                let path = try vault.land(record)
-                credentialMirrorDigests[record.kind] = vault.digest(for: record.kind)  // seed: don't mirror what we just got
-                print("nucleicd: credential \(record.kind.rawValue) landed at \(path) (from \(deviceID.prefix(8)))")
-            } catch {
-                print("nucleicd: credential \(record.kind.rawValue) failed to land: \(error)")
+        if let vault = runnerCredentialVault {
+            var landedAny = false
+            for record in envelope.records {
+                do {
+                    let path = try vault.land(record)
+                    credentialMirrorDigests[record.kind] = vault.digest(for: record.kind)  // seed: don't mirror what we just got
+                    landedAny = true
+                    print("nucleicd: credential \(record.kind.rawValue) landed at \(path) (from \(deviceID.prefix(8)))")
+                } catch {
+                    print("nucleicd: credential \(record.kind.rawValue) failed to land: \(error)")
+                }
             }
+            // The implicit ack for a phone-set key (REMOTE_AGENT_LOGIN §8): the sender (and
+            // everyone else) sees the provider row flip via the refreshed status push.
+            if landedAny { await rebroadcastAgentAuthStatus() }
+            return
         }
+        // Cockpit Mac: a phone set an API key (REMOTE_AGENT_LOGIN §8). Boxes are sealed to this
+        // device's own sealing key; `landUpdate` opens them and lands into the Keychain stores
+        // the Settings UI reads (plus the newest-wins OAuth landings the mirror-back shares).
+        // Keychain writes hop off the main actor, like every other credential touch.
+        let hostDeviceID = syncHostID ?? syncHostName
+        let landed = await Task.detached(priority: .userInitiated) {
+            CredentialProvider(deviceID: hostDeviceID).landUpdate(envelope)
+        }.value
+        guard !landed.isEmpty else { return }
+        print("nucleic: credential \(landed.map(\.rawValue).joined(separator: ", ")) set by device \(deviceID.prefix(8))")
+        await rebroadcastAgentAuthStatus()
     }
 
     /// Devices that shared a `CredentialManifest` (COVALENCE_RUNNER §6): their sealing key (so
@@ -8422,13 +8508,77 @@ public final class AppStore: ConflictArbiter {
 
     /// A device told the runner what it holds + its sealing key (`ClientMsg.credentialManifest`).
     /// Record it so the runner can mirror a refreshed credential back, and fold its leases into
-    /// the group view. Runner side; a no-op on a Mac cockpit (no vault).
+    /// the group view. The manifest's tombstones merge on EVERY host (cockpit Mac included) —
+    /// riding the gossip is what lets a deletion reach a host that was offline when it happened,
+    /// and what keeps a stale holder's records from being trusted before the deletion lands.
     public func receiveCredentialManifest(
         _ manifest: CredentialManifest, from deviceID: String
     ) async {
-        guard runnerCredentialVault != nil else { return }
-        deviceCredentialManifests[deviceID] = DeviceCredentialRecord(
-            sealingKey: manifest.sealingPublicKey, leases: manifest.leases)
+        if runnerCredentialVault != nil {
+            deviceCredentialManifests[deviceID] = DeviceCredentialRecord(
+                sealingKey: manifest.sealingPublicKey, leases: manifest.leases)
+        }
+        if !manifest.tombstones.isEmpty {
+            await applyCredentialRevocation(manifest.tombstones, excludingDevice: deviceID)
+        }
+    }
+
+    /// Land mesh-wide credential deletions (`ClientMsg.credentialRevoke`, manifest gossip, or
+    /// a peer's `credentialRevoked` push): clear the local copies, record the tombstones, and
+    /// propagate — to this host's other connected clients and to the peers it dials. A replay
+    /// (nothing fresher than what's on file) is a complete no-op, which is what terminates the
+    /// gossip loop.
+    public func receiveCredentialRevocation(
+        _ tombstones: [CredentialTombstone], from deviceID: String
+    ) async {
+        await applyCredentialRevocation(tombstones, excludingDevice: deviceID)
+    }
+
+    /// The local entry point (Settings ▸ "Delete on all devices"): mint the tombstone here and
+    /// run the same landing/propagation path a wire revocation takes.
+    public func revokeCredentialMeshWide(_ kind: CredentialKind) async {
+        let stone = CredentialTombstone(
+            kind: kind, deletedAt: Date(), originDeviceID: syncHostID ?? syncHostName)
+        await applyCredentialRevocation([stone], excludingDevice: nil)
+    }
+
+    /// Every credential tombstone on file — the post-hello convergence push (SyncHost) and the
+    /// wire projection of the local table. Keychain-adjacent reads stay off the main actor.
+    public func credentialTombstones() async -> [CredentialTombstone] {
+        await Task.detached(priority: .utility) {
+            CredentialTombstoneStore().all()
+        }.value
+    }
+
+    private func applyCredentialRevocation(
+        _ incoming: [CredentialTombstone], excludingDevice: String?
+    ) async {
+        let hostDeviceID = syncHostID ?? syncHostName
+        let vault = runnerCredentialVault
+        // Record + clear off the main actor (Keychain deletes — the Settings beach-ball
+        // lesson). `applyTombstones` returns only the stones that carried NEW information,
+        // each absorbing the freshness of the local copy it deleted; a replay returns empty.
+        let fresh = await Task.detached(priority: .userInitiated) { () -> [CredentialTombstone] in
+            let applied = CredentialProvider(deviceID: hostDeviceID).applyTombstones(incoming)
+            // On a runner, also remove the landed 0600 files + env vars the CLIs read
+            // (the provider's stores cover the Keychain/`~` hubs; the vault covers the
+            // daemon-HOME landings — deleting an absent file is harmless).
+            if let vault {
+                for stone in applied { vault.remove(stone.kind) }
+            }
+            return applied
+        }.value
+        guard !fresh.isEmpty else { return }
+        // A deleted kind must not be "mirrored back" from a digest ghost.
+        for stone in fresh { credentialMirrorDigests[stone.kind] = nil }
+        print("nucleic: credential deleted mesh-wide: "
+            + fresh.map(\.kind.rawValue).joined(separator: ", "))
+        // Fan out: this host's other connected clients, then the peers this device dials
+        // (each applies-then-propagates; replays no-op, so the wave terminates).
+        await syncHost?.broadcastCredentialRevocation(fresh, excluding: excludingDevice)
+        await peerClient?.pushCredentialRevocation(fresh)
+        // The implicit ack: every device sees the provider row flip via the status push.
+        await rebroadcastAgentAuthStatus()
     }
 
     /// The elected refresher for `kind` across the group (COVALENCE_RUNNER §6): arbitrate every
@@ -8678,6 +8828,11 @@ public final class AppStore: ConflictArbiter {
                 if !landed.isEmpty {
                     await self?.noteCredentialUpdateLanded(landed)
                 }
+            },
+            landRevocation: { [weak self] tombstones, deviceID in
+                // A peer landed a mesh-wide deletion — clear our copy + propagate onward
+                // (the apply path no-ops on a replay, so gossip loops terminate).
+                await self?.receiveCredentialRevocation(tombstones, from: deviceID)
             })
         // Execute delegated intelligence jobs a runner peer pushes (COVALENCE_RUNNER §5):
         // render the shared template on this Mac's provider (AFM in the app; the heuristic
@@ -8697,6 +8852,11 @@ public final class AppStore: ConflictArbiter {
             ingest: { [weak self] event, deviceID in
                 await self?.ingestPeerCasts(event, from: deviceID)
             })
+        // Transcript revert/undo (full-transcript mesh sync): when a peer reverts a session, drop
+        // the reverted tail from any mirror we hold for it so a later open doesn't re-seed it.
+        await client.setRevertHandler { [weak self] sessionID, throughSeq, deviceID in
+            await self?.applyPeerRevert(sessionID, throughSeq: throughSeq, from: deviceID)
+        }
         // Mesh dispatch: route peers' `chatStarted` acks into the requestID correlation map.
         await client.setChatStartedHandler { [weak self] outcome in
             await self?.handleChatStarted(outcome)
@@ -9221,14 +9381,17 @@ extension AppStore: SyncHostBridge {
             canPushToStartLiveActivity: true,
             canMintPairingCode: true,
             canReceiveForegroundState: true,
-            // Sealed-credential ingestion (COVALENCE_RUNNER §6): only a host with a runner
-            // vault (nucleicd sets one at boot) — a cockpit Mac neither asks for nor lands
-            // mesh credentials today.
+            // Sealed-credential ingestion (COVALENCE_RUNNER §6 + REMOTE_AGENT_LOGIN §8):
+            // every AppStore host lands sealed credentials now — a runner through its vault,
+            // a cockpit Mac through `CredentialProvider.landUpdate` into the Keychain stores
+            // (the phone's "use an API key" path). The cockpit still never *asks* for kinds
+            // (its `credentialNeed` carries an empty list — the push exists to advertise the
+            // sealing key).
             // Intelligence delegation (COVALENCE_RUNNER §5): a runner in mesh mode solicits
             // `intelligenceResult`s; a client never sends one at a host that didn't advertise
             // this (an older host throws on the unknown tag).
             canDelegateIntelligence: delegatesIntelligence,
-            canReceiveSealedCredentials: runnerCredentialVault != nil,
+            canReceiveSealedCredentials: true,
             // Clone-and-register (CLOUD_RUNTIME §4.3): the same `addClonedProject` the Mac's
             // own "clone" sheet uses, so any AppStore-backed host — cockpit or runner — can be
             // seeded with a project from a device.
@@ -9250,7 +9413,16 @@ extension AppStore: SyncHostBridge {
             // Covalence direct (SYNC §3.3): relay sessions may upgrade to a hole-punched QUIC
             // path. Platform-gated (Linux nucleicd has no Network.framework QUIC) and subject
             // to the NUCLEIC_DIRECT kill switch; the policy is re-checked per offer too.
-            canDirectConnect: DirectPathSetting.platformSupported && DirectPathSetting.enabled())
+            canDirectConnect: DirectPathSetting.platformSupported && DirectPathSetting.enabled(),
+            // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): this host can run the
+            // Claude/Codex OAuth flow for a device when the matching broker was constructed
+            // (the app and nucleicd both construct them; tests may not). Which providers
+            // exactly rides per-provider in the `agentAuthStatus` push.
+            canBrokerAgentLogin: claudeCredentialBroker != nil || codexCredentialBroker != nil,
+            // Mesh-wide credential deletion (REMOTE_AGENT_LOGIN follow-up): every
+            // AppStore-backed host lands `credentialRevoke` — a runner clears its landed files,
+            // a cockpit Mac its Keychain stores — records the tombstone, and fans it out.
+            canRevokeCredentials: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -9267,6 +9439,101 @@ extension AppStore: SyncHostBridge {
     /// sheet), so the one-time secret doesn't linger armed.
     public func cancelPairingCode() async {
         await endPairing()
+    }
+
+    // MARK: Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md)
+
+    /// A device asked this host to run one agent sign-in. Kick the flow off in its own task and
+    /// return — the caller is the connection's serial dispatch loop, and the flow suspends for
+    /// minutes awaiting the browser round-trip whose `agentLoginCallback` arrives on that same
+    /// loop. On success, note it where the user will see it and converge every device's Agent
+    /// Accounts view.
+    public func beginAgentLogin(
+        _ request: WireAgentLoginBegin, from deviceID: String,
+        send: @escaping @Sendable (HostMsg) async -> Void
+    ) async {
+        let coordinator = agentLoginCoordinator
+        Task { [weak self] in
+            guard await coordinator.run(request, send: send) else { return }
+            await self?.remoteAgentLoginSucceeded(request.provider, from: deviceID)
+        }
+    }
+
+    public func deliverAgentLoginCallback(_ callback: WireAgentLoginCallback) async {
+        await agentLoginCoordinator.deliverCallback(callback)
+    }
+
+    public func cancelAgentLogin(requestID: String) async {
+        await agentLoginCoordinator.cancel(requestID: requestID)
+    }
+
+    /// The host's per-provider install/auth state for the `agentAuthStatus` push — Settings ▸
+    /// Agents, projected onto the wire. Claude/Codex additionally advertise whether THIS host
+    /// can broker their remote sign-in (the device's "Sign in" button gates on it).
+    public func providerAuthStatuses() async -> [WireProviderAuthStatus] {
+        let probed = await ProviderAvailability.probeAll()
+        // Which auth source backs Claude/Codex ("oauth" | "apiKey") — the row's chip, and the
+        // implicit ack when a phone-set key lands (REMOTE_AGENT_LOGIN §8). Keychain/file reads
+        // hop off the main actor, like every other credential touch.
+        let methods = await Task.detached(priority: .userInitiated) { () -> [BackendID: String] in
+            func present(_ value: String?) -> Bool {
+                value.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+            }
+            let env = ProcessInfo.processInfo.environment
+            var methods: [BackendID: String] = [:]
+            if let raw = ClaudeLoginKeychain.read(), ClaudeLoginKeychain.isValidLogin(raw) {
+                methods[.claudeCode] = "oauth"
+            } else if present(env["ANTHROPIC_API_KEY"]) || present(ControlAPIKeyStore.load()) {
+                methods[.claudeCode] = "apiKey"
+            }
+            let codexAuth = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".codex/auth.json").path
+            if FileManager.default.fileExists(atPath: codexAuth) {
+                methods[.codex] = "oauth"
+            } else if present(env["OPENAI_API_KEY"]) || present(CodexControlAPIKeyStore.load()) {
+                methods[.codex] = "apiKey"
+            }
+            return methods
+        }.value
+        return probed.map { status in
+            let provider: AgentLoginProvider
+            let canBroker: Bool
+            switch status.backend {
+            case .claudeCode:
+                provider = .claude
+                canBroker = claudeCredentialBroker != nil
+            case .codex, .codexExec:
+                provider = .codex
+                canBroker = codexCredentialBroker != nil
+            default:
+                provider = AgentLoginProvider(rawValue: status.backend.rawValue)
+                canBroker = false
+            }
+            return WireProviderAuthStatus(
+                provider: provider, name: status.name,
+                installed: status.installed, authenticated: status.authenticated,
+                method: status.authenticated ? methods[status.backend] : nil,
+                canBrokerLogin: canBroker)
+        }
+    }
+
+    /// A remote device completed a provider sign-in on this host: leave a visible audit line
+    /// and push the refreshed auth state so every connected device converges.
+    private func remoteAgentLoginSucceeded(_ provider: AgentLoginProvider, from deviceID: String) async {
+        let deviceLabel = pairedDevices.first { $0.deviceID == deviceID }?.label
+            ?? "A paired device"
+        let providerLabel = provider == .claude ? "Claude"
+            : provider == .codex ? "Codex" : provider.rawValue
+        await noteToOpenSession(
+            "\(deviceLabel) signed in to \(providerLabel) on this host.", icon: "key.fill")
+        await rebroadcastAgentAuthStatus()
+    }
+
+    /// Re-push the per-provider auth state at every connected device — after any sign-in or
+    /// key change, local or remote, so Agent Accounts UIs never go stale.
+    func rebroadcastAgentAuthStatus() async {
+        guard let syncHost else { return }
+        await syncHost.broadcastAgentAuthStatus(await providerAuthStatuses())
     }
 
     /// Mesh peers this host knows (mesh P4): the paired devices, marked online when they have a
@@ -10844,14 +11111,15 @@ extension AppStore: SyncHostBridge {
         // Transient: no runner free now — park it durably and retry when one appears.
         await enqueueMeshDispatch(
             project: project, message: message, model: model, effort: effort, auto: auto)
-        // Zero-touch scale-up (COVALENCE_RUNNER §3): if the Covalence Cloud runner is enabled but
-        // nothing is live, boot one now. It joins the mesh, publishes presence, and
-        // `retryQueuedMeshDispatches` — fired on that presence change — lands this parked chat with
-        // no further user action. Single-flight in `provisionAndJoinRunner`, so a burst of queued
-        // dispatches boots exactly one runner.
-        if RunnerSettings.serviceEnabled, !hasLiveCloudRunnerPeer {
+        // Zero-touch, demand-driven scale-up (COVALENCE_RUNNER §3): if the Covalence Cloud runner
+        // is enabled and the live fleet is below `maxRunners`, boot one more now. It joins the mesh
+        // as its own `.cloud` peer, publishes presence, and `retryQueuedMeshDispatches` — fired on
+        // that presence change — lands this parked chat with no further user action. Single-flight
+        // in `provisionAndJoinRunner`, so a burst of queued dispatches boots exactly one more runner
+        // per round; a later parked dispatch grows the fleet again until the cap is reached.
+        if RunnerSettings.serviceEnabled, liveCloudRunnerCount < RunnerSettings.maxRunners {
             lastError = "Starting a Covalence Cloud runner — your chat begins as soon as it's up."
-            meshDiag(.dispatch, "no Covalence host free — auto-provisioning a cloud runner",
+            meshDiag(.dispatch, "Covalence fleet below cap — auto-provisioning another cloud runner",
                 detail: project.name)
             // Await the choreography and surface its failure: a fire-and-forget provision left the
             // optimistic "Starting…" toast up forever whenever provision/pair/join failed, so the
@@ -11184,13 +11452,12 @@ extension AppStore: SyncHostBridge {
         do {
             let status = try await runnerPoolClient().status()
             out.append("Pool \(status.poolId)  epoch \(status.epoch)  "
-                + "maxContainers \(status.settings.maxContainers)  "
-                + "policy \(status.settings.balancerPolicy)")
-            if status.instances.isEmpty { out.append("(no instances)") }
+                + "maxRunners \(status.settings.maxRunners)")
+            if status.instances.isEmpty { out.append("(no runners)") }
             for instance in status.instances {
-                out.append("Instance \(instance.instanceId): \(instance.state)"
+                out.append("Runner \(instance.instanceId): \(instance.state)"
                     + (instance.stale ? " (stale)" : "")
-                    + "  sessions \(instance.sessions)  tier \(instance.tier)  epoch \(instance.epoch)")
+                    + "  sessions \(instance.sessions)  epoch \(instance.epoch)")
             }
         } catch {
             out.append("(unavailable: \(error.localizedDescription))")

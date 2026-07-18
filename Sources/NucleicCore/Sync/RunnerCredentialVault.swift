@@ -33,6 +33,10 @@ public struct RunnerCredentialVault: Sendable {
     /// Raw X25519 private key bytes (kept as `Data` — `Curve25519.*.PrivateKey` isn't
     /// `Sendable` on Linux, the DeviceIdentity gotcha from §11.2).
     private let sealingKeyBytes: Data
+    /// Mesh-wide deletions this runner knows: `land` refuses any record a recorded tombstone
+    /// suppresses (a stale holder re-provisioning a deleted kind), and `remove` is the landing
+    /// side of a deletion. Injectable so tests stay off the real defaults domain.
+    let tombstones: CredentialTombstoneStore
 
     private static let sealingAccount = "com.nucleic.runner.credential-sealing"
 
@@ -60,9 +64,13 @@ public struct RunnerCredentialVault: Sendable {
         return RunnerCredentialVault(home: home, sealingKeyBytes: fresh)
     }
 
-    init(home: URL, sealingKeyBytes: Data) {
+    init(
+        home: URL, sealingKeyBytes: Data,
+        tombstones: CredentialTombstoneStore = CredentialTombstoneStore()
+    ) {
         self.home = home
         self.sealingKeyBytes = sealingKeyBytes
+        self.tombstones = tombstones
     }
 
     /// The public key devices seal credentials to (rides in `credentialNeeded`).
@@ -103,6 +111,11 @@ public struct RunnerCredentialVault: Sendable {
         Landing(kind: .xaiAPIKey, relativePath: ".nucleic/xai-api-key", envVar: "XAI_API_KEY", mirrorable: false),
     ]
 
+    /// Every kind the runner can ingest — the file-native `landings` plus the store-backed Git
+    /// identity bundle (which lands into `UserDefaults`/`GitHubCredentialStore`, not a file, so it
+    /// has no `Landing` row). Kept in lockstep with `CredentialProvider.allKinds`.
+    public static let supportedKinds: [CredentialKind] = landings.map(\.kind) + [.gitCredentialBundle]
+
     private func landing(for kind: CredentialKind) -> Landing? {
         Self.landings.first { $0.kind == kind }
     }
@@ -115,11 +128,17 @@ public struct RunnerCredentialVault: Sendable {
     /// safe (over-asking costs nothing).
     public func missingKinds() -> [CredentialKind] {
         let fm = FileManager.default
-        return Self.landings.compactMap { landing in
+        var missing: [CredentialKind] = Self.landings.compactMap { landing in
             if let env = landing.envVar, ProcessInfo.processInfo.environment[env] != nil { return nil }
             let path = home.appendingPathComponent(landing.relativePath).path
             return fm.fileExists(atPath: path) ? nil : landing.kind
         }
+        // The Git identity is store-backed, not a file: it's "missing" until an applied bundle makes
+        // `GitHubCredentialConfig.current()` active, so a fresh runner asks a holding device for it.
+        if !GitHubCredentialConfig.current().isActive {
+            missing.append(.gitCredentialBundle)
+        }
+        return missing
     }
 
     // MARK: - Landing
@@ -128,16 +147,36 @@ public struct RunnerCredentialVault: Sendable {
         public let description: String
     }
 
+    /// The record's kind was deleted mesh-wide and this revision doesn't post-date the
+    /// deletion — refused so a stale holder can't resurrect it.
+    public struct SuppressedByTombstone: Error, CustomStringConvertible {
+        public let description: String
+    }
+
     /// Open one sealed record (the kind string is the AAD — a box can't be replayed as a
     /// different kind) and land the plaintext at its path, 0600 under a 0700 parent, exporting
     /// its env var when it has one. Returns the landed path for logging.
     @discardableResult
     public func land(_ record: SealedCredentialRecord) throws -> String {
-        guard let landing = landing(for: record.kind) else {
-            throw UnsupportedKind(description: "no landing path for credential kind \(record.kind.rawValue)")
+        guard !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt) else {
+            throw SuppressedByTombstone(
+                description: "credential kind \(record.kind.rawValue) was deleted mesh-wide; "
+                    + "revision \(record.updatedAt) does not post-date the deletion")
         }
         let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
         let plaintext = try record.box.open(with: key, additionalData: record.additionalData)
+
+        // The Git identity bundle lands into the runner's credential store + defaults (not a file),
+        // so `GitHubCredentialConfig.current()` resolves it and every git op behaves like the Mac's.
+        if record.kind == .gitCredentialBundle {
+            let bundle = try GitCredentialBundle.decode(plaintext)
+            bundle.apply()
+            return "git credential bundle (mode \(bundle.authMode))"
+        }
+
+        guard let landing = landing(for: record.kind) else {
+            throw UnsupportedKind(description: "no landing path for credential kind \(record.kind.rawValue)")
+        }
         let destination = home.appendingPathComponent(landing.relativePath)
 
         let fm = FileManager.default
@@ -151,6 +190,19 @@ public struct RunnerCredentialVault: Sendable {
             setenv(env, value, 1)
         }
         return destination.path
+    }
+
+    /// The landing side of a mesh-wide deletion: remove the landed file for `kind` and unset
+    /// its env var so spawned agents stop inheriting the deleted secret. Returns whether a
+    /// file was actually removed (for logging). The store-owned Git identity has no `Landing`
+    /// row and isn't deletable here.
+    @discardableResult
+    public func remove(_ kind: CredentialKind) -> Bool {
+        guard let landing = landing(for: kind) else { return false }
+        if let env = landing.envVar { unsetenv(env) }
+        let destination = home.appendingPathComponent(landing.relativePath)
+        guard FileManager.default.fileExists(atPath: destination.path) else { return false }
+        return (try? FileManager.default.removeItem(at: destination)) != nil
     }
 
     /// The env-var string for an env-backed credential: the trimmed contents (a token / key is a

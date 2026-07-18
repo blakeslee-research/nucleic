@@ -227,6 +227,19 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// verb unless this is set; an older host throws on the unknown tag (same gating contract as
     /// `canSyncSettings`). Omitted ⇒ `false`.
     public let canDirectConnect: Bool
+    /// Whether this host brokers remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md) — it accepts
+    /// `ClientMsg.agentLoginBegin`/`agentLoginCallback`/`agentLoginCancel` and answers with
+    /// `HostMsg.agentLoginChallenge`/`agentLoginResult` (+ the `agentAuthStatus` push). A client
+    /// must not send any of the three unless this is set; an older host throws on the unknown
+    /// tag (same gating contract as `canDirectConnect`). *Which providers* it can broker rides
+    /// per-provider in `WireProviderAuthStatus.canBrokerLogin`, not here. Omitted ⇒ `false`.
+    public let canBrokerAgentLogin: Bool
+    /// Whether this host accepts `ClientMsg.credentialRevoke` — a device deleting a credential
+    /// kind mesh-wide (the tombstone counterpart of `credentialProvision`). The host clears its
+    /// local copy, records the tombstone, and fans it out (`HostMsg.credentialRevoked` + peer
+    /// re-gossip). A client must not send it unless this is set; an older host throws on the
+    /// unknown tag (same gating contract as `canBrokerAgentLogin`). Omitted ⇒ `false`.
+    public let canRevokeCredentials: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -240,7 +253,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canStreamComposer: Bool = false,
         canAcknowledgeDispatch: Bool = false,
         canSyncSettings: Bool = false,
-        canDirectConnect: Bool = false
+        canDirectConnect: Bool = false,
+        canBrokerAgentLogin: Bool = false,
+        canRevokeCredentials: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -262,6 +277,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canAcknowledgeDispatch = canAcknowledgeDispatch
         self.canSyncSettings = canSyncSettings
         self.canDirectConnect = canDirectConnect
+        self.canBrokerAgentLogin = canBrokerAgentLogin
+        self.canRevokeCredentials = canRevokeCredentials
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -273,6 +290,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canCreateProjects
         case canCast, canStreamComposer, canAcknowledgeDispatch, canSyncSettings
         case canDirectConnect
+        case canBrokerAgentLogin
+        case canRevokeCredentials
     }
 
     public init(from decoder: Decoder) throws {
@@ -312,6 +331,10 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canSyncSettings) ?? false
         self.canDirectConnect =
             try c.decodeIfPresent(Bool.self, forKey: .canDirectConnect) ?? false
+        self.canBrokerAgentLogin =
+            try c.decodeIfPresent(Bool.self, forKey: .canBrokerAgentLogin) ?? false
+        self.canRevokeCredentials =
+            try c.decodeIfPresent(Bool.self, forKey: .canRevokeCredentials) ?? false
     }
 }
 
@@ -692,6 +715,22 @@ public struct EventBatch: Sendable, Codable, Equatable {
     public init(sessionID: SessionID, events: [AgentEvent]) {
         self.sessionID = sessionID
         self.events = events
+    }
+}
+
+/// A transcript was truncated in place — the user reverted (undid) the chat to just before a
+/// prior message, dropping that message and everything after it. `throughSeq` is the transcript's
+/// new tip: a receiver drops every event with `seq > throughSeq` from the session (0 ⇒ the whole
+/// transcript was cleared). Unlike `EventBatch`, which only ever *grows* a mirrored transcript,
+/// this is the one wire message that *shrinks* it — so a revert converges across the mesh the way
+/// a new message does, instead of leaving receivers on a stale transcript until a manual refetch.
+public struct TranscriptReverted: Sendable, Codable, Equatable {
+    public let sessionID: SessionID
+    public let throughSeq: UInt64
+
+    public init(sessionID: SessionID, throughSeq: UInt64) {
+        self.sessionID = sessionID
+        self.throughSeq = throughSeq
     }
 }
 

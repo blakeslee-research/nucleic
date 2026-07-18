@@ -16,6 +16,10 @@ public enum RiskClassifier {
             return classifyCommand(input["command"]?.stringValue ?? "")
         case "Task", "Agent", "KillShell":
             return .execute
+        case ExitPlanMode.toolName:
+            // Presenting a plan changes nothing on disk — it's the agent asking to leave plan
+            // mode and start coding. Read-only keeps the approval from reading as a risky action.
+            return .readOnly
         default:
             return .unknown
         }
@@ -87,6 +91,8 @@ public enum RiskClassifier {
             if let query = input["query"]?.stringValue {
                 return "Search: \(truncated(query))"
             }
+        case ExitPlanMode.toolName:
+            return "Ready to code?"
         default:
             break
         }
@@ -110,6 +116,10 @@ public enum RiskClassifier {
             if let url = input["url"]?.stringValue { return url }
         case "WebSearch":
             if let query = input["query"]?.stringValue { return query }
+        case ExitPlanMode.toolName:
+            // The plan body itself (Markdown source) rather than the escaped-JSON input, so the
+            // approval reads the plan the same way the transcript's `ExitPlanModeCard` renders it.
+            if let plan = ExitPlanMode.plan(from: input) { return plan.markdown }
         default:
             break
         }

@@ -166,6 +166,7 @@ let darwinOnlyTargets: [Target] = [
         // any new sibling view here (or it re-triggers the warning).
         exclude: [
             "AskUserQuestionResultCard.swift",
+            "ExitPlanModeCard.swift",
             "GitCommitCard.swift",
             "HostCommandSummary.swift",
             "HostExecCard.swift",

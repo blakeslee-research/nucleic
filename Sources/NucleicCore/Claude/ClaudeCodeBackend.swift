@@ -1067,13 +1067,14 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// comes after it finishes MCP init against the approval server, so total silence this long
     /// almost always means the container's CONTROL PLANE is wedged (the bridge is down, or a relay
     /// hop accepts connections it never answers) and the CLI is hanging in MCP connect. Probe that
-    /// path end-to-end and say which hop is dead rather than guessing; when the probe confirms a
-    /// dead control plane, recreate the container so the user's retry actually works (the old
-    /// behavior left the box bricked until an app restart — every session in it stalling the same
-    /// way). Convert the dead end into an actionable, *recoverable* error (the session stays
-    /// resumable) and SIGKILL the wedged process group so its stdio closes, the decode loop ends,
-    /// and the run settles. No-op if output has since arrived or the run is already
-    /// interrupting/terminating/finished.
+    /// path end-to-end and say which hop is dead rather than guessing; when the probe reports a
+    /// dead control plane, QUEUE a recovery (`requestControlPlaneRecovery`) — which waits for the
+    /// container to go idle, re-probes, and only then restarts — so a genuinely bricked box heals
+    /// without an app restart, while a false alarm under load never SIGKILLs the other sessions
+    /// sharing the container. Convert the dead end into an actionable, *recoverable* error (the
+    /// session stays resumable) and SIGKILL the wedged process group so its stdio closes, the
+    /// decode loop ends, and the run settles. No-op if output has since arrived or the run is
+    /// already interrupting/terminating/finished.
     private func reportStalledSpawnIfSilent(stderrTail: StderrTail) async {
         guard !sawFirstOutput, !sawRunFinished, !interruptRequested, !terminating,
             let handle
@@ -1088,8 +1089,13 @@ public actor ClaudeCodeBackend: AgentBackend {
         if let name = activeContainerName, let containerManager {
             let diagnosis = await containerManager.diagnoseContainerKill(name: name)
             if !diagnosis.containerRunning {
-                message += "\n\n(The container is no longer reachable — it may have stopped or "
-                    + "crashed. Run the turn again to start a fresh one.)"
+                message += "\n\n(The app's container runtime no longer tracks this container — it "
+                    + "was stopped, restarted, or removed. Run the turn again to start a fresh one.)"
+            } else if diagnosis.probeUnanswered {
+                controlPlaneDead = true
+                message += "\n\n(The container's VM did not answer a status probe even after a "
+                    + "retry — it likely crashed or is severely wedged. A recovery restart has "
+                    + "been queued for when the container is idle; run the turn again.)"
             } else {
                 switch await containerManager.probeControlPlane(name: name) {
                 case .responsive:
@@ -1100,14 +1106,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                     controlPlaneDead = true
                     message += "\n\n(The container's control bridge is not accepting connections "
                         + "(\(detail)), so the agent could never reach the approval server and "
-                        + "hung before its first event. The container is being restarted to "
-                        + "recover — run the turn again.)"
+                        + "hung before its first event. A recovery restart has been queued for "
+                        + "when the container is idle — no other session is interrupted. Run the "
+                        + "turn again.)"
                 case .unresponsive:
                     controlPlaneDead = true
                     message += "\n\n(The container's control plane accepts connections but never "
                         + "answers — a wedged relay. The agent hung waiting on it before its "
-                        + "first event. The container is being restarted to recover — run the "
-                        + "turn again.)"
+                        + "first event. A recovery restart has been queued for when the container "
+                        + "is idle — no other session is interrupted. Run the turn again.)"
                 case .probeFailed(let why):
                     message += "\n\n(The container is still running, but the control-plane probe "
                         + "couldn't run: \(why). Run the turn again.)"
@@ -1124,10 +1131,13 @@ public actor ClaudeCodeBackend: AgentBackend {
         // loop ends (EOF) and the run settles even if the guest's wait/stdio RPC is itself stalled.
         handle.sendSignal(SIGKILL)
         handle.forceCloseStreams()
-        // Recreate the bricked container off-actor so the run settles immediately; the engine
-        // serializes a concurrent retry's ensureRunning behind the restart.
+        // Queue recovery off-actor so the run settles immediately. `requestControlPlaneRecovery`
+        // NEVER kills live work: it dedups concurrent requests, waits for the container to go idle
+        // (this run's own busy ref releases when the run settles moments from now), re-probes with
+        // retries, and only restarts a container that is idle AND still dead — a false alarm under
+        // load costs nothing and touches no other session.
         if controlPlaneDead, let name = activeContainerName, let containerManager {
-            Task.detached { await containerManager.recoverControlPlane(name: name) }
+            Task.detached { await containerManager.requestControlPlaneRecovery(name: name) }
         }
     }
 
@@ -2460,15 +2470,24 @@ public actor ClaudeCodeBackend: AgentBackend {
             let stallID = UUID().uuidString
             let stallLabel = Self.hostCommandLabel(command)
             let cpuSampler: (@Sendable () -> UInt64)?
+            let ioSampler: (@Sendable () -> UInt64)?
             if handle.supportsHostCPUSampling {
                 let pid = handle.processID
                 cpuSampler = { hostProcessTreeCPUNanos(of: pid) }
+                ioSampler = { hostProcessTreeIOBytes(of: pid) }
             } else {
                 cpuSampler = nil
+                ioSampler = nil
             }
+            // When the pipeline's terminal stage is a non-follow `tail`/`head`, it buffers its whole
+            // input until EOF, so the captured stdout is silent by construction — "no output" is then
+            // a meaningless liveness signal, and the stall verdict must rest on CPU/I/O alone.
+            let outputIdleCounts = !Self.terminalStageBuffersOutput(command)
             let stallMonitor = ProcessStallMonitor(
                 handle: handle,
                 cpuSampler: cpuSampler,
+                ioSampler: ioSampler,
+                outputIdleCounts: outputIdleCounts,
                 onStall: { [weak self] idleSeconds in
                     await self?.reportHostStall(
                         stallID: stallID, label: stallLabel, handle: handle, idleSeconds: idleSeconds)
@@ -2517,6 +2536,30 @@ public actor ClaudeCodeBackend: AgentBackend {
         // Take the first line, then cap length so a giant one-liner doesn't blow out the note.
         let firstLine = trimmed.split(whereSeparator: \.isNewline).first.map(String.init) ?? trimmed
         return firstLine.count > 60 ? String(firstLine.prefix(60)) + "…" : firstLine
+    }
+
+    /// Whether the pipeline's *terminal* stage withholds its output until upstream EOF — a non-follow
+    /// `tail`, which can't know its "last N" lines until the stream ends and so buffers everything
+    /// until then. When it does, the captured stdout stays silent for the whole run no matter how
+    /// alive the command is, so ``ProcessStallMonitor`` must not count "no output" against it (agents
+    /// routinely wrap a long, quiet command in `| tail -6` for token thrift, which otherwise reads as
+    /// a hang). A following `tail -f`/`-F` streams and is *not* buffering; and `head`, which emits its
+    /// first N lines as they arrive, streams too — so only non-follow `tail` qualifies. Uses the same
+    /// parsed, ordered ``HostCommandSummary`` invocations the approval UI relies on, so it sees the
+    /// real last program of the pipeline.
+    static func terminalStageBuffersOutput(_ command: String) -> Bool {
+        guard let last = HostCommandSummary.summary(for: command)?.invocations.last,
+            last.program == "tail"
+        else { return false }
+        // `-f`/`-F`/`--follow`/`--retry` make tail stream; anything else buffers to EOF.
+        return !last.flags.contains { flag in
+            let name = flag.name.drop(while: { $0 == "-" })
+            if flag.name.hasPrefix("--") {
+                return name == "follow" || name == "retry"
+            }
+            // A short flag (possibly bundled, e.g. `-fn`) that includes `f`/`F` is a follow.
+            return name.contains("f") || name.contains("F")
+        }
     }
 
     /// The stall monitor observed this host command go silent + idle-CPU: raise the in-transcript

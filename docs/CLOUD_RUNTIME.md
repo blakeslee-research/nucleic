@@ -327,7 +327,10 @@ write marketing as "where vendor terms permit." OpenAI and xAI pose no comparabl
 **Credential lifecycle:** tokens expire and Codex device-auth is interactive. `nucleicd`
 detects auth failure, parks the session, sends a content-free "cloud host needs re-auth" push;
 sealed re-injection from the phone is the recovery path. Design this in Phase 3, not as a
-support ticket at 3am.
+support ticket at 3am. *(2026-07-18: designed and built as **remote agent sign-in** —
+[REMOTE_AGENT_LOGIN.md](REMOTE_AGENT_LOGIN.md): the phone drives a host-brokered OAuth flow
+against a Mac or runner and the credential mesh propagates the result; the in-chat
+auth-failure banner is the recovery affordance on both Mac and phone.)*
 
 ### 7.4 Purchase mechanics
 

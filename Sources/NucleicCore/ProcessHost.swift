@@ -525,3 +525,47 @@ private func hostProcessCPUNanos(_ pid: pid_t) -> UInt64 {
 #else
 private func hostProcessCPUNanos(_ pid: pid_t) -> UInt64 { 0 }
 #endif
+
+// MARK: - Process-tree disk-I/O sampling (host)
+
+/// Cumulative disk-I/O bytes (read + written) for `root` plus every transitive descendant, from a
+/// single process-table snapshot. `0` when the tree can't be read or `root` is invalid.
+/// ``ProcessStallMonitor`` diffs consecutive samples to tell a wedged command apart from one that is
+/// quietly *moving data* at near-zero CPU — a `cctl images push` streaming blobs to a registry, a
+/// slow `cp` — the exact case CPU sampling alone can't exonerate. Reuses ``hostDescendantPIDs(of:)``
+/// so it covers the whole fork tree, matching the CPU sampler.
+func hostProcessTreeIOBytes(of root: pid_t) -> UInt64 {
+    guard root > 0 else { return 0 }
+    var total = hostProcessIOBytes(root)
+    for pid in hostDescendantPIDs(of: root) where pid > 0 { total &+= hostProcessIOBytes(pid) }
+    return total
+}
+
+#if canImport(Darwin)
+/// One process's cumulative disk bytes (read + written) via `proc_pid_rusage` — the same call the CPU
+/// sampler already makes. `0` on any error (dead pid, permission).
+private func hostProcessIOBytes(_ pid: pid_t) -> UInt64 {
+    var info = rusage_info_v4()
+    let rc = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { reb in
+            proc_pid_rusage(pid, RUSAGE_INFO_V4, reb)
+        }
+    }
+    guard rc == 0 else { return 0 }
+    return info.ri_diskio_bytesread &+ info.ri_diskio_byteswritten
+}
+#elseif os(Linux)
+/// One process's cumulative I/O bytes from `/proc/<pid>/io` (`rchar` + `wchar` — the bytes the
+/// process caused to be read/written, the closest analogue to Darwin's disk counter). `0` on any
+/// error (the file is readable only by the process owner).
+private func hostProcessIOBytes(_ pid: pid_t) -> UInt64 {
+    guard let io = try? String(contentsOfFile: "/proc/\(pid)/io", encoding: .utf8) else { return 0 }
+    var total: UInt64 = 0
+    for line in io.split(separator: "\n") where line.hasPrefix("rchar:") || line.hasPrefix("wchar:") {
+        total &+= line.split(separator: " ").last.flatMap { UInt64($0) } ?? 0
+    }
+    return total
+}
+#else
+private func hostProcessIOBytes(_ pid: pid_t) -> UInt64 { 0 }
+#endif

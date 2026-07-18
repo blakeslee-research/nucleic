@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 
 #if canImport(Security)
 import Security
@@ -57,12 +58,10 @@ public enum ClaudeLoginKeychain {
     /// Whether `candidate` should replace Nucleic's current credential. A valid container login is
     /// adopted when Nucleic has none (for example, after the user logs in inside a fresh sandbox).
     /// Otherwise the candidate must be strictly newer by `expiresAt`; an unparseable existing value
-    /// is never overwritten.
+    /// is never overwritten. The comparator itself lives in NucleicProtocol
+    /// (`ClaudeCredentialFormat`) so the phone vault reconciles with the exact same rule.
     public static func shouldWriteBack(candidate: String, current: String?) -> Bool {
-        guard isValidLogin(candidate), let candExp = expiresAt(candidate) else { return false }
-        guard let current else { return true }
-        guard current != candidate, let curExp = expiresAt(current) else { return false }
-        return candExp > curExp
+        ClaudeCredentialFormat.shouldReplace(candidate: candidate, current: current)
     }
 
     // MARK: - Reconciliation (export)
@@ -76,23 +75,21 @@ public enum ClaudeLoginKeychain {
         return keyExp >= fileExp
     }
 
-    // MARK: - Pure parsing
+    // MARK: - Pure parsing (shared with the phone via NucleicProtocol's ClaudeCredentialFormat)
 
     /// The `claudeAiOauth.expiresAt` (milliseconds since epoch) from a credentials JSON string, or
     /// nil if absent/unparseable. Tolerates the value arriving as a JSON number or a numeric string.
     public static func expiresAt(_ json: String) -> Double? {
-        guard let oauth = oauthObject(json) else { return nil }
-        if let n = oauth["expiresAt"] as? Double { return n }
-        if let n = oauth["expiresAt"] as? Int { return Double(n) }
-        if let s = oauth["expiresAt"] as? String, let n = Double(s) { return n }
-        return nil
+        ClaudeCredentialFormat.expiresAt(json)
     }
 
     /// The current OAuth access token, used to keep refresh-token ownership inside the broker.
     static func accessToken(_ json: String) -> String? {
-        guard let token = oauthObject(json)?["accessToken"] as? String, !token.isEmpty else {
-            return nil
-        }
+        guard let data = json.data(using: .utf8),
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let oauth = obj["claudeAiOauth"] as? [String: Any],
+            let token = oauth["accessToken"] as? String, !token.isEmpty
+        else { return nil }
         return token
     }
 
@@ -100,19 +97,7 @@ public enum ClaudeLoginKeychain {
     /// `accessToken` and `refreshToken`. Guards write-back from ever pushing a truncated or
     /// half-written credential file back into Nucleic's store.
     public static func isValidLogin(_ json: String) -> Bool {
-        guard let oauth = oauthObject(json),
-            let access = oauth["accessToken"] as? String, !access.isEmpty,
-            let refresh = oauth["refreshToken"] as? String, !refresh.isEmpty
-        else { return false }
-        return true
-    }
-
-    private static func oauthObject(_ json: String) -> [String: Any]? {
-        guard let data = json.data(using: .utf8),
-            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let oauth = obj["claudeAiOauth"] as? [String: Any]
-        else { return nil }
-        return oauth
+        ClaudeCredentialFormat.isValidLogin(json)
     }
 
     // MARK: - Session-home export
@@ -161,6 +146,13 @@ public enum ClaudeLoginKeychain {
         owned[kSecValueData as String] = data
         return KeychainOwnedAccess.set(owned, label: "Nucleic Claude login") == errSecSuccess
     }
+
+    /// Delete Nucleic's own login item (mesh-wide credential deletion — a tombstone landed).
+    /// Claude Code's external Keychain item is never touched.
+    static func removeLogin() {
+        guard !disabled else { return }
+        KeychainOwnedAccess.remove(ownedIdentity)
+    }
     #else
     // Linux (runner): the shared source of truth is Claude's OWN credentials file —
     // `~/.claude/.credentials.json`, exactly where the Linux `claude` CLI keeps its login. The
@@ -198,6 +190,12 @@ public enum ClaudeLoginKeychain {
         } catch {
             return false
         }
+    }
+
+    /// Delete the credentials file (mesh-wide credential deletion — a tombstone landed).
+    static func removeLogin() {
+        guard !disabled else { return }
+        try? FileManager.default.removeItem(at: linuxCredentialsFile)
     }
     #endif
 

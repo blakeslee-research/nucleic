@@ -101,6 +101,31 @@ enum SessionCache {
         if let data = try? JSONEncoder().encode(tail) { try? data.write(to: url, options: .atomic) }
     }
 
+    /// Drop one session's cached transcript. Used when a revert/undo clears the whole transcript:
+    /// `saveEvents` refuses an empty write (so it can't overwrite with nothing), but a reopen-from-
+    /// cache seeds via a grow-only merge, so a stale cache would resurrect the reverted events — this
+    /// removes the file outright so the reopened transcript starts empty and the live stream refills.
+    static func removeEvents(for id: SessionID) {
+        guard let url = transcriptURL(id) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Shrink one session's cached transcript to `throughSeq` — drop every event past it — so a
+    /// revert/undo on the owner doesn't leave a later reopen-from-cache reseeding the dropped tail
+    /// via the grow-only seed merge. Removes the file when nothing is left. No-op if uncached or
+    /// already at/below `throughSeq`.
+    static func truncateEvents(for id: SessionID, throughSeq: UInt64) {
+        guard let url = transcriptURL(id) else { return }
+        let cached = readEvents(id)
+        guard cached.contains(where: { $0.seq > throughSeq }) else { return }
+        let kept = cached.filter { $0.seq <= throughSeq }
+        if kept.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+        } else if let data = try? JSONEncoder().encode(kept) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
     private static func readEvents(_ id: SessionID) -> [AgentEvent] {
         guard let url = transcriptURL(id), let data = try? Data(contentsOf: url),
               let events = try? JSONDecoder().decode([AgentEvent].self, from: data)

@@ -343,7 +343,7 @@ public enum ContainerServiceSettings {
     @TaskLocal private static var defaultsBox = DefaultsBox(defaults: .standard)
 
     /// The store every accessor reads and `enableService()` writes. Production always resolves
-    /// to `.standard`; tests bind a fresh isolated suite via ``withDefaults(_:isolation:operation:)``
+    /// to `.standard`; tests bind a fresh isolated suite via ``withDefaults(_:operation:)``
     /// so they can flip these switches without ever mutating the process-global domain. Task-local
     /// because swift-testing runs suites in parallel: a global (even save/restored) override of
     /// `serviceEnabledKey` is visible to every concurrently running test, and a leaked `true`
@@ -357,11 +357,10 @@ public enum ContainerServiceSettings {
     /// invisible to concurrent tasks — the isolation seam tests bind a per-test suite through.
     public static func withDefaults<R>(
         _ store: UserDefaults,
-        isolation: isolated (any Actor)? = #isolation,
-        operation: () async throws -> R
+        operation: nonisolated(nonsending) () async throws -> R
     ) async rethrows -> R {
         try await $defaultsBox.withValue(
-            DefaultsBox(defaults: store), operation: operation, isolation: isolation)
+            DefaultsBox(defaults: store), operation: operation)
     }
 
     /// Master switch. Off → the per-project "run sessions in a sandbox container" option is
@@ -1051,43 +1050,21 @@ public enum MacVMSettings {
     }
 }
 
-/// How the runner pool's load balancer places a new session sandbox
-/// (docs/COVALENCE_RUNNER.md §7). Raw-string-backed so a future policy round-trips through an
-/// older client's Settings without throwing. Mirrors the `BalancerPolicy` union in
-/// `cloud/nucleic-runner/src/pool.ts`.
-public struct RunnerBalancerPolicy: RawRepresentable, Sendable, Equatable, Hashable {
-    public let rawValue: String
-    public init(rawValue: String) { self.rawValue = rawValue }
-
-    /// Place on the sandbox with the fewest live sessions (default) — evens load out.
-    public static let leastSessions = RunnerBalancerPolicy(rawValue: "least-sessions")
-    /// Rotate through live sandboxes in id order — predictable spread regardless of load.
-    public static let roundRobin = RunnerBalancerPolicy(rawValue: "round-robin")
-
-    public var displayName: String {
-        switch rawValue {
-        case "least-sessions": return "Least sessions"
-        case "round-robin": return "Round robin"
-        default: return rawValue.capitalized
-        }
-    }
-}
-
-/// Covalence runner settings (docs/COVALENCE_RUNNER.md §7): the **max containers** cap and the
-/// **load balancer** policy the user sets in Settings ▸ Covalence ▸ Runner. These configure the
-/// runner *pool* (the Mac pushes them to the control plane via `PATCH /v1/pool/settings`, which
-/// clamps them server-side too); they mirror the macOS VM cap pattern (`MacVMSettings`
-/// maxConcurrent + `MacVMManager.ensureRunning` enforcement) onto the cloud pool.
+/// Covalence runner settings (docs/COVALENCE_RUNNER.md §7): the **max runners** cap the user sets
+/// in Settings ▸ Covalence ▸ Covalence Cloud. It configures the runner *pool* (the Mac pushes it
+/// to the control plane via `PATCH /v1/pool/settings`, which clamps it server-side too); it
+/// mirrors the macOS VM cap pattern (`MacVMSettings` maxConcurrent + `MacVMManager.ensureRunning`
+/// enforcement) onto the cloud pool — the ceiling on how many independent runner peers the pool
+/// scales up to on demand.
 public enum RunnerSettings {
     private static var defaults: UserDefaults { ContainerServiceSettings.defaults }
 
-    /// Total containers the pool may run at once (host-of-record included). 1 ⇒ every session
-    /// runs in place in the host container — the shared-container model, no fan-out. Clamped to
-    /// ``maxContainersRange``; the pool re-clamps on `PATCH /settings` so a stale client can't
-    /// exceed it. Mirrors `nucleic.macvm.maxConcurrent`.
-    public static let maxContainersKey = "nucleic.runner.maxContainers"
-    /// The load-balancer policy (``RunnerBalancerPolicy``).
-    public static let balancerPolicyKey = "nucleic.runner.balancerPolicy"
+    /// The most concurrent runner peers the pool may run. Each runner is a full `nucleicd` host
+    /// with its own mesh identity; the fleet scales up on demand (a parked mesh dispatch boots
+    /// one more, up to this cap) and reaps to zero. Clamped to ``maxRunnersRange``; the pool
+    /// re-clamps on `PATCH /settings` so a stale client can't exceed it. Mirrors
+    /// `nucleic.macvm.maxConcurrent`.
+    public static let maxRunnersKey = "nucleic.runner.maxRunners"
     /// Whether the runner is enabled at all (the "Enable runner" switch). Off by default; a
     /// runner only provisions when the user turns it on, like every other service switch.
     public static let serviceEnabledKey = "nucleic.runner.serviceEnabled"
@@ -1095,27 +1072,19 @@ public enum RunnerSettings {
     /// `runner.nucleic.blakeslee.xyz`.
     public static let controlURLKey = "nucleic.runner.controlURL"
 
-    public static let defaultMaxContainers = 4
-    /// Same 1…16 bounds the Worker enforces (`MAX_CONTAINERS_RANGE` in pool.ts), so the stepper
+    public static let defaultMaxRunners = 4
+    /// Same 1…16 bounds the Worker enforces (`MAX_RUNNERS_RANGE` in pool.ts), so the stepper
     /// and the server agree.
-    public static let maxContainersRange = 1...16
+    public static let maxRunnersRange = 1...16
 
     /// Whether the runner service is enabled app-wide.
     public static var serviceEnabled: Bool { defaults.bool(forKey: serviceEnabledKey) }
 
-    /// The configured max-container cap, clamped to ``maxContainersRange``. Unset ⇒
-    /// ``defaultMaxContainers``.
-    public static var maxContainers: Int {
-        let stored = defaults.object(forKey: maxContainersKey) as? Int ?? defaultMaxContainers
-        return min(maxContainersRange.upperBound, max(maxContainersRange.lowerBound, stored))
-    }
-
-    /// The configured balancer policy, or ``RunnerBalancerPolicy/leastSessions`` when unset.
-    public static var balancerPolicy: RunnerBalancerPolicy {
-        switch defaults.string(forKey: balancerPolicyKey) {
-        case RunnerBalancerPolicy.roundRobin.rawValue: return .roundRobin
-        default: return .leastSessions
-        }
+    /// The configured max-runners cap, clamped to ``maxRunnersRange``. Unset ⇒
+    /// ``defaultMaxRunners``.
+    public static var maxRunners: Int {
+        let stored = defaults.object(forKey: maxRunnersKey) as? Int ?? defaultMaxRunners
+        return min(maxRunnersRange.upperBound, max(maxRunnersRange.lowerBound, stored))
     }
 
     /// Configured control-plane URL, or `nil`/empty when unset (⇒ production).

@@ -252,6 +252,23 @@ public actor SyncHost {
             guard let need = await bridge.credentialNeed() else { return }
             await handler?.deliverCredentialNeed(need)
         }
+        // Mesh-wide credential deletions (key deletion from any device): push the whole
+        // tombstone table on connect so a device that was offline during a deletion clears its
+        // copy and stops offering the kind. Empty on hosts that recorded none.
+        Task { [weak handler, bridge] in
+            let tombstones = await bridge.credentialTombstones()
+            guard !tombstones.isEmpty else { return }
+            await handler?.deliverCredentialRevocation(tombstones)
+        }
+        // Provider auth state (remote agent sign-in): pushed on every connect so the device's
+        // Agent Accounts UI starts truthful; later changes fan out through
+        // `broadcastAgentAuthStatus`. Empty on hosts that don't probe providers. Best-effort,
+        // off the hello path — the install probes shell out.
+        Task { [weak handler, bridge] in
+            let statuses = await bridge.providerAuthStatuses()
+            guard !statuses.isEmpty else { return }
+            await handler?.deliverAgentAuthStatus(statuses)
+        }
         // (A device offering AFM execution enrolls itself in the mesh intelligence queue from
         // its own ConnectionHandler — see `registerIntelligenceWorkerIfOffered` — because only
         // the handler's actor ordering can guarantee enroll-before-withdraw on a fast
@@ -263,6 +280,17 @@ public actor SyncHost {
     /// device's key, so its Keychain converges. No-op when the device isn't currently connected.
     public func pushCredentialUpdate(to deviceID: String, _ envelope: SealedCredentialEnvelope) async {
         await handlersByDevice[deviceID]?.deliverCredentialUpdate(envelope)
+    }
+
+    /// Fan a mesh-wide credential deletion out to every connected device except `excluding`
+    /// (the sender — it deleted its own copy before sending, so echoing back is pure waste).
+    public func broadcastCredentialRevocation(
+        _ tombstones: [CredentialTombstone], excluding deviceID: String? = nil
+    ) async {
+        guard !tombstones.isEmpty else { return }
+        for (id, handler) in handlersByDevice where id != deviceID {
+            await handler.deliverCredentialRevocation(tombstones)
+        }
     }
 
     func unregister(_ handler: ConnectionHandler, deviceID: String) {
@@ -605,8 +633,8 @@ public actor SyncHost {
             if !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty {
                 scheduleLiveActivityPush()
             }
-        case .events, .dashboard, .toolSummaries, .macPairRequested, .macPairResolved, .casts,
-             .settings:
+        case .events, .dashboard, .toolSummaries, .transcriptReverted, .macPairRequested,
+             .macPairResolved, .casts, .settings:
             break
         }
     }
@@ -648,6 +676,14 @@ public actor SyncHost {
     /// still-connected members converge without waiting for their next reconnect.
     public func broadcastMeshRoster(_ push: MeshRosterPush) async {
         for handler in handlers { await handler.deliverMeshRoster(push) }
+    }
+
+    /// Fan the host's current per-provider auth state to every connected client (remote agent
+    /// sign-in) — called after a login lands or an API key changes so devices' Agent Accounts
+    /// UIs converge without a reconnect.
+    public func broadcastAgentAuthStatus(_ statuses: [WireProviderAuthStatus]) async {
+        guard !statuses.isEmpty else { return }
+        for handler in handlers { await handler.deliverAgentAuthStatus(statuses) }
     }
 
     /// Record a revocation tombstone and drop the pin (mesh "join" group-wide revoke) — the pinned

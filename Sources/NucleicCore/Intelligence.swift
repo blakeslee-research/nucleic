@@ -981,6 +981,83 @@ public enum HeuristicSummary {
         return out
     }
 
+    /// Abbreviates an absolute filesystem *directory* path for display in a tool card, anchoring
+    /// it at the nearest meaningful directory so it reads with context yet sheds the noisy base
+    /// above it — the rule behind every "cd /Users/me/…" a host card would otherwise print in full:
+    ///  - a path inside a **worktree** (a sibling under the same base as `worktree`, the session's
+    ///    own worktree root) trims to "&lt;worktree name&gt;/&lt;rest&gt;", so
+    ///    "/Users/me/proj/.nucleic/worktrees/amber-koala/Sources" → "amber-koala/Sources": the
+    ///    per-session worktree name is the anchor and the ".nucleic/worktrees/" plumbing is dropped;
+    ///  - otherwise a path inside the **project** (`project`, the repo root) trims to
+    ///    "&lt;project dir&gt;/&lt;rest&gt;", so "/Users/me/projects/proj1/subdir" → "proj1/subdir";
+    ///  - otherwise a path under the user's home shortens to "~/&lt;rest&gt;";
+    ///  - anything else (a path outside all of these, or one that's already relative) is unchanged.
+    ///
+    /// `worktree`/`project` are the same roots the tool rows already carry (the session's
+    /// `worktreePath` and the project's `rootPath`); either may be nil, and a rule is skipped when
+    /// its anchor is missing. The worktree rule is checked first so a worktree path anchors at its
+    /// short name rather than the ".nucleic/worktrees/…" form the project rule would produce.
+    public static func abbreviatePath(_ path: String, worktree: String?, project: String?) -> String {
+        guard path.hasPrefix("/") else { return path }
+
+        // A worktree lives at "<base>/<name>"; anchoring at that parent base catches the session's
+        // own worktree *and* any sibling one, keeping "<name>/<rest>" while shedding the shared
+        // ".nucleic/worktrees/" prefix above it.
+        if let worktree, !worktree.isEmpty {
+            for root in canonicalVariants(worktree) {
+                if let rel = pathComponent(path, under: (root as NSString).deletingLastPathComponent) {
+                    return rel
+                }
+            }
+        }
+
+        // A path inside the repo keeps the project's own folder name as its anchor.
+        if let project, !project.isEmpty {
+            for root in canonicalVariants(project) {
+                if let rel = pathComponent(path, under: (root as NSString).deletingLastPathComponent) {
+                    return rel
+                }
+            }
+        }
+
+        // Anything else under the user's home shortens to "~". The home prefix is derived from an
+        // anchor (so it matches the *host* home the paths use, even when the app is itself sandboxed
+        // under a different home) rather than the process's own `NSHomeDirectory()`.
+        if let home = homePrefix(worktree ?? project), let rel = pathComponent(path, under: home) {
+            return "~/" + rel
+        }
+        return path
+    }
+
+    /// The portion of `path` strictly inside directory `base` ("/base/a/b" under "/base" → "a/b"),
+    /// or nil when `path` isn't within `base`. `base` must be an absolute directory; the root "/"
+    /// and an empty base are rejected so they can't swallow every path into a bare component.
+    private static func pathComponent(_ path: String, under base: String) -> String? {
+        guard base.hasPrefix("/"), base != "/", !base.isEmpty else { return nil }
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        let rel = String(path.dropFirst(prefix.count))
+        return rel.isEmpty ? nil : rel
+    }
+
+    /// A path paired with its symlink-resolved form, deduped — so a prefix match holds whether the
+    /// stored path is the symlinked or the real one (a worktree is reachable both ways).
+    private static func canonicalVariants(_ path: String) -> [String] {
+        let canonical = GitWorktreeManager.canonical(path)
+        return canonical == path ? [path] : [path, canonical]
+    }
+
+    /// The user's home as "/Users/&lt;name&gt;" (or "/home/&lt;name&gt;"), read from `anchor`'s first two
+    /// components rather than the process's `NSHomeDirectory()` — the displayed paths are *host*
+    /// paths, and this app may itself run sandboxed under a different home. Nil when `anchor` (or
+    /// nil) doesn't look like a per-user home path.
+    private static func homePrefix(_ anchor: String?) -> String? {
+        guard let anchor else { return nil }
+        let comps = anchor.split(separator: "/", omittingEmptySubsequences: true)
+        guard comps.count >= 2, comps[0] == "Users" || comps[0] == "home" else { return nil }
+        return "/\(comps[0])/\(comps[1])"
+    }
+
     /// The index of the last user message (start of the most recent turn).
     private static func lastTurnStart(_ events: [AgentEvent]) -> Int {
         var start = events.startIndex

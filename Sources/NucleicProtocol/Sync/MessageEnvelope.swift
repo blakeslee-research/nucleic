@@ -130,6 +130,14 @@ public enum ClientMsg: Sendable, Equatable {
     /// open boxes sealed to *its* key; everything in between carries ciphertext. Scope ≥ approve.
     /// Same gating as `credentialManifest`.
     case credentialProvision(SealedCredentialEnvelope)
+    /// Delete credential kinds mesh-wide (the tombstone counterpart of `credentialProvision`):
+    /// the host clears its own copy, records each tombstone, fans it out to its other clients
+    /// (`HostMsg.credentialRevoked`) and re-gossips it peer-ward — `deletedAt`-monotonic, so a
+    /// stale holder can never resurrect what the user removed. `.control` scope (deleting the
+    /// mesh-wide credential is the same trust tier as rotating it via `agentLoginBegin`). Send
+    /// only when the host advertised `WireCapabilities.canRevokeCredentials`; an older host
+    /// throws on the unknown tag.
+    case credentialRevoke([CredentialTombstone])
     /// Clone a git repository on the host and register it as a project (CLOUD_RUNTIME §4.3) —
     /// how a device seeds work onto a fresh runner, whose store starts empty. `.control` scope.
     /// Send only when the host advertised `WireCapabilities.canCreateProjects`; an older host
@@ -172,6 +180,21 @@ public enum ClientMsg: Sendable, Equatable {
     /// The client proved a round trip to this host candidate: stop punching, rebind the punch
     /// socket as the QUIC listener, answer `directGo`. Same gating as `directOffer`.
     case directSelect(DirectSelect)
+
+    // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md). All three gated on
+    // `WireCapabilities.canBrokerAgentLogin` + `.control` scope — starting a sign-in rotates a
+    // mesh-wide credential, the same trust tier as the other control verbs.
+    /// Ask this host to start one agent sign-in (Claude/Codex OAuth, brokered host-side). The
+    /// host answers `agentLoginChallenge` (open this URL, capture the redirect) and eventually
+    /// `agentLoginResult`, both correlated by the carried `requestID`.
+    case agentLoginBegin(WireAgentLoginBegin)
+    /// The captured redirect for an in-flight attempt — the authorization code (+ state) from
+    /// the device's loopback listener or the user's paste. The host verifies state and runs the
+    /// token exchange; the PKCE verifier never leaves it.
+    case agentLoginCallback(WireAgentLoginCallback)
+    /// The device abandoned the attempt (sheet dismissed / timeout) — the host discards the
+    /// PKCE state and answers with a failed `agentLoginResult`. Carries the `requestID`.
+    case agentLoginCancel(String)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -225,6 +248,13 @@ public enum HostMsg: Sendable, Equatable {
     /// case + `messageLoop` branch, or it silently drops them.
     case toolSummaries(ToolSummaryBatch)
 
+    /// A subscribed session's transcript was truncated in place — the owner reverted (undid) the
+    /// chat to just before a prior message. A viewer drops every event with `seq > throughSeq`, so
+    /// its transcript shrinks to match instead of waiting for a manual refetch. Safe as a new tag
+    /// (`.unknown` fallback), but a client that acts on it ALSO needs a
+    /// `SyncClient.Event.transcriptReverted` case + `messageLoop` branch, or it silently drops it.
+    case transcriptReverted(TranscriptReverted)
+
     /// This device's relay credential (mesh P2), pushed after every hello when the host has
     /// the Covalence method enabled. Devices persist it and use the relay as a
     /// dial fallback; devices paired before the relay adopt it from this push alone.
@@ -263,6 +293,12 @@ public enum HostMsg: Sendable, Equatable {
     /// the cloud analogue of `syncClaudeLoginBack`. Same forward-compat notes as
     /// `credentialNeeded`.
     case credentialUpdate(SealedCredentialEnvelope)
+    /// Credential kinds were deleted mesh-wide (key deletion from any device): pushed post-hello
+    /// (the host's whole tombstone table, so a late joiner converges) and fanned out when a
+    /// deletion lands. Receivers clear their local copies (`deletedAt`-monotonic — a strictly
+    /// newer login still wins) and record the tombstones so their own manifests stop offering
+    /// the kind. Safe as a new tag (`.unknown` fallback) with the usual `SyncClient.Event` caveat.
+    case credentialRevoked([CredentialTombstone])
 
     /// The outcome of this connection's `ClientMsg.createProject` (CLOUD_RUNTIME §4.3), keyed by
     /// the request's `requestID` — success (project id + name) or a human-readable failure. Sent
@@ -313,6 +349,20 @@ public enum HostMsg: Sendable, Equatable {
     /// in flight, …) — the client stays on relay and backs off. Same forward-compat notes.
     case directDecline(String)
 
+    // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md). Safe as new tags (`.unknown`
+    // fallback), but each ALSO needs a `SyncClient.Event` case + `messageLoop` branch, or the
+    // initiating device silently drops them.
+    /// The consent challenge for an attempt this connection began (`agentLoginBegin`): open the
+    /// authorize URL in a browser and capture the redirect as described. Sent only to the
+    /// initiator.
+    case agentLoginChallenge(WireAgentLoginChallenge)
+    /// The attempt's definitive outcome, keyed by `requestID` — sent only to the initiator;
+    /// everyone else converges via the `agentAuthStatus` push that follows a success.
+    case agentLoginResult(WireAgentLoginResult)
+    /// The host's per-provider install/auth state (and which providers it can broker a sign-in
+    /// for), pushed post-hello and on every change — the wire projection of Settings ▸ Agents.
+    case agentAuthStatus([WireProviderAuthStatus])
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -331,6 +381,8 @@ private enum EnvelopeKey: String, CodingKey {
     case fetch, transcriptChunk, transcriptComplete, transcriptUnavailable
     // Collapsed tool-call summaries (mesh session sync).
     case toolSummaries
+    // Transcript revert/undo fan-out (a truncate-to-tip across the mesh).
+    case reverted
     // Relay membership push (mesh P2).
     case membership
     // Mesh roster gossip (mesh "join").
@@ -343,6 +395,8 @@ private enum EnvelopeKey: String, CodingKey {
     case macPairRequest, deviceID, approved
     // Covalence runner: intelligence delegation + credential mesh (docs/COVALENCE_RUNNER.md).
     case intelligence, intelligenceResult, credentialNeed, credentials, manifest
+    // Mesh-wide credential deletion (key deletion from any device).
+    case tombstones
     // Remote project creation (CLOUD_RUNTIME §4.3).
     case projectCreated
     // Runner-pool credential on the mesh (COVALENCE_RUNNER §0.2 item 4).
@@ -357,6 +411,8 @@ private enum EnvelopeKey: String, CodingKey {
     case settings
     // Direct-path upgrade (Covalence direct, SYNC_PROTOCOL §3.3).
     case direct, reason
+    // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md).
+    case agentLogin, requestID, authStatus
 }
 
 extension ClientMsg: Codable {
@@ -471,6 +527,9 @@ extension ClientMsg: Codable {
         case "credentialProvision":
             self = .credentialProvision(
                 try c.decode(SealedCredentialEnvelope.self, forKey: .credentials))
+        case "credentialRevoke":
+            self = .credentialRevoke(
+                try c.decode([CredentialTombstone].self, forKey: .tombstones))
         case "createProject":
             self = .createProject(try c.decode(WireCreateProjectRequest.self, forKey: .request))
         case "castSubscribe":
@@ -483,6 +542,13 @@ extension ClientMsg: Codable {
             self = .directOffer(try c.decode(DirectPunchOffer.self, forKey: .direct))
         case "directSelect":
             self = .directSelect(try c.decode(DirectSelect.self, forKey: .direct))
+        case "agentLoginBegin":
+            self = .agentLoginBegin(try c.decode(WireAgentLoginBegin.self, forKey: .agentLogin))
+        case "agentLoginCallback":
+            self = .agentLoginCallback(
+                try c.decode(WireAgentLoginCallback.self, forKey: .agentLogin))
+        case "agentLoginCancel":
+            self = .agentLoginCancel(try c.decode(String.self, forKey: .requestID))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -622,6 +688,9 @@ extension ClientMsg: Codable {
         case .credentialProvision(let envelope):
             try c.encode("credentialProvision", forKey: .t)
             try c.encode(envelope, forKey: .credentials)
+        case .credentialRevoke(let tombstones):
+            try c.encode("credentialRevoke", forKey: .t)
+            try c.encode(tombstones, forKey: .tombstones)
         case .createProject(let request):
             try c.encode("createProject", forKey: .t)
             try c.encode(request, forKey: .request)
@@ -640,6 +709,15 @@ extension ClientMsg: Codable {
         case .directSelect(let select):
             try c.encode("directSelect", forKey: .t)
             try c.encode(select, forKey: .direct)
+        case .agentLoginBegin(let begin):
+            try c.encode("agentLoginBegin", forKey: .t)
+            try c.encode(begin, forKey: .agentLogin)
+        case .agentLoginCallback(let callback):
+            try c.encode("agentLoginCallback", forKey: .t)
+            try c.encode(callback, forKey: .agentLogin)
+        case .agentLoginCancel(let requestID):
+            try c.encode("agentLoginCancel", forKey: .t)
+            try c.encode(requestID, forKey: .requestID)
         }
     }
 }
@@ -675,6 +753,8 @@ extension HostMsg: Codable {
                 try c.decode(TranscriptUnavailable.self, forKey: .transcriptUnavailable))
         case "toolSummaries":
             self = .toolSummaries(try c.decode(ToolSummaryBatch.self, forKey: .toolSummaries))
+        case "transcriptReverted":
+            self = .transcriptReverted(try c.decode(TranscriptReverted.self, forKey: .reverted))
         case "relayMembership":
             self = .relayMembership(try c.decode(WireRelayMembership.self, forKey: .membership))
         case "pairingCode":
@@ -693,6 +773,9 @@ extension HostMsg: Codable {
         case "credentialUpdate":
             self = .credentialUpdate(
                 try c.decode(SealedCredentialEnvelope.self, forKey: .credentials))
+        case "credentialRevoked":
+            self = .credentialRevoked(
+                try c.decode([CredentialTombstone].self, forKey: .tombstones))
         case "projectCreated":
             self = .projectCreated(try c.decode(WireProjectCreated.self, forKey: .projectCreated))
         case "runnerPoolCredential":
@@ -711,6 +794,13 @@ extension HostMsg: Codable {
         case "directGo": self = .directGo
         case "directDecline":
             self = .directDecline(try c.decode(String.self, forKey: .reason))
+        case "agentLoginChallenge":
+            self = .agentLoginChallenge(
+                try c.decode(WireAgentLoginChallenge.self, forKey: .agentLogin))
+        case "agentLoginResult":
+            self = .agentLoginResult(try c.decode(WireAgentLoginResult.self, forKey: .agentLogin))
+        case "agentAuthStatus":
+            self = .agentAuthStatus(try c.decode([WireProviderAuthStatus].self, forKey: .authStatus))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -764,6 +854,9 @@ extension HostMsg: Codable {
         case .toolSummaries(let batch):
             try c.encode("toolSummaries", forKey: .t)
             try c.encode(batch, forKey: .toolSummaries)
+        case .transcriptReverted(let reverted):
+            try c.encode("transcriptReverted", forKey: .t)
+            try c.encode(reverted, forKey: .reverted)
         case .relayMembership(let m):
             try c.encode("relayMembership", forKey: .t); try c.encode(m, forKey: .membership)
         case .pairingCode(let qr):
@@ -783,6 +876,9 @@ extension HostMsg: Codable {
         case .credentialUpdate(let envelope):
             try c.encode("credentialUpdate", forKey: .t)
             try c.encode(envelope, forKey: .credentials)
+        case .credentialRevoked(let tombstones):
+            try c.encode("credentialRevoked", forKey: .t)
+            try c.encode(tombstones, forKey: .tombstones)
         case .projectCreated(let outcome):
             try c.encode("projectCreated", forKey: .t)
             try c.encode(outcome, forKey: .projectCreated)
@@ -809,6 +905,15 @@ extension HostMsg: Codable {
         case .directDecline(let reason):
             try c.encode("directDecline", forKey: .t)
             try c.encode(reason, forKey: .reason)
+        case .agentLoginChallenge(let challenge):
+            try c.encode("agentLoginChallenge", forKey: .t)
+            try c.encode(challenge, forKey: .agentLogin)
+        case .agentLoginResult(let result):
+            try c.encode("agentLoginResult", forKey: .t)
+            try c.encode(result, forKey: .agentLogin)
+        case .agentAuthStatus(let statuses):
+            try c.encode("agentAuthStatus", forKey: .t)
+            try c.encode(statuses, forKey: .authStatus)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

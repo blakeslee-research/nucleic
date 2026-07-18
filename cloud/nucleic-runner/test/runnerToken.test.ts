@@ -5,35 +5,35 @@ import { INSTANCE_TTL, mintClaims, signToken, verifyToken } from "../src/runnerT
 const SECRET = "test-secret";
 
 test("sign/verify round-trip", async () => {
-  const claims = mintClaims({ poolId: "p1", instanceId: "host", ttlSeconds: 60 });
+  const claims = mintClaims({ poolId: "p1", instanceId: "runner-1", ttlSeconds: 60 });
   const token = await signToken(SECRET, claims);
   const verdict = await verifyToken(SECRET, token);
   assert.equal(verdict.ok, true);
   if (verdict.ok) {
     assert.equal(verdict.claims.poolId, "p1");
-    assert.equal(verdict.claims.instanceId, "host");
+    assert.equal(verdict.claims.instanceId, "runner-1");
     assert.equal(verdict.claims.typ, "i");
   }
 });
 
 test("tampered payload is rejected", async () => {
-  const token = await signToken(SECRET, mintClaims({ poolId: "p1", instanceId: "sb-1", ttlSeconds: 60 }));
+  const token = await signToken(SECRET, mintClaims({ poolId: "p1", instanceId: "runner-2", ttlSeconds: 60 }));
   const [payload, sig] = token.split(".");
   const forged = JSON.parse(Buffer.from(payload, "base64url").toString());
-  forged.instanceId = "host"; // privilege swap
+  forged.instanceId = "runner-1"; // privilege swap
   const forgedToken = `${Buffer.from(JSON.stringify(forged)).toString("base64url")}.${sig}`;
   const verdict = await verifyToken(SECRET, forgedToken);
   assert.equal(verdict.ok, false);
 });
 
 test("wrong secret is rejected", async () => {
-  const token = await signToken(SECRET, mintClaims({ poolId: "p1", instanceId: "host", ttlSeconds: 60 }));
+  const token = await signToken(SECRET, mintClaims({ poolId: "p1", instanceId: "runner-1", ttlSeconds: 60 }));
   const verdict = await verifyToken("other-secret", token);
   assert.equal(verdict.ok, false);
 });
 
 test("expired token is rejected", async () => {
-  const claims = mintClaims({ poolId: "p1", instanceId: "host", ttlSeconds: 60, now: Date.now() - 120_000 });
+  const claims = mintClaims({ poolId: "p1", instanceId: "runner-1", ttlSeconds: 60, now: Date.now() - 120_000 });
   const token = await signToken(SECRET, claims);
   const verdict = await verifyToken(SECRET, token);
   assert.equal(verdict.ok, false);
@@ -49,7 +49,7 @@ test("malformed tokens are rejected", async () => {
 
 test("non-instance typ is rejected", async () => {
   // Hand-build claims with a foreign typ (e.g. a relay membership smuggled over).
-  const claims = { poolId: "p1", instanceId: "host", typ: "m", iat: 0, exp: Math.floor(Date.now() / 1000) + 60 };
+  const claims = { poolId: "p1", instanceId: "runner-1", typ: "m", iat: 0, exp: Math.floor(Date.now() / 1000) + 60 };
   const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
   const key = await crypto.subtle.importKey(
     "raw",

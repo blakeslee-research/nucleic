@@ -422,6 +422,138 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
     }
 }
 
+/// The user's whole Managed Git identity, packaged for the credential mesh (docs/COVALENCE_RUNNER.md
+/// §6): the auth *mode*, its secret(s), and every Settings ▸ Git flag — everything
+/// `GitHubCredentialConfig.current()` reads from `UserDefaults` + `GitHubCredentialStore`. A holding
+/// device `capture()`s it and seals it to a runner (kind `.gitCredentialBundle`); the runner
+/// `apply()`s it into its own store + defaults, so its `GitHubCredentialConfig.current()` resolves
+/// identically and every git op — host-side clone/push/PR, per-turn sandbox seeding, commit signing —
+/// behaves exactly as on the Mac. A single composite kind keeps the mode and its matching secret
+/// atomic (you never get the token without the mode that uses it, or an ssh key without its passphrase).
+///
+/// `capture`/`apply` are deliberately symmetric across the SAME stores — Keychain on a Mac, the
+/// 0600-file store + `UserDefaults` on a Linux runner — so nothing here is platform-specific: capture
+/// reads the device's slots, apply writes the runner's. `apply()` runs ONLY on a runner (invoked from
+/// `RunnerCredentialVault.land`, whose vault is nil on a cockpit Mac), so it never clobbers a device's
+/// own Settings ▸ Git.
+public struct GitCredentialBundle: Sendable, Codable, Equatable {
+    /// `GitHubAuthMode.rawValue` — the runner adopts this exact mode.
+    public var authMode: String
+    /// HTTPS PAT (any mode may carry one for `gh`'s API calls; `git` uses it only in `.token` mode).
+    public var token: String?
+    /// User-supplied `.ssh` private key (`.ssh` mode) and its passphrase when encrypted.
+    public var sshPrivateKey: String?
+    public var sshPassphrase: String?
+    /// The Nucleic-managed key's private/public halves (`.managed` mode). The user explicitly opted
+    /// to forward this to the runner so cloud git ops sign/authenticate as their managed identity.
+    public var managedPrivateKey: String?
+    public var managedPublicKey: String?
+    public var signCommits: Bool
+    public var ghForceSSH: Bool
+    public var gitForceSSH: Bool
+    public var availableInSandbox: Bool
+    public var sshConfig: String?
+    public var commitName: String?
+    public var commitEmail: String?
+
+    public init(
+        authMode: String, token: String? = nil, sshPrivateKey: String? = nil,
+        sshPassphrase: String? = nil, managedPrivateKey: String? = nil, managedPublicKey: String? = nil,
+        signCommits: Bool = false, ghForceSSH: Bool = false, gitForceSSH: Bool = false,
+        availableInSandbox: Bool = true, sshConfig: String? = nil,
+        commitName: String? = nil, commitEmail: String? = nil
+    ) {
+        self.authMode = authMode
+        self.token = token
+        self.sshPrivateKey = sshPrivateKey
+        self.sshPassphrase = sshPassphrase
+        self.managedPrivateKey = managedPrivateKey
+        self.managedPublicKey = managedPublicKey
+        self.signCommits = signCommits
+        self.ghForceSSH = ghForceSSH
+        self.gitForceSSH = gitForceSSH
+        self.availableInSandbox = availableInSandbox
+        self.sshConfig = sshConfig
+        self.commitName = commitName
+        self.commitEmail = commitEmail
+    }
+
+    /// Snapshot this device's live Managed Git config, or `nil` when there's nothing usable to
+    /// forward (mode `.none`, or the selected mode's secret slot is empty) — the runner then stays
+    /// on its own no-credential default rather than adopting a dead config. Sources every field from
+    /// the same stores `GitHubCredentialConfig.current()` reads, so what the runner adopts is exactly
+    /// what the Mac uses. The private key is pulled from whichever slot the active mode owns (the
+    /// user's `.ssh` key vs. the Nucleic-managed key); a token rides along regardless of mode for `gh`.
+    public static func capture() -> GitCredentialBundle? {
+        let mode = GitHubCredentialSettings.authMode
+        guard GitHubCredentialConfig.current().isActive else { return nil }
+        return GitCredentialBundle(
+            authMode: mode.rawValue,
+            token: Self.nonBlank(GitHubCredentialStore.loadToken()),
+            sshPrivateKey: mode == .ssh ? Self.nonBlank(GitHubCredentialStore.loadSSHPrivateKey()) : nil,
+            sshPassphrase: mode == .ssh ? Self.nonBlank(GitHubCredentialStore.loadSSHPassphrase()) : nil,
+            managedPrivateKey: mode == .managed
+                ? Self.nonBlank(GitHubCredentialStore.loadManagedPrivateKey()) : nil,
+            managedPublicKey: GitHubCredentialSettings.managedPublicKey,
+            signCommits: GitHubCredentialSettings.signCommitsWithSSHKey,
+            ghForceSSH: GitHubCredentialSettings.ghForceSSH,
+            gitForceSSH: GitHubCredentialSettings.gitForceSSH,
+            availableInSandbox: GitHubCredentialSettings.availableInSandbox,
+            sshConfig: GitHubCredentialSettings.sshConfig,
+            commitName: GitHubCredentialSettings.managedCommitName,
+            commitEmail: GitHubCredentialSettings.managedCommitEmail)
+    }
+
+    /// JSON payload for the sealed credential record — the plaintext a runner opens and `apply`s.
+    public func encoded() throws -> Data { try JSONEncoder().encode(self) }
+    public static func decode(_ data: Data) throws -> GitCredentialBundle {
+        try JSONDecoder().decode(GitCredentialBundle.self, from: data)
+    }
+
+    /// Adopt this identity into the runner's own `UserDefaults` + `GitHubCredentialStore`, so
+    /// `GitHubCredentialConfig.current()` returns it and every existing git provisioning path picks
+    /// it up unchanged. Idempotent and total: each secret slot is written when present and cleared
+    /// when absent, so re-applying after the user switches modes device-side leaves no stale key
+    /// behind (a `.token` re-apply wipes the old ssh slots, etc.).
+    public func apply() {
+        let defaults = UserDefaults.standard
+        defaults.set(authMode, forKey: GitHubCredentialSettings.authModeKey)
+        defaults.set(signCommits, forKey: GitHubCredentialSettings.signCommitsKey)
+        defaults.set(ghForceSSH, forKey: GitHubCredentialSettings.ghForceSSHKey)
+        defaults.set(gitForceSSH, forKey: GitHubCredentialSettings.gitForceSSHKey)
+        defaults.set(availableInSandbox, forKey: GitHubCredentialSettings.availableInSandboxKey)
+        Self.setOrClear(sshConfig, GitHubCredentialSettings.sshConfigKey, defaults)
+        Self.setOrClear(commitName, GitHubCredentialSettings.managedCommitNameKey, defaults)
+        Self.setOrClear(commitEmail, GitHubCredentialSettings.managedCommitEmailKey, defaults)
+        Self.setOrClear(managedPublicKey, GitHubCredentialSettings.managedPublicKeyKey, defaults)
+
+        Self.saveOrDelete(token, GitHubCredentialStore.saveToken, GitHubCredentialStore.deleteToken)
+        Self.saveOrDelete(
+            sshPrivateKey, GitHubCredentialStore.saveSSHPrivateKey, GitHubCredentialStore.deleteSSHPrivateKey)
+        Self.saveOrDelete(
+            sshPassphrase, GitHubCredentialStore.saveSSHPassphrase, GitHubCredentialStore.deleteSSHPassphrase)
+        Self.saveOrDelete(
+            managedPrivateKey, GitHubCredentialStore.saveManagedPrivateKey,
+            GitHubCredentialStore.deleteManagedPrivateKey)
+    }
+
+    private static func nonBlank(_ v: String?) -> String? {
+        guard let v, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return v
+    }
+
+    private static func setOrClear(_ value: String?, _ key: String, _ defaults: UserDefaults) {
+        if let value, !value.isEmpty { defaults.set(value, forKey: key) }
+        else { defaults.removeObject(forKey: key) }
+    }
+
+    private static func saveOrDelete(
+        _ value: String?, _ save: (String) -> Void, _ delete: () -> Void
+    ) {
+        if let value, !value.isEmpty { save(value) } else { delete() }
+    }
+}
+
 /// Writes the configured GitHub secret into a sandbox's bind-mounted home and returns the
 /// environment variables that point the container's git/ssh (and `gh`) at it. The only side
 /// effect is writing the secret file(s) under `hostHomeDir`; everything else is a function of

@@ -407,7 +407,11 @@ struct ContainerSandboxTests {
         let running = ContainerKillDiagnosis(containerRunning: true, oomKills: 3, sample: sample)
         #expect(running.containerRunning)
         #expect(running.oomKills == 3)
-        #expect(running.sample?.memoryUsedBytes == 6 * 1024 * 1024 * 1024)
+        // NOTE: the `?? 0` (rather than `running.sample?.memoryUsedBytes == …`) works
+        // around a SILGen crash in the swift-6.4 dev-snapshot compiler when #expect
+        // instruments an optional `UInt64?` comparison. See killDiagnosis reabstraction
+        // thunk crash. Remove once the toolchain regression is fixed.
+        #expect((running.sample?.memoryUsedBytes ?? 0) == 6 * 1024 * 1024 * 1024)
 
         // The "container went down" finding: not running, nothing to sample.
         let down = ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)

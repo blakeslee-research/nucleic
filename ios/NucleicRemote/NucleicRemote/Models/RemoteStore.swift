@@ -439,6 +439,33 @@ final class RemoteStore: ObservableObject {
     /// The host that forwarded the pending confirm, so the answer routes back to it.
     private var pendingMacPairHostID: String?
 
+    /// Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): the phone asks a host — a Mac or a
+    /// cloud runner — to run the Claude/Codex OAuth flow; the phone contributes the browser and
+    /// the redirect capture (its own loopback, or a pasted code), the host everything secret.
+    enum AgentLoginState: Equatable {
+        case idle
+        /// `agentLoginBegin` sent; waiting on the host's challenge.
+        case starting
+        /// Consent page presented; the loopback listener is armed and will auto-capture.
+        case browser(URL)
+        /// Consent page presented; the vendor's page renders a code the user pastes back.
+        case pasteCode(URL)
+        /// Captured code sent to the host; waiting on the exchange outcome.
+        case finishing
+        /// The attempt's definitive outcome (success, or the host's failure message).
+        case done(success: Bool, message: String?)
+    }
+    @Published private(set) var agentLogin: AgentLoginState = .idle
+    /// Which provider/host the in-flight attempt targets (drives sheet labels).
+    @Published private(set) var agentLoginProvider: AgentLoginProvider?
+    private(set) var agentLoginHostID: String?
+    /// The in-flight attempt's id — replies are matched on it, so a stale challenge/result
+    /// (user dismissed and restarted) can't settle the wrong attempt.
+    private var agentLoginRequestID: String?
+    /// The armed redirect listener (bound BEFORE `agentLoginBegin`, since the begin carries the
+    /// bound port). Stopped on every terminal transition.
+    private var agentLoginListener: OAuthRedirectListener?
+
     /// A transient host-reported error (the mobile echo of the Mac's last-error bubble):
     /// shown as a red bubble at the bottom of the screen, auto-dismissed after a few seconds.
     struct LastError: Equatable, Identifiable {
@@ -810,6 +837,8 @@ final class RemoteStore: ObservableObject {
     func onAppear() {
         setupLiveActivityBridge()
         if demoMode { seedDemo(); return }
+        // Seed the phone-vault mirror (what this phone can credential a runner with).
+        refreshPhoneVaultKinds()
         startNetworkingIfNeeded()
         if isPaired {
             // Show the saved chat history immediately, before any host connects.
@@ -1226,6 +1255,22 @@ final class RemoteStore: ObservableObject {
             self.openEvents = Self.mergedEvents(self.openEvents, batch.events)
             self.persistOpenTranscript()
         }
+        cb.openReverted = { [weak self] sessionID, throughSeq in
+            guard let self, hostID == self.openSessionHostID, sessionID == self.openSessionID else { return }
+            // A revert/undo on the owner truncated the transcript. Drain buffered deltas first (they
+            // belong to the transcript being truncated), then drop every event past the new tip —
+            // the one path that *shrinks* the on-screen transcript rather than growing it.
+            self.drainPendingOpenEvents()
+            self.openEvents = self.openEvents.filter { $0.seq <= throughSeq }
+            if self.openEvents.isEmpty {
+                // A full revert cleared the transcript — drop the cache too, else a later
+                // reopen-from-cache (offline) would resurrect the reverted events via the grow-only
+                // seed merge (`saveEvents` refuses an empty write, so it can't clear it for us).
+                SessionCache.removeEvents(for: sessionID)
+            } else {
+                self.persistOpenTranscript()
+            }
+        }
         cb.transcriptPrefetched = { [weak self] sessionID, events in
             guard let self else { return }
             self.prefetchInFlight = nil
@@ -1297,6 +1342,11 @@ final class RemoteStore: ObservableObject {
             // Mesh dispatch: resume the waiting `dispatchChatToMesh` by requestID.
             self?.chatStartedWaiters.removeValue(forKey: outcome.requestID)?.resume(returning: outcome)
         }
+        cb.credentialsChanged = { [weak self] in
+            // The phone vault changed under this connection (a rotation landed / a mesh-wide
+            // deletion cleared a kind) — refresh the held-kinds mirror Settings shows.
+            self?.refreshPhoneVaultKinds()
+        }
         cb.meshRosterChanged = { [weak self] in
             // Mesh "join": a Mac was learned or revoked via gossip. Reconnect to every paired Mac
             // (connecting the newcomer) and drop any that left — without switching the active host.
@@ -1339,6 +1389,16 @@ final class RemoteStore: ObservableObject {
             // Account-level truth from a host (`Welcome.settings` or a `HostMsg.settings` broadcast).
             // Every paired Mac reports the same value, so last-writer-wins is correct here.
             self?.adoptSyncedSettings(settings)
+        }
+        cb.agentLoginChallenge = { [weak self] challenge in
+            // Remote agent sign-in: the host built the consent URL for this phone's attempt —
+            // only the host we asked can answer (correlated by requestID inside).
+            guard let self, hostID == self.agentLoginHostID else { return }
+            self.agentLoginChallengeReceived(challenge)
+        }
+        cb.agentLoginResult = { [weak self] result in
+            guard let self, hostID == self.agentLoginHostID else { return }
+            self.agentLoginResultReceived(result)
         }
         return cb
     }
@@ -1931,6 +1991,219 @@ final class RemoteStore: ObservableObject {
         addProject = .idle
     }
 
+    // MARK: - Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md)
+
+    /// Hosts that can broker an agent sign-in right now, with their per-provider status — the
+    /// Agent Accounts list. Name-sorted for stability.
+    var agentAccountHosts: [(hostID: String, name: String, statuses: [WireProviderAuthStatus])] {
+        connections.values
+            .filter { $0.connectivity.isLive && !$0.agentAuthStatuses.isEmpty }
+            .map { ($0.hostID, $0.hostName, $0.agentAuthStatuses) }
+            .sorted { $0.1 < $1.1 }
+    }
+
+    /// Begin a provider sign-in brokered by `hostID`. Binds the redirect listener FIRST (the
+    /// begin message carries the bound port): Codex's OAuth client only permits the fixed
+    /// `localhost:1455`, Claude accepts any port — and no port at all falls back to Claude's
+    /// paste-a-code capture, which the host chooses when the begin carries none.
+    func beginAgentLogin(provider: AgentLoginProvider, onHost hostID: String) {
+        guard case .idle = agentLogin else { return }
+        guard let conn = connections[hostID], conn.connectivity.isLive,
+              conn.capabilities.canBrokerAgentLogin
+        else {
+            agentLogin = .done(success: false, message: "That host can't sign in right now.")
+            return
+        }
+        let desiredPort: UInt16? = provider == .codex ? 1455 : nil
+        let listener = OAuthRedirectListener.start(port: desiredPort)
+        let requestID = UUID().uuidString
+        agentLoginRequestID = requestID
+        agentLoginHostID = hostID
+        agentLoginProvider = provider
+        agentLoginListener = listener
+        agentLogin = .starting
+        conn.send(.agentLoginBegin(WireAgentLoginBegin(
+            requestID: requestID, provider: provider, boundLoopbackPort: listener?.port)))
+    }
+
+    /// Begin against the best host for `sessionID`'s backend — the in-chat "Sign in" CTA on an
+    /// auth failure. Prefers the session's own host (that's where the turn will retry).
+    func beginAgentLogin(forSession sessionID: SessionID) {
+        guard let session = sessions.first(where: { $0.sessionID == sessionID }),
+              let provider = AgentLoginProvider.forBackend(session.backend)
+        else { return }
+        let host = connection(owningSession: sessionID)
+            ?? connections.values.first { $0.connectivity.isLive && $0.capabilities.canBrokerAgentLogin }
+        guard let host else {
+            agentLogin = .done(success: false, message: "No connected host can sign in right now.")
+            return
+        }
+        beginAgentLogin(provider: provider, onHost: host.hostID)
+    }
+
+    /// The user pasted the vendor's `code#state` blob (Claude's console fallback) — forward it.
+    func submitPastedLoginCode(_ code: String) {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sendAgentLoginCallback(code: trimmed, state: nil)
+    }
+
+    /// The user dismissed the sign-in sheet (or it expired) — tell the host to discard the
+    /// attempt's PKCE state and reset for the next open. Safe in any state; after a terminal
+    /// result there's nothing host-side left to discard, so no cancel rides the wire.
+    func cancelAgentLogin() {
+        let resolved: Bool
+        if case .done = agentLogin { resolved = true } else { resolved = false }
+        if !resolved, let id = agentLoginRequestID, let hostID = agentLoginHostID {
+            connections[hostID]?.send(.agentLoginCancel(id))
+        }
+        agentLoginListener?.stop()
+        agentLoginListener = nil
+        agentLoginRequestID = nil
+        agentLoginHostID = nil
+        agentLoginProvider = nil
+        agentLogin = .idle
+    }
+
+    /// The host's consent challenge arrived (correlated by requestID): open the URL and capture
+    /// as instructed — the armed loopback for `.loopback`, a paste field for `.pasteCode`.
+    fileprivate func agentLoginChallengeReceived(_ challenge: WireAgentLoginChallenge) {
+        guard challenge.requestID == agentLoginRequestID,
+              let url = URL(string: challenge.authorizeURL)
+        else { return }
+        switch challenge.capture.mode {
+        case AgentLoginCapture.loopbackMode:
+            guard let listener = agentLoginListener, listener.port == challenge.capture.port else {
+                // The host echoed a port we no longer hold — unrecoverable for this attempt.
+                cancelAgentLogin()
+                agentLogin = .done(success: false, message: "The sign-in listener was lost — try again.")
+                return
+            }
+            agentLogin = .browser(url)
+            let timeout = max(30, challenge.expiresAt.timeIntervalSinceNow)
+            Task { [weak self] in
+                guard let callback = await listener.waitForCallback(timeout: timeout) else { return }
+                self?.agentLoginCaptured(callback)
+            }
+        case AgentLoginCapture.pasteCodeMode:
+            agentLoginListener?.stop()
+            agentLoginListener = nil
+            agentLogin = .pasteCode(url)
+        default:
+            // A capture shape this app predates — fail gracefully rather than hang the sheet.
+            cancelAgentLogin()
+            agentLogin = .done(
+                success: false, message: "This host needs a newer version of the app.")
+        }
+    }
+
+    private func agentLoginCaptured(_ callback: OAuthRedirectListener.Callback) {
+        // Only meaningful while the browser capture is armed; a late redirect after
+        // cancel/paste is dropped.
+        guard case .browser = agentLogin else { return }
+        sendAgentLoginCallback(code: callback.code, state: callback.state)
+    }
+
+    private func sendAgentLoginCallback(code: String, state: String?) {
+        guard let id = agentLoginRequestID, let hostID = agentLoginHostID,
+              let conn = connections[hostID]
+        else { return }
+        agentLogin = .finishing
+        conn.send(.agentLoginCallback(WireAgentLoginCallback(
+            requestID: id, code: code, state: state)))
+    }
+
+    /// The attempt's definitive outcome (correlated by requestID) — surface it; the refreshed
+    /// per-provider status rides the host's `agentAuthStatus` push separately.
+    fileprivate func agentLoginResultReceived(_ result: WireAgentLoginResult) {
+        guard result.requestID == agentLoginRequestID else { return }
+        agentLoginListener?.stop()
+        agentLoginListener = nil
+        agentLoginRequestID = nil
+        agentLogin = .done(success: result.succeeded, message: result.error)
+    }
+
+    /// Whether `hostID` can take an API key from this phone right now (REMOTE_AGENT_LOGIN §8):
+    /// it advertises sealed-credential ingestion AND we hold its sealing key from the
+    /// post-hello `credentialNeeded` push.
+    func canSubmitAPIKey(toHost hostID: String) -> Bool {
+        guard let conn = connections[hostID] else { return false }
+        return conn.connectivity.isLive && conn.capabilities.canReceiveSealedCredentials
+            && conn.credentialSealingKey != nil
+    }
+
+    // MARK: - Phone credential vault (phone as credential holder)
+
+    /// The credential kinds this phone's encrypted vault currently holds — the Agent Accounts
+    /// footer's "this iPhone can credential a fresh runner" note. Refreshed whenever a
+    /// connection lands an update or a deletion.
+    @Published private(set) var phoneVaultKinds: [CredentialKind] = []
+
+    /// Re-read the vault's held kinds (vault I/O runs on its own actor, off the main actor).
+    func refreshPhoneVaultKinds() {
+        Task { [weak self] in
+            let kinds = await PhoneCredentialVault.shared.heldKinds()
+            self?.phoneVaultKinds = kinds
+        }
+    }
+
+    /// Whether `hostID` can land a mesh-wide credential deletion right now.
+    func canRevokeCredentials(onHost hostID: String) -> Bool {
+        guard let conn = connections[hostID] else { return false }
+        return conn.connectivity.isLive && conn.capabilities.canRevokeCredentials
+    }
+
+    /// Delete a credential kind from every mesh member: clear this phone's own vault copy,
+    /// mint the tombstone (absorbing the copy's freshness so a stale holder can't resurrect
+    /// it), and send it at every live host that accepts the verb — each host clears its
+    /// stores, records the stone, and fans it out to its other clients and peers. The
+    /// provider rows flip via the hosts' refreshed `agentAuthStatus` push (the implicit ack).
+    func revokeCredential(kind: CredentialKind) {
+        guard !demoMode else { return }
+        Task { [weak self] in
+            let stone = await PhoneCredentialVault.shared.deleteCredential(
+                kind, deviceID: IdentityStore.deviceID())
+            guard let self else { return }
+            for conn in self.connections.values
+            where conn.connectivity.isLive && conn.capabilities.canRevokeCredentials {
+                conn.send(.credentialRevoke([stone]))
+            }
+            self.refreshPhoneVaultKinds()
+        }
+    }
+
+    /// Seal an API key directly to `hostID` and send it (REMOTE_AGENT_LOGIN §8 — the
+    /// ToS-defensive Console-key fallback). The key transits only as a sealed box inside the
+    /// E2EE channel and is NOT kept on the phone; the host lands it (Keychain stores on a Mac,
+    /// 0600 file + env on a runner) and the confirmation is implicit — the provider row flips
+    /// via the host's refreshed `agentAuthStatus` push. Returns false when the host can't take
+    /// it (caller shows the failure inline).
+    @discardableResult
+    func submitAPIKey(_ key: String, provider: AgentLoginProvider, toHost hostID: String) -> Bool {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind: CredentialKind
+        switch provider {
+        case .claude: kind = .anthropicAPIKey
+        case .codex: kind = .openAIAPIKey
+        default: return false
+        }
+        guard !trimmed.isEmpty,
+              let conn = connections[hostID], conn.connectivity.isLive,
+              conn.capabilities.canReceiveSealedCredentials,
+              let sealingKey = conn.credentialSealingKey
+        else { return false }
+        let record = SealedCredentialRecord(
+            kind: kind, updatedAt: Date(),
+            box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+        guard let box = try? SealedCredentialBox.seal(
+            Data(trimmed.utf8), to: sealingKey, additionalData: record.additionalData)
+        else { return false }
+        conn.send(.credentialProvision(SealedCredentialEnvelope(records: [
+            SealedCredentialRecord(kind: kind, updatedAt: Date(), box: box)
+        ])))
+        return true
+    }
+
     /// Record that the user looked at this session now (clears its unseen-completion wash).
     func markOpened(_ sessionID: SessionID) {
         lastOpenedAt[sessionID] = Date()
@@ -2255,15 +2528,21 @@ final class RemoteStore: ObservableObject {
         // Never originated from here (connection-internal, or handled by dedicated loops).
         // `requestPairingCode`/`cancelPairingCode` are sent straight to the chosen host by
         // `requestPairingCode()`/`cancelPairingCode()`, not through this owner-routing switch.
-        // The runner verbs (intelligence results, credential mesh — COVALENCE_RUNNER §5–6) will
-        // ride their own executor/vault loops when the phone side lands; nothing routes them here.
+        // The runner verbs ride their own loops: manifests/provisions go out per-connection
+        // from `HostConnection` (gossip on ready, answers to `credentialNeeded`), and
+        // `credentialRevoke` goes to every capable host from `revokeCredential(kind:)`.
         // `createProject` (CLOUD_RUNTIME §4.3) will go straight to a user-chosen host when the
         // phone grows that UI — a brand-new project has no owner to route by.
         case .hello, .ping, .listPeers, .addressUpdate, .meshRoster,
              .registerLiveActivity, .endLiveActivity, .registerPushToStartToken, .setForeground,
              .transferOffer, .transferChunk, .transferCommit, .transferCancel, .fetchTranscript,
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
-             .intelligenceResult, .credentialManifest, .credentialProvision, .createProject,
+             .intelligenceResult, .credentialManifest, .credentialProvision, .credentialRevoke,
+             .createProject,
+             // Remote agent sign-in goes straight to the user-chosen host from
+             // `beginAgentLogin`/`submitPastedLoginCode`/`cancelAgentLogin` — the attempt is
+             // pinned to one host's PKCE state, so owner-routing can never apply.
+             .agentLoginBegin, .agentLoginCallback, .agentLoginCancel,
              // Cast subscriptions are per-connection (each `HostConnection` subscribes on its
              // own ready, with the merged ledger's cursors) — nothing routes them here.
              .castSubscribe,
@@ -2465,9 +2744,12 @@ final class RemoteStore: ObservableObject {
              // the demo path short-circuits in `requestPairingCode()` with a stand-in code.
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
              // Covalence runner verbs (COVALENCE_RUNNER §5–6) — demo has no runner host.
-             .intelligenceResult, .credentialManifest, .credentialProvision,
+             .intelligenceResult, .credentialManifest, .credentialProvision, .credentialRevoke,
              // Remote project creation (CLOUD_RUNTIME §4.3) — demo has no host to clone on.
              .createProject,
+             // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md) — demo has no host to broker
+             // an OAuth flow; the Agent Accounts section never renders (no status push).
+             .agentLoginBegin, .agentLoginCallback, .agentLoginCancel,
              // Mesh casting (demo has no host to cast).
              .castSubscribe,
              // Live composer streaming — demo has no other devices to stream to, and

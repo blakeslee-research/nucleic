@@ -41,6 +41,10 @@ struct HostExecCard: View {
     var reasonAudit: HostExecReasonAudit? = nil
     /// The card's accent — `attention` in a pending approval.
     var tint: Color? = nil
+    /// The session's project and worktree roots, so the working-directory line abbreviates to a
+    /// short "&lt;worktree name&gt;/…" anchor instead of a full absolute path.
+    var projectRoot: String? = nil
+    var worktreeRoot: String? = nil
 
     /// Host execution always carries the attention accent: it's never the calm default path.
     private var accent: Color { tint ?? palette.attention }
@@ -61,7 +65,8 @@ struct HostExecCard: View {
             // purpose and the program/actions/flags, then the exact command beneath as the
             // ground truth the breakdown is derived from.
             if let parsed {
-                HostCommandBreakdown(summary: parsed, accent: accent, showPurpose: true)
+                HostCommandBreakdown(summary: parsed, accent: accent, showPurpose: true,
+                                     projectRoot: projectRoot, worktreeRoot: worktreeRoot)
                 Text("Exact command")
                     .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             }
@@ -237,6 +242,10 @@ struct HostExecToolCard: View {
     /// Invoked when the user taps **Skip** on this still-running host call — abandons the (apparently
     /// stuck) command so the agent gives up on it. `nil` hides the button; set only while running.
     var onSkip: (() -> Void)? = nil
+    /// The session's project and worktree roots, so the working-directory line ("cd" target) shown
+    /// on expand abbreviates to a short "&lt;worktree name&gt;/…" anchor instead of a full absolute path.
+    var projectRoot: String? = nil
+    var worktreeRoot: String? = nil
 
     /// In-chat host calls carry the calm transcript accent (the desktop glyph and "Host" tag do
     /// the distinguishing); the loud `attention` accent is reserved for the pending approval.
@@ -276,7 +285,8 @@ struct HostExecToolCard: View {
             if expanded {
                 if hasBreakdown, let parsed {
                     Divider().overlay(accent.opacity(0.14))
-                    HostCommandBreakdown(summary: parsed, accent: accent, showPurpose: false)
+                    HostCommandBreakdown(summary: parsed, accent: accent, showPurpose: false,
+                                         projectRoot: projectRoot, worktreeRoot: worktreeRoot)
                         .padding(.horizontal, 10).padding(.vertical, 8)
                 }
                 if let output, !output.isEmpty {
@@ -395,6 +405,11 @@ struct HostCommandBreakdown: View {
     /// Whether to render the prominent "Likely purpose" row and any `sudo`/destructive banner.
     /// The chat card heads its row with the purpose already, so it passes `false`.
     var showPurpose: Bool = true
+    /// The session's project root and worktree root, used to abbreviate the working-directory line
+    /// ("cd" target) so it reads as "&lt;worktree name&gt;/…" or "&lt;project&gt;/…" instead of a full
+    /// absolute path. Nil (the default) leaves the directory verbatim.
+    var projectRoot: String? = nil
+    var worktreeRoot: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -403,7 +418,8 @@ struct HostCommandBreakdown: View {
                 if summary.isElevated || summary.isDestructive { riskBanner }
             }
             if let dir = summary.workingDirectory {
-                detailRow(icon: "folder", lines: ["in \(dir)"])
+                detailRow(icon: "folder",
+                          lines: ["in \(HeuristicSummary.abbreviatePath(dir, worktree: worktreeRoot, project: projectRoot))"])
             }
             steps
         }
@@ -444,15 +460,16 @@ struct HostCommandBreakdown: View {
     private func stepRow(_ inv: HostCommandSummary.Invocation) -> some View {
         let risky = inv.destructive || inv.elevated
         let tail = stepTail(inv)
+        let headline = Text(inv.headline)
+            .font(.system(.caption, design: .monospaced).weight(.semibold))
+            .foregroundColor(AppTheme.primaryText)
+        let tailText = Text(tail.isEmpty ? "" : " " + tail)
+            .font(.system(.caption, design: .monospaced))
+            .foregroundColor(.secondary)
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: stepGlyph(inv))
                 .font(.caption2).foregroundStyle(risky ? palette.danger : accent).frame(width: 14)
-            (Text(inv.headline)
-                .font(.system(.caption, design: .monospaced).weight(.semibold))
-                .foregroundColor(AppTheme.primaryText)
-             + Text(tail.isEmpty ? "" : " " + tail)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundColor(.secondary))
+            Text("\(headline)\(tailText)")
                 .lineLimit(1).truncationMode(.middle)
                 .textSelection(.enabled)
             Spacer(minLength: 0)

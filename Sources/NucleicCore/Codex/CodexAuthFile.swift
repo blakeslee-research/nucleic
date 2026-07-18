@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 
 /// Keeps a containerized Codex login coherent with the host's `~/.codex/auth.json` — the single
 /// credential lineage every non-sandbox `codex` client already shares (LOGIN SYNC, the Codex
@@ -58,54 +59,29 @@ public enum CodexAuthFile {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: to)
     }
 
-    /// Whether `candidate` should replace `current`. The I/O-free core of the newest-wins rule, so
-    /// it's unit-tested without touching a real file: `candidate` must be a valid, timestamped login;
-    /// a nil `current` (destination missing) means seed it; an unparseable `current` is treated as
-    /// stale (a valid candidate wins); otherwise the strictly-later `last_refresh` wins. Identical
-    /// bytes are a no-op.
+    /// Whether `candidate` should replace `current`. The I/O-free core of the newest-wins rule
+    /// (unit-tested without touching a real file), delegating to NucleicProtocol's
+    /// `CodexCredentialFormat` so the phone vault reconciles with the exact same rule:
+    /// `candidate` must be a valid, timestamped login; a nil `current` (destination missing)
+    /// means seed it; an unparseable `current` is treated as stale (a valid candidate wins);
+    /// otherwise the strictly-later `last_refresh` wins. Identical bytes are a no-op.
     public static func shouldReplace(candidate: String, current: String?) -> Bool {
-        guard isValidLogin(candidate), let cand = lastRefresh(candidate) else { return false }
-        guard let current else { return true }
-        guard current != candidate else { return false }
-        guard let cur = lastRefresh(current) else { return true }
-        return cand > cur
+        CodexCredentialFormat.shouldReplace(candidate: candidate, current: current)
     }
 
-    // MARK: - Pure parsing
+    // MARK: - Pure parsing (shared with the phone via NucleicProtocol's CodexCredentialFormat)
 
     /// The `last_refresh` timestamp (seconds since epoch) from an `auth.json` string, or nil if
     /// absent/unparseable. Codex writes it as an ISO-8601 UTC string, with or without fractional
     /// seconds (e.g. `"2026-07-09T10:56:59.068487Z"`); both forms parse.
     public static func lastRefresh(_ json: String) -> Double? {
-        guard let obj = object(json), let stamp = obj["last_refresh"] as? String else { return nil }
-        return Self.date(from: stamp)?.timeIntervalSince1970
+        CodexCredentialFormat.lastRefresh(json)
     }
 
     /// Whether `json` is a usable Codex ChatGPT login: a `tokens` object carrying a non-empty
     /// `refresh_token`. Guards the sync from ever propagating a truncated/half-written file, or an
     /// API-key-only `auth.json` (no refresh lineage to reconcile).
     public static func isValidLogin(_ json: String) -> Bool {
-        guard let obj = object(json),
-            let tokens = obj["tokens"] as? [String: Any],
-            let refresh = tokens["refresh_token"] as? String, !refresh.isEmpty
-        else { return false }
-        return true
-    }
-
-    private static func object(_ json: String) -> [String: Any]? {
-        guard let data = json.data(using: .utf8),
-            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        return obj
-    }
-
-    /// Parse an ISO-8601 UTC instant, tolerating the optional fractional-seconds Codex emits.
-    private static func date(from stamp: String) -> Date? {
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFraction.date(from: stamp) { return d }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: stamp)
+        CodexCredentialFormat.isValidLogin(json)
     }
 }

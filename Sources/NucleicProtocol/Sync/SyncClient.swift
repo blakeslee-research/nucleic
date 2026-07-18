@@ -43,6 +43,9 @@ public actor SyncClient {
         /// The owner pushed the current collapsed Bash summaries for a subscribed session (mesh
         /// session sync) — a viewer drops each line onto its matching card.
         case toolSummaries(ToolSummaryBatch)
+        /// A subscribed session's transcript was truncated in place (undo/revert) — the viewer
+        /// drops every event past `throughSeq` so its transcript shrinks to match the owner's.
+        case transcriptReverted(TranscriptReverted)
         /// The host issued (or refreshed) this device's relay credential (mesh P2) — persist
         /// it so the relay is dialable as a fallback on the next reconnect.
         case relayMembership(WireRelayMembership)
@@ -65,6 +68,10 @@ public actor SyncClient {
         /// The host rotated a credential (it holds the refresh lease) and mirrors the new
         /// revision, sealed to this device's sealing key — merge into the local vault.
         case credentialUpdate(SealedCredentialEnvelope)
+        /// Credential kinds were deleted mesh-wide (key deletion from any device) — clear the
+        /// matching local copies and record the tombstones (`deletedAt`-monotonic) so this
+        /// device's own manifest stops offering them.
+        case credentialRevoked([CredentialTombstone])
         /// The outcome of this client's `createProject` (CLOUD_RUNTIME §4.3), keyed by its
         /// requestID — success (project id + name) or a human-readable failure.
         case projectCreated(WireProjectCreated)
@@ -83,6 +90,15 @@ public actor SyncClient {
         /// The account-level synced settings changed (`HostMsg.settings`) — replace the local
         /// mirror. The connect-time value arrives inside `ready(Welcome)`'s `Welcome.settings`.
         case settings(SyncedSettings)
+        /// The consent challenge for a remote agent sign-in this client began
+        /// (`ClientMsg.agentLoginBegin`, docs/REMOTE_AGENT_LOGIN.md): open the authorize URL in
+        /// a browser and capture the redirect as described.
+        case agentLoginChallenge(WireAgentLoginChallenge)
+        /// The definitive outcome of this client's sign-in attempt, keyed by requestID.
+        case agentLoginResult(WireAgentLoginResult)
+        /// The host's per-provider install/auth state (and which providers it can broker a
+        /// sign-in for) — pushed post-hello and on every change.
+        case agentAuthStatus([WireProviderAuthStatus])
         /// The host answered this client's `directOffer` (Covalence direct, SYNC §3.3) with its
         /// own candidates/NAT/token — start punching.
         case directAnswer(DirectPunchOffer)
@@ -327,6 +343,7 @@ public actor SyncClient {
             case .transcriptFetchComplete(let done): emit?.yield(.transcriptFetchComplete(done))
             case .transcriptUnavailable(let un): emit?.yield(.transcriptUnavailable(un))
             case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
+            case .transcriptReverted(let r): emit?.yield(.transcriptReverted(r))
             case .relayMembership(let m): emit?.yield(.relayMembership(m))
             case .pairingCode(let qr): emit?.yield(.pairingCode(qr))
             case .macPairRequested(let req): emit?.yield(.macPairRequested(req))
@@ -334,12 +351,16 @@ public actor SyncClient {
             case .intelligenceRequest(let req): emit?.yield(.intelligenceRequest(req))
             case .credentialNeeded(let need): emit?.yield(.credentialNeeded(need))
             case .credentialUpdate(let envelope): emit?.yield(.credentialUpdate(envelope))
+            case .credentialRevoked(let tombstones): emit?.yield(.credentialRevoked(tombstones))
             case .projectCreated(let outcome): emit?.yield(.projectCreated(outcome))
             case .runnerPoolCredential(let credential): emit?.yield(.runnerPoolCredential(credential))
             case .chatStarted(let outcome): emit?.yield(.chatStarted(outcome))
             case .casts(let batch): emit?.yield(.casts(batch))
             case .castCatchUp(let catchUp): emit?.yield(.castCatchUp(catchUp))
             case .settings(let s): emit?.yield(.settings(s))
+            case .agentLoginChallenge(let challenge): emit?.yield(.agentLoginChallenge(challenge))
+            case .agentLoginResult(let result): emit?.yield(.agentLoginResult(result))
+            case .agentAuthStatus(let statuses): emit?.yield(.agentAuthStatus(statuses))
             case .directAnswer(let offer): emit?.yield(.directAnswer(offer))
             case .directGo: emit?.yield(.directGo)
             case .directDecline(let reason): emit?.yield(.directDecline(reason))

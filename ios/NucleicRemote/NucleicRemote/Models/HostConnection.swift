@@ -30,6 +30,12 @@ final class HostConnection {
     private(set) var modelCatalog: WireModelCatalog = .empty
     private(set) var dashboard = DashboardSnapshot.empty
     private(set) var meshPeers: [PeerSummary] = []
+    /// This host's per-provider install/auth state (remote agent sign-in) — pushed post-hello
+    /// and on every change; feeds Settings ▸ Agent Accounts.
+    private(set) var agentAuthStatuses: [WireProviderAuthStatus] = []
+    /// This host's credential-sealing X25519 public key, from its post-hello `credentialNeeded`
+    /// push — what the phone seals an API key to (REMOTE_AGENT_LOGIN §8). Nil until pushed.
+    private(set) var credentialSealingKey: Data?
     /// The live transport, for the "Connected · …" chip.
     private(set) var activeTransport: SyncTransportHint = .lan
 
@@ -83,6 +89,10 @@ final class HostConnection {
         /// Backfilled history for the open session (the full-transcript fetch). Merged into the
         /// transcript by seq, not appended — these events precede the tail already on screen.
         var openBackfill: (EventBatch) -> Void = { _ in }
+        /// The open session was reverted/undone on the owner — drop every event past `throughSeq`
+        /// (the one callback that *shrinks* the on-screen transcript). Carries the sessionID so
+        /// RemoteStore can confirm it's still the open one before mutating.
+        var openReverted: (SessionID, UInt64) -> Void = { _, _ in }
         /// A background transcript prefetch finished — everything it fetched (empty when the
         /// host had nothing / the fetch died with the connection). RemoteStore merges it into
         /// the offline cache and starts the next queued prefetch either way.
@@ -131,6 +141,15 @@ final class HostConnection {
         /// connect and every `HostMsg.settings` broadcast after. RemoteStore adopts it as the
         /// account truth (every paired Mac reports the same value).
         var settingsChanged: (SyncedSettings) -> Void = { _ in }
+        /// The consent challenge for a remote agent sign-in this phone began on this host
+        /// (docs/REMOTE_AGENT_LOGIN.md) — open the URL and capture the redirect as described.
+        var agentLoginChallenge: (WireAgentLoginChallenge) -> Void = { _ in }
+        /// The definitive outcome of this phone's sign-in attempt, keyed by requestID.
+        var agentLoginResult: (WireAgentLoginResult) -> Void = { _ in }
+        /// The phone vault changed under this connection — kinds landed from a
+        /// `credentialUpdate` or cleared by a mesh-wide deletion. RemoteStore refreshes the
+        /// held-kinds mirror the Settings surface reads.
+        var credentialsChanged: () -> Void = {}
     }
     private let callbacks: Callbacks
 
@@ -612,6 +631,13 @@ final class HostConnection {
             if welcome.capabilities.canCast {
                 send(.castSubscribe(CastSubscribe(cursors: callbacks.castCursors())))
             }
+            // Credential mesh, phone as HOLDER: tell a host that ingests sealed credentials
+            // what this phone can provide — descriptors, deletion tombstones, and the sealing
+            // key rotations get mirrored back to (never secret bytes). Same post-welcome slot
+            // as the Mac's PeerClient gossip.
+            if welcome.capabilities.canReceiveSealedCredentials {
+                gossipCredentialManifest()
+            }
             // Warm-resubscribe from what we already have, so a reconnect on a long transcript replays
             // only the gap rather than snapping back to the host's 200-event tail.
             if let id = openSessionID {
@@ -740,6 +766,20 @@ final class HostConnection {
             // Collapsed Bash summary lines the owner pushes to peer *Macs* (mesh session sync).
             // The phone renders its own deterministic command summaries, so it ignores these.
             break
+        case .transcriptReverted(let reverted):
+            // The owner reverted/undid this chat — the transcript was truncated to `throughSeq`.
+            if reverted.sessionID == openSessionID {
+                // On screen: drop our cursor/dedup state for the dropped seqs (so a warm-resubscribe
+                // replays from the new tip, not the stale one) and have RemoteStore shrink the live
+                // transcript + rewrite its cache to match.
+                seenSeq = seenSeq.filter { $0 <= reverted.throughSeq }
+                openMaxSeq = reverted.throughSeq == 0 ? nil : reverted.throughSeq
+                callbacks.openReverted(reverted.sessionID, reverted.throughSeq)
+            } else {
+                // Not on screen: nothing live to shrink, but truncate the offline cache so a later
+                // open doesn't re-seed the dropped tail via the grow-only seed merge.
+                SessionCache.truncateEvents(for: reverted.sessionID, throughSeq: reverted.throughSeq)
+            }
         case .relayMembership(let membership):
             // The host issued/refreshed this device's relay credential (mesh P2). Persist it
             // in place (no reordering — this can arrive from a non-active Mac) so the relay
@@ -794,20 +834,62 @@ final class HostConnection {
         case .settings(let settings):
             // The account-level synced settings changed on the host — adopt the new truth.
             callbacks.settingsChanged(settings)
+        case .agentLoginChallenge(let challenge):
+            // Remote agent sign-in: the host built the consent URL for an attempt this phone
+            // began — up to RemoteStore's flow (browser + redirect capture).
+            callbacks.agentLoginChallenge(challenge)
+        case .agentLoginResult(let result):
+            callbacks.agentLoginResult(result)
+        case .agentAuthStatus(let statuses):
+            // Per-provider install/auth state (pushed post-hello and on change) — feeds the
+            // Agent Accounts list and the in-chat sign-in affordance.
+            agentAuthStatuses = statuses
+            callbacks.didUpdate()
         case .directAnswer(let offer):
             directBox?.deliver(.answer(offer))
         case .directGo:
             directBox?.deliver(.go)
         case .directDecline(let reason):
             directBox?.deliver(.decline(reason))
-        case .credentialNeeded, .credentialUpdate,
-             // The owner's runner-pool credential (item 4) — inert until the phone grows a
-             // pool-management surface; Macs are the managers today.
-             .runnerPoolCredential:
-            // Covalence runner credential verbs (docs/COVALENCE_RUNNER.md §6): a runner host
-            // asking for / mirroring sealed credentials. Inert here until the phone-side vault
-            // lands — and a host only sends these to clients that advertised the matching
-            // `WireClientCapabilities`, which this app doesn't yet.
+        case .credentialNeeded(let need):
+            // The host's sealing key rides this push (kinds may be empty — a cockpit Mac never
+            // asks, a runner lists what it's missing). The key is what the one-shot API-key
+            // flow seals to (REMOTE_AGENT_LOGIN §8) — cache it either way. Non-empty kinds
+            // are a real ask: answer from the phone vault, sealing ONLY requested kinds
+            // (empty kinds must solicit nothing — that contract is load-bearing for the
+            // cockpit Mac's key-advertisement push).
+            credentialSealingKey = need.sealingPublicKey.isEmpty ? nil : need.sealingPublicKey
+            callbacks.didUpdate()
+            if !need.kinds.isEmpty, capabilities.canReceiveSealedCredentials {
+                Task { [weak self] in
+                    guard let envelope = await PhoneCredentialVault.shared.sealedEnvelope(for: need)
+                    else { return }
+                    self?.send(.credentialProvision(envelope))
+                }
+            }
+        case .credentialUpdate(let envelope):
+            // A host rotated a credential and mirrored it here, sealed to this phone's vault
+            // key — land it newest-wins (the shared comparators), then re-gossip the manifest
+            // so the host's descriptor view tracks the fresh stamp.
+            Task { [weak self] in
+                let landed = await PhoneCredentialVault.shared.land(envelope)
+                guard !landed.isEmpty, let self else { return }
+                self.gossipCredentialManifest()
+                self.callbacks.credentialsChanged()
+            }
+        case .credentialRevoked(let tombstones):
+            // A credential kind was deleted mesh-wide — clear the phone vault's copy and
+            // record the stones so this phone's own manifest stops offering it. No re-send:
+            // the host that pushed this owns the fan-out; a replay no-ops in the vault.
+            Task { [weak self] in
+                let applied = await PhoneCredentialVault.shared.applyTombstones(tombstones)
+                guard !applied.isEmpty, let self else { return }
+                self.gossipCredentialManifest()
+                self.callbacks.credentialsChanged()
+            }
+        case .runnerPoolCredential:
+            // The owner's runner-pool credential (item 4) — inert until the phone grows a
+            // pool-management surface; Macs are the managers today.
             break
         case .wireError(let error):
             if error.code == .channelMismatch {
@@ -926,6 +1008,19 @@ final class HostConnection {
     func send(_ msg: ClientMsg) {
         guard let client else { return }
         Task { await client.send(msg) }
+    }
+
+    /// Push this phone's credential manifest at the host (phone as credential HOLDER):
+    /// descriptors + tombstones + the vault's sealing key, never secret bytes. Only ever sent
+    /// to a host that advertised `canReceiveSealedCredentials` (callers gate; an older host
+    /// throws on the unknown tag). Vault reads run on the vault actor — off the main actor.
+    func gossipCredentialManifest() {
+        guard capabilities.canReceiveSealedCredentials else { return }
+        Task { [weak self] in
+            let manifest = await PhoneCredentialVault.shared.manifest(
+                deviceID: IdentityStore.deviceID())
+            self?.send(.credentialManifest(manifest))
+        }
     }
 
     /// Pull the open session's *full* transcript via mesh full-transcript sync and merge it into the

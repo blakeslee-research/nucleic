@@ -338,8 +338,7 @@ private struct MeshHostRow: View {
                 if let presence {
                     Text("\(presence.projects.count) project(s)")
                     if presence.updatedAt > .distantPast {
-                        (Text("card updated ") + Text(presence.updatedAt, style: .relative)
-                            + Text(" ago"))
+                        Text("card updated \(presence.updatedAt, style: .relative) ago")
                     }
                 }
                 if let error = peer?.lastError {
@@ -461,7 +460,7 @@ private struct ParkedDispatchSection: View {
                         Text(model).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    (Text("parked ") + Text(record.createdAt, style: .relative) + Text(" ago"))
+                    Text("parked \(record.createdAt, style: .relative) ago")
                         .font(.caption).foregroundStyle(.secondary)
                     Button {
                         guard removing.insert(record.id).inserted else { return }
@@ -508,7 +507,7 @@ private struct ActiveTransfersSection: View {
                         .font(.caption)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Color.blue.opacity(0.12), in: Capsule())
-                    (Text(lock.updatedAt, style: .relative) + Text(" ago"))
+                    Text("\(lock.updatedAt, style: .relative) ago")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 .font(.callout)

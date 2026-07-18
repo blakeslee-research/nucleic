@@ -339,6 +339,15 @@ public enum TranscriptProjection {
         call.name == "Task" || call.name == "Agent"
     }
 
+    /// Whether `call` renders as subagent orchestration — a `Task`/`Agent` spawn *or* Nucleic's
+    /// own `nucleic_subagent` worker spawn. This is the run-boundary predicate `coalesceToolRuns`
+    /// uses so a subagent card never coalesces into a mixed group, and it mirrors the view's
+    /// fan-out gate (`TranscriptRow.isSubagentCall`) exactly — worker spawns included — so the two
+    /// never disagree on what counts as orchestration.
+    static func groupsAsSubagent(_ call: ToolCall) -> Bool {
+        isSubagentSpawn(call) || call.name == MCPApprovalServer.qualifiedOrchestraSubagentToolName
+    }
+
     /// Maps each tool-call id to its parent subagent's id, built from the call start/complete
     /// events. A tool *result* or *file change* names only a tool id, so it inherits its
     /// subagent scope from the call it belongs to via this map.
@@ -394,6 +403,14 @@ public enum TranscriptProjection {
     /// calls must not split them into two cards with a gap where it used to be. Such
     /// items are held aside and re-emitted right after the group, so they still render
     /// in place when shown (e.g. "advanced detail" on) while the calls stay one block.
+    ///
+    /// A subagent call only groups with *other* subagent calls: a run of them is a
+    /// multi-agent fan-out (the gold orchestration card), which the view gates on
+    /// `calls.allSatisfy(isSubagentCall)`. So a subagent-ness switch breaks the run — a
+    /// wave of `Task`s followed by the agent's own `Bash` calls yields a fan-out card
+    /// *and* a tool block, not one generic group titled by the first `Task` (which would
+    /// silently swallow the fan-out into a plain tool card). `groupsAsSubagent` mirrors the
+    /// view's gate exactly (worker spawns included), so no mixed group can ever reach it.
     public static func coalesceToolRuns(_ flat: [TranscriptItem]) -> [TranscriptItem] {
         var out: [TranscriptItem] = []
         var run: [ToolEntry] = []
@@ -415,6 +432,11 @@ public enum TranscriptProjection {
         }
         for item in flat {
             if case .tool(_, let call, let result, let finished, let children) = item {
+                // A subagent call and an ordinary tool call never share a run (see above):
+                // switching kind flushes the run in progress so each side forms its own card.
+                if let first = run.first, groupsAsSubagent(first.call) != groupsAsSubagent(call) {
+                    flush()
+                }
                 run.append((call, result, finished, children))
             } else if item.rendersNothing, !run.isEmpty {
                 held.append(item)  // inside a run: hold so it doesn't break the group

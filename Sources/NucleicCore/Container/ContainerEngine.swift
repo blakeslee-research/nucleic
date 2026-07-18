@@ -70,8 +70,15 @@ public struct ContainerResourceSample: Sendable, Equatable {
 /// reads low again), or a SIGKILL while the container is healthy and memory is low (something else
 /// killed the process — not memory).
 public struct ContainerKillDiagnosis: Sendable, Equatable {
-    /// False when the probe couldn't reach the container — it was stopped, restarted, or crashed.
+    /// False when the engine no longer tracks the container — the app's own runtime stopped,
+    /// restarted, or removed it (idle stop, recovery restart, teardown). Deliberate lifecycle, not
+    /// a VM crash: a crashed VM stays registered (see ``probeUnanswered``).
     public let containerRunning: Bool
+    /// True when the container is still registered but its status probe got no answer even after a
+    /// retry — the VM itself crashed (e.g. a guest kernel panic) or is too wedged to respond.
+    /// Distinguished from ``containerRunning`` `== false` so a transient probe failure is never
+    /// misreported as "the app stopped the container" (or vice versa).
+    public let probeUnanswered: Bool
     /// cgroup `oom_kill` counter (cumulative over the container's life). `> 0` is hard proof the
     /// kernel OOM-killed something here. `nil` when the counter is unavailable.
     public let oomKills: Int?
@@ -79,8 +86,12 @@ public struct ContainerKillDiagnosis: Sendable, Equatable {
     /// for a real OOM, because the kill already freed it — hence `oomKills` is the OOM authority.
     public let sample: ContainerResourceSample?
 
-    public init(containerRunning: Bool, oomKills: Int?, sample: ContainerResourceSample?) {
+    public init(
+        containerRunning: Bool, probeUnanswered: Bool = false, oomKills: Int?,
+        sample: ContainerResourceSample?
+    ) {
         self.containerRunning = containerRunning
+        self.probeUnanswered = probeUnanswered
         self.oomKills = oomKills
         self.sample = sample
     }
@@ -183,14 +194,17 @@ public actor ContainerEngine {
     /// vminit-image-push`, validate it in a real container, THEN bump this to match — so
     /// `NUCLEIC_VMINIT_REF` may be one revision ahead of this while a new image is being validated.
     ///
-    /// `-nucleic3` = guest patches #1–#8 plus #9 (per-exec cgroups, with its graceful flat-layout
-    /// fallback) and the control-plane hardening of patches #10/#12 (transient-accept tolerance; the
-    /// VsockProxy fd-leak / black-hole-listener fixes behind the all-sessions "produced no output
-    /// within 60s" stall). Deployed ahead of full runtime validation by explicit decision — if a
-    /// container misbehaves on it, revert this constant to `…-nucleic1` (the previous validated tag);
+    /// `-nucleic4` = everything in `-nucleic3` (guest patches #1–#10, #12) plus patch #14 — the
+    /// non-blocking, non-spinning guest I/O plane: `IOPair` gains real backpressure (non-blocking
+    /// write fd + pending backlog + EPOLLOUT flush), `OSFile.splice` returns instead of busy-spinning
+    /// when the destination is full, and `VsockProxy` non-blocks both connection fds before
+    /// registration. Together these stop one slow peer from freezing the shared ProcessSupervisor
+    /// poller thread — the root cause of the "control plane accepts but never answers / every
+    /// session stalls at once" wedge. Deployed ahead of full runtime validation by explicit
+    /// decision — if a container misbehaves on it, revert this constant to `…-nucleic3`;
     /// the reference-keyed initfs cache re-pulls on next launch either way.
     /// (`0.34.0` = the upstream vminit version this replaces; `-nucleicN` = our guest-patch revision.)
-    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic3"
+    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic4"
 
     /// In-guest path of the control bridge the init launches when a control socket is relayed in
     /// (loopback TCP → the relayed socket). Shipped by `containers/nucleic-sandbox/Dockerfile`; its
@@ -566,12 +580,20 @@ public actor ContainerEngine {
                 }
                 if let balloon { config.vmExtensions = [balloon] }  // [vendored patch] attach balloon
             }
-            try await container.create()
-            try await container.start()
         } catch {
             // The interface was allocated above but the VM never came up, so it'll never be released
             // via `stop` (nothing landed in `live`). Release it here so a retry can re-allocate the
             // same name instead of failing with "allocation with id … already exists".
+            try? network?.releaseInterface(spec.name)
+            throw ContainerError.startFailed(String(describing: error))
+        }
+        do {
+            try await container.create()
+            try await container.start()
+        } catch {
+            // A failed create/start can leave a created-but-unstarted VM holding resources; tear it
+            // down explicitly (best-effort) before releasing the interface, same as above.
+            try? await container.stop()
             try? network?.releaseInterface(spec.name)
             throw ContainerError.startFailed(String(describing: error))
         }
@@ -707,14 +729,17 @@ public actor ContainerEngine {
 
     /// Reclaim VM memory by stopping then recreating the container in place. The rootfs clone and
     /// its instrumentation persist on disk, so the recreate reuses them (no re-seed). No-op if the
-    /// engine never saw this container (no spec cached). Best-effort.
-    public func restart(name: String) async {
+    /// engine never saw this container (no spec cached). Returns `false` when the recreate failed
+    /// (the container is now down until the next `ensureRunning` retries), so callers don't read a
+    /// swallowed failure as a successful restart.
+    @discardableResult
+    public func restart(name: String) async -> Bool {
         guard let spec = lastSpec[name] else {
             await stop(name: name)
-            return
+            return false
         }
         await stop(name: name)
-        _ = try? await ensureRunning(spec)
+        return (try? await ensureRunning(spec)) != nil
     }
 
     /// Stop the container and delete its on-disk rootfs clone. Returns `true` once it's gone
@@ -871,12 +896,24 @@ public actor ContainerEngine {
 
     /// Post-mortem probe the moment an agent exits 137/SIGKILL, to tell apart the causes that all
     /// look like "status 137". One typed `statistics()` read: the cgroup `oom_kill` counter is the
-    /// persistent, authoritative count of kernel OOM kills (it survives the kill). If the container
-    /// is no longer in the registry — or `statistics()` fails — that *is* the finding (it went down,
-    /// taking every session with it), reported as `containerRunning: false`.
+    /// persistent, authoritative count of kernel OOM kills (it survives the kill). Three distinct
+    /// findings: not registered (`containerRunning: false` — the app's own runtime stopped/restarted
+    /// it), registered but silent even after a retried probe (`probeUnanswered` — the VM crashed or
+    /// is wedged), or an answered probe with the OOM evidence. The retry matters: the balloon loop
+    /// shows single `statistics()` reads DO fail transiently, and a one-off failure must not be
+    /// reported as "the container went down".
     public func diagnoseKill(name: String) async -> ContainerKillDiagnosis {
-        guard let entry = live[name], let stats = try? await entry.container.statistics() else {
+        guard let entry = live[name] else {
             return ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
+        }
+        var probed = try? await entry.container.statistics()
+        if probed == nil {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            probed = try? await entry.container.statistics()
+        }
+        guard let stats = probed else {
+            return ContainerKillDiagnosis(
+                containerRunning: true, probeUnanswered: true, oomKills: nil, sample: nil)
         }
         var sample: ContainerResourceSample?
         if let mem = stats.memory {

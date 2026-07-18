@@ -1,6 +1,20 @@
 import SwiftUI
 import NucleicProtocol
 
+private struct TranscriptWorktreeRootKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
+extension EnvironmentValues {
+    /// The session's worktree root (its `sessionStarted` cwd), injected by `SessionDetailView` so a
+    /// host card's working-directory line can abbreviate an absolute "cd" path to a short
+    /// "<worktree name>/…" anchor. Nil (the default) leaves the directory verbatim.
+    var transcriptWorktreeRoot: String? {
+        get { self[TranscriptWorktreeRootKey.self] }
+        set { self[TranscriptWorktreeRootKey.self] = newValue }
+    }
+}
+
 /// A `mcp__nucleic__host_exec` tool call in the transcript, rendered as a structured card — the
 /// mobile echo of the Mac's `HostExecToolCard`. It leads with the deterministic, command-derived
 /// purpose (the easy-to-read headline), shows the literal `$ command` beneath it, and reveals the
@@ -108,6 +122,11 @@ struct HostCommandBreakdown: View {
     /// The chat card heads its row with the purpose already, so it passes `false`.
     var showPurpose: Bool = true
 
+    /// The session's worktree root, so the working-directory line ("cd" target) abbreviates to a
+    /// short "<worktree name>/…" anchor instead of a full absolute path. Injected by
+    /// `SessionDetailView`; nil leaves the directory verbatim.
+    @Environment(\.transcriptWorktreeRoot) private var worktreeRoot
+
     private let accent = Palette.accent
 
     var body: some View {
@@ -117,7 +136,7 @@ struct HostCommandBreakdown: View {
                 if summary.isElevated || summary.isDestructive { riskBanner }
             }
             if let dir = summary.workingDirectory {
-                detailRow(icon: "folder", lines: ["in \(dir)"])
+                detailRow(icon: "folder", lines: ["in \(HostCommandSummary.abbreviatePath(dir, worktree: worktreeRoot, project: HostCommandSummary.repoRoot(forWorktree: worktreeRoot)))"])
             }
             steps
         }
@@ -156,15 +175,16 @@ struct HostCommandBreakdown: View {
     private func stepRow(_ inv: HostCommandSummary.Invocation) -> some View {
         let risky = inv.destructive || inv.elevated
         let tail = stepTail(inv)
+        let headline = Text(inv.headline)
+            .font(.caption.monospaced().weight(.semibold))
+            .foregroundColor(.primary)
+        let tailText = Text(tail.isEmpty ? "" : " " + tail)
+            .font(.caption.monospaced())
+            .foregroundColor(.secondary)
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: stepGlyph(inv))
                 .font(.caption2).foregroundStyle(risky ? Palette.danger : accent).frame(width: 14)
-            (Text(inv.headline)
-                .font(.caption.monospaced().weight(.semibold))
-                .foregroundColor(.primary)
-             + Text(tail.isEmpty ? "" : " " + tail)
-                .font(.caption.monospaced())
-                .foregroundColor(.secondary))
+            Text("\(headline)\(tailText)")
                 .lineLimit(1).truncationMode(.middle)
                 .textSelection(.enabled)
             Spacer(minLength: 0)

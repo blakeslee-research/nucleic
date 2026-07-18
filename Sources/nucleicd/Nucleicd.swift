@@ -20,7 +20,8 @@ import FoundationNetworking
 ///
 /// Configuration (env, all optional):
 ///   NUCLEIC_RUNNER_DATA_DIR        store root (default ~/Library/Application Support/NucleicRunner)
-///   NUCLEIC_RUNNER_NAME            mesh display name (default "<hostname> Runner")
+///   NUCLEIC_RUNNER_NAME            mesh display name (default "<hostname> Runner", or "Cloud
+///                                  Runner" on a headless host with no machine name)
 ///   NUCLEIC_RUNNER_PROJECTS        git URLs (comma/whitespace-separated) to clone + register at
 ///                                  boot (COVALENCE_RUNNER §0.2 item 1a) — the interim seeding
 ///                                  path until devices drive `createProject` over the wire.
@@ -83,7 +84,12 @@ struct Nucleicd {
         if let name = env["NUCLEIC_RUNNER_NAME"], !name.isEmpty {
             store.syncHostName = name
         } else if store.syncHostName == "Mac" {
-            store.syncHostName = (Host.current().localizedName ?? "Mac") + " Runner"
+            // This runner presents as `.cloud` (see below), so its default name must not claim to be
+            // a Mac. A headless cloud host has no machine name (`localizedName` is nil on Linux),
+            // which previously fell through to the misleading "Mac Runner" in the Covalence Mesh
+            // Viewer. Fall back to "Cloud" instead; a runner that *does* carry a real machine name
+            // (e.g. nucleicd on an actual Mac) still keeps it as "<name> Runner".
+            store.syncHostName = (Host.current().localizedName ?? "Cloud") + " Runner"
         }
         // Present on the mesh as a cloud host, not a Mac — so peers pin it as `.cloud`
         // (icon/label) and the transfer picker treats it correctly (COVALENCE_RUNNER §3).
@@ -301,7 +307,15 @@ struct Nucleicd {
         let conflictCoordinator = ConflictCoordinator()
         let store = AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-            containerManager: containerManager, macVMManager: macVMManager,
+            containerManager: containerManager,
+            // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): a headless runner brokers the
+            // OAuth flows with NO local browser or loopback — the initiating device presents the
+            // consent URL and captures the redirect, so no `openURL`/`promptForCode` is injected.
+            // This is what lets a phone credential a fresh runner before any Mac holds a login;
+            // the landed files then ride the existing per-turn seeding + mirror-back sweep.
+            claudeCredentialBroker: ClaudeCredentialBroker(containerManager: containerManager),
+            codexCredentialBroker: CodexCredentialBroker(),
+            macVMManager: macVMManager,
             conflictCoordinator: conflictCoordinator
         ) { session in
             switch session.backend {

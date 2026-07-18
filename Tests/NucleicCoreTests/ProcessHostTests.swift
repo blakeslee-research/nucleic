@@ -170,6 +170,25 @@ import Testing
         #expect(!ClaudeCodeBackend.isBackgroundWaitCutoff("terminating the process"))
         #expect(!ClaudeCodeBackend.isBackgroundWaitCutoff("npm warn deprecated foo@1.0.0"))
     }
+
+    /// A pipeline ending in a non-follow `tail` withholds output until EOF, so the stall monitor must
+    /// discount output-idle for it. A following `tail -f`, a non-terminal `tail`, `head`, and plain
+    /// commands do not qualify.
+    @Test func detectsTerminalBufferingTail() {
+        // Non-follow tail as the terminal stage — the exact shape that read as a hang.
+        #expect(ClaudeCodeBackend.terminalStageBuffersOutput("make vminit-image-push 2>&1 | tail -6"))
+        #expect(ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | tail -n 20"))
+        #expect(ClaudeCodeBackend.terminalStageBuffersOutput("cd foo && ./build.sh | tail -6"))
+        // Following tail streams — not buffering.
+        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | tail -f log.txt"))
+        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | tail -F log.txt"))
+        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | tail --follow=name x"))
+        // tail is not the terminal stage (something reads after it) — streams through.
+        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | tail -100 | grep err"))
+        // head streams its first N lines as they arrive; a plain command has no tail at all.
+        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | head -6"))
+        #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("swift build"))
+    }
 }
 
 /// A `ProcessHandle` whose `wait()` never resolves (unless told to exit on the first signal), used to

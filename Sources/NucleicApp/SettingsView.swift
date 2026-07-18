@@ -354,8 +354,13 @@ private struct GeneralSettingsTab: View {
             if updater.isConfigured {
                 Section("Updates") {
                     HStack(spacing: 8) {
-                        if case .found(let version) = updater.manual {
-                            Button("Update Now — version \(version)") { updater.installManualUpdate() }
+                        // Whenever an update is known to be available — whether this tab's manual
+                        // check found it or a background check surfaced it in the sidebar banner —
+                        // the button flips in place to "Update Now" rather than graying out. That
+                        // keeps the action in the spot users know, instead of forcing them over to
+                        // the sidebar banner they may not notice.
+                        if let version = updater.availableUpdateVersion {
+                            Button("Update Now — version \(version)") { updater.installUpdateFromSettings() }
                                 .controlSize(.small)
                         } else {
                             Button("Check for Updates…") { updater.checkForUpdates() }
@@ -1303,8 +1308,8 @@ private struct MacVMSettingsTab: View {
         IPSWChoice(
             id: "macos27-devbeta",
             label: "macOS 27 Developer Beta",
-            url: "https://updates.cdn-apple.com/2026SummerSeed/fullrestores/140-36017/"
-                + "0F8D2136-7924-4F3E-A9AA-99722A9EFB39/UniversalMac_27.0_26A5378j_Restore.ipsw"),
+            url: "https://updates.cdn-apple.com/2026SummerSeed/fullrestores/140-37973/"
+                + "1ACA049C-10F0-4F1D-8E38-E52B9168C4BC/UniversalMac_27.0_26A5378n_Restore.ipsw"),
         IPSWChoice(id: "macos27-publicbeta", label: "macOS 27 Public Beta", url: ""),
     ]
 
@@ -1868,6 +1873,16 @@ private struct ControlSettingsTab: View {
     @State private var checkingUpdates = false
     /// Result of the last "Check for updates" run, presented in a confirmation alert. `nil` hides it.
     @State private var updateResults: [AgentCLIUpdateResult]?
+    /// The mesh-wide credential deletion awaiting the user's confirm; nil hides the dialog.
+    /// Deletion tombstones the kind on every mesh member, so it always confirms first.
+    @State private var pendingMeshDelete: MeshCredentialDelete?
+
+    /// One mesh-wide deletion candidate (kind + what to call it in the confirm dialog).
+    private struct MeshCredentialDelete: Identifiable {
+        let kind: CredentialKind
+        let label: String
+        var id: String { kind.rawValue }
+    }
 
     /// Upper bound for the memory stepper: this Mac's total physical RAM. `--memory` is a ceiling
     /// the VM grows into, so allocating more than the host has would be meaningless.
@@ -1947,6 +1962,17 @@ private struct ControlSettingsTab: View {
                                 .foregroundStyle(.green).font(.caption)
                         }
                     }
+                    if keySaved {
+                        Button("Delete key on all devices…", role: .destructive) {
+                            pendingMeshDelete = MeshCredentialDelete(
+                                kind: .anthropicAPIKey, label: "Anthropic API key")
+                        }
+                    }
+                } else {
+                    Button("Sign out of Claude on all devices…", role: .destructive) {
+                        pendingMeshDelete = MeshCredentialDelete(
+                            kind: .claudeOAuth, label: "Claude sign-in")
+                    }
                 }
 
                 Picker("Authenticate Codex with", selection: $codexAuthMode) {
@@ -1974,6 +2000,12 @@ private struct ControlSettingsTab: View {
                                 .foregroundStyle(.green).font(.caption)
                         }
                     }
+                    if codexKeySaved {
+                        Button("Delete key on all devices…", role: .destructive) {
+                            pendingMeshDelete = MeshCredentialDelete(
+                                kind: .openAIAPIKey, label: "OpenAI API key")
+                        }
+                    }
                 } else {
                     HStack(spacing: 10) {
                         Button(store.codexLoginInProgress ? "Signing in\u{2026}" : "Sign in to Codex") {
@@ -1984,7 +2016,32 @@ private struct ControlSettingsTab: View {
                     }
                     Text("Nucleic signs you in through your browser and writes `~/.codex/auth.json` \u{2014} no separate `codex login` terminal step. The login is kept in sync after each turn and shared to your other devices over Covalence.")
                         .font(.caption).foregroundStyle(.secondary)
+                    Button("Sign out of Codex on all devices…", role: .destructive) {
+                        pendingMeshDelete = MeshCredentialDelete(
+                            kind: .codexAuth, label: "Codex sign-in")
+                    }
                 }
+            }
+            .confirmationDialog(
+                "Delete the \(pendingMeshDelete?.label ?? "credential") from every device in your mesh?",
+                isPresented: Binding(
+                    get: { pendingMeshDelete != nil },
+                    set: { if !$0 { pendingMeshDelete = nil } })
+            ) {
+                Button("Delete Everywhere", role: .destructive) {
+                    guard let target = pendingMeshDelete else { return }
+                    pendingMeshDelete = nil
+                    Task {
+                        await store.revokeCredentialMeshWide(target.kind)
+                        keySaved = ControlAPIKeyStore.hasKey
+                        codexKeySaved = CodexControlAPIKeyStore.hasKey
+                    }
+                }
+                Button("Cancel", role: .cancel) { pendingMeshDelete = nil }
+            } message: {
+                Text("This Mac, your other Macs, cloud runners, and phones all drop it. "
+                     + "A tombstone keeps any offline device from bringing it back; signing "
+                     + "in again (or saving a new key) re-enables the provider everywhere.")
             }
 
             Section("Nucleic Control container") {
@@ -2285,9 +2342,9 @@ private struct AgentsSettingsTab: View {
             Section("New chats") {
                 Picker("Default model", selection: $defaultModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
-                        (Text(ModelCatalog.displayName(sku))
-                            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
-                        ).tag(sku)
+                        let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
+                        Text("\(ModelCatalog.displayName(sku))\(badge)")
+                            .tag(sku)
                     }
                 }
                 Picker("Default \(ModelCatalog.effortNoun(for: defaultModel).lowercased())", selection: $defaultEffort) {
@@ -2299,16 +2356,16 @@ private struct AgentsSettingsTab: View {
             Section("Orchestra") {
                 Picker("Supervisor model", selection: $defaultSupervisorModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
-                        (Text(ModelCatalog.displayName(sku))
-                            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
-                        ).tag(sku)
+                        let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
+                        Text("\(ModelCatalog.displayName(sku))\(badge)")
+                            .tag(sku)
                     }
                 }
                 Picker("Worker model", selection: $defaultOrchestraWorkerModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
-                        (Text(ModelCatalog.displayName(sku))
-                            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
-                        ).tag(sku)
+                        let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
+                        Text("\(ModelCatalog.displayName(sku))\(badge)")
+                            .tag(sku)
                     }
                 }
                 Picker("Max concurrent workers", selection: $defaultOrchestraMaxWorkers) {

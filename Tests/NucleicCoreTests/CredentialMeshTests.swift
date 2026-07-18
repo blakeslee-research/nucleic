@@ -12,8 +12,10 @@ import Crypto
 
 /// The credential-mesh crypto seams (docs/COVALENCE_RUNNER.md §6, item 5): the runner landing a
 /// sealed record, and the runner→device mirror-back — both exercised without touching a real
-/// Keychain by driving the vault against a temp HOME and known keypairs.
-@Suite("Credential mesh")
+/// Keychain by driving the vault against a temp HOME and known keypairs. Serialized: the
+/// env-backed landing/removal tests mutate the process environment (`setenv`/`unsetenv`), so
+/// parallel execution races their assertions against each other.
+@Suite("Credential mesh", .serialized)
 struct CredentialMeshTests {
     private func tempHome() -> URL {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
@@ -80,11 +82,42 @@ struct CredentialMeshTests {
     /// Every kind the provider advertises has a runner landing row, and vice versa — the two
     /// tables stay in lockstep (a new kind needs both, or it half-works).
     @Test func providerAndVaultKindsAgree() {
-        let vaultKinds = Set(RunnerCredentialVault.landings.map(\.kind))
+        let vaultKinds = Set(RunnerCredentialVault.supportedKinds)
         let providerKinds = Set(CredentialProvider.allKinds)
         #expect(vaultKinds == providerKinds)
-        // The rotating logins mirror back; static keys don't.
+        // The rotating logins mirror back; static keys / the git bundle don't.
         #expect(Set(RunnerCredentialVault.mirrorableKinds) == [.claudeOAuth, .codexAuth])
+        // The git bundle is store-backed, so it has no file `Landing` row.
+        #expect(!RunnerCredentialVault.landings.map(\.kind).contains(.gitCredentialBundle))
+    }
+
+    /// The Git-identity bundle survives a full JSON round-trip (the sealed payload shape) with every
+    /// field — mode, secrets, and flags — intact.
+    @Test func gitBundleEncodesAndDecodes() throws {
+        let bundle = GitCredentialBundle(
+            authMode: "managed", token: "ghp_x", sshPrivateKey: nil, sshPassphrase: nil,
+            managedPrivateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nk\n-----END OPENSSH PRIVATE KEY-----",
+            managedPublicKey: "ssh-ed25519 AAAA nucleic-managed", signCommits: false,
+            ghForceSSH: true, gitForceSSH: true, availableInSandbox: false,
+            sshConfig: "Host github.com\n  Port 443", commitName: "Nucleic", commitEmail: "n@x.dev")
+        #expect(try GitCredentialBundle.decode(bundle.encoded()) == bundle)
+    }
+
+    /// A device with no usable Git credential (mode `.none` / empty slots) offers nothing to forward.
+    /// Runs in the test process's own defaults domain, so it reflects an unconfigured device.
+    @Test func gitBundleCaptureNilWhenInactive() {
+        // The test binary has no Managed Git configured, so capture is nil (nothing to forward).
+        #expect(GitCredentialBundle.capture() == nil)
+    }
+
+    /// A fresh runner (no active Git identity yet) lists the bundle in what it asks devices for, so
+    /// the clone-first dispatch can seed it before it ever tries a private clone.
+    @Test func freshRunnerAsksForGitBundle() {
+        let home = tempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
+        let vault = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
+        #expect(vault.missingKinds().contains(.gitCredentialBundle))
     }
 
     /// A newly added kind (Codex auth) lands to its CLI path and mirrors back like Claude.
@@ -127,6 +160,113 @@ struct CredentialMeshTests {
             additionalData: stub.additionalData)
         _ = try vault.land(SealedCredentialRecord(kind: .xaiAPIKey, updatedAt: Date(), box: box))
         #expect(ProcessInfo.processInfo.environment["XAI_API_KEY"] == "xai-key-123")
+    }
+
+    // MARK: Mesh-wide credential deletion (tombstones)
+
+    /// A tombstone store scoped to a throwaway defaults suite, so tests never touch the real
+    /// domain and never see each other's stones.
+    private func tempTombstoneStore() -> CredentialTombstoneStore {
+        CredentialTombstoneStore(suiteName: "nucleic-test-tombstones-\(UUID().uuidString)")
+    }
+
+    /// The store merges `deletedAt`-monotonic: a fresh stone lands (and persists), a replay
+    /// and a stale copy are no-ops — that no-op is what terminates the gossip wave.
+    @Test func tombstoneStoreMergesMonotonically() {
+        let store = tempTombstoneStore()
+        let early = CredentialTombstone(
+            kind: .claudeOAuth, deletedAt: Date(timeIntervalSince1970: 1_000),
+            originDeviceID: "dev-a")
+        #expect(store.record([early]) == [early])
+        #expect(store.record([early]).isEmpty)  // replay: no new information
+        let stale = CredentialTombstone(
+            kind: .claudeOAuth, deletedAt: Date(timeIntervalSince1970: 500),
+            originDeviceID: "dev-b")
+        #expect(store.record([stale]).isEmpty)  // older: no new information
+        let bumped = CredentialTombstone(
+            kind: .claudeOAuth, deletedAt: Date(timeIntervalSince1970: 2_000),
+            originDeviceID: "dev-b")
+        #expect(store.record([bumped]) == [bumped])  // a bump supersedes
+        #expect(store.all() == [bumped])
+        #expect(store.suppresses(kind: .claudeOAuth, updatedAt: Date(timeIntervalSince1970: 2_000)))
+        #expect(!store.suppresses(kind: .claudeOAuth, updatedAt: Date(timeIntervalSince1970: 2_001)))
+        #expect(!store.suppresses(kind: .codexAuth, updatedAt: Date(timeIntervalSince1970: 0)))
+    }
+
+    /// The runner's landing side of a deletion: the landed file is removed and the exported
+    /// env var unset, so spawned agents stop inheriting the deleted secret.
+    @Test func vaultRemoveDeletesFileAndEnv() throws {
+        let home = tempHome()
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            unsetenv("XAI_API_KEY")
+        }
+        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
+        let vault = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
+        let stub = SealedCredentialRecord(
+            kind: .xaiAPIKey, updatedAt: Date(),
+            box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+        let box = try SealedCredentialBox.seal(
+            Data("xai-key-123".utf8), to: runnerKey.publicKey.rawRepresentation,
+            additionalData: stub.additionalData)
+        let path = try vault.land(SealedCredentialRecord(kind: .xaiAPIKey, updatedAt: Date(), box: box))
+        #expect(FileManager.default.fileExists(atPath: path))
+
+        #expect(vault.remove(.xaiAPIKey))
+        #expect(!FileManager.default.fileExists(atPath: path))
+        #expect(ProcessInfo.processInfo.environment["XAI_API_KEY"] == nil)
+        // The kind is missing again, so the runner re-asks connecting devices for it.
+        #expect(vault.missingKinds().contains(.xaiAPIKey))
+        // Idempotent: removing an absent kind reports nothing removed.
+        #expect(!vault.remove(.xaiAPIKey))
+    }
+
+    /// The resurrection gate: a stale holder re-provisioning a deleted revision is refused,
+    /// while a strictly newer login (post-deletion re-auth) still lands.
+    @Test func vaultRefusesRecordsATombstoneSuppresses() throws {
+        let home = tempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
+        let store = tempTombstoneStore()
+        let vault = RunnerCredentialVault(
+            home: home, sealingKeyBytes: runnerKey.rawRepresentation, tombstones: store)
+
+        let deletedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        store.record([CredentialTombstone(
+            kind: .claudeOAuth, deletedAt: deletedAt, originDeviceID: "dev-a")])
+
+        func sealedRecord(updatedAt: Date) throws -> SealedCredentialRecord {
+            let stub = SealedCredentialRecord(
+                kind: .claudeOAuth, updatedAt: updatedAt,
+                box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+            let box = try SealedCredentialBox.seal(
+                Data(#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r"}}"#.utf8),
+                to: runnerKey.publicKey.rawRepresentation, additionalData: stub.additionalData)
+            return SealedCredentialRecord(kind: .claudeOAuth, updatedAt: updatedAt, box: box)
+        }
+
+        // The stale revision (at the deletion instant) is refused…
+        #expect(throws: RunnerCredentialVault.SuppressedByTombstone.self) {
+            _ = try vault.land(try sealedRecord(updatedAt: deletedAt))
+        }
+        // …a genuinely newer login lands.
+        let fresh = try sealedRecord(updatedAt: deletedAt.addingTimeInterval(60))
+        #expect(try vault.land(fresh).hasSuffix(".claude/.credentials.json"))
+    }
+
+    /// The suppression clock is the credential's OWN stamp, parsed from the payload: Claude's
+    /// `expiresAt` (ms) and Codex's `last_refresh` (s). A mirror-back's wire stamp is just
+    /// "now", so judging suppression on it would let a bumped Claude tombstone (future-dated)
+    /// wrongly swallow a genuine post-deletion re-login.
+    @Test func intrinsicStampParsesTheCredentialClock() {
+        let claude = Data(#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":2000000}}"#.utf8)
+        #expect(CredentialProvider.intrinsicStamp(of: .claudeOAuth, claude)
+            == Date(timeIntervalSince1970: 2_000))
+        let codex = Data(#"{"tokens":{"refresh_token":"r"},"last_refresh":"2026-07-09T10:00:00Z"}"#.utf8)
+        #expect(CredentialProvider.intrinsicStamp(of: .codexAuth, codex) != nil)
+        // Stampless kinds (API keys) and junk fall back to the wire stamp (nil here).
+        #expect(CredentialProvider.intrinsicStamp(of: .anthropicAPIKey, Data("sk-x".utf8)) == nil)
+        #expect(CredentialProvider.intrinsicStamp(of: .claudeOAuth, Data("junk".utf8)) == nil)
     }
 
     /// The change-gate digest: identical bytes give one digest, a rotation gives another.

@@ -31,10 +31,14 @@ public struct CredentialProvider: Sendable {
     /// (Keychain / 0600 file), minted on first use. Kept as `Data` (`Curve25519.*.PrivateKey`
     /// isn't `Sendable` on Linux — the §11.2 gotcha).
     private let sealingKeyBytes: Data
+    /// Mesh-wide deletions this device knows: every offer (manifest/provision) and every
+    /// landing runs through it, so a deleted kind stays dead until a strictly newer login.
+    private let tombstones: CredentialTombstoneStore
 
-    public init(deviceID: String) {
+    public init(deviceID: String, tombstones: CredentialTombstoneStore = CredentialTombstoneStore()) {
         self.deviceID = deviceID
         self.sealingKeyBytes = DeviceSealingKeyStore.loadOrCreate()
+        self.tombstones = tombstones
     }
 
     /// The public half devices advertise in their manifest so a runner can seal updates back.
@@ -52,13 +56,19 @@ public struct CredentialProvider: Sendable {
     public func manifest(leases: [CredentialRefreshLease] = []) -> CredentialManifest {
         var records: [CredentialRecordDescriptor] = []
         for kind in Self.allKinds where plaintext(for: kind) != nil {
+            let updatedAt = freshness(of: kind)
+            // A deleted kind must not be advertised, even if a local copy lingers (this device
+            // was offline when the deletion landed) — a stale holder's manifest is exactly the
+            // resurrection path tombstones exist to close.
+            guard !tombstones.suppresses(kind: kind, updatedAt: updatedAt) else { continue }
             records.append(CredentialRecordDescriptor(
-                kind: kind, updatedAt: freshness(of: kind), provenanceDeviceID: deviceID))
+                kind: kind, updatedAt: updatedAt, provenanceDeviceID: deviceID))
         }
         let key = sealingPublicKey
         return CredentialManifest(
             records: records, leases: leases,
-            sealingPublicKey: key.isEmpty ? nil : key)
+            sealingPublicKey: key.isEmpty ? nil : key,
+            tombstones: tombstones.all())
     }
 
     /// Land a credential a runner mirrored back (`HostMsg.credentialUpdate`) — the cloud
@@ -74,6 +84,16 @@ public struct CredentialProvider: Sendable {
         for record in envelope.records {
             guard let plaintext = try? record.box.open(
                 with: key, additionalData: record.additionalData) else { continue }
+            // A revision at or before a recorded deletion stays dead — only a strictly newer
+            // login resurrects the kind (mesh-wide key deletion). Judged on the credential's
+            // OWN clock where it has one (Claude `expiresAt`, Codex `last_refresh`) — the
+            // clock tombstone bumps absorb — because a mirror-back's wire stamp is just
+            // "now", which a Claude tombstone (bumped past the deleted token's future
+            // expiry) would wrongly suppress for the rest of that token's lifetime.
+            guard !tombstones.suppresses(
+                kind: record.kind, updatedAt: Self.intrinsicStamp(of: record.kind, plaintext)
+                    ?? record.updatedAt)
+            else { continue }
             switch record.kind {
             case .claudeOAuth:
                 // Newest-wins into the Keychain/credentials hub — same reconciliation the
@@ -100,13 +120,99 @@ public struct CredentialProvider: Sendable {
                         landed.append(.codexAuth)
                     }
                 }
+            case .anthropicAPIKey:
+                // An API key sealed to this device (REMOTE_AGENT_LOGIN §8 — a phone setting the
+                // Console-key fallback on a Mac). Static keys have no lineage, so an explicit
+                // set overwrites — exactly like typing it into Settings ▸ Agents.
+                if let key = nonBlankString(plaintext), ControlAPIKeyStore.save(key) {
+                    landed.append(.anthropicAPIKey)
+                }
+            case .openAIAPIKey:
+                if let key = nonBlankString(plaintext), CodexControlAPIKeyStore.save(key) {
+                    landed.append(.openAIAPIKey)
+                }
             default:
-                // Static keys / configs (github-token, API keys, grok) don't rotate on the
-                // runner, so nothing flows back for them — the device is their source of truth.
+                // Everything else (github-token, xai key — env-only on a Mac, grok config)
+                // doesn't land here: rotating runner credentials mirror back through the two
+                // OAuth cases above, and the device is the source of truth for the rest.
                 break
             }
         }
         return landed
+    }
+
+    /// Land mesh-wide credential deletions (`ClientMsg.credentialRevoke` /
+    /// `HostMsg.credentialRevoked` / manifest gossip). Records each stone
+    /// (`deletedAt`-monotonic — a replay returns empty), clears the matching local store, and
+    /// returns the stones that carried new information, each *absorbing* the local copy's
+    /// freshness stamp first: Claude stamps `updatedAt` as the token's future `expiresAt`, so a
+    /// deletion minted "now" wouldn't otherwise cover the very copy it deletes — the bump is
+    /// what keeps every other stale holder from resurrecting it. Callers propagate the
+    /// returned (possibly bumped) stones onward.
+    @discardableResult
+    public func applyTombstones(_ incoming: [CredentialTombstone]) -> [CredentialTombstone] {
+        let fresh = tombstones.record(incoming)
+        guard !fresh.isEmpty else { return [] }
+        var applied: [CredentialTombstone] = []
+        for stone in fresh {
+            var effective = stone
+            if plaintext(for: stone.kind) != nil {
+                effective = stone.absorbing(freshness: freshness(of: stone.kind))
+                if effective != stone { tombstones.record([effective]) }
+            }
+            clearLocalStore(for: stone.kind)
+            applied.append(effective)
+        }
+        return applied
+    }
+
+    /// Every tombstone this device has recorded — pushed post-hello to connecting clients and
+    /// gossiped inside the manifest so late joiners converge.
+    public func recordedTombstones() -> [CredentialTombstone] {
+        tombstones.all()
+    }
+
+    /// Clear this device's own copy of a deleted kind. Only the kinds with a deletable local
+    /// hub; env-only kinds (xAI on a Mac) and the store-owned Git identity have no hub here.
+    private func clearLocalStore(for kind: CredentialKind) {
+        switch kind {
+        case .claudeOAuth:
+            ClaudeLoginKeychain.removeLogin()
+        case .codexAuth:
+            try? FileManager.default.removeItem(
+                at: FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent(".codex/auth.json"))
+        case .anthropicAPIKey:
+            _ = ControlAPIKeyStore.clear()
+        case .openAIAPIKey:
+            _ = CodexControlAPIKeyStore.clear()
+        default:
+            break
+        }
+    }
+
+    /// The credential's own freshness stamp parsed from `plaintext`, for the two kinds that
+    /// carry one (Claude `expiresAt` ms, Codex `last_refresh` s) — the clock tombstones and
+    /// descriptor merges run on. Nil for stampless kinds (API keys) and unparseable payloads.
+    static func intrinsicStamp(of kind: CredentialKind, _ plaintext: Data) -> Date? {
+        guard let json = String(data: plaintext, encoding: .utf8) else { return nil }
+        switch kind {
+        case .claudeOAuth:
+            return ClaudeCredentialFormat.expiresAt(json)
+                .map { Date(timeIntervalSince1970: $0 / 1000) }
+        case .codexAuth:
+            return CodexCredentialFormat.lastRefresh(json)
+                .map(Date.init(timeIntervalSince1970:))
+        default:
+            return nil
+        }
+    }
+
+    /// A non-blank UTF-8 string from sealed plaintext (a key is a single trimmed line), or nil.
+    private func nonBlankString(_ plaintext: Data) -> String? {
+        guard let s = String(data: plaintext, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        return s
     }
 
     /// Seal every kind in `need` this device holds to the runner's sealing key. The kind string
@@ -117,6 +223,8 @@ public struct CredentialProvider: Sendable {
         for kind in need.kinds {
             guard let plaintext = plaintext(for: kind) else { continue }
             let updatedAt = freshness(of: kind)
+            // Never provision a deleted kind from a lingering local copy (see `manifest`).
+            guard !tombstones.suppresses(kind: kind, updatedAt: updatedAt) else { continue }
             let stub = SealedCredentialRecord(
                 kind: kind, updatedAt: updatedAt,
                 box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
@@ -135,6 +243,7 @@ public struct CredentialProvider: Sendable {
     public static let allKinds: [CredentialKind] = [
         .claudeOAuth, .codexAuth, .grokConfig,
         .githubToken, .anthropicAPIKey, .openAIAPIKey, .xaiAPIKey,
+        .gitCredentialBundle,
     ]
 
     /// The plaintext bytes for a kind, or nil when this device doesn't hold it.
@@ -160,6 +269,10 @@ public struct CredentialProvider: Sendable {
         case .xaiAPIKey:
             // No dedicated store — xAI is env-only on the Mac today.
             return envBytes("XAI_API_KEY")
+        case .gitCredentialBundle:
+            // The whole Managed Git identity (mode + secret + flags), JSON-encoded. Nil when the
+            // device has no usable git credential to forward (mode `.none` / empty slot).
+            return try? GitCredentialBundle.capture()?.encoded()
         default:
             return nil
         }

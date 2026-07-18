@@ -222,6 +222,13 @@ public struct CredentialKind: RawRepresentable, Sendable, Codable, Equatable, Ha
     public static let grokConfig = CredentialKind(rawValue: "grok-config")
     public static let xaiAPIKey = CredentialKind(rawValue: "xai-api-key")
     public static let githubToken = CredentialKind(rawValue: "github-token")
+    /// The user's whole Managed Git identity (Settings ▸ Git): the auth mode, its secret(s) —
+    /// an HTTPS token, a user `.ssh` key + passphrase, or the Nucleic-managed key — and the
+    /// signing/force-SSH/commit-identity flags, JSON-encoded. Unlike the file-native kinds this
+    /// lands into the runner's credential store + defaults so `GitHubCredentialConfig.current()`
+    /// resolves exactly as on the Mac, and every git op (clone, push, PR, commit signing) behaves
+    /// identically (docs/COVALENCE_RUNNER.md §6).
+    public static let gitCredentialBundle = CredentialKind(rawValue: "git-credential-bundle")
 }
 
 /// One manifest entry: which credential a device holds, how fresh it is, and where it came
@@ -284,6 +291,80 @@ public struct CredentialRefreshLease: Sendable, Codable, Equatable {
     }
 }
 
+/// A credential kind was deleted mesh-wide (key deletion from any device — the follow-up to
+/// remote agent sign-in). Propagates like a mesh roster tombstone: `deletedAt`-monotonic per
+/// kind, so a stale holder's manifest or provision can never resurrect what the user removed —
+/// only a *genuinely newer* login (its record `updatedAt` after `deletedAt`) wins again.
+///
+/// A holder that applies a tombstone and finds its own copy stamped *fresher* than `deletedAt`
+/// (Claude's `updatedAt` is the token's future `expiresAt`) bumps `deletedAt` past that copy's
+/// freshness before re-gossiping — the tombstone absorbs the freshness of everything it
+/// deletes, so convergence never depends on the deleting device knowing every holder's stamp.
+public struct CredentialTombstone: Sendable, Codable, Equatable {
+    public let kind: CredentialKind
+    /// When the deletion takes effect — the monotonic merge key. Any credential record whose
+    /// `updatedAt` is at or before this instant is suppressed (not landed, not manifested,
+    /// not provisioned).
+    public let deletedAt: Date
+    /// The device that performed (or last bumped) the deletion. Informational.
+    public let originDeviceID: String
+
+    public init(kind: CredentialKind, deletedAt: Date, originDeviceID: String) {
+        self.kind = kind
+        self.deletedAt = deletedAt
+        self.originDeviceID = originDeviceID
+    }
+
+    private enum CodingKeys: String, CodingKey { case kind, deletedAt, originDeviceID }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try c.decode(CredentialKind.self, forKey: .kind)
+        self.deletedAt = try c.decode(Date.self, forKey: .deletedAt)
+        self.originDeviceID = try c.decodeIfPresent(String.self, forKey: .originDeviceID) ?? ""
+    }
+
+    /// Whether this tombstone suppresses a credential revision stamped `updatedAt`: deleted-at
+    /// wins ties, so re-provisioning the exact revision that was deleted stays dead; only a
+    /// strictly newer login resurrects the kind.
+    public func suppresses(recordUpdatedAt: Date) -> Bool {
+        recordUpdatedAt <= deletedAt
+    }
+
+    /// This tombstone, extended to also cover a local copy stamped `freshness` (a holder
+    /// applying the deletion absorbs its copy's stamp so no other stale holder can resurrect
+    /// it). No-op when the tombstone already covers it.
+    public func absorbing(freshness: Date) -> CredentialTombstone {
+        guard freshness >= deletedAt else { return self }
+        return CredentialTombstone(
+            kind: kind, deletedAt: freshness.addingTimeInterval(1), originDeviceID: originDeviceID)
+    }
+
+    /// Deterministic per-kind arbitration: the later `deletedAt` wins (a bump supersedes the
+    /// original), the lower origin id breaking exact ties — everyone converges on one stone.
+    public static func merged(
+        _ a: CredentialTombstone?, _ b: CredentialTombstone?
+    ) -> CredentialTombstone? {
+        switch (a, b) {
+        case (nil, nil): return nil
+        case (let one?, nil), (nil, let one?): return one
+        case (let x?, let y?):
+            if x.deletedAt != y.deletedAt { return x.deletedAt > y.deletedAt ? x : y }
+            return x.originDeviceID <= y.originDeviceID ? x : y
+        }
+    }
+
+    /// Merge two tombstone sets per kind (idempotent, order-independent).
+    public static func merged(
+        _ a: [CredentialTombstone], _ b: [CredentialTombstone]
+    ) -> [CredentialTombstone] {
+        var byKind: [CredentialKind: CredentialTombstone] = [:]
+        for stone in a + b {
+            byKind[stone.kind] = merged(byKind[stone.kind], stone)
+        }
+        return byKind.values.sorted { $0.kind.rawValue < $1.kind.rawValue }
+    }
+}
+
 /// A device's view of the mirrored credential set: descriptors (no secrets) plus the refresh
 /// leases it knows. Pushed via `ClientMsg.credentialManifest` (gated on
 /// `WireCapabilities.canReceiveSealedCredentials`) so a runner knows what it can ask for and
@@ -297,22 +378,29 @@ public struct CredentialManifest: Sendable, Codable, Equatable {
     /// runner's own sealing key. Optional (decode-defaulted) — a device that only ever *provides*
     /// credentials, never receiving updates, may omit it.
     public let sealingPublicKey: Data?
+    /// Mesh-wide credential deletions this device knows (decode-defaulted — a manifest from a
+    /// device that predates deletion omits it). Riding the manifest is what makes a tombstone
+    /// resurrection-proof against stale holders: the receiving host merges these before it ever
+    /// trusts the manifest's `records`.
+    public let tombstones: [CredentialTombstone]
 
     public init(
         records: [CredentialRecordDescriptor] = [], leases: [CredentialRefreshLease] = [],
-        sealingPublicKey: Data? = nil
+        sealingPublicKey: Data? = nil, tombstones: [CredentialTombstone] = []
     ) {
         self.records = records
         self.leases = leases
         self.sealingPublicKey = sealingPublicKey
+        self.tombstones = tombstones
     }
 
-    private enum CodingKeys: String, CodingKey { case records, leases, sealingPublicKey }
+    private enum CodingKeys: String, CodingKey { case records, leases, sealingPublicKey, tombstones }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.records = try c.decodeIfPresent([CredentialRecordDescriptor].self, forKey: .records) ?? []
         self.leases = try c.decodeIfPresent([CredentialRefreshLease].self, forKey: .leases) ?? []
         self.sealingPublicKey = try c.decodeIfPresent(Data.self, forKey: .sealingPublicKey)
+        self.tombstones = try c.decodeIfPresent([CredentialTombstone].self, forKey: .tombstones) ?? []
     }
 }
 

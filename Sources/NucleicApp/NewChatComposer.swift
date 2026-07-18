@@ -235,9 +235,12 @@ struct NewChatComposer: View {
                 }
             }
             .font(.callout)
-            // Past the text field's trailing edge (sendButtonWidth + 8), plus an optical nudge
-            // left so the pill doesn't read as hugging the right edge.
-            .padding(.trailing, sendButtonWidth + 20)
+            // Line the row's trailing element up with the text field's trailing edge
+            // (sendButtonWidth + 8, matching the controls row below). Inline, that element is
+            // the status pill, which gets an extra optical nudge left so it doesn't read as
+            // hugging the right edge; floating, it's the destination selector button, which
+            // should sit flush with the text entry's edge — so no nudge there.
+            .padding(.trailing, sendButtonWidth + (floating ? 8 : 20))
             // Staged attachments (attach button / paste / drag), shown above the field.
             if !attachments.isEmpty {
                 ComposerAttachmentBar(attachments: $attachments)

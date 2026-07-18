@@ -398,4 +398,125 @@ import Crypto
         #expect(CredentialRefreshLease.merged(a, nil, at: now) == nil)
         #expect(CredentialRefreshLease.merged(nil, nil, at: now) == nil)
     }
+
+    // MARK: Mesh-wide credential deletion (tombstones)
+
+    private func stone(
+        _ kind: CredentialKind, deletedAt: TimeInterval, origin: String = "dev-a"
+    ) -> CredentialTombstone {
+        CredentialTombstone(
+            kind: kind, deletedAt: Date(timeIntervalSince1970: deletedAt), originDeviceID: origin)
+    }
+
+    @Test func wireCapabilitiesLegacyShapeDecodesRevokeCredentialsFalse() throws {
+        // A host that predates deletion omits the key — it must read as false so a client
+        // never sends `credentialRevoke` at a host that would throw on the unknown tag.
+        let legacy = Data(#"{"canModifyToolInput":true,"allowAlwaysScopes":[]}"#.utf8)
+        let caps = try JSONDecoder().decode(WireCapabilities.self, from: legacy)
+        #expect(!caps.canRevokeCredentials)
+    }
+
+    @Test func wireCapabilitiesRevokeCredentialsRoundTrips() throws {
+        let caps = WireCapabilities(
+            canModifyToolInput: false, allowAlwaysScopes: [], canRevokeCredentials: true)
+        #expect(try roundTrip(caps).canRevokeCredentials)
+    }
+
+    @Test func credentialRevokeVerbsRoundTripThroughEnvelope() throws {
+        let stones = [
+            stone(.claudeOAuth, deletedAt: 1_700_000_000),
+            stone(.openAIAPIKey, deletedAt: 1_700_000_100, origin: "dev-b"),
+        ]
+        #expect(try roundTrip(ClientMsg.credentialRevoke(stones)) == .credentialRevoke(stones))
+        #expect(try roundTrip(HostMsg.credentialRevoked(stones)) == .credentialRevoked(stones))
+    }
+
+    @Test func tombstoneWithoutOriginDecodes() throws {
+        // The origin is informational — a minimal stone (kind + deletedAt) must decode, not
+        // throw (the decode-defaulted-optionals discipline).
+        let minimal = Data(#"{"kind":"claude-oauth","deletedAt":700000000}"#.utf8)
+        let decoded = try JSONDecoder().decode(CredentialTombstone.self, from: minimal)
+        #expect(decoded.kind == .claudeOAuth)
+        #expect(decoded.originDeviceID.isEmpty)
+    }
+
+    @Test func manifestWithoutTombstonesDecodes() throws {
+        // A manifest from a build that predates deletion reads as tombstone-free, not a throw.
+        let legacy = Data(#"{"records":[]}"#.utf8)
+        let manifest = try JSONDecoder().decode(CredentialManifest.self, from: legacy)
+        #expect(manifest.tombstones.isEmpty)
+    }
+
+    @Test func manifestCarriesTombstones() throws {
+        let manifest = CredentialManifest(
+            records: [], tombstones: [stone(.codexAuth, deletedAt: 1_700_000_000)])
+        let back = try roundTrip(ClientMsg.credentialManifest(manifest))
+        #expect(back == .credentialManifest(manifest))
+    }
+
+    @Test func tombstoneMergePicksLaterDeletion() {
+        let early = stone(.claudeOAuth, deletedAt: 1_000, origin: "zzz")
+        let late = stone(.claudeOAuth, deletedAt: 2_000, origin: "aaa")
+        #expect(CredentialTombstone.merged(early, late) == late)
+        #expect(CredentialTombstone.merged(late, early) == late)
+        // Exact tie breaks by the lower origin id, both orders.
+        let tieA = stone(.claudeOAuth, deletedAt: 1_000, origin: "aaa")
+        #expect(CredentialTombstone.merged(early, tieA) == tieA)
+        #expect(CredentialTombstone.merged(tieA, early) == tieA)
+        // Set merge is per-kind.
+        let other = stone(.codexAuth, deletedAt: 500)
+        let merged = CredentialTombstone.merged([early, other], [late])
+        #expect(merged.count == 2)
+        #expect(merged.contains(late) && merged.contains(other))
+    }
+
+    @Test func tombstoneSuppressesUpToDeletionInstant() {
+        let deletion = stone(.claudeOAuth, deletedAt: 1_000)
+        // At-or-before the deletion stays dead — re-provisioning the deleted revision must not
+        // resurrect it; only a strictly newer login wins again.
+        #expect(deletion.suppresses(recordUpdatedAt: Date(timeIntervalSince1970: 999)))
+        #expect(deletion.suppresses(recordUpdatedAt: Date(timeIntervalSince1970: 1_000)))
+        #expect(!deletion.suppresses(recordUpdatedAt: Date(timeIntervalSince1970: 1_001)))
+    }
+
+    @Test func tombstoneAbsorbsAFresherLocalCopy() {
+        // Claude stamps records with the token's FUTURE expiresAt, so a deletion minted "now"
+        // wouldn't cover the very copy it deletes — the holder bumps the stone past its copy's
+        // stamp before re-gossiping.
+        let deletion = stone(.claudeOAuth, deletedAt: 1_000)
+        let bumped = deletion.absorbing(freshness: Date(timeIntervalSince1970: 5_000))
+        #expect(bumped.suppresses(recordUpdatedAt: Date(timeIntervalSince1970: 5_000)))
+        // A copy older than the stone needs no bump.
+        #expect(deletion.absorbing(freshness: Date(timeIntervalSince1970: 500)) == deletion)
+        // The bump is monotonic: merging the bumped stone anywhere wins over the original.
+        #expect(CredentialTombstone.merged(deletion, bumped) == bumped)
+    }
+
+    // MARK: Shared freshness comparators (the phone reconciles with the Mac's exact rules)
+
+    @Test func claudeComparatorPicksLaterExpiry() {
+        let old = #"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":1000}}"#
+        let new = #"{"claudeAiOauth":{"accessToken":"b","refreshToken":"r2","expiresAt":2000}}"#
+        #expect(ClaudeCredentialFormat.shouldReplace(candidate: new, current: old))
+        #expect(!ClaudeCredentialFormat.shouldReplace(candidate: old, current: new))
+        #expect(!ClaudeCredentialFormat.shouldReplace(candidate: old, current: old))  // identical
+        #expect(ClaudeCredentialFormat.shouldReplace(candidate: new, current: nil))   // seed
+        // Invalid candidates never land; an unparseable current is never overwritten.
+        #expect(!ClaudeCredentialFormat.shouldReplace(candidate: "{}", current: nil))
+        #expect(!ClaudeCredentialFormat.shouldReplace(candidate: new, current: "not json"))
+        #expect(ClaudeCredentialFormat.expiresAt(new) == 2000)
+    }
+
+    @Test func codexComparatorPicksLaterRefresh() {
+        let old = #"{"tokens":{"refresh_token":"r"},"last_refresh":"2026-07-09T10:00:00Z"}"#
+        let new = #"{"tokens":{"refresh_token":"r2"},"last_refresh":"2026-07-09T11:00:00.5Z"}"#
+        #expect(CodexCredentialFormat.shouldReplace(candidate: new, current: old))
+        #expect(!CodexCredentialFormat.shouldReplace(candidate: old, current: new))
+        #expect(CodexCredentialFormat.shouldReplace(candidate: new, current: nil))     // seed
+        #expect(CodexCredentialFormat.shouldReplace(candidate: new, current: "junk"))  // stale current
+        // API-key-only auth.json (no refresh lineage) is never a valid login to propagate.
+        #expect(!CodexCredentialFormat.shouldReplace(
+            candidate: #"{"OPENAI_API_KEY":"sk-x"}"#, current: nil))
+        #expect(CodexCredentialFormat.lastRefresh(old) != nil)
+    }
 }

@@ -45,7 +45,7 @@ enum DERBuilder {
     static func constructed(_ id: ASN1Identifier, _ children: [[UInt8]]) -> [UInt8] {
         var s = DER.Serializer()
         // appendConstructedNode never throws for raw-byte writes.
-        try! s.appendConstructedNode(identifier: id) { inner in
+        s.appendConstructedNode(identifier: id) { inner in
             for c in children { inner.serializeRawBytes(c) }
         }
         return s.serializedBytes
@@ -53,7 +53,7 @@ enum DERBuilder {
 
     static func primitive(_ id: ASN1Identifier, _ write: (inout [UInt8]) -> Void) -> [UInt8] {
         var s = DER.Serializer()
-        try! s.appendPrimitiveNode(identifier: id) { write(&$0) }
+        s.appendPrimitiveNode(identifier: id) { write(&$0) }
         return s.serializedBytes
     }
 

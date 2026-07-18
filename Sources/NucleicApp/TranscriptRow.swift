@@ -161,12 +161,17 @@ struct TranscriptRow: View, Equatable {
     /// compare that plus the item's content. Environment-driven updates (palette, the
     /// store's summary lines and lock lines) still invalidate a row independently.
     nonisolated static func == (lhs: TranscriptRow, rhs: TranscriptRow) -> Bool {
-        lhs.item == rhs.item
-            && (lhs.onRevert == nil) == (rhs.onRevert == nil)
-            && (lhs.onLogin == nil) == (rhs.onLogin == nil)
-            && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
-            && (lhs.onSkip == nil) == (rhs.onSkip == nil)
-            && (lhs.onResolveStall == nil) == (rhs.onResolveStall == nil)
+        // Equatable's `==` is nonisolated, but the compared properties are main-actor
+        // isolated (the View is), so reading them here needs the isolation asserted.
+        // SwiftUI runs `.equatable()` view diffing on the main actor, so this holds.
+        MainActor.assumeIsolated {
+            lhs.item == rhs.item
+                && (lhs.onRevert == nil) == (rhs.onRevert == nil)
+                && (lhs.onLogin == nil) == (rhs.onLogin == nil)
+                && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
+                && (lhs.onSkip == nil) == (rhs.onSkip == nil)
+                && (lhs.onResolveStall == nil) == (rhs.onResolveStall == nil)
+        }
     }
 
     var body: some View {
@@ -222,6 +227,8 @@ struct TranscriptRow: View, Equatable {
             ? onSkip.map { skip in { skip(call) } }
             : nil
         if let card = answeredQuestionCard(call: call, result: result) {
+            card
+        } else if let card = planCard(call: call) {
             card
         } else if let card = gitCommitCard(call: call, result: result) {
             card
@@ -284,7 +291,21 @@ struct TranscriptRow: View, Equatable {
             environment: HostCommandSummary.hostDisplayEnvironment(workingDirectory: cwd))
         return HostExecToolCard(
             command: resolved, output: output, finished: finished, isError: result?.isError == true,
-            onSkip: onSkip)
+            onSkip: onSkip,
+            projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
+            worktreeRoot: store.openSession?.worktreePath)
+    }
+
+    /// The pretty card for an `ExitPlanMode` call — the plan the agent presents on its way out
+    /// of plan mode, rendered as formatted Markdown rather than the escaped-JSON blob the generic
+    /// tool card would show. Nil for any other tool (which keeps the normal row) and for a call
+    /// carrying no plan text. The plan is on the call input, so the card shows whether or not the
+    /// user has approved it yet.
+    private func planCard(call: ToolCall) -> ExitPlanModeCard? {
+        guard call.name == ExitPlanMode.toolName,
+              let plan = ExitPlanMode.plan(from: call.input)
+        else { return nil }
+        return ExitPlanModeCard(plan: plan)
     }
 
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's
@@ -394,6 +415,7 @@ struct TranscriptRow: View, Equatable {
         case "Task", "Agent", MCPApprovalServer.qualifiedOrchestraSubagentToolName: "person.2"
         case "WebFetch", "WebSearch": "globe"
         case "TodoWrite", "TaskCreate", "TaskUpdate": "checklist"
+        case ExitPlanMode.toolName: "list.bullet.clipboard"
         // A host_exec run on the macOS host, outside the sandbox — the desktop glyph the
         // approval card and the in-chat `HostExecToolCard` use, so it reads alike everywhere.
         case MCPApprovalServer.qualifiedHostExecToolName: "desktopcomputer"
@@ -430,7 +452,7 @@ struct TranscriptRow: View, Equatable {
 
     /// Human-readable tool-result text: a plain string, the joined text of an MCP
     /// content array, or the canonical JSON as a last resort.
-    static func resultText(_ value: JSONValue) -> String {
+    nonisolated static func resultText(_ value: JSONValue) -> String {
         if let string = value.stringValue { return string }
         if let array = value.arrayValue {
             let texts = array.compactMap { $0["text"]?.stringValue }
@@ -450,7 +472,7 @@ struct TranscriptRow: View, Equatable {
     /// delivers. (Sole divergence: a hand-built NaN/Infinity number, whose encode failure
     /// `canonicalString()` collapses to "null"; JSON can't carry one, and the expanded
     /// branches re-check `resultText` anyway, so a false promise degrades to an empty body.)
-    static func resultHasText(_ value: JSONValue) -> Bool {
+    nonisolated static func resultHasText(_ value: JSONValue) -> Bool {
         if let string = value.stringValue { return !string.isEmpty }
         if let array = value.arrayValue {
             let texts = array.compactMap { $0["text"]?.stringValue }
@@ -581,12 +603,10 @@ struct TranscriptRow: View, Equatable {
     /// secondary. A bare sentinel responder ("always-rule", "system") renders name-only.
     private func resolvedByLabel(_ decidedBy: String) -> some View {
         let parts = ResponderLabel.split(decidedBy)
-        var text = Text("Resolved by ").foregroundStyle(.secondary)
-            + Text(parts.name).foregroundStyle(.secondary)
+        var text = Text("Resolved by \(parts.name)").foregroundStyle(.secondary)
         if let fingerprint = parts.fingerprint {
-            text = text
-                + Text("  ").foregroundStyle(.secondary)
-                + Text(fingerprint).font(.callout.monospaced()).foregroundStyle(.tertiary)
+            let fp = Text(fingerprint).font(.callout.monospaced()).foregroundStyle(.tertiary)
+            text = Text("\(text)  \(fp)")
         }
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: "arrow.right.circle").font(.caption)
@@ -923,12 +943,21 @@ private struct UserMessageBubble: View {
 
     /// A measurement-only copy of the bubble text, matching the visible text's spacing and
     /// padding so its wrapped height matches what the user sees.
+    ///
+    /// `fixedSize(vertical:)` is load-bearing: the probe rides as a `.background` of the *already
+    /// line-limited* visible text, so the background is proposed that clamped height. Without this,
+    /// the unbounded (`limit == nil`) copy would be squeezed into the clamped height and truncate —
+    /// reporting the *collapsed* height as the full height, leaving `isTruncated` permanently false
+    /// and the "Show more" button hidden even while the text is clipped. Taking the ideal vertical
+    /// size lets it measure the true full height; horizontal stays flexible so it still wraps at the
+    /// bubble's width.
     private func probeText(limit: Int?) -> some View {
         Text(text)
             .lineSpacing(4)
             .lineLimit(limit)
             .padding(.horizontal, 10).padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .topLeading)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 

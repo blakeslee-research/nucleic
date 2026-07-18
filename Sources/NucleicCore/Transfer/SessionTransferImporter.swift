@@ -210,8 +210,6 @@ public actor SessionTransferImporter {
                 entry.staged = true
                 try await store.updateTransferState(transferID: chunk.transferID, to: .ready, at: now())
                 return [ack, .transferReady(chunk.transferID)]
-            } catch let reject as TransferReject {
-                return [ack] + failStaging(entry, reject.reason, reject.message)
             } catch {
                 return [ack] + failStaging(entry, .internalError, "Staging failed: \(error)")
             }

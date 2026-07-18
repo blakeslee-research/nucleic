@@ -1523,7 +1523,7 @@ public actor MCPApprovalServer {
                     await prior?.value
                     try? await self.sendResponse(response, on: conn)
                 }
-                await self.handlerTaskFinished(taskID, token: token)
+                self.handlerTaskFinished(taskID, token: token)
             }
             previous = task
             spawned.append(taskID)

@@ -196,6 +196,9 @@ public actor PeerClient {
         /// The owner's current collapsed Bash summary lines for this session (mesh session sync) —
         /// the viewer drops each onto its matching card, resolving the loading placeholder.
         case toolSummaries([ToolSummaryLine])
+        /// The owner reverted (undid) the chat — the transcript was truncated to `throughSeq`, so
+        /// the viewer drops every event past it (the one update that *shrinks* the transcript).
+        case reverted(throughSeq: UInt64)
         /// The peer Mac dropped — the open remote session is no longer live.
         case disconnected
     }
@@ -262,6 +265,9 @@ public actor PeerClient {
     private var sealCredentials: (@Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?)?
     /// Land a credential a runner mirrored back (`credentialUpdate`) into this device's vault.
     private var landCredentialUpdate: (@Sendable (SealedCredentialEnvelope) async -> Void)?
+    /// Land a mesh-wide credential deletion a peer pushes (`credentialRevoked`) — clear the
+    /// local copy, record the tombstone, and propagate onward. Nil in tests/minimal hosts.
+    private var landCredentialRevocation: (@Sendable ([CredentialTombstone], String) async -> Void)?
     /// Execute a delegated intelligence job a runner peer pushes (COVALENCE_RUNNER §5) — set
     /// by the app to render the shared template on this device's provider. Nil in tests/minimal
     /// hosts → answered with an error result so the peer falls back to heuristics immediately.
@@ -271,6 +277,12 @@ public actor PeerClient {
     /// (`AppStore.ingestPeerCasts`: dedup on identity, re-broadcast only fresh rows). Nil in
     /// tests/minimal hosts → dropped.
     private var castHandler: (@Sendable (PeerCastEvent, String) async -> Void)?
+    /// Where a peer's transcript revert/undo lands — truncate any mirror we hold for that session
+    /// so a later open doesn't re-seed the reverted tail (`AppStore.applyPeerRevert`). Independent
+    /// of the open-remote-session stream (which shrinks the on-screen view via `.reverted`); this
+    /// converges the on-disk mirror even when the session isn't the one being viewed. Nil in
+    /// tests/minimal hosts → the mirror is left for the next full refetch to overwrite.
+    private var revertHandler: (@Sendable (SessionID, UInt64, String) async -> Void)?
     /// The cursors this device subscribes with — tips for **every origin it holds**, not just
     /// the dialed peer, so any holder tops up any origin (convergence-via-any-holder: B catches
     /// up on A's casts from C while A is offline). Nil → subscribe from zero.
@@ -356,11 +368,24 @@ public actor PeerClient {
     public func setCredentialHandlers(
         manifest: @escaping @Sendable () async -> CredentialManifest?,
         seal: @escaping @Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?,
-        landUpdate: @escaping @Sendable (SealedCredentialEnvelope) async -> Void
+        landUpdate: @escaping @Sendable (SealedCredentialEnvelope) async -> Void,
+        landRevocation: (@Sendable ([CredentialTombstone], String) async -> Void)? = nil
     ) {
         credentialManifest = manifest
         sealCredentials = seal
         landCredentialUpdate = landUpdate
+        landCredentialRevocation = landRevocation
+    }
+
+    /// Forward a mesh-wide credential deletion to every connected peer that accepts the verb
+    /// (key deletion from any device) — the peer-ward leg of tombstone propagation; each peer
+    /// applies it (a replay no-ops there) and fans it out to *its* clients in turn.
+    public func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async {
+        guard !tombstones.isEmpty else { return }
+        for (deviceID, client) in liveClients
+        where peerCapabilities[deviceID]?.canRevokeCredentials == true {
+            await client.send(.credentialRevoke(tombstones))
+        }
     }
 
     /// Route a peer's delegated intelligence requests (COVALENCE_RUNNER §5) into this
@@ -393,6 +418,15 @@ public actor PeerClient {
     ) {
         castCursorProvider = cursors
         castHandler = ingest
+    }
+
+    /// Route a peer's transcript revert/undo into the app so it can truncate any mirror it holds
+    /// for that session (full-transcript mesh sync). The open-remote-session view is shrunk
+    /// separately via the `.reverted` stream update; this keeps the on-disk mirror in step.
+    public func setRevertHandler(
+        _ handler: @escaping @Sendable (SessionID, UInt64, String) async -> Void
+    ) {
+        revertHandler = handler
     }
 
     /// Push a fresh roster to every connected peer Mac that speaks roster gossip (mesh "join").
@@ -981,6 +1015,11 @@ public actor PeerClient {
                 // A runner rotated a credential (its CLI refreshed during a turn) and mirrored it
                 // back, sealed to our key — reconcile into our source of truth (newest wins).
                 await landCredentialUpdate?(envelope)
+            case .credentialRevoked(let tombstones):
+                // The peer landed a mesh-wide credential deletion — clear our copy, record the
+                // tombstones, and propagate onward (the app's handler no-ops on a replay, so
+                // gossip loops terminate).
+                await landCredentialRevocation?(tombstones, deviceID)
             case .intelligenceRequest(let request):
                 // A runner peer delegated one AFM job here (COVALENCE_RUNNER §5). Generate off
                 // the event loop — a model call takes seconds and must not stall this stream —
@@ -1054,6 +1093,14 @@ public actor PeerClient {
                 if let sub = openSessionSub, sub.deviceID == deviceID, sub.sessionID == batch.sessionID {
                     sub.continuation.yield(.toolSummaries(batch.summaries))
                 }
+            case .transcriptReverted(let r):
+                // The owner reverted/undid this session. Shrink the on-screen view if it's the one
+                // open here, and truncate any mirror we hold so a later open (which seeds from the
+                // mirror) doesn't resurrect the dropped tail.
+                if let sub = openSessionSub, sub.deviceID == deviceID, sub.sessionID == r.sessionID {
+                    sub.continuation.yield(.reverted(throughSeq: r.throughSeq))
+                }
+                await revertHandler?(r.sessionID, r.throughSeq, deviceID)
             // Session transfer replies (mesh P5) — route to the active transfer channel for this
             // peer, if one is open. Dropped otherwise (no transfer in flight).
             case .transferAccept(let a): transferSinks[deviceID]?.yield(.accept(a))

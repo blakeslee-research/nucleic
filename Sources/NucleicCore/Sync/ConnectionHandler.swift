@@ -592,6 +592,13 @@ actor ConnectionHandler {
                 send(.error(WireError(code: .unauthorized, message: "scope too low"))); return
             }
             await bridge.receiveCredentialProvision(envelope, from: deviceID)
+        case .credentialRevoke(let tombstones):
+            // Mesh-wide credential deletion. Control scope — deleting the credential every
+            // member runs agents with is the same trust tier as rotating it (`agentLoginBegin`).
+            // Gated client-side on `canRevokeCredentials`. The bridge clears local copies,
+            // records the tombstones, and fans them out; a replay is a no-op there.
+            guard requireControl() else { return }
+            await bridge.receiveCredentialRevocation(tombstones, from: deviceID)
         case .createProject(let request):
             // Clone-and-register (CLOUD_RUNTIME §4.3) — how a device seeds work onto a fresh
             // runner. Gated client-side on `WireCapabilities.canCreateProjects`; a control action
@@ -645,7 +652,35 @@ actor ConnectionHandler {
                 send(.directDecline("direct upgrade unavailable on this connection")); return
             }
             await host?.handleDirectSelect(selected, from: self)
+        case .agentLoginBegin(let request):
+            // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md). Control scope — a sign-in
+            // rotates the mesh-wide credential every member runs agents with, the same trust
+            // tier as the other control verbs. Gated client-side on `canBrokerAgentLogin`.
+            // The bridge kicks the flow off in its own task and returns promptly: the flow
+            // blocks for minutes awaiting the browser round-trip, whose `agentLoginCallback`
+            // arrives on THIS serial loop — awaiting it here would deadlock the attempt.
+            guard requireControl() else { return }
+            await bridge.beginAgentLogin(request, from: deviceID) { [weak self] msg in
+                await self?.sendIfLive(msg)
+            }
+        case .agentLoginCallback(let callback):
+            // The captured redirect for an attempt this connection began. No extra gate beyond
+            // control: the code is single-use, worthless without the host-held PKCE verifier,
+            // and stale/unknown requestIDs are dropped by the coordinator.
+            guard requireControl() else { return }
+            await bridge.deliverAgentLoginCallback(callback)
+        case .agentLoginCancel(let requestID):
+            guard requireControl() else { return }
+            await bridge.cancelAgentLogin(requestID: requestID)
         }
+    }
+
+    /// Send one host message if the connection is still authenticated — the async-closure
+    /// variant of `send` handed to long-running bridge flows (remote agent sign-in), so a
+    /// challenge/result races a teardown safely instead of writing into a closed session.
+    func sendIfLive(_ msg: HostMsg) {
+        guard session != nil else { return }
+        send(msg)
     }
 
     // MARK: - Direct-path replies (called by SyncHost's DirectHostUpgrader)
@@ -788,6 +823,13 @@ actor ConnectionHandler {
             if subscriptions[sid] != nil, !summaries.isEmpty {
                 send(.toolSummaries(ToolSummaryBatch(sessionID: sid, summaries: summaries)))
             }
+        case .transcriptReverted(let sid, let throughSeq):
+            // A revert/undo truncated the transcript. Only viewers subscribed to this session care;
+            // scope it like `.events`. Verbosity is irrelevant — a revert is a structural change
+            // every subscriber must apply, so even a statusOnly subscriber gets it.
+            if subscriptions[sid] != nil {
+                send(.transcriptReverted(TranscriptReverted(sessionID: sid, throughSeq: throughSeq)))
+            }
         case .macPairRequested(let req):
             // Forward a Mac-pair confirm to control-scope clients so the phone that shared the join
             // code can approve it. Old clients ignore the unknown tag; a view/approve-scope client
@@ -885,6 +927,24 @@ actor ConnectionHandler {
     func deliverCredentialUpdate(_ envelope: SealedCredentialEnvelope) {
         guard grantedScope >= .approve, session != nil else { return }
         send(.credentialUpdate(envelope))
+    }
+
+    /// Push mesh-wide credential deletions at this device (`HostMsg.credentialRevoked`) — the
+    /// post-hello convergence push and the fan-out when a deletion lands. Approve scope, same
+    /// as `credentialUpdate` (it names kinds and stamps, never secret bytes, but it *acts* on
+    /// the receiver's stores).
+    func deliverCredentialRevocation(_ tombstones: [CredentialTombstone]) {
+        guard grantedScope >= .approve, session != nil, !tombstones.isEmpty else { return }
+        send(.credentialRevoked(tombstones))
+    }
+
+    /// Push the host's per-provider auth state (remote agent sign-in) — the wire projection of
+    /// Settings ▸ Agents, so the device's Agent Accounts UI stays truthful. Any scope: it
+    /// carries install/auth flags and an account label, never secret bytes. Called by
+    /// `SyncHost` after registration and on every change.
+    func deliverAgentAuthStatus(_ statuses: [WireProviderAuthStatus]) {
+        guard session != nil else { return }
+        send(.agentAuthStatus(statuses))
     }
 
     /// Push the current mesh roster to this client (mesh "join"), when membership changed while it
