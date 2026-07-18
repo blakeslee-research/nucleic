@@ -11,6 +11,7 @@ name: Build narOS
 # Secrets (all optional — jobs degrade to unsigned/unpublished artifacts without them):
 #   NAROS_APT_SIGNING_KEY / NAROS_APT_KEYID   ascii-armored private key + key id
 #   R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET
+#   R2_JURISDICTION                  optional: default, eu, or fedramp
 
 on:
   push:
@@ -78,7 +79,9 @@ jobs:
       # The secrets context is not usable in step `if:` expressions — lower presence
       # checks into env flags here (allowed) and test the flags below.
       HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
-      HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' }}
+      HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
+      RCLONE_VERSION: 1.74.2
+      RCLONE_LINUX_AMD64_SHA256: 72a806370072015ccbe4d81bcd348cc5eaf3beca6c65ba693fd43fb31fcca5b1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -87,7 +90,7 @@ jobs:
           merge-multiple: true
           path: os/dist/bin
       - name: Tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils unzip
       - name: Import signing key
         if: ${{ env.HAS_SIGNING_KEY == 'true' }}
         env:
@@ -104,6 +107,24 @@ jobs:
           os/packages/build-all.sh --arch arm64,amd64 --channel "$CHANNEL"
       - name: Publish apt tree
         run: os/repo/publish.sh --channel "$CHANNEL" ${NAROS_APT_KEYID:+--sign "$NAROS_APT_KEYID"}
+      # Ubuntu's rclone package trails upstream substantially. Pin the official binary so
+      # its Go TLS stack and Cloudflare R2 backend do not vary with the runner image.
+      - name: Install rclone
+        if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
+        run: |
+          set -euo pipefail
+          archive="rclone-v${RCLONE_VERSION}-linux-amd64.zip"
+          curl --fail --location --retry 5 --retry-all-errors \
+            --output "$RUNNER_TEMP/$archive" \
+            "https://downloads.rclone.org/v${RCLONE_VERSION}/$archive"
+          echo "$RCLONE_LINUX_AMD64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 \
+            "$RUNNER_TEMP/rclone-v${RCLONE_VERSION}-linux-amd64/rclone" \
+            "$RUNNER_TEMP/bin/rclone"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/rclone" version
       - name: Sync to R2
         if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
         env:
@@ -111,8 +132,8 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_JURISDICTION: ${{ secrets.R2_JURISDICTION }}
         run: |
-          sudo apt-get install -y rclone
           os/repo/r2-sync.sh
       - uses: actions/upload-artifact@v4
         with:
