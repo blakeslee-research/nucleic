@@ -363,6 +363,11 @@ struct SessionDetailView: View {
             // Interacting with a chat while the owning Mac is unreachable surfaces this first, so a
             // disabled composer reads as "offline / read-only history" rather than broken.
             if !store.connectivity.isLive { disconnectedBanner }
+            // The last run died on an auth failure and the host can broker a sign-in — the
+            // phone analogue of the Mac's in-transcript "Log in" row (docs/REMOTE_AGENT_LOGIN.md).
+            if let summary {
+                AgentAuthErrorBanner(sessionID: sessionID, backend: summary.backend)
+            }
             actionContent
         }
         .padding(.horizontal, 12)

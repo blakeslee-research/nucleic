@@ -11,12 +11,23 @@ import NucleicProtocol
 /// transcript survive it.
 struct AdaptiveRootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @EnvironmentObject var store: RemoteStore
 
     var body: some View {
-        if sizeClass == .regular {
-            SplitRootView()
-        } else {
-            CompactRootView()
+        Group {
+            if sizeClass == .regular {
+                SplitRootView()
+            } else {
+                CompactRootView()
+            }
+        }
+        // Remote agent sign-in rides one root-level sheet so every entry point — Settings ▸
+        // Agent Accounts and the in-chat auth-failure banner — presents the same flow.
+        .sheet(isPresented: Binding(
+            get: { store.agentLogin != .idle },
+            set: { if !$0 { store.cancelAgentLogin() } })
+        ) {
+            AgentLoginSheet()
         }
     }
 }

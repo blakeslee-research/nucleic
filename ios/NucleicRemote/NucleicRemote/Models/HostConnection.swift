@@ -30,6 +30,9 @@ final class HostConnection {
     private(set) var modelCatalog: WireModelCatalog = .empty
     private(set) var dashboard = DashboardSnapshot.empty
     private(set) var meshPeers: [PeerSummary] = []
+    /// This host's per-provider install/auth state (remote agent sign-in) — pushed post-hello
+    /// and on every change; feeds Settings ▸ Agent Accounts.
+    private(set) var agentAuthStatuses: [WireProviderAuthStatus] = []
     /// The live transport, for the "Connected · …" chip.
     private(set) var activeTransport: SyncTransportHint = .lan
 
@@ -135,6 +138,11 @@ final class HostConnection {
         /// connect and every `HostMsg.settings` broadcast after. RemoteStore adopts it as the
         /// account truth (every paired Mac reports the same value).
         var settingsChanged: (SyncedSettings) -> Void = { _ in }
+        /// The consent challenge for a remote agent sign-in this phone began on this host
+        /// (docs/REMOTE_AGENT_LOGIN.md) — open the URL and capture the redirect as described.
+        var agentLoginChallenge: (WireAgentLoginChallenge) -> Void = { _ in }
+        /// The definitive outcome of this phone's sign-in attempt, keyed by requestID.
+        var agentLoginResult: (WireAgentLoginResult) -> Void = { _ in }
     }
     private let callbacks: Callbacks
 
@@ -812,6 +820,17 @@ final class HostConnection {
         case .settings(let settings):
             // The account-level synced settings changed on the host — adopt the new truth.
             callbacks.settingsChanged(settings)
+        case .agentLoginChallenge(let challenge):
+            // Remote agent sign-in: the host built the consent URL for an attempt this phone
+            // began — up to RemoteStore's flow (browser + redirect capture).
+            callbacks.agentLoginChallenge(challenge)
+        case .agentLoginResult(let result):
+            callbacks.agentLoginResult(result)
+        case .agentAuthStatus(let statuses):
+            // Per-provider install/auth state (pushed post-hello and on change) — feeds the
+            // Agent Accounts list and the in-chat sign-in affordance.
+            agentAuthStatuses = statuses
+            callbacks.didUpdate()
         case .directAnswer(let offer):
             directBox?.deliver(.answer(offer))
         case .directGo:

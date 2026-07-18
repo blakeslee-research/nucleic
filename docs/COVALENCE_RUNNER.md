@@ -401,6 +401,16 @@ token; dot-dirs: `~/.codex/auth.json`, `~/.grok/config.toml`, …), get seeded i
 containers per turn, and refreshed tokens are synced *back* (`syncClaudeLoginBack`,
 `syncCodexLoginBack`). The runner generalizes exactly this, over the mesh's E2EE channel:
 
+> **(2026-07-18) The phone can now *originate* a login, not just relay one** — remote agent
+> sign-in ([REMOTE_AGENT_LOGIN.md](REMOTE_AGENT_LOGIN.md)): a device sends
+> `ClientMsg.agentLoginBegin` at any host advertising `canBrokerAgentLogin` (Mac cockpit or
+> runner), the host runs the Claude/Codex OAuth flow via its brokers' `loginRemotely`, the
+> phone presents the consent page and captures the redirect on its own loopback, and the
+> credential lands in the host's canonical store — from where everything below (first-landing
+> mirror-back, `credentialNeeded`/provision, newest-wins) propagates it mesh-wide. This closes
+> the "fresh runner, no credentialed Mac" bootstrap gap for logins; API keys from the phone
+> remain open (REMOTE_AGENT_LOGIN §8).
+
 - **The vault.** Each client device keeps a `CredentialManifest` — the mirrored set of
   credential records `{kind, payload, updatedAt, provenance}` for agents + platforms (Claude
   OAuth, Anthropic/OpenAI/xAI API keys, Codex auth.json, agent home files, GitHub token). The

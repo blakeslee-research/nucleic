@@ -307,7 +307,15 @@ struct Nucleicd {
         let conflictCoordinator = ConflictCoordinator()
         let store = AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-            containerManager: containerManager, macVMManager: macVMManager,
+            containerManager: containerManager,
+            // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): a headless runner brokers the
+            // OAuth flows with NO local browser or loopback — the initiating device presents the
+            // consent URL and captures the redirect, so no `openURL`/`promptForCode` is injected.
+            // This is what lets a phone credential a fresh runner before any Mac holds a login;
+            // the landed files then ride the existing per-turn seeding + mirror-back sweep.
+            claudeCredentialBroker: ClaudeCredentialBroker(containerManager: containerManager),
+            codexCredentialBroker: CodexCredentialBroker(),
+            macVMManager: macVMManager,
             conflictCoordinator: conflictCoordinator
         ) { session in
             switch session.backend {

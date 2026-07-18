@@ -103,6 +103,10 @@ struct SettingsView: View {
                     .id(pairedHostsToken)
                 }
 
+                // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): each connected host's
+                // per-provider auth state, with Sign in where that host brokers the flow.
+                AgentAccountsSection()
+
                 Section("This device") {
                     LabeledContent("Name", value: deviceName)
                     Button("Rename device") {

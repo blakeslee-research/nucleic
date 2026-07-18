@@ -1,13 +1,40 @@
 # Nucleic — Remote Agent Sign-In (iOS → Mac / Cloud Runner)
 
-> **Status (2026-07-18): plan, nothing built.** Design for signing in to agent CLIs (Claude,
-> Codex) **from the iPhone app**, with the OAuth flow *brokered by* a mesh host — either a
-> connected Mac or a Covalence Cloud Runner — and the resulting credential propagated to every
-> other mesh member by the existing credential mesh. Closes the gap called out in
-> [CLOUD_RUNTIME.md](CLOUD_RUNTIME.md) §7.3: *"tokens expire and Codex device-auth is
-> interactive… sealed re-injection from the phone is the recovery path. Design this in
-> Phase 3."* Builds directly on [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §6 (credential
-> mesh) and the in-app OAuth brokers that already exist on the Mac.
+> **Status (2026-07-18): M1–M4 + M6 built; M5 (API keys from the phone) not started; live
+> vendor E2E pending.** Design for signing in to agent CLIs (Claude, Codex) **from the iPhone
+> app**, with the OAuth flow *brokered by* a mesh host — either a connected Mac or a Covalence
+> Cloud Runner — and the resulting credential propagated to every other mesh member by the
+> existing credential mesh. Closes the gap called out in [CLOUD_RUNTIME.md](CLOUD_RUNTIME.md)
+> §7.3: *"tokens expire and Codex device-auth is interactive… sealed re-injection from the
+> phone is the recovery path. Design this in Phase 3."* Builds directly on
+> [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §6 (credential mesh) and the in-app OAuth brokers
+> that already exist on the Mac.
+>
+> **What shipped (this branch):**
+> - **Wire** (`Sources/NucleicProtocol/Sync/AgentLoginMessages.swift`): the §3 surface as
+>   designed, plus `AgentLoginProvider.forBackend` and a per-provider `canBrokerLogin` on
+>   `WireProviderAuthStatus`; `WireCapabilities.canBrokerAgentLogin`; `SyncClient.Event` cases.
+>   Tests: `AgentLoginMessageTests`.
+> - **Host** (`Sources/NucleicCore/AgentLoginCoordinator.swift` + broker `loginRemotely` on
+>   both brokers): the §4 shape landed as a *capture closure* rather than a named driver
+>   protocol — `RemoteLoginChallenge`/`RemoteLoginCode`/`RemoteLoginCapture` + a deadline race
+>   (`remoteCaptureWithDeadline`); the coordinator correlates challenge↔callback per requestID,
+>   one flow per provider, cancellation-handler backstop. ConnectionHandler dispatches the
+>   three verbs off its serial loop; `SyncHost` pushes `agentAuthStatus` post-hello and fans
+>   out changes; AppStore rebroadcasts after local logins too and notes remote sign-ins.
+>   Tests: `AgentLoginCoordinatorTests` (E2E through the real Codex broker, fake transport).
+> - **Runner** (`Sources/nucleicd/Nucleicd.swift`): brokers constructed remote-only; a
+>   first-landed login propagates via the existing digest-gated mirror-back sweep (its digest
+>   table starts empty per boot, so first-landing counts as change — no new hook needed).
+> - **iOS** (`Models/RemoteStore.swift` AgentLoginState, `Net/OAuthRedirectListener.swift`,
+>   `Views/AgentAccountsView.swift`): Settings ▸ Agent Accounts, the root-level sign-in sheet
+>   (SFSafariViewController + loopback auto-capture / paste bar), and the in-chat auth-failure
+>   banner (`AgentAuthErrorBanner`).
+>
+> **Still open:** M5 (API-key entry from the phone, §8 — needs the phone-side seal + Mac
+> vault-lite); a live E2E against real vendor OAuth (phone→Mac and phone→runner over the
+> production relay, per §10 M3/M4 proof columns); Mac-side Settings surface showing "signed in
+> via iPhone" provenance is nice-to-have.
 
 ## 0. Goal and user stories
 

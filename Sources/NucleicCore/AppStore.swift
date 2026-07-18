@@ -766,6 +766,12 @@ public final class AppStore: ConflictArbiter {
     /// Serialized owner of Claude subscription refresh and browser login.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
     private let codexCredentialBroker: CodexCredentialBroker?
+    /// Runs remote sign-in attempts a device begins over the wire (remote agent sign-in,
+    /// docs/REMOTE_AGENT_LOGIN.md) — the brokers do the OAuth; this correlates challenge ↔
+    /// callback per requestID and enforces one flow per provider. Ignored by observation
+    /// (it's plumbing, not UI state — and `@Observable` rejects `lazy` otherwise).
+    @ObservationIgnored private lazy var agentLoginCoordinator = AgentLoginCoordinator(
+        claude: claudeCredentialBroker, codex: codexCredentialBroker)
     /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
     /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
     let macVMManager: MacVMManager?
@@ -1377,6 +1383,7 @@ public final class AppStore: ConflictArbiter {
         case .connected:
             await noteToOpenSession(
                 "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
+            await rebroadcastAgentAuthStatus()
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -1400,6 +1407,7 @@ public final class AppStore: ConflictArbiter {
         case .connected:
             await noteToOpenSession(
                 "Codex sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
+            await rebroadcastAgentAuthStatus()
         case .failed(let message):
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
@@ -9301,7 +9309,12 @@ extension AppStore: SyncHostBridge {
             // Covalence direct (SYNC §3.3): relay sessions may upgrade to a hole-punched QUIC
             // path. Platform-gated (Linux nucleicd has no Network.framework QUIC) and subject
             // to the NUCLEIC_DIRECT kill switch; the policy is re-checked per offer too.
-            canDirectConnect: DirectPathSetting.platformSupported && DirectPathSetting.enabled())
+            canDirectConnect: DirectPathSetting.platformSupported && DirectPathSetting.enabled(),
+            // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): this host can run the
+            // Claude/Codex OAuth flow for a device when the matching broker was constructed
+            // (the app and nucleicd both construct them; tests may not). Which providers
+            // exactly rides per-provider in the `agentAuthStatus` push.
+            canBrokerAgentLogin: claudeCredentialBroker != nil || codexCredentialBroker != nil)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -9318,6 +9331,76 @@ extension AppStore: SyncHostBridge {
     /// sheet), so the one-time secret doesn't linger armed.
     public func cancelPairingCode() async {
         await endPairing()
+    }
+
+    // MARK: Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md)
+
+    /// A device asked this host to run one agent sign-in. Kick the flow off in its own task and
+    /// return — the caller is the connection's serial dispatch loop, and the flow suspends for
+    /// minutes awaiting the browser round-trip whose `agentLoginCallback` arrives on that same
+    /// loop. On success, note it where the user will see it and converge every device's Agent
+    /// Accounts view.
+    public func beginAgentLogin(
+        _ request: WireAgentLoginBegin, from deviceID: String,
+        send: @escaping @Sendable (HostMsg) async -> Void
+    ) async {
+        let coordinator = agentLoginCoordinator
+        Task { [weak self] in
+            guard await coordinator.run(request, send: send) else { return }
+            await self?.remoteAgentLoginSucceeded(request.provider, from: deviceID)
+        }
+    }
+
+    public func deliverAgentLoginCallback(_ callback: WireAgentLoginCallback) async {
+        await agentLoginCoordinator.deliverCallback(callback)
+    }
+
+    public func cancelAgentLogin(requestID: String) async {
+        await agentLoginCoordinator.cancel(requestID: requestID)
+    }
+
+    /// The host's per-provider install/auth state for the `agentAuthStatus` push — Settings ▸
+    /// Agents, projected onto the wire. Claude/Codex additionally advertise whether THIS host
+    /// can broker their remote sign-in (the device's "Sign in" button gates on it).
+    public func providerAuthStatuses() async -> [WireProviderAuthStatus] {
+        await ProviderAvailability.probeAll().map { status in
+            let provider: AgentLoginProvider
+            let canBroker: Bool
+            switch status.backend {
+            case .claudeCode:
+                provider = .claude
+                canBroker = claudeCredentialBroker != nil
+            case .codex, .codexExec:
+                provider = .codex
+                canBroker = codexCredentialBroker != nil
+            default:
+                provider = AgentLoginProvider(rawValue: status.backend.rawValue)
+                canBroker = false
+            }
+            return WireProviderAuthStatus(
+                provider: provider, name: status.name,
+                installed: status.installed, authenticated: status.authenticated,
+                canBrokerLogin: canBroker)
+        }
+    }
+
+    /// A remote device completed a provider sign-in on this host: leave a visible audit line
+    /// and push the refreshed auth state so every connected device converges.
+    private func remoteAgentLoginSucceeded(_ provider: AgentLoginProvider, from deviceID: String) async {
+        let deviceLabel = pairedDevices.first { $0.deviceID == deviceID }?.label
+            ?? "A paired device"
+        let providerLabel = provider == .claude ? "Claude"
+            : provider == .codex ? "Codex" : provider.rawValue
+        await noteToOpenSession(
+            "\(deviceLabel) signed in to \(providerLabel) on this host.", icon: "key.fill")
+        await rebroadcastAgentAuthStatus()
+    }
+
+    /// Re-push the per-provider auth state at every connected device — after any sign-in or
+    /// key change, local or remote, so Agent Accounts UIs never go stale.
+    func rebroadcastAgentAuthStatus() async {
+        guard let syncHost else { return }
+        await syncHost.broadcastAgentAuthStatus(await providerAuthStatuses())
     }
 
     /// Mesh peers this host knows (mesh P4): the paired devices, marked online when they have a

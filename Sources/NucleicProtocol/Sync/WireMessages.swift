@@ -227,6 +227,13 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// verb unless this is set; an older host throws on the unknown tag (same gating contract as
     /// `canSyncSettings`). Omitted ⇒ `false`.
     public let canDirectConnect: Bool
+    /// Whether this host brokers remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md) — it accepts
+    /// `ClientMsg.agentLoginBegin`/`agentLoginCallback`/`agentLoginCancel` and answers with
+    /// `HostMsg.agentLoginChallenge`/`agentLoginResult` (+ the `agentAuthStatus` push). A client
+    /// must not send any of the three unless this is set; an older host throws on the unknown
+    /// tag (same gating contract as `canDirectConnect`). *Which providers* it can broker rides
+    /// per-provider in `WireProviderAuthStatus.canBrokerLogin`, not here. Omitted ⇒ `false`.
+    public let canBrokerAgentLogin: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -240,7 +247,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canStreamComposer: Bool = false,
         canAcknowledgeDispatch: Bool = false,
         canSyncSettings: Bool = false,
-        canDirectConnect: Bool = false
+        canDirectConnect: Bool = false,
+        canBrokerAgentLogin: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -262,6 +270,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canAcknowledgeDispatch = canAcknowledgeDispatch
         self.canSyncSettings = canSyncSettings
         self.canDirectConnect = canDirectConnect
+        self.canBrokerAgentLogin = canBrokerAgentLogin
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -273,6 +282,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canCreateProjects
         case canCast, canStreamComposer, canAcknowledgeDispatch, canSyncSettings
         case canDirectConnect
+        case canBrokerAgentLogin
     }
 
     public init(from decoder: Decoder) throws {
@@ -312,6 +322,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canSyncSettings) ?? false
         self.canDirectConnect =
             try c.decodeIfPresent(Bool.self, forKey: .canDirectConnect) ?? false
+        self.canBrokerAgentLogin =
+            try c.decodeIfPresent(Bool.self, forKey: .canBrokerAgentLogin) ?? false
     }
 }
 

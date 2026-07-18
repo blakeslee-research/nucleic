@@ -226,6 +226,31 @@ public protocol SyncHostBridge: Sendable {
     /// advertise `canAcknowledgeDispatch`.
     func startChatAcknowledged(_ request: StartChatRequest, requestID: String) async -> WireChatStarted
 
+    // MARK: Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md)
+    // All defaulted so bridges that don't broker sign-in keep compiling — they just shouldn't
+    // advertise `canBrokerAgentLogin`.
+
+    /// Start one remote sign-in attempt (`ClientMsg.agentLoginBegin`): run the provider's OAuth
+    /// flow host-side, pushing the consent challenge — and eventually the result — back at the
+    /// initiating connection through `send`. MUST return promptly (kick the flow off in a task):
+    /// the caller is the connection's serial dispatch loop, and the flow blocks for minutes
+    /// awaiting the browser round-trip — including the `agentLoginCallback` that arrives on this
+    /// same loop. Defaulted to an immediate failed result.
+    func beginAgentLogin(
+        _ request: WireAgentLoginBegin, from deviceID: String,
+        send: @escaping @Sendable (HostMsg) async -> Void
+    ) async
+    /// The captured redirect for an in-flight attempt (`ClientMsg.agentLoginCallback`) — resume
+    /// the flow awaiting it. Correlated by `requestID`; stale/unknown ids are dropped. Defaulted
+    /// no-op.
+    func deliverAgentLoginCallback(_ callback: WireAgentLoginCallback) async
+    /// The device abandoned an attempt (`ClientMsg.agentLoginCancel`) — discard its PKCE state;
+    /// the flow answers with a failed result. Defaulted no-op.
+    func cancelAgentLogin(requestID: String) async
+    /// The host's per-provider install/auth state for the `HostMsg.agentAuthStatus` push (sent
+    /// post-hello and re-broadcast on change). Empty ⇒ nothing pushed. Defaulted empty.
+    func providerAuthStatuses() async -> [WireProviderAuthStatus]
+
     // MARK: Account-level synced settings (SyncedSettings)
 
     /// The account-level synced settings this host currently holds — stamped into
@@ -307,6 +332,17 @@ extension SyncHostBridge {
 
     public var syncedSettings: SyncedSettings { get async { .default } }
     public func updateSyncedSettings(_ settings: SyncedSettings) async {}
+
+    public func beginAgentLogin(
+        _ request: WireAgentLoginBegin, from deviceID: String,
+        send: @escaping @Sendable (HostMsg) async -> Void
+    ) async {
+        await send(.agentLoginResult(WireAgentLoginResult(
+            requestID: request.requestID, error: "This host can't broker agent sign-in.")))
+    }
+    public func deliverAgentLoginCallback(_ callback: WireAgentLoginCallback) async {}
+    public func cancelAgentLogin(requestID: String) async {}
+    public func providerAuthStatuses() async -> [WireProviderAuthStatus] { [] }
 }
 
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's

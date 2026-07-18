@@ -223,6 +223,44 @@ public actor ClaudeCredentialBroker {
             rawCode: pasted, pkce: pkce, redirectURI: ClaudeOAuth.consoleRedirect)
     }
 
+    /// Run the Claude sign-in with a REMOTE browser + redirect capture (remote agent sign-in,
+    /// docs/REMOTE_AGENT_LOGIN.md): the initiating device opens the consent URL and captures the
+    /// redirect — on its own loopback when it bound a port (the browser runs on the device, so
+    /// `localhost` in the redirect resolves there), else via Anthropic's console paste-back page.
+    /// This host keeps everything secret: PKCE, the exchange, persistence. `capture` suspends for
+    /// the whole browser round-trip; the login timeout backstops an abandoned attempt.
+    public func loginRemotely(
+        boundLoopbackPort: UInt16?, capture: @escaping RemoteLoginCapture
+    ) async -> LoginResult {
+        await acquireOperation()
+        defer { releaseOperation() }
+
+        let pkce = ClaudeOAuth.PKCE.generate()
+        let redirectURI: String
+        let captureSpec: RemoteLoginChallenge.Capture
+        if let port = boundLoopbackPort {
+            redirectURI = "http://localhost:\(port)/callback"
+            captureSpec = .loopback(port: port, path: "/callback")
+        } else {
+            redirectURI = ClaudeOAuth.consoleRedirect
+            captureSpec = .pasteCode
+        }
+        let challenge = RemoteLoginChallenge(
+            authorizeURL: ClaudeOAuth.authorizeURL(redirectURI: redirectURI, pkce: pkce),
+            capture: captureSpec)
+
+        guard let captured = await remoteCaptureWithDeadline(
+            challenge, capture: capture, timeoutNanos: loginTimeoutNanos)
+        else { return .failed("Claude sign-in was cancelled") }
+        // Loopback captures carry the redirect's state; verify it binds to THIS attempt. A
+        // pasted `code#state` blob rides whole in `code` (state nil) — `finishLogin` parses it,
+        // exactly as the local paste fallback does.
+        if let state = captured.state, state != pkce.state {
+            return .failed("Claude sign-in response did not match this request")
+        }
+        return await finishLogin(rawCode: captured.code, pkce: pkce, redirectURI: redirectURI)
+    }
+
     /// Exchange the captured code and persist the resulting credential.
     private func finishLogin(
         rawCode: String, pkce: ClaudeOAuth.PKCE, redirectURI: String
