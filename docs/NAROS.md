@@ -11,9 +11,12 @@ into the build: the **divert must be the image's final configure step** (apt's c
 order otherwise runs remaining Debian postinsts under nash — hence
 `profiles/<tier>.late-pkgs` + the dpkg-i finish hook), and a real nash byte-mangling
 divergence (**D2**, `shell/corpus/DIVERGENCES.md`: non-ASCII bytes re-encoded through
-`read`/`echo` — found when `ca-certificates`' postinst broke; blocks the M3 forcing
-gates until fixed). Remaining for N0/N1 exit: first CI run green (incl. amd64),
-R2/apt.naros.dev hosting + signing key provisioned, D2 fixed + corpus case added. narOS ("**n**ucleic **a**gent **r**untime OS") is a Debian-derived Linux
+`read` — found when `ca-certificates`' postinst broke). **D2 is fixed in the fork**
+(incremental UTF-8 decode in the read builtin; corpus now 97/97 incl. three new
+`utf8-*` cases; compat-suite failure set identical to pristine baseline;
+`update-ca-certificates` green under nash). Remaining for N0/N1 exit — operator
+infra only: first CI run green (incl. amd64), apt signing key + repo secrets, R2
+bucket + apt domain provisioned. narOS ("**n**ucleic **a**gent **r**untime OS") is a Debian-derived Linux
 distribution purpose-built as the home for Nucleic's agents: the OS inside sandbox
 containers, the cloud runner, agent-created `linux_container`s, and (in a later phase) the
 Linux VM guest. It ships **nash** ([NASH.md](NASH.md)) as the forced default shell, a
