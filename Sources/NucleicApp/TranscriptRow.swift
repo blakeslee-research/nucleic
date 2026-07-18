@@ -943,12 +943,21 @@ private struct UserMessageBubble: View {
 
     /// A measurement-only copy of the bubble text, matching the visible text's spacing and
     /// padding so its wrapped height matches what the user sees.
+    ///
+    /// `fixedSize(vertical:)` is load-bearing: the probe rides as a `.background` of the *already
+    /// line-limited* visible text, so the background is proposed that clamped height. Without this,
+    /// the unbounded (`limit == nil`) copy would be squeezed into the clamped height and truncate —
+    /// reporting the *collapsed* height as the full height, leaving `isTruncated` permanently false
+    /// and the "Show more" button hidden even while the text is clipped. Taking the ideal vertical
+    /// size lets it measure the true full height; horizontal stays flexible so it still wraps at the
+    /// bubble's width.
     private func probeText(limit: Int?) -> some View {
         Text(text)
             .lineSpacing(4)
             .lineLimit(limit)
             .padding(.horizontal, 10).padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .topLeading)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
