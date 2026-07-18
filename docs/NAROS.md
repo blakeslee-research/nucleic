@@ -21,6 +21,7 @@ image consumers), [OBSERVABILITY_AND_TESTING.md](OBSERVABILITY_AND_TESTING.md).
 | --- | --- |
 | Lineage | **Debian-derived**, from **trixie (Debian 13)** — apt-native, keeps NASH.md's `dpkg-divert` forcing design, fresh base with long runway |
 | Scope | **All Linux surfaces** — sandbox image, runner image, `linux_container` default, and the Linux VM guest (VM is a later phase, §7.4) |
+| VM desktop GNOME | **GNOME 50 forced** — the naros-vm desktop flavor ships GNOME 50/Mutter (the semantic agent's target), sourced from a pinned Debian forky/testing snapshot, with a self-built `naros-desktop` backport pocket as fallback (§7.4) |
 | Mutability | **Fully mutable** — agents keep root-capable apt + language package managers; Nucleic-critical paths protected by diverts/holds, not immutability |
 | Rootfs build | **mmdebstrap against a pinned snapshot.debian.org date** + Nucleic apt overlay — a real distro build, not a Dockerfile on someone else's base |
 | Init | **Custom `naros-init`** (small Rust supervisor) on every container surface; VM desktop flavor keeps systemd with naros-init as a supervised role unit (§5) |
@@ -86,7 +87,8 @@ narOS derives from **Debian 13 (trixie)**. Rationale: apt is what agents know; t
 nash forcing design (NASH.md §7.1) is built on `dpkg-divert`; trixie is the current stable
 with the longest runway (gcc 14, Python 3.13) and adopting it now folds the
 bookworm→trixie migration into narOS validation (corpus replay + dogfood) instead of a
-separate future flag day.
+separate future flag day. (The one deliberate exception: the VM desktop flavor's GNOME
+stack, which is forced to GNOME 50 and sourced newer than trixie — §7.4.)
 
 Every narOS release builds against a **pinned `snapshot.debian.org` date**. The pin is the
 release's identity: two builds of `naros 26.07` see byte-identical Debian package lists.
@@ -317,18 +319,38 @@ boot, payload disk, firstboot provisioning — but the payload rootfs tarball be
 meta-package encodes what the script hand-installs today: agent, sudoers, toolchain,
 desktop stack, AT-SPI switches, Firefox-from-Mozilla-apt).
 
-**Flavor gating (important):** the current guest is pinned **Ubuntu 26.04 with GNOME 50**
-because the semantic agent targets GNOME 50/Mutter
-([LINUX_VM_SEMANTIC_AGENT.md](LINUX_VM_SEMANTIC_AGENT.md)); **trixie ships GNOME 48**.
-So:
+**GNOME 50 is forced (locked).** The semantic agent targets GNOME 50/Mutter
+([LINUX_VM_SEMANTIC_AGENT.md](LINUX_VM_SEMANTIC_AGENT.md)) — it's why the current guest
+pins Ubuntu 26.04 — and **trixie only ships GNOME 48**, so the narOS desktop flavor does
+not wait for Debian stable to catch up; it ships GNOME 50 from day one and the Ubuntu pin
+retires on the narOS schedule, not GNOME's migration schedule. Sourcing, in order of
+preference:
 
-- `naros-vm` lands **headless-capable first** — everything below the desktop (rootfs,
-  identity, nash, agent, exec path) converges on narOS.
-- The **desktop flavor** is gated on semantic-agent compatibility: either the a11y agent
-  gains GNOME-48 support, or the desktop stack waits for a Debian release/backport
-  carrying the targeted Mutter. Until that gate clears, the *desktop* VM stays on the
-  pinned Ubuntu image — narOS still wins the container surfaces (the overwhelming
-  majority of agent shell activity) in the meantime.
+1. **Primary — pinned forky/testing snapshot for the desktop flavor.** The naros-vm
+   desktop rootfs builds from a pinned `snapshot.debian.org` date of **Debian forky
+   (testing)** whose GNOME stack is at 50 (mutter, gnome-shell, gjs, gtk4, libadwaita,
+   gdm3, at-spi). Same reproducibility discipline as trixie builds — a testing *snapshot*
+   is frozen, so "testing churn" doesn't apply within a release; churn is absorbed
+   deliberately at each new snapshot pin. The whole desktop rootfs comes from one
+   coherent pocket (no trixie/forky ABI mixing — pulling GNOME alone into trixie would
+   drag glibc and half the library stack anyway).
+2. **Fallback — `naros-desktop` backport pocket.** If the pinned-date forky GNOME stack
+   is not yet fully at 50 (or a forky freeze stalls it), CI rebuilds the GNOME 50 stack
+   (from Debian experimental / Ubuntu 26.04 sources) into a dedicated `naros-desktop`
+   component of our apt repo, layered onto the forky base. This is a maintenance cost we
+   accept only for the delta packages, only until the primary path covers them.
+
+Flavor split, restated:
+
+- **Headless flavor** (exec-only guests): pure trixie, identical base to the container
+  tiers — lands first (N4).
+- **Desktop flavor**: forky-snapshot base + GNOME 50 as above (N5). The container tiers
+  are *never* affected by the forky pocket — trixie stays their base. Divergence between
+  the two flavors is limited to the base snapshot; the Nucleic layer (nash, naros-init,
+  agent, tier metas, identity) is the same packages from the same repo.
+
+Semantic-agent validation (AT-SPI tree parity, `mutter-geometry-helper` against forky's
+Mutter build) moves from being a *gate on shipping* to being N5's **acceptance test**.
 
 ---
 
@@ -379,7 +401,7 @@ docs/NAROS.md                  # this doc
 | **N2 — naros-agent ≙ nash M3** | Full agent tier (toolchains, CLI kit, mise, caches, agent user, agent CLIs, Playwright); nash forced via divert; naros-init as container PID 1; host-side swap (`Project.swift` pin, NASH.md §7.2 argv/passwd changes, §7.6 probe fast-path); `legacyShell` rollback lever live | Tool-inventory parity vs `nucleic-sandbox:v7`; **nash M3 gates**: ≥99% corpus parity in-image, <3% overhead, one clean dogfood week, zero unresolved fallback regressions |
 | **N3 — runner** | `nucleic-runner` rebased FROM naros-agent (amd64); Cloudflare push; a Covalence session end-to-end on narOS | Runner enrolls, pairs, runs a session; amd64 event stream in feed |
 | **N4 — VM (headless scope)** | naros-vm rootfs artifact + `naros-tier-vm`; two-phase build consumes it; provisioning script reduced to the meta-package + firstboot glue; nash forced in guest (NASH.md M4 alignment) | `linux_vm_exec` on a narOS guest with feed events; provisioning script <25% of current size |
-| **N5 — VM desktop (gated)** | Desktop flavor once the semantic-agent/GNOME gate (§7.4) clears; Ubuntu pin retired | Semantic agent parity on the narOS desktop guest |
+| **N5 — VM desktop (GNOME 50)** | Desktop flavor on the pinned forky snapshot with GNOME 50 (fallback: `naros-desktop` backport pocket, §7.4); Ubuntu pin retired | GNOME 50/Mutter running in-guest; semantic agent + `mutter-geometry-helper` parity vs the Ubuntu guest; computer-use screenshot/input flows green |
 | **N6 — distro polish** | edge channel cadence automated; in-place `apt upgrade` of Nucleic components exercised in dogfood; manifest consumed by agent prompts/host probe; SBOM emission | Two consecutive stable releases shipped purely through the channel machinery |
 
 Sequencing with nash: N0–N1 can proceed **now** (they don't depend on nash M2's data-flow
@@ -419,7 +441,8 @@ the hypothetical `nucleic-sandbox:v8` — there is no separate v8.
 | --- | --- |
 | trixie base bump breaks agent workflows (tool versions, python 3.13, gcc 14) | Corpus replay + parity sweep run *in the new image* before any pin flip; `edge` dogfood week; rollback = repoint one image pin (old v7 image remains published) |
 | Two risky changes ride one release (base bump + nash forcing) | Deliberate (one migration, locked); mitigated by nash's independent M0–M2 validation, the `NUCLEIC_NASH_DISABLE` / `legacyShell` levers isolating shell regressions from image regressions, and v7 rollback isolating the rest |
-| Desktop VM: Debian's GNOME lags the semantic agent's GNOME 50 target | Flavor gating (§7.4): headless narOS VM first; desktop stays pinned-Ubuntu until the a11y gate clears — scoped, explicit, no regression |
+| Desktop flavor rides Debian testing (forky) to force GNOME 50 | Snapshot pinning freezes each release (testing churn only enters at a deliberate re-pin); the forky pocket is confined to the desktop VM flavor — containers/headless stay trixie; N5 acceptance = semantic-agent parity vs the Ubuntu guest; the pinned Ubuntu image remains a published rollback until N5 exits |
+| GNOME 50 not fully migrated in forky at pin time (or a freeze stalls it) | Fallback pocket (§7.4): CI rebuilds the missing GNOME 50 packages from experimental/Ubuntu sources into `naros-desktop`; scope limited to the delta and retired once forky catches up |
 | apt signing key compromise / repo hygiene | Key in CI secrets only, scoped publish credentials, key rotation drill in N6; images pin the key via `naros-keyring` so a repo hijack alone can't inject packages |
 | Image size creep (rust + go + caches + chromium) | Size budget asserted in CI per tier with a diff report per release; caches pre-seeded selectively (registry indexes, not the world); tiering keeps `naros-base` small for `linux_container` cold pulls |
 | naros-init PID-1 subtleties (reaping, signal forwarding, tty) | Tiny scope by design (supervise + reap, no policy); Rust; dedicated `ContainerSandboxTests`; fallback: engine can revert to the sleep-loop keepalive per session |
