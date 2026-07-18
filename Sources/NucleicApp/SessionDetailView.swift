@@ -1986,7 +1986,9 @@ struct ApprovalBar: View {
                 // to run on the host, pretty-formatted, instead of the raw `{"command": …}` JSON.
                 HostExecCard(
                     command: hostExecCommand, toolName: request.toolName,
-                    reason: hostExecReason, reasonAudit: reasonAudit, tint: palette.attention)
+                    reason: hostExecReason, reasonAudit: reasonAudit, tint: palette.attention,
+                    projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
+                    worktreeRoot: store.openSession?.worktreePath)
                 .task(id: request.id) {
                     // Cross-check the agent's reason against the command on-device, so a reason
                     // that doesn't match what the command does is flagged before approval. Runs

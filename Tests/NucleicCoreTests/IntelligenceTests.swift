@@ -319,6 +319,40 @@ struct IntelligenceTests {
         #expect(HeuristicSummary.displayPath("/repo/file.swift", relativeTo: nil) == "file.swift")
     }
 
+    @Test func abbreviatePathAnchorsAtWorktreeProjectOrHome() {
+        let project = "/Users/uname/projects/proj1"
+        let worktree = "/Users/uname/projects/proj1/.nucleic/worktrees/amber-koala"
+
+        // A path inside the session's worktree anchors at the worktree name, dropping the
+        // ".nucleic/worktrees/" plumbing above it.
+        #expect(HeuristicSummary.abbreviatePath(
+            worktree + "/Sources/x.swift", worktree: worktree, project: project)
+            == "amber-koala/Sources/x.swift")
+        // The worktree root itself → just its name.
+        #expect(HeuristicSummary.abbreviatePath(worktree, worktree: worktree, project: project)
+            == "amber-koala")
+        // A *sibling* worktree (same base, different name) anchors at its own name too.
+        #expect(HeuristicSummary.abbreviatePath(
+            "/Users/uname/projects/proj1/.nucleic/worktrees/blue-otter/a",
+            worktree: worktree, project: project) == "blue-otter/a")
+
+        // A path in the project but outside any worktree keeps the project folder as the anchor.
+        #expect(HeuristicSummary.abbreviatePath(
+            project + "/subdir", worktree: worktree, project: project) == "proj1/subdir")
+        #expect(HeuristicSummary.abbreviatePath(
+            "/Users/uname/projects/proj1/subdir", worktree: nil, project: project) == "proj1/subdir")
+
+        // Elsewhere under home → "~/…"; fully outside → verbatim; relative → unchanged.
+        #expect(HeuristicSummary.abbreviatePath(
+            "/Users/uname/Downloads/x", worktree: worktree, project: project) == "~/Downloads/x")
+        #expect(HeuristicSummary.abbreviatePath(
+            "/opt/tools/bin", worktree: worktree, project: project) == "/opt/tools/bin")
+        #expect(HeuristicSummary.abbreviatePath(
+            "the repository root", worktree: worktree, project: project) == "the repository root")
+        // No anchors: an absolute path is left as-is.
+        #expect(HeuristicSummary.abbreviatePath("/x/y", worktree: nil, project: nil) == "/x/y")
+    }
+
     @Test func aiEligibilityNeverIncludesReadAndRespectsScope() {
         let reads = [
             ToolCall(toolCallID: "1", name: "Read", input: ["file_path": "/r/A.swift"]),

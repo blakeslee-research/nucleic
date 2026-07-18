@@ -284,7 +284,9 @@ struct TranscriptRow: View, Equatable {
             environment: HostCommandSummary.hostDisplayEnvironment(workingDirectory: cwd))
         return HostExecToolCard(
             command: resolved, output: output, finished: finished, isError: result?.isError == true,
-            onSkip: onSkip)
+            onSkip: onSkip,
+            projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
+            worktreeRoot: store.openSession?.worktreePath)
     }
 
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's
