@@ -2163,11 +2163,23 @@ public actor ClaudeCodeBackend: AgentBackend {
             // still carries the container's name.
             announceLifecycleTransition(
                 "Creating the Linux container from \(image)…", icon: "shippingbox")
+            // The session runs in a linked git worktree, whose `.git` is a file pointing at the
+            // repo's common git dir (`<repo>/.git`) — a SIBLING of the worktree, not underneath it.
+            // Mounting only the worktree subtree leaves git unable to follow that pointer, so every
+            // in-container `git` fails with `fatal: not a git repository: <repo>/.git/worktrees/…`.
+            // Also mount the common dir at its identical host path (when it lies outside the
+            // worktree) so the worktree's absolute pointers resolve; the per-worktree git dir lives
+            // under it, so the one mount covers both. Writable, to match the worktree mount (so the
+            // agent can commit/merge from the throwaway container).
+            var mounts = [ContainerSpec.Mount(
+                host: hostWorktree, container: hostWorktree, readOnly: false)]
+            if let gitMount = GitDirResolver.commonDirMount(forWorktree: hostWorktree) {
+                mounts.append(gitMount)
+            }
             let spec = ContainerSpec(
                 name: logical,
                 image: image,
-                mounts: [ContainerSpec.Mount(
-                    host: hostWorktree, container: hostWorktree, readOnly: false)],
+                mounts: mounts,
                 workdir: hostWorktree,
                 env: [:],
                 idleTimeout: TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds),
