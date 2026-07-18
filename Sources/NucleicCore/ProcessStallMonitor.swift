@@ -1,32 +1,41 @@
 import Foundation
 
 /// Thresholds for ``ProcessStallMonitor``. Two independent conditions must both hold before the user
-/// is bothered: the process has produced no output for at least `idleThreshold`, **and** (when CPU is
-/// samplable) it has been burning less than `cpuFractionThreshold` of one core continuously for at
-/// least `lowCPUSustainNanos`. The idle threshold is the "no output" timer; the CPU-sustain window is
-/// a confirmation guard so a command that goes quiet on stdout but is still busy (or that briefly
-/// dips) never trips it. Defaults aim at 300s of genuine silence with ≥60s of near-zero CPU.
+/// is bothered: the process has produced no output for at least `idleThreshold`, **and** (when the
+/// pid is host-samplable) it has been *resource-quiet* — burning less than `cpuFractionThreshold` of
+/// one core **and** moving less than `ioByteThreshold` of disk I/O per sample — continuously for at
+/// least `lowCPUSustainNanos`. The idle threshold is the "no output" timer; the resource-sustain
+/// window is a confirmation guard so a command that goes quiet on stdout but is still busy — whether
+/// CPU-bound (a compile) or I/O-bound (a registry push streaming blobs at near-zero CPU) — never
+/// trips it. Defaults aim at 300s of genuine silence with ≥60s of near-zero CPU *and* I/O.
 public struct ProcessStallConfig: Sendable {
     public var sampleIntervalNanos: UInt64
     public var idleThresholdNanos: UInt64
     /// Fraction of a single core (0…1). 0.02 ≈ 2% — high enough to ignore a mostly-idle process
     /// that still ticks (a poll loop), low enough that a genuinely working command clears it.
     public var cpuFractionThreshold: Double
-    /// The process must stay under `cpuFractionThreshold` continuously for at least this long before
-    /// an alert fires. A single sample over the threshold resets the window. When the pid isn't
-    /// CPU-samplable (guest/VM handles) this is trivially satisfied and detection falls back to
-    /// output-idle alone.
+    /// Disk-I/O bytes (read + written) per sample interval below which the process tree counts as
+    /// I/O-quiet. A command moving real data at near-zero CPU — a `cctl images push` reading blobs
+    /// from the content store, a slow copy — clears this and is spared, which CPU alone cannot do.
+    /// When the pid isn't I/O-samplable (guest/VM handles) this signal is simply absent.
+    public var ioByteThreshold: UInt64
+    /// The process must stay resource-quiet (under both `cpuFractionThreshold` and `ioByteThreshold`)
+    /// continuously for at least this long before an alert fires. A single busy sample — CPU *or*
+    /// I/O — resets the window. When the pid isn't host-samplable (guest/VM handles) this is trivially
+    /// satisfied and detection falls back to output-idle alone.
     public var lowCPUSustainNanos: UInt64
 
     public init(
         sampleIntervalNanos: UInt64 = 5 * 1_000_000_000,
         idleThresholdNanos: UInt64 = 300 * 1_000_000_000,
         cpuFractionThreshold: Double = 0.02,
+        ioByteThreshold: UInt64 = 64 * 1024,
         lowCPUSustainNanos: UInt64 = 60 * 1_000_000_000
     ) {
         self.sampleIntervalNanos = sampleIntervalNanos
         self.idleThresholdNanos = idleThresholdNanos
         self.cpuFractionThreshold = cpuFractionThreshold
+        self.ioByteThreshold = ioByteThreshold
         self.lowCPUSustainNanos = lowCPUSustainNanos
     }
 
@@ -43,8 +52,8 @@ public enum StallResolution: String, Sendable {
 
 /// Watches one already-launched process for a hang and reports it, without ever touching it: the
 /// caller decides what to do (surface an alert, offer a kill). It samples on a fixed interval until
-/// the process exits, combining two signals — time since last output (``ProcessHandle/lastActivityNanos``)
-/// and, when the pid is host-samplable, CPU burned since the last sample. `onStall` fires at most
+/// the process exits, combining signals — time since last output (``ProcessHandle/lastActivityNanos``)
+/// and, when the pid is host-samplable, CPU **and** disk-I/O bytes since the last sample. `onStall` fires at most
 /// once per stalled stretch; if the process recovers it fires `onResolve(.resumed)` and re-arms, and
 /// on exit it fires `onResolve(.exited)` — but only if it had alerted, so a healthy command that
 /// simply finishes reports nothing.
@@ -57,6 +66,16 @@ public final class ProcessStallMonitor: @unchecked Sendable {
     /// Cumulative CPU-nanos sampler for the process tree, or `nil` when the pid isn't host-samplable
     /// (guest/VM handles) — then detection uses output-idle alone.
     private let cpuSampler: (@Sendable () -> UInt64)?
+    /// Cumulative disk-I/O-bytes sampler for the process tree, or `nil` when the pid isn't
+    /// host-samplable — the second resource signal alongside CPU, so an I/O-bound-but-quiet command
+    /// (a registry push at near-zero CPU) isn't mistaken for wedged.
+    private let ioSampler: (@Sendable () -> UInt64)?
+    /// Whether time-since-output counts toward the stall verdict. `false` when the command's own
+    /// terminal pipeline stage withholds output by construction — a non-follow `tail`/`head` buffers
+    /// its whole input until EOF, so the captured stream is silent no matter how alive the command
+    /// is. Then the verdict rests on the resource signals (CPU/I/O) alone. Ignored — output-idle is
+    /// always honored — when there is no resource sampler at all, or the check would have no signal.
+    private let outputIdleCounts: Bool
     private let onStall: @Sendable (Int) async -> Void
     private let onResolve: @Sendable (StallResolution) async -> Void
 
@@ -70,12 +89,16 @@ public final class ProcessStallMonitor: @unchecked Sendable {
         handle: any ProcessHandle,
         config: ProcessStallConfig = .default,
         cpuSampler: (@Sendable () -> UInt64)? = nil,
+        ioSampler: (@Sendable () -> UInt64)? = nil,
+        outputIdleCounts: Bool = true,
         onStall: @escaping @Sendable (_ idleSeconds: Int) async -> Void,
         onResolve: @escaping @Sendable (StallResolution) async -> Void
     ) {
         self.handle = handle
         self.config = config
         self.cpuSampler = cpuSampler
+        self.ioSampler = ioSampler
+        self.outputIdleCounts = outputIdleCounts
         self.onStall = onStall
         self.onResolve = onResolve
     }
@@ -103,32 +126,52 @@ public final class ProcessStallMonitor: @unchecked Sendable {
     }
 
     private func runLoop() async {
-        // How many consecutive under-threshold CPU samples make up the sustain window. At least one,
-        // so a sub-interval sustain setting still requires a real sample.
-        let lowCPUSamplesNeeded = max(
-            1, Int(config.lowCPUSustainNanos / max(1, config.sampleIntervalNanos)))
-        var lowCPUStreak = 0
+        // Output-idle is our only signal when nothing is resource-samplable, so honor it then even if
+        // the caller asked to discount it (a `tail`-wrapped container/VM command still needs *some*
+        // signal). With a sampler present, `outputIdleCounts == false` means the captured stream is
+        // silent by construction and the verdict rests on CPU/I/O alone.
+        let hasResourceSampler = cpuSampler != nil || ioSampler != nil
+        let countOutputIdle = outputIdleCounts || !hasResourceSampler
+        // When output-idle is discounted, the resource-quiet window must itself span the idle
+        // threshold before we conclude "wedged" — otherwise the shorter sustain window would fire far
+        // too eagerly on a command that is simply slow and quiet. Otherwise the normal sustain governs.
+        let sustainNanos = countOutputIdle
+            ? config.lowCPUSustainNanos
+            : max(config.lowCPUSustainNanos, config.idleThresholdNanos)
+        // How many consecutive resource-quiet samples make up the sustain window. At least one, so a
+        // sub-interval sustain setting still requires a real sample.
+        let quietSamplesNeeded = max(1, Int(sustainNanos / max(1, config.sampleIntervalNanos)))
+        var quietStreak = 0
         var lastCPU: UInt64? = cpuSampler?()
+        var lastIO: UInt64? = ioSampler?()
         while true {
             try? await Task.sleep(nanoseconds: config.sampleIntervalNanos)
             if lock.withLock({ finished }) || Task.isCancelled { return }
 
             let idleNanos = DispatchTime.now().uptimeNanoseconds &- handle.lastActivityNanos
-            var lowCPU = true
+            // Busy if EITHER resource signal is above its threshold this sample: CPU-bound work and
+            // I/O-bound work both count as alive. Absent samplers contribute nothing (stay quiet).
+            var busy = false
             if let cpuSampler {
                 let now = cpuSampler()
                 let delta = now >= (lastCPU ?? now) ? now &- (lastCPU ?? now) : 0
                 lastCPU = now
                 let fraction = Double(delta) / Double(config.sampleIntervalNanos)
-                lowCPU = fraction < config.cpuFractionThreshold
+                if fraction >= config.cpuFractionThreshold { busy = true }
             }
-            // A single busy sample resets the CPU-sustain window, so we only alert once CPU has been
-            // near-zero continuously long enough. Idle is monotonic in real output, so its own
+            if let ioSampler {
+                let now = ioSampler()
+                let delta = now >= (lastIO ?? now) ? now &- (lastIO ?? now) : 0
+                lastIO = now
+                if delta >= config.ioByteThreshold { busy = true }
+            }
+            // A single busy sample resets the resource-sustain window, so we only alert once the tree
+            // has been quiet continuously long enough. Idle is monotonic in real output, so its own
             // threshold needs no such streak.
-            lowCPUStreak = lowCPU ? lowCPUStreak + 1 : 0
+            quietStreak = busy ? 0 : quietStreak + 1
 
-            let stalled = idleNanos >= config.idleThresholdNanos
-                && lowCPUStreak >= lowCPUSamplesNeeded
+            let idleStalled = countOutputIdle ? idleNanos >= config.idleThresholdNanos : true
+            let stalled = idleStalled && quietStreak >= quietSamplesNeeded
             if stalled {
                 let fire = lock.withLock { () -> Bool in
                     guard !finished, !alerted else { return false }

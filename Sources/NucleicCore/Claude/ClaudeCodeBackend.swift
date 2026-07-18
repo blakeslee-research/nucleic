@@ -2470,15 +2470,24 @@ public actor ClaudeCodeBackend: AgentBackend {
             let stallID = UUID().uuidString
             let stallLabel = Self.hostCommandLabel(command)
             let cpuSampler: (@Sendable () -> UInt64)?
+            let ioSampler: (@Sendable () -> UInt64)?
             if handle.supportsHostCPUSampling {
                 let pid = handle.processID
                 cpuSampler = { hostProcessTreeCPUNanos(of: pid) }
+                ioSampler = { hostProcessTreeIOBytes(of: pid) }
             } else {
                 cpuSampler = nil
+                ioSampler = nil
             }
+            // When the pipeline's terminal stage is a non-follow `tail`/`head`, it buffers its whole
+            // input until EOF, so the captured stdout is silent by construction — "no output" is then
+            // a meaningless liveness signal, and the stall verdict must rest on CPU/I/O alone.
+            let outputIdleCounts = !Self.terminalStageBuffersOutput(command)
             let stallMonitor = ProcessStallMonitor(
                 handle: handle,
                 cpuSampler: cpuSampler,
+                ioSampler: ioSampler,
+                outputIdleCounts: outputIdleCounts,
                 onStall: { [weak self] idleSeconds in
                     await self?.reportHostStall(
                         stallID: stallID, label: stallLabel, handle: handle, idleSeconds: idleSeconds)
@@ -2527,6 +2536,30 @@ public actor ClaudeCodeBackend: AgentBackend {
         // Take the first line, then cap length so a giant one-liner doesn't blow out the note.
         let firstLine = trimmed.split(whereSeparator: \.isNewline).first.map(String.init) ?? trimmed
         return firstLine.count > 60 ? String(firstLine.prefix(60)) + "…" : firstLine
+    }
+
+    /// Whether the pipeline's *terminal* stage withholds its output until upstream EOF — a non-follow
+    /// `tail`, which can't know its "last N" lines until the stream ends and so buffers everything
+    /// until then. When it does, the captured stdout stays silent for the whole run no matter how
+    /// alive the command is, so ``ProcessStallMonitor`` must not count "no output" against it (agents
+    /// routinely wrap a long, quiet command in `| tail -6` for token thrift, which otherwise reads as
+    /// a hang). A following `tail -f`/`-F` streams and is *not* buffering; and `head`, which emits its
+    /// first N lines as they arrive, streams too — so only non-follow `tail` qualifies. Uses the same
+    /// parsed, ordered ``HostCommandSummary`` invocations the approval UI relies on, so it sees the
+    /// real last program of the pipeline.
+    static func terminalStageBuffersOutput(_ command: String) -> Bool {
+        guard let last = HostCommandSummary.summary(for: command)?.invocations.last,
+            last.program == "tail"
+        else { return false }
+        // `-f`/`-F`/`--follow`/`--retry` make tail stream; anything else buffers to EOF.
+        return !last.flags.contains { flag in
+            let name = flag.name.drop(while: { $0 == "-" })
+            if flag.name.hasPrefix("--") {
+                return name == "follow" || name == "retry"
+            }
+            // A short flag (possibly bundled, e.g. `-fn`) that includes `f`/`F` is a follow.
+            return name.contains("f") || name.contains("F")
+        }
     }
 
     /// The stall monitor observed this host command go silent + idle-CPU: raise the in-transcript

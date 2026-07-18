@@ -12,6 +12,7 @@ import Testing
         let config = ProcessStallConfig.default
         #expect(config.sampleIntervalNanos == 5 * 1_000_000_000)
         #expect(config.idleThresholdNanos == 300 * 1_000_000_000)
+        #expect(config.ioByteThreshold == 64 * 1024)
         #expect(config.lowCPUSustainNanos == 60 * 1_000_000_000)
     }
 
@@ -125,6 +126,76 @@ import Testing
         let monitor = ProcessStallMonitor(
             handle: handle, config: fastConfig,
             cpuSampler: { cpu.advance(by: 1_000_000_000) },  // ~a full core each sample
+            onStall: { _ in stalled.fire() }, onResolve: { _ in })
+        monitor.start()
+        defer { monitor.cancel() }
+        #expect(await fires(within: 300_000_000, stalled) == false)
+    }
+
+    @Test func staysQuietWhileMovingIOAtIdleCPU() async {
+        let handle = FakeHandle()
+        handle.setSilent(forNanos: 1_000_000_000)  // silent…
+        let stalled = Latch()
+        // …CPU flat (a network/registry push burns almost none), but disk I/O keeps climbing well past
+        // the byte threshold each sample, so it's plainly moving data — the `cctl images push` case.
+        let cpu = ManagedAtomicNanos()
+        let io = ManagedAtomicNanos()
+        let monitor = ProcessStallMonitor(
+            handle: handle, config: fastConfig,
+            cpuSampler: { cpu.advance(by: 0) },  // no CPU progress
+            ioSampler: { io.advance(by: 4 * 1024 * 1024) },  // 4 MiB/sample of I/O
+            onStall: { _ in stalled.fire() }, onResolve: { _ in })
+        monitor.start()
+        defer { monitor.cancel() }
+        #expect(await fires(within: 300_000_000, stalled) == false)
+    }
+
+    @Test func alertsWhenSilentAndBothResourcesQuiet() async {
+        let handle = FakeHandle()
+        handle.setSilent(forNanos: 1_000_000_000)
+        let stalled = Latch()
+        // Both samplers present but flat (no CPU, no I/O) and output silent → a genuine wedge.
+        let cpu = ManagedAtomicNanos()
+        let io = ManagedAtomicNanos()
+        let monitor = ProcessStallMonitor(
+            handle: handle, config: fastConfig,
+            cpuSampler: { cpu.advance(by: 0) }, ioSampler: { io.advance(by: 0) },
+            onStall: { _ in stalled.fire() }, onResolve: { _ in })
+        monitor.start()
+        defer { monitor.cancel() }
+        #expect(await fires(within: 1_000_000_000, stalled))
+    }
+
+    @Test func bufferingTailDiscountsOutputIdleButHonorsResources() async {
+        // A terminal `tail` withholds output, so `outputIdleCounts: false`. Even with output *fresh*
+        // (never silent), a flat-CPU/flat-I/O tree must still be judged wedged on the resource signals.
+        let handle = FakeHandle()  // fresh activity clock — not silent
+        let stalled = Latch()
+        let cpu = ManagedAtomicNanos()
+        let io = ManagedAtomicNanos()
+        let monitor = ProcessStallMonitor(
+            handle: handle, config: fastConfig,
+            cpuSampler: { cpu.advance(by: 0) }, ioSampler: { io.advance(by: 0) },
+            outputIdleCounts: false,
+            onStall: { _ in stalled.fire() }, onResolve: { _ in })
+        monitor.start()
+        defer { monitor.cancel() }
+        #expect(await fires(within: 1_000_000_000, stalled))
+    }
+
+    @Test func bufferingTailStillSparedWhileMovingIO() async {
+        // The real win: a `| tail -6`-wrapped push. Output is silent (buffered by tail), output-idle
+        // is discounted, and disk I/O is flowing → not a hang.
+        let handle = FakeHandle()
+        handle.setSilent(forNanos: 1_000_000_000)
+        let stalled = Latch()
+        let cpu = ManagedAtomicNanos()
+        let io = ManagedAtomicNanos()
+        let monitor = ProcessStallMonitor(
+            handle: handle, config: fastConfig,
+            cpuSampler: { cpu.advance(by: 0) },
+            ioSampler: { io.advance(by: 4 * 1024 * 1024) },
+            outputIdleCounts: false,
             onStall: { _ in stalled.fire() }, onResolve: { _ in })
         monitor.start()
         defer { monitor.cancel() }
