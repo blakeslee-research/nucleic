@@ -43,6 +43,11 @@ public actor ConflictCoordinator {
         await arbiter?.observeCommand(sessionID: sessionID, call: call)
     }
 
+    /// Forward a nash agent-shell event to the arbiter. Best-effort, as above.
+    public func observeShellEvent(sessionID: SessionID, call: MCPApprovalServer.ShellReportCall) async {
+        await arbiter?.observeShellEvent(sessionID: sessionID, call: call)
+    }
+
     /// Try to claim a host-run slot before a `host_exec` command runs (HOST_EXEC §concurrency).
     /// **Fail-open**: returns `.clear` when no arbiter is attached, so a coordination gap never
     /// blocks a host command.

@@ -568,7 +568,9 @@ public actor MCPApprovalServer {
     /// metadata only). Delivered over `POST /command-event`. One HTTP request may carry many
     /// (the tracer batches a whole Bash tool call), so the route fans out to one call each.
     public struct CommandReportCall: Sendable {
-        public enum Source: String, Sendable { case shim, tracer }
+        /// How the command was observed: the output-capturing shim, the bash `BASH_ENV` tracer,
+        /// or (nash) the agent shell's own exec gate (`POST /shell-event`).
+        public enum Source: String, Sendable { case shim, tracer, nash }
         /// The resolved command name (shim), or nil when only a raw command line is available
         /// (tracer) — the consumer derives it by tokenizing `commandLine`.
         public let command: String?
@@ -603,6 +605,33 @@ public actor MCPApprovalServer {
             self.stderr = stderr
             self.truncated = truncated
             self.source = source
+            self.sessionID = sessionID
+        }
+    }
+
+    /// One event decoded from a nash `shell-batch` (`POST /shell-event`; docs/NASH.md §6.1). nash
+    /// is the agent's own shell, so its exec gate reports every simple command it runs — structured
+    /// argv, cwd, exit code, duration — plus derived `cd` / names-only `export` events, compat
+    /// `fallback` warnings, and a `dropped` back-pressure counter. Delivered as a batch; the route
+    /// fans it out to one call each. Exec events converge onto the same consumer path as the git/gh
+    /// shims and the (retired) bash tracer.
+    public struct ShellReportCall: Sendable, Equatable {
+        public enum Kind: Sendable, Equatable {
+            /// A simple command that ran (external, builtin, or function).
+            case exec(argv: [String], cwd: String, exitCode: Int, durationMs: Int?)
+            /// A successful `cd`.
+            case cd(from: String, to: String)
+            /// A successful environment mutation — **names only**, never values (docs/NASH.md §5.4).
+            case export(op: String, names: [String])
+            /// nash re-execed the real bash because it could not handle `input` (docs/NASH.md §4.1).
+            case fallback(reason: String, input: String)
+            /// nash dropped `count` events under back-pressure (best-effort; docs/NASH.md §5.4).
+            case dropped(count: Int)
+        }
+        public let kind: Kind
+        public let sessionID: String?
+        public init(kind: Kind, sessionID: String?) {
+            self.kind = kind
             self.sessionID = sessionID
         }
     }
@@ -664,6 +693,8 @@ public actor MCPApprovalServer {
     public typealias GhReportHandler = @Sendable (GhReportCall) -> Void
     /// As ``GitReportHandler``, for the non-git command interceptor (`POST /command-event`).
     public typealias CommandReportHandler = @Sendable (CommandReportCall) -> Void
+    /// As ``GitReportHandler``, for the nash agent shell's exec gate (`POST /shell-event`).
+    public typealias ShellReportHandler = @Sendable (ShellReportCall) -> Void
 
     /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
     /// the MCP route, but a plain JSON POST rather than JSON-RPC.
@@ -672,6 +703,8 @@ public actor MCPApprovalServer {
     public static let ghEventPath = "/gh-event"
     /// The dedicated POST path the non-git command shims + bash tracer report to.
     public static let commandEventPath = CommandInterceptor.eventPath
+    /// The dedicated POST path the nash agent shell reports its exec gate to (docs/NASH.md §6.1).
+    public static let shellEventPath = "/shell-event"
 
     public static let toolName = "approve"
     /// Fully-qualified name passed to `--permission-prompt-tool`.
@@ -799,6 +832,7 @@ public actor MCPApprovalServer {
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
+    private var shellReportHandlers: [String: ShellReportHandler] = [:]
     /// Per-tool-call "Skip" waiters: when the user taps **Skip** on a still-running host/VM exec card
     /// in the transcript, its in-flight handler must return *early* with a synthetic "skipped" reply so
     /// the agent gives up on the (apparently stuck) call and moves on — without killing the whole turn.
@@ -1244,6 +1278,7 @@ public actor MCPApprovalServer {
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
+        shellReportHandlers.removeAll()
         // Any Skip waiters whose handler was cancelled mid-flight (so its own teardown never ran) go
         // with the reset — the calls they belonged to can no longer complete.
         skipHandlers.removeAll()
@@ -1457,6 +1492,11 @@ public actor MCPApprovalServer {
         commandReportHandlers[token] = handler
     }
 
+    /// Register the per-session nash shell-event handler (`POST /shell-event`).
+    public func registerShellReport(token: String, handler: @escaping ShellReportHandler) {
+        shellReportHandlers[token] = handler
+    }
+
     public func unregister(token: String) {
         // The token's run is over: unwind its suspended calls first (a parked `nucleic_subagent`
         // spawn, a dangling `approve`) so nothing keeps working on behalf of the dead run. The
@@ -1486,6 +1526,7 @@ public actor MCPApprovalServer {
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
+        shellReportHandlers.removeValue(forKey: token)
     }
 
     /// The MCP server entry for `--mcp-config` (inline JSON). `host` is the address the
@@ -1792,6 +1833,10 @@ public actor MCPApprovalServer {
         // The non-git command shims + bash tracer post here (not JSON-RPC).
         if request.path == Self.commandEventPath {
             return handleCommandEvent(request)
+        }
+        // The nash agent shell posts its exec gate here (not JSON-RPC).
+        if request.path == Self.shellEventPath {
+            return handleShellEvent(request)
         }
 
         let authorization = request.headers["authorization"] ?? ""
@@ -3061,6 +3106,60 @@ public actor MCPApprovalServer {
             stderr: message["stderr"]?.stringValue ?? "",
             truncated: message["truncated"]?.boolValue ?? false,
             source: .shim, sessionID: sessionID)]
+    }
+
+    /// Handle a `POST /shell-event` from the nash agent shell (docs/NASH.md §6.1): bearer-token
+    /// gated like `/git-event`. Body is a `shell-batch` (`{type, source:"nash", sessionId, shellId,
+    /// events:[…]}`), fanned out to one ``ShellReportCall`` per event. Fire-and-forget: the handler
+    /// returns immediately. Always 202s a known token (even on a malformed body) so nash never
+    /// retries or stalls; 401s an unknown one (which nash treats as "spool instead").
+    private func handleShellEvent(_ request: HTTPRequest) -> HTTPResponse {
+        let authorization = request.headers["authorization"] ?? ""
+        let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+        guard let handler = shellReportHandlers[token] else {
+            return HTTPResponse(
+                status: 401, statusText: "Unauthorized", contentType: "application/json",
+                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+        if let message = try? JSONValue(parsing: request.body) {
+            for call in Self.parseShellBatch(message) { handler(call) }
+        }
+        return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
+    }
+
+    /// Decode a nash `shell-batch` body into zero or more ``ShellReportCall``s — one per `events[]`
+    /// entry, skipping any event whose `kind` is unknown or whose required fields are absent.
+    static func parseShellBatch(_ message: JSONValue) -> [ShellReportCall] {
+        guard message["type"]?.stringValue == "shell-batch" else { return [] }
+        let sessionID = message["sessionId"]?.stringValue
+        return (message["events"]?.arrayValue ?? []).compactMap { event in
+            let kind: ShellReportCall.Kind
+            switch event["kind"]?.stringValue {
+            case "exec":
+                kind = .exec(
+                    argv: (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue },
+                    cwd: event["cwd"]?.stringValue ?? "",
+                    exitCode: event["exitCode"]?.intValue ?? 0,
+                    durationMs: event["durationMs"]?.intValue)
+            case "cd":
+                kind = .cd(
+                    from: event["from"]?.stringValue ?? "",
+                    to: event["to"]?.stringValue ?? "")
+            case "export":
+                kind = .export(
+                    op: event["op"]?.stringValue ?? "export",
+                    names: (event["names"]?.arrayValue ?? []).compactMap { $0.stringValue })
+            case "fallback":
+                kind = .fallback(
+                    reason: event["reason"]?.stringValue ?? "",
+                    input: event["input"]?.stringValue ?? "")
+            case "dropped":
+                kind = .dropped(count: event["count"]?.intValue ?? 0)
+            default:
+                return nil
+            }
+            return ShellReportCall(kind: kind, sessionID: sessionID)
+        }
     }
 
     /// A successful `tools/call` result wrapping `text` in a single MCP text content block.

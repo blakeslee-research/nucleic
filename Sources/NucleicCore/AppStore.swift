@@ -4704,6 +4704,53 @@ public final class AppStore: ConflictArbiter {
             "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(op.label, privacy: .public)")
     }
 
+    /// `ConflictArbiter`: an event the nash agent shell observed for `sessionID` (docs/NASH.md §9).
+    /// nash is the agent's own shell, so its exec gate is the ground truth for every simple command
+    /// — the convergence path that supersedes the git/gh shims and the bash tracer. Routing:
+    ///
+    ///   * `exec` of `git`/`gh` → the existing `observeGitOp`/`observeGhOp` (drives locks + autoship
+    ///     + the git/gh feed), so a shell exec of git is recorded exactly once, on the git feed.
+    ///   * any other `exec` → the existing `observeCommand` path (classify → command feed + NVRSION
+    ///     residue backstop + `CMDTRACE`), tagged `source: .nash`.
+    ///   * `cd` / `export` (names only) / `fallback` / `dropped` → `CMDTRACE`-logged for now; the
+    ///     data-flow feed rows that render them are M2 (docs/NASH.md §9.5).
+    ///
+    /// While the shims and nash coexist, exec events dedupe naturally by feed. Purely observational
+    /// for the non-git kinds.
+    public func observeShellEvent(sessionID: SessionID, call: MCPApprovalServer.ShellReportCall) async {
+        switch call.kind {
+        case .exec(let argv, let cwd, let exitCode, let durationMs):
+            guard let head = argv.first else { return }
+            if head == "git" {
+                await observeGitOp(sessionID: sessionID, argv: Array(argv.dropFirst()), exitCode: exitCode)
+                return
+            }
+            if head == "gh" {
+                await observeGhOp(sessionID: sessionID, argv: Array(argv.dropFirst()), exitCode: exitCode)
+                return
+            }
+            await observeCommand(
+                sessionID: sessionID,
+                call: MCPApprovalServer.CommandReportCall(
+                    command: nil, argv: argv, commandLine: nil, cwd: cwd, exitCode: exitCode,
+                    durationMs: durationMs, stdout: "", stderr: "", truncated: false,
+                    source: .nash, sessionID: sessionID.rawValue))
+        case .cd(let from, let to):
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cd from=\(from, privacy: .public) to=\(to, privacy: .public)")
+        case .export(let op, let names):
+            // Names only — values are never reported by nash (docs/NASH.md §5.4).
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=\(op, privacy: .public) names=\(names.joined(separator: ","), privacy: .public)")
+        case .fallback(let reason, _):
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=fallback reason=\(reason, privacy: .public)")
+        case .dropped(let count):
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=dropped count=\(count, privacy: .public)")
+        }
+    }
+
     /// Land any untracked worktree residue a shell command left behind, attributed to this session
     /// but never sweeping up a file another session currently holds a lock on (the trunk is one
     /// shared working tree). Surfaces a transcript note and arms auto-integration when it commits.

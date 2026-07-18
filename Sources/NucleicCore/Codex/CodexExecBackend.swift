@@ -272,6 +272,9 @@ public actor CodexExecBackend: AgentBackend {
                         await server.registerCommandReport(token: token) { [weak self] call in
                             Task { await self?.handleCommandReport(call) }
                         }
+                        await server.registerShellReport(token: token) { [weak self] call in
+                            Task { await self?.handleShellReport(call) }
+                        }
                         env.merge(
                             CommandInterceptor.hookEnv(
                                 host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
@@ -421,6 +424,11 @@ public actor CodexExecBackend: AgentBackend {
     private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
+    }
+
+    private func handleShellReport(_ call: MCPApprovalServer.ShellReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeShellEvent(sessionID: sessionID, call: call)
     }
 }
 

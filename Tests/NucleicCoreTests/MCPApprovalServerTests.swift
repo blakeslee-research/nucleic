@@ -1370,3 +1370,75 @@ import Testing
         }
     }
 }
+
+/// Decoding tests for the nash `shell-batch` body (`POST /shell-event`; docs/NASH.md §6.1).
+@Suite struct ShellReportParsingTests {
+    func batch(_ events: [JSONValue]) -> JSONValue {
+        .object([
+            "type": .string("shell-batch"), "source": .string("nash"),
+            "sessionId": .string("sess-1"), "shellId": .string("ab-12"),
+            "events": .array(events),
+        ])
+    }
+
+    @Test func decodesExecEvent() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("exec"), "seq": .number(1), "ts": .number(1),
+                    "argv": .array([.string("grep"), .string("-n"), .string("todo")]),
+                    "cwd": .string("/workspace"), "exitCode": .number(1),
+                    "durationMs": .number(12),
+                ])
+            ]))
+        #expect(calls.count == 1)
+        #expect(calls[0].sessionID == "sess-1")
+        #expect(
+            calls[0].kind
+                == .exec(argv: ["grep", "-n", "todo"], cwd: "/workspace", exitCode: 1, durationMs: 12))
+    }
+
+    @Test func decodesStateAndCompatEvents() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("cd"), "seq": .number(1), "ts": .number(1),
+                    "from": .string("/workspace"), "to": .string("/tmp"),
+                ]),
+                .object([
+                    "kind": .string("export"), "seq": .number(2), "ts": .number(2),
+                    "op": .string("export"), "names": .array([.string("FOO"), .string("BAR")]),
+                ]),
+                .object([
+                    "kind": .string("fallback"), "seq": .number(3), "ts": .number(3),
+                    "reason": .string("parse-error: x"), "input": .string("if then fi"),
+                ]),
+                .object([
+                    "kind": .string("dropped"), "seq": .number(4), "ts": .number(4),
+                    "count": .number(7),
+                ]),
+            ]))
+        #expect(calls.count == 4)
+        #expect(calls[0].kind == .cd(from: "/workspace", to: "/tmp"))
+        #expect(calls[1].kind == .export(op: "export", names: ["FOO", "BAR"]))
+        #expect(calls[2].kind == .fallback(reason: "parse-error: x", input: "if then fi"))
+        #expect(calls[3].kind == .dropped(count: 7))
+    }
+
+    @Test func skipsUnknownKindsAndRejectsNonBatch() throws {
+        let mixed = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object(["kind": .string("mystery")]),
+                .object([
+                    "kind": .string("exec"), "argv": .array([.string("true")]),
+                    "cwd": .string("/"), "exitCode": .number(0),
+                ]),
+            ]))
+        #expect(mixed.count == 1)
+        #expect(mixed[0].kind == .exec(argv: ["true"], cwd: "/", exitCode: 0, durationMs: nil))
+
+        let notBatch = MCPApprovalServer.parseShellBatch(
+            .object(["type": .string("command-batch"), "events": .array([])]))
+        #expect(notBatch.isEmpty)
+    }
+}

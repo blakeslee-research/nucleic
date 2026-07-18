@@ -11,9 +11,19 @@ parse-failure fallback re-execs preserved real bash after posting a `fallback`
 event; `NUCLEIC_NASH_DISABLE=1` kill switch works. Verified: 8/8 end-to-end
 observation tests (`shell/nash/tests/observe.rs`), corpus 100% with capture
 off AND on, brush compat suite unchanged vs baseline (1684/6/377/38 —
-environmental failures only). Remaining M1 (Swift half): `/shell-event` route →
-coordinator → AppStore → feed, hookEnv shell vars, tracer retirement,
-`linux_container` argv switch + nash seeding (§7.2, §9). Then M2.
+environmental failures only). M1 (Swift half) also complete: `/shell-event`
+route + `ShellReportCall` decoding (`parseShellBatch`, 3 tests) →
+`registerShellReport` in all four backends → `ConflictCoordinator` →
+`AppStore.observeShellEvent` (exec events converge onto the command/git/gh
+feeds tagged `source: .nash`; cd/export/fallback/dropped `CMDTRACE`-logged
+until M2's feed rows); `hookEnv` now wires `NUCLEIC_SHELL_HOOK_URL` +
+`NUCLEIC_SHELL_CAPTURE` always (tracer demoted to opt-in legacy);
+`linux_container` + monitor execs use `CommandInterceptor.agentShellArgv` —
+a probe that prefers `/usr/local/bin/nash` and degrades to `/bin/sh` (§7.6),
+so the switch activates the moment nash lands in an image or seed. Wire
+contract cross-checked against a real nash spool batch. Full package builds;
+MCPApprovalServer suites 33/33. Remaining for M3: nash in the sandbox image
+(v8 lockstep + divert) and boot-time seeding (§7.1, §8). Then M2 taps.
 
 `nash` ("Nucleic agent shell") is a Bourne/bash-compatible shell, forked in Rust, whose job is to make
 every shell action an agent takes *observable by construction*. Where the current shim system

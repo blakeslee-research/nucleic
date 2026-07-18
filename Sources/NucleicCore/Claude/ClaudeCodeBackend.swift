@@ -769,6 +769,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerCommandReport(token: token) { [weak self] call in
                     Task { await self?.handleCommandReport(call) }
                 }
+                // The nash agent shell's exec gate reports to `/shell-event` under the same
+                // gate/token (docs/NASH.md §6) — ground-truth exec/cd/export/fallback events for
+                // the feeds. Same fire-and-forget contract.
+                await server.registerShellReport(token: token) { [weak self] call in
+                    Task { await self?.handleShellReport(call) }
+                }
             }
             let mcpConfig = server.mcpConfigJSON(host: controlHost, port: port, token: token)
 
@@ -1476,7 +1482,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         if let name = ctx.containerName, let containerManager {
             return try await containerManager.exec(
                 name: name, workdir: ctx.workdir, env: ctx.env,
-                argv: ["/bin/sh", "-lc", command], uid: ctx.uid, gid: ctx.gid)
+                argv: CommandInterceptor.agentShellArgv(command), uid: ctx.uid, gid: ctx.gid)
         }
         let spec = ProcessSpec(
             executable: "/bin/zsh",
@@ -2546,7 +2552,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 defer { Task { await manager.finished(name: logical) } }
                 let handle = try await manager.exec(
                     name: logical, workdir: call.workdir ?? spec.workdir, env: [:],
-                    argv: ["/bin/sh", "-lc", command])
+                    argv: CommandInterceptor.agentShellArgv(command))
                 let (code, out, err) = await drainContainerExec(handle)
                 return .ran(exitCode: code, stdout: out, stderr: err)
             } catch {
@@ -3077,6 +3083,15 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
+    }
+
+    /// Forward a nash agent-shell event (`/shell-event`) to the host via the shared
+    /// `ConflictCoordinator` — the same seam as `handleCommandReport`. `AppStore` owns the
+    /// semantics: converge exec events onto the command/git/gh feeds and log shell state changes
+    /// (docs/NASH.md §9). Best-effort: dropped when there's no coordinator (pipeline tests).
+    private func handleShellReport(_ call: MCPApprovalServer.ShellReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeShellEvent(sessionID: sessionID, call: call)
     }
 
     /// NDJSON user-message envelope (ADAPTERS §1.3 — pinned by the M0 live capture).

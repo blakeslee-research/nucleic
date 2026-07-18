@@ -59,7 +59,8 @@ public enum CommandInterceptor {
     /// off, no `BASH_ENV` is set → the tracer never runs → no per-command overhead, regardless of
     /// whether the tracer script is present in the container's rootfs.
     public static func hookEnv(
-        host: String, port: UInt16, token: String, sessionID: SessionID, commandTracing: Bool
+        host: String, port: UInt16, token: String, sessionID: SessionID, commandTracing: Bool,
+        shellCapture: String = "tap"
     ) -> [String: String] {
         var env = [
             "NUCLEIC_GIT_HOOK_URL": "http://\(host):\(port)\(MCPApprovalServer.gitEventPath)",
@@ -68,9 +69,18 @@ public enum CommandInterceptor {
             "NUCLEIC_GH_HOOK_TOKEN": token,
             "NUCLEIC_SESSION_ID": sessionID.rawValue,
         ]
+        // nash agent-shell observation (docs/NASH.md §6.2). Always wired: nash reads these to
+        // report its exec gate to `POST /shell-event`. Emitting them is inert until nash is the
+        // container's shell (seeded/forced in M3) — nothing else reads `NUCLEIC_SHELL_*`. Points at
+        // the loopback control bridge, the same transport as the git/gh shims; the direct
+        // unix-socket path (`NUCLEIC_SHELL_SOCKET`) is a later container-plumbing optimization.
+        env["NUCLEIC_SHELL_HOOK_URL"] = "http://\(host):\(port)\(MCPApprovalServer.shellEventPath)"
+        env["NUCLEIC_SHELL_CAPTURE"] = shellCapture
+        env["NUCLEIC_HOOK_TOKEN"] = token
+        // The `BASH_ENV` bash tracer is superseded by nash (docs/NASH.md §1, §7.2) and retired once
+        // nash is the default shell; until then it remains opt-in behind `commandTracing`.
         if commandTracing {
             env["NUCLEIC_CMD_HOOK_URL"] = "http://\(host):\(port)\(eventPath)"
-            env["NUCLEIC_HOOK_TOKEN"] = token
             env["BASH_ENV"] = traceScriptPath
         }
         return env
@@ -208,6 +218,23 @@ public enum CommandInterceptor {
             && printf %s \(shellQuote(posterB64)) | base64 -d > \(posterPath) && chmod 0755 \(posterPath) \
             && printf %s \(shellQuote(traceB64)) | base64 -d > \(traceScriptPath) && chmod 0555 \(traceScriptPath)
             """
+    }
+
+    /// The path nash (the Nucleic agent shell, docs/NASH.md) installs at in container images /
+    /// seeded rootfs.
+    public static let nashPath = "/usr/local/bin/nash"
+
+    /// The argv for running a shell `command` inside a container under the agent shell
+    /// (docs/NASH.md §7.2): prefer nash when present (baked into the image or seeded), and
+    /// degrade transparently to `/bin/sh` when it isn't (custom images, pre-nash images —
+    /// §7.6 "never refuse to run"). The command rides as `$0` of the probe script, so it needs
+    /// no quoting and is passed to the chosen shell byte-for-byte.
+    public static func agentShellArgv(_ command: String) -> [String] {
+        [
+            "/bin/sh", "-c",
+            "if [ -x \(nashPath) ]; then exec \(nashPath) -lc \"$0\"; else exec /bin/sh -lc \"$0\"; fi",
+            command,
+        ]
     }
 
     private static func base64(_ s: String) -> String {
