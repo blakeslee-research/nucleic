@@ -1,0 +1,7 @@
+[package]
+name = "nash-observe"
+version = "0.1.0"
+edition = "2021"
+description = "nash-observe — event model, taps, batching, and transport for nash"
+license = "MIT"
+publish = false

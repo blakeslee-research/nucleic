@@ -1,6 +1,11 @@
 # nash — the Nucleic Agent Shell
 
-**Status: plan (not yet implemented).**
+**Status: M0 complete (container-side).** Vendored brush (`brush-shell-v0.4.0`)
+at `third_party/brush/`; `shell/` workspace builds a working `nash` (identity
+patch: `nash --version`, `NUCLEIC_NASH=1`); replay harness at `shell/corpus/`
+reports **94/94 = 100% parity** vs bash after fixing fork divergence D1
+(brush IFS-split literal words — `shell/corpus/DIVERGENCES.md`). Remaining M0
+tail: grow the corpus from real host-side session transcripts. Next: M1.
 
 `nash` ("Nucleic agent shell") is a Bourne/bash-compatible shell, forked in Rust, whose job is to make
 every shell action an agent takes *observable by construction*. Where the current shim system
