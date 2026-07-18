@@ -74,6 +74,11 @@ jobs:
     name: debs + apt repo
     needs: binaries
     runs-on: ubuntu-latest
+    env:
+      # The secrets context is not usable in step `if:` expressions — lower presence
+      # checks into env flags here (allowed) and test the flags below.
+      HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
+      HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -84,7 +89,7 @@ jobs:
       - name: Tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils
       - name: Import signing key
-        if: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
+        if: ${{ env.HAS_SIGNING_KEY == 'true' }}
         env:
           NAROS_APT_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY }}
           NAROS_APT_KEYID: ${{ secrets.NAROS_APT_KEYID }}
@@ -100,7 +105,7 @@ jobs:
       - name: Publish apt tree
         run: os/repo/publish.sh --channel "$CHANNEL" ${NAROS_APT_KEYID:+--sign "$NAROS_APT_KEYID"}
       - name: Sync to R2
-        if: ${{ github.event_name != 'pull_request' && secrets.R2_ACCOUNT_ID != '' }}
+        if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
