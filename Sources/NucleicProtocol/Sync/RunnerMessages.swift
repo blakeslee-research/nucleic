@@ -222,6 +222,13 @@ public struct CredentialKind: RawRepresentable, Sendable, Codable, Equatable, Ha
     public static let grokConfig = CredentialKind(rawValue: "grok-config")
     public static let xaiAPIKey = CredentialKind(rawValue: "xai-api-key")
     public static let githubToken = CredentialKind(rawValue: "github-token")
+    /// The user's whole Managed Git identity (Settings ▸ Git): the auth mode, its secret(s) —
+    /// an HTTPS token, a user `.ssh` key + passphrase, or the Nucleic-managed key — and the
+    /// signing/force-SSH/commit-identity flags, JSON-encoded. Unlike the file-native kinds this
+    /// lands into the runner's credential store + defaults so `GitHubCredentialConfig.current()`
+    /// resolves exactly as on the Mac, and every git op (clone, push, PR, commit signing) behaves
+    /// identically (docs/COVALENCE_RUNNER.md §6).
+    public static let gitCredentialBundle = CredentialKind(rawValue: "git-credential-bundle")
 }
 
 /// One manifest entry: which credential a device holds, how fresh it is, and where it came

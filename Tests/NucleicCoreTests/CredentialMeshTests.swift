@@ -80,11 +80,42 @@ struct CredentialMeshTests {
     /// Every kind the provider advertises has a runner landing row, and vice versa — the two
     /// tables stay in lockstep (a new kind needs both, or it half-works).
     @Test func providerAndVaultKindsAgree() {
-        let vaultKinds = Set(RunnerCredentialVault.landings.map(\.kind))
+        let vaultKinds = Set(RunnerCredentialVault.supportedKinds)
         let providerKinds = Set(CredentialProvider.allKinds)
         #expect(vaultKinds == providerKinds)
-        // The rotating logins mirror back; static keys don't.
+        // The rotating logins mirror back; static keys / the git bundle don't.
         #expect(Set(RunnerCredentialVault.mirrorableKinds) == [.claudeOAuth, .codexAuth])
+        // The git bundle is store-backed, so it has no file `Landing` row.
+        #expect(!RunnerCredentialVault.landings.map(\.kind).contains(.gitCredentialBundle))
+    }
+
+    /// The Git-identity bundle survives a full JSON round-trip (the sealed payload shape) with every
+    /// field — mode, secrets, and flags — intact.
+    @Test func gitBundleEncodesAndDecodes() throws {
+        let bundle = GitCredentialBundle(
+            authMode: "managed", token: "ghp_x", sshPrivateKey: nil, sshPassphrase: nil,
+            managedPrivateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nk\n-----END OPENSSH PRIVATE KEY-----",
+            managedPublicKey: "ssh-ed25519 AAAA nucleic-managed", signCommits: false,
+            ghForceSSH: true, gitForceSSH: true, availableInSandbox: false,
+            sshConfig: "Host github.com\n  Port 443", commitName: "Nucleic", commitEmail: "n@x.dev")
+        #expect(try GitCredentialBundle.decode(bundle.encoded()) == bundle)
+    }
+
+    /// A device with no usable Git credential (mode `.none` / empty slots) offers nothing to forward.
+    /// Runs in the test process's own defaults domain, so it reflects an unconfigured device.
+    @Test func gitBundleCaptureNilWhenInactive() {
+        // The test binary has no Managed Git configured, so capture is nil (nothing to forward).
+        #expect(GitCredentialBundle.capture() == nil)
+    }
+
+    /// A fresh runner (no active Git identity yet) lists the bundle in what it asks devices for, so
+    /// the clone-first dispatch can seed it before it ever tries a private clone.
+    @Test func freshRunnerAsksForGitBundle() {
+        let home = tempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
+        let vault = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
+        #expect(vault.missingKinds().contains(.gitCredentialBundle))
     }
 
     /// A newly added kind (Codex auth) lands to its CLI path and mirrors back like Claude.

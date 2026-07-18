@@ -103,6 +103,11 @@ public struct RunnerCredentialVault: Sendable {
         Landing(kind: .xaiAPIKey, relativePath: ".nucleic/xai-api-key", envVar: "XAI_API_KEY", mirrorable: false),
     ]
 
+    /// Every kind the runner can ingest — the file-native `landings` plus the store-backed Git
+    /// identity bundle (which lands into `UserDefaults`/`GitHubCredentialStore`, not a file, so it
+    /// has no `Landing` row). Kept in lockstep with `CredentialProvider.allKinds`.
+    public static let supportedKinds: [CredentialKind] = landings.map(\.kind) + [.gitCredentialBundle]
+
     private func landing(for kind: CredentialKind) -> Landing? {
         Self.landings.first { $0.kind == kind }
     }
@@ -115,11 +120,17 @@ public struct RunnerCredentialVault: Sendable {
     /// safe (over-asking costs nothing).
     public func missingKinds() -> [CredentialKind] {
         let fm = FileManager.default
-        return Self.landings.compactMap { landing in
+        var missing: [CredentialKind] = Self.landings.compactMap { landing in
             if let env = landing.envVar, ProcessInfo.processInfo.environment[env] != nil { return nil }
             let path = home.appendingPathComponent(landing.relativePath).path
             return fm.fileExists(atPath: path) ? nil : landing.kind
         }
+        // The Git identity is store-backed, not a file: it's "missing" until an applied bundle makes
+        // `GitHubCredentialConfig.current()` active, so a fresh runner asks a holding device for it.
+        if !GitHubCredentialConfig.current().isActive {
+            missing.append(.gitCredentialBundle)
+        }
+        return missing
     }
 
     // MARK: - Landing
@@ -133,11 +144,20 @@ public struct RunnerCredentialVault: Sendable {
     /// its env var when it has one. Returns the landed path for logging.
     @discardableResult
     public func land(_ record: SealedCredentialRecord) throws -> String {
+        let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
+        let plaintext = try record.box.open(with: key, additionalData: record.additionalData)
+
+        // The Git identity bundle lands into the runner's credential store + defaults (not a file),
+        // so `GitHubCredentialConfig.current()` resolves it and every git op behaves like the Mac's.
+        if record.kind == .gitCredentialBundle {
+            let bundle = try GitCredentialBundle.decode(plaintext)
+            bundle.apply()
+            return "git credential bundle (mode \(bundle.authMode))"
+        }
+
         guard let landing = landing(for: record.kind) else {
             throw UnsupportedKind(description: "no landing path for credential kind \(record.kind.rawValue)")
         }
-        let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
-        let plaintext = try record.box.open(with: key, additionalData: record.additionalData)
         let destination = home.appendingPathComponent(landing.relativePath)
 
         let fm = FileManager.default

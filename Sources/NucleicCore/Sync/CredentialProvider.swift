@@ -135,6 +135,7 @@ public struct CredentialProvider: Sendable {
     public static let allKinds: [CredentialKind] = [
         .claudeOAuth, .codexAuth, .grokConfig,
         .githubToken, .anthropicAPIKey, .openAIAPIKey, .xaiAPIKey,
+        .gitCredentialBundle,
     ]
 
     /// The plaintext bytes for a kind, or nil when this device doesn't hold it.
@@ -160,6 +161,10 @@ public struct CredentialProvider: Sendable {
         case .xaiAPIKey:
             // No dedicated store — xAI is env-only on the Mac today.
             return envBytes("XAI_API_KEY")
+        case .gitCredentialBundle:
+            // The whole Managed Git identity (mode + secret + flags), JSON-encoded. Nil when the
+            // device has no usable git credential to forward (mode `.none` / empty slot).
+            return try? GitCredentialBundle.capture()?.encoded()
         default:
             return nil
         }

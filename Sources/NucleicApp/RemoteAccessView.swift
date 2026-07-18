@@ -328,6 +328,7 @@ private struct RunnerSection: View {
         case .anthropicAPIKey: return "Anthropic API key"
         case .openAIAPIKey: return "OpenAI API key"
         case .xaiAPIKey: return "xAI API key"
+        case .gitCredentialBundle: return "Git credentials"
         default: return kind.rawValue
         }
     }
