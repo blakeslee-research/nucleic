@@ -166,8 +166,8 @@ struct MarkdownText: View {
         let lines = text.components(separatedBy: "\n")
         var composed = Text(verbatim: "")
         for (idx, raw) in lines.enumerated() {
-            if idx > 0 { composed = composed + Text(verbatim: "\n") }
-            composed = composed + lineText(raw)
+            if idx > 0 { composed = Text("\(composed)\n") }
+            composed = Text("\(composed)\(lineText(raw))")
         }
         return composed
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -195,7 +195,7 @@ struct MarkdownText: View {
         } else if let bullet = Self.bulletContent(trimmed) {
             // Inline the marker into the run (vs. a separate HStack column) so a wrapped
             // bullet stays part of the one selectable block.
-            return Text("•  ").foregroundStyle(.secondary) + inline(bullet)
+            return Text("\(Text("•  ").foregroundStyle(.secondary))\(inline(bullet))")
         } else {
             return inline(raw)
         }
