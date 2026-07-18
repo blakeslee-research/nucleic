@@ -135,11 +135,16 @@ public struct ContainerResourceSample: Sendable, Equatable {
 
 public struct ContainerKillDiagnosis: Sendable, Equatable {
     public let containerRunning: Bool
+    public let probeUnanswered: Bool
     public let oomKills: Int?
     public let sample: ContainerResourceSample?
 
-    public init(containerRunning: Bool, oomKills: Int?, sample: ContainerResourceSample?) {
+    public init(
+        containerRunning: Bool, probeUnanswered: Bool = false, oomKills: Int?,
+        sample: ContainerResourceSample?
+    ) {
         self.containerRunning = containerRunning
+        self.probeUnanswered = probeUnanswered
         self.oomKills = oomKills
         self.sample = sample
     }
@@ -249,6 +254,22 @@ public actor ContainerManager {
     public func updateAgentCLIs() async -> [AgentCLIUpdateResult] { [] }
     public func checkImageUpdate() async -> ImageUpdateStatus { .idle }
     public func reclaimMemoryNow() async {}
+    public func probeControlPlane(name: String) async -> ContainerEngine.ControlPlaneProbe {
+        .probeFailed("the Apple-containerization sandbox service does not exist on Linux")
+    }
+    public func requestControlPlaneRecovery(name: String) async {}
+}
+
+/// Namespace mirror of the Darwin engine, carrying the one nested type the shared backend
+/// surface names (`ControlPlaneProbe`, returned by `probeControlPlane`). Keep in lockstep with
+/// `Container/ContainerEngine.swift`.
+public enum ContainerEngine {
+    public enum ControlPlaneProbe: Sendable, Equatable {
+        case responsive
+        case bridgeUnreachable(String)
+        case unresponsive
+        case probeFailed(String)
+    }
 }
 #endif
 

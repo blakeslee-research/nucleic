@@ -708,7 +708,10 @@ public enum BackendDiagnostics {
     /// of the container (`ContainerEngine.diagnoseKill`). Reports what actually happened instead of
     /// assuming OOM — because the symptom "all sessions in the container die at once with memory
     /// low" is the container going *down*, not a per-process OOM:
-    ///   • container gone   → it was stopped/restarted/crashed (kills every session at once); not memory.
+    ///   • not registered   → the app's own runtime stopped/restarted/removed it (kills every
+    ///                        session at once); not memory.
+    ///   • probe unanswered → still registered but the VM won't answer even after a retry — it
+    ///                        crashed (e.g. guest kernel panic) or is wedged; also not a plain OOM.
     ///   • `oom_kill` > 0   → a real kernel OOM kill (memory can read low now — the kill freed it).
     ///   • memory near full → most likely OOM even without the counter.
     ///   • healthy + low    → something *else* killed it (a competing agent, a brief spike); not memory.
@@ -719,9 +722,17 @@ public enum BackendDiagnostics {
         let head = "\(tool) was killed (SIGKILL, status 137)"
 
         if !diagnosis.containerRunning {
-            return head + " — the sandbox container is no longer running. It was stopped, restarted, "
-                + "or crashed, which takes down every session inside it at once. This usually isn't "
-                + "an out-of-memory problem — check the container runtime, not the memory limit." + suffix
+            return head + " — the sandbox container is no longer running: the app's container "
+                + "runtime stopped, restarted, or removed it (an idle stop, a recovery restart, or "
+                + "a teardown), which takes down every session inside it at once. This isn't an "
+                + "out-of-memory problem — check the container lifecycle, not the memory limit." + suffix
+        }
+        if diagnosis.probeUnanswered {
+            return head + " — the sandbox container is still registered but its VM did not answer "
+                + "a status probe, even after a retry. The VM most likely crashed (e.g. a guest "
+                + "kernel panic) or is too wedged to respond — which takes down every session "
+                + "inside it at once. This isn't a per-process out-of-memory kill; check the "
+                + "container runtime and guest logs." + suffix
         }
         if let oom = diagnosis.oomKills, oom > 0 {
             let n = oom == 1 ? "a process" : "\(oom) processes"

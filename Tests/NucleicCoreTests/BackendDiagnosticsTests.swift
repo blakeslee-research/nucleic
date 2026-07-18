@@ -64,6 +64,20 @@ struct BackendDiagnosticsTests {
         #expect(!msg.contains("Settings → Sandbox"))
     }
 
+    @Test func unansweredProbeIsReportedAsVMCrashNotOOM() {
+        // Still registered, but the VM didn't answer even the retried probe — a crash/wedge, which
+        // must be distinguished from BOTH "the app stopped it" and a per-process OOM.
+        let msg = BackendDiagnostics.containerKillMessage(
+            tool: "claude",
+            diagnosis: ContainerKillDiagnosis(
+                containerRunning: true, probeUnanswered: true, oomKills: nil, sample: nil),
+            stderrTail: "")
+        #expect(msg.localizedCaseInsensitiveContains("did not answer"))
+        #expect(msg.localizedCaseInsensitiveContains("crashed"))
+        #expect(!msg.localizedCaseInsensitiveContains("no longer running"))
+        #expect(!msg.contains("Settings → Sandbox"))
+    }
+
     @Test func realOOMIsTrustedEvenWhenMemoryReadsLow() {
         // The persistent oom_kill counter is the OOM authority — true even though memory is low
         // now (the kill freed it). This is exactly the user's "OOM error but memory was low" case.

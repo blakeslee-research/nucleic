@@ -18,6 +18,38 @@ public actor ContainerManager {
     private var idleTimeouts: [String: TimeInterval] = [:]
     private var idleTimers: [String: Task<Void, Never>] = [:]
 
+    /// The in-flight destructive lifecycle op (idle stop / recovery restart) per logical name.
+    /// `ensureRunning` joins this before touching the engine, which closes a TOCTOU race: actors
+    /// are not FIFO, so without the join a higher-priority turn's `engine.ensureRunning` could be
+    /// scheduled AHEAD of an already-committed idle stop, be handed the still-live container, and
+    /// then have it stopped out from under it — killing every session in a shared box. Ops chain
+    /// onto any predecessor so registration order is preserved.
+    private var pendingLifecycle: [String: Task<Void, Never>] = [:]
+
+    /// Logical names with a control-plane recovery already queued, so concurrent stall reports from
+    /// several starving sessions collapse into ONE recovery instead of restarting the container
+    /// once per session.
+    private var recoveryPending: Set<String> = []
+
+    /// Register `operation` as `name`'s exclusive lifecycle op and wait for it. Chained behind any
+    /// prior op for the name; `ensureRunning` awaits the registered task before it talks to the
+    /// engine. Must only be *registered* while `active[name] == 0` (the caller checks, with no
+    /// suspension between check and call) — that invariant is what guarantees a destructive op can
+    /// never overlap a turn: a turn arriving later bumps `active` first and then blocks on the join.
+    private func runExclusiveLifecycle(
+        _ name: String, _ operation: @escaping @Sendable () async -> Void
+    ) async {
+        let prior = pendingLifecycle[name]
+        let task = Task {
+            await prior?.value
+            await operation()
+        }
+        pendingLifecycle[name] = task
+        await task.value
+        // A completed task left in the map is harmless (a later join returns immediately), and the
+        // map holds at most one entry per known container name — no unbounded growth to clean up.
+    }
+
     /// Logical → **physical** container name for this run. The shared per-family control containers
     /// run under a randomized physical name (a stable base + a random fun word, re-rolled each time
     /// the sandbox is created) so an agent that glimpses another sandbox — via `ps`, a stray pid, a
@@ -231,6 +263,14 @@ public actor ContainerManager {
         cancelIdleTimer(spec.name)
         active[spec.name, default: 0] += 1
         idleTimeouts[spec.name] = spec.idleTimeout
+        // Join any in-flight idle stop / recovery restart BEFORE touching the engine. The bump
+        // above happens first, so no NEW destructive op can register while we wait (they all check
+        // `active == 0` with no suspension before registering); the join then guarantees the engine
+        // sees our create strictly after the destructive op finished — never a stale live container
+        // that's about to be stopped underneath the turn.
+        if let pending = pendingLifecycle[spec.name] {
+            await pending.value
+        }
         do {
             // The engine creates/starts the VM (or returns the already-live one) and hands back
             // the host-gateway address the guest reaches us on — known at interface-allocation
@@ -409,15 +449,57 @@ public actor ContainerManager {
         await engine.probeControlPlane(name: physical(name))
     }
 
-    /// Recover a container whose control plane was probed dead: stop and recreate it in place (the
-    /// rootfs clone and its instrumentation persist, so this is fast and loses no working files).
-    /// A dead control plane starves EVERY session in the box identically — no gated tool can
-    /// resolve and no new agent can complete MCP init — so recreating the VM (fresh relay, fresh
-    /// bridge, fresh guest agent) is strictly better than the old failure mode, which wedged the
-    /// container until the whole app was restarted. Callers gate this on a failed
+    /// Recover a container whose control plane was probed dead — WITHOUT ever killing a live
+    /// session. The old behavior restarted the container immediately, which SIGKILLed every other
+    /// session's agent mid-turn (a mass 137); a single false-positive probe under load turned one
+    /// slow spawn into a whole-box massacre. This version:
+    ///
+    ///   1. **Dedups** — concurrent stall reports from several starving sessions collapse into one
+    ///      queued recovery.
+    ///   2. **Waits until the container is idle** (no turn in flight). If the plane is truly dead,
+    ///      every session stalls out and settles within its own watchdog window, so idleness
+    ///      arrives quickly; if it was a false alarm, the other sessions keep working and are never
+    ///      touched. Gives up (rather than kills) if the box never goes idle within the cap —
+    ///      sessions still making progress are proof the plane isn't dead.
+    ///   3. **Re-probes before acting** (with retries spaced past the in-guest bridge supervisor's
+    ///      1s restart gap): a plane that answers now — it was momentarily slow, or the supervised
+    ///      bridge already self-healed — cancels the restart entirely.
+    ///
+    /// Only a container that is idle AND still dead after all of that is restarted, and the restart
+    /// is registered as the exclusive lifecycle op so a turn arriving mid-restart queues behind it
+    /// and gets the fresh container. Callers still gate the *request* on a failed
     /// ``probeControlPlane(name:)``, never on a bare stall.
-    public func recoverControlPlane(name: String) async {
-        await engine.restart(name: physical(name))
+    public func requestControlPlaneRecovery(name: String) async {
+        guard !recoveryPending.contains(name) else { return }
+        recoveryPending.insert(name)
+        defer { recoveryPending.remove(name) }
+
+        await waitUntilIdle(name)
+        guard (active[name] ?? 0) == 0 else { return }  // never idle: sessions are alive — no restart
+        let phys = physical(name)
+        // Idle-stopped or removed while we waited: the next `ensureRunning` boots a fresh VM (fresh
+        // bridge, fresh relay) anyway — that IS the recovery, nothing left to do.
+        guard await engine.isRunning(phys) else { return }
+
+        // Confirm the plane is still dead now that the box is drained. Any responsive probe —
+        // including one after a retry — means slowness, not death: skip the restart.
+        for attempt in 0..<3 {
+            if attempt > 0 { try? await Task.sleep(nanoseconds: 2_500_000_000) }
+            if case .responsive = await engine.probeControlPlane(name: phys) { return }
+            // A turn may have started while we probed; its agent is live — abort, don't kill it.
+            guard (active[name] ?? 0) == 0 else { return }
+        }
+        guard await engine.isRunning(phys) else { return }  // stopped during the probes — recovered
+
+        let engine = self.engine
+        // Final synchronous check: the `isRunning` await above is a suspension a turn could start
+        // during. From here to the registration inside `runExclusiveLifecycle` there is no further
+        // suspension (same-actor call), so a turn arriving later bumps `active` and joins the
+        // restart instead of racing it.
+        guard (active[name] ?? 0) == 0 else { return }
+        await runExclusiveLifecycle(name) {
+            await engine.restart(name: phys)
+        }
     }
 
     /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
@@ -471,7 +553,13 @@ public actor ContainerManager {
         for name in Self.allSharedControlContainerNames {
             guard (active[name] ?? 0) == 0 else { continue }
             cancelIdleTimer(name)
-            await engine.restart(name: physical(name))  // same name — reuses the clone
+            let engine = self.engine
+            let phys = physical(name)
+            // Through the lifecycle lock, like the idle stop: a turn starting mid-restart joins it
+            // and recreates after, rather than being handed the container being torn down.
+            await runExclusiveLifecycle(name) {
+                await engine.restart(name: phys)  // same name — reuses the clone
+            }
         }
     }
 
@@ -558,6 +646,14 @@ public actor ContainerManager {
     private func stopIfIdle(_ name: String) async {
         idleTimers[name] = nil
         guard (active[name] ?? 0) == 0 else { return }  // a turn snuck in; leave it running
-        await engine.stop(name: physical(name))  // keep the mapping — idle-restart reuses the clone
+        let engine = self.engine
+        let phys = physical(name)
+        // Registered (not awaited raw) so a turn arriving mid-stop joins it and recreates after,
+        // instead of racing the engine actor and getting the doomed live container handed back.
+        // No suspension between the `active` check above and this registration (see the invariant
+        // on `runExclusiveLifecycle`).
+        await runExclusiveLifecycle(name) {
+            await engine.stop(name: phys)  // keep the mapping — idle-restart reuses the clone
+        }
     }
 }
