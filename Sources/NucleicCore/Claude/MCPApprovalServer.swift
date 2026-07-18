@@ -667,16 +667,27 @@ public actor MCPApprovalServer {
     /// Parsed `nucleic_monitor` arguments — arm a long-lived watch whose output re-invokes the
     /// session as fresh turns (the working replacement for the blocked provider-native `Monitor`).
     public struct MonitorCall: Sendable {
-        /// Shell command/script; each stdout line is an event. Exit ends the watch.
+        /// Shell command/script; each stdout line is an event. Exit ends the watch. Empty when the
+        /// `ws` source is used instead — exactly one of `command` / `ws` must be set.
         public let command: String
+        /// WebSocket URL to open (mutually exclusive with `command`): each inbound text frame is an
+        /// event, a binary frame is reported as a placeholder line, and socket close ends the watch.
+        public let wsURL: String?
+        /// Optional WebSocket subprotocols to offer on the handshake.
+        public let wsProtocols: [String]
         /// Short human label shown in each delivered event and the transcript note.
         public let description: String
         /// Kill the watch after this deadline (ignored when `persistent`). Clamped host-side.
         public let timeoutMs: Int?
         /// Run for the session's lifetime (no timeout).
         public let persistent: Bool
-        public init(command: String, description: String, timeoutMs: Int?, persistent: Bool) {
+        public init(
+            command: String, wsURL: String? = nil, wsProtocols: [String] = [],
+            description: String, timeoutMs: Int?, persistent: Bool
+        ) {
             self.command = command
+            self.wsURL = wsURL
+            self.wsProtocols = wsProtocols
             self.description = description
             self.timeoutMs = timeoutMs
             self.persistent = persistent
@@ -2612,24 +2623,28 @@ public actor MCPApprovalServer {
                     .object([
                         "name": .string(Self.monitorToolName),
                         "description": .string(
-                            "Start a background monitor that watches a long-running command and "
+                            "Start a background monitor that watches a long-running source and "
                                 + "re-invokes YOU whenever it produces output — use this instead of "
                                 + "the native `Monitor` tool (which does not work here). Arm it and "
                                 + "end your turn: you do NOT block and you do NOT need to wait. Each "
-                                + "batch of stdout lines from `command` is delivered to you as a new "
-                                + "turn in this chat (labelled with `description`), so you are woken "
-                                + "up exactly when the event fires. `command` is a shell "
-                                + "command/script run in the SAME environment as your Bash tool; "
-                                + "each stdout line is one event and the watch ends when the command "
-                                + "exits. Use an unbounded command (`tail -f`, a poll loop) to get "
-                                + "an event per occurrence; a command that exits ends the watch. "
-                                + "Make the filter selective — emit only the success AND failure "
-                                + "lines you'd act on (e.g. `grep -E --line-buffered "
-                                + "'PASSED|FAILED|Error'`), and every pipe stage must flush per line "
-                                + "(`grep --line-buffered`, `awk` `fflush()`; never `| head`). Pass "
+                                + "batch of events is delivered to you as a new turn in this chat "
+                                + "(labelled with `description`), so you are woken up exactly when "
+                                + "the event fires. Pass EXACTLY ONE source: `command` — a shell "
+                                + "command/script run in the SAME environment as your Bash tool, "
+                                + "where each stdout line is one event and the watch ends when the "
+                                + "command exits (use an unbounded command like `tail -f` or a poll "
+                                + "loop to get an event per occurrence); OR `ws` — a WebSocket URL "
+                                + "to open, where each inbound text frame is one event and the watch "
+                                + "ends when the socket closes (no shell, no polling: the server "
+                                + "pushes, you get woken). For `command`, make the filter selective "
+                                + "— emit only the success AND failure lines you'd act on (e.g. "
+                                + "`grep -E --line-buffered 'PASSED|FAILED|Error'`), and every pipe "
+                                + "stage must flush per line (`grep --line-buffered`, `awk` "
+                                + "`fflush()`; never `| head`); prefer `ws` over "
+                                + "`command: 'websocat …'` when a WebSocket feed exists. Pass "
                                 + "`persistent: true` for a session-length watch, or `timeout_ms` to "
                                 + "auto-stop a bounded one (default 300000, max 3600000). The watch "
-                                + "runs outside your turn and survives until the command exits, the "
+                                + "runs outside your turn and survives until the source ends, the "
                                 + "timeout lapses, or the session ends. Returns an armed "
                                 + "confirmation with a monitor id."),
                         "inputSchema": .object([
@@ -2639,7 +2654,26 @@ public actor MCPApprovalServer {
                                     "type": .string("string"),
                                     "description": .string(
                                         "Shell command/script. Each stdout line is an event; exit "
-                                            + "ends the watch."),
+                                            + "ends the watch. Mutually exclusive with `ws`."),
+                                ]),
+                                "ws": .object([
+                                    "type": .string("object"),
+                                    "description": .string(
+                                        "WebSocket source (mutually exclusive with `command`): each "
+                                            + "text frame is an event; close ends the watch."),
+                                    "properties": .object([
+                                        "url": .object([
+                                            "type": .string("string"),
+                                            "description": .string("ws:// or wss:// URL to open."),
+                                        ]),
+                                        "protocols": .object([
+                                            "type": .string("array"),
+                                            "items": .object(["type": .string("string")]),
+                                            "description": .string(
+                                                "Optional subprotocols to offer on the handshake."),
+                                        ]),
+                                    ]),
+                                    "required": .array([.string("url")]),
                                 ]),
                                 "description": .object([
                                     "type": .string("string"),
@@ -2659,7 +2693,7 @@ public actor MCPApprovalServer {
                                         "Run for the whole session (no timeout)."),
                                 ]),
                             ]),
-                            "required": .array([.string("command"), .string("description")]),
+                            "required": .array([.string("description")]),
                         ]),
                     ]))
             }
@@ -2971,8 +3005,11 @@ public actor MCPApprovalServer {
                 guard let monitorHandler = monitorHandlers[token] else {
                     return toolResult(id: id, text: "Monitoring is not available in this session.")
                 }
+                let ws = arguments?["ws"]
                 let call = MonitorCall(
                     command: arguments?["command"]?.stringValue ?? "",
+                    wsURL: ws?["url"]?.stringValue,
+                    wsProtocols: ws?["protocols"]?.arrayValue?.compactMap(\.stringValue) ?? [],
                     description: arguments?["description"]?.stringValue ?? "",
                     timeoutMs: arguments?["timeout_ms"]?.intValue,
                     persistent: arguments?["persistent"]?.boolValue ?? false)

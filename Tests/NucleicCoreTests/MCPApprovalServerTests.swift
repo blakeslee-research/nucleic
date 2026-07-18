@@ -484,6 +484,46 @@ import Testing
         #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue == "Monitor armed (mon-1).")
     }
 
+    @Test func monitorToolParsesWebSocketSource() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.register(token: "mon") { _ in .deny(message: "n/a") }
+        await server.registerMonitor(token: "mon") { call in
+            // A `ws` source threads url + protocols through and leaves `command` empty.
+            #expect(call.command.isEmpty)
+            #expect(call.wsURL == "wss://events.example.com/stream")
+            #expect(call.wsProtocols == ["v1", "v2"])
+            #expect(call.description == "deploy events")
+            return "Monitor armed (mon-1)."
+        }
+
+        // The `ws` object schema is advertised on the tool.
+        let list = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "mon")
+        let monitor = (list.body?["result"]?["tools"]?.arrayValue ?? [])
+            .first { $0["name"]?.stringValue == "nucleic_monitor" }
+        #expect(monitor?["inputSchema"]?["properties"]?["ws"]?["properties"]?["url"] != nil)
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_monitor",
+                    "arguments": [
+                        "ws": [
+                            "url": "wss://events.example.com/stream",
+                            "protocols": ["v1", "v2"],
+                        ],
+                        "description": "deploy events",
+                    ],
+                ],
+            ], port: port, token: "mon")
+        #expect(call.status == 200)
+        #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue == "Monitor armed (mon-1).")
+    }
+
     @Test func advertisesAndServesMacVMOperatorOnlyWhenRegistered() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
