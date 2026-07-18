@@ -164,8 +164,11 @@ jobs:
       - name: Build rootfs
         # Strict only when the keyring can exist (signing key provisioned); until then a
         # keyring-less pool is expected and must not fail the build.
-        run: sudo -E env NAROS_STRICT=${{ secrets.NAROS_APT_SIGNING_KEY != '' && '1' || '0' }} \
-          os/mkimage/build-rootfs.sh base ${{ matrix.arch }} --pool os/dist/pool --channel "$CHANNEL"
+        run: |
+          sudo -E env \
+            NAROS_STRICT=${{ secrets.NAROS_APT_SIGNING_KEY != '' && '1' || '0' }} \
+            os/mkimage/build-rootfs.sh base ${{ matrix.arch }} \
+              --pool os/dist/pool --channel "$CHANNEL"
       - name: Smoke test
         run: |
           VER="$(cat os/VERSION)"
