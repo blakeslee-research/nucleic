@@ -183,6 +183,17 @@ public protocol SyncHostBridge: Sendable {
     /// approve-scope peers. Defaulted nil — a Mac host lacks nothing over the mesh.
     func credentialNeed() async -> WireCredentialNeed?
 
+    /// A device deleted credential kinds mesh-wide (`ClientMsg.credentialRevoke`): clear the
+    /// local copies, record the tombstones, and fan them out — to this host's other clients
+    /// (`HostMsg.credentialRevoked`) and peer-ward. Defaulted no-op so bridges that don't
+    /// revoke keep compiling — they just shouldn't advertise `canRevokeCredentials`.
+    func receiveCredentialRevocation(_ tombstones: [CredentialTombstone], from deviceID: String) async
+
+    /// Every credential tombstone this host has recorded, pushed post-hello
+    /// (`HostMsg.credentialRevoked`) so a device that was offline during a deletion converges
+    /// on connect. Defaulted empty.
+    func credentialTombstones() async -> [CredentialTombstone]
+
     /// The runner-pool credential this device holds (COVALENCE_RUNNER §0.2 item 4), pushed
     /// post-hello to control-scope peers the way relay memberships are — so every trusted mesh
     /// device manages the same pool instead of PoP-enrolling its own (which rotates the secret
@@ -314,6 +325,12 @@ extension SyncHostBridge {
     public func runnerPoolCredential() async -> WireRunnerPoolCredential? { nil }
 
     public func credentialNeed() async -> WireCredentialNeed? { nil }
+
+    public func receiveCredentialRevocation(
+        _ tombstones: [CredentialTombstone], from deviceID: String
+    ) async {}
+
+    public func credentialTombstones() async -> [CredentialTombstone] { [] }
 
     public func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
         throw WireError(code: .unsupported, message: "This host can't create projects.")

@@ -13,6 +13,9 @@ struct AgentAccountsSection: View {
     @EnvironmentObject var store: RemoteStore
     /// The row whose "Use API key…" sheet is open — (host, provider, display name).
     @State private var apiKeyTarget: APIKeyTarget?
+    /// The mesh-wide deletion awaiting the user's confirm (it tombstones the credential on
+    /// EVERY device, so it always confirms first). Nil hides the dialog.
+    @State private var deleteTarget: DeleteTarget?
 
     struct APIKeyTarget: Identifiable {
         let hostID: String
@@ -20,6 +23,12 @@ struct AgentAccountsSection: View {
         let provider: AgentLoginProvider
         let providerName: String
         var id: String { hostID + "·" + provider.rawValue }
+    }
+
+    struct DeleteTarget: Identifiable {
+        let kind: CredentialKind
+        let label: String
+        var id: String { kind.rawValue }
     }
 
     var body: some View {
@@ -40,14 +49,52 @@ struct AgentAccountsSection: View {
             } header: {
                 Text("Agent accounts")
             } footer: {
-                Text("Sign-ins run on the host — your Mac or a cloud runner — and sync to every "
-                     + "device in your mesh. This phone only shows the consent page and relays "
-                     + "the sign-in code over the encrypted channel.")
+                Text(footerText)
             }
             .sheet(item: $apiKeyTarget) { target in
                 APIKeyEntrySheet(target: target)
             }
+            .confirmationDialog(
+                "Delete the \(deleteTarget?.label ?? "credential") from every device in your mesh?",
+                isPresented: Binding(
+                    get: { deleteTarget != nil },
+                    set: { if !$0 { deleteTarget = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("Delete Everywhere", role: .destructive) {
+                    guard let target = deleteTarget else { return }
+                    deleteTarget = nil
+                    store.revokeCredential(kind: target.kind)
+                }
+                Button("Cancel", role: .cancel) { deleteTarget = nil }
+            } message: {
+                Text("Your Macs, cloud runners, and this iPhone all drop it. A tombstone keeps "
+                     + "any offline device from bringing it back; signing in again re-enables "
+                     + "the provider everywhere.")
+            }
         }
+    }
+
+    /// The section footer: the standard sign-in explainer, plus — once this phone actually
+    /// holds mirrored logins — the holder note (an encrypted copy lives here, so a fresh
+    /// runner can be credentialed with every Mac asleep).
+    private var footerText: String {
+        var text = "Sign-ins run on the host — your Mac or a cloud runner — and sync to every "
+            + "device in your mesh. This phone only shows the consent page and relays "
+            + "the sign-in code over the encrypted channel."
+        let held = store.phoneVaultKinds.compactMap { kind -> String? in
+            switch kind {
+            case .claudeOAuth: "Claude"
+            case .codexAuth: "Codex"
+            default: nil
+            }
+        }
+        if !held.isEmpty {
+            text += " This iPhone also keeps an encrypted copy of the "
+                + held.joined(separator: " and ")
+                + " sign-in, so it can credential a fresh runner on its own."
+        }
+        return text
     }
 
     @ViewBuilder
@@ -85,6 +132,30 @@ struct AgentAccountsSection: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Use an API key for \(name)")
+            }
+        }
+        .contextMenu {
+            // Mesh-wide deletion (key deletion from any device): offered when a host that
+            // accepts the tombstone verb is reachable — the deletion then propagates from it
+            // to every other member (and this phone clears its own vault copy regardless).
+            if status.authenticated, store.canRevokeCredentials(onHost: hostID) {
+                if status.method == "apiKey" {
+                    Button(role: .destructive) {
+                        deleteTarget = DeleteTarget(
+                            kind: status.provider == .codex ? .openAIAPIKey : .anthropicAPIKey,
+                            label: "\(name) API key")
+                    } label: {
+                        Label("Delete API Key on All Devices…", systemImage: "trash")
+                    }
+                } else {
+                    Button(role: .destructive) {
+                        deleteTarget = DeleteTarget(
+                            kind: status.provider == .codex ? .codexAuth : .claudeOAuth,
+                            label: "\(name) sign-in")
+                    } label: {
+                        Label("Sign Out on All Devices…", systemImage: "trash")
+                    }
+                }
             }
         }
     }

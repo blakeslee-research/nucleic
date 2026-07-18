@@ -1873,6 +1873,16 @@ private struct ControlSettingsTab: View {
     @State private var checkingUpdates = false
     /// Result of the last "Check for updates" run, presented in a confirmation alert. `nil` hides it.
     @State private var updateResults: [AgentCLIUpdateResult]?
+    /// The mesh-wide credential deletion awaiting the user's confirm; nil hides the dialog.
+    /// Deletion tombstones the kind on every mesh member, so it always confirms first.
+    @State private var pendingMeshDelete: MeshCredentialDelete?
+
+    /// One mesh-wide deletion candidate (kind + what to call it in the confirm dialog).
+    private struct MeshCredentialDelete: Identifiable {
+        let kind: CredentialKind
+        let label: String
+        var id: String { kind.rawValue }
+    }
 
     /// Upper bound for the memory stepper: this Mac's total physical RAM. `--memory` is a ceiling
     /// the VM grows into, so allocating more than the host has would be meaningless.
@@ -1952,6 +1962,17 @@ private struct ControlSettingsTab: View {
                                 .foregroundStyle(.green).font(.caption)
                         }
                     }
+                    if keySaved {
+                        Button("Delete key on all devices…", role: .destructive) {
+                            pendingMeshDelete = MeshCredentialDelete(
+                                kind: .anthropicAPIKey, label: "Anthropic API key")
+                        }
+                    }
+                } else {
+                    Button("Sign out of Claude on all devices…", role: .destructive) {
+                        pendingMeshDelete = MeshCredentialDelete(
+                            kind: .claudeOAuth, label: "Claude sign-in")
+                    }
                 }
 
                 Picker("Authenticate Codex with", selection: $codexAuthMode) {
@@ -1979,6 +2000,12 @@ private struct ControlSettingsTab: View {
                                 .foregroundStyle(.green).font(.caption)
                         }
                     }
+                    if codexKeySaved {
+                        Button("Delete key on all devices…", role: .destructive) {
+                            pendingMeshDelete = MeshCredentialDelete(
+                                kind: .openAIAPIKey, label: "OpenAI API key")
+                        }
+                    }
                 } else {
                     HStack(spacing: 10) {
                         Button(store.codexLoginInProgress ? "Signing in\u{2026}" : "Sign in to Codex") {
@@ -1989,7 +2016,32 @@ private struct ControlSettingsTab: View {
                     }
                     Text("Nucleic signs you in through your browser and writes `~/.codex/auth.json` \u{2014} no separate `codex login` terminal step. The login is kept in sync after each turn and shared to your other devices over Covalence.")
                         .font(.caption).foregroundStyle(.secondary)
+                    Button("Sign out of Codex on all devices…", role: .destructive) {
+                        pendingMeshDelete = MeshCredentialDelete(
+                            kind: .codexAuth, label: "Codex sign-in")
+                    }
                 }
+            }
+            .confirmationDialog(
+                "Delete the \(pendingMeshDelete?.label ?? "credential") from every device in your mesh?",
+                isPresented: Binding(
+                    get: { pendingMeshDelete != nil },
+                    set: { if !$0 { pendingMeshDelete = nil } })
+            ) {
+                Button("Delete Everywhere", role: .destructive) {
+                    guard let target = pendingMeshDelete else { return }
+                    pendingMeshDelete = nil
+                    Task {
+                        await store.revokeCredentialMeshWide(target.kind)
+                        keySaved = ControlAPIKeyStore.hasKey
+                        codexKeySaved = CodexControlAPIKeyStore.hasKey
+                    }
+                }
+                Button("Cancel", role: .cancel) { pendingMeshDelete = nil }
+            } message: {
+                Text("This Mac, your other Macs, cloud runners, and phones all drop it. "
+                     + "A tombstone keeps any offline device from bringing it back; signing "
+                     + "in again (or saving a new key) re-enables the provider everywhere.")
             }
 
             Section("Nucleic Control container") {

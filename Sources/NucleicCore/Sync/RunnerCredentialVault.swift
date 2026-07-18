@@ -33,6 +33,10 @@ public struct RunnerCredentialVault: Sendable {
     /// Raw X25519 private key bytes (kept as `Data` — `Curve25519.*.PrivateKey` isn't
     /// `Sendable` on Linux, the DeviceIdentity gotcha from §11.2).
     private let sealingKeyBytes: Data
+    /// Mesh-wide deletions this runner knows: `land` refuses any record a recorded tombstone
+    /// suppresses (a stale holder re-provisioning a deleted kind), and `remove` is the landing
+    /// side of a deletion. Injectable so tests stay off the real defaults domain.
+    let tombstones: CredentialTombstoneStore
 
     private static let sealingAccount = "com.nucleic.runner.credential-sealing"
 
@@ -60,9 +64,13 @@ public struct RunnerCredentialVault: Sendable {
         return RunnerCredentialVault(home: home, sealingKeyBytes: fresh)
     }
 
-    init(home: URL, sealingKeyBytes: Data) {
+    init(
+        home: URL, sealingKeyBytes: Data,
+        tombstones: CredentialTombstoneStore = CredentialTombstoneStore()
+    ) {
         self.home = home
         self.sealingKeyBytes = sealingKeyBytes
+        self.tombstones = tombstones
     }
 
     /// The public key devices seal credentials to (rides in `credentialNeeded`).
@@ -139,11 +147,22 @@ public struct RunnerCredentialVault: Sendable {
         public let description: String
     }
 
+    /// The record's kind was deleted mesh-wide and this revision doesn't post-date the
+    /// deletion — refused so a stale holder can't resurrect it.
+    public struct SuppressedByTombstone: Error, CustomStringConvertible {
+        public let description: String
+    }
+
     /// Open one sealed record (the kind string is the AAD — a box can't be replayed as a
     /// different kind) and land the plaintext at its path, 0600 under a 0700 parent, exporting
     /// its env var when it has one. Returns the landed path for logging.
     @discardableResult
     public func land(_ record: SealedCredentialRecord) throws -> String {
+        guard !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt) else {
+            throw SuppressedByTombstone(
+                description: "credential kind \(record.kind.rawValue) was deleted mesh-wide; "
+                    + "revision \(record.updatedAt) does not post-date the deletion")
+        }
         let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
         let plaintext = try record.box.open(with: key, additionalData: record.additionalData)
 
@@ -171,6 +190,19 @@ public struct RunnerCredentialVault: Sendable {
             setenv(env, value, 1)
         }
         return destination.path
+    }
+
+    /// The landing side of a mesh-wide deletion: remove the landed file for `kind` and unset
+    /// its env var so spawned agents stop inheriting the deleted secret. Returns whether a
+    /// file was actually removed (for logging). The store-owned Git identity has no `Landing`
+    /// row and isn't deletable here.
+    @discardableResult
+    public func remove(_ kind: CredentialKind) -> Bool {
+        guard let landing = landing(for: kind) else { return false }
+        if let env = landing.envVar { unsetenv(env) }
+        let destination = home.appendingPathComponent(landing.relativePath)
+        guard FileManager.default.fileExists(atPath: destination.path) else { return false }
+        return (try? FileManager.default.removeItem(at: destination)) != nil
     }
 
     /// The env-var string for an env-backed credential: the trimmed contents (a token / key is a

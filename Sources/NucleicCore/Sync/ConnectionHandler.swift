@@ -592,6 +592,13 @@ actor ConnectionHandler {
                 send(.error(WireError(code: .unauthorized, message: "scope too low"))); return
             }
             await bridge.receiveCredentialProvision(envelope, from: deviceID)
+        case .credentialRevoke(let tombstones):
+            // Mesh-wide credential deletion. Control scope — deleting the credential every
+            // member runs agents with is the same trust tier as rotating it (`agentLoginBegin`).
+            // Gated client-side on `canRevokeCredentials`. The bridge clears local copies,
+            // records the tombstones, and fans them out; a replay is a no-op there.
+            guard requireControl() else { return }
+            await bridge.receiveCredentialRevocation(tombstones, from: deviceID)
         case .createProject(let request):
             // Clone-and-register (CLOUD_RUNTIME §4.3) — how a device seeds work onto a fresh
             // runner. Gated client-side on `WireCapabilities.canCreateProjects`; a control action
@@ -920,6 +927,15 @@ actor ConnectionHandler {
     func deliverCredentialUpdate(_ envelope: SealedCredentialEnvelope) {
         guard grantedScope >= .approve, session != nil else { return }
         send(.credentialUpdate(envelope))
+    }
+
+    /// Push mesh-wide credential deletions at this device (`HostMsg.credentialRevoked`) — the
+    /// post-hello convergence push and the fan-out when a deletion lands. Approve scope, same
+    /// as `credentialUpdate` (it names kinds and stamps, never secret bytes, but it *acts* on
+    /// the receiver's stores).
+    func deliverCredentialRevocation(_ tombstones: [CredentialTombstone]) {
+        guard grantedScope >= .approve, session != nil, !tombstones.isEmpty else { return }
+        send(.credentialRevoked(tombstones))
     }
 
     /// Push the host's per-provider auth state (remote agent sign-in) — the wire projection of

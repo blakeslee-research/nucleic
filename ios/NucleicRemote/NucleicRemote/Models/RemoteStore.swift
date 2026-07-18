@@ -837,6 +837,8 @@ final class RemoteStore: ObservableObject {
     func onAppear() {
         setupLiveActivityBridge()
         if demoMode { seedDemo(); return }
+        // Seed the phone-vault mirror (what this phone can credential a runner with).
+        refreshPhoneVaultKinds()
         startNetworkingIfNeeded()
         if isPaired {
             // Show the saved chat history immediately, before any host connects.
@@ -1339,6 +1341,11 @@ final class RemoteStore: ObservableObject {
         cb.chatStarted = { [weak self] outcome in
             // Mesh dispatch: resume the waiting `dispatchChatToMesh` by requestID.
             self?.chatStartedWaiters.removeValue(forKey: outcome.requestID)?.resume(returning: outcome)
+        }
+        cb.credentialsChanged = { [weak self] in
+            // The phone vault changed under this connection (a rotation landed / a mesh-wide
+            // deletion cleared a kind) — refresh the held-kinds mirror Settings shows.
+            self?.refreshPhoneVaultKinds()
         }
         cb.meshRosterChanged = { [weak self] in
             // Mesh "join": a Mac was learned or revoked via gossip. Reconnect to every paired Mac
@@ -2125,6 +2132,46 @@ final class RemoteStore: ObservableObject {
             && conn.credentialSealingKey != nil
     }
 
+    // MARK: - Phone credential vault (phone as credential holder)
+
+    /// The credential kinds this phone's encrypted vault currently holds — the Agent Accounts
+    /// footer's "this iPhone can credential a fresh runner" note. Refreshed whenever a
+    /// connection lands an update or a deletion.
+    @Published private(set) var phoneVaultKinds: [CredentialKind] = []
+
+    /// Re-read the vault's held kinds (vault I/O runs on its own actor, off the main actor).
+    func refreshPhoneVaultKinds() {
+        Task { [weak self] in
+            let kinds = await PhoneCredentialVault.shared.heldKinds()
+            self?.phoneVaultKinds = kinds
+        }
+    }
+
+    /// Whether `hostID` can land a mesh-wide credential deletion right now.
+    func canRevokeCredentials(onHost hostID: String) -> Bool {
+        guard let conn = connections[hostID] else { return false }
+        return conn.connectivity.isLive && conn.capabilities.canRevokeCredentials
+    }
+
+    /// Delete a credential kind from every mesh member: clear this phone's own vault copy,
+    /// mint the tombstone (absorbing the copy's freshness so a stale holder can't resurrect
+    /// it), and send it at every live host that accepts the verb — each host clears its
+    /// stores, records the stone, and fans it out to its other clients and peers. The
+    /// provider rows flip via the hosts' refreshed `agentAuthStatus` push (the implicit ack).
+    func revokeCredential(kind: CredentialKind) {
+        guard !demoMode else { return }
+        Task { [weak self] in
+            let stone = await PhoneCredentialVault.shared.deleteCredential(
+                kind, deviceID: IdentityStore.deviceID())
+            guard let self else { return }
+            for conn in self.connections.values
+            where conn.connectivity.isLive && conn.capabilities.canRevokeCredentials {
+                conn.send(.credentialRevoke([stone]))
+            }
+            self.refreshPhoneVaultKinds()
+        }
+    }
+
     /// Seal an API key directly to `hostID` and send it (REMOTE_AGENT_LOGIN §8 — the
     /// ToS-defensive Console-key fallback). The key transits only as a sealed box inside the
     /// E2EE channel and is NOT kept on the phone; the host lands it (Keychain stores on a Mac,
@@ -2481,15 +2528,17 @@ final class RemoteStore: ObservableObject {
         // Never originated from here (connection-internal, or handled by dedicated loops).
         // `requestPairingCode`/`cancelPairingCode` are sent straight to the chosen host by
         // `requestPairingCode()`/`cancelPairingCode()`, not through this owner-routing switch.
-        // The runner verbs (intelligence results, credential mesh — COVALENCE_RUNNER §5–6) will
-        // ride their own executor/vault loops when the phone side lands; nothing routes them here.
+        // The runner verbs ride their own loops: manifests/provisions go out per-connection
+        // from `HostConnection` (gossip on ready, answers to `credentialNeeded`), and
+        // `credentialRevoke` goes to every capable host from `revokeCredential(kind:)`.
         // `createProject` (CLOUD_RUNTIME §4.3) will go straight to a user-chosen host when the
         // phone grows that UI — a brand-new project has no owner to route by.
         case .hello, .ping, .listPeers, .addressUpdate, .meshRoster,
              .registerLiveActivity, .endLiveActivity, .registerPushToStartToken, .setForeground,
              .transferOffer, .transferChunk, .transferCommit, .transferCancel, .fetchTranscript,
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
-             .intelligenceResult, .credentialManifest, .credentialProvision, .createProject,
+             .intelligenceResult, .credentialManifest, .credentialProvision, .credentialRevoke,
+             .createProject,
              // Remote agent sign-in goes straight to the user-chosen host from
              // `beginAgentLogin`/`submitPastedLoginCode`/`cancelAgentLogin` — the attempt is
              // pinned to one host's PKCE state, so owner-routing can never apply.
@@ -2695,7 +2744,7 @@ final class RemoteStore: ObservableObject {
              // the demo path short-circuits in `requestPairingCode()` with a stand-in code.
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
              // Covalence runner verbs (COVALENCE_RUNNER §5–6) — demo has no runner host.
-             .intelligenceResult, .credentialManifest, .credentialProvision,
+             .intelligenceResult, .credentialManifest, .credentialProvision, .credentialRevoke,
              // Remote project creation (CLOUD_RUNTIME §4.3) — demo has no host to clone on.
              .createProject,
              // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md) — demo has no host to broker

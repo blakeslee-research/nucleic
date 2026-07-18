@@ -43,12 +43,39 @@
 >   iOS: per-row "Use API key…" (key icon) in Agent Accounts → SecureField sheet → sealed
 >   `credentialProvision`; the phone never stores the key.
 >
+> - **Phone as credential HOLDER + mesh-wide key deletion (the spun-out follow-up), built.**
+>   iOS `PhoneCredentialVault` (actor): the two mirrorable kinds (claude-oauth, codex-auth)
+>   at rest under ChaChaPoly with a device-local key, SE-P-256-wrapped where available
+>   (`kSecAttrTokenIDSecureEnclave`); the Curve25519 sealing keypair is Keychain-held — the SE
+>   protects only the at-rest wrap (CLOUD_RUNTIME §5 honesty rule). The phone gossips a
+>   `CredentialManifest` post-welcome to hosts advertising `canReceiveSealedCredentials`,
+>   answers `credentialNeeded` for *requested* kinds only (empty kinds still solicit nothing —
+>   the M5 contract), and lands `credentialUpdate` via the SAME comparators as the Mac hubs
+>   (`ClaudeCredentialFormat`/`CodexCredentialFormat`, moved to NucleicProtocol; the Keychain/
+>   file hubs delegate to them). Leases: the phone records, never acquires (`merged` prefers
+>   stable holders). Deletion: `CredentialTombstone` (`deletedAt`-monotonic per kind, like mesh
+>   roster tombstones) rides `ClientMsg.credentialRevoke` (gated on
+>   `WireCapabilities.canRevokeCredentials`, control scope), `HostMsg.credentialRevoked`
+>   (fan-out + post-hello table push), and the manifest's new `tombstones` field — so a stale
+>   holder can't resurrect a deleted kind. A holder applying a stone *absorbs* its copy's
+>   freshness (Claude stamps records with the token's future `expiresAt`; the bump keeps the
+>   stone covering it), and suppression is judged on the credential's own clock, never the
+>   mirror-back's "now" wire stamp. Landing a stone: runner deletes the landed file + unsets
+>   the env var (`RunnerCredentialVault.remove`); a Mac clears
+>   `ClaudeLoginKeychain`/`~/.codex/auth.json`/`ControlAPIKeyStore`/`CodexControlAPIKeyStore`
+>   (`CredentialProvider.applyTombstones` + `CredentialTombstoneStore`); everyone rebroadcasts
+>   `agentAuthStatus` (the implicit ack). UI: iOS Agent Accounts row context menu ("Sign Out /
+>   Delete API Key on All Devices…"), Mac Settings ▸ Nucleic Control ("Sign out of … on all
+>   devices…"), both confirm first. Tests: `RunnerMessagesTests` (verbs, capability default,
+>   merge/suppression/absorb, comparators — green on Linux) + `CredentialMeshTests`
+>   (store monotonicity, vault remove, tombstone-suppressed landing).
+>
 > **Still open:** a live E2E against real vendor OAuth (phone→Mac and phone→runner over the
 > production relay, per §10 M3/M4 proof columns) plus a manual pass of the phone-set API key
 > landing in the Mac Keychain stores (not automatable hermetically — the stores have no
-> injectable seam, deliberately); phone as full credential *holder* (vault + manifest +
-> refresh-lease participation) and key deletion/tombstones are spun out to a separate effort;
-> Mac-side "signed in via iPhone" provenance in Settings is nice-to-have.
+> injectable seam, deliberately); a manual multi-device pass of holder gossip + deletion
+> (phone vault ↔ runner mirror-back ↔ Mac stores over the production relay); Mac-side
+> "signed in via iPhone" provenance in Settings is nice-to-have.
 
 ## 0. Goal and user stories
 

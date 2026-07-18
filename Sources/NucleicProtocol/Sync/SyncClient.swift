@@ -68,6 +68,10 @@ public actor SyncClient {
         /// The host rotated a credential (it holds the refresh lease) and mirrors the new
         /// revision, sealed to this device's sealing key — merge into the local vault.
         case credentialUpdate(SealedCredentialEnvelope)
+        /// Credential kinds were deleted mesh-wide (key deletion from any device) — clear the
+        /// matching local copies and record the tombstones (`deletedAt`-monotonic) so this
+        /// device's own manifest stops offering them.
+        case credentialRevoked([CredentialTombstone])
         /// The outcome of this client's `createProject` (CLOUD_RUNTIME §4.3), keyed by its
         /// requestID — success (project id + name) or a human-readable failure.
         case projectCreated(WireProjectCreated)
@@ -347,6 +351,7 @@ public actor SyncClient {
             case .intelligenceRequest(let req): emit?.yield(.intelligenceRequest(req))
             case .credentialNeeded(let need): emit?.yield(.credentialNeeded(need))
             case .credentialUpdate(let envelope): emit?.yield(.credentialUpdate(envelope))
+            case .credentialRevoked(let tombstones): emit?.yield(.credentialRevoked(tombstones))
             case .projectCreated(let outcome): emit?.yield(.projectCreated(outcome))
             case .runnerPoolCredential(let credential): emit?.yield(.runnerPoolCredential(credential))
             case .chatStarted(let outcome): emit?.yield(.chatStarted(outcome))

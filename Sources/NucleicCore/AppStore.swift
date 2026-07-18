@@ -8508,13 +8508,77 @@ public final class AppStore: ConflictArbiter {
 
     /// A device told the runner what it holds + its sealing key (`ClientMsg.credentialManifest`).
     /// Record it so the runner can mirror a refreshed credential back, and fold its leases into
-    /// the group view. Runner side; a no-op on a Mac cockpit (no vault).
+    /// the group view. The manifest's tombstones merge on EVERY host (cockpit Mac included) —
+    /// riding the gossip is what lets a deletion reach a host that was offline when it happened,
+    /// and what keeps a stale holder's records from being trusted before the deletion lands.
     public func receiveCredentialManifest(
         _ manifest: CredentialManifest, from deviceID: String
     ) async {
-        guard runnerCredentialVault != nil else { return }
-        deviceCredentialManifests[deviceID] = DeviceCredentialRecord(
-            sealingKey: manifest.sealingPublicKey, leases: manifest.leases)
+        if runnerCredentialVault != nil {
+            deviceCredentialManifests[deviceID] = DeviceCredentialRecord(
+                sealingKey: manifest.sealingPublicKey, leases: manifest.leases)
+        }
+        if !manifest.tombstones.isEmpty {
+            await applyCredentialRevocation(manifest.tombstones, excludingDevice: deviceID)
+        }
+    }
+
+    /// Land mesh-wide credential deletions (`ClientMsg.credentialRevoke`, manifest gossip, or
+    /// a peer's `credentialRevoked` push): clear the local copies, record the tombstones, and
+    /// propagate — to this host's other connected clients and to the peers it dials. A replay
+    /// (nothing fresher than what's on file) is a complete no-op, which is what terminates the
+    /// gossip loop.
+    public func receiveCredentialRevocation(
+        _ tombstones: [CredentialTombstone], from deviceID: String
+    ) async {
+        await applyCredentialRevocation(tombstones, excludingDevice: deviceID)
+    }
+
+    /// The local entry point (Settings ▸ "Delete on all devices"): mint the tombstone here and
+    /// run the same landing/propagation path a wire revocation takes.
+    public func revokeCredentialMeshWide(_ kind: CredentialKind) async {
+        let stone = CredentialTombstone(
+            kind: kind, deletedAt: Date(), originDeviceID: syncHostID ?? syncHostName)
+        await applyCredentialRevocation([stone], excludingDevice: nil)
+    }
+
+    /// Every credential tombstone on file — the post-hello convergence push (SyncHost) and the
+    /// wire projection of the local table. Keychain-adjacent reads stay off the main actor.
+    public func credentialTombstones() async -> [CredentialTombstone] {
+        await Task.detached(priority: .utility) {
+            CredentialTombstoneStore().all()
+        }.value
+    }
+
+    private func applyCredentialRevocation(
+        _ incoming: [CredentialTombstone], excludingDevice: String?
+    ) async {
+        let hostDeviceID = syncHostID ?? syncHostName
+        let vault = runnerCredentialVault
+        // Record + clear off the main actor (Keychain deletes — the Settings beach-ball
+        // lesson). `applyTombstones` returns only the stones that carried NEW information,
+        // each absorbing the freshness of the local copy it deleted; a replay returns empty.
+        let fresh = await Task.detached(priority: .userInitiated) { () -> [CredentialTombstone] in
+            let applied = CredentialProvider(deviceID: hostDeviceID).applyTombstones(incoming)
+            // On a runner, also remove the landed 0600 files + env vars the CLIs read
+            // (the provider's stores cover the Keychain/`~` hubs; the vault covers the
+            // daemon-HOME landings — deleting an absent file is harmless).
+            if let vault {
+                for stone in applied { vault.remove(stone.kind) }
+            }
+            return applied
+        }.value
+        guard !fresh.isEmpty else { return }
+        // A deleted kind must not be "mirrored back" from a digest ghost.
+        for stone in fresh { credentialMirrorDigests[stone.kind] = nil }
+        print("nucleic: credential deleted mesh-wide: "
+            + fresh.map(\.kind.rawValue).joined(separator: ", "))
+        // Fan out: this host's other connected clients, then the peers this device dials
+        // (each applies-then-propagates; replays no-op, so the wave terminates).
+        await syncHost?.broadcastCredentialRevocation(fresh, excluding: excludingDevice)
+        await peerClient?.pushCredentialRevocation(fresh)
+        // The implicit ack: every device sees the provider row flip via the status push.
+        await rebroadcastAgentAuthStatus()
     }
 
     /// The elected refresher for `kind` across the group (COVALENCE_RUNNER §6): arbitrate every
@@ -8764,6 +8828,11 @@ public final class AppStore: ConflictArbiter {
                 if !landed.isEmpty {
                     await self?.noteCredentialUpdateLanded(landed)
                 }
+            },
+            landRevocation: { [weak self] tombstones, deviceID in
+                // A peer landed a mesh-wide deletion — clear our copy + propagate onward
+                // (the apply path no-ops on a replay, so gossip loops terminate).
+                await self?.receiveCredentialRevocation(tombstones, from: deviceID)
             })
         // Execute delegated intelligence jobs a runner peer pushes (COVALENCE_RUNNER §5):
         // render the shared template on this Mac's provider (AFM in the app; the heuristic
@@ -9349,7 +9418,11 @@ extension AppStore: SyncHostBridge {
             // Claude/Codex OAuth flow for a device when the matching broker was constructed
             // (the app and nucleicd both construct them; tests may not). Which providers
             // exactly rides per-provider in the `agentAuthStatus` push.
-            canBrokerAgentLogin: claudeCredentialBroker != nil || codexCredentialBroker != nil)
+            canBrokerAgentLogin: claudeCredentialBroker != nil || codexCredentialBroker != nil,
+            // Mesh-wide credential deletion (REMOTE_AGENT_LOGIN follow-up): every
+            // AppStore-backed host lands `credentialRevoke` — a runner clears its landed files,
+            // a cockpit Mac its Keychain stores — records the tombstone, and fans it out.
+            canRevokeCredentials: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg

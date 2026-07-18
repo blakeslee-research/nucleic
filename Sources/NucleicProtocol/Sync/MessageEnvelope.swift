@@ -130,6 +130,14 @@ public enum ClientMsg: Sendable, Equatable {
     /// open boxes sealed to *its* key; everything in between carries ciphertext. Scope ≥ approve.
     /// Same gating as `credentialManifest`.
     case credentialProvision(SealedCredentialEnvelope)
+    /// Delete credential kinds mesh-wide (the tombstone counterpart of `credentialProvision`):
+    /// the host clears its own copy, records each tombstone, fans it out to its other clients
+    /// (`HostMsg.credentialRevoked`) and re-gossips it peer-ward — `deletedAt`-monotonic, so a
+    /// stale holder can never resurrect what the user removed. `.control` scope (deleting the
+    /// mesh-wide credential is the same trust tier as rotating it via `agentLoginBegin`). Send
+    /// only when the host advertised `WireCapabilities.canRevokeCredentials`; an older host
+    /// throws on the unknown tag.
+    case credentialRevoke([CredentialTombstone])
     /// Clone a git repository on the host and register it as a project (CLOUD_RUNTIME §4.3) —
     /// how a device seeds work onto a fresh runner, whose store starts empty. `.control` scope.
     /// Send only when the host advertised `WireCapabilities.canCreateProjects`; an older host
@@ -285,6 +293,12 @@ public enum HostMsg: Sendable, Equatable {
     /// the cloud analogue of `syncClaudeLoginBack`. Same forward-compat notes as
     /// `credentialNeeded`.
     case credentialUpdate(SealedCredentialEnvelope)
+    /// Credential kinds were deleted mesh-wide (key deletion from any device): pushed post-hello
+    /// (the host's whole tombstone table, so a late joiner converges) and fanned out when a
+    /// deletion lands. Receivers clear their local copies (`deletedAt`-monotonic — a strictly
+    /// newer login still wins) and record the tombstones so their own manifests stop offering
+    /// the kind. Safe as a new tag (`.unknown` fallback) with the usual `SyncClient.Event` caveat.
+    case credentialRevoked([CredentialTombstone])
 
     /// The outcome of this connection's `ClientMsg.createProject` (CLOUD_RUNTIME §4.3), keyed by
     /// the request's `requestID` — success (project id + name) or a human-readable failure. Sent
@@ -381,6 +395,8 @@ private enum EnvelopeKey: String, CodingKey {
     case macPairRequest, deviceID, approved
     // Covalence runner: intelligence delegation + credential mesh (docs/COVALENCE_RUNNER.md).
     case intelligence, intelligenceResult, credentialNeed, credentials, manifest
+    // Mesh-wide credential deletion (key deletion from any device).
+    case tombstones
     // Remote project creation (CLOUD_RUNTIME §4.3).
     case projectCreated
     // Runner-pool credential on the mesh (COVALENCE_RUNNER §0.2 item 4).
@@ -511,6 +527,9 @@ extension ClientMsg: Codable {
         case "credentialProvision":
             self = .credentialProvision(
                 try c.decode(SealedCredentialEnvelope.self, forKey: .credentials))
+        case "credentialRevoke":
+            self = .credentialRevoke(
+                try c.decode([CredentialTombstone].self, forKey: .tombstones))
         case "createProject":
             self = .createProject(try c.decode(WireCreateProjectRequest.self, forKey: .request))
         case "castSubscribe":
@@ -669,6 +688,9 @@ extension ClientMsg: Codable {
         case .credentialProvision(let envelope):
             try c.encode("credentialProvision", forKey: .t)
             try c.encode(envelope, forKey: .credentials)
+        case .credentialRevoke(let tombstones):
+            try c.encode("credentialRevoke", forKey: .t)
+            try c.encode(tombstones, forKey: .tombstones)
         case .createProject(let request):
             try c.encode("createProject", forKey: .t)
             try c.encode(request, forKey: .request)
@@ -751,6 +773,9 @@ extension HostMsg: Codable {
         case "credentialUpdate":
             self = .credentialUpdate(
                 try c.decode(SealedCredentialEnvelope.self, forKey: .credentials))
+        case "credentialRevoked":
+            self = .credentialRevoked(
+                try c.decode([CredentialTombstone].self, forKey: .tombstones))
         case "projectCreated":
             self = .projectCreated(try c.decode(WireProjectCreated.self, forKey: .projectCreated))
         case "runnerPoolCredential":
@@ -851,6 +876,9 @@ extension HostMsg: Codable {
         case .credentialUpdate(let envelope):
             try c.encode("credentialUpdate", forKey: .t)
             try c.encode(envelope, forKey: .credentials)
+        case .credentialRevoked(let tombstones):
+            try c.encode("credentialRevoked", forKey: .t)
+            try c.encode(tombstones, forKey: .tombstones)
         case .projectCreated(let outcome):
             try c.encode("projectCreated", forKey: .t)
             try c.encode(outcome, forKey: .projectCreated)

@@ -146,6 +146,10 @@ final class HostConnection {
         var agentLoginChallenge: (WireAgentLoginChallenge) -> Void = { _ in }
         /// The definitive outcome of this phone's sign-in attempt, keyed by requestID.
         var agentLoginResult: (WireAgentLoginResult) -> Void = { _ in }
+        /// The phone vault changed under this connection — kinds landed from a
+        /// `credentialUpdate` or cleared by a mesh-wide deletion. RemoteStore refreshes the
+        /// held-kinds mirror the Settings surface reads.
+        var credentialsChanged: () -> Void = {}
     }
     private let callbacks: Callbacks
 
@@ -627,6 +631,13 @@ final class HostConnection {
             if welcome.capabilities.canCast {
                 send(.castSubscribe(CastSubscribe(cursors: callbacks.castCursors())))
             }
+            // Credential mesh, phone as HOLDER: tell a host that ingests sealed credentials
+            // what this phone can provide — descriptors, deletion tombstones, and the sealing
+            // key rotations get mirrored back to (never secret bytes). Same post-welcome slot
+            // as the Mac's PeerClient gossip.
+            if welcome.capabilities.canReceiveSealedCredentials {
+                gossipCredentialManifest()
+            }
             // Warm-resubscribe from what we already have, so a reconnect on a long transcript replays
             // only the gap rather than snapping back to the host's 200-event tail.
             if let id = openSessionID {
@@ -842,17 +853,43 @@ final class HostConnection {
             directBox?.deliver(.decline(reason))
         case .credentialNeeded(let need):
             // The host's sealing key rides this push (kinds may be empty — a cockpit Mac never
-            // asks, a runner lists what it's missing). The phone is still not a credential
-            // *provider* — it holds no vault to answer `kinds` from — but the key is what the
-            // "use an API key" flow seals to (REMOTE_AGENT_LOGIN §8).
+            // asks, a runner lists what it's missing). The key is what the one-shot API-key
+            // flow seals to (REMOTE_AGENT_LOGIN §8) — cache it either way. Non-empty kinds
+            // are a real ask: answer from the phone vault, sealing ONLY requested kinds
+            // (empty kinds must solicit nothing — that contract is load-bearing for the
+            // cockpit Mac's key-advertisement push).
             credentialSealingKey = need.sealingPublicKey.isEmpty ? nil : need.sealingPublicKey
             callbacks.didUpdate()
-        case .credentialUpdate,
-             // The owner's runner-pool credential (item 4) — inert until the phone grows a
-             // pool-management surface; Macs are the managers today.
-             .runnerPoolCredential:
-            // Remaining Covalence runner credential verbs (docs/COVALENCE_RUNNER.md §6): inert
-            // here until the phone-side vault lands.
+            if !need.kinds.isEmpty, capabilities.canReceiveSealedCredentials {
+                Task { [weak self] in
+                    guard let envelope = await PhoneCredentialVault.shared.sealedEnvelope(for: need)
+                    else { return }
+                    self?.send(.credentialProvision(envelope))
+                }
+            }
+        case .credentialUpdate(let envelope):
+            // A host rotated a credential and mirrored it here, sealed to this phone's vault
+            // key — land it newest-wins (the shared comparators), then re-gossip the manifest
+            // so the host's descriptor view tracks the fresh stamp.
+            Task { [weak self] in
+                let landed = await PhoneCredentialVault.shared.land(envelope)
+                guard !landed.isEmpty, let self else { return }
+                self.gossipCredentialManifest()
+                self.callbacks.credentialsChanged()
+            }
+        case .credentialRevoked(let tombstones):
+            // A credential kind was deleted mesh-wide — clear the phone vault's copy and
+            // record the stones so this phone's own manifest stops offering it. No re-send:
+            // the host that pushed this owns the fan-out; a replay no-ops in the vault.
+            Task { [weak self] in
+                let applied = await PhoneCredentialVault.shared.applyTombstones(tombstones)
+                guard !applied.isEmpty, let self else { return }
+                self.gossipCredentialManifest()
+                self.callbacks.credentialsChanged()
+            }
+        case .runnerPoolCredential:
+            // The owner's runner-pool credential (item 4) — inert until the phone grows a
+            // pool-management surface; Macs are the managers today.
             break
         case .wireError(let error):
             if error.code == .channelMismatch {
@@ -971,6 +1008,19 @@ final class HostConnection {
     func send(_ msg: ClientMsg) {
         guard let client else { return }
         Task { await client.send(msg) }
+    }
+
+    /// Push this phone's credential manifest at the host (phone as credential HOLDER):
+    /// descriptors + tombstones + the vault's sealing key, never secret bytes. Only ever sent
+    /// to a host that advertised `canReceiveSealedCredentials` (callers gate; an older host
+    /// throws on the unknown tag). Vault reads run on the vault actor — off the main actor.
+    func gossipCredentialManifest() {
+        guard capabilities.canReceiveSealedCredentials else { return }
+        Task { [weak self] in
+            let manifest = await PhoneCredentialVault.shared.manifest(
+                deviceID: IdentityStore.deviceID())
+            self?.send(.credentialManifest(manifest))
+        }
     }
 
     /// Pull the open session's *full* transcript via mesh full-transcript sync and merge it into the

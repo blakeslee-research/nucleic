@@ -234,6 +234,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// tag (same gating contract as `canDirectConnect`). *Which providers* it can broker rides
     /// per-provider in `WireProviderAuthStatus.canBrokerLogin`, not here. Omitted ⇒ `false`.
     public let canBrokerAgentLogin: Bool
+    /// Whether this host accepts `ClientMsg.credentialRevoke` — a device deleting a credential
+    /// kind mesh-wide (the tombstone counterpart of `credentialProvision`). The host clears its
+    /// local copy, records the tombstone, and fans it out (`HostMsg.credentialRevoked` + peer
+    /// re-gossip). A client must not send it unless this is set; an older host throws on the
+    /// unknown tag (same gating contract as `canBrokerAgentLogin`). Omitted ⇒ `false`.
+    public let canRevokeCredentials: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -248,7 +254,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canAcknowledgeDispatch: Bool = false,
         canSyncSettings: Bool = false,
         canDirectConnect: Bool = false,
-        canBrokerAgentLogin: Bool = false
+        canBrokerAgentLogin: Bool = false,
+        canRevokeCredentials: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -271,6 +278,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canSyncSettings = canSyncSettings
         self.canDirectConnect = canDirectConnect
         self.canBrokerAgentLogin = canBrokerAgentLogin
+        self.canRevokeCredentials = canRevokeCredentials
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -283,6 +291,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canCast, canStreamComposer, canAcknowledgeDispatch, canSyncSettings
         case canDirectConnect
         case canBrokerAgentLogin
+        case canRevokeCredentials
     }
 
     public init(from decoder: Decoder) throws {
@@ -324,6 +333,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canDirectConnect) ?? false
         self.canBrokerAgentLogin =
             try c.decodeIfPresent(Bool.self, forKey: .canBrokerAgentLogin) ?? false
+        self.canRevokeCredentials =
+            try c.decodeIfPresent(Bool.self, forKey: .canRevokeCredentials) ?? false
     }
 }
 

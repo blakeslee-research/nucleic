@@ -409,7 +409,21 @@ containers per turn, and refreshed tokens are synced *back* (`syncClaudeLoginBac
 > credential lands in the host's canonical store — from where everything below (first-landing
 > mirror-back, `credentialNeeded`/provision, newest-wins) propagates it mesh-wide. This closes
 > the "fresh runner, no credentialed Mac" bootstrap gap for logins; API keys from the phone
-> remain open (REMOTE_AGENT_LOGIN §8).
+> shipped as REMOTE_AGENT_LOGIN §8 (one-shot sealed push, never stored on the phone).
+>
+> **(2026-07-18) The phone is now a full credential HOLDER, and any device can DELETE a
+> credential mesh-wide.** iOS keeps the two mirrorable logins in an encrypted vault
+> (`PhoneCredentialVault`: device-local key, SE-P-256-wrapped at rest where available — the
+> honesty note below still holds), gossips a `CredentialManifest`, answers `credentialNeeded`
+> for requested kinds, and lands `credentialUpdate` with the shared newest-wins comparators
+> (`ClaudeCredentialFormat`/`CodexCredentialFormat` in NucleicProtocol). It records refresh
+> leases but never acquires one. Deletion rides `CredentialTombstone` — `deletedAt`-monotonic
+> per kind, exactly the roster-tombstone discipline — via `ClientMsg.credentialRevoke`
+> (`WireCapabilities.canRevokeCredentials`), the `HostMsg.credentialRevoked` fan-out +
+> post-hello table push, and a new `tombstones` field on the manifest, so a stale holder's
+> gossip can never resurrect a deleted kind; a landed stone deletes the runner's 0600 file +
+> env var and clears the Mac's Keychain stores, then `agentAuthStatus` rebroadcasts as the
+> implicit ack.
 
 - **The vault.** Each client device keeps a `CredentialManifest` — the mirrored set of
   credential records `{kind, payload, updatedAt, provenance}` for agents + platforms (Claude

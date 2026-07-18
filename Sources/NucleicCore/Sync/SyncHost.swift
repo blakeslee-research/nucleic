@@ -252,6 +252,14 @@ public actor SyncHost {
             guard let need = await bridge.credentialNeed() else { return }
             await handler?.deliverCredentialNeed(need)
         }
+        // Mesh-wide credential deletions (key deletion from any device): push the whole
+        // tombstone table on connect so a device that was offline during a deletion clears its
+        // copy and stops offering the kind. Empty on hosts that recorded none.
+        Task { [weak handler, bridge] in
+            let tombstones = await bridge.credentialTombstones()
+            guard !tombstones.isEmpty else { return }
+            await handler?.deliverCredentialRevocation(tombstones)
+        }
         // Provider auth state (remote agent sign-in): pushed on every connect so the device's
         // Agent Accounts UI starts truthful; later changes fan out through
         // `broadcastAgentAuthStatus`. Empty on hosts that don't probe providers. Best-effort,
@@ -272,6 +280,17 @@ public actor SyncHost {
     /// device's key, so its Keychain converges. No-op when the device isn't currently connected.
     public func pushCredentialUpdate(to deviceID: String, _ envelope: SealedCredentialEnvelope) async {
         await handlersByDevice[deviceID]?.deliverCredentialUpdate(envelope)
+    }
+
+    /// Fan a mesh-wide credential deletion out to every connected device except `excluding`
+    /// (the sender — it deleted its own copy before sending, so echoing back is pure waste).
+    public func broadcastCredentialRevocation(
+        _ tombstones: [CredentialTombstone], excluding deviceID: String? = nil
+    ) async {
+        guard !tombstones.isEmpty else { return }
+        for (id, handler) in handlersByDevice where id != deviceID {
+            await handler.deliverCredentialRevocation(tombstones)
+        }
     }
 
     func unregister(_ handler: ConnectionHandler, deviceID: String) {
