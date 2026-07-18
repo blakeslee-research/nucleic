@@ -1,41 +1,28 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  BOOT_GRACE_MS,
   clampSettings,
   DEFAULT_SETTINGS,
   HEARTBEAT_STALE_MS,
-  placeSandbox,
   RunnerPoolCore,
   type ContainerDriver,
-  type InstanceRecord,
   type PoolSettings,
 } from "../src/pool.ts";
 
-// --- pure helpers ------------------------------------------------------------------------------
-
-function inst(partial: Partial<InstanceRecord> & { instanceId: string }): InstanceRecord {
-  return {
-    state: "ready",
-    sessions: 0,
-    epoch: 1,
-    lastSeenAt: NOW,
-    lastActiveAt: NOW,
-    tier: partial.instanceId === "host" ? 0 : 1,
-    ...partial,
-  };
-}
-
 const NOW = 1_000_000_000_000;
-const SETTINGS: PoolSettings = { ...DEFAULT_SETTINGS };
 
-test("clampSettings bounds maxContainers and idle timeout, keeps unknown-free", () => {
-  const s = clampSettings(DEFAULT_SETTINGS, { maxContainers: 99, idleTimeoutSeconds: 5 });
-  assert.equal(s.maxContainers, 16);
+// --- clampSettings (pure) ----------------------------------------------------------------------
+
+test("clampSettings bounds maxRunners and idle timeout, drops the removed balancer knob", () => {
+  const s = clampSettings(DEFAULT_SETTINGS, { maxRunners: 99, idleTimeoutSeconds: 5 });
+  assert.equal(s.maxRunners, 16);
   assert.equal(s.idleTimeoutSeconds, 60);
-  const s2 = clampSettings(DEFAULT_SETTINGS, { maxContainers: 0 });
-  assert.equal(s2.maxContainers, 1);
-  const s3 = clampSettings(DEFAULT_SETTINGS, { balancerPolicy: "bogus" as never });
-  assert.equal(s3.balancerPolicy, DEFAULT_SETTINGS.balancerPolicy);
+  const s2 = clampSettings(DEFAULT_SETTINGS, { maxRunners: 0 });
+  assert.equal(s2.maxRunners, 1);
+  // The old balancerPolicy field no longer exists — an unknown key is simply ignored.
+  const s3 = clampSettings(DEFAULT_SETTINGS, { balancerPolicy: "round-robin" } as never);
+  assert.deepEqual(s3, DEFAULT_SETTINGS);
   const s4 = clampSettings(DEFAULT_SETTINGS, null);
   assert.deepEqual(s4, DEFAULT_SETTINGS);
 });
@@ -50,85 +37,11 @@ test("clampSettings accepts only known intelligence modes (item 6)", () => {
   const bogus = clampSettings(agent, { intelligenceMode: "gpt-99" as never });
   assert.equal(bogus.intelligenceMode, "agent");
   // A patch that doesn't mention it leaves it untouched.
-  const untouched = clampSettings(agent, { maxContainers: 2 });
+  const untouched = clampSettings(agent, { maxRunners: 2 });
   assert.equal(untouched.intelligenceMode, "agent");
 });
 
-test("least-sessions places on the emptiest live sandbox, ties break deterministically", () => {
-  const placement = placeSandbox({
-    instances: [
-      inst({ instanceId: "host", sessions: 3 }),
-      inst({ instanceId: "sb-1", sessions: 2 }),
-      inst({ instanceId: "sb-2", sessions: 1 }),
-      inst({ instanceId: "sb-3", sessions: 1 }),
-    ],
-    settings: SETTINGS,
-    rrCursor: 0,
-    now: NOW,
-  });
-  assert.deepEqual(placement, { decision: "place", instanceId: "sb-2" });
-});
-
-test("round-robin walks the live sandboxes by cursor", () => {
-  const instances = [inst({ instanceId: "sb-1" }), inst({ instanceId: "sb-2" }), inst({ instanceId: "sb-3" })];
-  const settings: PoolSettings = { ...SETTINGS, balancerPolicy: "round-robin" };
-  const picks = [0, 1, 2, 3].map(
-    (rrCursor) => placeSandbox({ instances, settings, rrCursor, now: NOW }) as { instanceId: string },
-  );
-  assert.deepEqual(
-    picks.map((p) => p.instanceId),
-    ["sb-1", "sb-2", "sb-3", "sb-1"],
-  );
-});
-
-test("stale or starting sandboxes are not placeable", () => {
-  const placement = placeSandbox({
-    instances: [
-      inst({ instanceId: "host" }),
-      inst({ instanceId: "sb-1", lastSeenAt: NOW - HEARTBEAT_STALE_MS - 1 }),
-      inst({ instanceId: "sb-2", state: "starting" }),
-    ],
-    settings: { ...SETTINGS, maxContainers: 3 },
-    rrCursor: 0,
-    now: NOW,
-  });
-  // Both sandboxes exist (cap reached at 3 total) but neither is placeable → at capacity.
-  assert.deepEqual(placement, { decision: "at_capacity" });
-});
-
-test("boots a new sandbox under the cap, host counts against it", () => {
-  const under = placeSandbox({
-    instances: [inst({ instanceId: "host" })],
-    settings: { ...SETTINGS, maxContainers: 2 },
-    rrCursor: 0,
-    now: NOW,
-  });
-  assert.deepEqual(under, { decision: "boot", instanceId: "sb-1" });
-
-  const at = placeSandbox({
-    instances: [inst({ instanceId: "host" })],
-    settings: { ...SETTINGS, maxContainers: 1 },
-    rrCursor: 0,
-    now: NOW,
-  });
-  assert.deepEqual(at, { decision: "at_capacity" });
-});
-
-test("boot picks the first free sb-<n> slot (stopped slots are reusable)", () => {
-  const placement = placeSandbox({
-    instances: [
-      inst({ instanceId: "host" }),
-      inst({ instanceId: "sb-1", state: "starting" }), // occupied but not placeable
-      inst({ instanceId: "sb-2", state: "stopped" }), // free slot
-    ],
-    settings: { ...SETTINGS, maxContainers: 4 },
-    rrCursor: 0,
-    now: NOW,
-  });
-  assert.deepEqual(placement, { decision: "boot", instanceId: "sb-2" });
-});
-
-// --- RunnerPoolCore over fakes -------------------------------------------------------------------
+// --- RunnerPoolCore over fakes -----------------------------------------------------------------
 
 function fakeStorage() {
   const map = new Map<string, unknown>();
@@ -186,225 +99,235 @@ function req(method: string, path: string, auth: string, body?: unknown): Reques
   });
 }
 
-test("provision boots the host container once and is idempotent", async () => {
+async function bodyOf(res: Response): Promise<Record<string, unknown>> {
+  return (await res.json()) as Record<string, unknown>;
+}
+
+// --- provision (demand-driven scale-up) --------------------------------------------------------
+
+test("provision boots the first runner slot, then grows the fleet one runner at a time", async () => {
   const { core, started } = makeCore();
-  const first = (await (await core.fetch(req("POST", "/provision", "pool"))).json()) as Record<string, unknown>;
-  assert.equal(first.instanceId, "host");
-  assert.equal(first.alreadyRunning, false);
+  const first = await bodyOf(await core.fetch(req("POST", "/provision", "pool")));
+  assert.equal(first.decision, "boot");
+  assert.equal(first.instanceId, "runner-1");
   assert.equal(started.length, 1);
-  assert.equal(started[0].env.NUCLEIC_RUNNER_INSTANCE_TOKEN, "tok-pool-1-host");
+  assert.equal(started[0].env.NUCLEIC_RUNNER_INSTANCE_ID, "runner-1");
+  assert.equal(started[0].env.NUCLEIC_RUNNER_INSTANCE_TOKEN, "tok-pool-1-runner-1");
   // Intelligence mode rides every boot (item 6) — the default when never patched.
   assert.equal(started[0].env.NUCLEIC_RUNNER_INTELLIGENCE_MODE, "mesh");
 
-  const second = (await (await core.fetch(req("POST", "/provision", "pool"))).json()) as Record<string, unknown>;
-  assert.equal(second.alreadyRunning, true);
+  const second = await bodyOf(await core.fetch(req("POST", "/provision", "pool")));
+  assert.equal(second.decision, "boot");
+  assert.equal(second.instanceId, "runner-2");
+  assert.equal(started.length, 2);
+});
+
+test("provision reports at_capacity at the maxRunners cap instead of failing", async () => {
+  const { core, started } = makeCore();
+  await core.fetch(req("PATCH", "/settings", "pool", { maxRunners: 2 }));
+  await core.fetch(req("POST", "/provision", "pool"));
+  await core.fetch(req("POST", "/provision", "pool"));
+  const capped = await bodyOf(await core.fetch(req("POST", "/provision", "pool")));
+  assert.equal(capped.decision, "at_capacity");
+  assert.equal(capped.liveCount, 2);
+  assert.equal(capped.maxRunners, 2);
+  assert.equal(started.length, 2);
+});
+
+test("provision reuses the lowest free slot after one is reaped/stopped", async () => {
+  const { core, started } = makeCore();
+  await core.fetch(req("POST", "/provision", "pool")); // runner-1
+  await core.fetch(req("POST", "/provision", "pool")); // runner-2
+  await core.fetch(req("POST", "/stop", "pool")); // both → stopped, slots free
+  const next = await bodyOf(await core.fetch(req("POST", "/provision", "pool")));
+  assert.equal(next.instanceId, "runner-1"); // lowest free slot reused
+  assert.equal(started.length, 3);
+});
+
+test("a patched intelligence mode reaches the next runner boot (item 6)", async () => {
+  const { core, started } = makeCore();
+  const patched = (await bodyOf(
+    await core.fetch(req("PATCH", "/settings", "pool", { intelligenceMode: "agent" })),
+  )) as unknown as { settings: PoolSettings };
+  assert.equal(patched.settings.intelligenceMode, "agent");
+  await core.fetch(req("POST", "/provision", "pool"));
+  assert.equal(started[0].env.NUCLEIC_RUNNER_INTELLIGENCE_MODE, "agent");
+});
+
+test("settings stored before the field rename read defaults and drop legacy keys", async () => {
+  const { core, storage } = makeCore();
+  // A pre-rename pool persisted maxContainers + balancerPolicy.
+  await storage.put("settings", { maxContainers: 2, balancerPolicy: "round-robin", idleTimeoutSeconds: 120 });
+  const status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    settings: Record<string, unknown>;
+  };
+  assert.equal(status.settings.intelligenceMode, "mesh");
+  assert.equal(status.settings.maxRunners, DEFAULT_SETTINGS.maxRunners); // legacy maxContainers ignored
+  assert.equal(status.settings.idleTimeoutSeconds, 120); // a still-valid field survives
+  assert.equal("balancerPolicy" in status.settings, false); // dropped
+  assert.equal("maxContainers" in status.settings, false); // dropped
+});
+
+// --- heartbeat / fencing -----------------------------------------------------------------------
+
+test("heartbeat re-mints the instance token and fences a stale epoch with 409", async () => {
+  const { core } = makeCore();
+  const boot = await bodyOf(await core.fetch(req("POST", "/provision", "pool")));
+  const epoch = boot.epoch as number;
+  const hb = await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch, sessions: 1 }));
+  assert.equal(hb.status, 200);
+  assert.equal((await bodyOf(hb)).token, "tok-pool-1-runner-1");
+
+  const stale = await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: epoch - 1, sessions: 0 }));
+  assert.equal(stale.status, 409);
+});
+
+// --- wake (relay presence → reboot a specific slept runner) -------------------------------------
+
+test("wake reboots a specific stale runner slot; a live one is alreadyRunning", async () => {
+  let now = NOW;
+  const { core, started } = makeCore({ now: () => now });
+  await core.fetch(req("POST", "/provision", "pool")); // runner-1
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0 }));
+
+  // Still fresh → no reboot.
+  const live = await bodyOf(await core.fetch(req("POST", "/wake", "pool", { instanceId: "runner-1" })));
+  assert.equal(live.alreadyRunning, true);
+  assert.equal(started.length, 1);
+
+  // Gone stale → reboot that exact slot with a bumped epoch.
+  now += HEARTBEAT_STALE_MS + 1;
+  const revived = await bodyOf(await core.fetch(req("POST", "/wake", "pool", { instanceId: "runner-1" })));
+  assert.equal(revived.decision, "boot");
+  assert.equal(revived.instanceId, "runner-1");
+  assert.equal(started.length, 2);
+  assert.equal(started[1].env.NUCLEIC_RUNNER_EPOCH, "2");
+
+  // The old boot's zombie heartbeat is fenced.
+  const zombie = await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0 }));
+  assert.equal(zombie.status, 409);
+});
+
+test("a bodyless wake behaves like provision (ensure one runner under the cap)", async () => {
+  const { core, started } = makeCore();
+  const woken = await bodyOf(await core.fetch(req("POST", "/wake", "pool")));
+  assert.equal(woken.decision, "boot");
+  assert.equal(woken.instanceId, "runner-1");
   assert.equal(started.length, 1);
 });
 
-test("a patched intelligence mode reaches the next container boot (item 6)", async () => {
-  const { core, started } = makeCore();
-  const patched = (await (
-    await core.fetch(req("PATCH", "/settings", "pool", { intelligenceMode: "agent" }))
-  ).json()) as { settings: PoolSettings };
-  assert.equal(patched.settings.intelligenceMode, "agent");
+// --- alarm: idle reap, dead reap, boot grace, scale-to-cap -------------------------------------
 
-  await core.fetch(req("POST", "/provision", "pool"));
-  assert.equal(started[0].env.NUCLEIC_RUNNER_INTELLIGENCE_MODE, "agent");
-
-  // Sandboxes booted by acquire carry it too.
-  const boot = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as Record<
-    string,
-    unknown
-  >;
-  assert.equal(boot.decision, "boot");
-  assert.equal(started[1].env.NUCLEIC_RUNNER_INTELLIGENCE_MODE, "agent");
-});
-
-test("settings stored before the intelligenceMode field read the default", async () => {
-  const { core, storage } = makeCore();
-  // A pre-item-6 pool persisted a settings record without the field.
-  await storage.put("settings", { maxContainers: 2, balancerPolicy: "round-robin", idleTimeoutSeconds: 120 });
-  const status = (await (await core.fetch(req("GET", "/status", "pool"))).json()) as {
-    settings: PoolSettings;
-  };
-  assert.equal(status.settings.intelligenceMode, "mesh");
-  assert.equal(status.settings.maxContainers, 2);
-});
-
-test("acquire boots a sandbox, then places on it once it heartbeats ready", async () => {
-  let now = NOW;
-  const { core, started } = makeCore({ now: () => now });
-  await core.fetch(req("POST", "/provision", "pool"));
-
-  const boot = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as Record<
-    string,
-    unknown
-  >;
-  assert.equal(boot.decision, "boot");
-  assert.equal(boot.instanceId, "sb-1");
-  assert.equal(started.length, 2);
-
-  // The new sandbox heartbeats in with its boot epoch → becomes placeable.
-  const hb = await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch, sessions: 1 }));
-  assert.equal(hb.status, 200);
-  const minted = (await hb.json()) as { token: string };
-  assert.equal(minted.token, "tok-pool-1-sb-1");
-
-  const place = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as Record<
-    string,
-    unknown
-  >;
-  assert.deepEqual(
-    { decision: place.decision, instanceId: place.instanceId },
-    { decision: "place", instanceId: "sb-1" },
-  );
-});
-
-test("acquire reports at_capacity at the cap instead of failing", async () => {
-  const { core } = makeCore();
-  await core.fetch(req("PATCH", "/settings", "pool", { maxContainers: 1 }));
-  await core.fetch(req("POST", "/provision", "pool"));
-  const res = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as Record<
-    string,
-    unknown
-  >;
-  assert.equal(res.decision, "at_capacity");
-});
-
-test("heartbeat with a stale epoch is fenced with 409", async () => {
-  const { core } = makeCore();
-  await core.fetch(req("POST", "/provision", "pool"));
-  const boot = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as {
-    epoch: number;
-  };
-  const stale = await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch - 1, sessions: 0 }));
-  assert.equal(stale.status, 409);
-  const fresh = await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch, sessions: 0 }));
-  assert.equal(fresh.status, 200);
-});
-
-test("release decrements sessions; alarm reaps idle sandboxes past the timeout", async () => {
+test("alarm scales an idle runner to zero past the idle timeout", async () => {
   let now = NOW;
   const { core, stopped } = makeCore({ now: () => now });
   await core.fetch(req("PATCH", "/settings", "pool", { idleTimeoutSeconds: 60 }));
   await core.fetch(req("POST", "/provision", "pool"));
-  const boot = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as {
-    epoch: number;
-  };
-  await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch, sessions: 1 }));
-  await core.fetch(req("POST", "/sandbox/release", "instance:host", { instanceId: "sb-1" }));
-
-  // Not yet idle long enough.
-  await core.alarm();
-  assert.deepEqual(stopped, []);
-
-  now += 61_000;
-  await core.alarm();
-  assert.deepEqual(stopped, ["sb-1"]);
-
-  const status = (await (await core.fetch(req("GET", "/status", "pool"))).json()) as {
-    instances: Array<{ instanceId: string; state: string }>;
-  };
-  assert.equal(status.instances.find((i) => i.instanceId === "sb-1")?.state, "stopped");
-});
-
-test("a still-starting host is not scaled to zero (no first heartbeat yet)", async () => {
-  let now = NOW;
-  const { core, stopped } = makeCore({ now: () => now });
-  await core.fetch(req("PATCH", "/settings", "pool", { idleTimeoutSeconds: 60 }));
-  await core.fetch(req("POST", "/provision", "pool")); // host stays "starting" — never heartbeats
-  now += 10 * 60_000;
-  await core.alarm();
-  assert.deepEqual(stopped, []);
-});
-
-test("an idle, ready host scales to zero past the timeout", async () => {
-  let now = NOW;
-  const { core, stopped } = makeCore({ now: () => now });
-  await core.fetch(req("PATCH", "/settings", "pool", { idleTimeoutSeconds: 60 }));
-  await core.fetch(req("POST", "/provision", "pool"));
-  // Host heartbeats in with no sessions → ready; lastActiveAt stays at boot.
-  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 }));
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0 }));
 
   await core.alarm(); // not idle long enough
   assert.deepEqual(stopped, []);
 
   now += 61_000;
-  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 })); // still fresh, still idle
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0 })); // fresh, still idle
   await core.alarm();
-  assert.deepEqual(stopped, ["host"]);
-  const status = (await (await core.fetch(req("GET", "/status", "pool"))).json()) as {
+  assert.deepEqual(stopped, ["runner-1"]);
+  const status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
     instances: Array<{ instanceId: string; state: string }>;
   };
-  assert.equal(status.instances.find((i) => i.instanceId === "host")?.state, "stopped");
+  assert.equal(status.instances.find((i) => i.instanceId === "runner-1")?.state, "stopped");
 });
 
-test("an idle host stays up while it holds a session", async () => {
+test("an idle runner stays up while it holds a session", async () => {
   let now = NOW;
   const { core, stopped } = makeCore({ now: () => now });
   await core.fetch(req("PATCH", "/settings", "pool", { idleTimeoutSeconds: 60 }));
   await core.fetch(req("POST", "/provision", "pool"));
-  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 1 }));
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 1 }));
   now += 61_000;
-  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 1 }));
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 1 }));
   await core.alarm();
   assert.deepEqual(stopped, []);
 });
 
-test("an idle host stays up while a session sandbox is still live", async () => {
+test("alarm reaps a dead runner even when it last reported live sessions", async () => {
   let now = NOW;
   const { core, stopped } = makeCore({ now: () => now });
-  await core.fetch(req("PATCH", "/settings", "pool", { idleTimeoutSeconds: 60 }));
   await core.fetch(req("POST", "/provision", "pool"));
-  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 }));
-  const boot = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as {
-    epoch: number;
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 3 }));
+
+  await core.alarm(); // fresh + sessions ⇒ untouched
+  assert.deepEqual(stopped, []);
+
+  // Heartbeats stop but the ghost record still says sessions: 3 — without the dead-reap it would
+  // hold a maxRunners slot forever.
+  now += HEARTBEAT_STALE_MS + 1;
+  await core.alarm();
+  assert.deepEqual(stopped, ["runner-1"]);
+});
+
+test("a still-starting runner gets the boot grace before being declared a failed boot", async () => {
+  let now = NOW;
+  const { core, stopped } = makeCore({ now: () => now });
+  await core.fetch(req("POST", "/provision", "pool")); // runner-1 stays "starting" — never heartbeats
+
+  // Past the ready-staleness window but within the boot grace: a slow cold pull, not dead.
+  now += HEARTBEAT_STALE_MS + 1;
+  await core.alarm();
+  assert.deepEqual(stopped, []);
+
+  // Past the boot grace: it never came up — reap the wedged slot.
+  now = NOW + BOOT_GRACE_MS + 1;
+  await core.alarm();
+  assert.deepEqual(stopped, ["runner-1"]);
+});
+
+test("a lowered cap drains idle runners down to maxRunners (oldest-first)", async () => {
+  const { core, stopped } = makeCore({ now: () => NOW });
+  // Three fresh, idle-but-not-timed-out runners.
+  await core.fetch(req("POST", "/provision", "pool")); // runner-1
+  await core.fetch(req("POST", "/provision", "pool")); // runner-2
+  await core.fetch(req("POST", "/provision", "pool")); // runner-3
+  for (const n of [1, 2, 3]) {
+    await core.fetch(req("POST", "/heartbeat", `instance:runner-${n}`, { epoch: n, sessions: 0 }));
+  }
+  await core.fetch(req("PATCH", "/settings", "pool", { maxRunners: 1 }));
+  await core.alarm();
+  // Two runners trimmed to reach the cap of 1; one survives.
+  assert.equal(stopped.length, 2);
+  const status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    instances: Array<{ instanceId: string; state: string }>;
   };
-  await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch, sessions: 1 }));
-
-  now += 61_000;
-  await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch, sessions: 1 }));
-  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 }));
-  await core.alarm();
-  // The host must stay to hold the mesh presence while its sandbox runs work.
-  assert.deepEqual(stopped, []);
+  assert.equal(status.instances.filter((i) => i.state !== "stopped").length, 1);
 });
 
-test("settings PATCH clamps server-side and status reports staleness", async () => {
+// --- status / stop / auth ----------------------------------------------------------------------
+
+test("status clamps maxRunners server-side and reports staleness", async () => {
   let now = NOW;
   const { core } = makeCore({ now: () => now });
-  const patched = (await (
-    await core.fetch(req("PATCH", "/settings", "pool", { maxContainers: 500, balancerPolicy: "round-robin" }))
-  ).json()) as { settings: PoolSettings };
-  assert.equal(patched.settings.maxContainers, 16);
-  assert.equal(patched.settings.balancerPolicy, "round-robin");
+  const patched = (await bodyOf(await core.fetch(req("PATCH", "/settings", "pool", { maxRunners: 500 })))) as unknown as {
+    settings: PoolSettings;
+  };
+  assert.equal(patched.settings.maxRunners, 16);
 
   await core.fetch(req("POST", "/provision", "pool"));
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0 })); // ready
   now += HEARTBEAT_STALE_MS + 1;
-  const status = (await (await core.fetch(req("GET", "/status", "pool"))).json()) as {
+  const status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
     instances: Array<{ instanceId: string; stale: boolean }>;
   };
   assert.equal(status.instances[0].stale, true);
 });
 
-test("management verbs require pool auth; heartbeat requires instance auth", async () => {
-  const { core } = makeCore();
-  assert.equal((await core.fetch(req("GET", "/status", "instance:host"))).status, 403);
-  assert.equal((await core.fetch(req("PATCH", "/settings", "instance:host", {}))).status, 403);
-  assert.equal((await core.fetch(req("POST", "/heartbeat", "pool", { epoch: 1 }))).status, 403);
-  assert.equal((await core.fetch(req("POST", "/heartbeat", "", { epoch: 1 }))).status, 403);
-});
-
-test("stop stops every live instance and zeroes sessions", async () => {
+test("stop stops every live runner and zeroes sessions", async () => {
   const { core, stopped } = makeCore();
-  await core.fetch(req("POST", "/provision", "pool"));
-  const boot = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as {
-    epoch: number;
-  };
-  await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch, sessions: 2 }));
+  await core.fetch(req("POST", "/provision", "pool")); // runner-1
+  await core.fetch(req("POST", "/provision", "pool")); // runner-2
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-2", { epoch: 2, sessions: 2 }));
   await core.fetch(req("POST", "/stop", "pool"));
-  assert.deepEqual(stopped.sort(), ["host", "sb-1"]);
-  const status = (await (await core.fetch(req("GET", "/status", "pool"))).json()) as {
+  assert.deepEqual(stopped.sort(), ["runner-1", "runner-2"]);
+  const status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
     instances: Array<{ state: string; sessions: number }>;
   };
   for (const i of status.instances) {
@@ -413,65 +336,11 @@ test("stop stops every live instance and zeroes sessions", async () => {
   }
 });
 
-test("provision re-boots a host whose heartbeat went stale (the wedge fix)", async () => {
-  let now = NOW;
-  const { core, started } = makeCore({ now: () => now });
-  await core.fetch(req("POST", "/provision", "pool"));
-  assert.equal(started.length, 1);
-
-  // Within the staleness window the record is trusted: idempotent no-op.
-  now += HEARTBEAT_STALE_MS;
-  const fresh = (await (await core.fetch(req("POST", "/provision", "pool"))).json()) as Record<string, unknown>;
-  assert.equal(fresh.alreadyRunning, true);
-  assert.equal(started.length, 1);
-
-  // Past it the host is dead or was never really born — provision must restart it with a
-  // bumped fencing epoch, not report alreadyRunning forever.
-  now += 1;
-  const revived = (await (await core.fetch(req("POST", "/provision", "pool"))).json()) as Record<string, unknown>;
-  assert.equal(revived.alreadyRunning, false);
-  assert.equal(revived.epoch, 2);
-  assert.equal(started.length, 2);
-  assert.equal(started[1].env.NUCLEIC_RUNNER_EPOCH, "2");
-
-  // A zombie heartbeat from the old boot is fenced by the new epoch.
-  const zombie = await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 }));
-  assert.equal(zombie.status, 409);
-  const alive = await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 2, sessions: 0 }));
-  assert.equal(alive.status, 200);
-});
-
-test("wake revives a stale host (the relay presence→wake contract)", async () => {
-  let now = NOW;
-  const { core, started } = makeCore({ now: () => now });
-  await core.fetch(req("POST", "/provision", "pool"));
-  now += HEARTBEAT_STALE_MS + 1;
-  const woken = (await (await core.fetch(req("POST", "/wake", "pool"))).json()) as Record<string, unknown>;
-  assert.equal(woken.alreadyRunning, false);
-  assert.equal(started.length, 2);
-});
-
-test("alarm reaps a dead sandbox even when it last reported live sessions", async () => {
-  let now = NOW;
-  const { core, stopped } = makeCore({ now: () => now });
-  await core.fetch(req("POST", "/provision", "pool"));
-  const boot = (await (await core.fetch(req("POST", "/sandbox/acquire", "instance:host"))).json()) as {
-    epoch: number;
-  };
-  await core.fetch(req("POST", "/heartbeat", "instance:host", { epoch: 1, sessions: 0 }));
-  await core.fetch(req("POST", "/heartbeat", "instance:sb-1", { epoch: boot.epoch, sessions: 3 }));
-
-  // Fresh heartbeat + sessions ⇒ untouched.
-  await core.alarm();
-  assert.deepEqual(stopped, []);
-
-  // Heartbeats stop but the ghost record still says sessions: 3 — without the dead-reap it
-  // would hold a maxContainers slot forever.
-  now += HEARTBEAT_STALE_MS + 1;
-  await core.alarm();
-  assert.deepEqual(stopped, ["sb-1"]);
-  const status = (await (await core.fetch(req("GET", "/status", "pool"))).json()) as {
-    instances: Array<{ instanceId: string; state: string }>;
-  };
-  assert.equal(status.instances.find((i) => i.instanceId === "sb-1")?.state, "stopped");
+test("management verbs require pool auth; heartbeat requires instance auth", async () => {
+  const { core } = makeCore();
+  assert.equal((await core.fetch(req("GET", "/status", "instance:runner-1"))).status, 403);
+  assert.equal((await core.fetch(req("PATCH", "/settings", "instance:runner-1", {}))).status, 403);
+  assert.equal((await core.fetch(req("POST", "/provision", "instance:runner-1"))).status, 403);
+  assert.equal((await core.fetch(req("POST", "/heartbeat", "pool", { epoch: 1 }))).status, 403);
+  assert.equal((await core.fetch(req("POST", "/heartbeat", "", { epoch: 1 }))).status, 403);
 });

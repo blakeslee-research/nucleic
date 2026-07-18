@@ -145,20 +145,17 @@ private struct CovalentEdgeSection: View {
     }
 }
 
-/// Settings ▸ Covalence ▸ Covalence Cloud (docs/COVALENCE_RUNNER.md §7): the Covalence Cloud runner is a
-/// headless cloud (or self-hosted) host you dispatch agents onto through the same mesh as a
-/// sibling Mac. This section configures the runner *pool* — the **max containers** cap and the
-/// **load balancer** policy — which the app pushes to the runner control plane (and which the
-/// pool re-clamps server-side). The cap mirrors the macOS-VM ceiling pattern
-/// (`nucleic.macvm.maxConcurrent`): a fan-out of sessions past it runs in-place in the host
-/// container rather than failing.
+/// Settings ▸ Covalence ▸ Covalence Cloud (docs/COVALENCE_RUNNER.md §7): a Covalence Cloud runner
+/// is a headless cloud (or self-hosted) host you dispatch agents onto through the same mesh as a
+/// sibling Mac. This section configures the runner *fleet* — the **max runners** cap — which the
+/// app pushes to the runner control plane (and which the pool re-clamps server-side). The cap
+/// mirrors the macOS-VM ceiling pattern (`nucleic.macvm.maxConcurrent`): the pool scales the
+/// number of independent runner peers up to it on demand and reaps idle ones back to zero.
 private struct RunnerSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage(RunnerSettings.serviceEnabledKey) private var runnerEnabled = false
-    @AppStorage(RunnerSettings.maxContainersKey) private var maxContainers = RunnerSettings
-        .defaultMaxContainers
-    @AppStorage(RunnerSettings.balancerPolicyKey) private var balancerPolicy = RunnerBalancerPolicy
-        .leastSessions.rawValue
+    @AppStorage(RunnerSettings.maxRunnersKey) private var maxRunners = RunnerSettings
+        .defaultMaxRunners
     @AppStorage(RunnerSettings.intelligenceModeKey) private var intelligenceMode =
         RunnerIntelligenceMode.mesh.rawValue
     // Dev/self-host override; empty ⇒ the production control plane.
@@ -185,21 +182,17 @@ private struct RunnerSection: View {
 
             if runnerEnabled {
                 Stepper(
-                    "Maximum containers: \(maxContainers)",
-                    value: $maxContainers,
-                    in: RunnerSettings.maxContainersRange)
+                    "Maximum runners: \(maxRunners)",
+                    value: $maxRunners,
+                    in: RunnerSettings.maxRunnersRange)
                 Text(
-                    "The most sandbox containers the runner may run at once, host included. "
-                    + "At 1, every session shares the host container; past the cap, new sessions "
-                    + "run in place instead of failing.")
+                    "The most cloud runners to spin up at once. Each runner is an independent "
+                    + "machine that joins your mesh like a sibling Mac and runs its chats in its "
+                    + "own container. The fleet scales up on demand — a new chat with no free "
+                    + "runner boots another, up to this cap — and idle runners shut down on their "
+                    + "own. Past the cap, new chats queue until a runner frees up.")
                     .font(.caption).foregroundStyle(.secondary)
-
-                Picker("Load balancer", selection: $balancerPolicy) {
-                    Text(RunnerBalancerPolicy.leastSessions.displayName)
-                        .tag(RunnerBalancerPolicy.leastSessions.rawValue)
-                    Text(RunnerBalancerPolicy.roundRobin.displayName)
-                        .tag(RunnerBalancerPolicy.roundRobin.rawValue)
-                }
+                    .fixedSize(horizontal: false, vertical: true)
 
                 // COVALENCE_RUNNER §5, item 6: how the runner replaces Apple Foundation
                 // Models. Rides the same debounced settings push; the container picks it up on
@@ -229,9 +222,9 @@ private struct RunnerSection: View {
                         .disabled(poolBusy)
                     Button("Refresh") { Task { await refreshStatus() } }
                         .disabled(poolBusy)
-                    // Recovery escape hatch: marks every instance stopped (and destroys live
+                    // Recovery escape hatch: marks every runner stopped (and destroys live
                     // containers), so the next Provision is a clean boot with a fresh epoch.
-                    Button("Stop runner", role: .destructive) { stopPool() }
+                    Button("Stop runners", role: .destructive) { stopPool() }
                         .disabled(poolBusy || (poolStatus?.instances.allSatisfy { $0.state == "stopped" } ?? true))
                     if poolBusy { ProgressView().controlSize(.small) }
                 }
@@ -243,12 +236,12 @@ private struct RunnerSection: View {
 
                 if let status = poolStatus {
                     if status.instances.isEmpty {
-                        Text("No containers yet — Provision boots the host container.")
+                        Text("No runners yet — Provision boots the first one.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     ForEach(status.instances) { instance in
                         HStack {
-                            Image(systemName: instance.tier == 0 ? "shippingbox.fill" : "shippingbox")
+                            Image(systemName: "shippingbox")
                                 .foregroundStyle(instance.state == "ready" && !instance.stale ? .green : .secondary)
                             Text(instance.instanceId).font(.callout.monospaced())
                             Text(instance.stale ? "stale" : instance.state)
@@ -293,8 +286,7 @@ private struct RunnerSection: View {
             }
         }
         // Knob changes ride to the pool debounced; the DO re-clamps server-side.
-        .onChange(of: maxContainers) { _, _ in pushKnobs() }
-        .onChange(of: balancerPolicy) { _, _ in pushKnobs() }
+        .onChange(of: maxRunners) { _, _ in pushKnobs() }
         .onChange(of: intelligenceMode) { _, _ in pushKnobs() }
         .onChange(of: runnerEnabled) { _, on in
             if on {
@@ -399,8 +391,7 @@ private struct RunnerSection: View {
             guard !Task.isCancelled else { return }
             do {
                 try await store.runnerPoolClient().pushSettings(
-                    maxContainers: maxContainers,
-                    balancerPolicy: RunnerBalancerPolicy(rawValue: balancerPolicy),
+                    maxRunners: maxRunners,
                     intelligenceMode: RunnerIntelligenceMode(rawValue: intelligenceMode))
                 poolError = nil
             } catch {

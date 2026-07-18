@@ -100,17 +100,17 @@ export default {
         secret: env.RUNNER_WAKE_SECRET,
         token: bearer(request),
         body: await readJson(request),
-        forward: (poolId) => forwardToPool(env, poolId, "/wake", { method: "POST", auth: "pool" }),
+        forward: (poolId, instanceId) =>
+          forwardToPool(env, poolId, "/wake", {
+            method: "POST",
+            auth: "pool",
+            body: instanceId !== undefined ? JSON.stringify({ instanceId }) : undefined,
+          }),
       });
     }
 
     // --- Instance-token routes (containers phoning home) ---
-    if (
-      request.method === "POST" &&
-      (pathname === "/v1/pool/heartbeat" ||
-        pathname === "/v1/pool/sandbox/acquire" ||
-        pathname === "/v1/pool/sandbox/release")
-    ) {
+    if (request.method === "POST" && pathname === "/v1/pool/heartbeat") {
       const secret = env.RUNNER_TOKEN_SECRET;
       if (!secret) return new Response("token secret unset", { status: 500 });
       const token = bearer(request);
@@ -121,20 +121,17 @@ export default {
         return new Response("unauthorized: revoked", { status: 401 });
       }
       const bodyText = await request.text();
-      if (pathname === "/v1/pool/heartbeat") {
-        // A host heartbeat carries the runner's relay roomId — refresh the room→pool record
-        // the wake hook resolves. Tolerant of a missing/malformed body (older nucleicd).
-        let parsed: Record<string, unknown> | null = null;
-        try {
-          parsed = JSON.parse(bodyText) as Record<string, unknown>;
-        } catch {
-          parsed = null;
-        }
-        await registerRoomMapping(
-          env.NUCLEIC_RUNNER_TOKENS, verdict.claims.poolId, verdict.claims.instanceId, parsed);
+      // A runner heartbeat carries its relay roomId — refresh the room→pool record the wake hook
+      // resolves. Tolerant of a missing/malformed body (older nucleicd).
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = JSON.parse(bodyText) as Record<string, unknown>;
+      } catch {
+        parsed = null;
       }
-      const subPath = pathname.replace("/v1/pool", "");
-      return forwardToPool(env, verdict.claims.poolId, subPath, {
+      await registerRoomMapping(
+        env.NUCLEIC_RUNNER_TOKENS, verdict.claims.poolId, verdict.claims.instanceId, parsed);
+      return forwardToPool(env, verdict.claims.poolId, "/heartbeat", {
         method: "POST",
         auth: `instance:${verdict.claims.instanceId}`,
         body: bodyText,
@@ -162,8 +159,14 @@ export default {
         case "POST /v1/pool/stop":
           return forwardToPool(env, poolId, "/stop", { method: "POST", auth: "pool" });
         case "GET /v1/pool/pairing": {
-          // Provisioning proxy straight to the host container's nucleicd (one-shot there).
-          const id = env.NUCLEIC_RUNNER_CONTAINERS.get(env.NUCLEIC_RUNNER_CONTAINERS.idFromName(`${poolId}/host`));
+          // Provisioning proxy straight to a runner container's nucleicd (one-shot there). The
+          // provisioning device pulls each freshly booted runner's payload by slot id
+          // (`?instance=runner-<n>`); default to the first slot. Validate the id so this proxy
+          // can only ever address a runner slot, never an arbitrary container name.
+          const instance = url.searchParams.get("instance") ?? "runner-1";
+          if (!/^runner-\d+$/.test(instance)) return new Response("bad instance", { status: 422 });
+          const id = env.NUCLEIC_RUNNER_CONTAINERS.get(
+            env.NUCLEIC_RUNNER_CONTAINERS.idFromName(`${poolId}/${instance}`));
           return id.fetch("https://container/pairing");
         }
         default:

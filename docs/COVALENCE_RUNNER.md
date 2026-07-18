@@ -64,7 +64,17 @@
 > [MESH_TRANSFER.md](MESH_TRANSFER.md) (the mesh the runner joins). Where CLOUD_RUNTIME is the
 > business/platform plan, this doc is the runner's *product + integration* design: mesh
 > membership, virtualization tiers, intelligence delegation, the credential mesh, and the
-> load balancer + Settings surface.
+> runner fleet + Settings surface.
+>
+> **(2026-07-18) Scaling model reshaped — fleet of runner peers, not sandboxes in one host.** The
+> "Maximum containers" setting became **"Maximum runners"** (`nucleic.runner.maxRunners`). A pool
+> no longer runs one host-of-record `nucleicd` that fans sessions across sibling sandbox
+> containers; it scales the **number of independent runner peers** (each a full `nucleicd` with its
+> own mesh identity / relay enrollment / pairing) up to the cap on demand, and reaps idle ones to
+> zero. Placement moved entirely to the owning device's mesh dispatcher (least-loaded across the
+> peer fleet, same code that spreads chats across sibling Macs). The pool-side load balancer
+> (`placeSandbox`/`acquire`/`release`) and the tier-1 sandbox seam (§0.2 item 7) are removed;
+> §2/§4/§7/§8 describe the fleet model.
 
 ## 0. Status
 
@@ -209,9 +219,11 @@
    mode delegated the chat-naming job (interactive tier → the desktop-class worker), the smoke
    answered a canned title, and the session came back renamed with it — with the agent turn
    itself dying (no `claude` in the container), proving naming never blocks on a dead turn.
-7. **Tier-1 sandboxes in nucleicd** — a `RunnerSandboxProvider` seam calling
-   `/v1/pool/sandbox/acquire`/`release` (pool side is done + tested; `at_capacity` must fall
-   back to tier-0 in-place, never fail a dispatch).
+7. ~~**Tier-1 sandboxes in nucleicd**~~ **Retired.** The old plan had one host-of-record `nucleicd`
+   fan sessions across sibling `RunnerPool` containers via `/v1/pool/sandbox/acquire`/`release`.
+   The **fleet-of-runners** model replaces it (§2, §7): the pool scales the *number* of full runner
+   peers (each its own mesh identity, tier-0 in-place), and the owning device's mesh dispatcher
+   places chats across them. `maxContainers`→`maxRunners`; `placeSandbox`/acquire/release removed.
 8. **Hardening tail:** NucleicCoreTests on Linux (only the protocol suite runs there today —
    the fakes need `FileHandle.bytes` alternatives); checkpoint/restore to R2 (CLOUD_RUNTIME
    §3.5); golden-transcript conformance; weekly image-rebuild CI.
@@ -240,36 +252,30 @@ against a host that happens to run in a container. So the runner is not a new pr
  iPhone ─┐ Noise/CBOR (E2EE)          ┌────────────── Cloudflare ─────────────────┐
  Mac ────┼── WebSocket ───────────────►│ nucleic-edge Worker + Room DO (deployed)  │
  Mac #2 ─┘  (ciphertext only)         │        │ ciphertext frames                 │
-                                      │        ▼                                   │
-    Settings ▸ Runner ── REST ───────►│ nucleic-runner Worker + RunnerPool DO      │
-    (pool credential)                 │   placement · maxContainers · fencing      │
-                                      │        │ start/stop/exec                   │
-                                      │        ▼                                   │
-                                      │ ┌── runner container (host-of-record) ───┐ │
-                                      │ │ nucleicd — SessionController,          │ │
-                                      │ │ Transcript, Approvals, Worktrees,      │ │
-                                      │ │ SyncHost ◄─ Noise terminates HERE      │ │
-                                      │ │ claude/codex/grok + shims              │ │
-                                      │ └───────────┬────────────────────────────┘ │
-                                      │             │ acquire/release (pool API)    │
-                                      │        ┌────▼─────┐  ┌──────────┐           │
-                                      │        │ session  │  │ session  │  … ≤ N    │
-                                      │        │ sandbox  │  │ sandbox  │ (Settings)│
-                                      │        └──────────┘  └──────────┘           │
+    ▲  ▲                              │        ▼                                   │
+    │  │ Noise per runner peer        │ nucleic-runner Worker + RunnerPool DO      │
+    │  └──────────────────────────────┤   fleet registry · maxRunners · fencing    │
+    │                                 │        │ start/stop (per runner slot)      │
+ Settings ▸ Covalence Cloud ─ REST ──►│        ▼                                   │
+    (pool credential)                 │ ┌ runner-1 ┐ ┌ runner-2 ┐   … ≤ maxRunners │
+                                      │ │ nucleicd │ │ nucleicd │  (each a full     │
+                                      │ │ SyncHost │ │ SyncHost │   mesh peer:      │
+                                      │ │ ◄ Noise  │ │ ◄ Noise  │   own identity,   │
+                                      │ │ + agents │ │ + agents │   room, pairing)  │
+                                      │ └──────────┘ └──────────┘                   │
                                       └────────────────────────────────────────────┘
 ```
 
-- **One mesh peer per runner.** The runner's `nucleicd` owns one `DeviceIdentity`; its
-  `HostID`/relay `roomId` is `sha256(staticKey)` like any Mac. Devices see one "Cloud" peer in
-  the mesh roster, not N containers. This mirrors the macOS model exactly: a Mac is one peer
-  that *internally* fans sessions out across sandbox containers via `ContainerManager`.
-- **Session sandboxes are the scaling unit**, not mesh peers. `nucleicd` acquires them from the
-  `RunnerPool` DO (Cloudflare Containers instances) the way `ContainerManager` drives
-  `ContainerEngine` locally. The pool enforces the **max containers** setting and runs the
-  **load balancer** (§7).
-- The **host-of-record container** is also a sandbox (`RunSpec.container = nil` — the
-  CLOUD_RUNTIME insight), so a runner with `maxContainers = 1` still works: sessions simply
-  share the host container, exactly like the shared `nucleic-control` container locally.
+- **Each runner is its own mesh peer.** A runner's `nucleicd` owns one `DeviceIdentity`; its
+  `HostID`/relay `roomId` is `sha256(staticKey)` like any Mac. A fleet of N runners shows up as N
+  "Cloud" peers in the mesh roster — the owning device pairs each one (roster gossip introduces
+  them to the rest of the mesh). Each runner runs its chats in its own container (tier-0 in-place;
+  `RunSpec.container = nil`), like the shared `nucleic-control` container locally.
+- **The runner is the scaling unit**, not a sandbox inside one peer. The `RunnerPool` DO scales
+  the *number* of runner peers up to `maxRunners` on demand and reaps idle ones to zero (§7); it
+  does not place sessions. Placement — which runner peer a chat lands on — is decided on the
+  owning device by the existing least-loaded mesh dispatcher, exactly as it spreads chats across
+  sibling Macs.
 
 ## 3. Mesh integration (how devices see the runner)
 
@@ -312,15 +318,19 @@ The runner mirrors the concept on Linux infrastructure:
 
 | Tier | Local (Mac) analogue | Runner implementation | Status |
 |---|---|---|---|
-| 0 — in-place | shared `nucleic-control` container | agent runs in the host-of-record container (`RunSpec.container = nil`) | now |
-| 1 — lightweight session containers | per-session `ContainerEngine` containers | sibling Cloudflare Containers acquired from `RunnerPool` (`/v1/pool/sandbox/acquire`); on self-host, a docker/podman driver behind the same seam | now (pool side); nucleicd driver next |
-| 2 — Linux desktop VMs (GUI orchestration) | `linux_vm_exec` / `linux_vm_computer` | **future** — Cloudflare Containers cannot nest KVM, so tier 2 lands with self-host (QEMU/KVM on the operator's box) or an alternate provider slotted behind the same `RunnerSandboxProvider` seam. The pool schema already carries `tier` so the wire/API doesn't churn when it lands | future, planned-for |
+| 0 — in-place | shared `nucleic-control` container | agent runs in the runner's own container (`RunSpec.container = nil`) | now |
+| 2 — Linux desktop VMs (GUI orchestration) | `linux_vm_exec` / `linux_vm_computer` | **future** — Cloudflare Containers cannot nest KVM, so tier 2 lands with self-host (QEMU/KVM on the operator's box) or an alternate provider slotted behind the same `RunnerSandboxProvider` seam | future, planned-for |
 
-The seam that keeps tier 2 cheap later: `nucleicd` asks an abstract *sandbox provider* for
-"a sandbox of tier T with resources R"; the Cloudflare provider maps T0/T1 today and rejects
-T2 with a typed "unsupported on this provider" the UI can explain; a self-host provider maps
-T2 to a desktop VM. Agent-facing tools stay identical (`linux_container` now; `linux_vm_*`
-when tier 2 exists), so sessions are portable between a Mac host and a runner.
+Scaling on the runner is by **number of runner peers**, not by fanning sessions across sandbox
+containers inside one peer: each runner runs its chats in-place (tier 0) in its own container, and
+the pool spins up more runners on demand (§7). The tier-1 "session sandbox inside a runner" seam
+(an earlier design where one host-of-record fanned out to sibling `RunnerPool` containers via
+`/v1/pool/sandbox/acquire`) has been **retired** — the fleet-of-runners model replaces it. Tier 2
+still matters for GUI work: `nucleicd` asks an abstract *sandbox provider* for "a sandbox of tier
+T"; the Cloudflare provider serves T0 today and rejects T2 with a typed "unsupported on this
+provider" the UI can explain; a self-host provider maps T2 to a desktop VM. Agent-facing tools
+stay identical (`linux_container` now; `linux_vm_*` when tier 2 exists), so sessions are portable
+between a Mac host and a runner.
 
 ## 5. Intelligence: replacing Apple Foundation Models in the cloud — **implemented (item 6)**
 
@@ -425,25 +435,37 @@ containers per turn, and refreshed tokens are synced *back* (`syncClaudeLoginBac
   devices); everyone else only ever *reads*. A stale lease (holder offline past `expiresAt`)
   is simply re-acquired — monotonic `updatedAt` makes late writes harmless.
 
-## 7. Load balancer + Settings
+## 7. Runner fleet + Settings
 
-- **Placement.** `RunnerPool` DO owns the instance registry `{instanceId, state, sessions,
-  epoch, lastSeenAt}` and places each `sandbox/acquire` by policy:
-  `least-sessions` (default) or `round-robin`. Placement is a pure function
-  (`placeSandbox()`), unit-tested, and returns the chosen instance + a **monotonic fencing
-  epoch** (stale instances' writes are rejected — CLOUD_RUNTIME §3.3's zombie-writer answer).
-- **Max containers.** `Settings ▸ Covalence ▸ Runner` gains a stepper
-  (`nucleic.runner.maxContainers`, default 4, clamp 1…16 — mirroring
-  `nucleic.macvm.maxConcurrent`'s pattern) plus a balancer-policy picker
-  (`nucleic.runner.balancerPolicy`). The Mac pushes these to
-  `PATCH /v1/pool/settings` with the pool credential *(the push client is §0.2 item 4 — today
-  the knobs persist locally only)*; the DO clamps server-side too (`clampSettings`, the same
-  1…16 bounds — keep `RunnerSettings.maxContainersRange` and pool.ts `MAX_CONTAINERS_RANGE`
-  in lockstep) and enforces at acquire time (`at_capacity` → nucleicd falls back to tier-0
-  in-place execution, never a failed dispatch).
-- **Scale-to-zero.** DO alarms reap idle sandboxes (idle-timeout parity with
-  `ContainerManager`'s idle timers) and sleep the host container per CLOUD_RUNTIME §3.6
-  lifecycle economics; relay presence wakes it.
+The scaling unit is a whole **runner** — a full `nucleicd` host with its own mesh identity /
+relay enrollment / pairing, appearing as its own `.cloud` peer in the roster. The pool scales the
+*number* of runners; it does **not** place sessions. Which runner a chat lands on is decided on
+the owning device by the existing mesh dispatcher (`runnerPresenceByHost`, least-loaded across the
+peer fleet) — the same code that spreads chats across sibling Macs. There is no host-of-record and
+no load balancer in the control plane.
+
+- **The fleet registry.** `RunnerPool` DO owns `{instanceId, state, sessions, epoch, lastSeenAt,
+  lastActiveAt}` per runner slot (`runner-<n>`). Every boot stamps a **monotonic fencing epoch**
+  (a stale slot's heartbeat is 409'd — CLOUD_RUNTIME §3.3's zombie-writer answer). `sessions` is
+  reported on each heartbeat for the status list and idle reaping, not placement.
+- **Demand-driven scale-up.** `POST /v1/pool/provision` boots one more runner if the live count is
+  below the cap (lowest free `runner-<n>` slot), else answers `at_capacity`. The owning device
+  calls it when a mesh dispatch is parked and `liveCloudRunnerCount < maxRunners`
+  (`AppStore.dispatchChatToMesh` → `provisionAndJoinRunner`, single-flighted); each newly joined
+  runner publishes presence, which retries the parked dispatch. A later parked dispatch grows the
+  fleet again until the cap is reached.
+- **Max runners.** `Settings ▸ Covalence ▸ Covalence Cloud` has a stepper
+  (`nucleic.runner.maxRunners`, default 4, clamp 1…16 — mirroring `nucleic.macvm.maxConcurrent`'s
+  pattern). The Mac pushes it to `PATCH /v1/pool/settings` with the pool credential; the DO clamps
+  server-side too (`clampSettings`, the same 1…16 bounds — keep `RunnerSettings.maxRunnersRange`
+  and pool.ts `MAX_RUNNERS_RANGE` in lockstep). Past the cap, new chats simply queue on the mesh
+  until a runner frees up — never a failed dispatch.
+- **Scale-to-zero.** The DO alarm reaps runners uniformly: idle (zero sessions past
+  `idleTimeoutSeconds` — parity with `ContainerManager`'s idle timers), dead (silent past the
+  staleness window, with a longer `BOOT_GRACE_MS` while a runner is still cold-pulling its image),
+  or over a lowered cap (drained oldest-first, never evicting live work). A slept runner's room→
+  pool→instance mapping (from its heartbeats) lets the relay-presence wake hook reboot that exact
+  slot; per-boot identity rotation means it rejoins as a fresh peer.
 
 ## 8. Control plane (`cloud/nucleic-runner`)
 
@@ -459,11 +481,12 @@ constant-time compares, HMAC `payload.signature` tokens).
 - **Routes.**
   - `POST /v1/runner/enroll/challenge` / `POST /v1/runner/enroll` — PoP → `{poolId, poolSecret}`
   - `GET /v1/pool/status` · `PATCH /v1/pool/settings` (pool credential) — Settings surface
-  - `POST /v1/pool/provision` / `POST /v1/pool/wake` / `POST /v1/pool/stop` — host container
-    lifecycle
-  - `POST /v1/pool/sandbox/acquire` / `POST /v1/pool/sandbox/release` (instance token) —
-    nucleicd's tier-1 sandbox seam
-  - `POST /v1/pool/heartbeat` (instance token) — liveness + session counts for placement
+  - `POST /v1/pool/provision` (boot one more runner if under `maxRunners`) / `POST /v1/pool/wake`
+    (reboot a specific slept runner slot) / `POST /v1/pool/stop` — runner fleet lifecycle
+  - `GET /v1/pool/pairing?instance=runner-<n>` (pool credential) — proxy a runner's one-shot
+    pairing payload from its nucleicd loopback control port
+  - `POST /v1/pool/heartbeat` (instance token) — per-runner liveness + session counts + roomId
+    (registers the room→pool→instance mapping the wake hook resolves)
 - **Bindings.** `NUCLEIC_RUNNER_POOLS` DO namespace (`RunnerPool`), `NUCLEIC_RUNNER_CONTAINERS`
   DO namespace (`RunnerContainer`, wrapping the Containers runtime; image
   `containers/nucleic-runner`), KV `NUCLEIC_RUNNER_TOKENS` (provisioned), secrets

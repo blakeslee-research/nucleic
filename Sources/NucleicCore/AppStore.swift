@@ -8220,12 +8220,24 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Boot (or confirm) the Covalence Cloud host container and complete the mesh join hands-free
-    /// (docs/COVALENCE_RUNNER.md §3): provision → wait for the host's first heartbeat → pull the
-    /// one-shot pairing payload (retrying while nucleicd's control endpoint comes up) → `joinMesh`
-    /// with it. Single-flight, so the Settings "Provision" button and an auto-provision from the
-    /// composer collapse into one run. Returns true once the runner is in the mesh (or already
-    /// was); `runnerProvisionPhase` carries progress/failure for the UI.
+    /// How many Covalence Cloud runner peers are presence-live right now. Each runner is its own
+    /// `.cloud` mesh peer, so this is the current fleet size — the demand-driven scale-up boots one
+    /// more (up to `RunnerSettings.maxRunners`) only while this is below the cap.
+    public var liveCloudRunnerCount: Int {
+        runnerPresenceByHost.reduce(into: 0) { count, entry in
+            let (hostID, presence) = entry
+            guard hostID != castOriginID, presence.kind == .cloud else { return }
+            if meshPeers.first(where: { $0.deviceID == hostID })?.connected ?? false { count += 1 }
+        }
+    }
+
+    /// Add one Covalence Cloud runner to the fleet and complete its mesh join hands-free
+    /// (docs/COVALENCE_RUNNER.md §3): provision one more runner (demand-driven scale-up, up to
+    /// `RunnerSettings.maxRunners`) → wait for that runner's first heartbeat → pull its one-shot
+    /// pairing payload (retrying while nucleicd's control endpoint comes up) → `joinMesh` with it.
+    /// Single-flight, so the Settings "Provision" button and an auto-provision from the composer
+    /// collapse into one run. Returns true once the new runner is in the mesh;
+    /// `runnerProvisionPhase` carries progress/failure for the UI.
     @discardableResult
     public func provisionAndJoinRunner() async -> Bool {
         if let existing = runnerProvisionTask { return await existing.value }
@@ -8242,28 +8254,36 @@ public final class AppStore: ConflictArbiter {
     private func runProvisionAndJoin() async -> Bool {
         let client = runnerPoolClient()
         runnerProvisionPhase = .booting
+        let instanceId: String
         do {
-            try await client.provision()
+            guard let booted = try await client.provision() else {
+                // The pool is already at the `maxRunners` cap — not an error, just no room to grow.
+                runnerProvisionPhase = .failed(
+                    "The Covalence Cloud runner fleet is at its maximum. Raise “Maximum runners” in "
+                    + "Settings to add another.")
+                return false
+            }
+            instanceId = booted
         } catch {
             runnerProvisionPhase = .failed(error.localizedDescription)
             return false
         }
-        guard await waitForRunnerHostReady(client) else {
+        guard await waitForRunnerReady(client, instance: instanceId) else {
             runnerProvisionPhase = .failed(
                 "The runner hasn't reported ready yet — it may still be booting. Try again in a moment.")
             return false
         }
         runnerProvisionPhase = .pairing
-        return await pairAndJoinRunner(client)
+        return await pairAndJoinRunner(client, instance: instanceId)
     }
 
-    /// Poll the pool until the host slot's first heartbeat lands (`ready`, not stale). A cached
-    /// image boots in seconds; a cold pull can take a couple of minutes.
-    private func waitForRunnerHostReady(_ client: RunnerPoolClient) async -> Bool {
+    /// Poll the pool until the given runner slot's first heartbeat lands (`ready`, not stale). A
+    /// cached image boots in seconds; a cold pull can take a couple of minutes.
+    private func waitForRunnerReady(_ client: RunnerPoolClient, instance: String) async -> Bool {
         for _ in 0..<40 {
             if let status = try? await client.status(),
-               let host = status.instances.first(where: { $0.instanceId == "host" }),
-               host.state == "ready", !host.stale {
+               let runner = status.instances.first(where: { $0.instanceId == instance }),
+               runner.state == "ready", !runner.stale {
                 return true
             }
             try? await Task.sleep(for: .seconds(3))
@@ -8271,12 +8291,12 @@ public final class AppStore: ConflictArbiter {
         return false
     }
 
-    /// Pull the one-shot pairing payload (retrying while nucleicd's control endpoint comes up
-    /// behind the first heartbeat) and complete the mesh join with it. Returns true on join.
-    private func pairAndJoinRunner(_ client: RunnerPoolClient) async -> Bool {
+    /// Pull a runner's one-shot pairing payload (retrying while nucleicd's control endpoint comes
+    /// up behind the first heartbeat) and complete the mesh join with it. Returns true on join.
+    private func pairAndJoinRunner(_ client: RunnerPoolClient, instance: String) async -> Bool {
         for _ in 0..<10 {
             do {
-                let code = try await client.pairingCode()
+                let code = try await client.pairingCode(instance: instance)
                 do {
                     try await joinMesh(with: code)
                     await pruneStaleCloudRunnerPeers()
@@ -8307,9 +8327,12 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Per-boot identity rotation (docs/COVALENCE_RUNNER.md §3: the runner's Noise private key
-    /// stays inside the container) means each cold-started runner joins as a *new* `.cloud` peer,
-    /// leaving the prior one an offline tombstone. Keep only the freshest cloud peer: revoke any
-    /// older, currently-offline `.cloud` device so the roster doesn't accumulate dead runners.
+    /// stays inside its ephemeral container) means a runner that sleeps and is later woken comes
+    /// back as a *new* `.cloud` peer, leaving its prior identity an offline tombstone — an offline
+    /// cloud identity therefore never reconnects. With a fleet of runners, **keep every live one**
+    /// (each is its own mesh peer) and revoke the dead tombstones. A currently-connected peer is
+    /// never revoked, and the freshest peer is spared too so this — called right after a join —
+    /// can't race-revoke a runner that just joined but whose presence hasn't propagated yet.
     private func pruneStaleCloudRunnerPeers() async {
         let cloud = pairedDevices.filter { $0.kind == .cloud }
         guard cloud.count > 1 else { return }
@@ -10844,14 +10867,15 @@ extension AppStore: SyncHostBridge {
         // Transient: no runner free now — park it durably and retry when one appears.
         await enqueueMeshDispatch(
             project: project, message: message, model: model, effort: effort, auto: auto)
-        // Zero-touch scale-up (COVALENCE_RUNNER §3): if the Covalence Cloud runner is enabled but
-        // nothing is live, boot one now. It joins the mesh, publishes presence, and
-        // `retryQueuedMeshDispatches` — fired on that presence change — lands this parked chat with
-        // no further user action. Single-flight in `provisionAndJoinRunner`, so a burst of queued
-        // dispatches boots exactly one runner.
-        if RunnerSettings.serviceEnabled, !hasLiveCloudRunnerPeer {
+        // Zero-touch, demand-driven scale-up (COVALENCE_RUNNER §3): if the Covalence Cloud runner
+        // is enabled and the live fleet is below `maxRunners`, boot one more now. It joins the mesh
+        // as its own `.cloud` peer, publishes presence, and `retryQueuedMeshDispatches` — fired on
+        // that presence change — lands this parked chat with no further user action. Single-flight
+        // in `provisionAndJoinRunner`, so a burst of queued dispatches boots exactly one more runner
+        // per round; a later parked dispatch grows the fleet again until the cap is reached.
+        if RunnerSettings.serviceEnabled, liveCloudRunnerCount < RunnerSettings.maxRunners {
             lastError = "Starting a Covalence Cloud runner — your chat begins as soon as it's up."
-            meshDiag(.dispatch, "no Covalence host free — auto-provisioning a cloud runner",
+            meshDiag(.dispatch, "Covalence fleet below cap — auto-provisioning another cloud runner",
                 detail: project.name)
             // Await the choreography and surface its failure: a fire-and-forget provision left the
             // optimistic "Starting…" toast up forever whenever provision/pair/join failed, so the
@@ -11184,13 +11208,12 @@ extension AppStore: SyncHostBridge {
         do {
             let status = try await runnerPoolClient().status()
             out.append("Pool \(status.poolId)  epoch \(status.epoch)  "
-                + "maxContainers \(status.settings.maxContainers)  "
-                + "policy \(status.settings.balancerPolicy)")
-            if status.instances.isEmpty { out.append("(no instances)") }
+                + "maxRunners \(status.settings.maxRunners)")
+            if status.instances.isEmpty { out.append("(no runners)") }
             for instance in status.instances {
-                out.append("Instance \(instance.instanceId): \(instance.state)"
+                out.append("Runner \(instance.instanceId): \(instance.state)"
                     + (instance.stale ? " (stale)" : "")
-                    + "  sessions \(instance.sessions)  tier \(instance.tier)  epoch \(instance.epoch)")
+                    + "  sessions \(instance.sessions)  epoch \(instance.epoch)")
             }
         } catch {
             out.append("(unavailable: \(error.localizedDescription))")

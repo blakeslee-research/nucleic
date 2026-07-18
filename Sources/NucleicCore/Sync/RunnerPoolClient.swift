@@ -81,18 +81,24 @@ public actor RunnerPoolClient {
     // acknowledgments, not data (`GET /status` is the read surface), and `[String: Any]`
     // isn't Sendable.
 
-    /// Boot (or confirm) the pool's host-of-record container. Idempotent on the pool side.
-    public func provision() async throws {
-        _ = try await authed("POST", "/v1/pool/provision")
+    /// Boot one more runner if the fleet is under the cap (demand-driven scale-up). Returns the
+    /// booted slot's `instanceId` (e.g. `runner-2`) so the caller can pull that runner's pairing
+    /// payload and complete its mesh join, or `nil` when the pool is already at the `maxRunners`
+    /// cap (a normal, non-error outcome — the caller keeps the chat queued on the mesh).
+    @discardableResult
+    public func provision() async throws -> String? {
+        let json = try await authed("POST", "/v1/pool/provision")
+        if json["decision"] as? String == "at_capacity" { return nil }
+        return json["instanceId"] as? String
     }
 
-    /// Wake the host container (provision-by-another-name; the relay presence hook calls the
-    /// same pool verb server-side).
+    /// Wake a slept runner (provision-by-another-name; the relay presence hook calls the same
+    /// pool verb server-side, targeting the specific runner slot whose room saw a client).
     public func wake() async throws {
         _ = try await authed("POST", "/v1/pool/wake")
     }
 
-    /// Stop every container in the pool.
+    /// Stop every runner in the pool.
     public func stopAll() async throws {
         _ = try await authed("POST", "/v1/pool/stop")
     }
@@ -110,27 +116,31 @@ public actor RunnerPoolClient {
     }
 
     /// Push the Settings knobs. The DO re-clamps server-side (`clampSettings` — same 1…16
-    /// bounds as `RunnerSettings.maxContainersRange`; keep them in lockstep), so a stale client
+    /// bounds as `RunnerSettings.maxRunnersRange`; keep them in lockstep), so a stale client
     /// can't exceed the cap. `intelligenceMode` reaches a container as
     /// `NUCLEIC_RUNNER_INTELLIGENCE_MODE` on its next boot (COVALENCE_RUNNER §5, item 6).
     public func pushSettings(
-        maxContainers: Int? = nil, balancerPolicy: RunnerBalancerPolicy? = nil,
+        maxRunners: Int? = nil,
         idleTimeoutSeconds: Int? = nil, intelligenceMode: RunnerIntelligenceMode? = nil
     ) async throws {
         var patch: [String: Any] = [:]
-        if let maxContainers { patch["maxContainers"] = maxContainers }
-        if let balancerPolicy { patch["balancerPolicy"] = balancerPolicy.rawValue }
+        if let maxRunners { patch["maxRunners"] = maxRunners }
         if let idleTimeoutSeconds { patch["idleTimeoutSeconds"] = idleTimeoutSeconds }
         if let intelligenceMode { patch["intelligenceMode"] = intelligenceMode.rawValue }
         _ = try await authed("PATCH", "/v1/pool/settings", body: patch)
     }
 
-    /// The one-shot pairing payload of a freshly provisioned host container (the Worker proxies
-    /// to nucleicd's loopback control endpoint). Returns the `nucleic://pair?d=…` string; a
-    /// second call answers 410 — restart the container to re-provision.
-    public func pairingCode() async throws -> String {
+    /// The one-shot pairing payload of a freshly provisioned runner container (the Worker proxies
+    /// to that runner's nucleicd loopback control endpoint, addressed by slot id). Returns the
+    /// `nucleic://pair?d=…` string; a second call for the same runner answers 410 — restart it to
+    /// re-provision.
+    public func pairingCode(instance: String) async throws -> String {
         let credential = try await ensureEnrolled()
-        var request = URLRequest(url: baseURL.appendingPathComponent("/v1/pool/pairing"))
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent("/v1/pool/pairing"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "instance", value: instance)]
+        guard let url = components?.url else { throw Error.requestFailed("bad pairing URL") }
+        var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.setValue("Bearer \(credential.bearer)", forHTTPHeaderField: "Authorization")
         guard let (data, response) = try? await session.data(for: request),
@@ -260,8 +270,7 @@ public actor RunnerPoolClient {
 
 public struct RunnerPoolStatus: Decodable, Sendable, Equatable {
     public struct Settings: Decodable, Sendable, Equatable {
-        public let maxContainers: Int
-        public let balancerPolicy: String
+        public let maxRunners: Int
         public let idleTimeoutSeconds: Int
         /// "mesh" | "agent" | "heuristic" (COVALENCE_RUNNER §5); nil from a Worker that
         /// predates the knob.
@@ -276,9 +285,7 @@ public struct RunnerPoolStatus: Decodable, Sendable, Equatable {
         public let epoch: Int
         /// ms since epoch (the Worker's clock).
         public let lastSeenAt: Double
-        /// 0 = in-place (host), 1 = session sandbox.
-        public let tier: Int
-        /// Heartbeat older than the staleness window — running but not placeable.
+        /// Heartbeat older than the staleness window — running but wedged/gone.
         public let stale: Bool
 
         public var id: String { instanceId }

@@ -1,6 +1,6 @@
 // Runner instance tokens (docs/COVALENCE_RUNNER.md §8).
 //
-// A token authorizes *pool plumbing* — heartbeats, sandbox acquire/release — never content
+// A token authorizes *pool plumbing* — a runner's heartbeats — never content
 // (devices talk to the runner over the Noise-E2EE relay path; this control plane only ever sees
 // lifecycle metadata). Same stateless HMAC `payload.signature` format as the relay's tokens
 // (cloud/nucleic-edge/src/relayToken.ts), duplicated here rather than imported so the two

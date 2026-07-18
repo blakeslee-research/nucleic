@@ -1,16 +1,22 @@
-// RunnerPool Durable Object (docs/COVALENCE_RUNNER.md §7–8): one per runner pool. Owns the
-// container-instance registry, the placement decision (the load balancer), the max-containers
-// cap the user sets in Settings ▸ Covalence ▸ Runner, epoch fencing, and idle reaping.
+// RunnerPool Durable Object (docs/COVALENCE_RUNNER.md §7–8): one per runner pool (one pool per
+// owning device; `poolId = sha256(provisioning device static key)`). Owns the runner-instance
+// registry, the `maxRunners` cap the user sets in Settings ▸ Covalence ▸ Covalence Cloud, epoch
+// fencing, and idle reaping / scale-to-zero.
+//
+// The scaling unit is a whole **runner** — a full `nucleicd` host with its own mesh identity /
+// relay enrollment / pairing, appearing as its own `.cloud` peer in the roster. Instances are
+// `runner-<n>`. The pool scales the NUMBER of runners up (on demand — the owning device calls
+// `provision` when a mesh dispatch is parked and the live count is below the cap) and down (idle
+// reap). It does NOT place sessions: the owning device's mesh dispatcher spreads chats across the
+// runner peers directly. Mirrors the macOS-VM ceiling pattern (`nucleic.macvm.maxConcurrent`): a
+// fan-out of sessions past the cap runs in-place on the devices/host rather than failing.
 //
 // Shape notes:
 //   • The DO is a plain class over structural interfaces (storage/alarm), so the whole thing is
 //     unit-testable under node:test with fakes — the same discipline as the relay's Room DO.
-//   • Placement is a pure function (`placeSandbox`), tested exhaustively on its own.
 //   • Containers are driven through the RUNNER_CONTAINERS namespace via `ContainerDriver`, an
 //     injected seam so tests never need the Containers runtime — and so a self-hosted supervisor
-//     (docker/podman) can implement the same five calls (docs/COVALENCE_RUNNER.md §8).
-
-export type BalancerPolicy = "least-sessions" | "round-robin";
+//     (docker/podman) can implement the same two calls (docs/COVALENCE_RUNNER.md §8).
 
 /** How a runner replaces Apple Foundation Models (docs/COVALENCE_RUNNER.md §5, item 6).
  * Mirrors Swift's `RunnerIntelligenceMode` (keep in lockstep). Reaches the container as
@@ -19,34 +25,30 @@ export type BalancerPolicy = "least-sessions" | "round-robin";
 export type IntelligenceMode = "mesh" | "agent" | "heuristic";
 
 export interface PoolSettings {
-  /** Total containers the pool may run at once, host-of-record included. 1 ⇒ tier-0 only:
-   * every session runs in place inside the host container. Mirrors `nucleic.macvm.maxConcurrent`. */
-  maxContainers: number;
-  balancerPolicy: BalancerPolicy;
-  /** Session sandboxes idle (zero sessions) longer than this are reaped by the alarm. */
+  /** The most concurrent runner peers the pool may run. Each runner is a full `nucleicd` host
+   * with its own mesh identity; the fleet scales up on demand and reaps to zero. 1 ⇒ a single
+   * runner. Mirrors `nucleic.macvm.maxConcurrent`. */
+  maxRunners: number;
+  /** Runners idle (zero sessions) longer than this are reaped by the alarm. */
   idleTimeoutSeconds: number;
   intelligenceMode: IntelligenceMode;
 }
 
 export const DEFAULT_SETTINGS: PoolSettings = {
-  maxContainers: 4,
-  balancerPolicy: "least-sessions",
+  maxRunners: 4,
   idleTimeoutSeconds: 600,
   intelligenceMode: "mesh",
 };
 
-export const MAX_CONTAINERS_RANGE = { min: 1, max: 16 } as const;
+export const MAX_RUNNERS_RANGE = { min: 1, max: 16 } as const;
 export const IDLE_TIMEOUT_RANGE = { min: 60, max: 7200 } as const;
 
 /** Server-side clamp: the Settings UI clamps too, but the DO never trusts a client. Unknown
  * fields are dropped; missing fields keep their current value. */
 export function clampSettings(current: PoolSettings, patch: Partial<PoolSettings> | null | undefined): PoolSettings {
   const next = { ...current };
-  if (patch && typeof patch.maxContainers === "number" && Number.isFinite(patch.maxContainers)) {
-    next.maxContainers = Math.min(MAX_CONTAINERS_RANGE.max, Math.max(MAX_CONTAINERS_RANGE.min, Math.floor(patch.maxContainers)));
-  }
-  if (patch && (patch.balancerPolicy === "least-sessions" || patch.balancerPolicy === "round-robin")) {
-    next.balancerPolicy = patch.balancerPolicy;
+  if (patch && typeof patch.maxRunners === "number" && Number.isFinite(patch.maxRunners)) {
+    next.maxRunners = Math.min(MAX_RUNNERS_RANGE.max, Math.max(MAX_RUNNERS_RANGE.min, Math.floor(patch.maxRunners)));
   }
   if (patch && typeof patch.idleTimeoutSeconds === "number" && Number.isFinite(patch.idleTimeoutSeconds)) {
     next.idleTimeoutSeconds = Math.min(IDLE_TIMEOUT_RANGE.max, Math.max(IDLE_TIMEOUT_RANGE.min, Math.floor(patch.idleTimeoutSeconds)));
@@ -65,75 +67,35 @@ export function clampSettings(current: PoolSettings, patch: Partial<PoolSettings
 export type InstanceState = "starting" | "ready" | "stopped";
 
 export interface InstanceRecord {
-  instanceId: string; // "host" or "sb-<n>"
+  instanceId: string; // "runner-<n>"
   state: InstanceState;
-  /** Live agent sessions the instance reported on its last heartbeat. */
+  /** Live agent sessions the runner reported on its last heartbeat (for the status list and idle
+   * reaping — NOT placement; the owning device's mesh dispatcher decides where a chat lands). */
   sessions: number;
   /** Pool-wide monotonic fencing epoch stamped at boot; a heartbeat carrying an older epoch is
    * a zombie (the pool has since re-booted that slot) and is rejected. */
   epoch: number;
-  /** Last accepted heartbeat (ms since epoch). */
+  /** Last accepted heartbeat (ms since epoch). While a runner is still `starting` (no first
+   * heartbeat yet) this stays its boot time, so the boot-grace window measures against it. */
   lastSeenAt: number;
-  /** Last moment the instance had ≥1 session (ms) — drives idle reaping. */
+  /** Last moment the runner had ≥1 session (ms) — drives idle reaping. */
   lastActiveAt: number;
-  /** Sandbox tier (docs/COVALENCE_RUNNER.md §4): 0 = in-place, 1 = lightweight session
-   * container. Tier 2 (desktop VM) is future; carrying the field now keeps the API stable. */
-  tier: 0 | 1;
 }
 
-/** A heartbeat this stale means the container is gone or wedged; it no longer counts as
- * placeable capacity (but still counts against maxContainers until reaped). */
+/** A `ready` runner silent this long is gone or wedged — reap it (dead capacity otherwise holds a
+ * `maxRunners` slot forever). */
 export const HEARTBEAT_STALE_MS = 90_000;
 
-export type Placement =
-  | { decision: "place"; instanceId: string }
-  | { decision: "boot"; instanceId: string }
-  | { decision: "at_capacity" };
-
-/** The load balancer. Considers only live sandboxes (ready + fresh heartbeat); boots a new one
- * when under the cap; otherwise reports at_capacity so nucleicd falls back to running the
- * session in place (tier 0) — a full pool degrades, it never fails a dispatch. */
-export function placeSandbox(opts: {
-  instances: InstanceRecord[];
-  settings: PoolSettings;
-  rrCursor: number;
-  now: number;
-}): Placement {
-  const { instances, settings, rrCursor, now } = opts;
-  const sandboxes = instances.filter((i) => i.instanceId !== "host" && i.state !== "stopped");
-  const placeable = sandboxes.filter((i) => i.state === "ready" && now - i.lastSeenAt <= HEARTBEAT_STALE_MS);
-
-  if (placeable.length > 0) {
-    if (settings.balancerPolicy === "round-robin") {
-      const ordered = [...placeable].sort((a, b) => a.instanceId.localeCompare(b.instanceId));
-      const pick = ordered[((rrCursor % ordered.length) + ordered.length) % ordered.length];
-      return { decision: "place", instanceId: pick.instanceId };
-    }
-    // least-sessions: fewest sessions wins; ties break to the lexicographically first id so the
-    // decision is deterministic and testable.
-    const pick = [...placeable].sort(
-      (a, b) => a.sessions - b.sessions || a.instanceId.localeCompare(b.instanceId),
-    )[0];
-    return { decision: "place", instanceId: pick.instanceId };
-  }
-
-  // Nothing placeable: boot a fresh sandbox if the cap allows. The host container counts
-  // against the cap — "max containers" means max containers, not max-plus-one.
-  const total = instances.filter((i) => i.state !== "stopped").length;
-  if (total < settings.maxContainers) {
-    const used = new Set(sandboxes.map((i) => i.instanceId));
-    let n = 1;
-    while (used.has(`sb-${n}`)) n += 1;
-    return { decision: "boot", instanceId: `sb-${n}` };
-  }
-  return { decision: "at_capacity" };
-}
+/** A runner still `starting` gets this much longer before it's declared a failed boot — a cold
+ * image pull can take a couple of minutes (docs/COVALENCE_RUNNER.md §11.1), and reaping it at the
+ * ready-staleness window would kill a slow first boot. */
+export const BOOT_GRACE_MS = 300_000;
 
 // --- Durable Object ----------------------------------------------------------------------------
 
-/** The five lifecycle calls the pool makes against a container slot. In production this wraps
- * the RUNNER_CONTAINERS namespace (container.ts); in tests, a fake; on a self-hosted runner, a
- * local docker/podman supervisor. */
+/** The two lifecycle calls the pool makes against a container slot. In production this wraps the
+ * RUNNER_CONTAINERS namespace (container.ts); in tests, a fake; on a self-hosted runner, a local
+ * docker/podman supervisor. */
 export interface ContainerDriver {
   start(poolId: string, instanceId: string, env: Record<string, string>): Promise<void>;
   stop(poolId: string, instanceId: string): Promise<void>;
@@ -157,7 +119,6 @@ function json(obj: unknown, status = 200): Response {
 const K_SETTINGS = "settings";
 const K_INSTANCES = "instances";
 const K_EPOCH = "epoch";
-const K_RR = "rrCursor";
 
 export interface PoolDeps {
   driver: ContainerDriver;
@@ -166,7 +127,7 @@ export interface PoolDeps {
 }
 
 /** The RunnerPool DO logic, constructed over injectable state + deps so node:test drives it
- * directly. `RunnerPool` (below) is the thin Workers-runtime binding. */
+ * directly. `RunnerPool` (in index.ts) is the thin Workers-runtime binding. */
 export class RunnerPoolCore {
   private readonly state: PoolStateLike;
   private readonly poolId: string;
@@ -185,10 +146,16 @@ export class RunnerPoolCore {
   }
 
   private async settings(): Promise<PoolSettings> {
-    // Merge over defaults so a record persisted before a field existed (e.g. an older pool
-    // predating `intelligenceMode`) reads the default rather than `undefined`.
+    // Merge over defaults so a record persisted before a field existed reads the default rather
+    // than `undefined`, and drop any legacy keys (an older pool stored `maxContainers` /
+    // `balancerPolicy`) by projecting onto the known shape.
     const stored = await this.state.storage.get<Partial<PoolSettings>>(K_SETTINGS);
-    return { ...DEFAULT_SETTINGS, ...(stored ?? {}) };
+    const merged = { ...DEFAULT_SETTINGS, ...(stored ?? {}) };
+    return {
+      maxRunners: merged.maxRunners,
+      idleTimeoutSeconds: merged.idleTimeoutSeconds,
+      intelligenceMode: merged.intelligenceMode,
+    };
   }
 
   private async instances(): Promise<InstanceRecord[]> {
@@ -225,16 +192,10 @@ export class RunnerPoolCore {
         return this.provision();
       case "POST /wake":
         if (!isPool) return new Response("forbidden", { status: 403 });
-        return this.wake();
+        return this.wake(await readJson(request));
       case "POST /stop":
         if (!isPool) return new Response("forbidden", { status: 403 });
         return this.stopAll();
-      case "POST /sandbox/acquire":
-        if (!instanceAuth && !isPool) return new Response("forbidden", { status: 403 });
-        return this.acquire();
-      case "POST /sandbox/release":
-        if (!instanceAuth && !isPool) return new Response("forbidden", { status: 403 });
-        return this.release(await readJson(request));
       case "POST /heartbeat":
         if (!instanceAuth) return new Response("forbidden", { status: 403 });
         return this.heartbeat(instanceAuth, await readJson(request));
@@ -256,7 +217,7 @@ export class RunnerPoolCore {
       epoch: epoch ?? 0,
       instances: instances.map((i) => ({
         ...i,
-        stale: i.state !== "stopped" && now - i.lastSeenAt > HEARTBEAT_STALE_MS,
+        stale: i.state !== "stopped" && now - i.lastSeenAt > this.staleWindow(i),
       })),
     });
   }
@@ -264,55 +225,76 @@ export class RunnerPoolCore {
   private async patchSettings(patch: Partial<PoolSettings> | null): Promise<Response> {
     const next = clampSettings(await this.settings(), patch);
     await this.state.storage.put(K_SETTINGS, next);
-    // A lowered cap doesn't kill running work; the alarm reaps idle sandboxes down to it.
+    // A lowered cap doesn't kill running work; the alarm reaps idle runners down to it.
     await this.scheduleReap();
     return json({ settings: next });
   }
 
-  /** Boot (or confirm) the host-of-record container. Idempotent while the host is live —
-   * but a host whose heartbeat has gone stale is dead or wedged (the container crashed,
-   * was evicted, or never really started), and `alreadyRunning` would wedge the pool
-   * forever: nothing else ever restarts the host slot. Treat stale as stopped and re-boot
-   * with a fresh epoch — the bumped epoch fences any zombie that is somehow still writing,
-   * and the container driver's start is a no-op on a container that is actually running. */
+  /** The lowest free `runner-<n>` slot (a stopped slot is reusable — a fresh boot mints a new
+   * epoch and, inside the container, a new mesh identity). */
+  private nextSlot(instances: InstanceRecord[]): string {
+    const live = new Set(instances.filter((i) => i.state !== "stopped").map((i) => i.instanceId));
+    let n = 1;
+    while (live.has(`runner-${n}`)) n += 1;
+    return `runner-${n}`;
+  }
+
+  /** Boot one more runner if the fleet is under the cap. Demand-driven: the owning device calls
+   * this when a mesh dispatch is parked and `liveCount < maxRunners`. `at_capacity` is a normal,
+   * non-error outcome — the caller keeps the chat queued (or runs it elsewhere on the mesh). */
   private async provision(): Promise<Response> {
+    const [settings, instances] = await Promise.all([this.settings(), this.instances()]);
+    const liveCount = instances.filter((i) => i.state !== "stopped").length;
+    if (liveCount >= settings.maxRunners) {
+      return json({ decision: "at_capacity", liveCount, maxRunners: settings.maxRunners });
+    }
+    return this.boot(this.nextSlot(instances), settings, instances);
+  }
+
+  /** Reboot a specific runner slot — the relay-presence wake hook forwards `{instanceId}` when a
+   * device reconnects to a slept runner's room. An already-live-and-fresh slot is a no-op
+   * (`alreadyRunning`); a stale/stopped one re-boots with a bumped fencing epoch (any zombie
+   * still writing fences out via the 409 path). With no instanceId (e.g. a bare pool `wake`),
+   * behaves like `provision` — ensure one more runner under the cap. */
+  private async wake(body: { instanceId?: unknown } | null): Promise<Response> {
+    if (typeof body?.instanceId !== "string") return this.provision();
+    const instanceId = body.instanceId;
     const instances = await this.instances();
-    const existing = instances.find((i) => i.instanceId === "host");
-    const hostIsLive =
+    const existing = instances.find((i) => i.instanceId === instanceId);
+    const isLive =
       existing &&
       existing.state !== "stopped" &&
-      this.now() - existing.lastSeenAt <= HEARTBEAT_STALE_MS;
-    if (hostIsLive) {
-      return json({ instanceId: "host", epoch: existing.epoch, alreadyRunning: true });
+      this.now() - existing.lastSeenAt <= this.staleWindow(existing);
+    if (isLive) {
+      return json({ instanceId, epoch: existing.epoch, alreadyRunning: true });
     }
-    const settings = await this.settings();
+    return this.boot(instanceId, await this.settings(), instances);
+  }
+
+  /** Start (or restart) a runner slot: bump the epoch, mint its instance token, drive the
+   * container up, and record it `starting`. */
+  private async boot(instanceId: string, settings: PoolSettings, instances: InstanceRecord[]): Promise<Response> {
     const epoch = await this.bumpEpoch();
-    const token = await this.deps.mintInstanceToken(this.poolId, "host");
-    await this.deps.driver.start(this.poolId, "host", {
+    const token = await this.deps.mintInstanceToken(this.poolId, instanceId);
+    await this.deps.driver.start(this.poolId, instanceId, {
       NUCLEIC_RUNNER_POOL_ID: this.poolId,
-      NUCLEIC_RUNNER_INSTANCE_ID: "host",
+      NUCLEIC_RUNNER_INSTANCE_ID: instanceId,
       NUCLEIC_RUNNER_EPOCH: String(epoch),
       NUCLEIC_RUNNER_INSTANCE_TOKEN: token,
       NUCLEIC_RUNNER_INTELLIGENCE_MODE: settings.intelligenceMode,
     });
     const now = this.now();
     const record: InstanceRecord = {
-      instanceId: "host",
+      instanceId,
       state: "starting",
       sessions: 0,
       epoch,
       lastSeenAt: now,
       lastActiveAt: now,
-      tier: 0,
     };
-    await this.saveInstances([record, ...instances.filter((i) => i.instanceId !== "host")]);
+    await this.saveInstances([...instances.filter((i) => i.instanceId !== instanceId), record]);
     await this.scheduleReap();
-    return json({ instanceId: "host", epoch, alreadyRunning: false });
-  }
-
-  private async wake(): Promise<Response> {
-    // Wake is provision-by-another-name; kept as its own verb so relay presence hooks read well.
-    return this.provision();
+    return json({ decision: "boot", instanceId, epoch });
   }
 
   private async stopAll(): Promise<Response> {
@@ -324,68 +306,9 @@ export class RunnerPoolCore {
     return json({ stopped: instances.length });
   }
 
-  /** nucleicd asks for a session sandbox; the balancer answers. `at_capacity` is a normal,
-   * non-error outcome — the caller runs the session in place (tier 0). */
-  private async acquire(): Promise<Response> {
-    const [settings, instances] = await Promise.all([this.settings(), this.instances()]);
-    const rrCursor = (await this.state.storage.get<number>(K_RR)) ?? 0;
-    const placement = placeSandbox({ instances, settings, rrCursor, now: this.now() });
-
-    switch (placement.decision) {
-      case "place": {
-        await this.state.storage.put(K_RR, rrCursor + 1);
-        const next = instances.map((i) =>
-          i.instanceId === placement.instanceId
-            ? { ...i, sessions: i.sessions + 1, lastActiveAt: this.now() }
-            : i,
-        );
-        await this.saveInstances(next);
-        const epoch = next.find((i) => i.instanceId === placement.instanceId)?.epoch ?? 0;
-        return json({ decision: "place", instanceId: placement.instanceId, epoch });
-      }
-      case "boot": {
-        const epoch = await this.bumpEpoch();
-        const token = await this.deps.mintInstanceToken(this.poolId, placement.instanceId);
-        await this.deps.driver.start(this.poolId, placement.instanceId, {
-          NUCLEIC_RUNNER_POOL_ID: this.poolId,
-          NUCLEIC_RUNNER_INSTANCE_ID: placement.instanceId,
-          NUCLEIC_RUNNER_EPOCH: String(epoch),
-          NUCLEIC_RUNNER_INSTANCE_TOKEN: token,
-          NUCLEIC_RUNNER_INTELLIGENCE_MODE: settings.intelligenceMode,
-        });
-        const now = this.now();
-        const record: InstanceRecord = {
-          instanceId: placement.instanceId,
-          state: "starting",
-          sessions: 1,
-          epoch,
-          lastSeenAt: now,
-          lastActiveAt: now,
-          tier: 1,
-        };
-        await this.saveInstances([...instances.filter((i) => i.instanceId !== placement.instanceId), record]);
-        await this.scheduleReap();
-        return json({ decision: "boot", instanceId: placement.instanceId, epoch });
-      }
-      case "at_capacity":
-        return json({ decision: "at_capacity" }, 200);
-    }
-  }
-
-  private async release(body: { instanceId?: unknown } | null): Promise<Response> {
-    if (typeof body?.instanceId !== "string") return new Response("instanceId required", { status: 422 });
-    const instances = await this.instances();
-    const next = instances.map((i) =>
-      i.instanceId === body.instanceId ? { ...i, sessions: Math.max(0, i.sessions - 1) } : i,
-    );
-    await this.saveInstances(next);
-    await this.scheduleReap();
-    return json({ ok: true });
-  }
-
-  /** Instance liveness + fencing. A heartbeat whose epoch doesn't match the registry's record
-   * for that slot is a zombie (the slot was re-booted since) and gets 409 — the container must
-   * exit, never write. An accepted heartbeat re-mints the instance token. */
+  /** Runner liveness + fencing. A heartbeat whose epoch doesn't match the registry's record for
+   * that slot is a zombie (the slot was re-booted since) and gets 409 — the container must exit,
+   * never write. An accepted heartbeat re-mints the instance token. */
   private async heartbeat(
     instanceId: string,
     body: { epoch?: unknown; sessions?: unknown; state?: unknown } | null,
@@ -418,53 +341,37 @@ export class RunnerPoolCore {
     return json({ ok: true, token });
   }
 
-  /** Alarm: reap idle session sandboxes (zero sessions past the idle timeout) and any sandbox
-   * over a lowered cap. The host container is never reaped here — its sleep policy is the
-   * relay-presence lifecycle (docs/COVALENCE_RUNNER.md §7). */
+  /** How long a runner may be silent before it's declared dead — a longer grace while it's still
+   * booting (never heartbeated) than once it has gone `ready`. */
+  private staleWindow(record: InstanceRecord): number {
+    return record.state === "starting" ? BOOT_GRACE_MS : HEARTBEAT_STALE_MS;
+  }
+
+  /** Alarm: uniform scale-to-zero. Reap every runner that is idle (zero sessions past the idle
+   * timeout), dead (silent past its staleness window — a wedged/failed boot otherwise holds a
+   * `maxRunners` slot forever), or over a lowered cap. There is no host-of-record: every runner
+   * is an equal, reapable mesh peer. A later `provision`/`wake` (or the relay-presence hook)
+   * re-boots one when work returns. */
   async alarm(): Promise<void> {
     const [settings, instances] = await Promise.all([this.settings(), this.instances()]);
     const now = this.now();
     const live = instances.filter((i) => i.state !== "stopped");
-    const sandboxes = live
-      .filter((i) => i.instanceId !== "host")
-      .sort((a, b) => a.lastActiveAt - b.lastActiveAt); // oldest-idle first
+    const runners = [...live].sort((a, b) => a.lastActiveAt - b.lastActiveAt); // oldest-idle first
 
-    const overCap = Math.max(0, live.length - settings.maxContainers);
+    const overCap = Math.max(0, live.length - settings.maxRunners);
     const toStop = new Set<string>();
-    for (const sb of sandboxes) {
-      const idle = sb.sessions === 0 && now - sb.lastActiveAt >= settings.idleTimeoutSeconds * 1000;
-      // A sandbox that stopped heartbeating is gone or wedged — its reported session count
-      // is a ghost. Reap it regardless of `sessions`, or a dead sandbox that last reported
-      // work holds a maxContainers slot forever.
-      const dead = now - sb.lastSeenAt > HEARTBEAT_STALE_MS;
+    for (const r of runners) {
+      const dead = now - r.lastSeenAt > this.staleWindow(r);
       if (dead) {
-        toStop.add(sb.instanceId);
+        toStop.add(r.instanceId);
         continue;
       }
+      const idle = r.sessions === 0 && now - r.lastActiveAt >= settings.idleTimeoutSeconds * 1000;
+      // Trim toward a lowered cap by stopping idle runners oldest-first; never kill one with live
+      // sessions (a lowered cap drains, it doesn't evict work).
       if (idle || toStop.size < overCap) {
-        if (sb.sessions === 0) toStop.add(sb.instanceId);
+        if (r.sessions === 0) toStop.add(r.instanceId);
       }
-    }
-
-    // Scale-to-zero for the HOST (docs/COVALENCE_RUNNER.md §7): once the whole pool is idle — the
-    // host reports no sessions and no session sandbox is still live after this reap pass — stop the
-    // host container too, past the idle timeout, so an idle runner costs nothing. A later
-    // provision()/wake() reboots it (the stopped/stale-host path in `provision`), and the
-    // relay-presence wake hook revives it when a device reconnects. Never reap a host still
-    // `starting` (no first heartbeat yet) — `lastActiveAt` is refreshed only while it has sessions,
-    // so a freshly booted idle host still gets the full idle window before it's reaped.
-    const host = live.find((i) => i.instanceId === "host");
-    const liveSandboxAfterReap = live.some(
-      (i) => i.instanceId !== "host" && !toStop.has(i.instanceId),
-    );
-    if (
-      host &&
-      host.state === "ready" &&
-      host.sessions === 0 &&
-      !liveSandboxAfterReap &&
-      now - host.lastActiveAt >= settings.idleTimeoutSeconds * 1000
-    ) {
-      toStop.add("host");
     }
 
     for (const id of toStop) await this.deps.driver.stop(this.poolId, id);
@@ -473,9 +380,8 @@ export class RunnerPoolCore {
         instances.map((i) => (toStop.has(i.instanceId) ? { ...i, state: "stopped" as const } : i)),
       );
     }
-    // Keep the alarm cadence alive while ANYTHING is still live — including an idle host that
-    // hasn't yet crossed its scale-to-zero timeout, so a later pass can reap it (a host-only pool
-    // otherwise scheduled no further alarm and never scaled down).
+    // Keep the alarm cadence alive while anything is still live — including an idle runner that
+    // hasn't yet crossed its scale-to-zero timeout, so a later pass can reap it.
     const remaining = instances.some(
       (i) => i.state !== "stopped" && !toStop.has(i.instanceId),
     );
