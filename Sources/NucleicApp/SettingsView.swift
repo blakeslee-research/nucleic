@@ -2285,9 +2285,9 @@ private struct AgentsSettingsTab: View {
             Section("New chats") {
                 Picker("Default model", selection: $defaultModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
-                        (Text(ModelCatalog.displayName(sku))
-                            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
-                        ).tag(sku)
+                        let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
+                        Text("\(ModelCatalog.displayName(sku))\(badge)")
+                            .tag(sku)
                     }
                 }
                 Picker("Default \(ModelCatalog.effortNoun(for: defaultModel).lowercased())", selection: $defaultEffort) {
@@ -2299,16 +2299,16 @@ private struct AgentsSettingsTab: View {
             Section("Orchestra") {
                 Picker("Supervisor model", selection: $defaultSupervisorModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
-                        (Text(ModelCatalog.displayName(sku))
-                            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
-                        ).tag(sku)
+                        let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
+                        Text("\(ModelCatalog.displayName(sku))\(badge)")
+                            .tag(sku)
                     }
                 }
                 Picker("Worker model", selection: $defaultOrchestraWorkerModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
-                        (Text(ModelCatalog.displayName(sku))
-                            + (ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text(""))
-                        ).tag(sku)
+                        let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
+                        Text("\(ModelCatalog.displayName(sku))\(badge)")
+                            .tag(sku)
                     }
                 }
                 Picker("Max concurrent workers", selection: $defaultOrchestraMaxWorkers) {
