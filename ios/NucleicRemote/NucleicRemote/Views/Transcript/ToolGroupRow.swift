@@ -67,7 +67,8 @@ struct ToolCallCard: View {
         if isShellTool, let commit = GitCommitSummary.parse(input) {
             GitCommitCard(commit: commit, rawCommand: input)
         } else if isShellTool, let summary = HostCommandSummary.summary(for: input),
-                  summary.invocations.count > 1 || summary.isDestructive {
+                  summary.invocations.count > 1 || summary.isDestructive
+                    || summary.invocations.contains(where: { $0.control != nil }) {
             HostCommandBreakdown(summary: summary, showPurpose: false)
             CommandDisclosure(command: input, accent: Palette.accent)
         } else if !input.isEmpty {

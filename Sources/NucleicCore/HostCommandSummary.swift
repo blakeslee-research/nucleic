@@ -33,11 +33,24 @@ public enum HostCommandSummary {
         public var display: String { value.map { "\(name) \($0)" } ?? name }
     }
 
+    /// A recognized shell control-flow header — a loop (`for`/`while`/`until`/`select`) or a
+    /// conditional (`if`/`elif`/`case`). Surfaced so a scripted pipeline reads as its structure —
+    /// one "for i in $(seq 1 50)" step under a loop glyph — instead of shredding into bogus
+    /// `for`/`do`/`done`/`fi` program steps. See ``Invocation/control``.
+    public struct ControlFlow: Equatable, Sendable {
+        public enum Kind: Equatable, Sendable { case loop, conditional }
+        public let kind: Kind
+        /// The header rendered readably — verbatim from the command, so `$(…)` substitutions and
+        /// tests survive: "for i in $(seq 1 50)", "if [ -f /tmp/x ]".
+        public let text: String
+    }
+
     /// One program invocation within a command pipeline — `cd … && FOO=bar swift build …` yields
     /// one of these per real command (the `cd` becomes ``Summary/workingDirectory``).
     public struct Invocation: Equatable, Sendable, Identifiable {
         public let id: Int
-        /// The program name, reduced to its basename (`/usr/bin/swift` → `swift`).
+        /// The program name, reduced to its basename (`/usr/bin/swift` → `swift`). Empty for a
+        /// ``control`` step, which has no program.
         public let program: String
         /// The subcommands / targets that follow it, in order (`build`, `run`, `test`).
         public let actions: [String]
@@ -51,10 +64,16 @@ public enum HostCommandSummary {
         public let elevated: Bool
         /// True for an inherently destructive program (`rm`/`rmdir`) — flagged in the UI.
         public let destructive: Bool
+        /// Set when this "invocation" is actually a shell loop/conditional *header* rather than a
+        /// program — the UI renders it as one control-flow step (a loop/branch glyph + the header
+        /// text). Nil for an ordinary program invocation.
+        public let control: ControlFlow?
 
-        /// "swift build", for a compact one-liner.
+        /// "swift build", for a compact one-liner — or the loop/conditional header for a
+        /// ``control`` step ("for i in $(seq 1 50)").
         public var headline: String {
-            ([program] + actions).joined(separator: " ")
+            if let control { return control.text }
+            return ([program] + actions).joined(separator: " ")
         }
     }
 
@@ -89,9 +108,21 @@ public enum HostCommandSummary {
         var workingDirectory: String?
         var nextID = 0
         for segment in ShellLexer.splitSegments(flattened) {
-            let tokens = ShellLexer.tokenize(segment)
-            let (env, elevated, rest) = stripPrefixes(tokens)
+            // Peel any leading `do`/`then`/`else`/`{` so the command a loop or conditional body
+            // introduces (`then rm -rf x`) parses as that command, then strip env/`sudo` off it.
+            let peeled = ShellLexer.stripBodyIntroducers(ShellLexer.tokenize(segment))
+            let (env, elevated, rest) = stripPrefixes(peeled)
             guard let head = rest.first else { continue }
+            // A pure structural keyword (`done`/`fi`/`esac`/`}`/`break`/…) carries no operation —
+            // skip it like `cd`, so it never renders as a bogus program step.
+            if ShellLexer.structuralKeywords.contains(head) { continue }
+            // A loop or conditional *header* reads as one control-flow step (a loop/branch glyph +
+            // the verbatim header) rather than shredding across the keyword tokens.
+            if let control = controlFlow(head: head, segment: segment) {
+                invocations.append(makeControlInvocation(id: nextID, control: control))
+                nextID += 1
+                continue
+            }
             if basename(head).lowercased() == "cd" {
                 if workingDirectory == nil, rest.count >= 2 {
                     workingDirectory = normalizeDirectory(rest[1])
@@ -211,6 +242,24 @@ public enum HostCommandSummary {
         return (env, elevated, Array(rest))
     }
 
+    /// Classifies a segment whose (post-peel) head word opens a shell control-flow construct —
+    /// a loop (`for`/`while`/`until`/`select`) or a conditional (`if`/`elif`/`case`) — into a
+    /// ``ControlFlow`` carrying the verbatim header for display. Nil when `head` isn't such a
+    /// keyword (the segment parses as an ordinary program).
+    private static func controlFlow(head: String, segment: String) -> ControlFlow? {
+        let text = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ShellLexer.loopKeywords.contains(head) { return ControlFlow(kind: .loop, text: text) }
+        if ShellLexer.conditionalKeywords.contains(head) { return ControlFlow(kind: .conditional, text: text) }
+        return nil
+    }
+
+    /// A control-flow step — a loop/conditional header — as an ``Invocation`` with only its
+    /// ``Invocation/control`` set (no program/actions/flags), so it slots into the same step list.
+    private static func makeControlInvocation(id: Int, control: ControlFlow) -> Invocation {
+        Invocation(id: id, program: "", actions: [], flags: [], arguments: [],
+                   env: [], elevated: false, destructive: false, control: control)
+    }
+
     /// Builds one ``Invocation`` from a program token and the tokens after it: it splits off the
     /// program's known actions, then the flags and operands.
     private static func makeInvocation(
@@ -224,7 +273,7 @@ public enum HostCommandSummary {
         let destructive = program == "rm" || program == "rmdir"
         return Invocation(
             id: id, program: program, actions: actions, flags: flags, arguments: arguments,
-            env: env, elevated: elevated, destructive: destructive)
+            env: env, elevated: elevated, destructive: destructive, control: nil)
     }
 
     /// Peels the leading action tokens (subcommands/targets) off a program's arguments, per its
@@ -388,6 +437,11 @@ public enum HostCommandSummary {
     /// that ranks it against the pipeline's other steps for the headline. The phrasing is
     /// imperative ("Build the Swift package") so it reads as "what this does".
     private static func interpret(_ inv: Invocation) -> (purpose: String, salience: Int) {
+        // A control-flow header describes the shape of the script, not what it does — rank it low
+        // so a real body command (a build/test/delete) leads the headline instead.
+        if let control = inv.control {
+            return (control.kind == .loop ? "Run a loop" : "Run a conditional", 18)
+        }
         // A destructive or elevated step dominates the headline — it's what the user most needs
         // to notice before allowing the command.
         if inv.destructive {

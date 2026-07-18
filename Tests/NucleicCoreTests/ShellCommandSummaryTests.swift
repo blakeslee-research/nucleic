@@ -82,6 +82,17 @@ import Testing
                 == "Delete build (recursive, forced)")
     }
 
+    /// A delete inside a loop/conditional body still surfaces: the leading `do`/`then` keyword is
+    /// peeled so the `rm` isn't hidden behind it — exactly what a permission request must flag.
+    @Test func deleteInControlFlowBodySurfaces() {
+        #expect(
+            ShellCommandSummary.summary(for: "if [ -d build ]; then rm -rf build; fi")
+                == "Delete build (recursive, forced)")
+        #expect(
+            ShellCommandSummary.block(for: "for d in a b; do rm -rf \"$d\"; done")?.steps.map(\.label)
+                == ["Delete $d (recursive, forced)"])
+    }
+
     /// Commands with no recognized `rm`/`git` op are not summarized — the caller shows them
     /// verbatim.
     @Test func unrecognizedReturnsNil() {

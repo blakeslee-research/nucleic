@@ -135,6 +135,35 @@ enum ShellLexer {
         return tokens
     }
 
+    // MARK: - Shell control flow
+
+    /// The shell keywords that merely *introduce* a command body — `do`/`then`/`else` and the
+    /// `{` group opener. They prefix the command that actually runs, so dropping them lets that
+    /// command parse on its own: `then cat x` reads as `cat x`, `do rm -rf y` as `rm -rf y`.
+    static let bodyIntroducerKeywords: Set<String> = ["do", "then", "else", "{"]
+
+    /// The pure structural keywords that carry no operation of their own — a loop/conditional
+    /// terminator (`done`/`fi`/`esac`/`}`), the `for … in` connective, and the loop-control
+    /// words `break`/`continue`. Skipped like `cd`, so they never render as a bogus program step.
+    static let structuralKeywords: Set<String> = ["done", "fi", "esac", "}", "in", "break", "continue"]
+
+    /// The keywords that open a *loop* header — `for`/`while`/`until`/`select`.
+    static let loopKeywords: Set<String> = ["for", "while", "until", "select"]
+
+    /// The keywords that open a *conditional* header — `if`/`elif`/`case`.
+    static let conditionalKeywords: Set<String> = ["if", "elif", "case"]
+
+    /// Drops any leading body-introducer keywords (`do`/`then`/`else`/`{`) from a tokenized
+    /// segment, so the command they precede lands at the front. `then rm -rf x` → `rm -rf x`;
+    /// a bare `do`/`then`/`else` peels to nothing (an empty result the caller skips).
+    static func stripBodyIntroducers(_ tokens: [String]) -> [String] {
+        var rest = tokens[...]
+        while let first = rest.first, bodyIntroducerKeywords.contains(first) {
+            rest = rest.dropFirst()
+        }
+        return Array(rest)
+    }
+
     /// Drops a leading `sudo` and any `VAR=value` environment assignments from a tokenized
     /// segment, so the real command (`git`, `rm`, …) lands at the front. `sudo foo=1 git …`
     /// → `git …`.
