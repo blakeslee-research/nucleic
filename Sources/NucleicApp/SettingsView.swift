@@ -354,8 +354,13 @@ private struct GeneralSettingsTab: View {
             if updater.isConfigured {
                 Section("Updates") {
                     HStack(spacing: 8) {
-                        if case .found(let version) = updater.manual {
-                            Button("Update Now — version \(version)") { updater.installManualUpdate() }
+                        // Whenever an update is known to be available — whether this tab's manual
+                        // check found it or a background check surfaced it in the sidebar banner —
+                        // the button flips in place to "Update Now" rather than graying out. That
+                        // keeps the action in the spot users know, instead of forcing them over to
+                        // the sidebar banner they may not notice.
+                        if let version = updater.availableUpdateVersion {
+                            Button("Update Now — version \(version)") { updater.installUpdateFromSettings() }
                                 .controlSize(.small)
                         } else {
                             Button("Check for Updates…") { updater.checkForUpdates() }

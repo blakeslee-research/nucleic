@@ -104,6 +104,17 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
 
     // MARK: - User intents
 
+    /// The version string of an update that's found and ready to install — discovered by either a
+    /// manual check (`manual == .found`) or a background check (`sidebar == .available`) — or `nil`
+    /// when none is pending. Lets the Settings ▸ General button flip from "Check for Updates…" to
+    /// "Update Now" for *any* known-available update, including one first surfaced by the sidebar
+    /// banner, instead of sitting grayed out while that update waits in the sidebar.
+    var availableUpdateVersion: String? {
+        if case .found(let version) = manual { return version }
+        if case .available(let version) = sidebar { return version }
+        return nil
+    }
+
     /// Backs the Settings ▸ General "Check for Updates…" button.
     func checkForUpdates() { updater?.checkForUpdates() }
 
@@ -116,11 +127,16 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
         reply(.install)
     }
 
-    /// Backs the Settings "Update Now" button when a manual check found an update.
-    func installManualUpdate() {
-        guard case .found = manual, let reply = updateReply else { return }
+    /// Backs the Settings "Update Now" button. Installs whichever update is ready — one a manual
+    /// check found (`manual == .found`) or one a background check surfaced in the sidebar
+    /// (`sidebar == .available`) — and shows progress inline in the Settings row. A
+    /// background-discovered update's sidebar banner is cleared, since the install is now tracked
+    /// here.
+    func installUpdateFromSettings() {
+        guard availableUpdateVersion != nil, let reply = updateReply else { return }
         updateReply = nil
         activeSurface = .settings
+        sidebar = .none
         manual = .downloading(fraction: 0)
         reply(.install)
     }
