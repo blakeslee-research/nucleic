@@ -4232,7 +4232,7 @@ public final class AppStore: ConflictArbiter {
                 if Task.isCancelled { break }
                 if await self.runNvrsionSweep() { break }  // nothing left warm → park
             }
-            await self?.clearNvrsionKeepWarmTask()
+            self?.clearNvrsionKeepWarmTask()
         }
     }
     private func clearNvrsionKeepWarmTask() { nvrsionKeepWarmTask = nil }

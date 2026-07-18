@@ -2,7 +2,7 @@ import Foundation
 
 /// Temporary opt-in tracing for the direct-upgrade handshake (set NUCLEIC_DIRECT_DEBUG=1).
 enum DirectDebug {
-    nonisolated(unsafe) static let on = ProcessInfo.processInfo.environment["NUCLEIC_DIRECT_DEBUG"] == "1"
+    static let on = ProcessInfo.processInfo.environment["NUCLEIC_DIRECT_DEBUG"] == "1"
     static func log(_ s: String) {
         if on { FileHandle.standardError.write(Data("DIRECT: \(s)\n".utf8)) }
     }

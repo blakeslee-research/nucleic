@@ -90,7 +90,7 @@ struct AppStoreSyncBridgeTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        #expect(await store.capabilities.canSyncTranscripts == true)
+        #expect(store.capabilities.canSyncTranscripts == true)
     }
 
     @Test func transcriptEventsServesFullHistoryAndHeader() async throws {
@@ -131,7 +131,7 @@ struct AppStoreSyncBridgeTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        #expect(await store.capabilities.canReceiveSessionTransfer == true)
+        #expect(store.capabilities.canReceiveSessionTransfer == true)
     }
 
     @Test func offerForUnknownProjectIsRejected() async throws {

@@ -343,7 +343,7 @@ public enum ContainerServiceSettings {
     @TaskLocal private static var defaultsBox = DefaultsBox(defaults: .standard)
 
     /// The store every accessor reads and `enableService()` writes. Production always resolves
-    /// to `.standard`; tests bind a fresh isolated suite via ``withDefaults(_:isolation:operation:)``
+    /// to `.standard`; tests bind a fresh isolated suite via ``withDefaults(_:operation:)``
     /// so they can flip these switches without ever mutating the process-global domain. Task-local
     /// because swift-testing runs suites in parallel: a global (even save/restored) override of
     /// `serviceEnabledKey` is visible to every concurrently running test, and a leaked `true`
@@ -357,11 +357,10 @@ public enum ContainerServiceSettings {
     /// invisible to concurrent tasks — the isolation seam tests bind a per-test suite through.
     public static func withDefaults<R>(
         _ store: UserDefaults,
-        isolation: isolated (any Actor)? = #isolation,
-        operation: () async throws -> R
+        operation: nonisolated(nonsending) () async throws -> R
     ) async rethrows -> R {
         try await $defaultsBox.withValue(
-            DefaultsBox(defaults: store), operation: operation, isolation: isolation)
+            DefaultsBox(defaults: store), operation: operation)
     }
 
     /// Master switch. Off → the per-project "run sessions in a sandbox container" option is

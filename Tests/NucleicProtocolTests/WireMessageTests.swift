@@ -118,7 +118,7 @@ import Testing
 
     /// A host that predates `canListPeers` decodes it as false (client won't send `listPeers`).
     @Test func capabilitiesTolerateMissingCanListPeers() throws {
-        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        struct LegacyCaps: Encodable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
         let data = try CBOREncoder().encode(LegacyCaps())
         let decoded = try CBORDecoder().decode(WireCapabilities.self, from: data)
         #expect(decoded.canListPeers == false)
@@ -135,7 +135,7 @@ import Testing
     /// A host that predates `canMintPairingCode` decodes it as false (the phone hides the
     /// "add a device" button and never sends `requestPairingCode`).
     @Test func capabilitiesTolerateMissingCanMintPairingCode() throws {
-        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        struct LegacyCaps: Encodable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
         let data = try CBOREncoder().encode(LegacyCaps())
         let decoded = try CBORDecoder().decode(WireCapabilities.self, from: data)
         #expect(decoded.canMintPairingCode == false)
@@ -226,10 +226,10 @@ import Testing
     /// A host/client that predates `canSyncRoster` decodes it as false → falls back to the
     /// display-only `listPeers` path, never sending/expecting `meshRoster`.
     @Test func capabilitiesTolerateMissingCanSyncRoster() throws {
-        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        struct LegacyCaps: Encodable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
         let decoded = try CBORDecoder().decode(WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
         #expect(decoded.canSyncRoster == false)
-        struct LegacyClientCaps: Codable { let mesh = 1 }
+        struct LegacyClientCaps: Encodable { let mesh = 1 }
         let cc = try CBORDecoder().decode(
             WireClientCapabilities.self, from: CBOREncoder().encode(LegacyClientCaps()))
         #expect(cc.canSyncRoster == false)
@@ -278,7 +278,7 @@ import Testing
     /// A host that predates `canSyncSettings` decodes it as false → the client never sends
     /// `updateSettings` and never expects `HostMsg.settings`.
     @Test func capabilitiesTolerateMissingCanSyncSettings() throws {
-        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        struct LegacyCaps: Encodable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
         let decoded = try CBORDecoder().decode(WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
         #expect(decoded.canSyncSettings == false)
     }
@@ -328,10 +328,10 @@ import Testing
     /// direct verb at them (old hosts *error* on unknown ClientMsg tags, so this gate is
     /// what keeps the upgrade invisible to them).
     @Test func capabilitiesTolerateMissingCanDirectConnect() throws {
-        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        struct LegacyCaps: Encodable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
         let host = try CBORDecoder().decode(WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
         #expect(host.canDirectConnect == false)
-        struct LegacyClientCaps: Codable { let mesh = 1 }
+        struct LegacyClientCaps: Encodable { let mesh = 1 }
         let client = try CBORDecoder().decode(
             WireClientCapabilities.self, from: CBOREncoder().encode(LegacyClientCaps()))
         #expect(client.canDirectConnect == false)
@@ -401,7 +401,7 @@ import Testing
 
     /// A host that predates `canUpdateAddresses` decodes it as false (client never sends it).
     @Test func capabilitiesTolerateMissingCanUpdateAddresses() throws {
-        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        struct LegacyCaps: Encodable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
         let decoded = try CBORDecoder().decode(
             WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
         #expect(decoded.canUpdateAddresses == false)
@@ -467,7 +467,7 @@ import Testing
             StartChatRequest(projectID: ProjectID(rawValue: "p1"), message: "go")))
         #expect(legacy.covalenceOriginDeviceID == nil)
         // A pre-rename sender using the old "carbonOriginDeviceID" key — still read via fallback.
-        struct LegacyStart: Codable {
+        struct LegacyStart: Encodable {
             let projectID = "p1", message = "go"
             let useWorktree = true
             let carbonOriginDeviceID = "origin-legacy"
@@ -493,7 +493,7 @@ import Testing
         guard case .transferOffer(let decoded) = carried else { Issue.record("no offer"); return }
         #expect(decoded.record.covalenceOriginDeviceID == "origin-phone")
         // A pre-Covalence source's record (no key) decodes nil — the session arrives unmanaged.
-        struct LegacyRecord: Codable {
+        struct LegacyRecord: Encodable {
             let sessionID = "s1", backend = "claudeCode", title = "t", branch = "nucleic/t"
             let baseSHA = "b"
             let lastSeq: UInt64 = 1
@@ -503,7 +503,7 @@ import Testing
             SessionTransferRecord.self, from: CBOREncoder().encode(LegacyRecord()))
         #expect(legacy.covalenceOriginDeviceID == nil)
         // A pre-rename source using the old "carbonOriginDeviceID" key — read via fallback.
-        struct LegacyManagedRecord: Codable {
+        struct LegacyManagedRecord: Encodable {
             let sessionID = "s1", backend = "claudeCode", title = "t", branch = "nucleic/t"
             let baseSHA = "b"
             let lastSeq: UInt64 = 1
@@ -523,7 +523,7 @@ import Testing
         guard case .transferAccept(let decoded) = carried else { Issue.record("no accept"); return }
         #expect(decoded.alreadyHaveItems == [.transcript])
         // A pre-mirror destination's accept (no key) decodes empty — the source streams all.
-        struct LegacyAccept: Codable {
+        struct LegacyAccept: Encodable {
             let transferID = "x", resolvedProjectID = "p"
             let haveSHAs: [String] = []
         }
@@ -549,7 +549,7 @@ import Testing
 
     /// A host that predates the transfer capability decodes it false — a source never offers.
     @Test func capabilitiesTolerateMissingCanReceiveSessionTransfer() throws {
-        struct LegacyCaps: Codable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
+        struct LegacyCaps: Encodable { let canModifyToolInput = true; let allowAlwaysScopes: [AlwaysScope] = [] }
         let decoded = try CBORDecoder().decode(
             WireCapabilities.self, from: CBOREncoder().encode(LegacyCaps()))
         #expect(decoded.canReceiveSessionTransfer == false)

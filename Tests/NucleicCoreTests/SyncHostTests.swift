@@ -229,7 +229,7 @@ import NucleicProtocol
         let (host, _, client, recorder, _) = try await makePaired(bridge: bridge)
         _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
         // The host advertises the capability so a real client would know it may ask.
-        #expect(await bridge.capabilities.canListPeers == false)  // FakeSyncBridge default; real host sets true
+        #expect(bridge.capabilities.canListPeers == false)  // FakeSyncBridge default; real host sets true
 
         await client.send(.listPeers)
         let event = await recorder.waitFor { if case .peerList = $0 { return true } else { return false } }

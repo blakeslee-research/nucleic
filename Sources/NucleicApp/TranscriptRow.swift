@@ -437,7 +437,7 @@ struct TranscriptRow: View, Equatable {
 
     /// Human-readable tool-result text: a plain string, the joined text of an MCP
     /// content array, or the canonical JSON as a last resort.
-    static func resultText(_ value: JSONValue) -> String {
+    nonisolated static func resultText(_ value: JSONValue) -> String {
         if let string = value.stringValue { return string }
         if let array = value.arrayValue {
             let texts = array.compactMap { $0["text"]?.stringValue }
@@ -457,7 +457,7 @@ struct TranscriptRow: View, Equatable {
     /// delivers. (Sole divergence: a hand-built NaN/Infinity number, whose encode failure
     /// `canonicalString()` collapses to "null"; JSON can't carry one, and the expanded
     /// branches re-check `resultText` anyway, so a false promise degrades to an empty body.)
-    static func resultHasText(_ value: JSONValue) -> Bool {
+    nonisolated static func resultHasText(_ value: JSONValue) -> Bool {
         if let string = value.stringValue { return !string.isEmpty }
         if let array = value.arrayValue {
             let texts = array.compactMap { $0["text"]?.stringValue }

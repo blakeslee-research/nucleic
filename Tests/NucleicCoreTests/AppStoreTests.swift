@@ -2369,7 +2369,7 @@ struct AppStoreTests {
         let store = makeStore(repo: repo)
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
 
-        let sessionID = try await store.newSession(in: project)!
+        let sessionID = await store.newSession(in: project)!
         await store.renameOpenSession(to: "my-cool-chat")
         #expect(store.openSession?.title == "my-cool-chat")
         #expect(store.summaries.first { $0.id == sessionID }?.title == "my-cool-chat")
@@ -2383,7 +2383,7 @@ struct AppStoreTests {
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
-        let sessionID = try await store.newSession(in: project)!
+        let sessionID = await store.newSession(in: project)!
 
         await store.setOpenSessionModel("opus")
         await store.setOpenSessionEffort("high")
@@ -2878,7 +2878,7 @@ struct AppStoreTests {
         store.defaultAuto = true
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
 
-        _ = try await store.newSession(in: project)
+        _ = await store.newSession(in: project)
         await waitFor { store.openSession != nil }
         #expect(store.openSession?.model == "claude-sonnet-4-6")
         #expect(store.openSession?.effort == "low")

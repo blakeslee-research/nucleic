@@ -274,7 +274,7 @@ import Testing
 
     @Test func restoreImageURLSettingReads() async throws {
         let suite = UserDefaults(suiteName: "macvm-url-\(UUID().uuidString)")!
-        try await ContainerServiceSettings.withDefaults(suite) {
+        await ContainerServiceSettings.withDefaults(suite) {
             #expect(MacVMSettings.restoreImageURL == nil)
             suite.set("https://example.com/UniversalMac_27.0.ipsw", forKey: MacVMSettings.restoreImageURLKey)
             #expect(MacVMSettings.restoreImageURL == "https://example.com/UniversalMac_27.0.ipsw")
@@ -381,7 +381,7 @@ import Testing
 
     @Test func pendingBaseCarryPersistsSetAndClears() async throws {
         let suite = UserDefaults(suiteName: "macvm-carry-\(UUID().uuidString)")!
-        try await ContainerServiceSettings.withDefaults(suite) {
+        await ContainerServiceSettings.withDefaults(suite) {
             #expect(MacVMSettings.pendingBaseCarryApps.isEmpty)
             #expect(MacVMSettings.pendingBaseCarryPackages.isEmpty)
             // A base being deleted stashes its recorded set for the next build to restore.
@@ -508,7 +508,7 @@ import Testing
 
     @Test func settingsDefaultsAndOverrides() async throws {
         let suite = UserDefaults(suiteName: "macvm-test-\(UUID().uuidString)")!
-        try await ContainerServiceSettings.withDefaults(suite) {
+        await ContainerServiceSettings.withDefaults(suite) {
             // Defaults with an empty suite.
             #expect(MacVMSettings.serviceEnabled == false)
             #expect(MacVMSettings.exposeByDefault == false)  // false while service is off
@@ -981,7 +981,7 @@ import Testing
 
     @Test func agentPasswordSettingReads() async throws {
         let suite = UserDefaults(suiteName: "macvm-pw-\(UUID().uuidString)")!
-        try await ContainerServiceSettings.withDefaults(suite) {
+        await ContainerServiceSettings.withDefaults(suite) {
             #expect(MacVMSettings.agentPassword == nil)
             suite.set("  hunter2  ", forKey: MacVMSettings.agentPasswordKey)
             #expect(MacVMSettings.agentPassword == "hunter2")
@@ -999,7 +999,7 @@ import Testing
 
     @Test func computerUseSettingGatedOnService() async throws {
         let suite = UserDefaults(suiteName: "macvm-cu-\(UUID().uuidString)")!
-        try await ContainerServiceSettings.withDefaults(suite) {
+        await ContainerServiceSettings.withDefaults(suite) {
             suite.set(true, forKey: MacVMSettings.computerUseByDefaultKey)
             #expect(MacVMSettings.computerUseByDefault == false)  // service off ⇒ false
             suite.set(true, forKey: MacVMSettings.serviceEnabledKey)
@@ -1066,7 +1066,7 @@ import Testing
 
     @Test func linuxSettingsDefaultsAndOverrides() async throws {
         let suite = UserDefaults(suiteName: "linuxvm-test-\(UUID().uuidString)")!
-        try await ContainerServiceSettings.withDefaults(suite) {
+        await ContainerServiceSettings.withDefaults(suite) {
             #expect(MacVMSettings.linuxServiceEnabled == false)
             #expect(MacVMSettings.linuxExposeByDefault == false)  // false while service off
             #expect(MacVMSettings.linuxBasePrebuiltPath == nil)
@@ -1139,7 +1139,7 @@ import Testing
 
     @Test func selectedPackageIDsPersistAndFilterOutUnavailable() async throws {
         let suite = UserDefaults(suiteName: "macvm-pkgs-\(UUID().uuidString)")!
-        try await ContainerServiceSettings.withDefaults(suite) {
+        await ContainerServiceSettings.withDefaults(suite) {
             #expect(MacVMSettings.selectedPackageIDs.isEmpty)
             // A grayed-out (xcode) or unknown id can never be selected — only installable ids survive.
             MacVMSettings.setSelectedPackageIDs(["chrome", "xcode", "bogus"])
