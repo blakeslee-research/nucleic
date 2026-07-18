@@ -37,6 +37,10 @@ pub struct ExecutionParameters {
     /// Whether `errexit` (exit on error) behavior should be
     /// suppressed in this execution context. Defaults to `false`.
     pub suppress_errexit: bool,
+    // nash: redirections applied to the command being built, drained into its
+    // `gate::ExecStart` for post-run read-back (docs/NASH.md §5.2). Empty unless
+    // observation is active and the command has redirects.
+    pub(crate) nash_redirects: Vec<crate::gate::RedirectRecord>,
 }
 
 impl ExecutionParameters {
@@ -1641,6 +1645,22 @@ pub(crate) async fn setup_redirect(
             }
 
             let expanded_file_path = expanded_fields.remove(0);
+            // nash: `&>` / `&>>` writes stdout+stderr to one file — record fd 1
+            // for read-back (docs/NASH.md §5.2).
+            let abs = shell.absolute_path(Path::new(expanded_file_path.as_str()));
+            let size_before = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+            params.nash_redirects.push(crate::gate::RedirectRecord {
+                op: if *append { "&>>".to_string() } else { "&>".to_string() },
+                fd: 1,
+                path: Some(abs),
+                readback: if *append {
+                    crate::gate::RedirectReadback::Append
+                } else {
+                    crate::gate::RedirectReadback::Truncate
+                },
+                size_before,
+                inline: None,
+            });
             setup_redirect_output_and_error_to(shell, params, &expanded_file_path, *append)?;
         }
 
@@ -1716,6 +1736,10 @@ pub(crate) async fn setup_redirect(
                                 err.to_string(),
                             )
                         })?;
+
+                    // nash: record the redirect so the observer can read back the
+                    // affected byte range after the command runs (docs/NASH.md §5.2).
+                    nash_record_file_redirect(params, fd_num, kind, &expanded_file_path);
 
                     params.open_files.set_fd(fd_num, opened_file);
                 }
@@ -1839,6 +1863,9 @@ pub(crate) async fn setup_redirect(
 
             let f = setup_open_file_with_contents(io_here_doc.as_str())?;
 
+            // nash: heredoc body is known at setup — capture inline (docs/NASH.md §5.2b).
+            nash_record_inline_redirect(params, fd_num, "<<", &io_here_doc);
+
             params.open_files.set_fd(fd_num, f);
         }
 
@@ -1851,11 +1878,60 @@ pub(crate) async fn setup_redirect(
 
             let f = setup_open_file_with_contents(expanded_word.as_str())?;
 
+            // nash: here-string body is known at setup — capture inline.
+            nash_record_inline_redirect(params, fd_num, "<<<", &expanded_word);
+
             params.open_files.set_fd(fd_num, f);
         }
     }
 
     Ok(())
+}
+
+// nash: record a regular-file redirect for post-run read-back (docs/NASH.md §5.2a).
+// The child still gets the real fd; this only notes what to read back afterward.
+fn nash_record_file_redirect(
+    params: &mut ExecutionParameters,
+    fd: ShellFd,
+    kind: &ast::IoFileRedirectKind,
+    path: &Path,
+) {
+    use crate::gate::RedirectReadback;
+    let (op, readback) = match kind {
+        ast::IoFileRedirectKind::Read | ast::IoFileRedirectKind::DuplicateInput => ("<", RedirectReadback::Input),
+        ast::IoFileRedirectKind::Write | ast::IoFileRedirectKind::DuplicateOutput => (">", RedirectReadback::Truncate),
+        ast::IoFileRedirectKind::Clobber => (">|", RedirectReadback::Truncate),
+        ast::IoFileRedirectKind::Append => (">>", RedirectReadback::Append),
+        ast::IoFileRedirectKind::ReadAndWrite => ("<>", RedirectReadback::Truncate),
+    };
+    // Size at setup: append ranges start here; only regular files are read back.
+    let size_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let op = if fd == 2 && op == ">" { "2>".to_string() } else { op.to_string() };
+    params.nash_redirects.push(crate::gate::RedirectRecord {
+        op,
+        fd: u32::try_from(fd).unwrap_or(0),
+        path: Some(path.to_path_buf()),
+        readback,
+        size_before,
+        inline: None,
+    });
+}
+
+// nash: record an inline (heredoc / here-string) redirect — body known at setup.
+fn nash_record_inline_redirect(
+    params: &mut ExecutionParameters,
+    fd: ShellFd,
+    op: &str,
+    body: &str,
+) {
+    params.nash_redirects.push(crate::gate::RedirectRecord {
+        op: op.to_string(),
+        fd: u32::try_from(fd).unwrap_or(0),
+        path: None,
+        readback: crate::gate::RedirectReadback::Inline,
+        size_before: 0,
+        inline: Some(body.to_string()),
+    });
 }
 
 /// Sets up redirection of both stdout and stderr to the same file, given by `file_path`.

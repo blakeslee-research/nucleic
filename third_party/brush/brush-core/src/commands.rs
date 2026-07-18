@@ -353,7 +353,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     /// command passes through the process-global [`crate::gate::Gate`] before
     /// dispatch; completion is reported back with the issued token, however the
     /// command runs (inline, spawned process, or spawned task).
-    pub async fn execute(self) -> Result<ExecutionSpawnResult, error::Error> {
+    pub async fn execute(mut self) -> Result<ExecutionSpawnResult, error::Error> {
         use std::io::Write;
 
         let gate = crate::gate::gate();
@@ -362,9 +362,12 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         if argv.is_empty() {
             argv.push(self.command_name.clone());
         }
+        // nash: hand this command's redirects to the observer for post-run read-back.
+        let redirects = std::mem::take(&mut self.params.nash_redirects);
         let start_event = crate::gate::ExecStart {
             argv,
             cwd: self.shell.working_dir().to_path_buf(),
+            redirects,
         };
         let token = match gate.on_exec(start_event) {
             crate::gate::Verdict::Allow(token) => token,

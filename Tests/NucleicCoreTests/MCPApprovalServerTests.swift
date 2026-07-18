@@ -1465,6 +1465,44 @@ import Testing
         #expect(calls[3].kind == .dropped(count: 7))
     }
 
+    @Test func decodesDataFlowEvents() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("redirect"), "seq": .number(1), "ts": .number(1),
+                    "cmdSeq": .number(0), "op": .string(">>"), "fd": .number(1),
+                    "target": .string("/workspace/out.log"), "bytes": .number(1832),
+                    "truncated": .bool(false), "hash": .string("deadbeef"),
+                    "previewB64": .string("aGk="),
+                ]),
+                .object([
+                    "kind": .string("redirect"), "seq": .number(2), "ts": .number(2),
+                    "op": .string(">"), "fd": .number(1), "target": .string("/dev/null"),
+                    "bytes": .number(0), "truncated": .bool(false), "hash": .string(""),
+                    "previewB64": .string(""),
+                ]),
+                .object([
+                    "kind": .string("cmdsub"), "seq": .number(3), "ts": .number(3),
+                    "bytes": .number(90210), "truncated": .bool(true),
+                    "hash": .string("c0ffee"), "previewB64": .string("eA=="),
+                ]),
+            ]))
+        #expect(calls.count == 3)
+        #expect(
+            calls[0].kind
+                == .redirect(
+                    op: ">>", fd: 1, target: "/workspace/out.log", bytes: 1832, truncated: false,
+                    hash: "deadbeef", previewB64: "aGk="))
+        // Special-file redirect: metadata only, empty preview.
+        #expect(
+            calls[1].kind
+                == .redirect(
+                    op: ">", fd: 1, target: "/dev/null", bytes: 0, truncated: false, hash: "",
+                    previewB64: ""))
+        #expect(
+            calls[2].kind == .cmdsub(bytes: 90210, truncated: true, hash: "c0ffee", previewB64: "eA=="))
+    }
+
     @Test func skipsUnknownKindsAndRejectsNonBatch() throws {
         let mixed = MCPApprovalServer.parseShellBatch(
             batch([

@@ -262,6 +262,142 @@ fn silent_without_config() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "quiet\n");
 }
 
+fn decode_preview(event: &serde_json::Value) -> String {
+    use std::io::Read;
+    let b64 = event["previewB64"].as_str().unwrap_or("");
+    // Minimal base64 decode for test assertions.
+    let mut table = [255u8; 256];
+    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .iter()
+        .enumerate()
+    {
+        table[*c as usize] = i as u8;
+    }
+    let mut bits = 0u32;
+    let mut nbits = 0;
+    let mut out = Vec::new();
+    for &c in b64.as_bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = table[c as usize];
+        if v == 255 {
+            continue;
+        }
+        bits = (bits << 6) | u32::from(v);
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((bits >> nbits) as u8);
+        }
+    }
+    let mut s = String::new();
+    let _ = out.as_slice().read_to_string(&mut s);
+    s
+}
+
+#[test]
+fn redirect_readback_captures_each_operator() {
+    let sink = Sink::start();
+    let status = run_nash(
+        &sink,
+        "echo first > d.txt; echo second >> d.txt; wc -c < d.txt > /dev/null",
+    );
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        evs.iter().filter(|e| e["kind"] == "redirect").count() >= 4
+    });
+    let redirs: Vec<_> = events.iter().filter(|e| e["kind"] == "redirect").collect();
+
+    let trunc = redirs.iter().find(|e| e["op"] == ">").expect("truncate redirect");
+    assert_eq!(decode_preview(trunc), "first\n");
+    assert_eq!(trunc["bytes"], 6);
+
+    let append = redirs.iter().find(|e| e["op"] == ">>").expect("append redirect");
+    // Append captures ONLY the added bytes, not the whole file.
+    assert_eq!(decode_preview(append), "second\n");
+    assert_eq!(append["bytes"], 7);
+
+    let input = redirs.iter().find(|e| e["op"] == "<").expect("input redirect");
+    assert_eq!(decode_preview(input), "first\nsecond\n");
+
+    // The /dev/null output redirect is metadata-only.
+    let devnull = redirs
+        .iter()
+        .find(|e| e["target"] == "/dev/null")
+        .expect("devnull redirect");
+    assert_eq!(devnull["bytes"], 0);
+    assert_eq!(devnull["previewB64"], "");
+}
+
+#[test]
+fn heredoc_and_herestring_captured_inline() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "cat <<EOF > /dev/null\nline one\nline two\nEOF\ncat <<< 'here string body' > /dev/null");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        evs.iter().filter(|e| e["kind"] == "redirect" && (e["op"] == "<<" || e["op"] == "<<<")).count() >= 2
+    });
+    let here = events.iter().find(|e| e["op"] == "<<").expect("heredoc redirect");
+    assert_eq!(decode_preview(here), "line one\nline two\n");
+    let hstr = events.iter().find(|e| e["op"] == "<<<").expect("herestring redirect");
+    assert_eq!(decode_preview(hstr), "here string body\n");
+}
+
+#[test]
+fn cmdsub_output_captured() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "x=$(printf 'sub output'); echo \"$x\" > /dev/null");
+    assert_eq!(status.code(), Some(0));
+    let events = sink.events_until(|evs| evs.iter().any(|e| e["kind"] == "cmdsub"));
+    let cs = events.iter().find(|e| e["kind"] == "cmdsub").expect("cmdsub event");
+    assert_eq!(decode_preview(cs), "sub output");
+    assert_eq!(cs["bytes"], 10);
+}
+
+#[test]
+fn credential_shapes_redacted_in_previews() {
+    let sink = Sink::start();
+    let status = run_nash(
+        &sink,
+        "echo 'export TOKEN=ghp_ABCDEFGHIJKLMNOP1234567890abcd' > creds.txt",
+    );
+    assert_eq!(status.code(), Some(0));
+    let events = sink.events_until(|evs| evs.iter().any(|e| e["kind"] == "redirect"));
+    let r = events.iter().find(|e| e["kind"] == "redirect").expect("redirect");
+    let preview = decode_preview(r);
+    assert!(!preview.contains("ghp_ABCDEFGHIJKLMNOP"), "token must be redacted: {preview:?}");
+    assert!(preview.contains("«redacted»"), "expected redaction marker: {preview:?}");
+    // The byte count still reflects the real (unredacted) length on disk.
+    assert_eq!(r["bytes"], 48);
+}
+
+#[test]
+fn redirect_preserves_seek_semantics() {
+    // A seeking writer (dd with seek=) must see a real, seekable fd — the file
+    // must end up byte-identical to bash, proving nash didn't interpose a pipe.
+    let sink = Sink::start();
+    let parent = std::env::temp_dir().join(format!("nash-seek-{}", std::process::id()));
+    std::fs::create_dir_all(&parent).unwrap();
+    let script = "printf '0123456789' > f.bin; dd if=/dev/zero of=f.bin bs=1 seek=3 count=2 conv=notrunc 2>/dev/null; od -An -tx1 f.bin";
+    let out = Command::new(env!("CARGO_BIN_EXE_nash"))
+        .args(["-c", script])
+        .current_dir(&parent)
+        .env("NUCLEIC_SHELL_SOCKET", sink.socket())
+        .env("NUCLEIC_HOOK_TOKEN", "test-token")
+        .env("NUCLEIC_SESSION_ID", "sess-1")
+        .env_remove("NUCLEIC_SHELL_PARENT")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    // Bytes 3 and 4 zeroed by the seeking write; the rest intact.
+    let text = String::from_utf8_lossy(&out.stdout);
+    let hex: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(hex, "30 31 32 00 00 35 36 37 38 39");
+}
+
 #[test]
 fn spool_fallback_when_socket_absent() {
     let dir = std::env::temp_dir().join(format!("nash-spool-{}", std::process::id()));

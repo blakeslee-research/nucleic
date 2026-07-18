@@ -623,6 +623,15 @@ public actor MCPApprovalServer {
             case cd(from: String, to: String)
             /// A successful environment mutation — **names only**, never values (docs/NASH.md §5.4).
             case export(op: String, names: [String])
+            /// Data crossing a redirection operator (docs/NASH.md §5.2): `op` (`>`,`>>`,`<`,`2>`,
+            /// `&>`,`<<`,`<<<`), target path (nil for heredoc/here-string), total `bytes`, and a
+            /// bounded, redacted base64 `previewB64` (empty for special files like `/dev/null`).
+            case redirect(
+                op: String, fd: Int, target: String?, bytes: Int, truncated: Bool,
+                hash: String, previewB64: String)
+            /// Command-substitution `$(…)` output (docs/NASH.md §5.3): total `bytes` + bounded,
+            /// redacted base64 preview.
+            case cmdsub(bytes: Int, truncated: Bool, hash: String, previewB64: String)
             /// nash re-execed the real bash because it could not handle `input` (docs/NASH.md §4.1).
             case fallback(reason: String, input: String)
             /// nash dropped `count` events under back-pressure (best-effort; docs/NASH.md §5.4).
@@ -3186,6 +3195,21 @@ public actor MCPApprovalServer {
                 kind = .export(
                     op: event["op"]?.stringValue ?? "export",
                     names: (event["names"]?.arrayValue ?? []).compactMap { $0.stringValue })
+            case "redirect":
+                kind = .redirect(
+                    op: event["op"]?.stringValue ?? "",
+                    fd: event["fd"]?.intValue ?? 1,
+                    target: event["target"]?.stringValue,
+                    bytes: event["bytes"]?.intValue ?? 0,
+                    truncated: event["truncated"]?.boolValue ?? false,
+                    hash: event["hash"]?.stringValue ?? "",
+                    previewB64: event["previewB64"]?.stringValue ?? "")
+            case "cmdsub":
+                kind = .cmdsub(
+                    bytes: event["bytes"]?.intValue ?? 0,
+                    truncated: event["truncated"]?.boolValue ?? false,
+                    hash: event["hash"]?.stringValue ?? "",
+                    previewB64: event["previewB64"]?.stringValue ?? "")
             case "fallback":
                 kind = .fallback(
                     reason: event["reason"]?.stringValue ?? "",

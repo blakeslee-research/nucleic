@@ -4742,6 +4742,14 @@ public final class AppStore: ConflictArbiter {
             // Names only — values are never reported by nash (docs/NASH.md §5.4).
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=\(op, privacy: .public) names=\(names.joined(separator: ","), privacy: .public)")
+        case .redirect(let op, _, let target, let bytes, _, _, _):
+            // Data-flow observation (docs/NASH.md §5.2). Feed rows that render the preview are a
+            // follow-up (§9.5); for now the operator/target/size is logged.
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=redirect op=\(op, privacy: .public) target=\(target ?? "-", privacy: .public) bytes=\(bytes, privacy: .public)")
+        case .cmdsub(let bytes, _, _, _):
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cmdsub bytes=\(bytes, privacy: .public)")
         case .fallback(let reason, _):
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=fallback reason=\(reason, privacy: .public)")

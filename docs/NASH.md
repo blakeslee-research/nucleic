@@ -1,6 +1,22 @@
 # nash — the Nucleic Agent Shell
 
-**Status: M0 complete; M1 shell-side complete.** M0: vendored brush
+**Status: M0, M1, and M2 (data-flow taps) complete — pending pipe tees + the
+M3 image work.** M2: the `Gate` gained redirect/cmdsub hooks; nash reads back
+the affected byte range of every regular-file redirection (`>` head, `>>`
+delta, `<`/`2>`/`&>` head), captures heredoc/here-string inline, and captures
+`$(…)` output — all bounded (64 KiB), redacted in-guest, hashed, and previewed
+base64. Regular files keep the real fd (a `dd seek=` write stays byte-identical
+to bash — proven), and special files (`/dev/null`, ttys, fifos) are
+metadata-only. Verified: 13/13 Rust integration tests (redirect operators,
+append-delta, heredoc/here-string, cmdsub, credential redaction, seek
+transparency, `/dev/null` skip), corpus **100% with taps active** (18 redirect
++ 7 cmdsub events captured, output byte-identical to bash), brush compat suite
+unchanged (1684/6). Swift: `redirect`/`cmdsub` decode into `ShellReportCall`
+(35/35 tests), logged via `CMDTRACE` pending the §9.5 feed rows. **Remaining
+M2:** inline tees on `a | b` pipe links (the one untapped channel;
+`NUCLEIC_FORK.md`).
+
+Prior milestone detail: M0: vendored brush
 (`brush-shell-v0.4.0`) at `third_party/brush/`; replay harness at
 `shell/corpus/` reports **94/94 = 100% parity** vs bash after fixing fork
 divergence D1 (`shell/corpus/DIVERGENCES.md`). M1 (Rust half): the `Gate`

@@ -18,6 +18,41 @@ pub struct ExecStart {
     pub argv: Vec<String>,
     /// The shell's working directory at execution time.
     pub cwd: PathBuf,
+    /// nash: the redirections applied to this command (docs/NASH.md §5.2). The
+    /// observer reads back the affected byte range after the command completes.
+    pub redirects: Vec<RedirectRecord>,
+}
+
+/// How a redirection's data is captured after the command runs (docs/NASH.md §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectReadback {
+    /// A truncating write (`>`, `>|`, `&>`): read the head of the final file.
+    Truncate,
+    /// An append (`>>`): read the bytes added after `size_before`.
+    Append,
+    /// An input (`<`): read the head of the source file.
+    Input,
+    /// Inline data known at setup (heredoc / here-string): no file read-back.
+    Inline,
+}
+
+/// One redirection observed on a command. For regular files nash hands the child
+/// the *real* fd (semantics untouched) and reads back a bounded range afterward;
+/// for heredoc/here-string the body is captured inline at setup.
+#[derive(Clone, Debug)]
+pub struct RedirectRecord {
+    /// The operator as written (`>`, `>>`, `<`, `2>`, `&>`, `<<`, `<<<`).
+    pub op: String,
+    /// The affected file descriptor number.
+    pub fd: u32,
+    /// The regular-file target, if any (`None` for heredoc/here-string).
+    pub path: Option<PathBuf>,
+    /// How to read the data back.
+    pub readback: RedirectReadback,
+    /// The file's size at setup time (for append ranges); 0 otherwise.
+    pub size_before: u64,
+    /// Inline body for heredoc/here-string (already known at setup).
+    pub inline: Option<String>,
 }
 
 /// Details about a completed simple command.
@@ -49,6 +84,9 @@ pub trait Gate: Send + Sync {
     /// Called when a simple command completes, with the token issued by
     /// `on_exec`.
     fn on_exit(&self, token: u64, ev: ExecEnd);
+    /// nash: called with the (trimmed) output of a command substitution
+    /// `$(…)` / backticks (docs/NASH.md §5.3). Default no-op.
+    fn on_cmdsub(&self, _output: &str) {}
 }
 
 struct AllowAll;
