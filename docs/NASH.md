@@ -39,7 +39,10 @@ a probe that prefers `/usr/local/bin/nash` and degrades to `/bin/sh` (§7.6),
 so the switch activates the moment nash lands in an image or seed. Wire
 contract cross-checked against a real nash spool batch. Full package builds;
 MCPApprovalServer suites 33/33. Remaining for M3: nash in the sandbox image
-(v8 lockstep + divert) and boot-time seeding (§7.1, §8). Then M2 taps.
+(divert) and boot-time seeding (§7.1, §8) — image-side delivery now rides
+**narOS** ([NAROS.md](NAROS.md)): the planned v8 sandbox image is superseded by
+`naros-agent`, whose first stable release (narOS milestone N2) is the M3
+vehicle.
 
 `nash` ("Nucleic agent shell") is a Bourne/bash-compatible shell, forked in Rust, whose job is to make
 every shell action an agent takes *observable by construction*. Where the current shim system
@@ -56,7 +59,9 @@ how nash becomes the **forced default shell on every surface** (sandbox containe
 control/runner container, MCP `linux_container`, Linux VM, macOS VM), build/distribution,
 testing, rollout phases, and risks.
 
-Related docs: [VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md) (transport this rides on),
+Related docs: [NAROS.md](NAROS.md) (the distro that bakes and forces nash on every Linux
+surface — narOS v1 is the M3 vehicle; §7.1/§7.4/§7.6/§8 below now deliver through it),
+[VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md) (transport this rides on),
 [CONTAINER_ISOLATION.md](CONTAINER_ISOLATION.md), [LINUX_VM.md](LINUX_VM.md),
 [MACOS_VM.md](MACOS_VM.md), [OBSERVABILITY_AND_TESTING.md](OBSERVABILITY_AND_TESTING.md)
 (redaction posture), [LOCKING.md](LOCKING.md) (consumer of git observations).
@@ -168,7 +173,9 @@ shell/                        # new Cargo workspace
                               #   config env, bash-fallback, embeds brush_core::Shell
   nash-observe/               # lib crate: event model, taps, batching, spool,
                               #   transport (HTTP over unix socket / TCP), redaction
-containers/nucleic-sandbox/   # Dockerfile gains nash install (see §7.1)
+os/                           # narOS build (NAROS.md) — bakes nash + the divert into
+                              #   the naros-agent image (§7.1), superseding a
+                              #   nucleic-sandbox Dockerfile change
 .github/workflows/nash.yml    # build + publish (see §8)
 docs/NASH.md                  # this doc
 ```
@@ -396,7 +403,11 @@ are preserved at `.real` paths — nash's fallback depends on them.
 
 ### 7.1 Sandbox container image (base for runner and `linux_container`)
 
-`containers/nucleic-sandbox/Dockerfile` (base `node:22-bookworm-slim`, line 20):
+**Delivery update ([NAROS.md](NAROS.md)):** these mechanics now ship as narOS build steps
+rather than sandbox-Dockerfile layers — the binary installs from the `nash` `.deb` and the
+divert block below becomes the `nash-default-shell` package's maintainer scripts, baked
+into the `naros-agent` image (NAROS §3.1, §4). The fragment is kept as the semantic
+reference for what the image must contain:
 
 ```dockerfile
 # nash: Nucleic agent shell (static musl, per-arch)
@@ -413,11 +424,13 @@ ENV SHELL=/usr/local/bin/nash NUCLEIC_REAL_BASH=/usr/bin/bash.real
 (Debian merged-usr: `/bin/sh` symlink handling verified in M0; `dpkg-divert` keeps apt
 upgrades from clobbering the links.)
 
-Version lockstep (must move together, per existing coupling):
-1. `containers/nucleic-sandbox/Dockerfile` content (above)
-2. `.github/workflows/sandbox-image.yml:36` — `IMAGE_TAG: v7 → v8`
-3. `Sources/NucleicCore/Project.swift:119` — `defaultImage … :v7 → :v8`
-4. `containers/nucleic-runner/Dockerfile:38` — base pin `nucleic-sandbox:v7 → :v8`
+Version lockstep: the four-place `v7 → v8` bump originally planned here (Dockerfile
+content, `sandbox-image.yml:36` `IMAGE_TAG`, `Project.swift:119` `defaultImage`,
+`nucleic-runner/Dockerfile:38` base pin) is **superseded by narOS** — it collapses to the
+single `os/VERSION` constant plus the `Project.swift` pin flip to
+`ghcr.io/abkslm/naros-agent:<stable>`, with a CI assertion that the pin matches a
+published stable tag (NAROS §8). `containers/nucleic-sandbox/` retires into
+`os/images/agent/`; the runner rebases `FROM naros-agent` (NAROS §7.2).
 
 ### 7.2 Swift-side exec paths (sandbox + `linux_container`)
 
@@ -446,6 +459,11 @@ up nash through the divert. Cloudflare registry push pipeline unchanged.
 | `guest/linux-base/provision/provision-linux-guest.sh:147` | `useradd -m -s /bin/bash …` | `-s /usr/local/bin/nash`; provision step installs the nash binary (fetched like the agent, from the GHCR OCI artifact) and applies the same divert block as §7.1 |
 | `provision-linux-guest.sh:241-245` (profile.d PATH) | targets `/bin/sh` execs | unchanged — nash `-l`/profile sourcing honors it |
 | Agent publish | `linux-vm-agents.yml` | gains the drain op (§6.2) and republishes |
+
+With narOS N4 ([NAROS.md](NAROS.md) §7.4), this provisioning converges: the guest rootfs
+becomes narOS and nash + the divert arrive via the `naros-tier-vm` meta-package instead of
+hand-installed provisioner steps — the table above remains the contract for pre-narOS
+Ubuntu guests. The GNOME 50 desktop flavor rides narOS N5.
 
 Bootstrap-phase scripts (`guest/linux-base/bootstrap/init`, busybox `sh` at
 `scripts/build-linux-bootstrap.sh:46`) stay on busybox — they run before provisioning,
@@ -477,6 +495,12 @@ zsh-isms, and macOS system shell cannot be diverted (SIP). Plan:
 clone/seed file-copy path), or degrade: exec falls back to `/bin/sh -lc` and the session
 records `shellObservability: degraded`. Never refuse to run.
 
+narOS adds a fast path and an upgrade path (NAROS §7.3): the probe first checks
+`/etc/os-release` for `ID=naros` — nash, the bridge, and node are then known-present and
+the probe is done — and any Debian-family custom image can be converted in place with
+`apt install naros-keyring naros-tier-agent`. The seed/degrade path above remains for
+everything else.
+
 ---
 
 ## 8. Build and distribution
@@ -490,6 +514,10 @@ records `shellObservability: degraded`. Never refuse to run.
     single-blob pattern as `nucleic-linux-agent`, `docs/LINUX_VM.md:98-104`), consumed by
     the sandbox Dockerfile (build stage `nash-dist`) and the Linux VM provisioner.
   - macOS universal binary → artifact consumed by `provision-macos-guest.sh`.
+- **Debian packaging (narOS)**: the same CI also emits `nash` + `nash-default-shell`
+  `.deb`s into the signed narOS apt repository (NAROS §3) — the deterministic baseline the
+  naros images install at build, and a third in-place update channel (`apt upgrade nash`)
+  alongside image releases and boot-time seeding.
 - **Update channel (locked decision: hybrid)**: the image bakes a known-good nash as the
   deterministic baseline; at container/VM boot, the host compares versions and, when it
   holds a newer binary (bundled with the app or fetched from the GHCR artifact), **seeds it
@@ -577,7 +605,7 @@ coordinator → AppStore → feed):
    under nash vs bash in the sandbox image, diffing stdout/stderr/exit. This is the M0 gate
    and a permanent regression suite.
 4. **Swift tests**: `ShellReportParsingTests` (batch → calls) beside
-   `MCPApprovalServerTests`; `ContainerSandboxTests` extension asserting the v8 image
+   `MCPApprovalServerTests`; `ContainerSandboxTests` extension asserting the `naros-agent` image
    resolves `/bin/sh → nash` and that a `linux_container` exec produces exec + pipe events
    end-to-end; dedupe tests for the git-shim coexistence window.
 5. **Fault injection**: control socket absent (spool fills, commands unaffected); host 401
@@ -593,8 +621,8 @@ coordinator → AppStore → feed):
 | **M0 — spike** | Fork subtree; `nash -c` runs via embedded brush; transcript-replay corpus harness | ≥99% corpus parity vs bash; list of divergences filed |
 | **M1 — exec events** | Gate trait patch (allow-all); exec/cd/fallback events; unix-socket transport; `/shell-event` route → feed; `SHELL`+`linux_container` argv switched (no divert yet); tracer retired | Feed shows nash events for a live session; tracer deleted; compat suite green |
 | **M2 — data-flow taps** | Redirect read-back + pipe/heredoc tees; caps + redaction; UI preview rows | Tap test matrix green; overhead <3% on corpus wall-clock |
-| **M3 — force sandbox/runner** | v8 image with divert; lockstep bumps; custom-image probe/degrade; `legacyShell` rollback lever | Week of dogfood sessions, zero fallback-event regressions unresolved |
-| **M4 — Linux VM** | agent.c exec swap + provisioner install + spool drain | `linux_vm_exec` events in feed; VM compat parity |
+| **M3 — force sandbox/runner** | narOS v1 with the divert baked (`naros-agent`, [NAROS.md](NAROS.md) N2 — supersedes the v8 image); `Project.swift` pin flip; custom-image probe/degrade incl. the narOS fast path; `legacyShell` rollback lever | Week of dogfood sessions, zero fallback-event regressions unresolved (these double as narOS v1 ship gates) |
+| **M4 — Linux VM** | agent.c exec swap + provisioner install + spool drain (converges with narOS N4: nash via `naros-tier-vm` on a narOS guest rootfs) | `linux_vm_exec` events in feed; VM compat parity |
 | **M5 — macOS VM (gated)** | universal binary, `Ops+Exec` swap with zsh escape hatch | zsh-ism fallback rate ≈0 in dogfood, else hold |
 | **M6 — converge** | git/gh shim retirement behind nash-native classification; upstream the Gate trait | locks/autoship driven by nash events for a full dogfood cycle |
 
@@ -616,6 +644,6 @@ round-trip, per surface, with its own design doc.
 | Persisted previews put (redacted) command data at rest | Redaction runs in-guest before transport (§5.4); previews only, hard caps; transcript retention caps + `shellCapture` level can drop payloads entirely; transcript store already holds session data under the same protections |
 | Full iPhone sync strains LAN/relay bandwidth and phone storage | Previews are capped/redacted before they ever reach the sync layer; data-flow frames are low-priority behind approvals; phone-side ring with retention caps; relay verbosity throttling remains the backstop if measured cost is too high |
 | `nash` name prior art | The acronym ("Nucleic agent shell") both describes the tool and avoids the Almquist `ash` collision; no `nash` binary ships in our images; version string + `NUCLEIC_NASH=1` disambiguate; rename stays cheap |
-| Image/tag lockstep mistakes | The four-place v8 bump listed in §7.1 is a single PR checklist; CI asserts Dockerfile tag == `Project.swift` tag |
+| Image/tag lockstep mistakes | Superseded by narOS: one `os/VERSION` constant + a CI assertion that the `Project.swift` pin matches a published stable `naros-agent` tag (NAROS §8) |
 | Agent bypasses nash (`exec /usr/bin/bash.real`) | Accepted (non-goal §1); the exec event recording the bypass is itself the observability win; `.real` paths can be policy-flagged in feed classification |
 | macOS zsh-isms | M5 gated; per-op `shell:` escape hatch; auto-fallback to zsh on parse failure |
