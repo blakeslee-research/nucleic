@@ -194,14 +194,17 @@ public actor ContainerEngine {
     /// vminit-image-push`, validate it in a real container, THEN bump this to match — so
     /// `NUCLEIC_VMINIT_REF` may be one revision ahead of this while a new image is being validated.
     ///
-    /// `-nucleic3` = guest patches #1–#8 plus #9 (per-exec cgroups, with its graceful flat-layout
-    /// fallback) and the control-plane hardening of patches #10/#12 (transient-accept tolerance; the
-    /// VsockProxy fd-leak / black-hole-listener fixes behind the all-sessions "produced no output
-    /// within 60s" stall). Deployed ahead of full runtime validation by explicit decision — if a
-    /// container misbehaves on it, revert this constant to `…-nucleic1` (the previous validated tag);
+    /// `-nucleic4` = everything in `-nucleic3` (guest patches #1–#10, #12) plus patch #14 — the
+    /// non-blocking, non-spinning guest I/O plane: `IOPair` gains real backpressure (non-blocking
+    /// write fd + pending backlog + EPOLLOUT flush), `OSFile.splice` returns instead of busy-spinning
+    /// when the destination is full, and `VsockProxy` non-blocks both connection fds before
+    /// registration. Together these stop one slow peer from freezing the shared ProcessSupervisor
+    /// poller thread — the root cause of the "control plane accepts but never answers / every
+    /// session stalls at once" wedge. Deployed ahead of full runtime validation by explicit
+    /// decision — if a container misbehaves on it, revert this constant to `…-nucleic3`;
     /// the reference-keyed initfs cache re-pulls on next launch either way.
     /// (`0.34.0` = the upstream vminit version this replaces; `-nucleicN` = our guest-patch revision.)
-    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic3"
+    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic4"
 
     /// In-guest path of the control bridge the init launches when a control socket is relayed in
     /// (loopback TCP → the relayed socket). Shipped by `containers/nucleic-sandbox/Dockerfile`; its
