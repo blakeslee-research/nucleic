@@ -4,8 +4,11 @@
 at `third_party/brush/`; `shell/` workspace builds a working `nash` (identity
 patch: `nash --version`, `NUCLEIC_NASH=1`); replay harness at `shell/corpus/`
 reports **94/94 = 100% parity** vs bash after fixing fork divergence D1
-(brush IFS-split literal words — `shell/corpus/DIVERGENCES.md`). Remaining M0
-tail: grow the corpus from real host-side session transcripts. Next: M1.
+(brush IFS-split literal words — `shell/corpus/DIVERGENCES.md`). Brush compat
+suite: **1684 succeeded / 6 failed — failure set identical to pristine-brush
+baseline** (environmental only, zero fork regressions), and the fix repairs 3
+upstream known-fail IFS tests (`third_party/brush/NUCLEIC_FORK.md`). Remaining
+M0 tail: grow the corpus from real host-side session transcripts. Next: M1.
 
 `nash` ("Nucleic agent shell") is a Bourne/bash-compatible shell, forked in Rust, whose job is to make
 every shell action an agent takes *observable by construction*. Where the current shim system

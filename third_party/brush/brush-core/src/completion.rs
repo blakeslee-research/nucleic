@@ -308,6 +308,8 @@ impl Spec {
             // and field splitting but NOT pathname expansion (globbing).
             let options = crate::expansion::ExpanderOptions {
                 pathname_expand: false,
+                // nash: the -W string is data — its literal text is split too.
+                field_split_literal_text: true,
                 ..Default::default()
             };
             let words = crate::expansion::full_expand_and_split_word_with_options(
