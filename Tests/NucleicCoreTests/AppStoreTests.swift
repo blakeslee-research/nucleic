@@ -2273,6 +2273,58 @@ struct AppStoreTests {
         #expect(Set(snap.files.map(\.path)) == ["made.txt", "phantom.txt"])
     }
 
+    /// Regression (the reported non-nvrsion leak): the edit gate acquires a file's lock *before* the
+    /// agent writes its change (LOCKING §4.5 arbitrate → then the CLI performs the edit), so in that
+    /// window — and again while the agent is re-grounding an edit it hasn't re-issued — the held
+    /// file's content still matches the parent. The content-based reconcile poll misreads that as
+    /// "landed" and releases the lock mid-edit; a sibling then grabs the file and diverges, which is
+    /// exactly the "released immediately after [starting an] edit instead of after autoship" leak that
+    /// produces merge conflicts. A file whose edit has NOT yet materialized (never differed from the
+    /// parent while held) has not landed and must stay held; only work that was observed to differ and
+    /// then matched the parent (an actual merge) may release via the poll.
+    @Test func heldLockSurvivesReconcileUntilItsEditMaterializes() async throws {
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .seconds(3600)  // drive reconcile deterministically via observeGitOp
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // Seed a tracked file on main, then fork a session from it.
+        try repo.write("shared.txt", "base\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "seed shared"])
+        let a = try await store.createSession(
+            in: project, title: "editor", prompt: "", startRun: false)
+        await waitFor { store.summaries.first { $0.id == a }?.status == .awaitingInput }
+        store.openSessionID = a
+        await waitFor { store.openSession?.id == a }
+        let worktree = try #require(store.openSession?.worktreePath)
+        func heldShared() async -> Bool {
+            await store.lockQueueSnapshot().files.contains { $0.path == "shared.txt" }
+        }
+
+        // The agent's edit gate acquires shared.txt BEFORE writing — the worktree copy still matches
+        // the parent (the edit hasn't landed in the working tree yet).
+        #expect(await store.arbitrate(sessionID: a, task: "edit", files: ["shared.txt"]).resolution == .proceed)
+        await waitForAsync { await heldShared() }
+
+        // A reconcile pass must NOT release it — the edit is in flight, not landed.
+        await store.observeGitOp(sessionID: a, argv: ["commit", "-m", "noop"], exitCode: 0)
+        #expect(await heldShared())  // still held pre-write
+
+        // The agent now writes its change; the file differs from the parent and stays held.
+        try repo.write("shared.txt", "edited by agent\n", in: worktree)
+        await store.observeGitOp(sessionID: a, argv: ["commit", "-m", "noop"], exitCode: 0)
+        #expect(await heldShared())  // held while unmerged
+
+        // The work lands in the parent (agent-style merge): the file now matches the parent again,
+        // but this time its edit *did* materialize, so the detected-landing release fires.
+        try repo.write("shared.txt", "base\n", in: worktree)  // reverts to parent content = landed
+        await store.observeGitOp(sessionID: a, argv: ["merge", "main"], exitCode: 0)
+        await waitForAsync { await !heldShared() }
+        #expect(await !heldShared())  // released once landed
+    }
+
     /// Persistence (LOCKING §6): on launch, held locks are rebuilt from git — a session that
     /// edited a file but never merged it still holds it, so a fresh session contends.
     @Test func reconstructLocksRestoresHeldFromGitOnLaunch() async throws {

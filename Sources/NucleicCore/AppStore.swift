@@ -883,6 +883,17 @@ public final class AppStore: ConflictArbiter {
     /// stored task is always the latest in the chain; awaiting it (e.g. before a promote reads the
     /// summary) awaits every fold queued so far.
     private var nvrsionSummaryFold: [ProjectID: Task<Void, Never>] = [:]
+    /// Per-session: the held paths whose edit has actually **materialized** — observed to differ
+    /// from the parent while held (LOCKING §4.4). The detected-landing poll may release a lock only
+    /// once its work has both materialized *and* since matched the parent again (an actual merge);
+    /// before the agent writes its change (the edit gate acquires the lock *before* the write,
+    /// §4.5) — or while it is re-grounding an edit it hasn't re-issued — the held file still matches
+    /// the parent though nothing landed, and releasing then would hand a sibling a file mid-edit and
+    /// cause the very divergence the lock exists to prevent (the non-nvrsion "released right after an
+    /// edit began, not after autoship" leak). Pruned to the live held set each pass; cleared when the
+    /// session releases everything or is forgotten. Turn-end still reaps never-written declarations
+    /// via `releaseCompletedSessionLocks`, which is a deliberate lifecycle sweep, not this poll.
+    private var materializedLockWork: [SessionID: Set<String>] = [:]
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -3694,6 +3705,7 @@ public final class AppStore: ConflictArbiter {
         shippedAt[id] = nil
         agentMergeShippedSessions.remove(id)
         editToolUseByPath[id] = nil
+        materializedLockWork[id] = nil
     }
 
     /// React to a merge-queue status change: mirror it for the UI, log a transcript note
@@ -3824,6 +3836,14 @@ public final class AppStore: ConflictArbiter {
     /// the contention story — waiting on a file, acquiring it, releasing it — is visible in-chat,
     /// not just in the `LOCKTRACE` os_log. Fed by the `LockManager` hook with the exact paths.
     private func recordLockEvent(_ sessionID: SessionID, _ event: LockEvent) async {
+        // A release — by ANY path (mediated merge, completion, poll, manual, lifecycle) — drops the
+        // freed paths from the materialized-work set (LOCKING §4.4), so if the session later
+        // re-acquires the same file its pre-write window re-arms from scratch and isn't misread as
+        // "already landed". Done before the controller guard so it still fires during teardown.
+        if case .released(let paths) = event, var m = materializedLockWork[sessionID] {
+            m.subtract(paths)
+            materializedLockWork[sessionID] = m.isEmpty ? nil : m
+        }
         guard let controller = controllers[sessionID] else { return }
         // Each note also carries structured `lock` detail (state + paths) so the transcript can
         // fold it onto the edit's tool card it brackets (LOCKING §4) instead of leaving it as a
@@ -4528,6 +4548,7 @@ public final class AppStore: ConflictArbiter {
             let heldPaths = await lockManager.heldPaths(sid)
             guard let controller = controllers[sid] else {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(no-controller) session=\(sid.rawValue, privacy: .public) held=\(heldPaths.joined(separator: ","), privacy: .public)")
+                materializedLockWork[sid] = nil
                 await lockManager.releaseAll(sid); continue
             }
             let session = await controller.snapshot.session
@@ -4547,6 +4568,7 @@ public final class AppStore: ConflictArbiter {
                 && (autoArchiveIdleInterval.map { session.updatedAt <= now().addingTimeInterval(-$0) } ?? false)
             if session.status.isTerminal || session.archived || staleFavorite {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived) staleFavorite=\(staleFavorite)) session=\(sid.rawValue, privacy: .public)")
+                materializedLockWork[sid] = nil
                 await lockManager.releaseAll(sid); continue
             }
             // Worktree-less sessions edit the branch directly; their commit-based release is a
@@ -4569,17 +4591,44 @@ public final class AppStore: ConflictArbiter {
                 lockLog.notice("LOCKTRACE reconcile unmerged-failed keep session=\(sid.rawValue, privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) error=\(String(describing: error), privacy: .public)")
                 continue
             }
-            let landed = held.subtracting(unmerged)
+            // Gate the detected-landing release on the edit having actually **materialized**: a held
+            // file counts as landed only if it was observed to differ from the parent while held and
+            // has *since* matched the parent again (an actual merge). A file that has never differed
+            // is either a pre-write edit-gate acquisition (the lock is taken before the CLI writes,
+            // LOCKING §4.5) or an in-flight re-ground — nothing has landed, so releasing it would let
+            // a sibling grab the file mid-edit and diverge (the non-nvrsion leak). We record what is
+            // currently unmerged, then release only the intersection of "held ∧ ever-materialized"
+            // that no longer differs. (Never-written declarations are still reaped at turn-end by
+            // `releaseCompletedSessionLocks`, a lifecycle sweep — this poll intentionally holds them.)
+            var materialized = materializedLockWork[sid] ?? []
+            materialized.formUnion(unmerged.intersection(held))
+            let landed = held.intersection(materialized).subtracting(unmerged)
+            materialized.subtract(landed)          // released → forget so a re-acquire re-arms fresh
+            materialized.formIntersection(held)    // prune to the live held set
+            materializedLockWork[sid] = materialized.isEmpty ? nil : materialized
             if !landed.isEmpty {
                 await lockManager.release(sid, paths: Array(landed))
             } else {
-                // Still held: its files still differ from the parent. This line reveals *why* a
-                // lock lingers — e.g. `unmerged` still lists them (target/parentRef mismatch, or
-                // the work didn't actually land where we look).
-                lockLog.notice("LOCKTRACE reconcile still-held session=\(sid.rawValue, privacy: .public) parentRef=\(session.parentRef ?? "nil", privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public)")
+                // Still held: either its files still differ from the parent, or their edit hasn't
+                // materialized yet (held pre-write / mid-re-ground). This line reveals *why* a lock
+                // lingers — e.g. `unmerged` still lists them (target/parentRef mismatch), or the work
+                // didn't actually land where we look, or it's a not-yet-written acquisition.
+                lockLog.notice("LOCKTRACE reconcile still-held session=\(sid.rawValue, privacy: .public) parentRef=\(session.parentRef ?? "nil", privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public) materialized=\(materialized.sorted().joined(separator: ","), privacy: .public)")
             }
         }
         let raw = await lockManager.rawState()
+        // Backstop: prune the materialized-work map to what's actually still held, so an entry for a
+        // session that released everything outside this loop (a mediated ship, completion, manual)
+        // can't linger and taint a future re-acquire. The per-release event clear is the fast path;
+        // this catches anything it missed.
+        if !materializedLockWork.isEmpty {
+            var heldBySession: [SessionID: Set<String>] = [:]
+            for h in raw.holds { heldBySession[h.session, default: []].insert(h.path) }
+            materializedLockWork = materializedLockWork.reduce(into: [:]) { acc, entry in
+                let live = entry.value.intersection(heldBySession[entry.key] ?? [])
+                if !live.isEmpty { acc[entry.key] = live }
+            }
+        }
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
         deadlockedSessions = await lockManager.deadlockedSessions()
     }
