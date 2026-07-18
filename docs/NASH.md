@@ -22,6 +22,17 @@ Related docs: [VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md) (transport this r
 [MACOS_VM.md](MACOS_VM.md), [OBSERVABILITY_AND_TESTING.md](OBSERVABILITY_AND_TESTING.md)
 (redaction posture), [LOCKING.md](LOCKING.md) (consumer of git observations).
 
+## Locked decisions
+
+| Decision | Choice |
+| --- | --- |
+| Fork base | brush (`brush_core::Shell` embedded; vendored subtree fork) |
+| Role | **Hooks now, enforce later** — the fork hook is verdict-shaped (`Gate`), but v1 always allows; enforcement is a later per-surface activation (§4.2) |
+| Data-flow retention | **Persist to transcript** — redirect/pipe events (incl. redacted previews) join the session transcript/GRDB as durable audit history, with retention caps (§9.4) |
+| Compat posture | **Auto-fallback + telemetry** — on parse failure, re-exec preserved real bash and emit a `fallback` event; agents never break (§4.1) |
+| Event delivery | **Near-live batching** — ~500 ms / 200-event / on-exit flushes over the existing POST pipeline; no persistent streaming channel in v1 (§6.1) |
+| Forced surfaces | Sandbox, runner, `linux_container`, Linux VM; macOS VM last and gated (§7.5). User's real Mac excluded |
+
 ---
 
 ## 1. Goals and non-goals
@@ -53,9 +64,11 @@ Related docs: [VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md) (transport this r
   `HostExecPolicy.swift`.
 - An interactive daily-driver shell. nash runs non-interactive agent commands; interactive
   features (highlighting, completion) are stripped from the build.
-- A security boundary. nash is an *observability* layer; enforcement stays where it is today
-  (approval server, `HostExecPolicy`, PreToolUse hooks). A determined command can still
-  `exec /usr/bin/dash.real`; we record that it did.
+- A security boundary **in v1**. nash ships as an *observability* layer; enforcement stays
+  where it is today (approval server, `HostExecPolicy`, PreToolUse hooks). A determined
+  command can still `exec /usr/bin/dash.real`; we record that it did. The hook API is
+  deliberately verdict-shaped so enforcement can be activated later without re-patching the
+  fork (§4.2), but that activation is out of scope for this plan's milestones.
 
 ---
 
@@ -148,13 +161,25 @@ docs/NASH.md                  # this doc
 
 ### 4.2 Patch surface inside brush-core (the fork proper)
 
-Kept deliberately tiny — an `Observer` trait injected into the shell, with call sites at
-the four choke points. Everything else (transport, batching, redaction) is in `nash-observe`.
+Kept deliberately tiny — a `Gate` trait injected into the shell, with call sites at the
+four choke points. Everything else (transport, batching, redaction) is in `nash-observe`.
+
+The trait is **verdict-shaped by design** (locked decision: hooks now, enforce later): every
+pre-execution hook returns a `Verdict`, so the same patch supports pure observation today
+and policy enforcement later. In v1 the `nash-observe` implementation returns
+`Verdict::Allow` unconditionally and synchronously — there is no host round-trip on the
+command path, and transport stays fire-and-forget. Activating enforcement later is a
+per-surface change in `nash-observe` (a `Hold` verdict awaiting a synchronous
+`POST /shell-gate` decision, with explicit fail-open/fail-closed timeout semantics), not a
+fork re-patch; the endpoint name is reserved but **not built** in this plan.
 
 ```rust
-// brush-core addition (new file observer.rs, ~1 trait + no-op default):
-pub trait Observer: Send + Sync {
-    fn on_exec(&self, ev: ExecStart) -> ExecToken;          // before spawn
+// brush-core addition (new file gate.rs, ~1 trait + 2 enums + allow-all default):
+pub enum Verdict { Allow(ExecToken), Deny { status: u8, message: String } }
+                                     // Hold is modeled as Allow/Deny resolved
+                                     // inside the hook; v1 never blocks.
+pub trait Gate: Send + Sync {
+    fn on_exec(&self, ev: ExecStart) -> Verdict;            // before spawn
     fn on_exit(&self, tok: ExecToken, status: ExecEnd);     // after wait
     fn on_redirect(&self, ev: RedirectEvent) -> RedirTap;   // during redir setup
     fn on_pipe(&self, ev: PipeEvent) -> Option<TeeFds>;     // pipeline wiring
@@ -170,8 +195,8 @@ Call sites (file names from brush-core `main`):
 | Pipeline wiring | `interp.rs` pipe construction | may interpose a tee pipe (§5.3) |
 | Word-level facts | `interp.rs` (`cd`, `export`, `source`, function def) | state-change events for the feed |
 
-The `Observer` default impl is a no-op, so the vendored fork remains mergeable with
-upstream and even upstreamable (a generic observer/hook API is a plausible upstream
+The `Gate` default impl is allow-all/no-op, so the vendored fork remains mergeable with
+upstream and even upstreamable (a generic hook/gate API is a plausible upstream
 contribution, which would shrink our fork to zero).
 
 ---
@@ -277,8 +302,12 @@ Extends the existing `/command-event` family with a new endpoint `POST /shell-ev
 }
 ```
 
-Batching: flush every 200 events / 500 ms / at shell exit — matching the tracer's tuning
-(`CommandInterceptor.swift:122-127`) so host-side pacing assumptions hold.
+Batching (locked decision: **near-live batching**): flush every 200 events / 500 ms / at
+shell exit — matching the tracer's tuning (`CommandInterceptor.swift:122-127`) so host-side
+pacing assumptions hold. This makes the feed feel live for typical commands without a
+persistent streaming channel; long-running pipes update once per flush. `seq` is strictly
+ordered per `shellId`, so a true streaming transport can be swapped in later without
+changing the event model.
 
 ### 6.2 Transport per surface
 
@@ -426,18 +455,22 @@ coordinator → AppStore → feed):
      coexist, dedupe on `(sessionId, argv, exitCode, ±2 s)` preferring the shim event
      (it's the proven locks/autoship trigger); flip preference once M4 exits.
    - `redirect`/`pipe` events land in a new `DataFlowEvent` value type in
-     `ControlPanel.swift` (beside `CommandInterceptorEvent:63`), capped ring like
-     `commandInterceptorEvents`.
+     `ControlPanel.swift` (beside `CommandInterceptorEvent:63`) and are **persisted**
+     (locked decision): they join the session transcript store (GRDB) as durable,
+     searchable audit history — redacted previews included — alongside an in-memory
+     capped ring for the live feed. Retention: per-session row cap + a global
+     size budget with oldest-first eviction; both configurable (§9.6).
 5. **UI**: `ControlPanelView.swift` activity feed gains expandable rows for data-flow
    events — operator glyph, target path, byte count, and preview (monospace, redacted,
    truncation badge). `fallback` events render as a warning row (these are compat bugs to
    file upstream).
 6. **Settings**: `nucleic.container.commandTracing` (`Project.swift:572-576`) is
    superseded by `nucleic.container.shellCapture` = `off | meta | tap` (default `tap`),
-   mapped to `NUCLEIC_SHELL_CAPTURE`. A separate rollback lever
-   `nucleic.container.legacyShell` (default false) injects `NUCLEIC_NASH_DISABLE=1` and
-   restores the tracer wiring — one toggle to fully revert behavior without an image
-   rollback.
+   mapped to `NUCLEIC_SHELL_CAPTURE`. `nucleic.container.shellRetention` bounds the
+   persisted data-flow history (per-session rows + global size budget, §9.4). A separate
+   rollback lever `nucleic.container.legacyShell` (default false) injects
+   `NUCLEIC_NASH_DISABLE=1` and restores the tracer wiring — one toggle to fully revert
+   behavior without an image rollback.
 
 ---
 
@@ -471,12 +504,16 @@ coordinator → AppStore → feed):
 | Phase | Deliverable | Exit criteria |
 | --- | --- | --- |
 | **M0 — spike** | Fork subtree; `nash -c` runs via embedded brush; transcript-replay corpus harness | ≥99% corpus parity vs bash; list of divergences filed |
-| **M1 — exec events** | Observer trait patch; exec/cd/fallback events; unix-socket transport; `/shell-event` route → feed; `SHELL`+`linux_container` argv switched (no divert yet); tracer retired | Feed shows nash events for a live session; tracer deleted; compat suite green |
+| **M1 — exec events** | Gate trait patch (allow-all); exec/cd/fallback events; unix-socket transport; `/shell-event` route → feed; `SHELL`+`linux_container` argv switched (no divert yet); tracer retired | Feed shows nash events for a live session; tracer deleted; compat suite green |
 | **M2 — data-flow taps** | Redirect read-back + pipe/heredoc tees; caps + redaction; UI preview rows | Tap test matrix green; overhead <3% on corpus wall-clock |
 | **M3 — force sandbox/runner** | v8 image with divert; lockstep bumps; custom-image probe/degrade; `legacyShell` rollback lever | Week of dogfood sessions, zero fallback-event regressions unresolved |
 | **M4 — Linux VM** | agent.c exec swap + provisioner install + spool drain | `linux_vm_exec` events in feed; VM compat parity |
 | **M5 — macOS VM (gated)** | universal binary, `Ops+Exec` swap with zsh escape hatch | zsh-ism fallback rate ≈0 in dogfood, else hold |
-| **M6 — converge** | git/gh shim retirement behind nash-native classification; upstream the Observer trait | locks/autoship driven by nash events for a full dogfood cycle |
+| **M6 — converge** | git/gh shim retirement behind nash-native classification; upstream the Gate trait | locks/autoship driven by nash events for a full dogfood cycle |
+
+Post-M6 (explicitly out of scope here, enabled by the locked hook design): activating
+enforcement — `Hold`/`Deny` verdicts backed by a synchronous `/shell-gate` policy
+round-trip, per surface, with its own design doc.
 
 ---
 
@@ -488,7 +525,8 @@ coordinator → AppStore → feed):
 | Tee alters semantics for seek-dependent tools | Design rule: regular files never tee'd (real fd + read-back); tees only where a pipe already exists |
 | Performance (async tees, event posting) | Static musl binary (no Node cold start — strictly faster than today's shims); fire-and-forget posts; <3% overhead gate in M2 |
 | Data volume / secrets in captured bytes | Caps at three levels; in-guest redaction before transport; previews only, never full payloads; capture level setting incl. `meta`-only |
-| Upstream drift of brush fork | Subtree + minimal hook-shaped patch; aim to upstream the Observer trait (fork → zero) |
+| Upstream drift of brush fork | Subtree + minimal hook-shaped patch; aim to upstream the Gate trait (fork → zero) |
+| Persisted previews put (redacted) command data at rest | Redaction runs in-guest before transport (§5.4); previews only, hard caps; transcript retention caps + `shellCapture` level can drop payloads entirely; transcript store already holds session data under the same protections |
 | `nash` name prior art | The acronym ("Nucleic agent shell") both describes the tool and avoids the Almquist `ash` collision; no `nash` binary ships in our images; version string + `NUCLEIC_NASH=1` disambiguate; rename stays cheap |
 | Image/tag lockstep mistakes | The four-place v8 bump listed in §7.1 is a single PR checklist; CI asserts Dockerfile tag == `Project.swift` tag |
 | Agent bypasses nash (`exec /usr/bin/bash.real`) | Accepted (non-goal §1); the exec event recording the bypass is itself the observability win; `.real` paths can be policy-flagged in feed classification |
