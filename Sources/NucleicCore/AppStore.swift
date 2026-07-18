@@ -8413,12 +8413,26 @@ public final class AppStore: ConflictArbiter {
     /// What this host asks connected devices for (`HostMsg.credentialNeeded`): the missing
     /// kinds + the sealing key. Nil when there's no vault (a Mac) or nothing is missing.
     public func credentialNeed() async -> WireCredentialNeed? {
-        guard let vault = runnerCredentialVault else { return nil }
-        let missing = vault.missingKinds()
-        guard !missing.isEmpty else { return nil }
-        let key = vault.sealingPublicKey
+        // A runner asks for what it's missing; it now pushes even with nothing missing, because
+        // the carried sealing key is ALSO how a phone learns where to seal an API key it wants
+        // to set/replace (REMOTE_AGENT_LOGIN §8). A device seals only requested kinds, so an
+        // empty `kinds` solicits nothing.
+        if let vault = runnerCredentialVault {
+            let key = vault.sealingPublicKey
+            guard !key.isEmpty else { return nil }
+            return WireCredentialNeed(kinds: vault.missingKinds(), sealingPublicKey: key)
+        }
+        // A cockpit Mac never *asks* (it's the holder — kinds stays empty so no peer answers),
+        // but it advertises its device sealing key so a phone can push an API key at it; the
+        // sealed box lands through `CredentialProvider.landUpdate` into the Keychain stores.
+        let deviceID = syncHostID ?? syncHostName
+        let key = await Task.detached(priority: .userInitiated) {
+            // Keychain read (`SecItemCopyMatching`) — off the main actor, like every other
+            // credential read (the Settings beach-ball lesson).
+            CredentialProvider(deviceID: deviceID).sealingPublicKey
+        }.value
         guard !key.isEmpty else { return nil }
-        return WireCredentialNeed(kinds: missing, sealingPublicKey: key)
+        return WireCredentialNeed(kinds: [], sealingPublicKey: key)
     }
 
     /// A connected device offered AFM execution (COVALENCE_RUNNER §5) — enroll it in the mesh
@@ -8451,16 +8465,34 @@ public final class AppStore: ConflictArbiter {
     public func receiveCredentialProvision(
         _ envelope: SealedCredentialEnvelope, from deviceID: String
     ) async {
-        guard let vault = runnerCredentialVault else { return }
-        for record in envelope.records {
-            do {
-                let path = try vault.land(record)
-                credentialMirrorDigests[record.kind] = vault.digest(for: record.kind)  // seed: don't mirror what we just got
-                print("nucleicd: credential \(record.kind.rawValue) landed at \(path) (from \(deviceID.prefix(8)))")
-            } catch {
-                print("nucleicd: credential \(record.kind.rawValue) failed to land: \(error)")
+        if let vault = runnerCredentialVault {
+            var landedAny = false
+            for record in envelope.records {
+                do {
+                    let path = try vault.land(record)
+                    credentialMirrorDigests[record.kind] = vault.digest(for: record.kind)  // seed: don't mirror what we just got
+                    landedAny = true
+                    print("nucleicd: credential \(record.kind.rawValue) landed at \(path) (from \(deviceID.prefix(8)))")
+                } catch {
+                    print("nucleicd: credential \(record.kind.rawValue) failed to land: \(error)")
+                }
             }
+            // The implicit ack for a phone-set key (REMOTE_AGENT_LOGIN §8): the sender (and
+            // everyone else) sees the provider row flip via the refreshed status push.
+            if landedAny { await rebroadcastAgentAuthStatus() }
+            return
         }
+        // Cockpit Mac: a phone set an API key (REMOTE_AGENT_LOGIN §8). Boxes are sealed to this
+        // device's own sealing key; `landUpdate` opens them and lands into the Keychain stores
+        // the Settings UI reads (plus the newest-wins OAuth landings the mirror-back shares).
+        // Keychain writes hop off the main actor, like every other credential touch.
+        let hostDeviceID = syncHostID ?? syncHostName
+        let landed = await Task.detached(priority: .userInitiated) {
+            CredentialProvider(deviceID: hostDeviceID).landUpdate(envelope)
+        }.value
+        guard !landed.isEmpty else { return }
+        print("nucleic: credential \(landed.map(\.rawValue).joined(separator: ", ")) set by device \(deviceID.prefix(8))")
+        await rebroadcastAgentAuthStatus()
     }
 
     /// Devices that shared a `CredentialManifest` (COVALENCE_RUNNER §6): their sealing key (so
@@ -9280,14 +9312,17 @@ extension AppStore: SyncHostBridge {
             canPushToStartLiveActivity: true,
             canMintPairingCode: true,
             canReceiveForegroundState: true,
-            // Sealed-credential ingestion (COVALENCE_RUNNER §6): only a host with a runner
-            // vault (nucleicd sets one at boot) — a cockpit Mac neither asks for nor lands
-            // mesh credentials today.
+            // Sealed-credential ingestion (COVALENCE_RUNNER §6 + REMOTE_AGENT_LOGIN §8):
+            // every AppStore host lands sealed credentials now — a runner through its vault,
+            // a cockpit Mac through `CredentialProvider.landUpdate` into the Keychain stores
+            // (the phone's "use an API key" path). The cockpit still never *asks* for kinds
+            // (its `credentialNeed` carries an empty list — the push exists to advertise the
+            // sealing key).
             // Intelligence delegation (COVALENCE_RUNNER §5): a runner in mesh mode solicits
             // `intelligenceResult`s; a client never sends one at a host that didn't advertise
             // this (an older host throws on the unknown tag).
             canDelegateIntelligence: delegatesIntelligence,
-            canReceiveSealedCredentials: runnerCredentialVault != nil,
+            canReceiveSealedCredentials: true,
             // Clone-and-register (CLOUD_RUNTIME §4.3): the same `addClonedProject` the Mac's
             // own "clone" sheet uses, so any AppStore-backed host — cockpit or runner — can be
             // seeded with a project from a device.
@@ -9363,7 +9398,31 @@ extension AppStore: SyncHostBridge {
     /// Agents, projected onto the wire. Claude/Codex additionally advertise whether THIS host
     /// can broker their remote sign-in (the device's "Sign in" button gates on it).
     public func providerAuthStatuses() async -> [WireProviderAuthStatus] {
-        await ProviderAvailability.probeAll().map { status in
+        let probed = await ProviderAvailability.probeAll()
+        // Which auth source backs Claude/Codex ("oauth" | "apiKey") — the row's chip, and the
+        // implicit ack when a phone-set key lands (REMOTE_AGENT_LOGIN §8). Keychain/file reads
+        // hop off the main actor, like every other credential touch.
+        let methods = await Task.detached(priority: .userInitiated) { () -> [BackendID: String] in
+            func present(_ value: String?) -> Bool {
+                value.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+            }
+            let env = ProcessInfo.processInfo.environment
+            var methods: [BackendID: String] = [:]
+            if let raw = ClaudeLoginKeychain.read(), ClaudeLoginKeychain.isValidLogin(raw) {
+                methods[.claudeCode] = "oauth"
+            } else if present(env["ANTHROPIC_API_KEY"]) || present(ControlAPIKeyStore.load()) {
+                methods[.claudeCode] = "apiKey"
+            }
+            let codexAuth = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".codex/auth.json").path
+            if FileManager.default.fileExists(atPath: codexAuth) {
+                methods[.codex] = "oauth"
+            } else if present(env["OPENAI_API_KEY"]) || present(CodexControlAPIKeyStore.load()) {
+                methods[.codex] = "apiKey"
+            }
+            return methods
+        }.value
+        return probed.map { status in
             let provider: AgentLoginProvider
             let canBroker: Bool
             switch status.backend {
@@ -9380,6 +9439,7 @@ extension AppStore: SyncHostBridge {
             return WireProviderAuthStatus(
                 provider: provider, name: status.name,
                 installed: status.installed, authenticated: status.authenticated,
+                method: status.authenticated ? methods[status.backend] : nil,
                 canBrokerLogin: canBroker)
         }
     }

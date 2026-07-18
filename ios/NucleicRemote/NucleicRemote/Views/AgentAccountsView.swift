@@ -11,6 +11,16 @@ import NucleicProtocol
 /// (from its `agentAuthStatus` push) with a Sign in button where that host can broker the flow.
 struct AgentAccountsSection: View {
     @EnvironmentObject var store: RemoteStore
+    /// The row whose "Use API key…" sheet is open — (host, provider, display name).
+    @State private var apiKeyTarget: APIKeyTarget?
+
+    struct APIKeyTarget: Identifiable {
+        let hostID: String
+        let hostName: String
+        let provider: AgentLoginProvider
+        let providerName: String
+        var id: String { hostID + "·" + provider.rawValue }
+    }
 
     var body: some View {
         let hosts = store.agentAccountHosts
@@ -24,7 +34,7 @@ struct AgentAccountsSection: View {
                             .textCase(.uppercase)
                     }
                     ForEach(host.statuses, id: \.provider.rawValue) { status in
-                        providerRow(status, hostID: host.hostID)
+                        providerRow(status, hostID: host.hostID, hostName: host.name)
                     }
                 }
             } header: {
@@ -34,16 +44,22 @@ struct AgentAccountsSection: View {
                      + "device in your mesh. This phone only shows the consent page and relays "
                      + "the sign-in code over the encrypted channel.")
             }
+            .sheet(item: $apiKeyTarget) { target in
+                APIKeyEntrySheet(target: target)
+            }
         }
     }
 
     @ViewBuilder
-    private func providerRow(_ status: WireProviderAuthStatus, hostID: String) -> some View {
+    private func providerRow(
+        _ status: WireProviderAuthStatus, hostID: String, hostName: String
+    ) -> some View {
+        let name = status.name.isEmpty ? status.provider.rawValue.capitalized : status.name
         HStack(spacing: 10) {
             Image(systemName: status.authenticated ? "checkmark.seal.fill" : "person.crop.circle.badge.questionmark")
                 .foregroundStyle(status.authenticated ? Color.green : Color.secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(status.name.isEmpty ? status.provider.rawValue.capitalized : status.name)
+                Text(name)
                 Text(detail(for: status))
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -56,17 +72,98 @@ struct AgentAccountsSection: View {
                 .buttonStyle(.borderless)
                 .font(.callout)
             }
+            // The ToS-defensive fallback (REMOTE_AGENT_LOGIN §8): set a Console/API key
+            // instead of a subscription login. Only for the two key-backed providers, and only
+            // when the host can take a sealed key from this phone.
+            if apiKeyProviders.contains(status.provider), store.canSubmitAPIKey(toHost: hostID) {
+                Button {
+                    apiKeyTarget = APIKeyTarget(
+                        hostID: hostID, hostName: hostName,
+                        provider: status.provider, providerName: name)
+                } label: {
+                    Image(systemName: "key")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Use an API key for \(name)")
+            }
         }
     }
+
+    private var apiKeyProviders: [AgentLoginProvider] { [.claude, .codex] }
 
     private func detail(for status: WireProviderAuthStatus) -> String {
         switch (status.installed, status.authenticated) {
         case (true, true):
             if let label = status.accountLabel, !label.isEmpty { return "Signed in · \(label)" }
+            if status.method == "apiKey" { return "Signed in · API key" }
             return "Signed in"
         case (true, false): return "Installed, not signed in"
         case (false, _): return "Not installed on this host"
         }
+    }
+}
+
+/// SecureField entry for a provider API key, sealed straight to the chosen host
+/// (REMOTE_AGENT_LOGIN §8). The phone never stores the key; confirmation is implicit — the
+/// provider row flips to "Signed in · API key" when the host's refreshed status push lands.
+private struct APIKeyEntrySheet: View {
+    @EnvironmentObject var store: RemoteStore
+    @Environment(\.dismiss) private var dismiss
+    let target: AgentAccountsSection.APIKeyTarget
+
+    @State private var key = ""
+    @State private var sent = false
+    @State private var failed = false
+
+    private var keyName: String {
+        target.provider == .claude ? "Anthropic API key" : "OpenAI API key"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if sent {
+                    Section {
+                        Label("Key sent to \(target.hostName)", systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                        Text("The \(target.providerName) row will show “API key” once it lands.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Section {
+                        SecureField(keyName, text: $key)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        if failed {
+                            Text("Couldn't send the key — the host may have disconnected. Try again.")
+                                .font(.footnote).foregroundStyle(.red)
+                        }
+                    } footer: {
+                        Text("Sealed to \(target.hostName) over the encrypted channel and stored "
+                             + "there — never on this phone. Replaces any key already set.")
+                    }
+                }
+            }
+            .navigationTitle("\(target.providerName) API key")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(sent ? "Done" : "Cancel") { dismiss() }
+                }
+                if !sent {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save") {
+                            let ok = store.submitAPIKey(
+                                key, provider: target.provider, toHost: target.hostID)
+                            sent = ok
+                            failed = !ok
+                        }
+                        .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }
 

@@ -100,13 +100,32 @@ public struct CredentialProvider: Sendable {
                         landed.append(.codexAuth)
                     }
                 }
+            case .anthropicAPIKey:
+                // An API key sealed to this device (REMOTE_AGENT_LOGIN §8 — a phone setting the
+                // Console-key fallback on a Mac). Static keys have no lineage, so an explicit
+                // set overwrites — exactly like typing it into Settings ▸ Agents.
+                if let key = nonBlankString(plaintext), ControlAPIKeyStore.save(key) {
+                    landed.append(.anthropicAPIKey)
+                }
+            case .openAIAPIKey:
+                if let key = nonBlankString(plaintext), CodexControlAPIKeyStore.save(key) {
+                    landed.append(.openAIAPIKey)
+                }
             default:
-                // Static keys / configs (github-token, API keys, grok) don't rotate on the
-                // runner, so nothing flows back for them — the device is their source of truth.
+                // Everything else (github-token, xai key — env-only on a Mac, grok config)
+                // doesn't land here: rotating runner credentials mirror back through the two
+                // OAuth cases above, and the device is the source of truth for the rest.
                 break
             }
         }
         return landed
+    }
+
+    /// A non-blank UTF-8 string from sealed plaintext (a key is a single trimmed line), or nil.
+    private func nonBlankString(_ plaintext: Data) -> String? {
+        guard let s = String(data: plaintext, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        return s
     }
 
     /// Seal every kind in `need` this device holds to the runner's sealing key. The kind string

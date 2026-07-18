@@ -1,7 +1,6 @@
 # Nucleic — Remote Agent Sign-In (iOS → Mac / Cloud Runner)
 
-> **Status (2026-07-18): M1–M4 + M6 built; M5 (API keys from the phone) not started; live
-> vendor E2E pending.** Design for signing in to agent CLIs (Claude, Codex) **from the iPhone
+> **Status (2026-07-18): M1–M6 built; live vendor E2E pending.** Design for signing in to agent CLIs (Claude, Codex) **from the iPhone
 > app**, with the OAuth flow *brokered by* a mesh host — either a connected Mac or a Covalence
 > Cloud Runner — and the resulting credential propagated to every other mesh member by the
 > existing credential mesh. Closes the gap called out in [CLOUD_RUNTIME.md](CLOUD_RUNTIME.md)
@@ -31,10 +30,25 @@
 >   (SFSafariViewController + loopback auto-capture / paste bar), and the in-chat auth-failure
 >   banner (`AgentAuthErrorBanner`).
 >
-> **Still open:** M5 (API-key entry from the phone, §8 — needs the phone-side seal + Mac
-> vault-lite); a live E2E against real vendor OAuth (phone→Mac and phone→runner over the
-> production relay, per §10 M3/M4 proof columns); Mac-side Settings surface showing "signed in
-> via iPhone" provenance is nice-to-have.
+> - **M5 — API keys from the phone (§8), built** with two deviations from the sketch: no Mac
+>   "vault-lite" type was needed — the Mac's existing device sealing keypair
+>   (`CredentialProvider`/`DeviceSealingKeyStore`) is the recipient, with API-key landings
+>   added to `landUpdate` (Anthropic → `ControlAPIKeyStore`, OpenAI →
+>   `CodexControlAPIKeyStore`; xAI stays runner-only — the Mac has no store for it). And the
+>   phone learns a host's sealing key from the existing `credentialNeeded` push, now sent
+>   whenever the host can ingest (a cockpit Mac pushes `kinds: []` so no peer answers; a
+>   runner still lists what it's missing). Every AppStore host now advertises
+>   `canReceiveSealedCredentials`; a landed provision triggers the `agentAuthStatus`
+>   rebroadcast — the sender's implicit ack (`method` now populated: "oauth" | "apiKey").
+>   iOS: per-row "Use API key…" (key icon) in Agent Accounts → SecureField sheet → sealed
+>   `credentialProvision`; the phone never stores the key.
+>
+> **Still open:** a live E2E against real vendor OAuth (phone→Mac and phone→runner over the
+> production relay, per §10 M3/M4 proof columns) plus a manual pass of the phone-set API key
+> landing in the Mac Keychain stores (not automatable hermetically — the stores have no
+> injectable seam, deliberately); phone as full credential *holder* (vault + manifest +
+> refresh-lease participation) and key deletion/tombstones are spun out to a separate effort;
+> Mac-side "signed in via iPhone" provenance in Settings is nice-to-have.
 
 ## 0. Goal and user stories
 

@@ -33,6 +33,9 @@ final class HostConnection {
     /// This host's per-provider install/auth state (remote agent sign-in) — pushed post-hello
     /// and on every change; feeds Settings ▸ Agent Accounts.
     private(set) var agentAuthStatuses: [WireProviderAuthStatus] = []
+    /// This host's credential-sealing X25519 public key, from its post-hello `credentialNeeded`
+    /// push — what the phone seals an API key to (REMOTE_AGENT_LOGIN §8). Nil until pushed.
+    private(set) var credentialSealingKey: Data?
     /// The live transport, for the "Connected · …" chip.
     private(set) var activeTransport: SyncTransportHint = .lan
 
@@ -837,14 +840,19 @@ final class HostConnection {
             directBox?.deliver(.go)
         case .directDecline(let reason):
             directBox?.deliver(.decline(reason))
-        case .credentialNeeded, .credentialUpdate,
+        case .credentialNeeded(let need):
+            // The host's sealing key rides this push (kinds may be empty — a cockpit Mac never
+            // asks, a runner lists what it's missing). The phone is still not a credential
+            // *provider* — it holds no vault to answer `kinds` from — but the key is what the
+            // "use an API key" flow seals to (REMOTE_AGENT_LOGIN §8).
+            credentialSealingKey = need.sealingPublicKey.isEmpty ? nil : need.sealingPublicKey
+            callbacks.didUpdate()
+        case .credentialUpdate,
              // The owner's runner-pool credential (item 4) — inert until the phone grows a
              // pool-management surface; Macs are the managers today.
              .runnerPoolCredential:
-            // Covalence runner credential verbs (docs/COVALENCE_RUNNER.md §6): a runner host
-            // asking for / mirroring sealed credentials. Inert here until the phone-side vault
-            // lands — and a host only sends these to clients that advertised the matching
-            // `WireClientCapabilities`, which this app doesn't yet.
+            // Remaining Covalence runner credential verbs (docs/COVALENCE_RUNNER.md §6): inert
+            // here until the phone-side vault lands.
             break
         case .wireError(let error):
             if error.code == .channelMismatch {

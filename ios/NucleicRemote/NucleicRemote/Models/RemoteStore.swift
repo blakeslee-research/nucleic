@@ -2116,6 +2116,47 @@ final class RemoteStore: ObservableObject {
         agentLogin = .done(success: result.succeeded, message: result.error)
     }
 
+    /// Whether `hostID` can take an API key from this phone right now (REMOTE_AGENT_LOGIN §8):
+    /// it advertises sealed-credential ingestion AND we hold its sealing key from the
+    /// post-hello `credentialNeeded` push.
+    func canSubmitAPIKey(toHost hostID: String) -> Bool {
+        guard let conn = connections[hostID] else { return false }
+        return conn.connectivity.isLive && conn.capabilities.canReceiveSealedCredentials
+            && conn.credentialSealingKey != nil
+    }
+
+    /// Seal an API key directly to `hostID` and send it (REMOTE_AGENT_LOGIN §8 — the
+    /// ToS-defensive Console-key fallback). The key transits only as a sealed box inside the
+    /// E2EE channel and is NOT kept on the phone; the host lands it (Keychain stores on a Mac,
+    /// 0600 file + env on a runner) and the confirmation is implicit — the provider row flips
+    /// via the host's refreshed `agentAuthStatus` push. Returns false when the host can't take
+    /// it (caller shows the failure inline).
+    @discardableResult
+    func submitAPIKey(_ key: String, provider: AgentLoginProvider, toHost hostID: String) -> Bool {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind: CredentialKind
+        switch provider {
+        case .claude: kind = .anthropicAPIKey
+        case .codex: kind = .openAIAPIKey
+        default: return false
+        }
+        guard !trimmed.isEmpty,
+              let conn = connections[hostID], conn.connectivity.isLive,
+              conn.capabilities.canReceiveSealedCredentials,
+              let sealingKey = conn.credentialSealingKey
+        else { return false }
+        let record = SealedCredentialRecord(
+            kind: kind, updatedAt: Date(),
+            box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+        guard let box = try? SealedCredentialBox.seal(
+            Data(trimmed.utf8), to: sealingKey, additionalData: record.additionalData)
+        else { return false }
+        conn.send(.credentialProvision(SealedCredentialEnvelope(records: [
+            SealedCredentialRecord(kind: kind, updatedAt: Date(), box: box)
+        ])))
+        return true
+    }
+
     /// Record that the user looked at this session now (clears its unseen-completion wash).
     func markOpened(_ sessionID: SessionID) {
         lastOpenedAt[sessionID] = Date()
