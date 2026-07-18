@@ -161,12 +161,17 @@ struct TranscriptRow: View, Equatable {
     /// compare that plus the item's content. Environment-driven updates (palette, the
     /// store's summary lines and lock lines) still invalidate a row independently.
     nonisolated static func == (lhs: TranscriptRow, rhs: TranscriptRow) -> Bool {
-        lhs.item == rhs.item
-            && (lhs.onRevert == nil) == (rhs.onRevert == nil)
-            && (lhs.onLogin == nil) == (rhs.onLogin == nil)
-            && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
-            && (lhs.onSkip == nil) == (rhs.onSkip == nil)
-            && (lhs.onResolveStall == nil) == (rhs.onResolveStall == nil)
+        // Equatable's `==` is nonisolated, but the compared properties are main-actor
+        // isolated (the View is), so reading them here needs the isolation asserted.
+        // SwiftUI runs `.equatable()` view diffing on the main actor, so this holds.
+        MainActor.assumeIsolated {
+            lhs.item == rhs.item
+                && (lhs.onRevert == nil) == (rhs.onRevert == nil)
+                && (lhs.onLogin == nil) == (rhs.onLogin == nil)
+                && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
+                && (lhs.onSkip == nil) == (rhs.onSkip == nil)
+                && (lhs.onResolveStall == nil) == (rhs.onResolveStall == nil)
+        }
     }
 
     var body: some View {
