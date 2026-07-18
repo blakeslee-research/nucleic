@@ -431,6 +431,59 @@ import Testing
         #expect(text == #"{"exit_code":0,"stderr":"","stdout":"built\n"}"#)
     }
 
+    @Test func advertisesAndServesMonitorOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // Token without a monitor handler: tool is hidden, and a direct call is refused.
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+        let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("nucleic_monitor"))
+
+        let refused = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": ["name": "nucleic_monitor", "arguments": ["command": "tail -f log"]],
+            ], port: port, token: "plain")
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == "Monitoring is not available in this session.")
+
+        // Token with a monitor handler: tool is advertised and the args thread through untouched.
+        await server.register(token: "mon") { _ in .deny(message: "n/a") }
+        await server.registerMonitor(token: "mon") { call in
+            #expect(call.command == "tail -f build.log")
+            #expect(call.description == "build log")
+            #expect(call.timeoutMs == 60000)
+            #expect(call.persistent == true)
+            return "Monitor armed (mon-1)."
+        }
+        let monList = try await post(
+            ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "mon")
+        let monNames = (monList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(monNames.contains("nucleic_monitor"))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_monitor",
+                    "arguments": [
+                        "command": "tail -f build.log",
+                        "description": "build log",
+                        "timeout_ms": 60000,
+                        "persistent": true,
+                    ],
+                ],
+            ], port: port, token: "mon")
+        #expect(call.status == 200)
+        #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue == "Monitor armed (mon-1).")
+    }
+
     @Test func advertisesAndServesMacVMOperatorOnlyWhenRegistered() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()

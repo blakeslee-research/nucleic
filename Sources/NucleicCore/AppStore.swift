@@ -1719,6 +1719,7 @@ public final class AppStore: ConflictArbiter {
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
+            monitorEventSink: monitorEventSink(for: session.id),
             claudeCredentialBroker: claudeCredentialBroker,
             initialHistory: events, now: now)
     }
@@ -5612,6 +5613,7 @@ public final class AppStore: ConflictArbiter {
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
             orchestraAskSupervisorHandler: askSupervisorHandler,
             meshMessagingHandlers: meshMessagingHandlers(for: sessionID),
+            monitorEventSink: monitorEventSink(for: sessionID),
             claudeCredentialBroker: claudeCredentialBroker, now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
@@ -7612,15 +7614,18 @@ public final class AppStore: ConflictArbiter {
     /// the agent reads it as a system injection.
     static let deadWaitContinuationPrompt = """
         [Nucleic] Your turn ended while waiting for something to happen on its own, but this \
-        environment runs each turn as a single foreground turn — there is no background loop that \
-        will wake you later, so a deferred or scheduled wait (a ScheduleWakeup, a background-task \
-        notification, or just "I'll check back once it's done") never resumes. If you still need to \
-        wait for an external event, wait for it *within this turn*: block in the foreground — e.g. a \
-        shell loop that sleeps and re-checks the condition, or a command that only returns once it's \
-        ready — or, if you're waiting for a signal from another Nucleic session, call \
-        `nucleic_wait_for_message`, which parks this turn until the message arrives. If waiting \
-        isn't actually necessary, finish the remaining work now and give your final result. Do not \
-        end your turn expecting to be resumed automatically.
+        environment runs each turn as a single foreground turn — there is no built-in harness loop \
+        that will wake you later, so a deferred or scheduled wait (a ScheduleWakeup, the native \
+        Monitor tool, or just "I'll check back once it's done") never resumes on its own. You have \
+        three real options. (1) If you want to keep being woken as an external event fires, arm \
+        `nucleic_monitor` with a shell `command` that emits a line per event — it runs the watch \
+        outside your turn and re-invokes you with each batch of output, so you can end your turn \
+        now. (2) Otherwise wait *within this turn*: block in the foreground — a shell loop that \
+        sleeps and re-checks the condition, or a command that only returns once it's ready — or, if \
+        you're waiting for a signal from another Nucleic session, call `nucleic_wait_for_message`, \
+        which parks this turn until the message arrives. (3) If waiting isn't actually necessary, \
+        finish the remaining work now and give your final result. Do not end your turn expecting to \
+        be resumed automatically.
         """
 
     private func classifyDisposition(
@@ -11562,6 +11567,20 @@ extension AppStore: SyncHostBridge {
                     session: sessionID, topic: topic, timeoutSeconds: timeoutSeconds)
                     ?? "{\"error\": \"Nucleic is no longer available.\"}"
             })
+    }
+
+    /// The `nucleic_monitor` event sink for a session: deliver a fired monitor's output back into
+    /// the session as a fresh user turn (the cross-turn re-invocation the native `Monitor` can't do
+    /// under Nucleic's single-shot turn model). Injection is an ordinary `sendInput` — it starts a
+    /// turn when the session is idle, queues (and coalesces) when one is in flight — and is
+    /// transcript-visible, so every wake-up is auditable. Supplied unconditionally; the backend only
+    /// calls it for a monitor the agent itself armed.
+    func monitorEventSink(for sessionID: SessionID) -> MonitorEventSink {
+        { [weak self] description, event in
+            guard let self, let controller = self.controllers[sessionID] else { return }
+            let header = "[Monitor: \(description)]"
+            try? await controller.sendInput(AgentInput(text: "\(header)\n\(event)"))
+        }
     }
 
     /// Block until a mesh message arrives for `sessionID` (optionally on `topic`) or the timeout

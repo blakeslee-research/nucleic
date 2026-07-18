@@ -47,6 +47,10 @@ public actor SessionController {
     /// `nucleic_subscribe_topic` on every run when supplied (the app supplies it only while the
     /// Settings toggle is on).
     private let meshMessagingHandlers: MeshMessagingHandlers?
+    /// Monitor event delivery sink (mesh-independent) — exposed as `nucleic_monitor` on every run
+    /// when supplied. The app supplies it unconditionally; the backend uses it to re-invoke this
+    /// session as a fresh turn when an armed monitor fires. See `MonitorEventSink`.
+    private let monitorEventSink: MonitorEventSink?
     /// App-wide serialized Claude OAuth broker. Nil in tests and host-only configurations.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
 
@@ -84,6 +88,7 @@ public actor SessionController {
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessagingHandlers: MeshMessagingHandlers? = nil,
+        monitorEventSink: MonitorEventSink? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         initialHistory: [AgentEvent] = [],
         now: @escaping @Sendable () -> Date = { Date() }
@@ -102,6 +107,7 @@ public actor SessionController {
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessagingHandlers = meshMessagingHandlers
+        self.monitorEventSink = monitorEventSink
         self.claudeCredentialBroker = claudeCredentialBroker
         self.history = initialHistory  // replayed transcript for a resumed session
         self.now = now
@@ -1028,6 +1034,7 @@ public actor SessionController {
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
+            monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
@@ -1061,6 +1068,7 @@ public actor SessionController {
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
+            monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
@@ -1226,6 +1234,7 @@ public actor SessionController {
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
+                monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
         } else {
@@ -1247,6 +1256,7 @@ public actor SessionController {
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
+                monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }

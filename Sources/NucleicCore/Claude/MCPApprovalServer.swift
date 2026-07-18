@@ -635,6 +635,27 @@ public actor MCPApprovalServer {
     /// Mesh messaging: `nucleic_wait_for_message` — block until a message arrives for this
     /// session (optionally on a topic) or the timeout lapses. `(topic, timeoutSeconds)`.
     public typealias MeshWaitForMessageHandler = @Sendable (String?, Int?) async -> String
+    /// Parsed `nucleic_monitor` arguments — arm a long-lived watch whose output re-invokes the
+    /// session as fresh turns (the working replacement for the blocked provider-native `Monitor`).
+    public struct MonitorCall: Sendable {
+        /// Shell command/script; each stdout line is an event. Exit ends the watch.
+        public let command: String
+        /// Short human label shown in each delivered event and the transcript note.
+        public let description: String
+        /// Kill the watch after this deadline (ignored when `persistent`). Clamped host-side.
+        public let timeoutMs: Int?
+        /// Run for the session's lifetime (no timeout).
+        public let persistent: Bool
+        public init(command: String, description: String, timeoutMs: Int?, persistent: Bool) {
+            self.command = command
+            self.description = description
+            self.timeoutMs = timeoutMs
+            self.persistent = persistent
+        }
+    }
+    /// `nucleic_monitor` — arm a background watch. Returns the agent-facing result text
+    /// (armed confirmation, or a refusal). Events are delivered out-of-band via the host sink.
+    public typealias MonitorHandler = @Sendable (MonitorCall) async -> String
     public typealias VMControlHandler = @Sendable (VMControlCall) async -> VMControlReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
@@ -728,6 +749,10 @@ public actor MCPApprovalServer {
     /// Mesh messaging: block for the next inbound message.
     public static let meshWaitForMessageToolName = "nucleic_wait_for_message"
     public static let qualifiedMeshWaitForMessageToolName = "mcp__nucleic__nucleic_wait_for_message"
+    /// Monitor: arm a background watch whose output re-invokes the session as new turns (the
+    /// working replacement for the provider-native `Monitor`, which Nucleic blocks).
+    public static let monitorToolName = "nucleic_monitor"
+    public static let qualifiedMonitorToolName = "mcp__nucleic__nucleic_monitor"
 
     #if canImport(Network)
     private var listener: NWListener?
@@ -768,6 +793,7 @@ public actor MCPApprovalServer {
     private var meshSendMessageHandlers: [String: MeshSendMessageHandler] = [:]
     private var meshSubscribeTopicHandlers: [String: MeshSubscribeTopicHandler] = [:]
     private var meshWaitForMessageHandlers: [String: MeshWaitForMessageHandler] = [:]
+    private var monitorHandlers: [String: MonitorHandler] = [:]
     private var macVMControlHandlers: [String: VMControlHandler] = [:]
     private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
@@ -1356,6 +1382,13 @@ public actor MCPApprovalServer {
         meshWaitForMessageHandlers[token] = waitForMessage
     }
 
+    /// Register the per-session `nucleic_monitor` handler — advertises the tool and routes an
+    /// arm request to the backend, which owns the watch across turns and delivers its events
+    /// out-of-band by re-invoking the session (see `MonitorEventSink`).
+    public func registerMonitor(token: String, handler: @escaping MonitorHandler) {
+        monitorHandlers[token] = handler
+    }
+
     /// Register the per-session `mac_vm_control` handler — advertises the tool and routes the agent's
     /// macOS-VM lifecycle ops (status/stop/suspend/resume/restart/kill) to the VM manager.
     public func registerMacVMControl(token: String, handler: @escaping VMControlHandler) {
@@ -1447,6 +1480,7 @@ public actor MCPApprovalServer {
         meshSendMessageHandlers.removeValue(forKey: token)
         meshSubscribeTopicHandlers.removeValue(forKey: token)
         meshWaitForMessageHandlers.removeValue(forKey: token)
+        monitorHandlers.removeValue(forKey: token)
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
@@ -2525,6 +2559,65 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Monitor — the working replacement for the provider-native `Monitor` tool, which
+            // Nucleic blocks (its single-shot turn model has no loop to re-invoke the agent when a
+            // monitor fires). Advertised whenever the host wired an event sink for this session.
+            if monitorHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.monitorToolName),
+                        "description": .string(
+                            "Start a background monitor that watches a long-running command and "
+                                + "re-invokes YOU whenever it produces output — use this instead of "
+                                + "the native `Monitor` tool (which does not work here). Arm it and "
+                                + "end your turn: you do NOT block and you do NOT need to wait. Each "
+                                + "batch of stdout lines from `command` is delivered to you as a new "
+                                + "turn in this chat (labelled with `description`), so you are woken "
+                                + "up exactly when the event fires. `command` is a shell "
+                                + "command/script run in the SAME environment as your Bash tool; "
+                                + "each stdout line is one event and the watch ends when the command "
+                                + "exits. Use an unbounded command (`tail -f`, a poll loop) to get "
+                                + "an event per occurrence; a command that exits ends the watch. "
+                                + "Make the filter selective — emit only the success AND failure "
+                                + "lines you'd act on (e.g. `grep -E --line-buffered "
+                                + "'PASSED|FAILED|Error'`), and every pipe stage must flush per line "
+                                + "(`grep --line-buffered`, `awk` `fflush()`; never `| head`). Pass "
+                                + "`persistent: true` for a session-length watch, or `timeout_ms` to "
+                                + "auto-stop a bounded one (default 300000, max 3600000). The watch "
+                                + "runs outside your turn and survives until the command exits, the "
+                                + "timeout lapses, or the session ends. Returns an armed "
+                                + "confirmation with a monitor id."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "command": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Shell command/script. Each stdout line is an event; exit "
+                                            + "ends the watch."),
+                                ]),
+                                "description": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Short label for what you're watching (shown on every "
+                                            + "delivered event)."),
+                                ]),
+                                "timeout_ms": .object([
+                                    "type": .string("integer"),
+                                    "description": .string(
+                                        "Auto-stop after this many ms (default 300000, max "
+                                            + "3600000). Ignored when persistent."),
+                                ]),
+                                "persistent": .object([
+                                    "type": .string("boolean"),
+                                    "description": .string(
+                                        "Run for the whole session (no timeout)."),
+                                ]),
+                            ]),
+                            "required": .array([.string("command"), .string("description")]),
+                        ]),
+                    ]))
+            }
             // Only advertise mac_vm_control when this session can use the macOS VM (exec or computer).
             if macVMControlHandlers[token] != nil {
                 tools.append(Self.vmControlToolSchema(
@@ -2828,6 +2921,17 @@ public actor MCPApprovalServer {
                 let topic = arguments?["topic"]?.stringValue
                 let timeout = arguments?["timeout_seconds"]?.intValue
                 return toolResult(id: id, text: await waitHandler(topic, timeout))
+
+            case Self.monitorToolName:
+                guard let monitorHandler = monitorHandlers[token] else {
+                    return toolResult(id: id, text: "Monitoring is not available in this session.")
+                }
+                let call = MonitorCall(
+                    command: arguments?["command"]?.stringValue ?? "",
+                    description: arguments?["description"]?.stringValue ?? "",
+                    timeoutMs: arguments?["timeout_ms"]?.intValue,
+                    persistent: arguments?["persistent"]?.boolValue ?? false)
+                return toolResult(id: id, text: await monitorHandler(call))
 
             case Self.macVMControlToolName:
                 let call = VMControlCall(op: arguments?["op"]?.stringValue ?? "")

@@ -374,6 +374,16 @@ public typealias OrchestraReplyToWorkerHandler =
 public typealias OrchestraAskSupervisorHandler =
     @MainActor @Sendable (String) async -> OrchestraAskSupervisorResult
 
+/// Delivers a fired `nucleic_monitor` event back into the session as a fresh user turn — the
+/// cross-turn re-invocation the provider-native `Monitor` tool cannot do under Nucleic's
+/// single-shot turn model (each turn is one foreground `claude -p` process that exits at end of
+/// turn, with no harness loop to wake the agent later). The monitor's watch is owned by the
+/// backend across turns; when its command emits output, the backend calls this sink and the host
+/// injects the event via `SessionController.sendInput`, starting (or queuing) a new turn.
+/// `(description, event)` — `description` labels the watch; `event` is the coalesced output lines.
+public typealias MonitorEventSink =
+    @MainActor @Sendable (_ description: String, _ event: String) async -> Void
+
 // MARK: - Run / resume / input specs (BACKEND_PROTOCOL §2.2)
 
 public enum ApprovalPolicy: Sendable {
@@ -470,6 +480,10 @@ public struct RunSpec: Sendable {
     /// app-level messages with sessions/devices across the mesh, host-mediated (provenance is
     /// stamped host-side). Present only when the user enabled agent messaging in Settings.
     public let meshMessaging: MeshMessagingHandlers?
+    /// Monitor event delivery bridge. When present, the backend exposes the `nucleic_monitor` tool
+    /// (a working replacement for the provider-native `Monitor`, which is blocked) and calls this
+    /// sink to re-invoke the session whenever an armed monitor fires. See `MonitorEventSink`.
+    public let monitorEventSink: MonitorEventSink?
     public let mcpConfigPath: URL?
     public let appendSystemPrompt: String?
     public let extraEnv: [String: String]
@@ -498,6 +512,7 @@ public struct RunSpec: Sendable {
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
+        monitorEventSink: MonitorEventSink? = nil,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
         extraEnv: [String: String] = [:],
@@ -525,6 +540,7 @@ public struct RunSpec: Sendable {
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
+        self.monitorEventSink = monitorEventSink
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
         self.extraEnv = extraEnv
@@ -575,6 +591,9 @@ public struct ResumeSpec: Sendable {
     /// Mesh messaging tool bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.meshMessaging`.
     public let meshMessaging: MeshMessagingHandlers?
+    /// Monitor event delivery bridge for this resumed turn, re-applied each turn (the CLI doesn't
+    /// persist `--allowedTools` across `--resume`). See `RunSpec.monitorEventSink`.
+    public let monitorEventSink: MonitorEventSink?
     /// Re-applied every resumed turn (the CLI doesn't persist it across `--resume`), so
     /// environment guidance like the sandbox build instructions stays in effect. See `RunSpec`.
     public let appendSystemPrompt: String?
@@ -593,6 +612,7 @@ public struct ResumeSpec: Sendable {
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
+        monitorEventSink: MonitorEventSink? = nil,
         appendSystemPrompt: String? = nil
     ) {
         self.sessionID = sessionID
@@ -617,6 +637,7 @@ public struct ResumeSpec: Sendable {
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
+        self.monitorEventSink = monitorEventSink
         self.appendSystemPrompt = appendSystemPrompt
     }
 }
