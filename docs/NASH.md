@@ -32,6 +32,14 @@ Related docs: [VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md) (transport this r
 | Compat posture | **Auto-fallback + telemetry** — on parse failure, re-exec preserved real bash and emit a `fallback` event; agents never break (§4.1) |
 | Event delivery | **Near-live batching** — ~500 ms / 200-event / on-exit flushes over the existing POST pipeline; no persistent streaming channel in v1 (§6.1) |
 | Forced surfaces | Sandbox, runner, `linux_container`, Linux VM; macOS VM last and gated (§7.5). User's real Mac excluded |
+| Fork home | **In-repo subtree** — `shell/` workspace + `third_party/brush/` subtree in this repo; Rust CI isolated from Swift CI (§3, §8) |
+| Update channel | **Hybrid** — image-baked baseline + host boot-time seed override of a newer binary via the rootfs file-copy path (§8) |
+| Capture depth | Redirections, pipes, **and command-substitution results**; plain un-redirected stdout/stderr stays untapped (transcript already has it) (§5.3) |
+| Env mutations | **Names only** — `export`/`declare` events carry variable names, never values (§5.4) |
+| Remote sync | **Full event sync** — the complete shell-event stream (incl. redacted previews) syncs to the iPhone over the E2EE channel, with phone-side retention caps (§9.7) |
+| Shim sunset | Coexist + dedupe through M5; locks/autoship flip to nash-driven and shims deleted at M6 after a full clean dogfood cycle (§11) |
+| M3 forcing gates | ≥99% corpus parity vs bash, <3% wall-clock overhead, one clean dogfood week (§11) |
+| UI surface | Feed rows in the existing Control Panel + click-through detail popover; no dedicated panel in this plan (§9.5) |
 
 ---
 
@@ -246,11 +254,19 @@ running count/hash into the event buffer. Backpressure is preserved (the tee tas
 never buffers unboundedly); if the tee task dies, the copy loop degrades to a raw
 `splice`-style passthrough and the event is flagged `tapFailed`.
 
-### 5.3 Pipe tees
+### 5.3 Pipe tees and command substitution
 
 `a | b` reports one `pipe` event per link: `{pipelineId, fromIndex, toIndex, bytes,
 truncated, preview, sha256}` via mechanism (b). This surfaces what the transcript never
 shows today — the intermediate data between stages (`curl … | sh` becomes *visible*).
+
+**Command substitution is captured; plain stdio is not** (locked decision). `$(…)` and
+backtick results are invisible to the agent transcript yet routinely carry decisions —
+tokens, branch names, resolved paths — so nash records a `cmdsub` event with a bounded,
+redacted preview of the substituted text (the shell already holds the full result in
+memory; no extra tee needed). Un-redirected stdout/stderr of ordinary commands is *not*
+tapped: the agent CLI transcript already records it, and double-capturing would roughly
+double event volume for no new signal.
 
 ### 5.4 Caps, redaction, volume
 
@@ -260,6 +276,10 @@ shows today — the intermediate data between stages (`curl … | sh` becomes *v
   [OBSERVABILITY_AND_TESTING.md](OBSERVABILITY_AND_TESTING.md) — pattern-based masking of
   obvious credential shapes (bearer/PAT/AWS-style tokens, `PRIVATE KEY` blocks) in previews;
   env vars are **never** captured wholesale (exec events carry argv, not environment).
+- Environment mutations are **names only** (locked decision): `export`/`declare`/`unset`
+  produce events carrying the variable name (`export AWS_SECRET_ACCESS_KEY`) and never the
+  value — the name alone is the signal that a credential-shaped variable was set, with zero
+  secret-value risk. Host-side classification can flag known-sensitive names in the feed.
 - Everything is best-effort: full buffers → drop-oldest with a `dropped` counter event.
 
 ### 5.5 Failure doctrine
@@ -297,10 +317,15 @@ Extends the existing `/command-event` family with a new endpoint `POST /shell-ev
     { "kind": "pipe", "seq": 3, "pipelineId": "p1", "fromIndex": 0, "toIndex": 1,
       "bytes": 90210, "truncated": true, "previewB64": "…", "sha256": "…" },
     { "kind": "cd", "seq": 4, "from": "/workspace", "to": "/workspace/app" },
-    { "kind": "fallback", "seq": 5, "reason": "parse-error", "input": "…" }
+    { "kind": "cmdsub", "seq": 5, "cmdSeq": 6, "bytes": 41, "truncated": false,
+      "previewB64": "…" },
+    { "kind": "export", "seq": 7, "names": ["AWS_REGION"], "op": "export" },
+    { "kind": "fallback", "seq": 8, "reason": "parse-error", "input": "…" }
   ]
 }
 ```
+
+(`export` events carry names only, never values — §5.4.)
 
 Batching (locked decision: **near-live batching**): flush every 200 events / 500 ms / at
 shell exit — matching the tracer's tuning (`CommandInterceptor.swift:122-127`) so host-side
@@ -426,8 +451,16 @@ records `shellObservability: degraded`. Never refuse to run.
     single-blob pattern as `nucleic-linux-agent`, `docs/LINUX_VM.md:98-104`), consumed by
     the sandbox Dockerfile (build stage `nash-dist`) and the Linux VM provisioner.
   - macOS universal binary → artifact consumed by `provision-macos-guest.sh`.
-- **Version pinning**: nash version recorded in the image (label + `nash --version`);
-  `SessionController` logs it per session so feed events are attributable to a shell build.
+- **Update channel (locked decision: hybrid)**: the image bakes a known-good nash as the
+  deterministic baseline; at container/VM boot, the host compares versions and, when it
+  holds a newer binary (bundled with the app or fetched from the GHCR artifact), **seeds it
+  over the baked one** via the existing rootfs file-copy path — the same lifecycle as the
+  git/gh shim seeding, gated by the `seedRecipe` version. Shell fixes thus reach dogfood in
+  an app update without an image bump; image tags still move at milestone boundaries so the
+  baseline never drifts far. The §7.6 custom-image seeding is this same mechanism.
+- **Version pinning**: nash version recorded in the image (label + `nash --version`) and
+  re-read after any seed override; `SessionController` logs the effective version per
+  session so feed events are attributable to a shell build.
 
 ---
 
@@ -460,10 +493,13 @@ coordinator → AppStore → feed):
      searchable audit history — redacted previews included — alongside an in-memory
      capped ring for the live feed. Retention: per-session row cap + a global
      size budget with oldest-first eviction; both configurable (§9.6).
-5. **UI**: `ControlPanelView.swift` activity feed gains expandable rows for data-flow
-   events — operator glyph, target path, byte count, and preview (monospace, redacted,
-   truncation badge). `fallback` events render as a warning row (these are compat bugs to
-   file upstream).
+5. **UI (locked decision: feed rows + detail popover)**: `ControlPanelView.swift` activity
+   feed gains expandable rows for data-flow events — operator glyph, target path, byte
+   count, and preview (monospace, redacted, truncation badge) — with a click-through
+   detail popover showing the full bounded preview, hashes, pipeline structure, and
+   nesting. `fallback` events render as a warning row (these are compat bugs to file
+   upstream). No dedicated shell panel in this plan; the persisted history (§9.4) leaves
+   that open as a future milestone.
 6. **Settings**: `nucleic.container.commandTracing` (`Project.swift:572-576`) is
    superseded by `nucleic.container.shellCapture` = `off | meta | tap` (default `tap`),
    mapped to `NUCLEIC_SHELL_CAPTURE`. `nucleic.container.shellRetention` bounds the
@@ -471,6 +507,17 @@ coordinator → AppStore → feed):
    rollback lever `nucleic.container.legacyShell` (default false) injects
    `NUCLEIC_NASH_DISABLE=1` and restores the tracer wiring — one toggle to fully revert
    behavior without an image rollback.
+7. **iPhone sync (locked decision: full event sync)**: shell events enter the normalized
+   `AgentEvent`/`HostMsg` stream ([SYNC_PROTOCOL.md](SYNC_PROTOCOL.md)) as their own event
+   family with the canonical `seq` cursor, so catch-up after disconnect works unchanged.
+   The **complete** stream syncs — exec, data-flow, cmdsub, export-name, and fallback
+   events including their redacted, capped previews — over the existing E2EE
+   `SecureChannel`; previews never travel un-redacted because redaction already happened
+   in-guest (§5.4). Two accommodations for the thin client: (a) data-flow payload frames
+   are marked low-priority so approval traffic always preempts them on LAN/relay; (b) the
+   phone keeps a bounded local ring (per-session row + size caps mirroring §9.4) with
+   oldest-first eviction — full *stream*, bounded *retention*. Relay-mode bandwidth is the
+   main cost; see risk table.
 
 ---
 
@@ -483,8 +530,9 @@ coordinator → AppStore → feed):
    interleaving under concurrent writers; seek-after-redirect (`dd of=…`) byte-identical
    to bash; `set -o pipefail` exit codes through tees; SIGPIPE propagation through tees
    (`yes | head`); binary data through pipes uncorrupted (hash comparison); `/dev/null`,
-   fifos, `2>&1` dup chains; heredoc capture; 100 MB stream under cap → correct byte
-   count, bounded memory.
+   fifos, `2>&1` dup chains; heredoc capture; cmdsub preview matches `$(…)` result
+   byte-for-byte under cap; export events never contain values; 100 MB stream under cap →
+   correct byte count, bounded memory.
 3. **Transcript replay corpus**: extract the Bash-tool command corpus from existing
    session transcripts (fixtures pattern per OBSERVABILITY_AND_TESTING.md) and replay
    under nash vs bash in the sandbox image, diffing stdout/stderr/exit. This is the M0 gate
@@ -527,6 +575,7 @@ round-trip, per surface, with its own design doc.
 | Data volume / secrets in captured bytes | Caps at three levels; in-guest redaction before transport; previews only, never full payloads; capture level setting incl. `meta`-only |
 | Upstream drift of brush fork | Subtree + minimal hook-shaped patch; aim to upstream the Gate trait (fork → zero) |
 | Persisted previews put (redacted) command data at rest | Redaction runs in-guest before transport (§5.4); previews only, hard caps; transcript retention caps + `shellCapture` level can drop payloads entirely; transcript store already holds session data under the same protections |
+| Full iPhone sync strains LAN/relay bandwidth and phone storage | Previews are capped/redacted before they ever reach the sync layer; data-flow frames are low-priority behind approvals; phone-side ring with retention caps; relay verbosity throttling remains the backstop if measured cost is too high |
 | `nash` name prior art | The acronym ("Nucleic agent shell") both describes the tool and avoids the Almquist `ash` collision; no `nash` binary ships in our images; version string + `NUCLEIC_NASH=1` disambiguate; rename stays cheap |
 | Image/tag lockstep mistakes | The four-place v8 bump listed in §7.1 is a single PR checklist; CI asserts Dockerfile tag == `Project.swift` tag |
 | Agent bypasses nash (`exec /usr/bin/bash.real`) | Accepted (non-goal §1); the exec event recording the bypass is itself the observability win; `.real` paths can be policy-flagged in feed classification |
