@@ -12,3 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 brush-shell = { path = "../../third_party/brush/brush-shell" }
+brush-parser = { path = "../../third_party/brush/brush-parser" }
+nash-observe = { path = "../nash-observe" }
+
+[dev-dependencies]
+serde_json = "1"

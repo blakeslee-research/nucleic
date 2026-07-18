@@ -14,6 +14,8 @@ pub mod expansion;
 mod extendedtests;
 pub mod extensions;
 pub mod functions;
+// nash: observation/enforcement gate (docs/NASH.md §4.2).
+pub mod gate;
 pub mod history;
 pub mod int_utils;
 pub mod interfaces;

@@ -1,14 +1,19 @@
 # nash — the Nucleic Agent Shell
 
-**Status: M0 complete (container-side).** Vendored brush (`brush-shell-v0.4.0`)
-at `third_party/brush/`; `shell/` workspace builds a working `nash` (identity
-patch: `nash --version`, `NUCLEIC_NASH=1`); replay harness at `shell/corpus/`
-reports **94/94 = 100% parity** vs bash after fixing fork divergence D1
-(brush IFS-split literal words — `shell/corpus/DIVERGENCES.md`). Brush compat
-suite: **1684 succeeded / 6 failed — failure set identical to pristine-brush
-baseline** (environmental only, zero fork regressions), and the fix repairs 3
-upstream known-fail IFS tests (`third_party/brush/NUCLEIC_FORK.md`). Remaining
-M0 tail: grow the corpus from real host-side session transcripts. Next: M1.
+**Status: M0 complete; M1 shell-side complete.** M0: vendored brush
+(`brush-shell-v0.4.0`) at `third_party/brush/`; replay harness at
+`shell/corpus/` reports **94/94 = 100% parity** vs bash after fixing fork
+divergence D1 (`shell/corpus/DIVERGENCES.md`). M1 (Rust half): the `Gate`
+trait is live in brush-core (allow-all, verdict-shaped, §4.2 as locked);
+`nash-observe` emits exec/cd/export-names/fallback/dropped events with
+near-live batching over unix-socket HTTP → TCP → JSONL spool; the `-c`
+parse-failure fallback re-execs preserved real bash after posting a `fallback`
+event; `NUCLEIC_NASH_DISABLE=1` kill switch works. Verified: 8/8 end-to-end
+observation tests (`shell/nash/tests/observe.rs`), corpus 100% with capture
+off AND on, brush compat suite unchanged vs baseline (1684/6/377/38 —
+environmental failures only). Remaining M1 (Swift half): `/shell-event` route →
+coordinator → AppStore → feed, hookEnv shell vars, tracer retirement,
+`linux_container` argv switch + nash seeding (§7.2, §9). Then M2.
 
 `nash` ("Nucleic agent shell") is a Bourne/bash-compatible shell, forked in Rust, whose job is to make
 every shell action an agent takes *observable by construction*. Where the current shim system

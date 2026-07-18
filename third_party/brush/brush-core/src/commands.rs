@@ -348,11 +348,76 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     /// The command may be a builtin, a shell function, or an externally
     /// executed command. This function's implementation is responsible for
     /// dispatching it appropriately according to the context provided.
+    ///
+    /// nash: this is the gate choke point (docs/NASH.md §4.2). Every simple
+    /// command passes through the process-global [`crate::gate::Gate`] before
+    /// dispatch; completion is reported back with the issued token, however the
+    /// command runs (inline, spawned process, or spawned task).
+    pub async fn execute(self) -> Result<ExecutionSpawnResult, error::Error> {
+        use std::io::Write;
+
+        let gate = crate::gate::gate();
+
+        let mut argv: Vec<String> = self.args.iter().map(ToString::to_string).collect();
+        if argv.is_empty() {
+            argv.push(self.command_name.clone());
+        }
+        let start_event = crate::gate::ExecStart {
+            argv,
+            cwd: self.shell.working_dir().to_path_buf(),
+        };
+        let token = match gate.on_exec(start_event) {
+            crate::gate::Verdict::Allow(token) => token,
+            crate::gate::Verdict::Deny { status, message } => {
+                let mut stderr = self.params.stderr(&self.shell);
+                let _ = writeln!(stderr, "{}: {message}", self.command_name);
+                return Ok(ExecutionResult::new(status).into());
+            }
+        };
+
+        match self.execute_inner().await {
+            Ok(ExecutionSpawnResult::Completed(result)) => {
+                gate.on_exit(
+                    token,
+                    crate::gate::ExecEnd {
+                        exit_code: i32::from(u8::from(&result.exit_code)),
+                    },
+                );
+                Ok(ExecutionSpawnResult::Completed(result))
+            }
+            Ok(ExecutionSpawnResult::StartedProcess(mut child)) => {
+                child.gate_token = Some(token);
+                Ok(ExecutionSpawnResult::StartedProcess(child))
+            }
+            Ok(ExecutionSpawnResult::StartedTask(handle)) => {
+                let wrapped = tokio::task::spawn(async move {
+                    let result = handle.await??;
+                    crate::gate::gate().on_exit(
+                        token,
+                        crate::gate::ExecEnd {
+                            exit_code: i32::from(u8::from(&result.exit_code)),
+                        },
+                    );
+                    Ok(result)
+                });
+                Ok(ExecutionSpawnResult::StartedTask(wrapped))
+            }
+            Err(err) => {
+                let exit_code = match err.kind() {
+                    error::ErrorKind::CommandNotFound(_) => 127,
+                    _ => 1,
+                };
+                gate.on_exit(token, crate::gate::ExecEnd { exit_code });
+                Err(err)
+            }
+        }
+    }
+
     #[allow(
         clippy::missing_panics_doc,
         reason = "these unwrap calls should not panic"
     )]
-    pub async fn execute(mut self) -> Result<ExecutionSpawnResult, error::Error> {
+    async fn execute_inner(mut self) -> Result<ExecutionSpawnResult, error::Error> {
         // First see if it's the name of a builtin.
         let builtin = self.shell.builtins().get(&self.command_name).cloned();
 
