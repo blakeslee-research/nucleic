@@ -429,6 +429,10 @@ struct SessionDetailView: View {
                         approval: approval, questions: questions, availableHeight: availableHeight)
                 } else {
                     ApprovalCardView(approval: approval, availableHeight: availableHeight)
+                        // So a host_exec approval's working-directory line abbreviates the "cd"
+                        // target the same way the settled transcript card does.
+                        .environment(\.transcriptWorktreeRoot,
+                                     TranscriptProjection.worktreeRoot(in: store.openEvents[...]))
                 }
             } else if store.openApprovalLoading {
                 // Opened from a Live Activity / notification for a session blocked on approval, but
@@ -665,6 +669,13 @@ struct TranscriptList: View {
         projectionCache.items(for: events, showRaw: showRaw, showLockEvents: showLockEvents)
     }
 
+    /// The session's worktree root — its `sessionStarted` cwd — read straight from the events (an
+    /// early-returning scan) and injected into the transcript so a host card's working-directory
+    /// line can abbreviate an absolute "cd" path to a short "<worktree name>/…" anchor.
+    private var worktreeRoot: String? {
+        TranscriptProjection.worktreeRoot(in: events[...])
+    }
+
     /// Kick off (or restart) the off-main Markdown pre-warm for the visible messages. `MarkdownText`
     /// parses every prose line with `AttributedString(markdown:)` during the eager first layout — a
     /// cost that lands on the main thread right as the session is pushed and the tab bar slides
@@ -757,6 +768,7 @@ struct TranscriptList: View {
                     // changes as its streaming deltas coalesce — nudging the viewport mid-stream.
                     Color.clear.frame(height: 1).id(Self.bottomAnchorID)
                 }
+                .environment(\.transcriptWorktreeRoot, worktreeRoot)
                 .padding()
                 // Cap the transcript to a readable measure on a wide iPad so lines don't run
                 // edge-to-edge on a 13-inch screen; a no-op at phone width.

@@ -454,6 +454,72 @@ enum HostCommandSummary {
         if raw.contains("git rev-parse --show-toplevel") { return "the repository root" }
         return raw
     }
+
+    // MARK: - Path abbreviation
+
+    /// Abbreviates an absolute filesystem *directory* path for display in a host card, anchoring it
+    /// at the nearest meaningful directory so a "cd /Users/me/…" reads with context but sheds the
+    /// noisy base above it. The mobile mirror of the desktop's `HeuristicSummary.abbreviatePath`
+    /// (NucleicCore) — the remote app links only `NucleicProtocol`, so it's duplicated here:
+    ///  - a path inside a **worktree** (a sibling under the same base as `worktree`, the session's
+    ///    own worktree root) trims to "<worktree name>/<rest>", dropping the ".nucleic/worktrees/"
+    ///    plumbing above it;
+    ///  - otherwise a path inside the **project** (`project`, the repo root) trims to
+    ///    "<project dir>/<rest>", so "/Users/me/projects/proj1/subdir" → "proj1/subdir";
+    ///  - otherwise a path under the user's home shortens to "~/<rest>";
+    ///  - anything else (or an already-relative path) is returned unchanged.
+    ///
+    /// Unlike the desktop, no symlink-canonicalization is done: the remote only ever sees *host*
+    /// paths over the wire, with no local filesystem to resolve them against.
+    static func abbreviatePath(_ path: String, worktree: String?, project: String?) -> String {
+        guard path.hasPrefix("/") else { return path }
+
+        // A worktree lives at "<base>/<name>"; anchoring at that parent base catches the session's
+        // own worktree *and* any sibling one, keeping "<name>/<rest>".
+        if let worktree, !worktree.isEmpty,
+           let rel = pathComponent(path, under: (worktree as NSString).deletingLastPathComponent) {
+            return rel
+        }
+        // A path inside the repo keeps the project's own folder name as its anchor.
+        if let project, !project.isEmpty,
+           let rel = pathComponent(path, under: (project as NSString).deletingLastPathComponent) {
+            return rel
+        }
+        // Anything else under the user's home shortens to "~".
+        if let home = homePrefix(worktree ?? project), let rel = pathComponent(path, under: home) {
+            return "~/" + rel
+        }
+        return path
+    }
+
+    /// The repo root inferred from a worktree path — the segment before "/.nucleic/worktrees/…", so
+    /// ".../proj1/.nucleic/worktrees/amber" → ".../proj1" — used to feed `abbreviatePath` a project
+    /// anchor the remote doesn't otherwise carry. Nil for a non-default-layout path (a custom
+    /// `worktreeBase` won't match; the worktree anchor itself still does).
+    static func repoRoot(forWorktree worktree: String?) -> String? {
+        guard let worktree, let range = worktree.range(of: "/.nucleic/worktrees/") else { return nil }
+        return String(worktree[worktree.startIndex..<range.lowerBound])
+    }
+
+    /// The portion of `path` strictly inside directory `base` ("/base/a/b" under "/base" → "a/b"),
+    /// or nil when `path` isn't within `base`. The root "/" and an empty base are rejected so they
+    /// can't swallow every path into a bare component.
+    private static func pathComponent(_ path: String, under base: String) -> String? {
+        guard base.hasPrefix("/"), base != "/", !base.isEmpty else { return nil }
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        let rel = String(path.dropFirst(prefix.count))
+        return rel.isEmpty ? nil : rel
+    }
+
+    /// The user's home as "/Users/<name>" (or "/home/<name>"), read from `anchor`'s first two
+    /// components. Nil when `anchor` (or nil) doesn't look like a per-user home path.
+    private static func homePrefix(_ anchor: String?) -> String? {
+        guard let anchor else { return nil }
+        let comps = anchor.split(separator: "/", omittingEmptySubsequences: true)
+        guard comps.count >= 2, comps[0] == "Users" || comps[0] == "home" else { return nil }
+        return "/\(comps[0])/\(comps[1])"
+    }
 }
 
 // MARK: - Shell lexing
