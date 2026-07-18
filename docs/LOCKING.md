@@ -446,8 +446,15 @@ grant(S, files):                        # `files` = the edit's locked set
 - **Re-ground.** `.grantedNeedsReground` keeps the lock but **blocks the agent's in-flight edit once**:
   the backend denies it with the scoped diff and a *transient/re-issue* message (not "stop"). The agent
   re-grounds and re-issues; the lock is held, so the retry re-grants instantly (no merge) and proceeds.
-  This fires **at most once per file per session** — sound, because a held lock prevents any same-domain
-  session from advancing that file's parent copy while held. Detection is scoped to the locked `files`,
+  This fires **at most once per file per parent content**, enforced by a per-session memory of the
+  parent-side blob sha each re-ground was issued against (`SessionController.regroundedParentBlobs`,
+  mirroring the nvrsion trunk's `observed` map). The held lock alone is NOT sufficient: the §4.4
+  reconcile loop can release the lock between the re-ground and the agent's re-issue (the denied edit
+  leaves the file matching the parent, so `unmergedFiles` reports it landed), and the retried acquire
+  then re-runs update-on-grant from scratch — with a dirty-refused merge (`HEAD` never advances past
+  the detection diff) the same stateless detection would re-fire forever, livelocking the agent in
+  re-ground/release cycles. The content memory makes the retry `.clean` for already-seen parent
+  content, and re-fires only when the parent moves the file *again*. Detection is scoped to the locked `files`,
   so an unrelated parent move stays silent; the diff is capped (~8 KB / 5 files), falling back to a
   re-read instruction. Coverage is the structured edit tools (`Edit`/`Write`/`MultiEdit`/`NotebookEdit`);
   the real payoff is `Write`/`MultiEdit`, which would otherwise silently clobber the merged-in change.
