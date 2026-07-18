@@ -1936,11 +1936,19 @@ struct ApprovalBar: View {
         return s
     }
 
+    /// The plan of an `ExitPlanMode` request, when this is one — the agent presenting the plan it
+    /// wrote and asking to leave plan mode. Rendered as the formatted-Markdown plan card instead of
+    /// the escaped-JSON blob the generic detail box would show. Nil for any other tool.
+    private var planToApprove: ExitPlanMode.Plan? {
+        guard request.toolName == ExitPlanMode.toolName else { return nil }
+        return ExitPlanMode.plan(from: request.input)
+    }
+
     /// Whether a structured card carries the request's detail — when one does, the title row
     /// just states the gate and the card supplies the specifics.
     private var showsCard: Bool {
         gitBlock != nil || shellBlock != nil || hostExecCommand != nil || hostCommandConflict != nil
-            || isOperatorAssist
+            || isOperatorAssist || planToApprove != nil
     }
 
     var body: some View {
@@ -1954,14 +1962,18 @@ struct ApprovalBar: View {
                     // A commit headline / step list lives in the card below, so when one shows
                     // the title row just states the gate; everything else shows its own
                     // one-line summary.
-                    Text(showsCard ? "Permission requested" : request.title)
+                    // A plan card keeps the request's own "Ready to code?" title (the card below
+                    // is the plan, not a separate gate summary); every other card reads as a gate.
+                    Text(showsCard && planToApprove == nil ? "Permission requested" : request.title)
                         .font(.title3).bold()
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     // The host-exec and conflict cards name the tool in their own headers, so the
-                    // generic `mcp__…__host_exec · hostExec` line would only repeat it less legibly.
-                    if hostExecCommand == nil, hostCommandConflict == nil, !isOperatorAssist {
+                    // generic `mcp__…__host_exec · hostExec` line would only repeat it less legibly;
+                    // the plan card likewise reads on its own without an "ExitPlanMode · readOnly" line.
+                    if hostExecCommand == nil, hostCommandConflict == nil, !isOperatorAssist,
+                       planToApprove == nil {
                         Text("\(request.toolName) · \(request.risk.rawValue)")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
@@ -2005,6 +2017,10 @@ struct ApprovalBar: View {
                 MacVMOperatorRequestCard(
                     instructions: operatorInstructions ?? "",
                     reason: operatorReason, tint: palette.attention)
+            } else if let planToApprove {
+                // An `ExitPlanMode` call: render the plan the agent presents as formatted Markdown
+                // (the same card the transcript shows), instead of the raw `{"plan": …}` JSON.
+                ExitPlanModeCard(plan: planToApprove)
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is

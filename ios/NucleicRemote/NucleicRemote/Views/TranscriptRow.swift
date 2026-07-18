@@ -24,6 +24,8 @@ struct TranscriptRow: View {
                 SubagentCard(group: group)
             } else if let card = answeredQuestionCard(group) {
                 card
+            } else if let plan = planCard(group) {
+                plan
             } else if let card = gitCommitRowCard(group) {
                 card
             } else if group.isHostExec {
@@ -76,6 +78,15 @@ struct TranscriptRow: View {
         let answers = AskUserQuestion.answers(in: result.resultText, for: questions)
         guard !answers.isEmpty else { return nil }
         return AskUserQuestionResultCard(questions: questions, answers: answers)
+    }
+
+    /// The plan an `ExitPlanMode` call presents, rendered as formatted Markdown rather than the
+    /// escaped-JSON blob the generic tool card would show — the phone echo of the Mac's `planCard`.
+    /// Nil for any other tool (which keeps the normal collapsible card) and for a call with no plan
+    /// text. The plan is on the call input, so it shows whether or not the user has approved it yet.
+    private func planCard(_ group: ToolGroup) -> ExitPlanModeCard? {
+        guard group.isExitPlanMode, let plan = ExitPlanMode.plan(from: group.input) else { return nil }
+        return ExitPlanModeCard(plan: plan)
     }
 
     /// A git-commit `Bash` pipeline rendered as the structured commit card the Mac shows at the row

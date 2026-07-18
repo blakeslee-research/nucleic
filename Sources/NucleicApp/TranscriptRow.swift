@@ -228,6 +228,8 @@ struct TranscriptRow: View, Equatable {
             : nil
         if let card = answeredQuestionCard(call: call, result: result) {
             card
+        } else if let card = planCard(call: call) {
+            card
         } else if let card = gitCommitCard(call: call, result: result) {
             card
         } else if let card = hostExecCard(call: call, result: result, finished: finished,
@@ -292,6 +294,18 @@ struct TranscriptRow: View, Equatable {
             onSkip: onSkip,
             projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
             worktreeRoot: store.openSession?.worktreePath)
+    }
+
+    /// The pretty card for an `ExitPlanMode` call — the plan the agent presents on its way out
+    /// of plan mode, rendered as formatted Markdown rather than the escaped-JSON blob the generic
+    /// tool card would show. Nil for any other tool (which keeps the normal row) and for a call
+    /// carrying no plan text. The plan is on the call input, so the card shows whether or not the
+    /// user has approved it yet.
+    private func planCard(call: ToolCall) -> ExitPlanModeCard? {
+        guard call.name == ExitPlanMode.toolName,
+              let plan = ExitPlanMode.plan(from: call.input)
+        else { return nil }
+        return ExitPlanModeCard(plan: plan)
     }
 
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's
@@ -401,6 +415,7 @@ struct TranscriptRow: View, Equatable {
         case "Task", "Agent", MCPApprovalServer.qualifiedOrchestraSubagentToolName: "person.2"
         case "WebFetch", "WebSearch": "globe"
         case "TodoWrite", "TaskCreate", "TaskUpdate": "checklist"
+        case ExitPlanMode.toolName: "list.bullet.clipboard"
         // A host_exec run on the macOS host, outside the sandbox — the desktop glyph the
         // approval card and the in-chat `HostExecToolCard` use, so it reads alike everywhere.
         case MCPApprovalServer.qualifiedHostExecToolName: "desktopcomputer"
