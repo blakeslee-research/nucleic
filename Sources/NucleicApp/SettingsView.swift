@@ -1308,8 +1308,8 @@ private struct MacVMSettingsTab: View {
         IPSWChoice(
             id: "macos27-devbeta",
             label: "macOS 27 Developer Beta",
-            url: "https://updates.cdn-apple.com/2026SummerSeed/fullrestores/140-36017/"
-                + "0F8D2136-7924-4F3E-A9AA-99722A9EFB39/UniversalMac_27.0_26A5378j_Restore.ipsw"),
+            url: "https://updates.cdn-apple.com/2026SummerSeed/fullrestores/140-37973/"
+                + "1ACA049C-10F0-4F1D-8E38-E52B9168C4BC/UniversalMac_27.0_26A5378n_Restore.ipsw"),
         IPSWChoice(id: "macos27-publicbeta", label: "macOS 27 Public Beta", url: ""),
     ]
 
