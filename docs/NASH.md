@@ -87,9 +87,10 @@ existing `third_party/containerization/` convention), tracking a fork repo
 minimal and hook-shaped (see §4.2) to keep the merge surface small; everything else lives in
 our own crates.
 
-**Naming.** `nash` ("Nucleic agent shell") deliberately sidesteps the name of the historical
+**Naming.** `nash` stands for **N**ucleic **a**gent **sh**ell. Beyond naming the thing for
+what it is, the acronym has a useful side effect: it avoids the name of the historical
 Almquist shell — `ash`, still shipped by busybox, with Debian's `dash` as its descendant —
-which a plain "agent shell" contraction would have collided with. No binary named `nash`
+which a bare "agent shell" contraction would have collided with. No binary named `nash`
 ships in our images or VM rootfs, so there is no on-disk conflict. The binary installs as
 `/usr/local/bin/nash`, `nash --version` reports `nash (Nucleic agent shell, brush fork) x.y.z`,
 and it sets `NUCLEIC_NASH=1` in its own environment so scripts/tests can detect it. Nothing
@@ -488,7 +489,7 @@ coordinator → AppStore → feed):
 | Performance (async tees, event posting) | Static musl binary (no Node cold start — strictly faster than today's shims); fire-and-forget posts; <3% overhead gate in M2 |
 | Data volume / secrets in captured bytes | Caps at three levels; in-guest redaction before transport; previews only, never full payloads; capture level setting incl. `meta`-only |
 | Upstream drift of brush fork | Subtree + minimal hook-shaped patch; aim to upstream the Observer trait (fork → zero) |
-| `nash` name prior art | Chosen precisely to avoid the Almquist `ash` collision; no `nash` binary ships in our images; version string + `NUCLEIC_NASH=1` disambiguate; rename stays cheap |
+| `nash` name prior art | The acronym ("Nucleic agent shell") both describes the tool and avoids the Almquist `ash` collision; no `nash` binary ships in our images; version string + `NUCLEIC_NASH=1` disambiguate; rename stays cheap |
 | Image/tag lockstep mistakes | The four-place v8 bump listed in §7.1 is a single PR checklist; CI asserts Dockerfile tag == `Project.swift` tag |
 | Agent bypasses nash (`exec /usr/bin/bash.real`) | Accepted (non-goal §1); the exec event recording the bypass is itself the observability win; `.real` paths can be policy-flagged in feed classification |
 | macOS zsh-isms | M5 gated; per-op `shell:` escape hatch; auto-fallback to zsh on parse failure |
