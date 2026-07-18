@@ -375,6 +375,65 @@ fn credential_shapes_redacted_in_previews() {
 }
 
 #[test]
+fn pipe_links_captured_with_indices() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "printf 'a\\nb\\nc\\n' | grep -n . | cat > /dev/null");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        evs.iter().filter(|e| e["kind"] == "pipe").count() >= 2
+    });
+    let pipes: Vec<_> = events.iter().filter(|e| e["kind"] == "pipe").collect();
+    assert_eq!(pipes.len(), 2, "two links in a three-stage pipeline");
+    // All links share one pipeline id.
+    assert_eq!(pipes[0]["pipelineId"], pipes[1]["pipelineId"]);
+
+    let link0 = pipes.iter().find(|e| e["fromIndex"] == 0).expect("link 0->1");
+    assert_eq!(link0["toIndex"], 1);
+    assert_eq!(decode_preview(link0), "a\nb\nc\n");
+    assert_eq!(link0["bytes"], 6);
+
+    let link1 = pipes.iter().find(|e| e["fromIndex"] == 1).expect("link 1->2");
+    assert_eq!(link1["toIndex"], 2);
+    assert_eq!(decode_preview(link1), "1:a\n2:b\n3:c\n");
+}
+
+#[test]
+fn pipe_sigpipe_consumer_exits_early() {
+    // `yes | head` — the consumer closes after N lines; the producer must get
+    // SIGPIPE/EPIPE and the whole thing must terminate (not hang), with the link
+    // still reported.
+    let sink = Sink::start();
+    let status = run_nash(&sink, "yes | head -3 > /dev/null");
+    assert_eq!(status.code(), Some(0));
+    let events = sink.events_until(|evs| evs.iter().any(|e| e["kind"] == "pipe"));
+    assert!(events.iter().any(|e| e["kind"] == "pipe"), "link reported despite early consumer exit");
+}
+
+#[test]
+fn pipe_preserves_binary_stream() {
+    // Byte-for-byte integrity across a tapped pipe: md5 through nash must match bash.
+    let dir = std::env::temp_dir().join(format!("nash-pipebin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("rand.bin");
+    let data: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2654435761) >> 16) as u8).collect();
+    std::fs::write(&src, &data).unwrap();
+    let script = format!("cat {} | cat | md5sum", src.display());
+
+    let sink = Sink::start();
+    let nash_out = Command::new(env!("CARGO_BIN_EXE_nash"))
+        .args(["-c", &script])
+        .env("NUCLEIC_SHELL_SOCKET", sink.socket())
+        .env("NUCLEIC_SESSION_ID", "sess-1")
+        .env_remove("NUCLEIC_SHELL_PARENT")
+        .output()
+        .unwrap();
+    let bash_out = Command::new("/bin/bash").args(["-c", &script]).output().unwrap();
+    assert_eq!(nash_out.stdout, bash_out.stdout, "md5 through tapped pipe must match bash");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn redirect_preserves_seek_semantics() {
     // A seeking writer (dd with seek=) must see a real, seekable fd — the file
     // must end up byte-identical to bash, proving nash didn't interpose a pipe.

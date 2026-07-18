@@ -1,20 +1,22 @@
 # nash — the Nucleic Agent Shell
 
-**Status: M0, M1, and M2 (data-flow taps) complete — pending pipe tees + the
-M3 image work.** M2: the `Gate` gained redirect/cmdsub hooks; nash reads back
-the affected byte range of every regular-file redirection (`>` head, `>>`
-delta, `<`/`2>`/`&>` head), captures heredoc/here-string inline, and captures
-`$(…)` output — all bounded (64 KiB), redacted in-guest, hashed, and previewed
-base64. Regular files keep the real fd (a `dd seek=` write stays byte-identical
-to bash — proven), and special files (`/dev/null`, ttys, fifos) are
-metadata-only. Verified: 13/13 Rust integration tests (redirect operators,
-append-delta, heredoc/here-string, cmdsub, credential redaction, seek
-transparency, `/dev/null` skip), corpus **100% with taps active** (18 redirect
-+ 7 cmdsub events captured, output byte-identical to bash), brush compat suite
-unchanged (1684/6). Swift: `redirect`/`cmdsub` decode into `ShellReportCall`
-(35/35 tests), logged via `CMDTRACE` pending the §9.5 feed rows. **Remaining
-M2:** inline tees on `a | b` pipe links (the one untapped channel;
-`NUCLEIC_FORK.md`).
+**Status: M0, M1, and M2 (data-flow taps) all complete — next is the M3 image
+work (nash baked/forced via narOS, see [NAROS.md](NAROS.md)).** M2: the `Gate`
+gained redirect/cmdsub/pipe hooks. nash reads back the affected byte range of
+every regular-file redirection (`>` head, `>>` delta, `<`/`2>`/`&>` head),
+captures heredoc/here-string inline, captures `$(…)` output, and **tees every
+`a | b` pipe link** — all bounded (64 KiB), redacted in-guest, hashed, previewed
+base64. Transparency proven, not asserted: regular files keep the real fd (a
+`dd seek=` write is byte-identical to bash); a tapped pipe passes binary
+byte-for-byte (md5 matches bash); `yes | head` gets SIGPIPE and terminates (no
+hang); a 10 MB stream reports the full total with bounded memory; special files
+(`/dev/null`, ttys, fifos) are metadata-only. The pipe tee is only installed
+when observation is active — no extra pipe/thread on the unobserved fast path.
+Verified: **16/16 Rust integration tests**, corpus **100% with all taps active**
+(redirect + cmdsub + 32 pipe events captured, output byte-identical to bash),
+brush compat suite unchanged (1684/6). Swift: `redirect`/`cmdsub`/`pipe` decode
+into `ShellReportCall` (**48/48 tests**), logged via `CMDTRACE` pending the §9.5
+feed rows.
 
 Prior milestone detail: M0: vendored brush
 (`brush-shell-v0.4.0`) at `third_party/brush/`; replay harness at

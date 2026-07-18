@@ -632,6 +632,11 @@ public actor MCPApprovalServer {
             /// Command-substitution `$(…)` output (docs/NASH.md §5.3): total `bytes` + bounded,
             /// redacted base64 preview.
             case cmdsub(bytes: Int, truncated: Bool, hash: String, previewB64: String)
+            /// Data crossing one pipe link `a | b` (docs/NASH.md §5.3): the pipeline id, the
+            /// producing/consuming stage indices, total `bytes`, and a bounded, redacted preview.
+            case pipe(
+                pipelineID: Int, fromIndex: Int, toIndex: Int, bytes: Int, truncated: Bool,
+                hash: String, previewB64: String)
             /// nash re-execed the real bash because it could not handle `input` (docs/NASH.md §4.1).
             case fallback(reason: String, input: String)
             /// nash dropped `count` events under back-pressure (best-effort; docs/NASH.md §5.4).
@@ -3206,6 +3211,15 @@ public actor MCPApprovalServer {
                     previewB64: event["previewB64"]?.stringValue ?? "")
             case "cmdsub":
                 kind = .cmdsub(
+                    bytes: event["bytes"]?.intValue ?? 0,
+                    truncated: event["truncated"]?.boolValue ?? false,
+                    hash: event["hash"]?.stringValue ?? "",
+                    previewB64: event["previewB64"]?.stringValue ?? "")
+            case "pipe":
+                kind = .pipe(
+                    pipelineID: event["pipelineId"]?.intValue ?? 0,
+                    fromIndex: event["fromIndex"]?.intValue ?? 0,
+                    toIndex: event["toIndex"]?.intValue ?? 0,
                     bytes: event["bytes"]?.intValue ?? 0,
                     truncated: event["truncated"]?.boolValue ?? false,
                     hash: event["hash"]?.stringValue ?? "",

@@ -1503,6 +1503,24 @@ import Testing
             calls[2].kind == .cmdsub(bytes: 90210, truncated: true, hash: "c0ffee", previewB64: "eA=="))
     }
 
+    @Test func decodesPipeEvents() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("pipe"), "seq": .number(1), "ts": .number(1),
+                    "pipelineId": .number(7), "fromIndex": .number(0), "toIndex": .number(1),
+                    "bytes": .number(6), "truncated": .bool(false), "hash": .string("abc123"),
+                    "previewB64": .string("YQpiCmMK"),
+                ])
+            ]))
+        #expect(calls.count == 1)
+        #expect(
+            calls[0].kind
+                == .pipe(
+                    pipelineID: 7, fromIndex: 0, toIndex: 1, bytes: 6, truncated: false,
+                    hash: "abc123", previewB64: "YQpiCmMK"))
+    }
+
     @Test func skipsUnknownKindsAndRejectsNonBatch() throws {
         let mixed = MCPApprovalServer.parseShellBatch(
             batch([

@@ -8,6 +8,7 @@
 //! any further changes to this crate.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 /// Details about a simple command about to be executed (builtin, function, or
@@ -62,6 +63,24 @@ pub struct ExecEnd {
     pub exit_code: i32,
 }
 
+/// Data observed flowing across one pipe link `a | b` (docs/NASH.md §5.3).
+/// Reported once the link drains (producer closed or consumer went away).
+#[derive(Clone, Debug)]
+pub struct PipeEvent {
+    /// Correlates the links of one pipeline invocation.
+    pub pipeline_id: u64,
+    /// Zero-based index of the producing stage.
+    pub from_index: usize,
+    /// Zero-based index of the consuming stage.
+    pub to_index: usize,
+    /// Total bytes that crossed the link.
+    pub total_bytes: u64,
+    /// A bounded prefix of the bytes (observer applies its own caps/redaction).
+    pub captured: Vec<u8>,
+    /// Whether `total_bytes` exceeded `captured`.
+    pub truncated: bool,
+}
+
 /// The gate's decision for a command about to execute.
 pub enum Verdict {
     /// Run the command; the token is echoed back via `on_exit`.
@@ -87,6 +106,9 @@ pub trait Gate: Send + Sync {
     /// nash: called with the (trimmed) output of a command substitution
     /// `$(…)` / backticks (docs/NASH.md §5.3). Default no-op.
     fn on_cmdsub(&self, _output: &str) {}
+    /// nash: called once a pipe link `a | b` drains (docs/NASH.md §5.3).
+    /// Invoked from the tee copier thread. Default no-op.
+    fn on_pipe(&self, _ev: PipeEvent) {}
 }
 
 struct AllowAll;
@@ -110,4 +132,17 @@ pub fn set_gate(gate: Box<dyn Gate>) {
 /// Returns the installed gate, or the allow-all default.
 pub(crate) fn gate() -> &'static dyn Gate {
     GATE.get().map_or(&ALLOW_ALL as &dyn Gate, AsRef::as_ref)
+}
+
+/// Whether a real (non-default) gate is installed. Pipe teeing — which adds a
+/// thread + extra pipe per link — is only done when this is true (docs/NASH.md §5.3).
+pub(crate) fn is_active() -> bool {
+    GATE.get().is_some()
+}
+
+static PIPELINE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// A fresh id correlating the links of one pipeline invocation.
+pub(crate) fn next_pipeline_id() -> u64 {
+    PIPELINE_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
