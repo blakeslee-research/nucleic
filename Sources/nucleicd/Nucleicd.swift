@@ -174,8 +174,8 @@ struct Nucleicd {
             }
         }
 
-        // Loopback control endpoint (COVALENCE_RUNNER §0.2 item 3d): GET /pairing serves the
-        // one-shot provisioning payload the pool's `GET /v1/pool/pairing` proxy expects (the
+        // Loopback control endpoint (COVALENCE_RUNNER §0.2 item 3d): GET /pairing mints a fresh
+        // one-time provisioning payload per call for the pool's `GET /v1/pool/pairing` proxy (the
         // container path's `--print-pairing`); GET /health is local liveness. On automatically
         // in pool/container mode; a self-hosted runner opts in with NUCLEIC_RUNNER_CONTROL_PORT.
         var controlEndpoint: ControlEndpoint?

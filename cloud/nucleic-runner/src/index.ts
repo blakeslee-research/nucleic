@@ -158,11 +158,14 @@ export default {
           return forwardToPool(env, poolId, "/wake", { method: "POST", auth: "pool" });
         case "POST /v1/pool/stop":
           return forwardToPool(env, poolId, "/stop", { method: "POST", auth: "pool" });
+        case "POST /v1/pool/prune":
+          return forwardToPool(env, poolId, "/prune", { method: "POST", auth: "pool" });
         case "GET /v1/pool/pairing": {
-          // Provisioning proxy straight to a runner container's nucleicd (one-shot there). The
-          // provisioning device pulls each freshly booted runner's payload by slot id
-          // (`?instance=runner-<n>`); default to the first slot. Validate the id so this proxy
-          // can only ever address a runner slot, never an arbitrary container name.
+          // Provisioning proxy straight to a runner container's nucleicd (which mints a fresh
+          // one-time code per call). The provisioning device pulls each freshly booted runner's
+          // payload by slot id (`?instance=runner-<n>`); default to the first slot. Validate the
+          // id so this proxy can only ever address a runner slot, never an arbitrary container
+          // name.
           const instance = url.searchParams.get("instance") ?? "runner-1";
           if (!/^runner-\d+$/.test(instance)) return new Response("bad instance", { status: 422 });
           const id = env.NUCLEIC_RUNNER_CONTAINERS.get(

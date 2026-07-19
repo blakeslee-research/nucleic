@@ -66,6 +66,23 @@
 > membership, virtualization tiers, intelligence delegation, the credential mesh, and the
 > runner fleet + Settings surface.
 >
+> **(2026-07-19) Pairing lifecycle hardened — re-mintable codes, orphan adoption, prune.** The
+> one-shot mint→serve→burn pairing endpoint composed badly with the fleet model: any consumer
+> failure after the burn (a dropped proxy response, a failed join) dead-ended the runner in 410
+> "stop and provision again", and a **wake-hook reboot** (per-boot identity rotation, no device
+> running the join choreography) produced a permanent *orphan* — "ready" in the pool, absent
+> from the mesh, undispatchable, holding a slot. Changes: (1) `nucleicd`'s `GET /pairing` now
+> mints a **fresh one-time code per call** (each code is still single-use; the endpoint is only
+> reachable through the pool-credential-gated DO proxy, and a credential holder could always
+> provision a fresh runner anyway, so re-minting grants no new power); (2) heartbeats' `roomId`
+> is now **stored on the instance record** and exposed in `GET /v1/pool/status`, so a device can
+> tell a joined runner from an orphan; (3) `provisionAndJoinRunner` **adopts** (pairs + joins) a
+> ready runner whose roomId isn't a paired device before booting another slot, and Settings
+> flags such rows "not in mesh — Provision to link"; (4) new `POST /v1/pool/prune` (Worker) /
+> `POST /prune` (DO) deletes stopped registry rows — Settings ▸ "Delete stopped" drives it. The
+> 410 client path survives only for runners on older images and no longer claims success just
+> because some other cloud peer is live.
+>
 > **(2026-07-18) Scaling model reshaped — fleet of runner peers, not sandboxes in one host.** The
 > "Maximum containers" setting became **"Maximum runners"** (`nucleic.runner.maxRunners`). A pool
 > no longer runs one host-of-record `nucleicd` that fans sessions across sibling sandbox

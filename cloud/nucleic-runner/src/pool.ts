@@ -80,6 +80,12 @@ export interface InstanceRecord {
   lastSeenAt: number;
   /** Last moment the runner had ≥1 session (ms) — drives idle reaping. */
   lastActiveAt: number;
+  /** The runner's relay roomId (= its mesh HostID), from its heartbeats. This is how a device
+   * holding the pool credential tells a mesh-joined runner from an orphan (e.g. a wake-hook
+   * reboot whose fresh identity nobody has paired yet): a `ready` instance whose roomId isn't a
+   * connected mesh peer needs its pairing pulled + joined. Absent until the first heartbeat
+   * that carries one (and on records from older Workers). */
+  roomId?: string;
 }
 
 /** A `ready` runner silent this long is gone or wedged — reap it (dead capacity otherwise holds a
@@ -196,6 +202,9 @@ export class RunnerPoolCore {
       case "POST /stop":
         if (!isPool) return new Response("forbidden", { status: 403 });
         return this.stopAll();
+      case "POST /prune":
+        if (!isPool) return new Response("forbidden", { status: 403 });
+        return this.prune();
       case "POST /heartbeat":
         if (!instanceAuth) return new Response("forbidden", { status: 403 });
         return this.heartbeat(instanceAuth, await readJson(request));
@@ -306,12 +315,22 @@ export class RunnerPoolCore {
     return json({ stopped: instances.length });
   }
 
+  /** Delete every stopped runner record. A stopped row holds no container — it's pure
+   * bookkeeping (its slot is already reusable via `nextSlot`) — but rows otherwise accumulate
+   * in the Settings list forever. Live records are untouched. */
+  private async prune(): Promise<Response> {
+    const instances = await this.instances();
+    const kept = instances.filter((i) => i.state !== "stopped");
+    if (kept.length !== instances.length) await this.saveInstances(kept);
+    return json({ removed: instances.length - kept.length });
+  }
+
   /** Runner liveness + fencing. A heartbeat whose epoch doesn't match the registry's record for
    * that slot is a zombie (the slot was re-booted since) and gets 409 — the container must exit,
    * never write. An accepted heartbeat re-mints the instance token. */
   private async heartbeat(
     instanceId: string,
-    body: { epoch?: unknown; sessions?: unknown; state?: unknown } | null,
+    body: { epoch?: unknown; sessions?: unknown; state?: unknown; roomId?: unknown } | null,
   ): Promise<Response> {
     const instances = await this.instances();
     const record = instances.find((i) => i.instanceId === instanceId);
@@ -323,6 +342,10 @@ export class RunnerPoolCore {
       typeof body.sessions === "number" && Number.isFinite(body.sessions)
         ? Math.max(0, Math.floor(body.sessions))
         : record.sessions;
+    // The runner's mesh identity (relay roomId), validated like wake.ts's mapping — status
+    // exposes it so a device can tell a joined runner from an orphan needing adoption.
+    const roomId =
+      typeof body.roomId === "string" && /^[0-9a-f]{64}$/.test(body.roomId) ? body.roomId : record.roomId;
     const now = this.now();
     const next = instances.map((i) =>
       i.instanceId === instanceId
@@ -330,6 +353,7 @@ export class RunnerPoolCore {
             ...i,
             state: "ready" as const,
             sessions,
+            roomId,
             lastSeenAt: now,
             lastActiveAt: sessions > 0 ? now : i.lastActiveAt,
           }

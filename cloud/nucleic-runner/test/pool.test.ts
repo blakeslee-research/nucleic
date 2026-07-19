@@ -336,11 +336,61 @@ test("stop stops every live runner and zeroes sessions", async () => {
   }
 });
 
+test("heartbeat records the runner's mesh roomId; a reboot clears it (fresh identity)", async () => {
+  let now = NOW;
+  const { core } = makeCore({ now: () => now });
+  const room = "ab".repeat(32);
+  await core.fetch(req("POST", "/provision", "pool"));
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0, roomId: room }));
+  let status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    instances: Array<{ roomId?: string }>;
+  };
+  assert.equal(status.instances[0].roomId, room);
+
+  // A malformed roomId is dropped; the recorded one survives a roomId-less heartbeat.
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0, roomId: "nope" }));
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0 }));
+  status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    instances: Array<{ roomId?: string }>;
+  };
+  assert.equal(status.instances[0].roomId, room);
+
+  // A reboot of the slot mints a fresh in-container identity — the old roomId must not linger
+  // (a device would mistake the orphan for already-joined).
+  now += HEARTBEAT_STALE_MS + 1;
+  await core.fetch(req("POST", "/wake", "pool", { instanceId: "runner-1" }));
+  status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    instances: Array<{ roomId?: string }>;
+  };
+  assert.equal(status.instances[0].roomId, undefined);
+});
+
+test("prune deletes stopped rows only, freeing the list without touching live runners", async () => {
+  const { core } = makeCore();
+  await core.fetch(req("POST", "/provision", "pool")); // runner-1
+  await core.fetch(req("POST", "/provision", "pool")); // runner-2
+  await core.fetch(req("POST", "/stop", "pool")); // both stopped
+  await core.fetch(req("POST", "/provision", "pool")); // runner-1 reborn (live)
+
+  const pruned = await bodyOf(await core.fetch(req("POST", "/prune", "pool")));
+  assert.equal(pruned.removed, 1); // only the stopped runner-2 row
+  const status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    instances: Array<{ instanceId: string; state: string }>;
+  };
+  assert.deepEqual(status.instances.map((i) => i.instanceId), ["runner-1"]);
+  assert.notEqual(status.instances[0].state, "stopped");
+
+  // Idempotent — nothing left to remove.
+  const again = await bodyOf(await core.fetch(req("POST", "/prune", "pool")));
+  assert.equal(again.removed, 0);
+});
+
 test("management verbs require pool auth; heartbeat requires instance auth", async () => {
   const { core } = makeCore();
   assert.equal((await core.fetch(req("GET", "/status", "instance:runner-1"))).status, 403);
   assert.equal((await core.fetch(req("PATCH", "/settings", "instance:runner-1", {}))).status, 403);
   assert.equal((await core.fetch(req("POST", "/provision", "instance:runner-1"))).status, 403);
+  assert.equal((await core.fetch(req("POST", "/prune", "instance:runner-1"))).status, 403);
   assert.equal((await core.fetch(req("POST", "/heartbeat", "pool", { epoch: 1 }))).status, 403);
   assert.equal((await core.fetch(req("POST", "/heartbeat", "", { epoch: 1 }))).status, 403);
 });

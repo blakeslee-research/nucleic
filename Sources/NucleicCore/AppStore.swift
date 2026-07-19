@@ -8422,9 +8422,11 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Add one Covalence Cloud runner to the fleet and complete its mesh join hands-free
-    /// (docs/COVALENCE_RUNNER.md §3): provision one more runner (demand-driven scale-up, up to
-    /// `RunnerSettings.maxRunners`) → wait for that runner's first heartbeat → pull its one-shot
+    /// Ensure one more Covalence Cloud runner is in the mesh, hands-free
+    /// (docs/COVALENCE_RUNNER.md §3). First choice is **adoption**: a live runner whose mesh
+    /// identity nobody has paired (a wake-hook reboot's fresh identity) is joined in place.
+    /// Otherwise provision one more runner (demand-driven scale-up, up to
+    /// `RunnerSettings.maxRunners`) → wait for that runner's first heartbeat → pull a one-time
     /// pairing payload (retrying while nucleicd's control endpoint comes up) → `joinMesh` with it.
     /// Single-flight, so the Settings "Provision" button and an auto-provision from the composer
     /// collapse into one run. Returns true once the new runner is in the mesh;
@@ -8444,6 +8446,15 @@ public final class AppStore: ConflictArbiter {
 
     private func runProvisionAndJoin() async -> Bool {
         let client = runnerPoolClient()
+        // Adopt before growing: a `ready` runner whose mesh identity this device has never
+        // paired is an orphan — a wake-hook reboot rotates the runner's identity and nothing
+        // completes the join for it, so it sits "online" in the pool yet unreachable for
+        // dispatch, holding a slot. Joining it in place both heals it and avoids booting yet
+        // another runner beside it.
+        if let orphan = await unjoinedReadyRunner(client) {
+            runnerProvisionPhase = .pairing
+            return await pairAndJoinRunner(client, instance: orphan)
+        }
         runnerProvisionPhase = .booting
         let instanceId: String
         do {
@@ -8466,6 +8477,20 @@ public final class AppStore: ConflictArbiter {
         }
         runnerProvisionPhase = .pairing
         return await pairAndJoinRunner(client, instance: instanceId)
+    }
+
+    /// The first live (`ready`, fresh-heartbeat) runner whose reported mesh identity (`roomId`,
+    /// carried on its heartbeats) isn't a device this Mac has paired — an orphan to adopt
+    /// instead of growing the fleet. Nil when every live runner is already in the mesh, the
+    /// status fetch fails, or the Worker predates the roomId field.
+    private func unjoinedReadyRunner(_ client: RunnerPoolClient) async -> String? {
+        guard let status = try? await client.status() else { return nil }
+        let known = Set(pairedDevices.map(\.deviceID))
+        return status.instances.first { instance in
+            guard instance.state == "ready", !instance.stale,
+                  let room = instance.roomId else { return false }
+            return room != syncHostID && !known.contains(room)
+        }?.instanceId
     }
 
     /// Poll the pool until the given runner slot's first heartbeat lands (`ready`, not stale). A
@@ -8499,21 +8524,22 @@ public final class AppStore: ConflictArbiter {
                     return false
                 }
             } catch RunnerPoolClient.Error.pairingUnavailable(let status) where status == 410 {
-                // One-shot already served this boot: either the runner is already in the mesh
-                // (success) or the earlier consumer lost it and only a restart re-arms it.
-                if hasLiveCloudRunnerPeer {
-                    runnerProvisionPhase = .joined
-                    return true
-                }
+                // Only a runner on an older image burns its single pairing code (current
+                // nucleicd mints a fresh one per pull). Nothing on this Mac consumed it (the
+                // choreography is single-flighted), so report the wedge honestly — the old
+                // "some cloud runner is live ⇒ joined" shortcut masked exactly this failure,
+                // leaving an unjoined runner holding a slot.
                 runnerProvisionPhase = .failed(
-                    "This runner's one-shot pairing code was already used. Stop the runner and provision again.")
+                    "This runner's pairing code was already used and its image is too old to "
+                    + "mint another. Stop runners, then provision again for a fresh boot.")
                 return false
             } catch {
                 try? await Task.sleep(for: .seconds(2))
             }
         }
         runnerProvisionPhase = .failed(
-            "Couldn't fetch the pairing code from the runner — Stop and provision again to re-arm it.")
+            "Couldn't fetch a pairing code from the runner — it may still be coming up. "
+            + "Provision again in a moment; the fleet adopts the same runner rather than adding another.")
         return false
     }
 
