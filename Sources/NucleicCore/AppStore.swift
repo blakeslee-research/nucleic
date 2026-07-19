@@ -9582,7 +9582,10 @@ extension AppStore: SyncHostBridge {
             // Mesh-wide credential deletion (REMOTE_AGENT_LOGIN follow-up): every
             // AppStore-backed host lands `credentialRevoke` — a runner clears its landed files,
             // a cockpit Mac its Keychain stores — records the tombstone, and fans it out.
-            canRevokeCredentials: true)
+            canRevokeCredentials: true,
+            // Remote stall resolution: every AppStore-backed host runs the commands whose stalls
+            // the alert reports, so it can honor a remote Kill / Keep-waiting (`resolveProcessStall`).
+            canResolveProcessStall: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -10731,6 +10734,16 @@ extension AppStore: SyncHostBridge {
         meshMessageWaiters.removeValue(forKey: id)?
             .continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"interrupted\"}")
         await controller.interrupt()
+    }
+
+    public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {
+        guard controllers[id] != nil else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        // Reuse the same path the Mac's own transcript buttons take: mark the alert resolved so its
+        // row retires (locally and for every subscriber, via the resolution note the backend emits)
+        // and tear down / dismiss on the running controller.
+        await resolveProcessStall(stallID, kill: kill, inSession: id)
     }
 
     public func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {

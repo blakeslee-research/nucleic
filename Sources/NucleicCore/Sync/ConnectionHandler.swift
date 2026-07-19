@@ -422,6 +422,14 @@ actor ConnectionHandler {
         case .interrupt(let id):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.interrupt(id) }
+        case .resolveProcessStall(let id, let stallID, let kill):
+            // A remote surface resolved a "host command looks hung" alert — Kill (tear down the
+            // command's process tree) or Keep-waiting (dismiss). Control scope, matching the Mac's
+            // own in-transcript buttons. Gated client-side on `canResolveProcessStall`.
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) {
+                try await self.bridge.resolveProcessStall(id, stallID: stallID, kill: kill)
+            }
         case .listDashboard:
             send(.dashboard(await bridge.dashboardSnapshot()))
         case .listPeers:
