@@ -42,6 +42,7 @@ struct SettingsView: View {
                 sidebarSection(.agents)
                 sidebarSection(.environments)
                 sidebarSection(.connectivity)
+                sidebarSection(.core)
             }
             // Fixed sidebar width: 30% narrower than the main-app sidebar. Equal min/ideal/max sets the
             // SwiftUI hint; the hard pin (non-draggable divider) is enforced in AppKit via
@@ -101,6 +102,7 @@ struct SettingsView: View {
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
         case .covalence: RemoteSettingsTab()
+        case .carbon: CarbonSettingsTab()
         }
     }
 }
@@ -120,6 +122,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case git = 9
     case covalence = 10
     case usage = 11
+    case carbon = 12
 
     var id: Int { rawValue }
 
@@ -137,6 +140,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .git: "Git"
         case .covalence: "Covalence"
         case .usage: "Usage"
+        case .carbon: "Carbon"
         }
     }
 
@@ -154,6 +158,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .git: "arrow.triangle.branch"
         case .covalence: "circle.dotted.and.circle"
         case .usage: "gauge.with.dots.needle.67percent"
+        case .carbon: "atom"
         }
     }
 }
@@ -165,6 +170,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
     case agents
     case environments
     case connectivity
+    case core
 
     var id: Int { rawValue }
 
@@ -174,6 +180,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .agents: "Agents & AI"
         case .environments: "Environments"
         case .connectivity: "Connectivity"
+        case .core: "Core"
         }
     }
 
@@ -181,8 +188,12 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         switch self {
         case .interface: [.general, .appearance, .notifications, .chats]
         case .agents: [.agents, .usage, .intelligence]
-        case .environments: [.sandbox, .virtualMachines, .control]
-        case .connectivity: [.git, .covalence]
+        case .environments: [.sandbox, .virtualMachines]
+        case .connectivity: [.git]
+        // Carbon (the data layer), Covalence (the transport it rides), and Control (mesh access)
+        // are Nucleic's backbone — grouped together, in dependency order: what's stored, how it
+        // moves, who may reach it.
+        case .core: [.carbon, .covalence, .control]
         }
     }
 }
@@ -2742,6 +2753,116 @@ private struct RemoteSettingsTab: View {
                 try? report.write(to: url, atomically: true, encoding: .utf8)
             }
         }
+    }
+}
+
+/// The **Carbon** pane. Carbon keeps encrypted, content-addressed **Copies** (the shards' brand
+/// name) of each project's uncommitted work replicated across the Covalence mesh, so a session
+/// survives a device dying — see `docs/CARBON_SHARDING.md`. The data layer itself ships in a later
+/// update; this pane persists the user's intent (storage role, budget, cadence, network policy) to
+/// the spec's `nucleic.carbon.*` keys so it's live the moment the backend lands, and offers the
+/// Carbon Viewer for inspecting where Copies live.
+private struct CarbonSettingsTab: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage(CarbonSettings.enabledKey) private var carbonEnabled = CarbonSettings.enabledDefault
+    @AppStorage(CarbonSettings.storageModeKey) private var storageModeRaw = CarbonStorageMode.optimize.rawValue
+    @AppStorage(CarbonSettings.diskCapGiBKey) private var diskCapGiB = CarbonSettings.diskCapGiBDefault
+    @AppStorage(CarbonSettings.snapshotSecondsKey) private var snapshotSeconds = CarbonSettings.snapshotSecondsDefault
+    @AppStorage(CarbonSettings.relayAllowedKey) private var relayAllowed = CarbonSettings.relayAllowedDefault
+    @AppStorage(CarbonSettings.paranoidModeKey) private var paranoidMode = CarbonSettings.paranoidModeDefault
+
+    private var storageMode: CarbonStorageMode {
+        CarbonStorageMode(rawValue: storageModeRaw) ?? .optimize
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Carbon Copies", isOn: $carbonEnabled)
+                Text("Keeps encrypted Carbon Copies of each project's uncommitted work — the "
+                    + "live files and staged changes a session hasn't committed yet — replicated "
+                    + "across your Covalence mesh. If a device dies or loses its disk, any of your "
+                    + "other Macs or runners can rebuild the session from its Copies.")
+                    .settingsCaption()
+            }
+
+            Group {
+                Section("Storage on this Mac") {
+                    Picker("This Mac keeps", selection: Binding(
+                        get: { storageMode },
+                        set: { storageModeRaw = $0.rawValue }
+                    )) {
+                        Text("All Carbon Copies").tag(CarbonStorageMode.all)
+                        Text("Optimized storage").tag(CarbonStorageMode.optimize)
+                    }
+                    .pickerStyle(.segmented)
+                    Text(storageMode.explanation)
+                        .settingsCaption()
+
+                    if storageMode == .optimize {
+                        Stepper(
+                            "Disk budget: \(diskCapGiB) GB",
+                            value: $diskCapGiB,
+                            in: 1...512,
+                            step: 1)
+                        Text("The most disk Carbon Copies may use on this Mac. At the cap, Carbon "
+                            + "stops taking on new Copies for the least-needed projects and marks "
+                            + "them \u{201C}not protected\u{201D} rather than dropping data you might "
+                            + "still roll back to.")
+                            .settingsCaption()
+                    }
+                }
+
+                Section("Snapshots") {
+                    Stepper(
+                        "Capture every \(snapshotSeconds) seconds",
+                        value: $snapshotSeconds,
+                        in: CarbonSettings.snapshotSecondsRange,
+                        step: 5)
+                    Text("How often a live session's uncommitted state is captured while you work "
+                        + "(also always at the end of every turn). More frequent means less can be "
+                        + "lost if a device dies — at most this interval — but a little more churn.")
+                        .settingsCaption()
+                }
+
+                Section("Network") {
+                    Toggle("Sync Copies over the relay", isOn: $relayAllowed)
+                    Text("When your devices can't reach each other directly, small Copy updates "
+                        + "(up to 4 MB) travel through Nucleic's encrypted relay. Turn off to keep "
+                        + "Copies on your local network / tailnet only — Copies still sync, just not "
+                        + "while devices are apart.")
+                        .settingsCaption()
+                    Toggle("Paranoid mode (shard everything)", isOn: $paranoidMode)
+                    Text("Copies every object needed to rebuild a project rather than trusting its "
+                        + "Git remote to still have the shared history. Maximum resilience, more "
+                        + "storage and bandwidth. Applies to newly enrolled projects.")
+                        .settingsCaption()
+                }
+            }
+            .disabled(!carbonEnabled)
+            .opacity(carbonEnabled ? 1 : 0.5)
+
+            // Outside the enable gate on purpose: the viewer is a read-only diagnostic, and you most
+            // want it exactly when deciding whether to turn Carbon on or figuring out why a project
+            // isn't protected.
+            Section {
+                Button {
+                    CarbonViewerWindowController.shared.open(store: store)
+                } label: {
+                    Label("Open Carbon Viewer", systemImage: "square.stack.3d.up")
+                }
+                Text("Shows the current state of the Carbon data layer: which Carbon Copies are "
+                    + "stored on this Mac and which live on your other devices, with each project's "
+                    + "durability at a glance.")
+                    .settingsCaption()
+            } footer: {
+                Text("Carbon never copies files your project ignores via .gitignore, and its "
+                    + "~\(snapshotSeconds)s snapshot window means your most recent edits may be "
+                    + "re-derived by the agent rather than byte-restored. The Carbon data layer "
+                    + "ships in a later update; these settings are saved and take effect when it does.")
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 
