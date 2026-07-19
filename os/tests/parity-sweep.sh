@@ -65,15 +65,15 @@ allow_filter "$tmp/removed.all" > "$tmp/unexplained" || true
 echo "PATH: $(wc -l < "$tmp/ref.path") reference, $(wc -l < "$tmp/cand.path") candidate," \
      "$(wc -l < "$tmp/removed.path") removed, $added_path added"
 echo "npm globals removed: $(wc -l < "$tmp/removed.npm")"
-if [ -s "$tmp/removed.all" ]; then
-  echo "--- removed (before allowlist) ---"
-  cat "$tmp/removed.all"
-fi
 
 if [ -s "$tmp/unexplained" ]; then
   echo "PARITY FAILURE — present in $REF, missing from $CAND, not allowlisted:" >&2
   cat "$tmp/unexplained" >&2
   echo "(fix the image, or add to $ALLOW with a comment explaining the removal)" >&2
   exit 1
+fi
+if [ -s "$tmp/removed.all" ]; then
+  echo "--- deliberate removals (allowlisted) ---"
+  cat "$tmp/removed.all"
 fi
 echo "parity OK"

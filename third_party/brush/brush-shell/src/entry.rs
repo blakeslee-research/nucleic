@@ -307,7 +307,8 @@ async fn run_async(
 
         #[cfg(feature = "minimal")]
         InputBackendType::Minimal => {
-            let mut input_backend = brush_interactive::MinimalInputBackend;
+            let parser_options = shell.lock().await.parser_options();
+            let mut input_backend = brush_interactive::MinimalInputBackend::new(parser_options);
             run_in_shell(&shell, args.clone(), &mut input_backend, &ui_options).await
         }
         #[cfg(not(feature = "minimal"))]
