@@ -1127,6 +1127,61 @@ struct SessionControllerTests {
         #expect(repo.read("parent.txt", in: worktree.path) == "parent work\n")   // parentTarget merge stuck
         #expect(repo.read("hot.txt", in: worktree.path) == "local change\n")     // conflict aborted, edit intact
     }
+
+    /// Regression for the re-ground livelock (LOCKING §4.5 "at most once per file per session").
+    /// The §4.4 reconcile loop can release the lock between a re-ground and the agent's re-issue,
+    /// so the retried acquire re-runs update-on-grant from scratch. With the agent's uncommitted
+    /// edit dirty-refusing the merge, `HEAD` never advances and the stateless commit-to-commit
+    /// detection re-reported the same divergence forever — re-ground, release, re-ground, … The
+    /// per-session parent-blob memory must make the second call `.clean` for the same parent
+    /// content, and re-fire only when the parent moves the file *again*.
+    @Test func updateFromParentRegroundsOncePerParentContent() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = GitWorktreeManager(now: { fixedNow })
+
+        try repo.write("hot.txt", "v1\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "seed hot.txt"])
+        let project = repo.project()
+        let worktree = try await manager.create(
+            for: .generate(), in: project, base: "main", slug: "reground")
+
+        // The parent advances the file the agent is editing; the agent's own uncommitted edit to
+        // it makes every `git merge` dirty-refuse, so HEAD never absorbs the parent commit.
+        try repo.write("hot.txt", "v2\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "parent advances hot.txt"])
+        try repo.write("hot.txt", "agent edit\n", in: worktree.path)
+
+        let (controller, _, cleanup) = try makeController(
+            backend: ScriptedBackend { _, _ in },
+            worktreeManager: manager, project: project, worktree: worktree)
+        defer { cleanup() }
+
+        // First acquire: the parent moved the requested file → re-ground once.
+        let first = await controller.updateFromParent(requestedFiles: ["hot.txt"])
+        guard case .changed(let files, _) = first else {
+            Issue.record("expected .changed, got \(first)"); return
+        }
+        #expect(files == ["hot.txt"])
+
+        // The re-issue (after any lock release/re-acquire): same parent content → clean. This is
+        // the call that used to re-ground forever.
+        #expect(await controller.updateFromParent(requestedFiles: ["hot.txt"]) == .clean)
+        #expect(await controller.updateFromParent(requestedFiles: ["hot.txt"]) == .clean)
+
+        // The parent moves the file again — new content the agent hasn't seen → re-fires.
+        try repo.write("hot.txt", "v3\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "parent advances hot.txt again"])
+        let after = await controller.updateFromParent(requestedFiles: ["hot.txt"])
+        guard case .changed(let filesAfter, _) = after else {
+            Issue.record("expected .changed after a fresh parent move, got \(after)"); return
+        }
+        #expect(filesAfter == ["hot.txt"])
+        #expect(repo.read("hot.txt", in: worktree.path) == "agent edit\n")  // dirty edit never clobbered
+    }
 }
 
 @Suite("SessionStatus — state machine")

@@ -205,6 +205,10 @@ public protocol ConflictArbiter: AnyObject, Sendable {
     /// shim or bash-tracer report). The arbiter classifies it and records it into the command
     /// activity feed + structured log. No-op outside Nucleic Control.
     @MainActor func observeCommand(sessionID: SessionID, call: MCPApprovalServer.CommandReportCall) async
+    /// A ground-truth event the nash agent shell observed for `sessionID` (an exec-gate report; the
+    /// `POST /shell-event` route). The arbiter converges exec events onto the command/git/gh feeds
+    /// (docs/NASH.md §9) and records shell state changes. No-op outside Nucleic Control.
+    @MainActor func observeShellEvent(sessionID: SessionID, call: MCPApprovalServer.ShellReportCall) async
     /// Try to claim a host-run slot for `sessionID` before a `host_exec` command runs on the shared
     /// host (HOST_EXEC §concurrency). Registers the command as running and returns `.clear` when no
     /// *similar* command is already running in another session (the fuzzy

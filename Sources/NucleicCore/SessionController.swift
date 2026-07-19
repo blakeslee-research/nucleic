@@ -47,6 +47,10 @@ public actor SessionController {
     /// `nucleic_subscribe_topic` on every run when supplied (the app supplies it only while the
     /// Settings toggle is on).
     private let meshMessagingHandlers: MeshMessagingHandlers?
+    /// Monitor event delivery sink (mesh-independent) — exposed as `nucleic_monitor` on every run
+    /// when supplied. The app supplies it unconditionally; the backend uses it to re-invoke this
+    /// session as a fresh turn when an armed monitor fires. See `MonitorEventSink`.
+    private let monitorEventSink: MonitorEventSink?
     /// App-wide serialized Claude OAuth broker. Nil in tests and host-only configurations.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
 
@@ -84,6 +88,7 @@ public actor SessionController {
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessagingHandlers: MeshMessagingHandlers? = nil,
+        monitorEventSink: MonitorEventSink? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         initialHistory: [AgentEvent] = [],
         now: @escaping @Sendable () -> Date = { Date() }
@@ -102,6 +107,7 @@ public actor SessionController {
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessagingHandlers = meshMessagingHandlers
+        self.monitorEventSink = monitorEventSink
         self.claudeCredentialBroker = claudeCredentialBroker
         self.history = initialHistory  // replayed transcript for a resumed session
         self.now = now
@@ -1028,6 +1034,7 @@ public actor SessionController {
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
+            monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.start(run), injectingUserText: prompt.plainText)
     }
@@ -1061,6 +1068,7 @@ public actor SessionController {
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
+            monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt)
         consume(backend.resume(spec), injectingUserText: nil)
     }
@@ -1226,6 +1234,7 @@ public actor SessionController {
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
+                monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.resume(spec), injectingUserText: nil)
         } else {
@@ -1247,6 +1256,7 @@ public actor SessionController {
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
+                monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserText: nil)
         }
@@ -1720,13 +1730,25 @@ public actor SessionController {
             onStash: onStash, onSync: onSync, onSigned: onSigned)
     }
 
+    /// `"<ref>:<path>"` → the parent-side blob sha this session was last re-grounded on. Makes the
+    /// re-ground idempotent per parent content (LOCKING §4.5 "at most once per file per session")
+    /// *independently of the lock staying held*: the §4.4 reconcile loop can release the lock
+    /// between the re-ground (whose denied edit leaves the file matching the parent, so
+    /// `unmergedFiles` drops it) and the agent's re-issue. The retried acquire then re-runs
+    /// update-on-grant, and — when the merge dirty-refuses, so `HEAD` never advances past the
+    /// detection diff — the same divergence would be re-detected forever, livelocking the agent in
+    /// re-ground/release cycles. Detection is stateless; this memory is what terminates the loop.
+    /// Mirrors `NvrsionTrunk.observed`, the trunk path's equivalent (NVRSION §3.2).
+    private var regroundedParentBlobs: [String: String] = [:]
+
     /// Update-on-grant (LOCKING §4.5): bring the session's worktree up to date before it proceeds,
     /// reconciling against each ref in `updateOnGrantSources` in order — the fork base / cascade
     /// parent (`parentTarget`), then the ship destination (`shipTarget`) when it diverges — scoped to
     /// `requestedFiles` (the files it's acquiring). `.clean` when up to date, merged cleanly with none
     /// of those files touched, or worktree-less; `.changed` (lock kept) when a reconciled ref moved one
-    /// of them — the host re-grounds the agent; `.conflicted` (lock kept, session paused) on the first
-    /// real merge conflict (any earlier clean merge stays applied).
+    /// of them past content this session was already re-grounded on — the host re-grounds the agent;
+    /// `.conflicted` (lock kept, session paused) on the first real merge conflict (any earlier clean
+    /// merge stays applied).
     func updateFromParent(requestedFiles: [String]) async -> LockUpdateResult {
         guard let (manager, worktree) = try? gitContext(), let project else { return .clean }
         var movedFiles: [String] = []
@@ -1736,8 +1758,18 @@ public actor SessionController {
                 worktree, parentRef: ref, requestedFiles: requestedFiles)
             else { continue }
             if !update.conflicts.isEmpty { return .conflicted(update.conflicts.map(\.path)) }
-            movedFiles.append(contentsOf: update.changedFiles)
-            if !update.diff.isEmpty { diffs.append(update.diff) }
+            var fresh: [String] = []
+            for file in update.changedFiles {
+                let key = "\(ref.value):\(file)"
+                let blob = update.changedBlobs[file] ?? ""
+                guard regroundedParentBlobs[key] != blob else { continue }  // already re-grounded on it
+                regroundedParentBlobs[key] = blob
+                fresh.append(file)
+            }
+            movedFiles.append(contentsOf: fresh)
+            // The diff is scoped to the ref's full changed set; surface it only when something
+            // fresh survived (a wholly-filtered ref must read as clean, or the loop re-forms).
+            if !fresh.isEmpty, !update.diff.isEmpty { diffs.append(update.diff) }
         }
         let moved = Array(Set(movedFiles)).sorted()
         if moved.isEmpty { return .clean }

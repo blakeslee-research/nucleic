@@ -236,6 +236,8 @@ public actor ContainerManager {
     }
 
     public func finished(name: String) {}
+    public func holdForBackgroundWait(_ session: SessionID) {}
+    public func releaseBackgroundWait(_ session: SessionID) {}
     public func isRunning(name: String) async -> Bool { false }
     public func stopAgentContainer(name: String) async {}
     public func removeAgentContainer(name: String) async -> Bool { false }
@@ -378,6 +380,8 @@ public actor MacVMManager {
     }
 
     public func finished(name: String) async {}
+    public func holdForBackgroundWait(_ session: SessionID) {}
+    public func releaseBackgroundWait(_ session: SessionID) {}
     public func suspendIfIdle(_ session: SessionID) async {}
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? { nil }
     public func restart(_ session: SessionID) async {}

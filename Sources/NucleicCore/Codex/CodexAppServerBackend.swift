@@ -268,6 +268,9 @@ public actor CodexAppServerBackend: AgentBackend {
                     await server.registerCommandReport(token: token) { [weak self] call in
                         Task { await self?.handleCommandReport(call) }
                     }
+                    await server.registerShellReport(token: token) { [weak self] call in
+                        Task { await self?.handleShellReport(call) }
+                    }
                     await platformToolRuntime.configurePlatformToolRuntime(for: run) {
                         [weak self] kind, nativeType in
                         Task { await self?.emit(kind, nativeType: nativeType) }
@@ -536,6 +539,12 @@ public actor CodexAppServerBackend: AgentBackend {
     private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
+    }
+
+    /// Forward a nash agent-shell event (`/shell-event`) for the feeds (docs/NASH.md §9).
+    private func handleShellReport(_ call: MCPApprovalServer.ShellReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeShellEvent(sessionID: sessionID, call: call)
     }
 
     private func interruptCurrentTurn() async {

@@ -40,7 +40,7 @@ struct HostExecToolCard: View {
         guard let parsed else { return false }
         if parsed.workingDirectory != nil || parsed.invocations.count > 1 { return true }
         return parsed.invocations.contains {
-            !$0.flags.isEmpty || !$0.arguments.isEmpty || !$0.env.isEmpty
+            $0.control != nil || !$0.flags.isEmpty || !$0.arguments.isEmpty || !$0.env.isEmpty
         }
     }
     /// A host-run `git commit` — surfaced as a structured commit card (subject + Markdown body),
@@ -152,8 +152,10 @@ struct HostCommandBreakdown: View {
     /// (program + actions + every env/flag/operand spelled out); a *chain* collapses to one
     /// compact line per command so a long pipeline stays short, not a tall stack of blocks.
     @ViewBuilder private var steps: some View {
-        if summary.invocations.count <= 1 {
-            if let only = summary.invocations.first { invocationView(only) }
+        // A lone *program* gets the full block; a lone control-flow header (or any chain) uses the
+        // compact step list, which renders the loop/conditional header as one glyphed line.
+        if summary.invocations.count == 1, let only = summary.invocations.first, only.control == nil {
+            invocationView(only)
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(summary.invocations.prefix(Self.maxVisibleSteps))) { inv in
@@ -197,9 +199,11 @@ struct HostCommandBreakdown: View {
         (inv.env.map(\.display) + inv.flags.map(\.display) + inv.arguments).joined(separator: " ")
     }
 
-    /// The leading glyph for a compacted step: a delete/elevation marker takes priority so the
-    /// risky step is unmistakable; otherwise a plain terminal glyph.
+    /// The leading glyph for a compacted step: a loop/conditional header gets a control-flow glyph;
+    /// a delete/elevation marker takes priority so the risky step is unmistakable; otherwise a
+    /// plain terminal glyph.
     private func stepGlyph(_ inv: HostCommandSummary.Invocation) -> String {
+        if let control = inv.control { return control.kind == .loop ? "repeat" : "arrow.triangle.branch" }
         if inv.destructive { return "trash" }
         if inv.elevated { return "lock.shield" }
         return "terminal"

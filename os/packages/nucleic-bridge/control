@@ -1,0 +1,12 @@
+Package: nucleic-bridge
+Version: @VERSION@
+Architecture: all
+Maintainer: Nucleic <accounts@abkslm.com>
+Section: net
+Priority: optional
+Depends: nodejs
+Description: in-container control bridge (docs/VSOCK_CONTROL_PLANE.md)
+ Loopback TCP to the vsock-relayed host control socket, so the agent and the
+ interceptor shims reach the host approval server with no IP listener.
+ Launched by naros-init (or the container's root init) only when Nucleic
+ relays a control socket in.

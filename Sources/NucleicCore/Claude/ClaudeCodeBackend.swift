@@ -273,6 +273,81 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var platformToolEventSink: (@Sendable (AgentEvent.Kind, String?) -> Void)?
     public private(set) var backendSessionID: String?
 
+    // MARK: - Monitor state (nucleic_monitor)
+
+    /// The maximum number of `nucleic_monitor` watches a session may run at once — a backstop so a
+    /// runaway loop of arm calls can't spawn unbounded background processes.
+    static let maxConcurrentMonitors = 8
+    /// Per-monitor cap on delivered events before the watch is auto-stopped, mirroring the native
+    /// tool's "monitors that produce too many events are automatically stopped" guard. Each event is
+    /// a full agent turn here, so an over-chatty monitor is both expensive and useless.
+    static let maxMonitorEvents = 200
+    /// How long lines are coalesced before one delivery, so a burst of output becomes a single turn
+    /// rather than one turn per line (delivery is far costlier here than the native in-session notice).
+    static let monitorCoalesceNanos: UInt64 = 400_000_000
+
+    /// How to spawn a monitor's command so it runs in the SAME environment as the agent's Bash tool:
+    /// inside the session's container when sandboxed, else on the host worktree. Captured at run
+    /// start (mirrors how `host_exec` captures its `workdir`) and reused for every monitor armed this
+    /// session — the container is session-lifetime, so its name stays valid across turns.
+    private struct MonitorSpawnContext: Sendable {
+        /// Logical container name, or nil for a host run.
+        let containerName: String?
+        /// The session container's spec (nil for a host run), so a monitor can hold its own activity
+        /// ref and keep the box alive past the arming turn (it would otherwise idle-stop and kill the
+        /// watch).
+        let cspec: ContainerSpec?
+        let workdir: String
+        let env: [String: String]
+        let uid: Int?
+        let gid: Int?
+    }
+    /// A monitor's event source: a spawned process (its stdout lines) or a WebSocket (its inbound
+    /// text frames). The WebSocket case is Darwin-only — NucleicCore also builds for the Linux
+    /// runner, where `URLSessionWebSocketTask` rides libcurl's absent experimental WS (the mesh uses
+    /// SwiftNIO there instead), so a `ws` monitor is refused on Linux with a clear fallback.
+    private enum MonitorSource {
+        case process(any ProcessHandle)
+        #if canImport(Darwin)
+        case webSocket(URLSessionWebSocketTask)
+        #endif
+    }
+    /// One armed monitor's live state. Held across turns (the watch outlives the ephemeral CLI turn
+    /// that armed it) and torn down only on stop/exit/timeout or session ``shutdown()``.
+    private final class MonitorRun {
+        let source: MonitorSource
+        /// Whether the source is a WebSocket (for end-note wording).
+        let isWebSocket: Bool
+        let description: String
+        /// Container whose activity ref this monitor holds (nil for a host / WebSocket run), balanced
+        /// once on end.
+        let pinnedContainerName: String?
+        var task: Task<Void, Never>?
+        var pending: [String] = []
+        var flushScheduled = false
+        var delivered = 0
+        var stopped = false
+        var containerReleased = false
+        init(
+            source: MonitorSource, isWebSocket: Bool, description: String,
+            pinnedContainerName: String?
+        ) {
+            self.source = source
+            self.isWebSocket = isWebSocket
+            self.description = description
+            self.pinnedContainerName = pinnedContainerName
+        }
+    }
+    /// The latest run's event sink — re-supplied each turn (the CLI doesn't persist `--allowedTools`
+    /// across `--resume`, so every turn re-registers). A monitor armed in an earlier turn delivers
+    /// through whatever sink the current turn installed; all sinks target the same session.
+    private var monitorEventSink: MonitorEventSink?
+    /// How to spawn monitor commands for this session; set at run start when the tool is registered.
+    private var monitorSpawnContext: MonitorSpawnContext?
+    /// Armed monitors by id. Survives `teardownRun()`; cleared only on ``shutdown()``.
+    private var activeMonitors: [String: MonitorRun] = [:]
+    private var monitorSeq: UInt64 = 0
+
     public init(
         configuration: Configuration = Configuration(),
         processHost: ProcessHost = ProcessHost(),
@@ -472,6 +547,25 @@ public actor ClaudeCodeBackend: AgentBackend {
                 subscribe: { topic in await mesh.subscribe(topic) },
                 waitForMessage: { topic, timeout in await mesh.waitForMessage(topic, timeout) })
         }
+        // Monitor bridge: `nucleic_monitor` — arm a background watch whose output re-invokes this
+        // session as fresh turns (the working replacement for the blocked provider-native `Monitor`).
+        // Present whenever the host wired an event sink. Capture how to spawn the watch in the same
+        // environment as the agent's Bash tool (its container when sandboxed, else the host worktree)
+        // — `activeContainerName` is already resolved (the container was brought up before this).
+        if let sink = run.monitorEventSink {
+            monitorEventSink = sink
+            monitorSpawnContext = MonitorSpawnContext(
+                containerName: activeContainerName,
+                cspec: run.container,
+                workdir: run.container?.workdir ?? run.worktree,
+                env: run.container?.env ?? [:],
+                uid: run.container?.runAsUID,
+                gid: run.container?.runAsGID)
+            await server.registerMonitor(token: token) { [weak self] call in
+                guard let self else { return "Session terminated." }
+                return await self.handleMonitorCall(call)
+            }
+        }
     }
 
     // MARK: - AgentBackend
@@ -504,6 +598,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
+            monitorEventSink: resume.monitorEventSink,
             appendSystemPrompt: resume.appendSystemPrompt)
         return makeStream(run: run, resumeArgs: args)
     }
@@ -550,6 +645,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     public func shutdown() async {
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")
+        // Kill any armed `nucleic_monitor` watches (their processes are owned by this actor, not the
+        // CLI, so they'd otherwise outlive the session as orphans).
+        await teardownMonitors()
         // Release this backend's OWN approval server — its loopback TCP listener (host runs) or
         // its per-session control socket (per-session containers), which would otherwise linger
         // on disk after the session ends. Never the registry's shared server (`runServer` on a
@@ -688,6 +786,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerCommandReport(token: token) { [weak self] call in
                     Task { await self?.handleCommandReport(call) }
                 }
+                // The nash agent shell's exec gate reports to `/shell-event` under the same
+                // gate/token (docs/NASH.md §6) — ground-truth exec/cd/export/fallback events for
+                // the feeds. Same fire-and-forget contract.
+                await server.registerShellReport(token: token) { [weak self] call in
+                    Task { await self?.handleShellReport(call) }
+                }
             }
             let mcpConfig = server.mcpConfigJSON(host: controlHost, port: port, token: token)
 
@@ -801,6 +905,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                 allowedTools.append(MCPApprovalServer.qualifiedMeshSendMessageToolName)
                 allowedTools.append(MCPApprovalServer.qualifiedMeshSubscribeTopicToolName)
                 allowedTools.append(MCPApprovalServer.qualifiedMeshWaitForMessageToolName)
+            }
+            // Pre-allow `nucleic_monitor` so an arm request reaches our handler directly (it only
+            // starts a benign, agent-chosen watch; the handler is the sole gate). Re-applied each
+            // turn since the CLI doesn't persist `--allowedTools` across `--resume`.
+            if run.monitorEventSink != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedMonitorToolName)
             }
             if !allowedTools.isEmpty {
                 args += ["--allowedTools", allowedTools.joined(separator: ",")]
@@ -945,14 +1055,20 @@ public actor ClaudeCodeBackend: AgentBackend {
                         // result, which the decoder maps to `.errored`. That's a
                         // deliberate stop, not a failure — remap it so the session
                         // settles as interrupted ("Run stopped"), not errored.
-                        if interruptRequested, finished.outcome == .errored {
-                            kind = .runFinished(
-                                RunFinished(
-                                    outcome: .interrupted,
-                                    finalText: finished.finalText,
-                                    totalUsage: finished.totalUsage,
-                                    durationMs: finished.durationMs))
-                        }
+                        let outcome: RunFinished.Outcome =
+                            (interruptRequested && finished.outcome == .errored)
+                            ? .interrupted : finished.outcome
+                        // An armed `nucleic_monitor` means the turn ended to WAIT for that watch
+                        // to fire, not because the agent is done or needs you. Tag it so the host
+                        // marks the turn "Waiting…" and suppresses the turn-end notification —
+                        // otherwise every monitor tick's re-invoked turn would re-alert.
+                        kind = .runFinished(
+                            RunFinished(
+                                outcome: outcome,
+                                finalText: finished.finalText,
+                                totalUsage: finished.totalUsage,
+                                durationMs: finished.durationMs,
+                                waitingOnBackground: !activeMonitors.isEmpty))
                     }
                     emit(kind, nativeType: decoded.nativeType)
                 }
@@ -991,7 +1107,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                     spawnStalled ? .errored
                     : interruptRequested ? .interrupted
                     : (terminating || exitCode == 0) ? .completed : .errored
-                emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
+                // Mirror the CLI-emitted path: a clean synthesized end with a monitor still armed
+                // is a background wait, not a completion (see the `.runFinished` remap above).
+                emit(
+                    .runFinished(
+                        RunFinished(outcome: outcome, waitingOnBackground: !activeMonitors.isEmpty)),
+                    nativeType: nil)
             }
             await approvals.cancelOutstanding(reason: "Run ended")
             // Tear down this run's per-instance state BEFORE finishing the stream: the
@@ -1190,6 +1311,34 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleApprovalCall(_ call: MCPApprovalServer.ApprovalCall) async
         -> MCPApprovalServer.Reply
     {
+        // Block the provider-native `Monitor` tool. It can't work under Nucleic's single-shot turn
+        // model: each turn is one foreground `claude -p` process that exits at end of turn, so there
+        // is no harness loop to re-invoke the agent when a monitor fires — and because Nucleic pins
+        // the print background-wait ceiling to "wait indefinitely", a *persistent* native monitor
+        // would hang the turn forever at wind-down. Steer to `nucleic_monitor`, whose watch the host
+        // owns across turns and delivers as fresh turns. Fall back to foreground-wait guidance if the
+        // replacement isn't wired for this session.
+        if call.toolName == "Monitor" {
+            if monitorEventSink != nil {
+                return .deny(message:
+                    "The native Monitor tool doesn't work here: this environment runs each turn as a "
+                        + "single foreground process, so nothing re-invokes you when a monitor fires "
+                        + "(and a persistent one would hang the turn). Use Nucleic's `nucleic_monitor` "
+                        + "tool instead — pass the same `command` plus a short `description`; it runs "
+                        + "the watch outside your turn and delivers each batch of output to you as a "
+                        + "new turn in this chat, waking you exactly as you expect. Arm it and end "
+                        + "your turn; you don't need to wait.")
+            }
+            return .deny(message:
+                "The native Monitor tool doesn't work here: this environment runs each turn as a "
+                    + "single foreground process, so nothing re-invokes you when a monitor fires. If "
+                    + "you need to wait for an external event, wait for it *within this turn* — e.g. a "
+                    + "foreground shell loop that sleeps and re-checks, or run the watch command with "
+                    + "`Bash` using `run_in_background` and an `until` loop that exits when the "
+                    + "condition is met (you get one completion notification). Don't end your turn "
+                    + "expecting to be resumed automatically.")
+        }
+
         if blockNativeSubagentSpawns, call.toolName == "Task" || call.toolName == "Agent" {
             return .deny(message:
                 "Subagent spawning must go through Nucleic's `nucleic_subagent` tool so Nucleic can "
@@ -1288,6 +1437,327 @@ public actor ClaudeCodeBackend: AgentBackend {
             handle?.sendSignal(SIGINT)
         }
         return ClaudeDecisionMapping.reply(for: resolved.decision, originalInput: call.input)
+    }
+
+    // MARK: - Monitor bridge (nucleic_monitor)
+
+    /// Arm a `nucleic_monitor` watch: spawn `command` in the same environment as the agent's Bash
+    /// tool (the session container, else the host worktree), stream its stdout, and — since the
+    /// process is owned by this actor rather than the ephemeral CLI turn — keep it running across
+    /// turns. Each batch of output is delivered back to the session as a fresh turn via
+    /// ``monitorEventSink``, which is the cross-turn re-invocation the native `Monitor` can't do.
+    /// Returns immediately with an armed confirmation; it never blocks the turn.
+    private func handleMonitorCall(_ call: MCPApprovalServer.MonitorCall) async -> String {
+        guard monitorEventSink != nil, let ctx = monitorSpawnContext else {
+            return "Monitoring isn't available in this session."
+        }
+        // Exactly one source: a shell `command` OR a `ws` WebSocket URL.
+        let command = call.command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wsURL = call.wsURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCommand = !command.isEmpty
+        let hasWS = !(wsURL?.isEmpty ?? true)
+        guard hasCommand != hasWS else {
+            return "Pass exactly one source: `command` (a shell command) OR `ws` (a WebSocket URL)."
+        }
+        guard activeMonitors.count < Self.maxConcurrentMonitors else {
+            return "Too many monitors are already running (max \(Self.maxConcurrentMonitors)). "
+                + "Let one finish before arming another."
+        }
+        if hasWS {
+            return await armWebSocketMonitor(
+                urlString: wsURL!, protocols: call.wsProtocols, description: call.description,
+                persistent: call.persistent, timeoutMs: call.timeoutMs)
+        }
+        let description: String = {
+            let d = call.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            return d.isEmpty ? Self.hostCommandLabel(command) : d
+        }()
+        // Hold an activity ref on the session container so it doesn't idle-stop after the arming turn
+        // ends and kill the watch's exec'd process. Balanced once when the monitor stops. Host runs
+        // need no pin (the process is a direct child of this app).
+        var pinnedContainerName: String? = nil
+        if let cspec = ctx.cspec, let cm = containerManager,
+            let result = try? await cm.ensureRunning(cspec)
+        {
+            pinnedContainerName = result.name
+        }
+        let handle: any ProcessHandle
+        do {
+            handle = try await spawnMonitorProcess(command: command, ctx: ctx)
+        } catch {
+            if let name = pinnedContainerName { await containerManager?.finished(name: name) }
+            return "Couldn't start the monitor: \(error)"
+        }
+        monitorSeq += 1
+        let id = "mon-\(monitorSeq)"
+        let run = MonitorRun(
+            source: .process(handle), isWebSocket: false, description: description,
+            pinnedContainerName: pinnedContainerName)
+        run.task = Task { [weak self] in
+            await self?.pumpMonitor(
+                id: id, handle: handle, persistent: call.persistent, timeoutMs: call.timeoutMs)
+        }
+        activeMonitors[id] = run
+        let bound = call.persistent
+            ? "It runs until the command exits or the session ends"
+            : "It runs until the command exits, the timeout lapses, or the session ends"
+        return "Monitor armed (\(id)): watching \"\(description)\". Each batch of output arrives as a "
+            + "new turn in this chat — you don't need to wait, just end your turn and you'll be "
+            + "re-invoked when it fires. \(bound)."
+    }
+
+    /// Arm a WebSocket-source monitor: open the socket and stream each inbound text frame as an
+    /// event (binary frames become a placeholder line), delivered through the same coalesce/cap
+    /// path as a command monitor. Darwin-only — see ``MonitorSource``; the Linux runner gets a
+    /// clear fallback to a `command` source.
+    private func armWebSocketMonitor(
+        urlString: String, protocols: [String], description rawDescription: String,
+        persistent: Bool, timeoutMs: Int?
+    ) async -> String {
+        #if canImport(Darwin)
+        guard let url = URL(string: urlString), let scheme = url.scheme?.lowercased(),
+            scheme == "ws" || scheme == "wss"
+        else {
+            return "Invalid WebSocket URL — pass a ws:// or wss:// URL in `ws.url`."
+        }
+        let description: String = {
+            let d = rawDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            return d.isEmpty ? (url.host ?? "websocket") : d
+        }()
+        let task = protocols.isEmpty
+            ? URLSession.shared.webSocketTask(with: url)
+            : URLSession.shared.webSocketTask(with: url, protocols: protocols)
+        task.resume()
+        monitorSeq += 1
+        let id = "mon-\(monitorSeq)"
+        let run = MonitorRun(
+            source: .webSocket(task), isWebSocket: true, description: description,
+            pinnedContainerName: nil)
+        run.task = Task { [weak self] in
+            await self?.pumpMonitorWebSocket(id: id, persistent: persistent, timeoutMs: timeoutMs)
+        }
+        activeMonitors[id] = run
+        let bound = persistent
+            ? "It runs until the socket closes or the session ends"
+            : "It runs until the socket closes, the timeout lapses, or the session ends"
+        return "Monitor armed (\(id)): watching WebSocket \"\(description)\". Each text frame arrives "
+            + "as a new turn in this chat — you don't need to wait, just end your turn and you'll be "
+            + "re-invoked when it fires. \(bound)."
+        #else
+        return "WebSocket monitors aren't supported on this host. Use a `command` source instead "
+            + "(e.g. `websocat \(urlString)` if available, or a poll loop)."
+        #endif
+    }
+
+    /// Balance a monitor's container activity ref exactly once, re-arming that container's idle timer.
+    private func releaseMonitorContainer(_ run: MonitorRun) async {
+        guard let name = run.pinnedContainerName, !run.containerReleased else { return }
+        run.containerReleased = true
+        await containerManager?.finished(name: name)
+    }
+
+    /// Spawn a monitor command as a login-shell child, in the session container (over the same vsock
+    /// exec path the agent uses) or on the host worktree. The returned handle streams stdout the pump
+    /// consumes; the process is a child of this app (not the ephemeral CLI), so it survives the turn.
+    private func spawnMonitorProcess(command: String, ctx: MonitorSpawnContext) async throws
+        -> any ProcessHandle
+    {
+        if let name = ctx.containerName, let containerManager {
+            return try await containerManager.exec(
+                name: name, workdir: ctx.workdir, env: ctx.env,
+                argv: CommandInterceptor.agentShellArgv(command), uid: ctx.uid, gid: ctx.gid)
+        }
+        let spec = ProcessSpec(
+            executable: "/bin/zsh",
+            args: ["-lc", command],
+            cwd: ctx.workdir,
+            env: ctx.env,
+            stdinMode: .closed,
+            removeFromEnvironment: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"])
+        return try await processHost.launch(spec)
+    }
+
+    /// Consume a monitor's stdout until the command exits (or the bounded timeout fires), coalescing
+    /// lines into batched deliveries. Emits a closing note when the watch ends so the agent isn't
+    /// left expecting more events from a monitor that's already done.
+    private func pumpMonitor(
+        id: String, handle: any ProcessHandle, persistent: Bool, timeoutMs: Int?
+    ) async {
+        let timeoutTask: Task<Void, Never>?
+        if persistent {
+            timeoutTask = nil
+        } else {
+            let ms = min(max(timeoutMs ?? 300_000, 1_000), 3_600_000)
+            timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+                await self?.stopMonitor(id: id, reason: .timeout)
+            }
+        }
+        do {
+            for try await line in handle.stdoutLines {
+                // Over the event cap → the monitor already stopped itself; stop pumping.
+                let keepGoing = await appendMonitorLine(
+                    id: id, text: String(decoding: line, as: UTF8.self))
+                if !keepGoing {
+                    timeoutTask?.cancel()
+                    return
+                }
+            }
+        } catch {
+            // Stream ended abnormally (process died / container torn down) — fall through to finish.
+        }
+        timeoutTask?.cancel()
+        await finishMonitor(id: id, reason: .exited)
+    }
+
+    #if canImport(Darwin)
+    /// Consume a monitor's WebSocket frames until the socket closes (or the bounded timeout fires),
+    /// delivering each text frame through the same coalesce/cap path as stdout lines. Binary frames
+    /// become a placeholder line. The task is read from the monitor's state (never captured across
+    /// the concurrency boundary — `URLSessionWebSocketTask` isn't `Sendable`).
+    private func pumpMonitorWebSocket(id: String, persistent: Bool, timeoutMs: Int?) async {
+        guard let run = activeMonitors[id], case .webSocket(let task) = run.source else { return }
+        let timeoutTask: Task<Void, Never>?
+        if persistent {
+            timeoutTask = nil
+        } else {
+            let ms = min(max(timeoutMs ?? 300_000, 1_000), 3_600_000)
+            timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+                await self?.stopMonitor(id: id, reason: .timeout)
+            }
+        }
+        while true {
+            do {
+                let message = try await task.receive()
+                let text: String
+                switch message {
+                case .string(let string): text = string
+                case .data(let data): text = "[binary frame, \(data.count) bytes]"
+                @unknown default: text = "[unknown frame]"
+                }
+                let keepGoing = await appendMonitorLine(id: id, text: text)
+                if !keepGoing {
+                    timeoutTask?.cancel()
+                    return
+                }
+            } catch {
+                break  // socket closed or errored — end the watch
+            }
+        }
+        timeoutTask?.cancel()
+        await finishMonitor(id: id, reason: .exited)
+    }
+    #endif
+
+    /// Kill a monitor's underlying source — tree-kill a process, or cancel a WebSocket.
+    private func terminateMonitorSource(_ run: MonitorRun) async {
+        switch run.source {
+        case .process(let handle): await handle.terminateTree()
+        #if canImport(Darwin)
+        case .webSocket(let task): task.cancel(with: .goingAway, reason: nil)
+        #endif
+        }
+    }
+
+    /// Append one stdout line to a monitor's pending batch and schedule a coalesced flush. Enforces
+    /// the per-monitor event cap (auto-stops an over-chatty watch, like the native tool). Returns
+    /// `false` once the monitor has stopped, so the pump loop ends.
+    private func appendMonitorLine(id: String, text: String) async -> Bool {
+        guard let run = activeMonitors[id], !run.stopped else { return false }
+        run.delivered += 1
+        if run.delivered > Self.maxMonitorEvents {
+            run.stopped = true
+            activeMonitors[id] = nil
+            run.task?.cancel()
+            await terminateMonitorSource(run)
+            await releaseMonitorContainer(run)
+            if let sink = monitorEventSink {
+                await sink(
+                    run.description,
+                    "[monitor \(id) stopped: it produced more than \(Self.maxMonitorEvents) events. "
+                        + "If you still need this signal, re-arm nucleic_monitor with a tighter "
+                        + "filter so it emits only the lines you'd act on.]")
+            }
+            return false
+        }
+        run.pending.append(text)
+        if !run.flushScheduled {
+            run.flushScheduled = true
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: Self.monitorCoalesceNanos)
+                await self?.flushMonitor(id: id)
+            }
+        }
+        return true
+    }
+
+    /// Deliver a monitor's accumulated lines as one turn, resetting the coalesce window.
+    private func flushMonitor(id: String) async {
+        guard let run = activeMonitors[id], !run.stopped else { return }
+        run.flushScheduled = false
+        let lines = run.pending
+        run.pending.removeAll()
+        guard !lines.isEmpty, let sink = monitorEventSink else { return }
+        await sink(run.description, lines.joined(separator: "\n"))
+    }
+
+    /// Reason a monitor ended, for the closing note wording.
+    private enum MonitorEndReason: Equatable { case exited, timeout, shutdown }
+
+    /// Stop an armed monitor early (bounded timeout, or teardown). Kills the process tree, cancels
+    /// the pump, balances the container ref, and — except on session shutdown — delivers a closing note.
+    private func stopMonitor(id: String, reason: MonitorEndReason) async {
+        guard let run = activeMonitors[id] else { return }
+        activeMonitors[id] = nil
+        run.stopped = true
+        run.task?.cancel()
+        await terminateMonitorSource(run)
+        await releaseMonitorContainer(run)
+        if reason != .shutdown { await deliverMonitorEnd(run: run, id: id, reason: reason) }
+    }
+
+    /// The pump saw the command exit on its own: flush any tail, balance the container ref, drop the
+    /// monitor, and note the end.
+    private func finishMonitor(id: String, reason: MonitorEndReason) async {
+        guard let run = activeMonitors[id], !run.stopped else { return }
+        // Flush a final partial batch before the closing note so no output is lost.
+        let lines = run.pending
+        run.pending.removeAll()
+        if !lines.isEmpty, let sink = monitorEventSink {
+            await sink(run.description, lines.joined(separator: "\n"))
+        }
+        activeMonitors[id] = nil
+        run.stopped = true
+        await releaseMonitorContainer(run)
+        await deliverMonitorEnd(run: run, id: id, reason: reason)
+    }
+
+    /// Tell the session a monitor stopped, so the agent doesn't keep waiting on a dead watch.
+    private func deliverMonitorEnd(run: MonitorRun, id: String, reason: MonitorEndReason) async {
+        guard let sink = monitorEventSink else { return }
+        let why: String
+        if reason == .timeout {
+            why = "reached its timeout"
+        } else if run.isWebSocket {
+            why = "the WebSocket closed"
+        } else {
+            why = "the watched command exited"
+        }
+        await sink(run.description, "[monitor \(id) ended: \(why).]")
+    }
+
+    /// Kill every armed monitor (session ``shutdown()``). Silent — the session is going away, so a
+    /// closing note would have nowhere to land. Still balances each container ref.
+    private func teardownMonitors() async {
+        let runs = activeMonitors
+        activeMonitors.removeAll()
+        for (_, run) in runs {
+            run.stopped = true
+            run.task?.cancel()
+            await terminateMonitorSource(run)
+            await releaseMonitorContainer(run)
+        }
     }
 
     // MARK: - Host exec bridge (HOST_EXEC)
@@ -2163,11 +2633,23 @@ public actor ClaudeCodeBackend: AgentBackend {
             // still carries the container's name.
             announceLifecycleTransition(
                 "Creating the Linux container from \(image)…", icon: "shippingbox")
+            // The session runs in a linked git worktree, whose `.git` is a file pointing at the
+            // repo's common git dir (`<repo>/.git`) — a SIBLING of the worktree, not underneath it.
+            // Mounting only the worktree subtree leaves git unable to follow that pointer, so every
+            // in-container `git` fails with `fatal: not a git repository: <repo>/.git/worktrees/…`.
+            // Also mount the common dir at its identical host path (when it lies outside the
+            // worktree) so the worktree's absolute pointers resolve; the per-worktree git dir lives
+            // under it, so the one mount covers both. Writable, to match the worktree mount (so the
+            // agent can commit/merge from the throwaway container).
+            var mounts = [ContainerSpec.Mount(
+                host: hostWorktree, container: hostWorktree, readOnly: false)]
+            if let gitMount = GitDirResolver.commonDirMount(forWorktree: hostWorktree) {
+                mounts.append(gitMount)
+            }
             let spec = ContainerSpec(
                 name: logical,
                 image: image,
-                mounts: [ContainerSpec.Mount(
-                    host: hostWorktree, container: hostWorktree, readOnly: false)],
+                mounts: mounts,
                 workdir: hostWorktree,
                 env: [:],
                 idleTimeout: TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds),
@@ -2210,7 +2692,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 defer { Task { await manager.finished(name: logical) } }
                 let handle = try await manager.exec(
                     name: logical, workdir: call.workdir ?? spec.workdir, env: [:],
-                    argv: ["/bin/sh", "-lc", command])
+                    argv: CommandInterceptor.agentShellArgv(command))
                 let (code, out, err) = await drainContainerExec(handle)
                 return .ran(exitCode: code, stdout: out, stderr: err)
             } catch {
@@ -2741,6 +3223,15 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
+    }
+
+    /// Forward a nash agent-shell event (`/shell-event`) to the host via the shared
+    /// `ConflictCoordinator` — the same seam as `handleCommandReport`. `AppStore` owns the
+    /// semantics: converge exec events onto the command/git/gh feeds and log shell state changes
+    /// (docs/NASH.md §9). Best-effort: dropped when there's no coordinator (pipeline tests).
+    private func handleShellReport(_ call: MCPApprovalServer.ShellReportCall) async {
+        guard let sessionID, let conflictCoordinator else { return }
+        await conflictCoordinator.observeShellEvent(sessionID: sessionID, call: call)
     }
 
     /// NDJSON user-message envelope (ADAPTERS §1.3 — pinned by the M0 live capture).

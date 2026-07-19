@@ -69,7 +69,11 @@ public enum ShellCommandSummary {
         let heredoc = bodies.first
         var ops: [NotableOp] = []
         for segment in ShellLexer.splitSegments(flattened) {
-            let rest = ShellLexer.stripLeadingPrefixes(ShellLexer.tokenize(segment))
+            // Peel a leading `do`/`then`/`else` so a delete inside a loop/conditional body — the
+            // `then rm -rf /tmp/build` case — still surfaces as the notable `rm`, rather than
+            // hiding behind the keyword. Then strip the usual `sudo`/env prefix.
+            let peeled = ShellLexer.stripBodyIntroducers(ShellLexer.tokenize(segment))
+            let rest = ShellLexer.stripLeadingPrefixes(peeled)
             guard let head = rest.first else { continue }
             let args = Array(rest.dropFirst())
             if head == "git" || head.hasSuffix("/git") {

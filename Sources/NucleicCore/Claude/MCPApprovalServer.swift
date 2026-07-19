@@ -568,7 +568,9 @@ public actor MCPApprovalServer {
     /// metadata only). Delivered over `POST /command-event`. One HTTP request may carry many
     /// (the tracer batches a whole Bash tool call), so the route fans out to one call each.
     public struct CommandReportCall: Sendable {
-        public enum Source: String, Sendable { case shim, tracer }
+        /// How the command was observed: the output-capturing shim, the bash `BASH_ENV` tracer,
+        /// or (nash) the agent shell's own exec gate (`POST /shell-event`).
+        public enum Source: String, Sendable { case shim, tracer, nash }
         /// The resolved command name (shim), or nil when only a raw command line is available
         /// (tracer) — the consumer derives it by tokenizing `commandLine`.
         public let command: String?
@@ -607,6 +609,47 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// One event decoded from a nash `shell-batch` (`POST /shell-event`; docs/NASH.md §6.1). nash
+    /// is the agent's own shell, so its exec gate reports every simple command it runs — structured
+    /// argv, cwd, exit code, duration — plus derived `cd` / names-only `export` events, compat
+    /// `fallback` warnings, and a `dropped` back-pressure counter. Delivered as a batch; the route
+    /// fans it out to one call each. Exec events converge onto the same consumer path as the git/gh
+    /// shims and the (retired) bash tracer.
+    public struct ShellReportCall: Sendable, Equatable {
+        public enum Kind: Sendable, Equatable {
+            /// A simple command that ran (external, builtin, or function).
+            case exec(argv: [String], cwd: String, exitCode: Int, durationMs: Int?)
+            /// A successful `cd`.
+            case cd(from: String, to: String)
+            /// A successful environment mutation — **names only**, never values (docs/NASH.md §5.4).
+            case export(op: String, names: [String])
+            /// Data crossing a redirection operator (docs/NASH.md §5.2): `op` (`>`,`>>`,`<`,`2>`,
+            /// `&>`,`<<`,`<<<`), target path (nil for heredoc/here-string), total `bytes`, and a
+            /// bounded, redacted base64 `previewB64` (empty for special files like `/dev/null`).
+            case redirect(
+                op: String, fd: Int, target: String?, bytes: Int, truncated: Bool,
+                hash: String, previewB64: String)
+            /// Command-substitution `$(…)` output (docs/NASH.md §5.3): total `bytes` + bounded,
+            /// redacted base64 preview.
+            case cmdsub(bytes: Int, truncated: Bool, hash: String, previewB64: String)
+            /// Data crossing one pipe link `a | b` (docs/NASH.md §5.3): the pipeline id, the
+            /// producing/consuming stage indices, total `bytes`, and a bounded, redacted preview.
+            case pipe(
+                pipelineID: Int, fromIndex: Int, toIndex: Int, bytes: Int, truncated: Bool,
+                hash: String, previewB64: String)
+            /// nash re-execed the real bash because it could not handle `input` (docs/NASH.md §4.1).
+            case fallback(reason: String, input: String)
+            /// nash dropped `count` events under back-pressure (best-effort; docs/NASH.md §5.4).
+            case dropped(count: Int)
+        }
+        public let kind: Kind
+        public let sessionID: String?
+        public init(kind: Kind, sessionID: String?) {
+            self.kind = kind
+            self.sessionID = sessionID
+        }
+    }
+
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
     public typealias ConflictHandler = @Sendable (ConflictCall) async -> ConflictReply
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
@@ -635,6 +678,38 @@ public actor MCPApprovalServer {
     /// Mesh messaging: `nucleic_wait_for_message` — block until a message arrives for this
     /// session (optionally on a topic) or the timeout lapses. `(topic, timeoutSeconds)`.
     public typealias MeshWaitForMessageHandler = @Sendable (String?, Int?) async -> String
+    /// Parsed `nucleic_monitor` arguments — arm a long-lived watch whose output re-invokes the
+    /// session as fresh turns (the working replacement for the blocked provider-native `Monitor`).
+    public struct MonitorCall: Sendable {
+        /// Shell command/script; each stdout line is an event. Exit ends the watch. Empty when the
+        /// `ws` source is used instead — exactly one of `command` / `ws` must be set.
+        public let command: String
+        /// WebSocket URL to open (mutually exclusive with `command`): each inbound text frame is an
+        /// event, a binary frame is reported as a placeholder line, and socket close ends the watch.
+        public let wsURL: String?
+        /// Optional WebSocket subprotocols to offer on the handshake.
+        public let wsProtocols: [String]
+        /// Short human label shown in each delivered event and the transcript note.
+        public let description: String
+        /// Kill the watch after this deadline (ignored when `persistent`). Clamped host-side.
+        public let timeoutMs: Int?
+        /// Run for the session's lifetime (no timeout).
+        public let persistent: Bool
+        public init(
+            command: String, wsURL: String? = nil, wsProtocols: [String] = [],
+            description: String, timeoutMs: Int?, persistent: Bool
+        ) {
+            self.command = command
+            self.wsURL = wsURL
+            self.wsProtocols = wsProtocols
+            self.description = description
+            self.timeoutMs = timeoutMs
+            self.persistent = persistent
+        }
+    }
+    /// `nucleic_monitor` — arm a background watch. Returns the agent-facing result text
+    /// (armed confirmation, or a refusal). Events are delivered out-of-band via the host sink.
+    public typealias MonitorHandler = @Sendable (MonitorCall) async -> String
     public typealias VMControlHandler = @Sendable (VMControlCall) async -> VMControlReply
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
@@ -643,6 +718,8 @@ public actor MCPApprovalServer {
     public typealias GhReportHandler = @Sendable (GhReportCall) -> Void
     /// As ``GitReportHandler``, for the non-git command interceptor (`POST /command-event`).
     public typealias CommandReportHandler = @Sendable (CommandReportCall) -> Void
+    /// As ``GitReportHandler``, for the nash agent shell's exec gate (`POST /shell-event`).
+    public typealias ShellReportHandler = @Sendable (ShellReportCall) -> Void
 
     /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
     /// the MCP route, but a plain JSON POST rather than JSON-RPC.
@@ -651,6 +728,8 @@ public actor MCPApprovalServer {
     public static let ghEventPath = "/gh-event"
     /// The dedicated POST path the non-git command shims + bash tracer report to.
     public static let commandEventPath = CommandInterceptor.eventPath
+    /// The dedicated POST path the nash agent shell reports its exec gate to (docs/NASH.md §6.1).
+    public static let shellEventPath = "/shell-event"
 
     public static let toolName = "approve"
     /// Fully-qualified name passed to `--permission-prompt-tool`.
@@ -728,6 +807,10 @@ public actor MCPApprovalServer {
     /// Mesh messaging: block for the next inbound message.
     public static let meshWaitForMessageToolName = "nucleic_wait_for_message"
     public static let qualifiedMeshWaitForMessageToolName = "mcp__nucleic__nucleic_wait_for_message"
+    /// Monitor: arm a background watch whose output re-invokes the session as new turns (the
+    /// working replacement for the provider-native `Monitor`, which Nucleic blocks).
+    public static let monitorToolName = "nucleic_monitor"
+    public static let qualifiedMonitorToolName = "mcp__nucleic__nucleic_monitor"
 
     #if canImport(Network)
     private var listener: NWListener?
@@ -768,11 +851,13 @@ public actor MCPApprovalServer {
     private var meshSendMessageHandlers: [String: MeshSendMessageHandler] = [:]
     private var meshSubscribeTopicHandlers: [String: MeshSubscribeTopicHandler] = [:]
     private var meshWaitForMessageHandlers: [String: MeshWaitForMessageHandler] = [:]
+    private var monitorHandlers: [String: MonitorHandler] = [:]
     private var macVMControlHandlers: [String: VMControlHandler] = [:]
     private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
+    private var shellReportHandlers: [String: ShellReportHandler] = [:]
     /// Per-tool-call "Skip" waiters: when the user taps **Skip** on a still-running host/VM exec card
     /// in the transcript, its in-flight handler must return *early* with a synthetic "skipped" reply so
     /// the agent gives up on the (apparently stuck) call and moves on — without killing the whole turn.
@@ -1218,6 +1303,7 @@ public actor MCPApprovalServer {
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
+        shellReportHandlers.removeAll()
         // Any Skip waiters whose handler was cancelled mid-flight (so its own teardown never ran) go
         // with the reset — the calls they belonged to can no longer complete.
         skipHandlers.removeAll()
@@ -1356,6 +1442,13 @@ public actor MCPApprovalServer {
         meshWaitForMessageHandlers[token] = waitForMessage
     }
 
+    /// Register the per-session `nucleic_monitor` handler — advertises the tool and routes an
+    /// arm request to the backend, which owns the watch across turns and delivers its events
+    /// out-of-band by re-invoking the session (see `MonitorEventSink`).
+    public func registerMonitor(token: String, handler: @escaping MonitorHandler) {
+        monitorHandlers[token] = handler
+    }
+
     /// Register the per-session `mac_vm_control` handler — advertises the tool and routes the agent's
     /// macOS-VM lifecycle ops (status/stop/suspend/resume/restart/kill) to the VM manager.
     public func registerMacVMControl(token: String, handler: @escaping VMControlHandler) {
@@ -1424,6 +1517,11 @@ public actor MCPApprovalServer {
         commandReportHandlers[token] = handler
     }
 
+    /// Register the per-session nash shell-event handler (`POST /shell-event`).
+    public func registerShellReport(token: String, handler: @escaping ShellReportHandler) {
+        shellReportHandlers[token] = handler
+    }
+
     public func unregister(token: String) {
         // The token's run is over: unwind its suspended calls first (a parked `nucleic_subagent`
         // spawn, a dangling `approve`) so nothing keeps working on behalf of the dead run. The
@@ -1447,11 +1545,13 @@ public actor MCPApprovalServer {
         meshSendMessageHandlers.removeValue(forKey: token)
         meshSubscribeTopicHandlers.removeValue(forKey: token)
         meshWaitForMessageHandlers.removeValue(forKey: token)
+        monitorHandlers.removeValue(forKey: token)
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
+        shellReportHandlers.removeValue(forKey: token)
     }
 
     /// The MCP server entry for `--mcp-config` (inline JSON). `host` is the address the
@@ -1758,6 +1858,10 @@ public actor MCPApprovalServer {
         // The non-git command shims + bash tracer post here (not JSON-RPC).
         if request.path == Self.commandEventPath {
             return handleCommandEvent(request)
+        }
+        // The nash agent shell posts its exec gate here (not JSON-RPC).
+        if request.path == Self.shellEventPath {
+            return handleShellEvent(request)
         }
 
         let authorization = request.headers["authorization"] ?? ""
@@ -2525,6 +2629,88 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Monitor — the working replacement for the provider-native `Monitor` tool, which
+            // Nucleic blocks (its single-shot turn model has no loop to re-invoke the agent when a
+            // monitor fires). Advertised whenever the host wired an event sink for this session.
+            if monitorHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.monitorToolName),
+                        "description": .string(
+                            "Start a background monitor that watches a long-running source and "
+                                + "re-invokes YOU whenever it produces output — use this instead of "
+                                + "the native `Monitor` tool (which does not work here). Arm it and "
+                                + "end your turn: you do NOT block and you do NOT need to wait. Each "
+                                + "batch of events is delivered to you as a new turn in this chat "
+                                + "(labelled with `description`), so you are woken up exactly when "
+                                + "the event fires. Pass EXACTLY ONE source: `command` — a shell "
+                                + "command/script run in the SAME environment as your Bash tool, "
+                                + "where each stdout line is one event and the watch ends when the "
+                                + "command exits (use an unbounded command like `tail -f` or a poll "
+                                + "loop to get an event per occurrence); OR `ws` — a WebSocket URL "
+                                + "to open, where each inbound text frame is one event and the watch "
+                                + "ends when the socket closes (no shell, no polling: the server "
+                                + "pushes, you get woken). For `command`, make the filter selective "
+                                + "— emit only the success AND failure lines you'd act on (e.g. "
+                                + "`grep -E --line-buffered 'PASSED|FAILED|Error'`), and every pipe "
+                                + "stage must flush per line (`grep --line-buffered`, `awk` "
+                                + "`fflush()`; never `| head`); prefer `ws` over "
+                                + "`command: 'websocat …'` when a WebSocket feed exists. Pass "
+                                + "`persistent: true` for a session-length watch, or `timeout_ms` to "
+                                + "auto-stop a bounded one (default 300000, max 3600000). The watch "
+                                + "runs outside your turn and survives until the source ends, the "
+                                + "timeout lapses, or the session ends. Returns an armed "
+                                + "confirmation with a monitor id."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "command": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Shell command/script. Each stdout line is an event; exit "
+                                            + "ends the watch. Mutually exclusive with `ws`."),
+                                ]),
+                                "ws": .object([
+                                    "type": .string("object"),
+                                    "description": .string(
+                                        "WebSocket source (mutually exclusive with `command`): each "
+                                            + "text frame is an event; close ends the watch."),
+                                    "properties": .object([
+                                        "url": .object([
+                                            "type": .string("string"),
+                                            "description": .string("ws:// or wss:// URL to open."),
+                                        ]),
+                                        "protocols": .object([
+                                            "type": .string("array"),
+                                            "items": .object(["type": .string("string")]),
+                                            "description": .string(
+                                                "Optional subprotocols to offer on the handshake."),
+                                        ]),
+                                    ]),
+                                    "required": .array([.string("url")]),
+                                ]),
+                                "description": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Short label for what you're watching (shown on every "
+                                            + "delivered event)."),
+                                ]),
+                                "timeout_ms": .object([
+                                    "type": .string("integer"),
+                                    "description": .string(
+                                        "Auto-stop after this many ms (default 300000, max "
+                                            + "3600000). Ignored when persistent."),
+                                ]),
+                                "persistent": .object([
+                                    "type": .string("boolean"),
+                                    "description": .string(
+                                        "Run for the whole session (no timeout)."),
+                                ]),
+                            ]),
+                            "required": .array([.string("description")]),
+                        ]),
+                    ]))
+            }
             // Only advertise mac_vm_control when this session can use the macOS VM (exec or computer).
             if macVMControlHandlers[token] != nil {
                 tools.append(Self.vmControlToolSchema(
@@ -2829,6 +3015,20 @@ public actor MCPApprovalServer {
                 let timeout = arguments?["timeout_seconds"]?.intValue
                 return toolResult(id: id, text: await waitHandler(topic, timeout))
 
+            case Self.monitorToolName:
+                guard let monitorHandler = monitorHandlers[token] else {
+                    return toolResult(id: id, text: "Monitoring is not available in this session.")
+                }
+                let ws = arguments?["ws"]
+                let call = MonitorCall(
+                    command: arguments?["command"]?.stringValue ?? "",
+                    wsURL: ws?["url"]?.stringValue,
+                    wsProtocols: ws?["protocols"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+                    description: arguments?["description"]?.stringValue ?? "",
+                    timeoutMs: arguments?["timeout_ms"]?.intValue,
+                    persistent: arguments?["persistent"]?.boolValue ?? false)
+                return toolResult(id: id, text: await monitorHandler(call))
+
             case Self.macVMControlToolName:
                 let call = VMControlCall(op: arguments?["op"]?.stringValue ?? "")
                 guard let macVMControlHandler = macVMControlHandlers[token] else {
@@ -2957,6 +3157,84 @@ public actor MCPApprovalServer {
             stderr: message["stderr"]?.stringValue ?? "",
             truncated: message["truncated"]?.boolValue ?? false,
             source: .shim, sessionID: sessionID)]
+    }
+
+    /// Handle a `POST /shell-event` from the nash agent shell (docs/NASH.md §6.1): bearer-token
+    /// gated like `/git-event`. Body is a `shell-batch` (`{type, source:"nash", sessionId, shellId,
+    /// events:[…]}`), fanned out to one ``ShellReportCall`` per event. Fire-and-forget: the handler
+    /// returns immediately. Always 202s a known token (even on a malformed body) so nash never
+    /// retries or stalls; 401s an unknown one (which nash treats as "spool instead").
+    private func handleShellEvent(_ request: HTTPRequest) -> HTTPResponse {
+        let authorization = request.headers["authorization"] ?? ""
+        let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+        guard let handler = shellReportHandlers[token] else {
+            return HTTPResponse(
+                status: 401, statusText: "Unauthorized", contentType: "application/json",
+                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+        if let message = try? JSONValue(parsing: request.body) {
+            for call in Self.parseShellBatch(message) { handler(call) }
+        }
+        return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
+    }
+
+    /// Decode a nash `shell-batch` body into zero or more ``ShellReportCall``s — one per `events[]`
+    /// entry, skipping any event whose `kind` is unknown or whose required fields are absent.
+    static func parseShellBatch(_ message: JSONValue) -> [ShellReportCall] {
+        guard message["type"]?.stringValue == "shell-batch" else { return [] }
+        let sessionID = message["sessionId"]?.stringValue
+        return (message["events"]?.arrayValue ?? []).compactMap { event in
+            let kind: ShellReportCall.Kind
+            switch event["kind"]?.stringValue {
+            case "exec":
+                kind = .exec(
+                    argv: (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue },
+                    cwd: event["cwd"]?.stringValue ?? "",
+                    exitCode: event["exitCode"]?.intValue ?? 0,
+                    durationMs: event["durationMs"]?.intValue)
+            case "cd":
+                kind = .cd(
+                    from: event["from"]?.stringValue ?? "",
+                    to: event["to"]?.stringValue ?? "")
+            case "export":
+                kind = .export(
+                    op: event["op"]?.stringValue ?? "export",
+                    names: (event["names"]?.arrayValue ?? []).compactMap { $0.stringValue })
+            case "redirect":
+                kind = .redirect(
+                    op: event["op"]?.stringValue ?? "",
+                    fd: event["fd"]?.intValue ?? 1,
+                    target: event["target"]?.stringValue,
+                    bytes: event["bytes"]?.intValue ?? 0,
+                    truncated: event["truncated"]?.boolValue ?? false,
+                    hash: event["hash"]?.stringValue ?? "",
+                    previewB64: event["previewB64"]?.stringValue ?? "")
+            case "cmdsub":
+                kind = .cmdsub(
+                    bytes: event["bytes"]?.intValue ?? 0,
+                    truncated: event["truncated"]?.boolValue ?? false,
+                    hash: event["hash"]?.stringValue ?? "",
+                    previewB64: event["previewB64"]?.stringValue ?? "")
+            case "pipe":
+                kind = .pipe(
+                    pipelineID: event["pipelineId"]?.intValue ?? 0,
+                    fromIndex: event["fromIndex"]?.intValue ?? 0,
+                    toIndex: event["toIndex"]?.intValue ?? 0,
+                    bytes: event["bytes"]?.intValue ?? 0,
+                    truncated: event["truncated"]?.boolValue ?? false,
+                    hash: event["hash"]?.stringValue ?? "",
+                    previewB64: event["previewB64"]?.stringValue ?? "")
+            case "fallback":
+                kind = .fallback(
+                    reason: event["reason"]?.stringValue ?? "",
+                    input: event["input"]?.stringValue ?? "")
+            case "dropped":
+                kind = .dropped(count: event["count"]?.intValue ?? 0)
+            default:
+                return nil
+            }
+            return ShellReportCall(kind: kind, sessionID: sessionID)
+        }
     }
 
     /// A successful `tools/call` result wrapping `text` in a single MCP text content block.

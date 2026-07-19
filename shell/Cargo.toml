@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["nash", "nash-observe", "naros-init"]
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -109,10 +109,19 @@ public struct ParentUpdate: Sendable, Equatable {
     public let conflicts: [ConflictedPath]
     public let changedFiles: [String]
     public let diff: String
-    public init(conflicts: [ConflictedPath], changedFiles: [String], diff: String) {
+    /// `path → parentRef-side blob sha` for each entry in `changedFiles` (`""` when the parent
+    /// deleted it). The caller's re-ground memory keys on this: a re-issued edit against parent
+    /// content the agent was already re-grounded on must not re-ground again, even when the lock
+    /// was released and re-acquired in between (LOCKING §4.5 "at most once per file per session").
+    public let changedBlobs: [String: String]
+    public init(
+        conflicts: [ConflictedPath], changedFiles: [String], diff: String,
+        changedBlobs: [String: String] = [:]
+    ) {
         self.conflicts = conflicts
         self.changedFiles = changedFiles
         self.diff = diff
+        self.changedBlobs = changedBlobs
     }
     /// Nothing to surface — up to date, dirty-refused with no requested file moved, or worktree-less.
     public static let clean = ParentUpdate(conflicts: [], changedFiles: [], diff: "")
@@ -780,7 +789,18 @@ public actor GitWorktreeManager: WorktreeManaging {
                 in: worktree.path)
             if patch.ok, patch.stdout.utf8.count <= Self.maxRegroundDiffBytes { diff = patch.stdout }
         }
-        return ParentUpdate(conflicts: [], changedFiles: changedFiles, diff: diff)
+        // Identify *what content* moved, not just that it moved: the caller's re-ground memory
+        // (SessionController) keys on these shas so a re-issued edit against already-seen parent
+        // content isn't re-grounded again after a lock release/re-acquire.
+        var changedBlobs: [String: String] = [:]
+        for f in changedFiles {
+            let blob = try? await git.run(
+                ["rev-parse", "--verify", "--quiet", "\(parentRef.value):\(f)"], in: worktree.path)
+            changedBlobs[f] = (blob?.ok == true)
+                ? blob!.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        }
+        return ParentUpdate(
+            conflicts: [], changedFiles: changedFiles, diff: diff, changedBlobs: changedBlobs)
     }
 
     private static func normalizedSet(_ files: [String]) -> Set<String> {

@@ -1538,6 +1538,8 @@ extension SessionStatus {
     /// agent finished the work reads as "Done" rather than "Awaiting input".
     func label(disposition: TurnDisposition?) -> String {
         if self == .awaitingInput, disposition == .completed { return "Done" }
+        // Waiting on an armed background watch (`nucleic_monitor`), not on you.
+        if self == .awaitingInput, disposition == .waitingBackground { return "Waiting…" }
         return displayName
     }
 }

@@ -281,6 +281,8 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
             return pendingQuestionCount > 1 ? "Questions Asked" : "Question Asked"
         }
         if status == .awaitingInput, disposition == .completed { return "Done" }
+        // Waiting on an armed background watch (`nucleic_monitor`) — not done, not blocked on you.
+        if status == .awaitingInput, disposition == .waitingBackground { return "Waiting…" }
         return status.displayName
     }
 
@@ -308,7 +310,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         if pendingApprovalCount > 0 || autoShipFailed || autoShipConflict { return true }
         switch status {
         case .awaitingApproval: return true
-        case .awaitingInput: return disposition != .completed
+        // `.waitingBackground` is waiting on a monitor, not on the user — it carries no attention
+        // pulse (and, via `chatCueState`, no sound/alarm), just like a `.completed` turn.
+        case .awaitingInput: return disposition != .completed && disposition != .waitingBackground
         default: return false
         }
     }
@@ -883,6 +887,17 @@ public final class AppStore: ConflictArbiter {
     /// stored task is always the latest in the chain; awaiting it (e.g. before a promote reads the
     /// summary) awaits every fold queued so far.
     private var nvrsionSummaryFold: [ProjectID: Task<Void, Never>] = [:]
+    /// Per-session: the held paths whose edit has actually **materialized** — observed to differ
+    /// from the parent while held (LOCKING §4.4). The detected-landing poll may release a lock only
+    /// once its work has both materialized *and* since matched the parent again (an actual merge);
+    /// before the agent writes its change (the edit gate acquires the lock *before* the write,
+    /// §4.5) — or while it is re-grounding an edit it hasn't re-issued — the held file still matches
+    /// the parent though nothing landed, and releasing then would hand a sibling a file mid-edit and
+    /// cause the very divergence the lock exists to prevent (the non-nvrsion "released right after an
+    /// edit began, not after autoship" leak). Pruned to the live held set each pass; cleared when the
+    /// session releases everything or is forgotten. Turn-end still reaps never-written declarations
+    /// via `releaseCompletedSessionLocks`, which is a deliberate lifecycle sweep, not this poll.
+    private var materializedLockWork: [SessionID: Set<String>] = [:]
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -1719,6 +1734,7 @@ public final class AppStore: ConflictArbiter {
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
+            monitorEventSink: monitorEventSink(for: session.id),
             claudeCredentialBroker: claudeCredentialBroker,
             initialHistory: events, now: now)
     }
@@ -3693,6 +3709,7 @@ public final class AppStore: ConflictArbiter {
         shippedAt[id] = nil
         agentMergeShippedSessions.remove(id)
         editToolUseByPath[id] = nil
+        materializedLockWork[id] = nil
     }
 
     /// React to a merge-queue status change: mirror it for the UI, log a transcript note
@@ -3823,6 +3840,14 @@ public final class AppStore: ConflictArbiter {
     /// the contention story — waiting on a file, acquiring it, releasing it — is visible in-chat,
     /// not just in the `LOCKTRACE` os_log. Fed by the `LockManager` hook with the exact paths.
     private func recordLockEvent(_ sessionID: SessionID, _ event: LockEvent) async {
+        // A release — by ANY path (mediated merge, completion, poll, manual, lifecycle) — drops the
+        // freed paths from the materialized-work set (LOCKING §4.4), so if the session later
+        // re-acquires the same file its pre-write window re-arms from scratch and isn't misread as
+        // "already landed". Done before the controller guard so it still fires during teardown.
+        if case .released(let paths) = event, var m = materializedLockWork[sessionID] {
+            m.subtract(paths)
+            materializedLockWork[sessionID] = m.isEmpty ? nil : m
+        }
         guard let controller = controllers[sessionID] else { return }
         // Each note also carries structured `lock` detail (state + paths) so the transcript can
         // fold it onto the edit's tool card it brackets (LOCKING §4) instead of leaving it as a
@@ -4527,6 +4552,7 @@ public final class AppStore: ConflictArbiter {
             let heldPaths = await lockManager.heldPaths(sid)
             guard let controller = controllers[sid] else {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(no-controller) session=\(sid.rawValue, privacy: .public) held=\(heldPaths.joined(separator: ","), privacy: .public)")
+                materializedLockWork[sid] = nil
                 await lockManager.releaseAll(sid); continue
             }
             let session = await controller.snapshot.session
@@ -4546,6 +4572,7 @@ public final class AppStore: ConflictArbiter {
                 && (autoArchiveIdleInterval.map { session.updatedAt <= now().addingTimeInterval(-$0) } ?? false)
             if session.status.isTerminal || session.archived || staleFavorite {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived) staleFavorite=\(staleFavorite)) session=\(sid.rawValue, privacy: .public)")
+                materializedLockWork[sid] = nil
                 await lockManager.releaseAll(sid); continue
             }
             // Worktree-less sessions edit the branch directly; their commit-based release is a
@@ -4568,17 +4595,44 @@ public final class AppStore: ConflictArbiter {
                 lockLog.notice("LOCKTRACE reconcile unmerged-failed keep session=\(sid.rawValue, privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) error=\(String(describing: error), privacy: .public)")
                 continue
             }
-            let landed = held.subtracting(unmerged)
+            // Gate the detected-landing release on the edit having actually **materialized**: a held
+            // file counts as landed only if it was observed to differ from the parent while held and
+            // has *since* matched the parent again (an actual merge). A file that has never differed
+            // is either a pre-write edit-gate acquisition (the lock is taken before the CLI writes,
+            // LOCKING §4.5) or an in-flight re-ground — nothing has landed, so releasing it would let
+            // a sibling grab the file mid-edit and diverge (the non-nvrsion leak). We record what is
+            // currently unmerged, then release only the intersection of "held ∧ ever-materialized"
+            // that no longer differs. (Never-written declarations are still reaped at turn-end by
+            // `releaseCompletedSessionLocks`, a lifecycle sweep — this poll intentionally holds them.)
+            var materialized = materializedLockWork[sid] ?? []
+            materialized.formUnion(unmerged.intersection(held))
+            let landed = held.intersection(materialized).subtracting(unmerged)
+            materialized.subtract(landed)          // released → forget so a re-acquire re-arms fresh
+            materialized.formIntersection(held)    // prune to the live held set
+            materializedLockWork[sid] = materialized.isEmpty ? nil : materialized
             if !landed.isEmpty {
                 await lockManager.release(sid, paths: Array(landed))
             } else {
-                // Still held: its files still differ from the parent. This line reveals *why* a
-                // lock lingers — e.g. `unmerged` still lists them (target/parentRef mismatch, or
-                // the work didn't actually land where we look).
-                lockLog.notice("LOCKTRACE reconcile still-held session=\(sid.rawValue, privacy: .public) parentRef=\(session.parentRef ?? "nil", privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public)")
+                // Still held: either its files still differ from the parent, or their edit hasn't
+                // materialized yet (held pre-write / mid-re-ground). This line reveals *why* a lock
+                // lingers — e.g. `unmerged` still lists them (target/parentRef mismatch), or the work
+                // didn't actually land where we look, or it's a not-yet-written acquisition.
+                lockLog.notice("LOCKTRACE reconcile still-held session=\(sid.rawValue, privacy: .public) parentRef=\(session.parentRef ?? "nil", privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public) materialized=\(materialized.sorted().joined(separator: ","), privacy: .public)")
             }
         }
         let raw = await lockManager.rawState()
+        // Backstop: prune the materialized-work map to what's actually still held, so an entry for a
+        // session that released everything outside this loop (a mediated ship, completion, manual)
+        // can't linger and taint a future re-acquire. The per-release event clear is the fast path;
+        // this catches anything it missed.
+        if !materializedLockWork.isEmpty {
+            var heldBySession: [SessionID: Set<String>] = [:]
+            for h in raw.holds { heldBySession[h.session, default: []].insert(h.path) }
+            materializedLockWork = materializedLockWork.reduce(into: [:]) { acc, entry in
+                let live = entry.value.intersection(heldBySession[entry.key] ?? [])
+                if !live.isEmpty { acc[entry.key] = live }
+            }
+        }
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
         deadlockedSessions = await lockManager.deadlockedSessions()
     }
@@ -4701,6 +4755,64 @@ public final class AppStore: ConflictArbiter {
         }
         commandLog.notice(
             "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(op.label, privacy: .public)")
+    }
+
+    /// `ConflictArbiter`: an event the nash agent shell observed for `sessionID` (docs/NASH.md §9).
+    /// nash is the agent's own shell, so its exec gate is the ground truth for every simple command
+    /// — the convergence path that supersedes the git/gh shims and the bash tracer. Routing:
+    ///
+    ///   * `exec` of `git`/`gh` → the existing `observeGitOp`/`observeGhOp` (drives locks + autoship
+    ///     + the git/gh feed), so a shell exec of git is recorded exactly once, on the git feed.
+    ///   * any other `exec` → the existing `observeCommand` path (classify → command feed + NVRSION
+    ///     residue backstop + `CMDTRACE`), tagged `source: .nash`.
+    ///   * `cd` / `export` (names only) / `fallback` / `dropped` → `CMDTRACE`-logged for now; the
+    ///     data-flow feed rows that render them are M2 (docs/NASH.md §9.5).
+    ///
+    /// While the shims and nash coexist, exec events dedupe naturally by feed. Purely observational
+    /// for the non-git kinds.
+    public func observeShellEvent(sessionID: SessionID, call: MCPApprovalServer.ShellReportCall) async {
+        switch call.kind {
+        case .exec(let argv, let cwd, let exitCode, let durationMs):
+            guard let head = argv.first else { return }
+            if head == "git" {
+                await observeGitOp(sessionID: sessionID, argv: Array(argv.dropFirst()), exitCode: exitCode)
+                return
+            }
+            if head == "gh" {
+                await observeGhOp(sessionID: sessionID, argv: Array(argv.dropFirst()), exitCode: exitCode)
+                return
+            }
+            await observeCommand(
+                sessionID: sessionID,
+                call: MCPApprovalServer.CommandReportCall(
+                    command: nil, argv: argv, commandLine: nil, cwd: cwd, exitCode: exitCode,
+                    durationMs: durationMs, stdout: "", stderr: "", truncated: false,
+                    source: .nash, sessionID: sessionID.rawValue))
+        case .cd(let from, let to):
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cd from=\(from, privacy: .public) to=\(to, privacy: .public)")
+        case .export(let op, let names):
+            // Names only — values are never reported by nash (docs/NASH.md §5.4).
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=\(op, privacy: .public) names=\(names.joined(separator: ","), privacy: .public)")
+        case .redirect(let op, _, let target, let bytes, _, _, _):
+            // Data-flow observation (docs/NASH.md §5.2). Feed rows that render the preview are a
+            // follow-up (§9.5); for now the operator/target/size is logged.
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=redirect op=\(op, privacy: .public) target=\(target ?? "-", privacy: .public) bytes=\(bytes, privacy: .public)")
+        case .cmdsub(let bytes, _, _, _):
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cmdsub bytes=\(bytes, privacy: .public)")
+        case .pipe(_, let fromIndex, let toIndex, let bytes, _, _, _):
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=pipe link=\(fromIndex, privacy: .public)->\(toIndex, privacy: .public) bytes=\(bytes, privacy: .public)")
+        case .fallback(let reason, _):
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=fallback reason=\(reason, privacy: .public)")
+        case .dropped(let count):
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=dropped count=\(count, privacy: .public)")
+        }
     }
 
     /// Land any untracked worktree residue a shell command left behind, attributed to this session
@@ -5612,6 +5724,7 @@ public final class AppStore: ConflictArbiter {
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
             orchestraAskSupervisorHandler: askSupervisorHandler,
             meshMessagingHandlers: meshMessagingHandlers(for: sessionID),
+            monitorEventSink: monitorEventSink(for: sessionID),
             claudeCredentialBroker: claudeCredentialBroker, now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
@@ -6859,7 +6972,28 @@ public final class AppStore: ConflictArbiter {
         // session, not just the open one) whether the agent is actually waiting on the
         // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
         if case .runFinished(let finished) = event.kind {
-            classifyDisposition(sessionID, controller, outcome: finished.outcome)
+            if finished.waitingOnBackground {
+                // The agent armed a background watch (`nucleic_monitor`) and ended its turn to
+                // wait for it to fire — neither done nor blocked on the user. Stamp the turn
+                // "Waiting…" synchronously, BEFORE the summary broadcast below, so the phone's
+                // notification gate sees `.waitingBackground` on the first `.awaitingInput`
+                // summary and stays silent. This also skips the AI disposition classifier and the
+                // dead-wait continuation nudge — the agent has a real re-invocation mechanism.
+                await controller.setDisposition(.waitingBackground)
+                // Keep this session's guest resources alive for the wait: the turn ended, so the
+                // backend already released its per-turn container/VM refs, arming the idle timers.
+                // Pin both so neither the sandbox container nor the per-session VM is idle-stopped
+                // or auto-killed out from under a session that's only *waiting* to be re-invoked.
+                await containerManager?.holdForBackgroundWait(sessionID)
+                await macVMManager?.holdForBackgroundWait(sessionID)
+            } else {
+                // A non-waiting turn end: drop any background-wait pin (the monitor ended, or the
+                // agent did other work), so the normal idle-stop / auto-kill policy resumes. A
+                // no-op when the session was never pinned.
+                await containerManager?.releaseBackgroundWait(sessionID)
+                await macVMManager?.releaseBackgroundWait(sessionID)
+                classifyDisposition(sessionID, controller, outcome: finished.outcome)
+            }
             // Mesh dispatch: the active-session count changed — refresh the presence card.
             publishRunnerPresence()
             // Covalence: a turn just ended — the between-turn window where a managed session may
@@ -7344,7 +7478,9 @@ public final class AppStore: ConflictArbiter {
             for family in HeuristicSummary.families(group.calls) where family.aiEligible(scope: scope) {
                 if family.isBash {
                     if let first = family.calls.first { liveBlockIDs.insert(first.toolCallID) }
-                    for call in family.calls { liveCallSigs.insert(TranscriptProjection.toolGroupSignature([call])) }
+                    for call in family.calls where Self.bashCommandReady(call) {
+                        liveCallSigs.insert(TranscriptProjection.toolGroupSignature([call]))
+                    }
                 } else {
                     liveFamilySigs.insert(TranscriptProjection.toolGroupSignature(family.calls))
                 }
@@ -7389,14 +7525,22 @@ public final class AppStore: ConflictArbiter {
                                    root: String?, intelligence: any IntelligenceProviding) {
         guard let blockID = family.calls.first?.toolCallID else { return }
         if bashBlocksInFlight.contains(blockID) { return }
+        // Only commands whose text has actually arrived are summarizable: a tool_use is
+        // announced with empty input and its command streams in afterward (the projection
+        // shows the authoritative input on completion — see `bashCommandReady`). Gisting a
+        // still-streaming command summarizes a `""`, then throws that work away the instant the
+        // input — and thus the content signature — flips to the real command, deleting and
+        // re-summarizing the block. Wait for the text so each command is gisted exactly once.
+        let readyCalls = family.calls.filter { Self.bashCommandReady($0) }
+        guard !readyCalls.isEmpty else { return }
         // The gists already cached for this block's commands; if every command is gisted and
         // the line was built from this exact list, there's nothing to do.
-        let callSigs = family.calls.map { TranscriptProjection.toolGroupSignature([$0]) }
+        let callSigs = readyCalls.map { TranscriptProjection.toolGroupSignature([$0]) }
         let cachedGists = callSigs.compactMap { bashCallSummaries[$0] }
-        if cachedGists.count == family.calls.count, bashBlockInputs[blockID] == hashStrings(cachedGists) {
+        if cachedGists.count == readyCalls.count, bashBlockInputs[blockID] == hashStrings(cachedGists) {
             return
         }
-        let calls = family.calls
+        let calls = readyCalls
         intelligenceWorkSeq += 1
         bashBlocksInFlight.insert(blockID)
         // Tag the block's model work with the open session (the transcript it's summarizing)
@@ -7483,6 +7627,19 @@ public final class AppStore: ConflictArbiter {
             }
         }
         return sigs
+    }
+
+    /// Whether a Bash call is ready to be summarized — i.e. its command text has arrived.
+    /// A backend announces a tool call with empty input (`toolCallStarted`) and streams the
+    /// arguments in afterward; the transcript projection ignores those input deltas and only
+    /// adopts the authoritative full input on completion (`toolCallCompleted` → the call is
+    /// `finished`), so a Bash call's `command` is empty exactly while it's still streaming. The
+    /// content-addressed summary cache keys on the input, so gisting the empty phase produces a
+    /// `""` summary that is discarded — and the block re-summarized — the moment the real command
+    /// lands and the signature changes. Gating on the command being present keeps each command
+    /// gisted once, from its final text, instead of once empty and once real.
+    private static func bashCommandReady(_ call: ToolCall) -> Bool {
+        !(call.input["command"]?.stringValue ?? "").isEmpty
     }
 
     /// A stable hash of an ordered list of strings (the block's gist list), so a re-merge
@@ -7612,15 +7769,18 @@ public final class AppStore: ConflictArbiter {
     /// the agent reads it as a system injection.
     static let deadWaitContinuationPrompt = """
         [Nucleic] Your turn ended while waiting for something to happen on its own, but this \
-        environment runs each turn as a single foreground turn — there is no background loop that \
-        will wake you later, so a deferred or scheduled wait (a ScheduleWakeup, a background-task \
-        notification, or just "I'll check back once it's done") never resumes. If you still need to \
-        wait for an external event, wait for it *within this turn*: block in the foreground — e.g. a \
-        shell loop that sleeps and re-checks the condition, or a command that only returns once it's \
-        ready — or, if you're waiting for a signal from another Nucleic session, call \
-        `nucleic_wait_for_message`, which parks this turn until the message arrives. If waiting \
-        isn't actually necessary, finish the remaining work now and give your final result. Do not \
-        end your turn expecting to be resumed automatically.
+        environment runs each turn as a single foreground turn — there is no built-in harness loop \
+        that will wake you later, so a deferred or scheduled wait (a ScheduleWakeup, the native \
+        Monitor tool, or just "I'll check back once it's done") never resumes on its own. You have \
+        three real options. (1) If you want to keep being woken as an external event fires, arm \
+        `nucleic_monitor` with a shell `command` that emits a line per event — it runs the watch \
+        outside your turn and re-invokes you with each batch of output, so you can end your turn \
+        now. (2) Otherwise wait *within this turn*: block in the foreground — a shell loop that \
+        sleeps and re-checks the condition, or a command that only returns once it's ready — or, if \
+        you're waiting for a signal from another Nucleic session, call `nucleic_wait_for_message`, \
+        which parks this turn until the message arrives. (3) If waiting isn't actually necessary, \
+        finish the remaining work now and give your final result. Do not end your turn expecting to \
+        be resumed automatically.
         """
 
     private func classifyDisposition(
@@ -11562,6 +11722,20 @@ extension AppStore: SyncHostBridge {
                     session: sessionID, topic: topic, timeoutSeconds: timeoutSeconds)
                     ?? "{\"error\": \"Nucleic is no longer available.\"}"
             })
+    }
+
+    /// The `nucleic_monitor` event sink for a session: deliver a fired monitor's output back into
+    /// the session as a fresh user turn (the cross-turn re-invocation the native `Monitor` can't do
+    /// under Nucleic's single-shot turn model). Injection is an ordinary `sendInput` — it starts a
+    /// turn when the session is idle, queues (and coalesces) when one is in flight — and is
+    /// transcript-visible, so every wake-up is auditable. Supplied unconditionally; the backend only
+    /// calls it for a monitor the agent itself armed.
+    func monitorEventSink(for sessionID: SessionID) -> MonitorEventSink {
+        { [weak self] description, event in
+            guard let self, let controller = self.controllers[sessionID] else { return }
+            let header = "[Monitor: \(description)]"
+            try? await controller.sendInput(AgentInput(text: "\(header)\n\(event)"))
+        }
     }
 
     /// Block until a mesh message arrives for `sessionID` (optionally on `topic`) or the timeout

@@ -96,27 +96,37 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// per-session containers is deferred. Only meaningful for Nucleic Control projects.
     public var perSessionContainers: Bool
 
-    /// The default sandbox image, used when `image` is nil — a **registry reference** to the
-    /// prebuilt `nucleic-sandbox` image (built in CI from `containers/nucleic-sandbox/Dockerfile`
-    /// and pushed to GHCR; must be public for anonymous pulls). `ContainerEngine` pulls + unpacks it
-    /// and caches the rootfs by this exact ref, so bump the version tag whenever the Dockerfile
-    /// changes — the new tag has no cache yet, so the next session pulls it fresh and launch-time
-    /// reconcile prunes the superseded cache. (`v2` added the cross-language build tools:
-    /// build-essential/make, python3/pip. `v3` added the GitHub CLI `gh` plus `curl`. `v4` added the
-    /// Codex + Grok CLIs and `control-bridge.js` — the latter is REQUIRED by the now-mandatory vsock
-    /// control plane, so every image from `v4` on must keep shipping it. `v5` added
-    /// `openssh-client` for `ssh-keygen`, so the agent can sign commits with `gpg.format=ssh`. `v6`
-    /// pins the Codex/Claude Code CLIs to `@latest` at build time so a rebuild refreshes them — the
-    /// image ships the current Codex, which unlocks its newest models. `v7` adds a headless browser
-    /// tool — Playwright with a bundled Chromium — so agents can drive a real browser in-sandbox.)
-    /// Keep in lockstep with `.github/workflows/sandbox-image.yml`'s `IMAGE_TAG`.
+    /// The default sandbox image, used when `image` is nil — a **registry reference** the app pulls
+    /// + unpacks at runtime (`ContainerEngine`), cached by this exact ref.
+    ///
+    /// **narOS** (docs/NAROS.md, milestone N2): the default is now `naros-agent` — the Nucleic
+    /// Agent Runtime OS agent tier, built by `.github/workflows/naros.yml` from `os/` (mmdebstrap
+    /// trixie base + `os/images/agent/Dockerfile`). It supersedes `nucleic-sandbox:v7`
+    /// (there is no v8): same control bridge, agent CLIs, and Playwright/Chromium — CI's
+    /// parity sweep (`os/tests/parity-sweep.sh`) guards the tool inventory — plus narOS identity
+    /// (`ID=naros`), **nash forced as `/bin/sh`/`/bin/bash`** (NASH.md §7.1/M3), `naros-init` as
+    /// PID 1, the `agent` user (uid `ContainerSpec.narosAgentUID`), baked Rust/Go/mise toolchains,
+    /// and warm shared caches. The tag tracks `os/VERSION`; bump the pin when cutting a release
+    /// (single-constant lockstep, asserted in CI — NAROS.md §8 — replacing the old four-place bump).
+    ///
+    /// **Rollback levers**, strongest first: repoint this pin to ``legacyImage`` (image-level
+    /// rollback — the v7 image stays published); or set `ContainerServiceSettings.legacyShell`
+    /// (shell-level only: execs use the preserved real bash and nash is bypassed via
+    /// `NUCLEIC_NASH_DISABLE`, no image change). A per-project override (`ProjectSandbox.image`)
+    /// rolls back one project.
     ///
     /// Two runtime escape hatches avoid waiting for an app release when only the CLIs need refreshing:
     /// **Force re-creation** (Settings ▸ Control) re-pulls this exact ref from the registry — evicting
     /// the local rootfs *and* image-store caches — so a tag re-pushed with a newer Codex is fetched
     /// fresh; **Check for updates** `npm install -g …@latest` upgrades Codex/Claude Code in place
     /// inside the running container with no re-pull. See `ContainerManager.updateAgentCLIs`.
-    public static let defaultImage = "ghcr.io/abkslm/nucleic-sandbox:v7"
+    public static let defaultImage = "ghcr.io/abkslm/naros-agent:26.07"
+
+    /// The last pre-narOS sandbox image (`containers/nucleic-sandbox/Dockerfile` history: `v2`
+    /// build tools; `v3` gh+curl; `v4` Codex/Grok CLIs + the control bridge; `v5` openssh-client;
+    /// `v6` @latest CLI pins + multi-arch; `v7` Playwright+Chromium). Kept published as the
+    /// image-level rollback for the narOS swap — repoint ``defaultImage`` here to roll back.
+    public static let legacyImage = "ghcr.io/abkslm/nucleic-sandbox:v7"
 
     /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Published as a GHCR
     /// **package** — an OCI artifact carrying the single `vmlinux-arm64` blob, pushed by
@@ -573,6 +583,19 @@ public enum ContainerServiceSettings {
 
     public static var commandTracingEnabled: Bool {
         defaults.bool(forKey: commandTracingEnabledKey)
+    }
+
+    /// The nash **rollback lever** (docs/NASH.md M3 / docs/NAROS.md N2). narOS images force nash as
+    /// the container's default shell (`/bin/sh`/`/bin/bash` diverted at image build); with this ON,
+    /// containerized execs run under the preserved real shell instead: `agentShellArgv` stops
+    /// preferring nash, and every hook env carries `NUCLEIC_NASH_DISABLE=1`, which makes any nash
+    /// still reached through the divert immediately re-exec the preserved `bash.real` (nash's M1
+    /// kill switch) — so shell-level regressions are isolatable from image regressions without
+    /// re-pulling an image. Default off. Takes effect for agent turns started after the change.
+    public static let legacyShellKey = "nucleic.container.legacyShell"
+
+    public static var legacyShell: Bool {
+        defaults.bool(forKey: legacyShellKey)
     }
 
     /// Whether the app keeps the sandbox **base image** up to date automatically. Two effects, both

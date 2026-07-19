@@ -1,0 +1,17 @@
+Package: naros-tier-agent
+Version: @VERSION@
+Architecture: all
+Maintainer: Nucleic <accounts@abkslm.com>
+Section: metapackages
+Priority: optional
+Depends: naros-tier-base, nucleic-bridge, build-essential, pkg-config,
+ python3, python3-pip, python3-venv, sudo, gh, ripgrep, fd-find, jq, yq,
+ sqlite3, htop, tree, zip, unzip, zstd, xz-utils, moreutils, rsync, less,
+ procps, file, bsdextrautils, e2fsprogs, util-linux-extra, mount, login,
+ gpgv
+Description: narOS agent tier — apt-resolvable half (NAROS.md §4, §6)
+ The dev toolchain and modern CLI kit that come from Debian, plus the control
+ bridge. The non-apt half of the agent tier — Node (NodeSource), rustup, Go,
+ mise, warm caches, agent CLIs, Playwright — is layered by the naros-agent
+ image build (milestone N2); this meta is what `apt install` can deliver into
+ any Debian-family container (NAROS.md §7.3 conversion path).

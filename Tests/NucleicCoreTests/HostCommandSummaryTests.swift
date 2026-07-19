@@ -99,6 +99,49 @@ import Testing
         #expect(HostCommandSummary.summary(for: "   ") == nil)
     }
 
+    /// A `for` loop reads as its structure: the header is one control-flow step (not a bogus
+    /// `for i`/`do`/`done` sequence), the body command parses normally, and the `do`/`done`
+    /// keyword-only segments drop out.
+    @Test func forLoopParsesAsControlFlow() {
+        let invs = HostCommandSummary.summary(for: "for i in $(seq 1 50); do sleep 5; done")?.invocations ?? []
+        #expect(invs.count == 2)
+        #expect(invs.first?.control?.kind == .loop)
+        #expect(invs.first?.headline == "for i in $(seq 1 50)")
+        #expect(invs.last?.control == nil)
+        #expect(invs.last?.program == "sleep")
+    }
+
+    /// The motivating screenshot: a poll loop followed by an `if`/`then`/`else` block. The loop and
+    /// conditional headers each read as one control step; the `do`/`done`/`break`/`fi` keywords are
+    /// dropped; and the `then`/`else` bodies parse as their real commands (`cat`, `echo`).
+    @Test func loopAndConditionalStructure() {
+        let command = """
+            for i in $(seq 1 50); do [ -f /tmp/compat3.done ] && break; sleep 5; done; \
+            if [ -f /tmp/compat3.done ]; then cat /tmp/compat3.done; else echo STILL_RUNNING; fi
+            """
+        let invs = HostCommandSummary.summary(for: command)?.invocations ?? []
+        // Keyword-only segments never render as steps.
+        #expect(invs.allSatisfy { !["do", "done", "break", "then", "else", "fi"].contains($0.headline) })
+        // The loop and conditional headers each read as one control step, verbatim.
+        #expect(invs.contains { $0.control?.kind == .loop && $0.headline == "for i in $(seq 1 50)" })
+        #expect(invs.contains { $0.control?.kind == .conditional && $0.headline == "if [ -f /tmp/compat3.done ]" })
+        // The `then`/`else` bodies parse as their real commands.
+        #expect(invs.contains { $0.program == "cat" && $0.arguments == ["/tmp/compat3.done"] })
+        #expect(invs.contains { $0.headline == "echo STILL_RUNNING" })
+    }
+
+    /// A `while` loop is a loop too, and a delete inside a `then` body still surfaces as a
+    /// destructive step — the keyword can't hide the `rm` from the risk banner.
+    @Test func whileLoopAndDeleteInThenBody() {
+        let loop = HostCommandSummary.summary(for: "while true; do echo hi; done")
+        #expect(loop?.invocations.first?.control?.kind == .loop)
+
+        let cond = HostCommandSummary.summary(for: "if [ -d build ]; then rm -rf build; fi")
+        #expect(cond?.isDestructive == true)
+        #expect(cond?.invocations.contains { $0.destructive && $0.program == "rm" } == true)
+        #expect(cond?.purpose == "Delete build on the host")
+    }
+
     /// `$PWD` and `${PWD}` expand to the working directory the card is told the command runs in, so
     /// the user reads the real path instead of an opaque `$PWD`. Both the bare and braced forms
     /// resolve, and the expanded command parses through to a named working directory.

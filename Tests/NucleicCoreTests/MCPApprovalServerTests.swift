@@ -431,6 +431,99 @@ import Testing
         #expect(text == #"{"exit_code":0,"stderr":"","stdout":"built\n"}"#)
     }
 
+    @Test func advertisesAndServesMonitorOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // Token without a monitor handler: tool is hidden, and a direct call is refused.
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+        let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("nucleic_monitor"))
+
+        let refused = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": ["name": "nucleic_monitor", "arguments": ["command": "tail -f log"]],
+            ], port: port, token: "plain")
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == "Monitoring is not available in this session.")
+
+        // Token with a monitor handler: tool is advertised and the args thread through untouched.
+        await server.register(token: "mon") { _ in .deny(message: "n/a") }
+        await server.registerMonitor(token: "mon") { call in
+            #expect(call.command == "tail -f build.log")
+            #expect(call.description == "build log")
+            #expect(call.timeoutMs == 60000)
+            #expect(call.persistent == true)
+            return "Monitor armed (mon-1)."
+        }
+        let monList = try await post(
+            ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "mon")
+        let monNames = (monList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(monNames.contains("nucleic_monitor"))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_monitor",
+                    "arguments": [
+                        "command": "tail -f build.log",
+                        "description": "build log",
+                        "timeout_ms": 60000,
+                        "persistent": true,
+                    ],
+                ],
+            ], port: port, token: "mon")
+        #expect(call.status == 200)
+        #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue == "Monitor armed (mon-1).")
+    }
+
+    @Test func monitorToolParsesWebSocketSource() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.register(token: "mon") { _ in .deny(message: "n/a") }
+        await server.registerMonitor(token: "mon") { call in
+            // A `ws` source threads url + protocols through and leaves `command` empty.
+            #expect(call.command.isEmpty)
+            #expect(call.wsURL == "wss://events.example.com/stream")
+            #expect(call.wsProtocols == ["v1", "v2"])
+            #expect(call.description == "deploy events")
+            return "Monitor armed (mon-1)."
+        }
+
+        // The `ws` object schema is advertised on the tool.
+        let list = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "mon")
+        let monitor = (list.body?["result"]?["tools"]?.arrayValue ?? [])
+            .first { $0["name"]?.stringValue == "nucleic_monitor" }
+        #expect(monitor?["inputSchema"]?["properties"]?["ws"]?["properties"]?["url"] != nil)
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_monitor",
+                    "arguments": [
+                        "ws": [
+                            "url": "wss://events.example.com/stream",
+                            "protocols": ["v1", "v2"],
+                        ],
+                        "description": "deploy events",
+                    ],
+                ],
+            ], port: port, token: "mon")
+        #expect(call.status == 200)
+        #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue == "Monitor armed (mon-1).")
+    }
+
     @Test func advertisesAndServesMacVMOperatorOnlyWhenRegistered() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
@@ -1315,5 +1408,133 @@ import Testing
                 cont.resume(returning: String(decoding: out, as: UTF8.self))
             }
         }
+    }
+}
+
+/// Decoding tests for the nash `shell-batch` body (`POST /shell-event`; docs/NASH.md §6.1).
+@Suite struct ShellReportParsingTests {
+    func batch(_ events: [JSONValue]) -> JSONValue {
+        .object([
+            "type": .string("shell-batch"), "source": .string("nash"),
+            "sessionId": .string("sess-1"), "shellId": .string("ab-12"),
+            "events": .array(events),
+        ])
+    }
+
+    @Test func decodesExecEvent() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("exec"), "seq": .number(1), "ts": .number(1),
+                    "argv": .array([.string("grep"), .string("-n"), .string("todo")]),
+                    "cwd": .string("/workspace"), "exitCode": .number(1),
+                    "durationMs": .number(12),
+                ])
+            ]))
+        #expect(calls.count == 1)
+        #expect(calls[0].sessionID == "sess-1")
+        #expect(
+            calls[0].kind
+                == .exec(argv: ["grep", "-n", "todo"], cwd: "/workspace", exitCode: 1, durationMs: 12))
+    }
+
+    @Test func decodesStateAndCompatEvents() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("cd"), "seq": .number(1), "ts": .number(1),
+                    "from": .string("/workspace"), "to": .string("/tmp"),
+                ]),
+                .object([
+                    "kind": .string("export"), "seq": .number(2), "ts": .number(2),
+                    "op": .string("export"), "names": .array([.string("FOO"), .string("BAR")]),
+                ]),
+                .object([
+                    "kind": .string("fallback"), "seq": .number(3), "ts": .number(3),
+                    "reason": .string("parse-error: x"), "input": .string("if then fi"),
+                ]),
+                .object([
+                    "kind": .string("dropped"), "seq": .number(4), "ts": .number(4),
+                    "count": .number(7),
+                ]),
+            ]))
+        #expect(calls.count == 4)
+        #expect(calls[0].kind == .cd(from: "/workspace", to: "/tmp"))
+        #expect(calls[1].kind == .export(op: "export", names: ["FOO", "BAR"]))
+        #expect(calls[2].kind == .fallback(reason: "parse-error: x", input: "if then fi"))
+        #expect(calls[3].kind == .dropped(count: 7))
+    }
+
+    @Test func decodesDataFlowEvents() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("redirect"), "seq": .number(1), "ts": .number(1),
+                    "cmdSeq": .number(0), "op": .string(">>"), "fd": .number(1),
+                    "target": .string("/workspace/out.log"), "bytes": .number(1832),
+                    "truncated": .bool(false), "hash": .string("deadbeef"),
+                    "previewB64": .string("aGk="),
+                ]),
+                .object([
+                    "kind": .string("redirect"), "seq": .number(2), "ts": .number(2),
+                    "op": .string(">"), "fd": .number(1), "target": .string("/dev/null"),
+                    "bytes": .number(0), "truncated": .bool(false), "hash": .string(""),
+                    "previewB64": .string(""),
+                ]),
+                .object([
+                    "kind": .string("cmdsub"), "seq": .number(3), "ts": .number(3),
+                    "bytes": .number(90210), "truncated": .bool(true),
+                    "hash": .string("c0ffee"), "previewB64": .string("eA=="),
+                ]),
+            ]))
+        #expect(calls.count == 3)
+        #expect(
+            calls[0].kind
+                == .redirect(
+                    op: ">>", fd: 1, target: "/workspace/out.log", bytes: 1832, truncated: false,
+                    hash: "deadbeef", previewB64: "aGk="))
+        // Special-file redirect: metadata only, empty preview.
+        #expect(
+            calls[1].kind
+                == .redirect(
+                    op: ">", fd: 1, target: "/dev/null", bytes: 0, truncated: false, hash: "",
+                    previewB64: ""))
+        #expect(
+            calls[2].kind == .cmdsub(bytes: 90210, truncated: true, hash: "c0ffee", previewB64: "eA=="))
+    }
+
+    @Test func decodesPipeEvents() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("pipe"), "seq": .number(1), "ts": .number(1),
+                    "pipelineId": .number(7), "fromIndex": .number(0), "toIndex": .number(1),
+                    "bytes": .number(6), "truncated": .bool(false), "hash": .string("abc123"),
+                    "previewB64": .string("YQpiCmMK"),
+                ])
+            ]))
+        #expect(calls.count == 1)
+        #expect(
+            calls[0].kind
+                == .pipe(
+                    pipelineID: 7, fromIndex: 0, toIndex: 1, bytes: 6, truncated: false,
+                    hash: "abc123", previewB64: "YQpiCmMK"))
+    }
+
+    @Test func skipsUnknownKindsAndRejectsNonBatch() throws {
+        let mixed = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object(["kind": .string("mystery")]),
+                .object([
+                    "kind": .string("exec"), "argv": .array([.string("true")]),
+                    "cwd": .string("/"), "exitCode": .number(0),
+                ]),
+            ]))
+        #expect(mixed.count == 1)
+        #expect(mixed[0].kind == .exec(argv: ["true"], cwd: "/", exitCode: 0, durationMs: nil))
+
+        let notBatch = MCPApprovalServer.parseShellBatch(
+            .object(["type": .string("command-batch"), "events": .array([])]))
+        #expect(notBatch.isEmpty)
     }
 }

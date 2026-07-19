@@ -29,6 +29,22 @@ private struct MapReduceIntelligence: IntelligenceProviding {
     }
 }
 
+/// Records every command handed to the Bash map step (in call order), so a test can prove
+/// which commands were actually gisted — e.g. that a still-streaming command with no text
+/// yet is NOT summarized. `mergeBashSummaries` mirrors `MapReduceIntelligence`.
+private final class RecordingBashIntelligence: IntelligenceProviding, @unchecked Sendable {
+    let gistedCommands = LockedBox([String]())
+    func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
+    func sessionName(fromFirstMessage message: String) async -> String? { nil }
+    func summarizeBashCommand(_ command: String) async -> String {
+        var list = gistedCommands.get(); list.append(command); gistedCommands.set(list)
+        return "gist(\(command))"
+    }
+    func mergeBashSummaries(_ summaries: [String]) async -> String {
+        "MERGED[" + summaries.joined(separator: " | ") + "]"
+    }
+}
+
 /// A one-shot gate: `wait()` suspends until `open()` (and returns immediately once open).
 private actor TestGate {
     private var opened = false
@@ -1204,6 +1220,56 @@ struct AppStoreTests {
             == "MERGED[gist(git add -A) | gist(git commit -m x) | gist(git push)]")
     }
 
+    @Test func runningBashCommandIsNotGistedUntilItsCommandTextArrives() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let intel = RecordingBashIntelligence()
+        let store = AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                // Faithful to the real Claude stream (ClaudeStreamDecoder): a tool_use block
+                // is announced with EMPTY input, the command streams in via input deltas the
+                // projection ignores, and the authoritative full input lands on completion.
+                let started = ToolCall(toolCallID: "t1", name: "Bash", input: .object([:]))
+                let completed = ToolCall(
+                    toolCallID: "t1", name: "Bash", input: ["command": .string("swift build")])
+                e.emit(.toolCallStarted(started))
+                // Let a display refresh (and its tool-summary pass) fire on the empty-input
+                // running command before its real text arrives.
+                try? await Task.sleep(for: .milliseconds(250))
+                e.emit(.toolCallCompleted(completed))
+                e.emit(.toolResult(ToolResult(toolCallID: "t1", content: "ok", isError: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        store.intelligence = intel
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(
+            in: store.project(project.id)!, title: "build", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+        await waitFor { store.bashBlockLine("t1") == "MERGED[gist(swift build)]" }
+
+        // The block settles on the real command's gist…
+        #expect(store.bashBlockLine("t1") == "MERGED[gist(swift build)]")
+        // …and the engine must never have gisted the empty running command: doing so is
+        // wasted model work whose result is immediately GC'd when the signature flips from
+        // the empty input to the real one, and it flashes a summary of a `""` command.
+        #expect(!intel.gistedCommands.get().contains(""))
+        #expect(intel.gistedCommands.get() == ["swift build"])
+    }
+
     @Test func openingAChatFromAPriorRunSkipsAISummaryOfItsHistory() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -2271,6 +2337,58 @@ struct AppStoreTests {
 
         let snap = await store.lockQueueSnapshot()
         #expect(Set(snap.files.map(\.path)) == ["made.txt", "phantom.txt"])
+    }
+
+    /// Regression (the reported non-nvrsion leak): the edit gate acquires a file's lock *before* the
+    /// agent writes its change (LOCKING §4.5 arbitrate → then the CLI performs the edit), so in that
+    /// window — and again while the agent is re-grounding an edit it hasn't re-issued — the held
+    /// file's content still matches the parent. The content-based reconcile poll misreads that as
+    /// "landed" and releases the lock mid-edit; a sibling then grabs the file and diverges, which is
+    /// exactly the "released immediately after [starting an] edit instead of after autoship" leak that
+    /// produces merge conflicts. A file whose edit has NOT yet materialized (never differed from the
+    /// parent while held) has not landed and must stay held; only work that was observed to differ and
+    /// then matched the parent (an actual merge) may release via the poll.
+    @Test func heldLockSurvivesReconcileUntilItsEditMaterializes() async throws {
+        let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .seconds(3600)  // drive reconcile deterministically via observeGitOp
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // Seed a tracked file on main, then fork a session from it.
+        try repo.write("shared.txt", "base\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "seed shared"])
+        let a = try await store.createSession(
+            in: project, title: "editor", prompt: "", startRun: false)
+        await waitFor { store.summaries.first { $0.id == a }?.status == .awaitingInput }
+        store.openSessionID = a
+        await waitFor { store.openSession?.id == a }
+        let worktree = try #require(store.openSession?.worktreePath)
+        func heldShared() async -> Bool {
+            await store.lockQueueSnapshot().files.contains { $0.path == "shared.txt" }
+        }
+
+        // The agent's edit gate acquires shared.txt BEFORE writing — the worktree copy still matches
+        // the parent (the edit hasn't landed in the working tree yet).
+        #expect(await store.arbitrate(sessionID: a, task: "edit", files: ["shared.txt"]).resolution == .proceed)
+        await waitForAsync { await heldShared() }
+
+        // A reconcile pass must NOT release it — the edit is in flight, not landed.
+        await store.observeGitOp(sessionID: a, argv: ["commit", "-m", "noop"], exitCode: 0)
+        #expect(await heldShared())  // still held pre-write
+
+        // The agent now writes its change; the file differs from the parent and stays held.
+        try repo.write("shared.txt", "edited by agent\n", in: worktree)
+        await store.observeGitOp(sessionID: a, argv: ["commit", "-m", "noop"], exitCode: 0)
+        #expect(await heldShared())  // held while unmerged
+
+        // The work lands in the parent (agent-style merge): the file now matches the parent again,
+        // but this time its edit *did* materialize, so the detected-landing release fires.
+        try repo.write("shared.txt", "base\n", in: worktree)  // reverts to parent content = landed
+        await store.observeGitOp(sessionID: a, argv: ["merge", "main"], exitCode: 0)
+        await waitForAsync { await !heldShared() }
+        #expect(await !heldShared())  // released once landed
     }
 
     /// Persistence (LOCKING §6): on launch, held locks are rebuilt from git — a session that

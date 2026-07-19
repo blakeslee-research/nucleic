@@ -659,7 +659,13 @@ final class HostConnection {
                 previous = nil
                 sessions.append(summary)
             }
-            let becameWaiting = summary.status == .awaitingInput && previous?.status != .awaitingInput
+            // A `.waitingBackground` turn is parked on an armed monitor, not on the user, so it
+            // must not fire the needs-you notification — each monitor tick's re-invoked turn would
+            // otherwise re-alert. It settles at `.awaitingInput` like any other turn end, so gate
+            // on the disposition explicitly.
+            let becameWaiting = summary.status == .awaitingInput
+                && previous?.status != .awaitingInput
+                && summary.disposition != .waitingBackground
             if becameWaiting, !summary.archived { callbacks.sessionBecameWaiting(summary) }
             callbacks.didUpdate()
         case .dashboard(let snapshot):
@@ -1091,10 +1097,18 @@ final class HostConnection {
             reconnect(to: host)
             return
         }
-        // Live over a fallback transport (tailnet/relay) and a LAN path just reappeared (rejoined the
-        // Mac's Wi-Fi) → the return leg of the switch above. The tunnel survives the interface change
-        // on its own, so nothing else would ever re-plan back down to the direct path — probe LAN and
-        // swap to it if the Mac actually answers here.
+        // Live over a fallback transport (tailnet/relay) and the path just changed. On cellular this
+        // is a tower roam that may have rebound our IP and silently killed the WebSocket — the tunnel
+        // does NOT reliably survive an IP rebind, contrary to the interface-swap case. Don't trust the
+        // stale `.connected`: fast-probe it and re-dial the instant it fails to answer (sub-second),
+        // rather than waiting out the 25s relay ping / 55s keepalive / URLSession's own detection.
+        // `revalidate` also runs `maybeUpgradeToLAN`, so the LAN return leg (rejoined the Mac's Wi-Fi)
+        // is still covered here.
+        if connectivity.isLive, activeTransport != .lan {
+            revalidate()
+            return
+        }
+        // Live over LAN (or a path change with nothing to re-probe) → just try the LAN return leg.
         maybeUpgradeToLAN()
     }
 

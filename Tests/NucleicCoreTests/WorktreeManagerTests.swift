@@ -875,6 +875,12 @@ struct WorktreeParsingTests {
         #expect(update.changedFiles == ["made.txt"])
         #expect(update.diff.contains("v2"))
         #expect(repo.read("made.txt", in: wt.path) == "v2\n")      // worktree refreshed (clean merge)
+
+        // The parent-side blob sha rides along, so the caller's re-ground memory can key on the
+        // *content* the agent was re-grounded on (not just that the file moved).
+        let blob = (try await repo.run(["rev-parse", "main:made.txt"]))
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(update.changedBlobs == ["made.txt": blob])
     }
 
     /// Detection is scoped to the requested files: a parent move to a file the agent isn't editing
@@ -913,6 +919,7 @@ struct WorktreeParsingTests {
         #expect(update.changedFiles == ["made.txt"])
         #expect(update.diff.contains("v2"))
         #expect(repo.read("made.txt", in: wt.path) == "v1\n")      // merge refused, worktree NOT refreshed
+        #expect(update.changedBlobs["made.txt"]?.isEmpty == false) // blob still reported for the memory
     }
 
     /// A bad/missing parent ref fails open to `.clean` — never throws or blocks (e.g. an orphaned
