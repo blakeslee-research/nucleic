@@ -29,6 +29,22 @@ private struct MapReduceIntelligence: IntelligenceProviding {
     }
 }
 
+/// Records every command handed to the Bash map step (in call order), so a test can prove
+/// which commands were actually gisted — e.g. that a still-streaming command with no text
+/// yet is NOT summarized. `mergeBashSummaries` mirrors `MapReduceIntelligence`.
+private final class RecordingBashIntelligence: IntelligenceProviding, @unchecked Sendable {
+    let gistedCommands = LockedBox([String]())
+    func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
+    func sessionName(fromFirstMessage message: String) async -> String? { nil }
+    func summarizeBashCommand(_ command: String) async -> String {
+        var list = gistedCommands.get(); list.append(command); gistedCommands.set(list)
+        return "gist(\(command))"
+    }
+    func mergeBashSummaries(_ summaries: [String]) async -> String {
+        "MERGED[" + summaries.joined(separator: " | ") + "]"
+    }
+}
+
 /// A one-shot gate: `wait()` suspends until `open()` (and returns immediately once open).
 private actor TestGate {
     private var opened = false
@@ -1202,6 +1218,56 @@ struct AppStoreTests {
         // Every command that landed is folded into the one block line, in run order.
         #expect(store.bashBlockLine("t1")
             == "MERGED[gist(git add -A) | gist(git commit -m x) | gist(git push)]")
+    }
+
+    @Test func runningBashCommandIsNotGistedUntilItsCommandTextArrives() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let intel = RecordingBashIntelligence()
+        let store = AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                // Faithful to the real Claude stream (ClaudeStreamDecoder): a tool_use block
+                // is announced with EMPTY input, the command streams in via input deltas the
+                // projection ignores, and the authoritative full input lands on completion.
+                let started = ToolCall(toolCallID: "t1", name: "Bash", input: .object([:]))
+                let completed = ToolCall(
+                    toolCallID: "t1", name: "Bash", input: ["command": .string("swift build")])
+                e.emit(.toolCallStarted(started))
+                // Let a display refresh (and its tool-summary pass) fire on the empty-input
+                // running command before its real text arrives.
+                try? await Task.sleep(for: .milliseconds(250))
+                e.emit(.toolCallCompleted(completed))
+                e.emit(.toolResult(ToolResult(toolCallID: "t1", content: "ok", isError: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        store.intelligence = intel
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(
+            in: store.project(project.id)!, title: "build", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+        await waitFor { store.bashBlockLine("t1") == "MERGED[gist(swift build)]" }
+
+        // The block settles on the real command's gist…
+        #expect(store.bashBlockLine("t1") == "MERGED[gist(swift build)]")
+        // …and the engine must never have gisted the empty running command: doing so is
+        // wasted model work whose result is immediately GC'd when the signature flips from
+        // the empty input to the real one, and it flashes a summary of a `""` command.
+        #expect(!intel.gistedCommands.get().contains(""))
+        #expect(intel.gistedCommands.get() == ["swift build"])
     }
 
     @Test func openingAChatFromAPriorRunSkipsAISummaryOfItsHistory() async throws {

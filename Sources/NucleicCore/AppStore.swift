@@ -7478,7 +7478,9 @@ public final class AppStore: ConflictArbiter {
             for family in HeuristicSummary.families(group.calls) where family.aiEligible(scope: scope) {
                 if family.isBash {
                     if let first = family.calls.first { liveBlockIDs.insert(first.toolCallID) }
-                    for call in family.calls { liveCallSigs.insert(TranscriptProjection.toolGroupSignature([call])) }
+                    for call in family.calls where Self.bashCommandReady(call) {
+                        liveCallSigs.insert(TranscriptProjection.toolGroupSignature([call]))
+                    }
                 } else {
                     liveFamilySigs.insert(TranscriptProjection.toolGroupSignature(family.calls))
                 }
@@ -7523,14 +7525,22 @@ public final class AppStore: ConflictArbiter {
                                    root: String?, intelligence: any IntelligenceProviding) {
         guard let blockID = family.calls.first?.toolCallID else { return }
         if bashBlocksInFlight.contains(blockID) { return }
+        // Only commands whose text has actually arrived are summarizable: a tool_use is
+        // announced with empty input and its command streams in afterward (the projection
+        // shows the authoritative input on completion — see `bashCommandReady`). Gisting a
+        // still-streaming command summarizes a `""`, then throws that work away the instant the
+        // input — and thus the content signature — flips to the real command, deleting and
+        // re-summarizing the block. Wait for the text so each command is gisted exactly once.
+        let readyCalls = family.calls.filter { Self.bashCommandReady($0) }
+        guard !readyCalls.isEmpty else { return }
         // The gists already cached for this block's commands; if every command is gisted and
         // the line was built from this exact list, there's nothing to do.
-        let callSigs = family.calls.map { TranscriptProjection.toolGroupSignature([$0]) }
+        let callSigs = readyCalls.map { TranscriptProjection.toolGroupSignature([$0]) }
         let cachedGists = callSigs.compactMap { bashCallSummaries[$0] }
-        if cachedGists.count == family.calls.count, bashBlockInputs[blockID] == hashStrings(cachedGists) {
+        if cachedGists.count == readyCalls.count, bashBlockInputs[blockID] == hashStrings(cachedGists) {
             return
         }
-        let calls = family.calls
+        let calls = readyCalls
         intelligenceWorkSeq += 1
         bashBlocksInFlight.insert(blockID)
         // Tag the block's model work with the open session (the transcript it's summarizing)
@@ -7617,6 +7627,19 @@ public final class AppStore: ConflictArbiter {
             }
         }
         return sigs
+    }
+
+    /// Whether a Bash call is ready to be summarized — i.e. its command text has arrived.
+    /// A backend announces a tool call with empty input (`toolCallStarted`) and streams the
+    /// arguments in afterward; the transcript projection ignores those input deltas and only
+    /// adopts the authoritative full input on completion (`toolCallCompleted` → the call is
+    /// `finished`), so a Bash call's `command` is empty exactly while it's still streaming. The
+    /// content-addressed summary cache keys on the input, so gisting the empty phase produces a
+    /// `""` summary that is discarded — and the block re-summarized — the moment the real command
+    /// lands and the signature changes. Gating on the command being present keeps each command
+    /// gisted once, from its final text, instead of once empty and once real.
+    private static func bashCommandReady(_ call: ToolCall) -> Bool {
+        !(call.input["command"]?.stringValue ?? "").isEmpty
     }
 
     /// A stable hash of an ordered list of strings (the block's gist list), so a re-merge
