@@ -173,7 +173,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mmdebstrap dpkg-dev \
-            arch-test qemu-user-static binfmt-support skopeo
+            arch-test qemu-user-static binfmt-support
           keyring_deb="$RUNNER_TEMP/debian-archive-keyring_${NAROS_DEBIAN_KEYRING_VERSION}_all.deb"
           curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
             --output "$keyring_deb" \
@@ -251,22 +251,21 @@ jobs:
       - name: Parity sweep vs nucleic-sandbox:v7
         run: |
           owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          docker pull --platform "linux/${{ matrix.arch }}" "ghcr.io/${owner}/nucleic-sandbox:v7"
-          os/tests/parity-sweep.sh naros-agent-test "ghcr.io/${owner}/nucleic-sandbox:v7"
+          reference="ghcr.io/${owner}/nucleic-sandbox:v7"
+          docker pull --platform "linux/${{ matrix.arch }}" "$reference"
+          os/tests/parity-sweep.sh naros-agent-test "$reference"
+          docker image rm "$reference"
       - name: Push to GHCR
         if: ${{ github.event_name != 'pull_request' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VER="$(cat os/VERSION)"
           owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          skopeo login ghcr.io -u '${{ github.actor }}' -p "$GH_TOKEN"
-          skopeo copy "docker-archive:/dev/stdin" \
-            "docker://ghcr.io/${owner}/naros-base:${VER}-${{ matrix.arch }}" \
-            < <(docker save naros-test)
-          skopeo copy "docker-archive:/dev/stdin" \
-            "docker://ghcr.io/${owner}/naros-agent:${VER}-${{ matrix.arch }}" \
-            < <(docker save naros-agent-test)
+          base="ghcr.io/${owner}/naros-base:${VER}-${{ matrix.arch }}"
+          agent="ghcr.io/${owner}/naros-agent:${VER}-${{ matrix.arch }}"
+          docker tag naros-test "$base"
+          docker tag naros-agent-test "$agent"
+          docker push "$base"
+          docker push "$agent"
 
   index:
     name: multi-arch index
