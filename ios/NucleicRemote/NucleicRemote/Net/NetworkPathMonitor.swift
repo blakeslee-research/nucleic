@@ -26,6 +26,13 @@ final class NetworkPathMonitor: ObservableObject {
     private let queue = DispatchQueue(label: "nucleic.remote.path")
     private var started = false
 
+    /// A coarse fingerprint of the last path, so a *same-class* transition (a cellular tower roam
+    /// that reprovisions the pdp interface, a Wi‑Fi interface swap) fires `onChange` too — not just
+    /// the LAN/satisfied flips. Without this, a roam that keeps the path `satisfied` on `.cellular`
+    /// leaves both booleans unchanged and the proactive re‑plan never fires, so a silently‑rebound
+    /// socket is only caught by the slow reactive keepalive.
+    private var lastSignature = ""
+
     func start() {
         guard !started else { return }
         started = true
@@ -43,9 +50,18 @@ final class NetworkPathMonitor: ObservableObject {
         let lan = path.status == .satisfied
             && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
         let satisfied = path.status == .satisfied
-        let changed = lan != canUseLAN || satisfied != isSatisfied
+        // Also move on a same‑class transition (cellular tower roam, Wi‑Fi interface swap) so a live
+        // relay/tailnet tunnel gets re‑validated instead of waiting out socket‑death detection. The
+        // interface identity + expensiveness/constrained flags are what `NWPath` surfaces on a
+        // handoff; the IP itself isn't exposed, so this is best‑effort — the follow‑on probe is the
+        // gate, and it's cheap on a still‑healthy link.
+        let signature = "\(path.status)|"
+            + path.availableInterfaces.map { "\($0.name)#\($0.index)" }.joined(separator: ",")
+            + "|\(path.isExpensive)|\(path.isConstrained)"
+        let changed = lan != canUseLAN || satisfied != isSatisfied || signature != lastSignature
         canUseLAN = lan
         isSatisfied = satisfied
+        lastSignature = signature
         if changed { onChange?() }
     }
 }
