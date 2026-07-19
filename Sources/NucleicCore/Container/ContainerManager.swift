@@ -17,6 +17,13 @@ public actor ContainerManager {
     private var active: [String: Int] = [:]              // in-flight turn count
     private var idleTimeouts: [String: TimeInterval] = [:]
     private var idleTimers: [String: Task<Void, Never>] = [:]
+    /// Container names pinned alive because their session is in a **background wait** — it armed a
+    /// `nucleic_monitor` and ended the turn to be re-invoked when the watch fires. While pinned, the
+    /// idle-stop timer is suppressed (see ``armIdleTimer(_:)``) so a session that's only *waiting*
+    /// keeps its sandbox. Set/cleared by ``holdForBackgroundWait(_:)`` / ``releaseBackgroundWait(_:)``
+    /// and cleared by teardown. (A command monitor also holds its own `ensureRunning` ref for the
+    /// watch's process; this is the broader, monitor-type-agnostic session guarantee.)
+    private var pinned: Set<String> = []
 
     /// The in-flight destructive lifecycle op (idle stop / recovery restart) per logical name.
     /// `ensureRunning` joins this before touching the engine, which closes a TOCTOU race: actors
@@ -312,6 +319,24 @@ public actor ContainerManager {
         finishBookkeeping(name)
     }
 
+    /// Keep the session's container alive across a **background wait** — it armed a `nucleic_monitor`
+    /// and ended the turn to be re-invoked when the watch fires. Pins the container name so the
+    /// idle-stop timer is suppressed (and cancels any already-armed one) until ``releaseBackgroundWait(_:)``.
+    /// Idempotent; does not start a container. Pair with the release.
+    public func holdForBackgroundWait(_ session: SessionID) {
+        let name = Self.containerName(for: session)
+        pinned.insert(name)
+        cancelIdleTimer(name)
+    }
+
+    /// Drop a background-wait pin (the monitor ended, or the session did other work). Re-arms the
+    /// normal idle timer if the container is now idle. A no-op for a session that wasn't pinned.
+    public func releaseBackgroundWait(_ session: SessionID) {
+        let name = Self.containerName(for: session)
+        guard pinned.remove(name) != nil else { return }
+        if (active[name] ?? 0) == 0 { armIdleTimer(name) }
+    }
+
     /// Whether the named container is currently **live** (running) in this process, as opposed to
     /// idle-stopped with only its on-disk clone kept. Lets the `linux_container exec` handler tell a
     /// cold restart (worth narrating) from a warm reuse, mirroring `MacVMManager.isRunning`. Maps the
@@ -357,6 +382,7 @@ public actor ContainerManager {
         let name = Self.containerName(for: session)
         if waitForActive { await waitUntilIdle(name) }
         cancelIdleTimer(name)
+        pinned.remove(name)
         active[name] = nil
         idleTimeouts[name] = nil
         let removed = await engine.remove(name: physical(name))
@@ -630,6 +656,8 @@ public actor ContainerManager {
 
     private func armIdleTimer(_ name: String) {
         cancelIdleTimer(name)
+        // Pinned for a background wait — suppress idle-stop entirely until released.
+        guard !pinned.contains(name) else { return }
         let timeout = idleTimeouts[name] ?? TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds)
         idleTimers[name] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))

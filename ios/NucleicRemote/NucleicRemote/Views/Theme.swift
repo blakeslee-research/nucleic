@@ -222,6 +222,9 @@ enum Palette {
     /// finished-the-work turn reads as "done" (success) rather than the calm "ready" accent.
     static func status(_ status: SessionStatus, disposition: TurnDisposition? = nil) -> Color {
         if status == .awaitingInput, disposition == .completed { return success }
+        // Waiting on an armed background watch — still working in the background, so the calm
+        // "active" tint rather than the "ready for you" accent that pulls the eye.
+        if status == .awaitingInput, disposition == .waitingBackground { return active }
         switch status {
         case .idle, .provisioning: return neutral
         case .running: return active
@@ -254,6 +257,7 @@ enum Palette {
 enum StatusStyle {
     static func symbol(_ status: SessionStatus, disposition: TurnDisposition? = nil) -> String {
         if status == .awaitingInput, disposition == .completed { return "checkmark.circle.fill" }
+        if status == .awaitingInput, disposition == .waitingBackground { return "clock" }
         switch status {
         case .idle: return "circle"
         case .provisioning: return "circle.dotted"
@@ -268,6 +272,7 @@ enum StatusStyle {
 
     static func label(_ status: SessionStatus, disposition: TurnDisposition? = nil) -> String {
         if status == .awaitingInput, disposition == .completed { return "Done" }
+        if status == .awaitingInput, disposition == .waitingBackground { return "Waiting…" }
         return status.displayName
     }
 
@@ -275,7 +280,11 @@ enum StatusStyle {
     static func sortRank(_ summary: WireSessionSummary) -> Int {
         switch summary.status {
         case .awaitingApproval: return 0
-        case .awaitingInput: return summary.disposition == .completed ? 4 : 1
+        // Both "Done" and "Waiting…" (parked on a background monitor) are calm — they sort below
+        // running rather than up with the genuinely-needs-you turns.
+        case .awaitingInput:
+            return (summary.disposition == .completed || summary.disposition == .waitingBackground)
+                ? 4 : 1
         case .running, .provisioning: return 2
         case .idle: return 3
         case .finished, .interrupted, .error: return 5
@@ -296,7 +305,8 @@ extension SessionStatus {
     func needsYou(_ disposition: TurnDisposition?) -> Bool {
         switch self {
         case .awaitingApproval: return true
-        case .awaitingInput: return disposition != .completed
+        // `.waitingBackground` is parked on a monitor, not on you — not a needs-you state.
+        case .awaitingInput: return disposition != .completed && disposition != .waitingBackground
         default: return false
         }
     }

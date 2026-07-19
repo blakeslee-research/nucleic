@@ -281,6 +281,8 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
             return pendingQuestionCount > 1 ? "Questions Asked" : "Question Asked"
         }
         if status == .awaitingInput, disposition == .completed { return "Done" }
+        // Waiting on an armed background watch (`nucleic_monitor`) — not done, not blocked on you.
+        if status == .awaitingInput, disposition == .waitingBackground { return "Waiting…" }
         return status.displayName
     }
 
@@ -308,7 +310,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         if pendingApprovalCount > 0 || autoShipFailed || autoShipConflict { return true }
         switch status {
         case .awaitingApproval: return true
-        case .awaitingInput: return disposition != .completed
+        // `.waitingBackground` is waiting on a monitor, not on the user — it carries no attention
+        // pulse (and, via `chatCueState`, no sound/alarm), just like a `.completed` turn.
+        case .awaitingInput: return disposition != .completed && disposition != .waitingBackground
         default: return false
         }
     }
@@ -6968,7 +6972,28 @@ public final class AppStore: ConflictArbiter {
         // session, not just the open one) whether the agent is actually waiting on the
         // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
         if case .runFinished(let finished) = event.kind {
-            classifyDisposition(sessionID, controller, outcome: finished.outcome)
+            if finished.waitingOnBackground {
+                // The agent armed a background watch (`nucleic_monitor`) and ended its turn to
+                // wait for it to fire — neither done nor blocked on the user. Stamp the turn
+                // "Waiting…" synchronously, BEFORE the summary broadcast below, so the phone's
+                // notification gate sees `.waitingBackground` on the first `.awaitingInput`
+                // summary and stays silent. This also skips the AI disposition classifier and the
+                // dead-wait continuation nudge — the agent has a real re-invocation mechanism.
+                await controller.setDisposition(.waitingBackground)
+                // Keep this session's guest resources alive for the wait: the turn ended, so the
+                // backend already released its per-turn container/VM refs, arming the idle timers.
+                // Pin both so neither the sandbox container nor the per-session VM is idle-stopped
+                // or auto-killed out from under a session that's only *waiting* to be re-invoked.
+                await containerManager?.holdForBackgroundWait(sessionID)
+                await macVMManager?.holdForBackgroundWait(sessionID)
+            } else {
+                // A non-waiting turn end: drop any background-wait pin (the monitor ended, or the
+                // agent did other work), so the normal idle-stop / auto-kill policy resumes. A
+                // no-op when the session was never pinned.
+                await containerManager?.releaseBackgroundWait(sessionID)
+                await macVMManager?.releaseBackgroundWait(sessionID)
+                classifyDisposition(sessionID, controller, outcome: finished.outcome)
+            }
             // Mesh dispatch: the active-session count changed — refresh the presence card.
             publishRunnerPresence()
             // Covalence: a turn just ended — the between-turn window where a managed session may

@@ -659,7 +659,13 @@ final class HostConnection {
                 previous = nil
                 sessions.append(summary)
             }
-            let becameWaiting = summary.status == .awaitingInput && previous?.status != .awaitingInput
+            // A `.waitingBackground` turn is parked on an armed monitor, not on the user, so it
+            // must not fire the needs-you notification — each monitor tick's re-invoked turn would
+            // otherwise re-alert. It settles at `.awaitingInput` like any other turn end, so gate
+            // on the disposition explicitly.
+            let becameWaiting = summary.status == .awaitingInput
+                && previous?.status != .awaitingInput
+                && summary.disposition != .waitingBackground
             if becameWaiting, !summary.archived { callbacks.sessionBecameWaiting(summary) }
             callbacks.didUpdate()
         case .dashboard(let snapshot):

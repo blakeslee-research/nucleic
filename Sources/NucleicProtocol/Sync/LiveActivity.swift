@@ -140,7 +140,10 @@ extension LiveActivitySnapshot {
     private static func sessionNeedsYou(_ s: SessionSummary) -> Bool {
         switch s.status {
         case .awaitingApproval: return true
-        case .awaitingInput: return s.disposition != .completed
+        // A `.waitingBackground` turn isn't blocked on you — it's waiting on an armed monitor —
+        // so it's neither "needs you" (no glance alert, kept out of the attention rows) nor
+        // "done". It falls out of the glance entirely, like an idle session.
+        case .awaitingInput: return s.disposition != .completed && s.disposition != .waitingBackground
         default: return false
         }
     }

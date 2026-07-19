@@ -83,6 +83,13 @@ public actor MacVMManager {
     /// last matching `finished` pauses them after arming the existing idle timer. `ensureRunning`
     /// clears the request when a follow-up starts, so live work is never frozen underneath itself.
     private var suspendWhenIdle: Set<String> = []
+    /// VM names pinned alive because their session is in a **background wait** — it armed a
+    /// `nucleic_monitor` and ended the turn to be re-invoked when the watch fires. While pinned, the
+    /// idle timer is suppressed (see ``armIdleTimer(_:)``) so the guest isn't auto-killed out from
+    /// under a session that's only *waiting*, not done. Set/cleared by ``holdForBackgroundWait(_:)`` /
+    /// ``releaseBackgroundWait(_:)``; also cleared by teardown and the agent-driven stop/suspend/restart
+    /// ops (the agent took explicit control). Does NOT boot a guest — it only protects a live one.
+    private var pinned: Set<String> = []
 
     // Fine-grained activity, by VM name, that lets the live monitor tell *headless* work from
     // *screen-driving* work — the two `mac_vm_exec`/`mac_vm_computer` (and Linux siblings) paths.
@@ -239,6 +246,28 @@ public actor MacVMManager {
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
     public func finished(name: String) async { await finishBookkeeping(name) }
 
+    /// Keep the session's guest(s) alive across a **background wait** — it armed a `nucleic_monitor`
+    /// and ended the turn to be re-invoked when the watch fires. Pins both the macOS and Linux guest
+    /// names so the idle/auto-kill timer is suppressed (and cancels any already-armed one) until
+    /// ``releaseBackgroundWait(_:)``. Idempotent. Does NOT boot a guest that isn't running — a session
+    /// that never used a VM just pins a name no timer will ever target. Pair with the release.
+    public func holdForBackgroundWait(_ session: SessionID) {
+        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+            pinned.insert(name)
+            cancelIdleTimer(name)
+        }
+    }
+
+    /// Drop a background-wait pin (the monitor ended, or the session did other work). Re-arms the
+    /// normal idle timer for any guest that's now idle so auto-kill resumes. A no-op for a session
+    /// that wasn't pinned.
+    public func releaseBackgroundWait(_ session: SessionID) {
+        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+            guard pinned.remove(name) != nil else { continue }
+            if (active[name] ?? 0) == 0 { armIdleTimer(name) }
+        }
+    }
+
     private func finishBookkeeping(_ name: String) async {
         let remaining = max(0, (active[name] ?? 0) - 1)
         active[name] = remaining
@@ -301,6 +330,7 @@ public actor MacVMManager {
             if waitForActive { await waitUntilIdle(name) }
             cancelIdleTimer(name)
             suspendWhenIdle.remove(name)
+            pinned.remove(name)
             active[name] = nil
             idleTimeouts[name] = nil
             let removed = await engine.remove(name: name)
@@ -315,6 +345,7 @@ public actor MacVMManager {
         guard (active[name] ?? 0) == 0 else { return }
         cancelIdleTimer(name)
         suspendWhenIdle.remove(name)
+        pinned.remove(name)
         await engine.restart(name: name)
     }
 
@@ -332,6 +363,7 @@ public actor MacVMManager {
     public func stop(name: String) async {
         cancelIdleTimer(name)
         suspendWhenIdle.remove(name)
+        pinned.remove(name)
         active[name] = nil
         await engine.stop(name: name)
     }
@@ -346,6 +378,7 @@ public actor MacVMManager {
     public func suspend(name: String) async -> Bool {
         cancelIdleTimer(name)
         suspendWhenIdle.remove(name)
+        pinned.remove(name)
         return await engine.suspend(name: name)
     }
 
@@ -362,6 +395,7 @@ public actor MacVMManager {
     public func restart(name: String) async {
         cancelIdleTimer(name)
         suspendWhenIdle.remove(name)
+        pinned.remove(name)
         await engine.restart(name: name)
     }
 
@@ -371,6 +405,7 @@ public actor MacVMManager {
     public func remove(name: String) async -> Bool {
         cancelIdleTimer(name)
         suspendWhenIdle.remove(name)
+        pinned.remove(name)
         active[name] = nil
         idleTimeouts[name] = nil
         return await engine.remove(name: name)
@@ -590,6 +625,8 @@ public actor MacVMManager {
 
     private func armIdleTimer(_ name: String) {
         cancelIdleTimer(name)
+        // Pinned for a background wait — suppress the auto-kill timer entirely until released.
+        guard !pinned.contains(name) else { return }
         let timeout = idleTimeouts[name] ?? TimeInterval(MacVMSettings.defaultIdleTimeoutSeconds)
         idleTimers[name] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))

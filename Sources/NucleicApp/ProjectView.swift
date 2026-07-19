@@ -23,7 +23,8 @@ struct ProjectView: View {
     private var needsAttention: [Session] {
         active.filter {
             $0.status == .awaitingApproval
-                || ($0.status == .awaitingInput && $0.lastTurnDisposition != .completed)
+                || ($0.status == .awaitingInput && $0.lastTurnDisposition != .completed
+                    && $0.lastTurnDisposition != .waitingBackground)
         }
     }
     /// Recent chats, most-recent first.
@@ -248,7 +249,8 @@ struct RemoteProjectView: View {
     private var needsAttention: [SessionSummary] {
         active.filter {
             $0.status == .awaitingApproval
-                || ($0.status == .awaitingInput && $0.disposition != .completed)
+                || ($0.status == .awaitingInput && $0.disposition != .completed
+                    && $0.disposition != .waitingBackground)
         }
     }
     private var recent: [SessionSummary] { Array(active.prefix(8)) }

@@ -281,12 +281,38 @@ public struct RunFinished: Sendable, Codable, Equatable {
     public let finalText: String?
     public let totalUsage: Usage?
     public let durationMs: Int?
+    /// The turn ended with a background watch (`nucleic_monitor`) still armed: the agent isn't
+    /// done and isn't blocked on the user — it's waiting to be re-invoked when the watch fires.
+    /// Refines the settled `.awaitingInput` into a "Waiting…" disposition and suppresses the
+    /// turn-end notification (see `TurnDisposition.waitingBackground`). Defaults false; only the
+    /// Claude backend — the only one with monitors — ever sets it true.
+    public let waitingOnBackground: Bool
 
-    public init(outcome: Outcome, finalText: String? = nil, totalUsage: Usage? = nil, durationMs: Int? = nil) {
+    public init(
+        outcome: Outcome, finalText: String? = nil, totalUsage: Usage? = nil,
+        durationMs: Int? = nil, waitingOnBackground: Bool = false
+    ) {
         self.outcome = outcome
         self.finalText = finalText
         self.totalUsage = totalUsage
         self.durationMs = durationMs
+        self.waitingOnBackground = waitingOnBackground
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case outcome, finalText, totalUsage, durationMs, waitingOnBackground
+    }
+
+    // Custom decode so `waitingOnBackground` defaults to false when absent — older persisted
+    // transcripts (and peers on a prior build) predate the key, and a synthesized decoder would
+    // reject them for the missing non-optional field. Encode stays synthesized.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        outcome = try c.decode(Outcome.self, forKey: .outcome)
+        finalText = try c.decodeIfPresent(String.self, forKey: .finalText)
+        totalUsage = try c.decodeIfPresent(Usage.self, forKey: .totalUsage)
+        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs)
+        waitingOnBackground = try c.decodeIfPresent(Bool.self, forKey: .waitingOnBackground) ?? false
     }
 }
 

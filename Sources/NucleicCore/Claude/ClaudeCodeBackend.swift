@@ -1055,14 +1055,20 @@ public actor ClaudeCodeBackend: AgentBackend {
                         // result, which the decoder maps to `.errored`. That's a
                         // deliberate stop, not a failure — remap it so the session
                         // settles as interrupted ("Run stopped"), not errored.
-                        if interruptRequested, finished.outcome == .errored {
-                            kind = .runFinished(
-                                RunFinished(
-                                    outcome: .interrupted,
-                                    finalText: finished.finalText,
-                                    totalUsage: finished.totalUsage,
-                                    durationMs: finished.durationMs))
-                        }
+                        let outcome: RunFinished.Outcome =
+                            (interruptRequested && finished.outcome == .errored)
+                            ? .interrupted : finished.outcome
+                        // An armed `nucleic_monitor` means the turn ended to WAIT for that watch
+                        // to fire, not because the agent is done or needs you. Tag it so the host
+                        // marks the turn "Waiting…" and suppresses the turn-end notification —
+                        // otherwise every monitor tick's re-invoked turn would re-alert.
+                        kind = .runFinished(
+                            RunFinished(
+                                outcome: outcome,
+                                finalText: finished.finalText,
+                                totalUsage: finished.totalUsage,
+                                durationMs: finished.durationMs,
+                                waitingOnBackground: !activeMonitors.isEmpty))
                     }
                     emit(kind, nativeType: decoded.nativeType)
                 }
@@ -1101,7 +1107,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                     spawnStalled ? .errored
                     : interruptRequested ? .interrupted
                     : (terminating || exitCode == 0) ? .completed : .errored
-                emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
+                // Mirror the CLI-emitted path: a clean synthesized end with a monitor still armed
+                // is a background wait, not a completion (see the `.runFinished` remap above).
+                emit(
+                    .runFinished(
+                        RunFinished(outcome: outcome, waitingOnBackground: !activeMonitors.isEmpty)),
+                    nativeType: nil)
             }
             await approvals.cancelOutstanding(reason: "Run ended")
             // Tear down this run's per-instance state BEFORE finishing the stream: the

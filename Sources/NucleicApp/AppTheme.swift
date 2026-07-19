@@ -345,6 +345,9 @@ struct AppPalette: Equatable {
     /// calm "ready for you" accent used when the agent is genuinely waiting on you.
     func status(_ status: SessionStatus, disposition: TurnDisposition? = nil) -> Color {
         if status == .awaitingInput, disposition == .completed { return success }
+        // Waiting on an armed background watch — still working in the background, so it reads
+        // with the calm "active" tint rather than the "ready for you" accent that pulls the eye.
+        if status == .awaitingInput, disposition == .waitingBackground { return active }
         switch status {
         case .idle, .provisioning: return neutral
         case .running: return active
