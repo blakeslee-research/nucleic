@@ -1,6 +1,33 @@
 # narOS — the Nucleic Agent Runtime OS
 
-**Status: N0–N1 built and validated end-to-end (arm64, local).** The `os/` build tree
+**Status: N2 implemented (image layer + host-side swap), pending its first CI build +
+the M3 dogfood gates.** The agent tier now exists end-to-end in-tree: `os/images/agent/`
+builds `naros-agent` as an OCI **layer** FROM the imported naros-base (naros-tier-agent
+meta = the Debian half incl. sudo/gh/yq; NodeSource Node 22; rustup + stable; Go 1.26.5
+pinned+checksummed; mise; warm caches under `/opt/cache` wired via
+`/etc/profile.d/naros-env.sh`; `agent` uid 501 + NOPASSWD sudoers; claude/codex/grok/yarn
+CLIs; Playwright+Chromium; manifest/VARIANT stamped) — deliberate dogfood: every RUN
+executes under the diverted nash. CI (`naros.yml`) builds/smokes/pushes it per arch and
+gates on `os/tests/parity-sweep.sh` vs `nucleic-sandbox:v7` (allowlist:
+`os/tests/parity-allowlist.txt`, expected to need iteration on the first runs). Host side
+is swapped: `ProjectSandbox.defaultImage` → `ghcr.io/abkslm/naros-agent:26.07`
+(`legacyImage` = v7 kept as the image rollback), PID 1 prefers `/usr/sbin/naros-init`
+(NAROS_BRIDGE=1; sleep-loop fallback for non-narOS images), the bridge probe fast-paths
+on `ID=naros` + agent/runner VARIANT_ID, seeded passwd entries get nash where present,
+and the **`legacyShell` rollback lever** is live
+(`ContainerServiceSettings.legacyShell`: execs prefer `bash.real` + every hook env
+carries `NUCLEIC_NASH_DISABLE=1`). Also fixed: the base rootfs no longer keeps the
+build-time `copy://` pool in sources.list (runtime `apt update` was broken). Validated
+locally: package layer builds, full Swift build green, ContainerSandboxTests 38/38 (new:
+argv lever, hook-env lever, uid lockstep, pin). **Sequencing caution: the app's default
+image pin now points at `naros-agent:26.07`, which exists only after `naros.yml` runs
+green on dev — land/CI-build this branch before cutting any app build from it.**
+Remaining for N2 exit: first agent-tier CI run green (parity allowlist iteration
+included), then the nash **M3 gates** — ≥99% corpus parity in-image, <3% overhead, one
+clean dogfood week — plus the still-open N0/N1 operator infra (apt signing key + R2
+bucket + apt domain).
+
+Prior status (N0–N1, built and validated end-to-end, arm64 local): The `os/` build tree
 works for real: nash 0.4.0 + naros-init compiled musl-static from `shell/`, all nine
 buildable packages produced as `.deb`s, the apt tree published
 (`dists/edge` + per-arch indexes), and `mmdebstrap` assembled a **289 MB `naros-base`

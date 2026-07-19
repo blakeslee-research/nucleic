@@ -179,9 +179,15 @@ extension ContainerEngine {
     func seed(_ spec: ContainerSpec, in container: LinuxContainer) async {
         var script = "git config --system --add safe.directory '*' 2>/dev/null || true"
         if let uid = spec.runAsUID {
+            // narOS images bake the `agent` user (uid `ContainerSpec.narosAgentUID` — the default
+            // single-user-Mac host uid), so on the default path getent hits and nothing is
+            // appended. A different host uid (second macOS user) or a legacy/custom image still
+            // gets an entry, with nash as the login shell where the image has it (NASH.md §7.2)
+            // and bash elsewhere.
             let gid = spec.runAsGID ?? 0
             script += "; getent passwd \(uid) >/dev/null 2>&1"
-                + " || echo 'nucleic:x:\(uid):\(gid):Nucleic Agent:/tmp:/bin/bash' >> /etc/passwd 2>/dev/null || true"
+                + " || { s=/bin/bash; [ -x \(CommandInterceptor.nashPath) ] && s=\(CommandInterceptor.nashPath);"
+                + " echo \"nucleic:x:\(uid):\(gid):Nucleic Agent:/tmp:$s\" >> /etc/passwd 2>/dev/null; } || true"
         }
         if spec.installGitInterceptor {
             script += "; mkdir -p /usr/local/bin"
@@ -194,17 +200,26 @@ extension ContainerEngine {
 
     /// Preflight for the mandatory vsock control plane: the guest must be able to run the
     /// in-container control bridge — `node` on PATH plus the bridge script the init already tried
-    /// to launch at start. Both ship in sandbox images ≥ `v4`; a custom image lacking either would
-    /// leave the agent with no route to the host control endpoint, surfacing only as the CLI's
-    /// opaque "Available MCP tools: none". Run once per fresh clone; throws an actionable error.
+    /// to launch at start. Both ship in every narOS agent image and in sandbox images ≥ `v4`; a
+    /// custom image lacking either would leave the agent with no route to the host control
+    /// endpoint, surfacing only as the CLI's opaque "Available MCP tools: none". Run once per
+    /// fresh clone; throws an actionable error.
+    ///
+    /// narOS fast path (NAROS.md §7.3, NASH.md §7.6): `ID=naros` with an agent/runner `VARIANT_ID`
+    /// in `/etc/os-release` means node, the bridge, and nash are present by construction — probe
+    /// done. Other narOS variants (a bare `naros-base`) and everything else run the per-component
+    /// checks and keep the degrade posture.
     func verifyControlBridge(_ spec: ContainerSpec, in container: LinuxContainer) async throws {
-        let probe = "command -v node >/dev/null 2>&1 && test -f \(Self.controlBridgeGuestPath)"
+        let probe = "{ grep -qs '^ID=naros$' /etc/os-release"
+            + " && grep -Eqs '^VARIANT_ID=(agent|runner)$' /etc/os-release; }"
+            + " || { command -v node >/dev/null 2>&1 && test -f \(Self.controlBridgeGuestPath); }"
         let exitCode = (try? await runToCompletion(container, ["sh", "-c", probe])) ?? -1
         guard exitCode != 0 else { return }
         throw ContainerError.startFailed(
             "image \(spec.image) can't run the mandatory vsock control plane: it must provide "
                 + "`node` and \(Self.controlBridgeGuestPath). Base custom images on "
-                + "\(ProjectSandbox.defaultImage) (v4 or later).")
+                + "\(ProjectSandbox.defaultImage) (or convert a Debian-family image with "
+                + "`apt install naros-keyring naros-tier-agent`).")
     }
 
     // MARK: - Disk GC (the daemonless replacement for orphan reaping)

@@ -77,6 +77,14 @@ public enum CommandInterceptor {
         env["NUCLEIC_SHELL_HOOK_URL"] = "http://\(host):\(port)\(MCPApprovalServer.shellEventPath)"
         env["NUCLEIC_SHELL_CAPTURE"] = shellCapture
         env["NUCLEIC_HOOK_TOKEN"] = token
+        // The nash rollback lever (docs/NASH.md M3): with `legacyShell` on, any nash reached
+        // through a narOS image's /bin/sh divert immediately re-execs the preserved real bash —
+        // the env travels with the agent process to every shell it spawns, so the whole session
+        // degrades to the legacy shell without an image change. `agentShellArgv` honors the same
+        // lever for Nucleic's own exec argv.
+        if ContainerServiceSettings.legacyShell {
+            env["NUCLEIC_NASH_DISABLE"] = "1"
+        }
         // The `BASH_ENV` bash tracer is superseded by nash (docs/NASH.md §1, §7.2) and retired once
         // nash is the default shell; until then it remains opt-in behind `commandTracing`.
         if commandTracing {
@@ -224,13 +232,28 @@ public enum CommandInterceptor {
     /// seeded rootfs.
     public static let nashPath = "/usr/local/bin/nash"
 
+    /// The path the real (pre-divert) bash is preserved at in narOS images
+    /// (`nash-default-shell`'s dpkg-divert — docs/NASH.md §7.1); absent everywhere else.
+    public static let realBashPath = "/usr/bin/bash.real"
+
     /// The argv for running a shell `command` inside a container under the agent shell
     /// (docs/NASH.md §7.2): prefer nash when present (baked into the image or seeded), and
     /// degrade transparently to `/bin/sh` when it isn't (custom images, pre-nash images —
     /// §7.6 "never refuse to run"). The command rides as `$0` of the probe script, so it needs
     /// no quoting and is passed to the chosen shell byte-for-byte.
+    ///
+    /// Under the ``ContainerServiceSettings/legacyShell`` rollback lever the preference inverts:
+    /// run the preserved real bash where the image has one (narOS divert), else plain `/bin/sh`
+    /// — which `hookEnv`'s `NUCLEIC_NASH_DISABLE=1` makes safe even where `/bin/sh` IS nash.
     public static func agentShellArgv(_ command: String) -> [String] {
-        [
+        if ContainerServiceSettings.legacyShell {
+            return [
+                "/bin/sh", "-c",
+                "if [ -x \(realBashPath) ]; then exec \(realBashPath) -lc \"$0\"; else exec /bin/sh -lc \"$0\"; fi",
+                command,
+            ]
+        }
+        return [
             "/bin/sh", "-c",
             "if [ -x \(nashPath) ]; then exec \(nashPath) -lc \"$0\"; else exec /bin/sh -lc \"$0\"; fi",
             command,

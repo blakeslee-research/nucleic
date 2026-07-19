@@ -1,3 +1,0 @@
-# naros-agent tier (NAROS.md §4, milestone N2 — placeholder until the agent tier lands).
-# Will carry: build-essential/pkg-config, python3 + pip/venv, the modern CLI kit, and the
-# hooks that add Node (NodeSource), rustup, Go, mise, warm caches, agent CLIs, Playwright.

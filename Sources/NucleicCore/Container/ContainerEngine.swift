@@ -530,26 +530,33 @@ public actor ContainerEngine {
         let container: LinuxContainer
         do {
             container = try LinuxContainer(spec.name, rootfs: rootfs, vmm: vmm) { config in
-                // Keep the VM alive for `exec`: a long-lived no-op init process (the agent and all
-                // tooling run as subsequent `exec`s, exactly like `container exec` did). When a
-                // control socket is relayed in, the init ALSO launches the in-container control
-                // bridge (loopback TCP → the relayed socket), backgrounded under init (PID 1) so it
-                // lives exactly as long as the container; the root init can reach the root-owned
-                // relayed socket while the non-root agent only ever touches loopback TCP.
+                // Keep the VM alive for `exec`: a long-lived init process (the agent and all
+                // tooling run as subsequent `exec`s, exactly like `container exec` did). In narOS
+                // images that init is **naros-init** (docs/NAROS.md §5): real zombie reaping,
+                // signal forwarding, and — when a control socket is relayed in (NAROS_BRIDGE=1) —
+                // supervised restart-with-backoff of the in-container control bridge (loopback
+                // TCP → the relayed socket). The root init can reach the root-owned relayed
+                // socket while the non-root agent only ever touches loopback TCP. Non-narOS
+                // images (legacy v7, custom) fall back to the old arrangement in the same probe:
+                // a restart-looped bridge under a sleep keepalive. The bridge is SUPERVISED
+                // either way — it is the single in-guest hop every session's MCP/control traffic
+                // crosses, so a bridge that dies (guest OOM kill, a crash) without a restart
+                // would sever the whole container's control plane until the container is
+                // recreated.
+                let narosInit = "/usr/sbin/naros-init"
                 if spec.controlSocketHostPath != nil {
-                    // The bridge is SUPERVISED, not fire-and-forget: it is the single in-guest hop
-                    // every session's MCP/control traffic crosses, so a bridge that dies (guest OOM
-                    // kill, a crash) without a restart would sever the whole container's control
-                    // plane until the container is recreated. The loop restarts it a beat after any
-                    // exit; init (PID 1) still owns the whole arrangement, so container teardown
-                    // reaps it as before.
                     config.process.arguments = [
                         "/bin/sh", "-c",
-                        "(while true; do node \(Self.controlBridgeGuestPath); sleep 1; done) & "
+                        "if [ -x \(narosInit) ]; then NAROS_BRIDGE=1 exec \(narosInit); fi; "
+                            + "(while true; do node \(Self.controlBridgeGuestPath); sleep 1; done) & "
                             + "exec /bin/sleep infinity",
                     ]
                 } else {
-                    config.process.arguments = ["/bin/sleep", "infinity"]
+                    config.process.arguments = [
+                        "/bin/sh", "-c",
+                        "if [ -x \(narosInit) ]; then exec \(narosInit); fi; "
+                            + "exec /bin/sleep infinity",
+                    ]
                 }
                 config.cpus = spec.cpus
                 config.memoryInBytes = memoryBytes

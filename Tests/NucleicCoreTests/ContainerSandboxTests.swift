@@ -508,10 +508,11 @@ struct ContainerSandboxTests {
         #expect(off["NUCLEIC_GIT_HOOK_URL"]?.contains("10.0.0.1:9099") == true)
         #expect(off["NUCLEIC_GH_HOOK_URL"]?.contains("10.0.0.1:9099") == true)
         #expect(off["NUCLEIC_SESSION_ID"] == id.rawValue)
-        // Command tracer is NOT activated — no BASH_ENV, no command hook.
+        // Command tracer is NOT activated — no BASH_ENV, no command hook. The shared hook token
+        // stays: nash's always-on shell observation (M2, `/shell-event`) authenticates with it.
         #expect(off["BASH_ENV"] == nil)
         #expect(off["NUCLEIC_CMD_HOOK_URL"] == nil)
-        #expect(off["NUCLEIC_HOOK_TOKEN"] == nil)
+        #expect(off["NUCLEIC_HOOK_TOKEN"] == "tok")
 
         let on = CommandInterceptor.hookEnv(
             host: "10.0.0.1", port: 9099, token: "tok", sessionID: id, commandTracing: true)
@@ -519,6 +520,56 @@ struct ContainerSandboxTests {
         #expect(on["BASH_ENV"] == CommandInterceptor.traceScriptPath)  // tracer activated
         #expect(on["NUCLEIC_CMD_HOOK_URL"]?.contains(CommandInterceptor.eventPath) == true)
         #expect(on["NUCLEIC_HOOK_TOKEN"] == "tok")
+    }
+
+    /// nash shell observation is always wired into the hook env (docs/NASH.md §6.2), and the
+    /// `legacyShell` rollback lever (NASH.md M3 / NAROS.md N2) injects `NUCLEIC_NASH_DISABLE=1`
+    /// so a diverted `/bin/sh` (nash, in narOS images) re-execs the preserved real bash for
+    /// every shell the agent spawns.
+    @Test func hookEnvWiresShellObservationAndLegacyShellLever() {
+        let id = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
+
+        let env = CommandInterceptor.hookEnv(
+            host: "10.0.0.1", port: 9099, token: "tok", sessionID: id, commandTracing: false)
+        #expect(env["NUCLEIC_SHELL_HOOK_URL"]?.contains(MCPApprovalServer.shellEventPath) == true)
+        #expect(env["NUCLEIC_SHELL_CAPTURE"] == "tap")
+        #expect(env["NUCLEIC_NASH_DISABLE"] == nil)  // lever off → nash runs
+
+        ContainerServiceSettings.defaults.set(true, forKey: ContainerServiceSettings.legacyShellKey)
+        let legacy = CommandInterceptor.hookEnv(
+            host: "10.0.0.1", port: 9099, token: "tok", sessionID: id, commandTracing: false)
+        #expect(legacy["NUCLEIC_NASH_DISABLE"] == "1")
+    }
+
+    /// Nucleic's own containerized exec argv (docs/NASH.md §7.2): prefer nash when the image has
+    /// it, degrade to `/bin/sh` when it doesn't, and pass the command byte-for-byte as `$0`.
+    /// Under the `legacyShell` lever the preference inverts to the preserved real bash.
+    @Test func agentShellArgvPrefersNashAndHonorsLegacyShell() {
+        let argv = CommandInterceptor.agentShellArgv("echo 'it''s' \"quoted\"")
+        #expect(argv.first == "/bin/sh")
+        #expect(argv[2].contains(CommandInterceptor.nashPath))
+        #expect(argv.last == "echo 'it''s' \"quoted\"")  // rides as $0 — no quoting layer
+
+        ContainerServiceSettings.defaults.set(true, forKey: ContainerServiceSettings.legacyShellKey)
+        let legacy = CommandInterceptor.agentShellArgv("echo hi")
+        #expect(legacy[2].contains(CommandInterceptor.realBashPath))
+        #expect(!legacy[2].contains(CommandInterceptor.nashPath))
+        #expect(legacy.last == "echo hi")
+    }
+
+    /// The narOS `agent` user's uid is a three-way lockstep: this constant (what host seeding
+    /// assumes is baked), `os/images/agent/Dockerfile`'s `useradd --uid` (what IS baked — CI
+    /// smoke asserts it), and the default single-user macOS uid SessionController passes as
+    /// `runAsUID`. NAROS.md §6.1.
+    @Test func narosAgentUIDMatchesBakedImageUser() {
+        #expect(ContainerSpec.narosAgentUID == 501)
+    }
+
+    /// The default sandbox image is the narOS agent tier (NAROS.md N2 — supersedes
+    /// nucleic-sandbox v7, which stays published as the image-level rollback pin).
+    @Test func defaultImagePinsNarosAgentWithLegacyRollback() {
+        #expect(ProjectSandbox.defaultImage.hasPrefix("ghcr.io/abkslm/naros-agent:"))
+        #expect(ProjectSandbox.legacyImage == "ghcr.io/abkslm/nucleic-sandbox:v7")
     }
 
     // MARK: - sandbox build-environment guidance

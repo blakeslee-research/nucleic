@@ -1,7 +1,8 @@
 name: Build narOS
 
 # narOS build pipeline (docs/NAROS.md §8): Rust binaries (nash, naros-init) → Nucleic
-# .debs → signed apt repo (R2) → mmdebstrap rootfs per tier × arch → OCI images on GHCR.
+# .debs → signed apt repo (R2) → mmdebstrap naros-base rootfs per arch → naros-agent
+# OCI layer (os/images/agent) with smoke + parity-sweep gates → OCI images on GHCR.
 #
 # Channels: pushes to dev build `edge`; the weekly cron refreshes `edge` with a new
 # snapshot date implicitly only when SNAPSHOT is bumped (snapshot stays pinned in-tree —
@@ -141,7 +142,7 @@ jobs:
           path: os/dist/pool/
 
   rootfs:
-    name: naros-base rootfs (${{ matrix.arch }})
+    name: naros rootfs + images (${{ matrix.arch }})
     needs: packages
     runs-on: ubuntu-latest
     permissions:
@@ -152,6 +153,15 @@ jobs:
         arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v6
+      # Registers qemu binfmt for docker (the arm64 agent-image build + smoke runs);
+      # mmdebstrap's chroot uses the apt qemu-user-static installed in Tools below.
+      - uses: docker/setup-qemu-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/download-artifact@v4
         with:
           name: naros-pool
@@ -183,7 +193,7 @@ jobs:
             DEBIAN_ARCHIVE_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg \
             os/mkimage/build-rootfs.sh base ${{ matrix.arch }} \
               --pool os/dist/pool --channel "$CHANNEL"
-      - name: Smoke test
+      - name: Smoke test (base)
         run: |
           VER="$(cat os/VERSION)"
           docker import --platform "linux/${{ matrix.arch }}" \
@@ -194,7 +204,55 @@ jobs:
             readlink /bin/sh | grep -q nash
             test -x /usr/bin/bash.real
             naros version
-            naros info --json > /dev/null'
+            naros info --json > /dev/null
+            # sources.list must be runtime-clean (no build-time copy:// pool left in);
+            # scoped away from sources.list.d so the not-yet-live hosted-repo entry
+            # (naros-keyring) cannot fail this before the apt domain is provisioned.
+            apt-get update -q -o Dir::Etc::SourcesParts=/dev/null'
+      # The agent tier is an OCI layer FROM the just-built base (NAROS.md §4, N2):
+      # naros-tier-agent from the pool, NodeSource Node 22, rustup, Go, mise, caches,
+      # the agent user, agent CLIs, Playwright. Under qemu on the arm64 slice — slow
+      # but the same path sandbox-image.yml used for v6/v7.
+      - name: Build naros-agent image
+        run: os/images/agent/build.sh ${{ matrix.arch }} --base naros-test --tag naros-agent-test
+      - name: Smoke test (agent)
+        run: |
+          docker run --rm --platform "linux/${{ matrix.arch }}" naros-agent-test /usr/bin/nash -lc '
+            set -e
+            . /etc/os-release; test "$ID" = naros; test "$VARIANT_ID" = agent
+            test "$(id -u agent)" = 501
+            sudo -l -U agent | grep -q NOPASSWD
+            node --version | grep -q "^v22\."
+            python3 --version > /dev/null; pip3 --version > /dev/null
+            rustc --version > /dev/null; cargo --version > /dev/null
+            go version > /dev/null
+            mise --version > /dev/null
+            rg --version > /dev/null; fd --version > /dev/null
+            jq --version > /dev/null; yq --version > /dev/null
+            gh --version > /dev/null; yarn --version > /dev/null
+            git --version > /dev/null; ssh -V 2> /dev/null || true
+            claude --version; codex --version; grok --version
+            playwright --version > /dev/null
+            test -d /opt/playwright-browsers
+            test -f /opt/nucleic/control-bridge.js
+            test -x /usr/sbin/naros-init
+            test "$npm_config_cache" = /opt/cache/npm
+            test "$CARGO_HOME" = /opt/cache/cargo
+            naros info --json | jq -e ".tier == \"agent\" and .toolchains.go != null" > /dev/null'
+      # A real Chromium launch (§10.3), native arch only — under qemu it is minutes-slow
+      # and prone to emulation flakes that say nothing about the image.
+      - name: Playwright launch test
+        if: ${{ matrix.arch == 'amd64' }}
+        run: |
+          docker run --rm naros-agent-test /usr/bin/nash -lc \
+            'NODE_PATH="$(npm root -g)" node -e "require(\"playwright\").chromium.launch({args:[\"--no-sandbox\"]}).then(b => b.close())"'
+      # Tool-inventory parity vs the image naros-agent replaces (N2 exit criterion):
+      # anything on v7's PATH or npm-global set must exist here or be allowlisted.
+      - name: Parity sweep vs nucleic-sandbox:v7
+        run: |
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          docker pull --platform "linux/${{ matrix.arch }}" "ghcr.io/${owner}/nucleic-sandbox:v7"
+          os/tests/parity-sweep.sh naros-agent-test "ghcr.io/${owner}/nucleic-sandbox:v7"
       - name: Push to GHCR
         if: ${{ github.event_name != 'pull_request' }}
         env:
@@ -206,6 +264,9 @@ jobs:
           skopeo copy "docker-archive:/dev/stdin" \
             "docker://ghcr.io/${owner}/naros-base:${VER}-${{ matrix.arch }}" \
             < <(docker save naros-test)
+          skopeo copy "docker-archive:/dev/stdin" \
+            "docker://ghcr.io/${owner}/naros-agent:${VER}-${{ matrix.arch }}" \
+            < <(docker save naros-agent-test)
 
   index:
     name: multi-arch index
@@ -227,6 +288,8 @@ jobs:
         run: |
           VER="$(cat os/VERSION)"
           owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          img="ghcr.io/${owner}/naros-base"
-          docker buildx imagetools create -t "$img:$VER" -t "$img:$CHANNEL" \
-            "$img:$VER-amd64" "$img:$VER-arm64"
+          for tier in base agent; do
+            img="ghcr.io/${owner}/naros-${tier}"
+            docker buildx imagetools create -t "$img:$VER" -t "$img:$CHANNEL" \
+              "$img:$VER-amd64" "$img:$VER-arm64"
+          done

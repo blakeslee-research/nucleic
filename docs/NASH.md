@@ -1,7 +1,15 @@
 # nash — the Nucleic Agent Shell
 
-**Status: M0, M1, and M2 (data-flow taps) all complete — next is the M3 image
-work (nash baked/forced via narOS, see [NAROS.md](NAROS.md)).** M2: the `Gate`
+**Status: M0–M2 complete; M3's image + host work is implemented via narOS N2
+([NAROS.md](NAROS.md)) — its gates are pending.** M3 state: the divert is baked
+(naros-base, since narOS N1), `naros-agent` is built as the N2 image layer, and the
+§7.2 Swift swap is in — `Project.swift` pin → `naros-agent:26.07`, exec argv/passwd
+prefer nash, the §7.6 probe gained the `ID=naros` fast path, and the `legacyShell`
+rollback lever is live (`ContainerServiceSettings.legacyShell` → execs use the
+preserved `bash.real` and every hook env carries `NUCLEIC_NASH_DISABLE=1`). Still open
+before the forcing is *shipped*: the M3 gate set — ≥99% corpus parity replayed
+**in-image**, <3% overhead, one clean dogfood week, zero unresolved fallback
+regressions. M2: the `Gate`
 gained redirect/cmdsub/pipe hooks. nash reads back the affected byte range of
 every regular-file redirection (`>` head, `>>` delta, `<`/`2>`/`&>` head),
 captures heredoc/here-string inline, captures `$(…)` output, and **tees every
