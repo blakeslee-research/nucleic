@@ -157,10 +157,23 @@ jobs:
           name: naros-pool
           path: os/dist/pool
       - name: Tools
+        env:
+          NAROS_DEBIAN_KEYRING_VERSION: "2025.1"
+          NAROS_DEBIAN_KEYRING_SHA256: 9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mmdebstrap dpkg-dev \
             qemu-user-static binfmt-support skopeo
+          keyring_deb="$RUNNER_TEMP/debian-archive-keyring_${NAROS_DEBIAN_KEYRING_VERSION}_all.deb"
+          curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
+            --output "$keyring_deb" \
+            "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/$(basename "$keyring_deb")"
+          echo "$NAROS_DEBIAN_KEYRING_SHA256  $keyring_deb" | sha256sum --check --strict
+          keyring_root="$RUNNER_TEMP/debian-archive-keyring"
+          dpkg-deb --extract "$keyring_deb" "$keyring_root"
+          keyring="$keyring_root/usr/share/keyrings/debian-archive-keyring.gpg"
+          test -s "$keyring"
+          echo "DEBIAN_ARCHIVE_KEYRING=$keyring" >> "$GITHUB_ENV"
       - name: Build rootfs
         # Strict only when the keyring can exist (signing key provisioned); until then a
         # keyring-less pool is expected and must not fail the build.
