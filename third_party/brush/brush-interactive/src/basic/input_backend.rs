@@ -4,7 +4,7 @@ use brush_core::Shell;
 
 use crate::{
     InputBackend, ShellError, completion,
-    input_backend::{InteractivePrompt, ReadResult},
+    input_backend::{InteractivePrompt, ReadResult, parse_result_is_complete},
 };
 
 use super::{non_term_line_reader, term_line_reader};
@@ -82,18 +82,7 @@ impl BasicInputBackend {
     }
 
     fn is_valid_input(shell: &Shell<impl brush_core::ShellExtensions>, input: &str) -> bool {
-        match shell.parse_string(input.to_owned()) {
-            // Incomplete tokenizing (unclosed quotes, etc.) - need more input
-            Err(brush_parser::ParseError::Tokenizing { inner, position: _ })
-                if inner.is_incomplete() =>
-            {
-                false
-            }
-            // Parse error at end of input - could be incomplete
-            Err(brush_parser::ParseError::ParsingAtEndOfInput) => false,
-            // Parse error at a specific position OR successful parse - complete
-            _ => true,
-        }
+        parse_result_is_complete(&shell.parse_string(input.to_owned()))
     }
 
     fn generate_completions(

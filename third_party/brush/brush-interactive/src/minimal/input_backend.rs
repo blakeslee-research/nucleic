@@ -2,12 +2,21 @@ use std::io::{IsTerminal, Write};
 
 use crate::{
     InputBackend, ShellError,
-    input_backend::{InteractivePrompt, ReadResult},
+    input_backend::{InteractivePrompt, ReadResult, parse_result_is_complete},
 };
 
 /// Represents a minimal shell input backend, capable of taking commands from standard input.
 #[derive(Default)]
-pub struct MinimalInputBackend;
+pub struct MinimalInputBackend {
+    parser_options: brush_parser::ParserOptions,
+}
+
+impl MinimalInputBackend {
+    /// Creates a minimal backend using the shell's active parser options.
+    pub const fn new(parser_options: brush_parser::ParserOptions) -> Self {
+        Self { parser_options }
+    }
+}
 
 impl InputBackend for MinimalInputBackend {
     fn read_line(
@@ -17,12 +26,26 @@ impl InputBackend for MinimalInputBackend {
     ) -> Result<ReadResult, ShellError> {
         self.display_prompt(&prompt)?;
 
-        let result = match Self::read_input_line()? {
-            ReadResult::Input(s) => s,
-            ReadResult::BoundCommand(s) => s,
-            ReadResult::Eof => return Ok(ReadResult::Eof),
-            ReadResult::Interrupted => return Ok(ReadResult::Interrupted),
-        };
+        let mut result = String::new();
+        loop {
+            match Self::read_input_line()? {
+                ReadResult::Input(s) | ReadResult::BoundCommand(s) => {
+                    result.push_str(&s);
+                    if self.is_complete_input(&result) {
+                        break;
+                    }
+                }
+                ReadResult::Eof => {
+                    if result.is_empty() {
+                        return Ok(ReadResult::Eof);
+                    }
+                    // Return the partial command so the normal parser path can
+                    // report the incomplete construct instead of dropping it.
+                    break;
+                }
+                ReadResult::Interrupted => return Ok(ReadResult::Interrupted),
+            }
+        }
 
         if result.is_empty() {
             Ok(ReadResult::Eof)
@@ -33,6 +56,11 @@ impl InputBackend for MinimalInputBackend {
 }
 
 impl MinimalInputBackend {
+    fn is_complete_input(&self, input: &str) -> bool {
+        let mut parser = brush_parser::Parser::new(input.as_bytes(), &self.parser_options);
+        parse_result_is_complete(&parser.parse_program())
+    }
+
     #[expect(clippy::unused_self)]
     fn should_display_prompt(&self) -> bool {
         std::io::stdin().is_terminal()
