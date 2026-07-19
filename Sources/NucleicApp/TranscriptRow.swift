@@ -657,16 +657,26 @@ struct TranscriptRow: View, Equatable {
         }
     }
 
+    /// Whether a note marks a completed sign-in — the resolution signal that retires earlier auth
+    /// artifacts. Covers both the local flow's "… sign-in complete …" note and the remote
+    /// (phone-brokered) flow's "<device> signed in to <provider> on this host." audit line, so a
+    /// sign-in driven from a paired phone clears the Mac's "Log in" row the same as a local one
+    /// (`AppStore.remoteAgentLoginSucceeded` / `loginClaude` / `loginCodex`).
+    static func isAuthResolvedNote(_ text: String) -> Bool {
+        text.range(of: "sign-in complete", options: .caseInsensitive) != nil
+            || text.range(of: "signed in to", options: .caseInsensitive) != nil
+    }
+
     /// Drop auth artifacts a later successful sign-in has made stale: the "Unauthenticated — log in
     /// to continue." row (with its Log in button) and the "Opening … sign-in in your browser…"
-    /// progress note that precede the newest "sign-in complete" note. The completion note itself and
+    /// progress note that precede the newest sign-in-completion note. The completion note itself and
     /// any *newer* auth failure (a sign-in that later lapsed again) are kept, so the affordance still
     /// appears when it's actually needed.
     static func hidingResolvedAuthArtifacts(_ items: [TranscriptItem]) -> [TranscriptItem] {
         var resolvedSeq: UInt64?
         for item in items {
             guard case .event(let event) = item, case .note(let note) = event.kind,
-                  note.text.range(of: "sign-in complete", options: .caseInsensitive) != nil
+                  isAuthResolvedNote(note.text)
             else { continue }
             resolvedSeq = max(resolvedSeq ?? UInt64.min, event.seq)
         }

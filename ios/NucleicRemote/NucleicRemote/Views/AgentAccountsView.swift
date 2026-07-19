@@ -359,21 +359,23 @@ enum AgentAuthErrors {
             && lowered.contains("expired")
     }
 
-    /// Whether the tail of a transcript ended on an auth failure — the banner's trigger. Only
-    /// the events after the last completed run matter: a re-auth mid-history shouldn't nag.
-    static func transcriptNeedsLogin(_ events: [AgentEvent]) -> Bool {
+    /// The seq of the auth failure the transcript's tail ended on, or nil if it didn't — the
+    /// banner's trigger. Only the events after the last completed run matter: a re-auth mid-history
+    /// shouldn't nag. Returning the seq (not just a Bool) lets the banner suppress a failure a
+    /// completed sign-in has already resolved while still re-arming for a *newer* one.
+    static func authFailureSeq(_ events: [AgentEvent]) -> UInt64? {
         for event in events.suffix(30).reversed() {
             switch event.kind {
             case .runFinished(let finished):
-                guard finished.outcome == .errored else { return false }
-                return finished.finalText.map(isAuthError) ?? false
+                guard finished.outcome == .errored else { return nil }
+                return (finished.finalText.map(isAuthError) ?? false) ? event.seq : nil
             case .error(let error):
-                if isAuthError(error.message) { return true }
+                if isAuthError(error.message) { return event.seq }
             default:
                 continue
             }
         }
-        return false
+        return nil
     }
 }
 
@@ -385,8 +387,13 @@ struct AgentAuthErrorBanner: View {
     let backend: BackendID
 
     var body: some View {
+        // Show only while the transcript's tail still ends on an auth failure that a completed
+        // sign-in hasn't already resolved. A successful sign-in anchors `authResolvedSeq` at the
+        // tail's newest seq, so the banner clears the instant login finishes — no waiting for a
+        // fresh run to rewrite the tail — while a genuinely newer failure (a higher seq) re-arms it.
         if AgentLoginProvider.forBackend(backend) != nil,
-           AgentAuthErrors.transcriptNeedsLogin(store.openEvents)
+           let failSeq = AgentAuthErrors.authFailureSeq(store.openEvents),
+           failSeq > store.authResolvedSeq(forSession: sessionID)
         {
             HStack(spacing: 10) {
                 Image(systemName: "key.fill")
