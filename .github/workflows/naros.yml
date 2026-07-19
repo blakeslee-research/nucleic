@@ -186,8 +186,9 @@ jobs:
       - name: Smoke test
         run: |
           VER="$(cat os/VERSION)"
-          docker import "os/dist/naros-base-$VER-${{ matrix.arch }}.tar" naros-test
-          docker run --rm --platform linux/${{ matrix.arch }} naros-test /usr/bin/nash -lc '
+          docker import --platform "linux/${{ matrix.arch }}" \
+            "os/dist/naros-base-$VER-${{ matrix.arch }}.tar" naros-test
+          docker run --rm --platform "linux/${{ matrix.arch }}" naros-test /usr/bin/nash -lc '
             set -e
             . /etc/os-release; test "$ID" = naros
             readlink /bin/sh | grep -q nash
