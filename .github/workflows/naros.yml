@@ -173,13 +173,14 @@ jobs:
           dpkg-deb --extract "$keyring_deb" "$keyring_root"
           keyring="$keyring_root/usr/share/keyrings/debian-archive-keyring.gpg"
           test -s "$keyring"
-          echo "DEBIAN_ARCHIVE_KEYRING=$keyring" >> "$GITHUB_ENV"
+          sudo install -m 0644 "$keyring" /usr/share/keyrings/debian-archive-keyring.gpg
       - name: Build rootfs
         # Strict only when the keyring can exist (signing key provisioned); until then a
         # keyring-less pool is expected and must not fail the build.
         run: |
           sudo -E env \
             NAROS_STRICT=${{ secrets.NAROS_APT_SIGNING_KEY != '' && '1' || '0' }} \
+            DEBIAN_ARCHIVE_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg \
             os/mkimage/build-rootfs.sh base ${{ matrix.arch }} \
               --pool os/dist/pool --channel "$CHANNEL"
       - name: Smoke test
