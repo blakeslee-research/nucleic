@@ -163,7 +163,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mmdebstrap dpkg-dev \
-            qemu-user-static binfmt-support skopeo
+            arch-test qemu-user-static binfmt-support skopeo
           keyring_deb="$RUNNER_TEMP/debian-archive-keyring_${NAROS_DEBIAN_KEYRING_VERSION}_all.deb"
           curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
             --output "$keyring_deb" \
