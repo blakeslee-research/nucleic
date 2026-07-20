@@ -54,6 +54,31 @@ struct FakeClaude {
         FileHandle.standardOutput.write(Data((line + "\n").utf8))
     }
 
+    /// Decode an MCP HTTP reply that is EITHER a buffered JSON body or a Streamable-HTTP SSE
+    /// stream. The server answers a gated `tools/call` (which we opt into via
+    /// `Accept: …text/event-stream`) as SSE — one or more `:`-prefixed keepalive comment lines
+    /// followed by a single `data: <json-rpc>` event — so a faithful client, like the real CLI,
+    /// must pull the JSON out of the `data:` frame rather than parse the raw stream. Non-streamed
+    /// replies (initialize, tools/list, notifications) stay plain `application/json` and parse
+    /// directly. Falls back to a direct parse whenever there's no usable `data:` payload.
+    static func decodeReplyBody(_ data: Data, contentType: String) -> JSONValue? {
+        if !contentType.lowercased().contains("text/event-stream"),
+            let json = try? JSONValue(parsing: data) {
+            return json
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            return try? JSONValue(parsing: data)
+        }
+        // SSE payload = the concatenated `data:` line values; comment/keepalive lines start with `:`.
+        var payload = ""
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true)
+        where rawLine.hasPrefix("data:") {
+            payload += rawLine.dropFirst("data:".count).trimmingCharacters(in: .whitespaces)
+        }
+        guard !payload.isEmpty else { return try? JSONValue(parsing: data) }
+        return try? JSONValue(parsing: payload)
+    }
+
     static func die(_ code: Int32, _ message: String) -> Never {
         FileHandle.standardError.write(Data(("fake-claude: " + message + "\n").utf8))
         exit(code)
@@ -110,7 +135,8 @@ struct FakeClaude {
             else {
                 die(5, "MCP HTTP request failed")
             }
-            return (http.statusCode, try? JSONValue(parsing: data))
+            let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+            return (http.statusCode, decodeReplyBody(data, contentType: contentType))
         }
 
         // Real-client shape: initialize → initialized notification → tools/list → tools/call.
