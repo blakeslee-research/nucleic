@@ -127,9 +127,10 @@ final class PanelLayoutStore {
     private var autoVMMonitorID: UUID?
 
     /// The user closed a VM Monitor by hand while the auto-open setting was on. Without this the
-    /// 2-second driver in `RootView.watchAutoVMMonitor` would re-dock the panel on its very next tick,
-    /// making the close button look broken. Cleared once the driver retracts on its own (the VM stopped,
-    /// or the setting was turned off), when the open chat changes, or on an explicit reveal.
+    /// event-driven monitor driver (`RootView.applyAutoVMMonitor`) would re-dock the panel on its very
+    /// next trigger, making the close button look broken. Cleared once the driver retracts on its own
+    /// (the VM stopped, or the setting was turned off), when the open chat changes, or on an explicit
+    /// reveal.
     private var vmMonitorDismissed = false
 
     /// Ensure a VM Monitor is visible in the right column for the auto-open-monitors setting. If any
@@ -157,7 +158,7 @@ final class PanelLayoutStore {
 
     func remove(_ instanceID: UUID) {
         // Closing a monitor by hand suppresses the auto-open driver until the condition that opened it
-        // goes away — otherwise the panel reappears within two seconds.
+        // goes away — otherwise the panel reappears on the driver's next trigger.
         if PanelSlot.allCases.contains(where: {
             working.instances(in: $0).contains { $0.id == instanceID && $0.kind == .vmMonitor }
         }) {

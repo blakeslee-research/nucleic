@@ -238,8 +238,9 @@ extension MacVMEngine {
     }
 
     /// Bookkeeping for a failed agent request: a transport failure discards the channel (the next
-    /// action re-probes once); an op-level `agentError` keeps the healthy channel.
-    private func noteAgentFailure(name: String, client: MacVMAgentClient, error: Error) async {
+    /// action re-probes once); an op-level `agentError` keeps the healthy channel. Internal (not
+    /// private) because the long-text typing route in `MacVMEngine+Computer` shares it.
+    func noteAgentFailure(name: String, client: MacVMAgentClient, error: Error) async {
         if let agentError = error as? MacVMAgentError, agentError.isTransportFailure {
             await discardAgentClient(name: name, client)
         }

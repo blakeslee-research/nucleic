@@ -7,16 +7,21 @@ import NucleicCore
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var showingAddProject = false
-    /// Whether the open chat's VM is up, sampled by `watchAutoVMMonitor`. Cached so docked-monitor
-    /// triggers can re-decide immediately instead of waiting out the loop's 2-second tick.
+    /// Whether the open chat's VM is up, derived by `applyAutoVMMonitor`. Cached so docked-monitor
+    /// triggers can re-decide immediately instead of waiting for the next registry event.
     @State private var openSessionHasVM = false
+    /// The last VM-registry snapshot seen from `AppStore.macVMChanges()` (or the backstop poll).
+    /// Cached so the non-registry triggers — chat switches, settings flips, a PiP fan pick — can
+    /// re-derive the monitor state immediately without an actor round-trip; the stream itself only
+    /// fires on real VM transitions. Not read by `body`.
+    @State private var lastKnownRunningVMs: [MacVMEntry] = []
     /// The session whose running guest is assigned to the featured (top) PiP window. This is intentionally
     /// independent of openSession: it remains cached while its owner is selected (and the PiP is
     /// hidden), then appears immediately when the user switches to another session.
     @State private var pictureInPictureVMSession: Session?
     /// The ordered background sessions with running guests (featured first) that the PiP stack fans out
-    /// to on hover. Resolved from `AppStore.pictureInPictureVMSessionIDs` each poll and cached so the
-    /// event-driven `syncPictureInPictureMonitor` calls can reuse it without re-resolving.
+    /// to on hover. Resolved from `AppStore.pictureInPictureVMSessionIDs` each derivation pass and cached
+    /// so the event-driven `syncPictureInPictureMonitor` calls can reuse it without re-resolving.
     @State private var pictureInPictureVMCandidates: [Session] = []
     /// Which of the three things the sidebar's top region shows — recent chats (default),
     /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
@@ -264,8 +269,23 @@ struct RootView: View {
         .task { await afmActivity.run() }
         // Keep the "Automatically open VM monitors" watcher live for the whole window: it docks the
         // VM Monitor in the right column while the open chat has a VM up and retracts it when the open
-        // chat has none — following both VM boots/shutdowns and the user switching chats.
+        // chat has none. Event-driven (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md): VM
+        // boots/shutdowns arrive on the engine's registry change stream; chat switches, settings
+        // flips, and PiP fan picks re-derive via the triggers below; and a slow reconciliation task
+        // remains as a defensive backstop.
         .task { await watchAutoVMMonitor() }
+        .task { await reconcileAutoVMMonitor() }
+        // Settings toggles ("Automatically open VM monitors" / "Float VM monitors in Picture in
+        // Picture") are plain UserDefaults, so re-derive from the cached registry when defaults
+        // change. Noisy but cheap: the derivation is pure and assigns nothing when unchanged.
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            Task { await applyAutoVMMonitor(running: lastKnownRunningVMs) }
+        }
+        // The user promoted a fanned PiP card — re-derive so the candidate ordering (featured
+        // first) catches up with the controller's optimistic swap.
+        .onChange(of: VMMonitorPiPState.shared.userFeaturedSessionID) { _, _ in
+            Task { await applyAutoVMMonitor(running: lastKnownRunningVMs) }
+        }
         // The PiP yields to a foreground docked monitor, so re-decide the moment either half of that
         // changes rather than up to two seconds later: Nucleic coming forward should retract the PiP
         // instantly, and sending it to the back should float it right away.
@@ -276,7 +296,14 @@ struct RootView: View {
             syncPictureInPictureMonitor()
         }
         .onChange(of: panels.hasVMMonitor) { syncPictureInPictureMonitor() }
-        .onChange(of: store.openSessionID) { syncPictureInPictureMonitor() }
+        .onChange(of: store.openSessionID) {
+            // Switching chats retires the previous chat's "I closed this" — the new chat gets the
+            // monitor its own VM is due — then re-derives against the cached registry right away
+            // (the change stream fires on VM transitions, not on chat switches).
+            panels.resetVMMonitorDismissal()
+            syncPictureInPictureMonitor()
+            Task { await applyAutoVMMonitor(running: lastKnownRunningVMs) }
+        }
         .modifier(WindowToolbarSurface(fullGlass: ultraGlass))
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
@@ -643,71 +670,86 @@ struct RootView: View {
     }
 
     /// Drive the auto-opened VM Monitor for the life of the window. When "Automatically open VM
-    /// monitors" is on, this docks a monitor in the right column whenever the open chat has a VM up and
-    /// retracts it when the open chat has none (or the setting is off) — polling a couple of times a
-    /// second so it follows both VM boots/shutdowns and the user switching chats. No-op on unsupported
-    /// hosts.
+    /// monitors" is on, this docks a monitor in the right column whenever the open chat has a VM up
+    /// and retracts it when the open chat has none (or the setting is off). Event-driven (plan
+    /// item 7): each registry snapshot streamed from the VM engine — primed with the current state,
+    /// then one per boot/readiness/stop/suspend/resume transition — re-derives the monitor and PiP
+    /// state; the old 2-second poll is gone. Chat switches, settings flips, and PiP fan picks
+    /// re-derive through their own triggers in `body`, and ``reconcileAutoVMMonitor()`` backstops
+    /// everything. No-op on unsupported hosts.
     private func watchAutoVMMonitor() async {
         guard store.macVMSupported else { return }
-        var lastSessionID: SessionID?
-        while !Task.isCancelled {
-            // Switching chats retires the previous chat's "I closed this" — the new chat gets the
-            // monitor its own VM is due.
-            if store.openSessionID != lastSessionID {
-                lastSessionID = store.openSessionID
-                panels.resetVMMonitorDismissal()
-            }
-            let running = await store.runningMacVMs()
-            let runningNames = running.map(\.name)
-            let hasVM = openSessionHasRunningVM(in: runningNames)
-            openSessionHasVM = hasVM
-            // The user's hand-picked "top" card biases selection until its VM is gone (or its chat is
-            // opened), at which point it's cleared and the auto-driver resumes.
-            let preferred = VMMonitorPiPState.shared.userFeaturedSessionID
-            let candidateIDs = AppStore.pictureInPictureVMSessionIDs(
-                runningVMNames: runningNames,
-                openSessionID: store.openSessionID,
-                preferredSessionID: preferred,
-                summaries: store.summaries)
-            if let preferred, !candidateIDs.contains(preferred) {
-                VMMonitorPiPState.shared.userFeaturedSessionID = nil
-            }
-            let pipSessionID = AppStore.pictureInPictureVMSessionID(
-                runningVMNames: runningNames,
-                openSessionID: store.openSessionID,
-                currentSessionID: preferred ?? pictureInPictureVMSession?.id,
-                summaries: store.summaries)
-            if pipSessionID != pictureInPictureVMSession?.id {
-                if pipSessionID == store.openSessionID {
-                    pictureInPictureVMSession = store.openSession
-                } else if let pipSessionID {
-                    pictureInPictureVMSession = await store.liveSnapshot(pipSessionID)?.session
-                } else {
-                    pictureInPictureVMSession = nil
-                }
-            }
-            // Resolve the ordered fan candidates (background VMs, featured first) to Sessions for the
-            // hover fan-out. The featured one reuses the just-resolved session; the rest come from each
-            // live controller's cheap snapshot.
-            var candidates: [Session] = []
-            for id in candidateIDs {
-                if let featured = pictureInPictureVMSession, featured.id == id {
-                    candidates.append(featured)
-                } else if let session = await store.liveSnapshot(id)?.session {
-                    candidates.append(session)
-                }
-            }
-            pictureInPictureVMCandidates = candidates
-            // The docked, in-column monitor (off by default). `autoRevealVMMonitor` respects a monitor
-            // the user closed by hand, so the close button isn't fighting this loop.
-            if MacVMSettings.autoOpenVMMonitors, hasVM {
-                panels.autoRevealVMMonitor()
-            } else {
-                panels.autoCloseVMMonitor()
-            }
-            syncPictureInPictureMonitor()
-            try? await Task.sleep(for: .seconds(2))
+        for await running in await store.macVMChanges() {
+            await applyAutoVMMonitor(running: running)
         }
+    }
+
+    /// Defensive backstop for the change stream (plan item 7): a slow reconciliation poll that
+    /// re-derives the monitor state even if a registry transition somehow failed to emit (or the
+    /// stream ended). 30 s — deliberately far off the old 2 s cadence, since routine updates ride
+    /// the stream and this exists only to catch drift.
+    private func reconcileAutoVMMonitor() async {
+        guard store.macVMSupported else { return }
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(30))
+            await applyAutoVMMonitor(running: await store.runningMacVMs())
+        }
+    }
+
+    /// One derivation pass of the auto-monitor/PiP state from a VM-registry snapshot — the body of
+    /// the old 2-second poll, now run per trigger. Observable state is assigned only when the
+    /// derived value actually changed (plan item 7), so a no-op trigger (a defaults write, a
+    /// backstop tick) never invalidates any view.
+    private func applyAutoVMMonitor(running: [MacVMEntry]) async {
+        if lastKnownRunningVMs != running { lastKnownRunningVMs = running }
+        let runningNames = running.map(\.name)
+        let hasVM = openSessionHasRunningVM(in: runningNames)
+        if openSessionHasVM != hasVM { openSessionHasVM = hasVM }
+        // The user's hand-picked "top" card biases selection until its VM is gone (or its chat is
+        // opened), at which point it's cleared and the auto-driver resumes.
+        let preferred = VMMonitorPiPState.shared.userFeaturedSessionID
+        let candidateIDs = AppStore.pictureInPictureVMSessionIDs(
+            runningVMNames: runningNames,
+            openSessionID: store.openSessionID,
+            preferredSessionID: preferred,
+            summaries: store.summaries)
+        if let preferred, !candidateIDs.contains(preferred) {
+            VMMonitorPiPState.shared.userFeaturedSessionID = nil
+        }
+        let pipSessionID = AppStore.pictureInPictureVMSessionID(
+            runningVMNames: runningNames,
+            openSessionID: store.openSessionID,
+            currentSessionID: preferred ?? pictureInPictureVMSession?.id,
+            summaries: store.summaries)
+        if pipSessionID != pictureInPictureVMSession?.id {
+            if pipSessionID == store.openSessionID {
+                pictureInPictureVMSession = store.openSession
+            } else if let pipSessionID {
+                pictureInPictureVMSession = await store.liveSnapshot(pipSessionID)?.session
+            } else {
+                pictureInPictureVMSession = nil
+            }
+        }
+        // Resolve the ordered fan candidates (background VMs, featured first) to Sessions for the
+        // hover fan-out. The featured one reuses the just-resolved session; the rest come from each
+        // live controller's cheap snapshot.
+        var candidates: [Session] = []
+        for id in candidateIDs {
+            if let featured = pictureInPictureVMSession, featured.id == id {
+                candidates.append(featured)
+            } else if let session = await store.liveSnapshot(id)?.session {
+                candidates.append(session)
+            }
+        }
+        if pictureInPictureVMCandidates != candidates { pictureInPictureVMCandidates = candidates }
+        // The docked, in-column monitor (off by default). `autoRevealVMMonitor` respects a monitor
+        // the user closed by hand, so the close button isn't fighting this driver.
+        if MacVMSettings.autoOpenVMMonitors, hasVM {
+            panels.autoRevealVMMonitor()
+        } else {
+            panels.autoCloseVMMonitor()
+        }
+        syncPictureInPictureMonitor()
     }
 
     /// Show or retract the floating Picture-in-Picture monitor (on by default) — the same

@@ -16,6 +16,11 @@ struct NucleicApp: App {
     @StateObject private var updater = AppUpdater()
 
     init() {
+        // Startup instrumentation (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6/9): open the
+        // launch → first-interactive-frame signpost as the first code we own (the dyld +
+        // runtime slice before init is Instruments' App Launch template's territory). Closed
+        // when the root view's `.task` fires — see the `.task` below.
+        StartupSignposts.begin(.launchToFirstFrame)
         // A GUI-launched app inherits the launchd environment, which here carries a *blank*
         // ANTHROPIC_API_KEY. Claude Code prefers ANTHROPIC_API_KEY over the OAuth login, so every
         // claude session — host-spawned (which inherits this whole environment) and sandboxed
@@ -228,32 +233,47 @@ struct NucleicApp: App {
                 // squeezed window degrades gracefully instead of breaking.
                 .frame(minWidth: 720, minHeight: 480)
                 .task {
+                    // This task fires when the root view first appears — the first frame at
+                    // which the window's content is live — so it closes the launch span opened
+                    // in `init` and opens the hydration span
+                    // (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6/9 instrumentation).
+                    StartupSignposts.end(.launchToFirstFrame)
+                    StartupSignposts.begin(.hydration)
                     // Re-arm Smart Sleep's always-on Dark Wake baseline after relaunch.
                     SleepBlocker.shared.applyStoredSetting()
                     // Wire the host-side computer-use surface (VZVirtualMachineView framebuffer capture
                     // + HID) so macOS-VM computer use runs SIP-free through the guest's virtual display
                     // (docs/MACOS_VM.md §12). Lives in the app layer because it needs AppKit.
+                    // Deliberately BEFORE the deferred maintenance kicks off below: the stale-base
+                    // re-provision it spawns needs the surface host to drive a macOS guest.
                     #if arch(arm64)
                     await store.setMacVMSurfaceHost(MacVMComputerSurface())
                     #endif
                     await store.activateConflictArbitration()
-                    // loadProjects() also reconciles the container-service lock: it pins the
-                    // service on when a Control project exists and, on a fresh install, adopts any
-                    // leftover controlled repos under ~/.nucleic/control/.
+                    // Ordered hydration (plan item 6: project/session install stays first —
+                    // everything downstream keys off the loaded projects + installed
+                    // controllers). loadProjects() also reconciles the container-service lock:
+                    // it pins the service on when a Control project exists and, on a fresh
+                    // install, adopts any leftover controlled repos under ~/.nucleic/control/.
                     await store.loadProjects()
-                    await store.loadSessions()
-                    // Reclaim ephemeral scratch dirs left orphaned by a crash / unclean close — after
-                    // loadSessions has reconstructed every persisted scratch chat into a controller.
-                    store.sweepOrphanedScratchDirs()
-                    // Reconcile any transfer a prior crash/quit left mid-flight (mesh P5): clear
-                    // abandoned locks now; a tombstoned source's commit finishes when its peer
-                    // reconnects (via `meshPeersChanged`).
-                    await store.recoverInterruptedTransfers()
-                    // Seed the fleet activity feed from the durable cast table (mesh casting) —
-                    // items published while the app was closed render immediately.
-                    await store.seedActivityFeed()
-                    await store.loadTodos()
-                    await reconcileDefaultModel()
+                    // Deferring mode splits the old inline maintenance tail off the launch path:
+                    // lock/nvrsion reconciliation starts on its own task (commands gate on it —
+                    // no turn can run against unreconciled lock state), and the orphan/GC
+                    // maintenance waits for runDeferredStartupMaintenanceOnce() below.
+                    await store.loadSessions(deferringStartupMaintenance: true)
+                    // Noncritical hydration, CONCURRENT once sessions are installed (plan item
+                    // 6): the three are mutually independent — the activity feed reads the
+                    // durable cast table, todos their own table, and the provider probe shells
+                    // out to each agent CLI — so they no longer serially extend the
+                    // time-to-settled-UI (the probe alone could dominate it).
+                    async let activityFeedSeeded: Void =
+                        // Seed the fleet activity feed from the durable cast table (mesh casting)
+                        // — items published while the app was closed render immediately.
+                        store.seedActivityFeed()
+                    async let todosLoaded: Void = store.loadTodos()
+                    async let defaultModelReconciled: Void = reconcileDefaultModel()
+                    _ = await (activityFeedSeeded, todosLoaded, defaultModelReconciled)
+                    StartupSignposts.end(.hydration)
                     store.startQuotaPolling()
                     store.startStatusPolling()
                     store.startAutoArchivePolling()
@@ -264,12 +284,13 @@ struct NucleicApp: App {
                     Task { await store.resumeRemoteAccessIfEnabled() }
                     // Anonymous, opt-out, once-a-day DAI heartbeat (docs/CLOUD_INFRA.md §4).
                     Task { await HeartbeatReporter.reportIfDue() }
-                    // If an app update changed a VM base's baked-in recipe (provisioning script,
-                    // in-guest agent, default packages), the on-disk base is stale — force a
-                    // re-provision so the updated recipe takes effect. Off the launch path (it re-runs
-                    // provisioning when it fires) and after the surface host is wired at line above, so
-                    // the macOS re-provision can drive the guest. No-op when every base is current.
-                    Task { await store.reprovisionStaleMacVMBasesIfNeeded() }
+                    // Deferred startup maintenance (plan item 6), now that the first paint and
+                    // hydration are behind us: mesh-transfer crash recovery, orphaned
+                    // Orchestra-worker + scratch-dir cleanup, concurrent container/VM-disk GC,
+                    // the keyword backfill, and the stale-base re-provision check (formerly all
+                    // inline on the launch path). Runs exactly once, on a store-owned task, so
+                    // closing the window mid-launch can't strand it half-run.
+                    store.runDeferredStartupMaintenanceOnce()
                     // Task.sleep does not itself wake a sleeping Mac. When Dark Wake gives this
                     // process CPU time, the overdue timer resumes and pulls every durable mesh gap.
                     Task {

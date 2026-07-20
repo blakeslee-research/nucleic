@@ -11,7 +11,8 @@ private func makeController(
     project: Project? = nil,
     worktree: Worktree? = nil,
     effort: String? = nil,
-    conversational: Bool = false
+    conversational: Bool = false,
+    now: @escaping @Sendable () -> Date = { fixedNow }
 ) throws -> (controller: SessionController, transcriptURL: URL, cleanup: @Sendable () -> Void) {
     let dir = (NSTemporaryDirectory() as NSString)
         .appendingPathComponent("nucleic-sc-\(UUID().uuidString)")
@@ -29,8 +30,32 @@ private func makeController(
     let controller = SessionController(
         session: session, backend: backend, transcript: writer,
         worktreeManager: worktreeManager, project: project, worktree: worktree,
-        conversational: conversational, now: { fixedNow })
+        conversational: conversational, now: now)
     return (controller, url, { try? FileManager.default.removeItem(atPath: dir) })
+}
+
+/// A clock that ticks one second forward per read, so a restamp of any date field is
+/// observable as a value change (the default `fixedNow` clock would hide it).
+private final class TickingClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+    init(start: Date) { current = start }
+    func next() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        current = current.addingTimeInterval(1)
+        return current
+    }
+}
+
+private func waitForLastSeq(
+    _ controller: SessionController, _ seq: UInt64, timeoutMs: Int = 3000
+) async {
+    var elapsed = 0
+    while await controller.snapshot.session.lastSeq < seq && elapsed < timeoutMs {
+        try? await Task.sleep(for: .milliseconds(10))
+        elapsed += 10
+    }
 }
 
 /// A Project whose rootPath sits under the Nucleic Control base, so `isNucleicControlled`
@@ -97,6 +122,44 @@ struct SessionControllerTests {
         #expect(snap.session.backendSessionID == "be-123")
         #expect(snap.session.model == "claude-opus-4-8")
         #expect(snap.pendingApprovals.isEmpty)
+    }
+
+    /// Streaming deltas advance `lastSeq` without restamping `updatedAt` (plan item 3):
+    /// the sidebar, Recents, and dashboard key off `updatedAt`, so a token burst must not
+    /// rewrite the session record every event — only real activity (here, the turn
+    /// boundary) restamps it.
+    @Test func streamingDeltasDoNotRestampUpdatedAt() async throws {
+        let clock = TickingClock(start: fixedNow)
+        let (gate, advance) = AsyncStream.makeStream(of: Void.self)
+        let backend = ScriptedBackend { e, _ in
+            var resume = gate.makeAsyncIterator()
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be-1", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.assistantText(TextChunk(messageID: "m1", text: "a", isPartial: true)))
+            _ = await resume.next()
+            e.emit(.assistantText(TextChunk(messageID: "m1", text: "b", isPartial: true)))
+            e.emit(.assistantText(TextChunk(messageID: "m1", text: "c", isPartial: true)))
+            _ = await resume.next()
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let (controller, _, cleanup) = try makeController(backend: backend, now: { clock.next() })
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "hi"))
+        // seq 1 is the injected user turn, 2 sessionStarted, 3 the first delta.
+        await waitForLastSeq(controller, 3)
+        let afterFirstDelta = await controller.snapshot.session.updatedAt
+
+        advance.yield()
+        await waitForLastSeq(controller, 5)
+        let midStream = await controller.snapshot.session
+        #expect(midStream.lastSeq == 5)
+        #expect(midStream.updatedAt == afterFirstDelta)
+
+        advance.yield()
+        await controller.join()
+        #expect(await controller.snapshot.session.updatedAt > afterFirstDelta)
     }
 
     @Test func legacyHostRunReceivesNoNucleicPlatformSurface() async throws {

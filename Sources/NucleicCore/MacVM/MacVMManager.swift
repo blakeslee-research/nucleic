@@ -477,6 +477,16 @@ public actor MacVMManager {
         await engine.runningVMs()
     }
 
+    /// Live fan-out of VM-registry changes — a fresh ``runningVMs()``-shaped snapshot per boot,
+    /// readiness flip, stop, suspend, or resume, primed with the current state on subscription
+    /// (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md). The engine owns the registry and every
+    /// lifecycle path — including this manager's idle-stop timers, teardown, and slot eviction —
+    /// funnels through its mutation points, so the engine stream is the single subscription point;
+    /// this is a plain re-export for consumers holding the manager.
+    public func vmChanges() async -> AsyncStream<[MacVMEntry]> {
+        await engine.changes()
+    }
+
     /// The system-managed base-image VM booted for maintenance right now (app injection), for the
     /// Control panel's Virtual Machines section, or `nil` when none is running. Kept separate from
     /// ``runningVMs()`` (see the engine method).

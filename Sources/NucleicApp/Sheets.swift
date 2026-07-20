@@ -198,10 +198,13 @@ struct AddProjectSheet: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            path = url.path
-            // In Existing mode the chosen folder *is* the repo, so default the name to it.
-            if name.isEmpty && mode == .existing { name = url.lastPathComponent }
+        // `begin()`, not `runModal()`: no nested modal run loop on the main thread.
+        Task {
+            if await panel.begin() == .OK, let url = panel.url {
+                path = url.path
+                // In Existing mode the chosen folder *is* the repo, so default the name to it.
+                if name.isEmpty && mode == .existing { name = url.lastPathComponent }
+            }
         }
     }
 
@@ -667,7 +670,8 @@ struct MoveProjectSheet: View {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Choose Destination"
-        if panel.runModal() == .OK, let url = panel.url { destParent = url.path }
+        // `begin()`, not `runModal()`: no nested modal run loop on the main thread.
+        Task { if await panel.begin() == .OK, let url = panel.url { destParent = url.path } }
     }
 
     /// Kick the move off in the background and close the sheet immediately — progress and

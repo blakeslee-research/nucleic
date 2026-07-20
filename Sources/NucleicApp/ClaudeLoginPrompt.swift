@@ -22,7 +22,15 @@ enum ClaudeLoginPrompt {
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
 
-        let response = alert.runModal()
+        // Prefer a sheet on an existing window: it suspends only this task, not the main
+        // thread. `runModal` remains only for the no-window case (all windows closed) —
+        // it parks the main thread in a nested modal run loop until answered.
+        let response: NSApplication.ModalResponse
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            response = await alert.beginSheetModal(for: window)
+        } else {
+            response = alert.runModal()
+        }
         guard response == .alertFirstButtonReturn else { return nil }
         let code = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         return code.isEmpty ? nil : code

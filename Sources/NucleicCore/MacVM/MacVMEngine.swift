@@ -160,6 +160,17 @@ public actor MacVMEngine {
     /// its own waiter and a normal wake can drain them all. See ``awaitSlotOrTimeout(_:)``.
     private var slotWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
+    /// Live fan-out of VM-registry snapshots — the change stream that replaced the UI's 2-second
+    /// registry polls (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md). Subscribers attach via
+    /// ``changes()``; ``emitRegistryChanged()`` feeds them from every mutation of ``live`` /
+    /// `diskSuspended` that alters what ``runningVMs()`` would report. Same subscriber idiom as
+    /// `MergeQueue.updates()`.
+    private var registrySubscribers: [UUID: AsyncStream<[MacVMEntry]>.Continuation] = [:]
+    /// The last snapshot actually emitted, so a mutation that leaves the visible registry
+    /// value-identical never wakes subscribers for nothing (plan item 7: don't publish an
+    /// unchanged derived value).
+    private var lastEmittedRegistry: [MacVMEntry]?
+
     #if arch(arm64)
     /// Probe state of a live VM's native in-guest agent (the vsock channel). `unavailable` is
     /// sticky for the VM's lifetime — a base image without the agent will never grow one mid-boot,
@@ -461,6 +472,7 @@ public actor MacVMEngine {
         diskSuspended[spec.name] = nil
         pauseFrames[spec.name] = nil
         syncBackgroundActivity()
+        emitRegistryChanged()  // a new "Booting…" entry just appeared
 
         // Register the VM with the host-side surface capability. The app host retains the VM reference
         // without constructing a view/window until a monitor, computer-use action, or operator viewer
@@ -492,6 +504,7 @@ public actor MacVMEngine {
             // The guest is now fully usable (agent answered + host paths mounted). Flip the readiness
             // flag the UI keys "Booting…" → "running" on — decoupled from the (possibly nil) NAT IP.
             live[spec.name]?.ready = true
+            emitRegistryChanged()  // "Booting…" → running (and the best-effort IP landed)
             return (spec.name, ip)
         } catch {
             // The VM came up but the agent never answered — tear it back down so a retry starts clean.
@@ -499,6 +512,7 @@ public actor MacVMEngine {
             live[spec.name] = nil
             syncBackgroundActivity()
             signalSlotFreed()  // the reserved slot is freed by this failure — wake a queued boot
+            emitRegistryChanged()
             throw error
         }
         #else
@@ -515,6 +529,7 @@ public actor MacVMEngine {
         pauseFrames[name] = nil
         syncBackgroundActivity()
         signalSlotFreed()
+        emitRegistryChanged()
         if entry.hasSurface { Task { await surfaceHost?.detach(name: name) } }
         #if arch(arm64)
         if case .available(let client) = entry.agent {
@@ -663,6 +678,7 @@ public actor MacVMEngine {
             try? FileManager.default.removeItem(at: suspended.bundle.savedStateURL)
             pauseFrames[name] = nil
             clearBackgroundLog(name: name)
+            emitRegistryChanged()  // the suspended entry just left the listing
             return
         }
         guard let entry = live[name] else { return }
@@ -676,6 +692,7 @@ public actor MacVMEngine {
         clearBackgroundLog(name: name)
         syncBackgroundActivity()
         signalSlotFreed()  // a slot just freed — wake a boot parked on the admission queue
+        emitRegistryChanged()
     }
 
     /// Suspend the named running guest, **freeing its concurrency slot** so another VM can boot in its
@@ -708,6 +725,7 @@ public actor MacVMEngine {
         if !entry.paused {
             guard await entry.instance.pause() else { return false }
             live[name]?.paused = true
+            emitRegistryChanged()  // now listed as suspended (RAM-paused at minimum)
         }
 
         // No disk save possible (unsupported config, or we lost the spec needed to restore) → leave the
@@ -741,6 +759,7 @@ public actor MacVMEngine {
         macvmLog.info("suspended \(name, privacy: .public) to disk (slot freed)")
         syncBackgroundActivity()
         signalSlotFreed()  // the slot this VM held just freed — wake a boot parked on the admission queue
+        emitRegistryChanged()  // paused → suspended-to-disk
         return true
         #else
         return false
@@ -762,12 +781,14 @@ public actor MacVMEngine {
         // Mark the thaw in flight so a snapshot taken during the (awaited) VZ resume shows "Resuming…"
         // rather than the frozen guest's stale meters. Cleared unconditionally once the call returns.
         live[name]?.resuming = true
+        emitRegistryChanged()  // show "Resuming…" while the (awaited) VZ thaw is in flight
         let ok = await entry.instance.resume()
         live[name]?.resuming = false
         if ok {
             live[name]?.paused = false
             pauseFrames[name] = nil  // guest is live again; drop the frozen still
         }
+        emitRegistryChanged()
         return ok
         #else
         return false
@@ -819,7 +840,13 @@ public actor MacVMEngine {
     /// each guest's OS so the Control panel's Virtual Machines section can label it macOS vs. Linux.
     /// Includes **disk-suspended** guests: they hold no slot (deliberately not in ``live``) but must
     /// still be listed as suspended so the user sees them and can resume/remove them.
-    public func runningVMs() async -> [MacVMEntry] {
+    public func runningVMs() async -> [MacVMEntry] { registrySnapshot() }
+
+    /// The visible registry as a value snapshot, shared by ``runningVMs()`` and the change stream.
+    /// Sorted by name so consecutive snapshots of the same state are value-identical — dictionary
+    /// iteration order would otherwise fake a change on every read, defeating both the stream's
+    /// dedupe and consumers' compare-before-assign guards.
+    private func registrySnapshot() -> [MacVMEntry] {
         var entries = live.map { name, vm in
             MacVMEntry(
                 name: name, ipAddress: vm.ipAddress, os: vm.os,
@@ -834,7 +861,41 @@ public actor MacVMEngine {
                     name: name, ipAddress: nil, os: s.os,
                     paused: true, resuming: false, suspendedToDisk: true))
         }
-        return entries
+        return entries.sorted { $0.name < $1.name }
+    }
+
+    /// Live fan-out of VM-registry changes (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md).
+    /// Each subscriber receives the current ``runningVMs()``-shaped snapshot immediately (so
+    /// consumers need no separate initial fetch), then a fresh snapshot after every visible
+    /// transition: boot admitted, readiness/IP flip, stop, suspend (RAM or disk), resume, and
+    /// guest-initiated power-off. Latest-wins buffering (`bufferingNewest(1)`) keeps a slow
+    /// consumer from queueing stale intermediate snapshots — only the newest state matters.
+    /// Follows `MergeQueue.updates()`'s multi-subscriber idiom.
+    public func changes() -> AsyncStream<[MacVMEntry]> {
+        let id = UUID()
+        let snapshot = registrySnapshot()
+        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            continuation.yield(snapshot)
+            registrySubscribers[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeRegistrySubscriber(id) }
+            }
+        }
+    }
+
+    private func removeRegistrySubscriber(_ id: UUID) {
+        registrySubscribers[id] = nil
+    }
+
+    /// Publish the current registry to every ``changes()`` subscriber. Called at each mutation
+    /// point of `live`/`diskSuspended`; a mutation that leaves the visible snapshot value-identical
+    /// (agent-state flips, background-log churn) is deliberately not routed here at all, and this
+    /// guard catches any that slip through, so subscribers wake only for real transitions.
+    private func emitRegistryChanged() {
+        let snapshot = registrySnapshot()
+        guard snapshot != lastEmittedRegistry else { return }
+        lastEmittedRegistry = snapshot
+        for continuation in registrySubscribers.values { continuation.yield(snapshot) }
     }
 
     /// Number of macOS guests currently occupying a concurrency slot — the manager consults this against

@@ -1520,8 +1520,19 @@ public final class AppStore: ConflictArbiter {
     ///     alone — no transcript reads — in one batch, so the whole sidebar paints at once.
     ///   • Phase 2 reads each transcript ONCE off the main actor, then rebuilds the
     ///     `SessionController` (resumable), backfills disposition, and warms the dashboard
-    ///     activity cache from those same events.
-    public func loadSessions() async {
+    ///     activity cache from those same events — installing all controllers and publishing
+    ///     all re-published summaries in one synchronous main-actor commit.
+    ///
+    /// `deferringStartupMaintenance` (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6) is the app
+    /// launch path's split: when true, the maintenance tail that used to run inline here —
+    /// orphaned-Orchestra-worker cleanup, container + VM-disk GC, keyword backfill — is left
+    /// for `runDeferredStartupMaintenanceOnce()` (after the first window paint), and the
+    /// lock/nvrsion reconciliation starts on its own task that COMMANDS gate on
+    /// (`awaitStartupLockReconciliation`) so no turn can run against unreconciled lock state
+    /// while unrelated UI hydration proceeds. The default (false) keeps the original inline
+    /// tail for every other caller — mid-run rebuilds (revert/undo), nucleicd, and tests all
+    /// rely on locks and maintenance being settled when this returns.
+    public func loadSessions(deferringStartupMaintenance: Bool = false) async {
         // Match the original scope: only sessions of *active* (non-archived) projects feed
         // the sidebar and get a reconstructed controller.
         let activeProjectIDs = Set(projects.map(\.id))
@@ -1565,7 +1576,17 @@ public final class AppStore: ConflictArbiter {
         let prepared = await Self.prepareSessions(
             pending.map { (id: $0.id, path: $0.transcriptPath) }, calendar: calendar)
 
+        // Reconstruct every controller first, then install + publish in ONE synchronous
+        // main-actor section with no suspension point inside (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
+        // item 6: "batch reconstructed controller installation and summary publication"): N
+        // sessions previously produced up to N sidebar invalidations, each in its own main-actor
+        // transaction because the per-session `await database.save*` hops split the loop. The DB
+        // writes (rows normalized in Phase 1 / backfilled here, plus the dashboard activity
+        // cache) follow *after* the commit — they touch no observable state, so their ordering
+        // relative to the publish is free.
         var failed: [SessionID] = []  // transcript gone → can't reconstruct → drop from sidebar
+        var installable: [(session: Session, controller: SessionController, prep: PreparedSession?)] = []
+        var changedRows: [Session] = []  // normalized/backfilled → re-persist + re-publish
         for var session in pending {
             // `resolvedProject` (not `projectsByID`) so a saved ephemeral chat, whose reserved
             // project has no DB row, still reconstructs its controller on launch.
@@ -1584,6 +1605,12 @@ public final class AppStore: ConflictArbiter {
             }
             guard let controller = reconstructController(for: session, in: project, events: events)
             else { failed.append(session.id); continue }  // transcript gone (reconcile cleans up)
+            installable.append((session, controller, prep))
+            if changed { changedRows.append(session) }
+        }
+        // The batched commit: every controller installed and observed, then every stale
+        // (normalized/backfilled) summary re-published in a single observable update.
+        for (session, controller, _) in installable {
             controllers[session.id] = controller
             namedSessions.insert(session.id)  // already named; don't rename on resume
             // An ephemeral chat still in the DB at launch survived a prior run — a truly-ephemeral
@@ -1591,36 +1618,67 @@ public final class AppStore: ConflictArbiter {
             // Seed the Saved set so its scratch dir is kept and its window reads "Saved".
             if isEphemeral(session) { ephemeralPersistedSessions.insert(session.id) }
             observe(controller, session.id)
-            // Re-publish only when Phase 1's summary is now stale (normalized/backfilled),
-            // and persist the normalized row then too.
-            if changed {
-                try? await database.saveSession(session)
-                upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
-            }
-            // Warm the dashboard activity cache from the events we already read, so opening
-            // Home is instant (no transcript re-scan). Keyed by the session's lastSeq so it's
-            // reused until the next turn (or a revert) moves it.
-            if let prep {
-                try? await database.saveActivityCache(session.id, ActivityCacheEntry(
-                    lastSeq: session.lastSeq,
-                    messageCount: prep.messageCount, activityByDay: prep.activityByDay,
-                    tokenCount: prep.tokenCount, tokensByDay: prep.tokensByDay))
-            }
         }
+        // Re-publish only where Phase 1's summary went stale (normalized/backfilled).
+        upsertSummaries(changedRows.map { SessionSummary($0, pendingApprovalCount: 0) })
         if !failed.isEmpty {
             let gone = Set(failed)
             summaries.removeAll { gone.contains($0.id) }
         }
+        // Persistence, after the observable commit: the normalized/backfilled rows…
+        for session in changedRows {
+            try? await database.saveSession(session)
+        }
+        // …and the dashboard activity cache, warmed from the events we already read so opening
+        // Home is instant (no transcript re-scan). Keyed by the session's lastSeq so it's
+        // reused until the next turn (or a revert) moves it.
+        for (session, _, prep) in installable {
+            guard let prep else { continue }
+            try? await database.saveActivityCache(session.id, ActivityCacheEntry(
+                lastSeq: session.lastSeq,
+                messageCount: prep.messageCount, activityByDay: prep.activityByDay,
+                tokenCount: prep.tokenCount, tokensByDay: prep.tokensByDay))
+        }
 
-        // Orchestra orphan sweep: a worker whose supervisor no longer exists — deleted before
-        // deletion cascaded to workers, or through a path that bypassed the cascade — is
-        // unreachable from every surface (`isSubagent` hides it from the sidebar, and the
-        // Subagents panel that listed it died with the supervisor), yet it still costs a
-        // reconstructed controller + transcript read here every launch, counts toward
-        // active-chat rollups, and holds a worktree. Finish the interrupted cascade: delete it
-        // (recursively taking any workers of its own). Scoped to sessions we just built a
-        // controller for, so the delete reclaims the worktree and branch; a supervisor moved to
-        // another Mac still has a tombstone row here, so its workers are correctly spared.
+        // Teach the VM engine which chats' VMs are reclaimable when the concurrent-VM ceiling is hit,
+        // so a fan-out of agents evicts a stalest *done* chat's VM (or queues) instead of failing a
+        // boot. Installed before any maintenance/commands can boot a VM (it's an O(1) closure set).
+        await macVMManager?.setEvictionPolicy { [weak self] occupying in
+            await self?.evictableVMsRanked(among: occupying) ?? []
+        }
+
+        if deferringStartupMaintenance {
+            // App launch path (plan item 6): the lock/nvrsion reconciliation starts NOW on its
+            // own task so it doesn't serialize the rest of hydration; commands gate on it via
+            // `awaitStartupLockReconciliation`, so no turn can start against unreconciled lock
+            // state. The orphan/GC maintenance tail waits for `runDeferredStartupMaintenanceOnce()`
+            // (called by the app after the first window paint + hydration).
+            beginStartupLockReconciliation()
+        } else {
+            // Every other caller (mid-run rebuilds, nucleicd, tests): the original inline tail,
+            // in the original order — settled locks and maintenance on return.
+            await sweepOrphanedOrchestraWorkers(in: allSessions)
+            await reconcileSessionEnvironments()
+            // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
+            await reconstructLocks()
+            // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
+            await reconcileNvrsionTrunks()
+            // Backfill the omnisearch keyword index for pre-existing chats that don't have one yet
+            // — a low-priority pass on the AFM queue, behind all user-facing soft-AI work.
+            backfillSessionKeywords()
+        }
+    }
+
+    /// Orchestra orphan sweep: a worker whose supervisor no longer exists — deleted before
+    /// deletion cascaded to workers, or through a path that bypassed the cascade — is
+    /// unreachable from every surface (`isSubagent` hides it from the sidebar, and the
+    /// Subagents panel that listed it died with the supervisor), yet it still costs a
+    /// reconstructed controller + transcript read every launch, counts toward active-chat
+    /// rollups, and holds a worktree. Finish the interrupted cascade: delete it (recursively
+    /// taking any workers of its own). Scoped to sessions that have a live controller, so the
+    /// delete reclaims the worktree and branch; a supervisor moved to another Mac still has a
+    /// tombstone row in `allSessions`, so its workers are correctly spared.
+    private func sweepOrphanedOrchestraWorkers(in allSessions: [Session]) async {
         let knownIDs = Set(allSessions.map(\.id))
         let orphanedWorkerIDs = allSessions
             .filter { session in
@@ -1631,26 +1689,100 @@ public final class AppStore: ConflictArbiter {
         for orphanID in orphanedWorkerIDs {
             await deleteSession(orphanID)
         }
+    }
 
-        // Clean up any sandbox containers orphaned by a previous run/crash.
-        await containerManager?.reconcile(activeSessions: Array(controllers.keys))
+    /// GC the two per-session environment stores orphaned by a previous run/crash: sandbox
+    /// containers and macOS-VM disk clones (daemonless — no live guest survives the process).
+    /// The stores are independent, so the two reconciles run CONCURRENTLY
+    /// (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6). Must run only after every persisted
+    /// session has its controller reconstructed: both take the live-session set as the
+    /// keep-list, so running early would GC a still-loading session's container/disks.
+    private func reconcileSessionEnvironments() async {
+        let active = Array(controllers.keys)
+        // Local bindings so the structured children capture the (Sendable) actor handles.
+        let containerManager = self.containerManager
+        let macVMManager = self.macVMManager
+        async let containerGC: Void? = containerManager?.reconcile(activeSessions: active)
+        async let vmDiskGC: Void? = macVMManager?.reconcile(activeSessions: active)
+        _ = await (containerGC, vmDiskGC)
         // Begin the background base-image asset auto-update check (cheap digest HEADs; gated on the
         // service + preference). Launch is the first check; the loop then re-checks periodically.
         startImageUpdateChecksIfNeeded()
-        // Same on-disk GC for macOS-VM clones (daemonless — no live guest survives the process).
-        await macVMManager?.reconcile(activeSessions: Array(controllers.keys))
-        // Teach the VM engine which chats' VMs are reclaimable when the concurrent-VM ceiling is hit,
-        // so a fan-out of agents evicts a stalest *done* chat's VM (or queues) instead of failing a boot.
-        await macVMManager?.setEvictionPolicy { [weak self] occupying in
-            await self?.evictableVMsRanked(among: occupying) ?? []
+    }
+
+    // MARK: - Launch split: lock gate + deferred maintenance (plan item 6)
+
+    /// The launch-path lock/nvrsion reconciliation, once per process on its own task so it
+    /// never serializes UI hydration (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6). Held locks
+    /// are rebuilt from authoritative git state (`reconstructLocks`, LOCKING §6) and crash
+    /// residue on nvrsion trunks recovered (`reconcileNvrsionTrunks`, NVRSION §8). COMMANDS —
+    /// chat creation and message sends — await this gate (`awaitStartupLockReconciliation`) so
+    /// no turn can run against unreconciled lock state, while unrelated hydration (activity
+    /// feed, todos, provider probes) proceeds freely. Stored (not structured under the root
+    /// view's `.task`) so a window close mid-launch can't cancel it half-reconciled.
+    @ObservationIgnored private var startupLockReconciliation: Task<Void, Never>?
+
+    private func beginStartupLockReconciliation() {
+        guard startupLockReconciliation == nil else { return }  // exactly once per process
+        startupLockReconciliation = Task { [weak self] in
+            StartupSignposts.begin(.lockReconcile)
+            defer { StartupSignposts.end(.lockReconcile) }
+            guard let self else { return }
+            // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
+            await self.reconstructLocks()
+            // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
+            await self.reconcileNvrsionTrunks()
         }
-        // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
-        await reconstructLocks()
-        // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
-        await reconcileNvrsionTrunks()
-        // Backfill the omnisearch keyword index for pre-existing chats that don't have one yet
-        // — a low-priority pass on the AFM queue, behind all user-facing soft-AI work.
-        backfillSessionKeywords()
+    }
+
+    /// The command seams' await point. Free once the gate has completed, and always free on
+    /// stores that never split the launch (nucleicd, tests, mid-run reloads): the task is nil.
+    func awaitStartupLockReconciliation() async {
+        await startupLockReconciliation?.value
+    }
+
+    /// Startup maintenance deferred past the first window paint (plan item 6): everything the
+    /// old launch sequence ran serially before the UI settled, but which only needs to happen
+    /// *eventually*. Exactly once per process (nil-check), on a stored task so the root view's
+    /// `.task` being cancelled (window closed mid-launch) can't strand it half-run.
+    @ObservationIgnored private var startupMaintenance: Task<Void, Never>?
+
+    /// Kick off the deferred maintenance batch. Called by the app after hydration completes
+    /// (the sidebar and dashboard are already settled by then). The order inside is deliberate:
+    ///   1. await the lock/nvrsion gate — the Orchestra orphan sweep below deletes sessions,
+    ///      and a delete racing `reconstructLocks` could restore a lock for a session
+    ///      mid-teardown;
+    ///   2. crash-recovery for mid-flight mesh transfers (mesh P5) — clears abandoned transfer
+    ///      locks; a tombstoned source's commit finishes when its peer reconnects (via
+    ///      `meshPeersChanged`);
+    ///   3. orphan cleanup — interrupted Orchestra delete-cascades, then ephemeral scratch dirs
+    ///      (safe: `loadSessions` has already reconstructed every persisted scratch chat);
+    ///   4. container + VM-disk GC, concurrently (independent stores);
+    ///   5. the omnisearch keyword backfill (a low-priority AFM pass), and the stale-base
+    ///      re-provision check on its own task — it re-runs full provisioning when it fires
+    ///      (minutes), and spawning it *after* the VM-disk GC preserves the old launch
+    ///      sequence's happens-before so the two never touch the VM store concurrently. (The
+    ///      surface host is wired before hydration even starts, so the macOS re-provision can
+    ///      drive the guest — the other ordering the old inline sequence guaranteed.)
+    public func runDeferredStartupMaintenanceOnce() {
+        guard startupMaintenance == nil else { return }  // exactly once per process
+        startupMaintenance = Task { [weak self] in
+            StartupSignposts.begin(.deferredMaintenance)
+            defer { StartupSignposts.end(.deferredMaintenance) }
+            guard let self else { return }
+            await self.awaitStartupLockReconciliation()
+            await self.recoverInterruptedTransfers()
+            let allSessions = (try? await self.database.loadAllSessions()) ?? []
+            await self.sweepOrphanedOrchestraWorkers(in: allSessions)
+            // Reclaim ephemeral scratch dirs left orphaned by a crash / unclean close.
+            self.sweepOrphanedScratchDirs()
+            await self.reconcileSessionEnvironments()
+            // Backfill the omnisearch keyword index for pre-existing chats that don't have one
+            // yet — a low-priority pass on the AFM queue, behind all user-facing soft-AI work.
+            self.backfillSessionKeywords()
+            // Off this task (see the doc comment): a stale base re-provision runs for minutes.
+            Task { [weak self] in await self?.reprovisionStaleMacVMBasesIfNeeded() }
+        }
     }
 
     /// Per-session work derived off the main actor from a single transcript read: the
@@ -2272,6 +2404,20 @@ public final class AppStore: ConflictArbiter {
     public func runningMacVMs() async -> [MacVMEntry] {
         guard let macVMManager else { return [] }
         return await macVMManager.runningVMs()
+    }
+
+    /// Change-stream counterpart of ``runningMacVMs()`` — plan item 7's replacement for the UI's
+    /// 2-second VM registry polls (docs/MAIN_THREAD_PERFORMANCE_PLAN.md). Primed with the current
+    /// snapshot, then one snapshot per registry transition. A host without the VM service yields
+    /// one empty snapshot and finishes, so a consumer degrades to its defensive backstop poll.
+    public func macVMChanges() async -> AsyncStream<[MacVMEntry]> {
+        guard let macVMManager else {
+            return AsyncStream { continuation in
+                continuation.yield([])
+                continuation.finish()
+            }
+        }
+        return await macVMManager.vmChanges()
     }
 
     /// Copy the currently-configured "Included apps" (``MacVMSettings/bundledAppPaths``) into every
@@ -3141,6 +3287,9 @@ public final class AppStore: ConflictArbiter {
 
     /// Send a message to a specific (not-necessarily-open) session — the popup composer's send.
     public func sendToSession(_ id: SessionID, _ text: String) async {
+        // Gate on the launch lock/nvrsion reconciliation (plan item 6): a turn must never run
+        // against not-yet-rebuilt lock state. Free once the gate completes.
+        await awaitStartupLockReconciliation()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let controller = controllers[id] else { return }
         autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
@@ -5589,6 +5738,9 @@ public final class AppStore: ConflictArbiter {
         autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
         spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil
     ) async throws -> SessionID {
+        // Gate on the launch lock/nvrsion reconciliation (plan item 6): a new chat's first turn
+        // must never run against not-yet-rebuilt lock state. Free once the gate completes.
+        await awaitStartupLockReconciliation()
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
         // model rather than the composer's pick (its workers run the worker model — see
@@ -6114,6 +6266,10 @@ public final class AppStore: ConflictArbiter {
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        // Gate on the launch lock/nvrsion reconciliation (plan item 6): a locally-run turn must
+        // never start against not-yet-rebuilt lock state. Free once the gate completes; the
+        // remote-peer branch above is exempt — the owning Mac's lock state governs that turn.
+        await awaitStartupLockReconciliation()
         autoContinuedWaiting.remove(sessionID)  // a fresh user message ends any dead-wait streak
         // Drop any attached files into the session's working tree and fold their paths into the
         // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
@@ -10781,6 +10937,9 @@ extension AppStore: SyncHostBridge {
         guard let controller = controllers[id] else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
+        // Gate on the launch lock/nvrsion reconciliation (plan item 6): a remotely-driven turn
+        // runs HERE, so it must not start against not-yet-rebuilt lock state either.
+        await awaitStartupLockReconciliation()
         // A remote (phone) turn may carry attachment bytes it couldn't materialize itself — it can't
         // reach this Mac's working tree. Drop them into the session's tree here and fold their paths
         // into the message (exactly as the Mac composer does in `sendToOpenSession`), so the agent's
