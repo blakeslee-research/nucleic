@@ -4130,6 +4130,20 @@ public final class AppStore: ConflictArbiter {
         let outcome = await lockManager.acquire(sessionID, domain: domain, files: candidateFiles)
         sessionsWaitingForAccess.remove(sessionID)
         deadlockedSessions = await lockManager.deadlockedSessions()
+        // Seed the materialized-work set (LOCKING §4.4) for any just-acquired path that ALREADY
+        // differs from the parent at grant time. The reconcile poll only releases a held path it has
+        // *observed* diverge (so a pre-write edit-gate lock — taken before the CLI writes — isn't
+        // misread as "already landed" and freed mid-edit). But it samples on a periodic cadence, so
+        // if this edit's work then lands via a merge the in-container interceptor can't see (a user or
+        // peer merge "outside Nucleic") *within a single poll interval* — before the poll's first pass
+        // ever samples the diff — the path would look "never materialized" forever and the poll could
+        // never release it, leaking the lock until a lifecycle/mediated release. Sampling once here,
+        // at acquire, arms materialization for work that's already on disk so that later landing is
+        // detectable on the very next pass. A genuine pre-write acquisition (the file doesn't yet
+        // differ) seeds nothing and is still held until it's written, exactly as before.
+        if case .cancelled = outcome {} else {
+            await seedMaterializedLockWork(sessionID, controller: controller, candidates: candidateFiles)
+        }
         switch outcome {
         case .granted: return ArbitrationOutcome(.proceed)
         case .grantedNeedsReground(let files, let diff):
@@ -4152,6 +4166,21 @@ public final class AppStore: ConflictArbiter {
                 icon: "exclamationmark.triangle")
             return ArbitrationOutcome(.cancelled)
         }
+    }
+
+    /// Arm `materializedLockWork` (LOCKING §4.4) for the just-acquired `candidates` that already
+    /// differ from the parent — i.e. work that's on disk at grant time. See the call site in
+    /// `arbitrate` for why this is needed (a fast external land within one poll interval). Fails
+    /// safe: a worktree-less session or a git error that can't compute the unmerged set seeds
+    /// nothing — the periodic poll remains the backstop.
+    private func seedMaterializedLockWork(
+        _ sessionID: SessionID, controller: SessionController, candidates: [String]
+    ) async {
+        guard await controller.hasWorktree else { return }
+        guard let unmerged = try? await controller.unmergedFiles() else { return }
+        let alreadyDiffering = Set(candidates).intersection(unmerged)
+        guard !alreadyDiffering.isEmpty else { return }
+        materializedLockWork[sessionID, default: []].formUnion(alreadyDiffering)
     }
 
     // MARK: - Host-command concurrency (HOST_EXEC §concurrency)
