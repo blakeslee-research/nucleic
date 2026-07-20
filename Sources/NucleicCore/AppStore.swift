@@ -468,6 +468,16 @@ public final class AppStore: ConflictArbiter {
             openHostID = nil
             // Opening a chat is the user "returning to view it" — silence its escalating alarm.
             if let opened = openSessionID { updateAlarm(clearing: opened) }
+            // Retarget projector cadences: the newly-opened chat commits at UI cadence,
+            // the one left behind drops to background cadence (SessionUIProjector).
+            let previousProjector = oldValue.flatMap { projectors[$0] }
+            let currentProjector = openSessionID.flatMap { projectors[$0] }
+            if previousProjector != nil || currentProjector != nil {
+                Task {
+                    await previousProjector?.setCadence(.background)
+                    await currentProjector?.setCadence(.open)
+                }
+            }
             // Reset synchronously so the (possibly shorter) newly-selected session's
             // transcript can replace the previous one; the async reload then fills it.
             openTranscript = []
@@ -786,6 +796,10 @@ public final class AppStore: ConflictArbiter {
     private var controllers: [SessionID: SessionController] = [:]
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
+    /// The per-session event reducers behind `observers` (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
+    /// item 2). Kept alongside the observer task so the open-chat switch can retarget a
+    /// session's flush cadence; entries live and die with their `observers` entry.
+    private var projectors: [SessionID: SessionUIProjector] = [:]
 
     // MARK: - Ephemeral (out-of-project) chats
 
@@ -2537,6 +2551,7 @@ public final class AppStore: ConflictArbiter {
                 await controller.shutdown()
                 observers[session.id]?.cancel()
                 observers[session.id] = nil
+                projectors[session.id] = nil
                 controllers[session.id] = nil
             }
             forgetShipState(session.id)
@@ -2930,6 +2945,7 @@ public final class AppStore: ConflictArbiter {
                 await controllers[session.id]?.shutdown()
                 observers[session.id]?.cancel()
                 observers[session.id] = nil
+                projectors[session.id] = nil
                 controllers[session.id] = nil
             }
             forgetShipState(session.id)
@@ -6564,6 +6580,7 @@ public final class AppStore: ConflictArbiter {
         }
         observers[id]?.cancel()
         observers[id] = nil
+        projectors[id] = nil
         controllers[id] = nil
         forgetShipState(id)
         try? await database.deleteSession(id: id)
@@ -6926,140 +6943,165 @@ public final class AppStore: ConflictArbiter {
 
     private func observe(_ controller: SessionController, _ sessionID: SessionID) {
         observers[sessionID]?.cancel()
-        observers[sessionID] = Task { [weak self] in
+        // Reduce the raw event stream OFF the main actor (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
+        // item 2): the projector actor consumes the controller's stream, delivers semantic
+        // events (approvals, errors, turn boundaries…) immediately, and coalesces streaming
+        // text/thinking/tool deltas into batched main-actor commits — ~11/s for the open
+        // chat, ~3/s for background sessions — so a token burst costs one ingest per window
+        // instead of one main-actor hop per event.
+        let projector = SessionUIProjector(
+            cadence: sessionID == openSessionID ? .open : .background
+        ) { [weak self] batch in
+            await self?.ingestUI(sessionID, batch)
+        }
+        projectors[sessionID] = projector
+        observers[sessionID] = Task {
             let stream = await controller.subscribe()
-            for await event in stream {
-                guard let self else { return }
-                await self.ingestUI(sessionID, event)
-            }
+            await projector.run(stream)
         }
     }
 
-    private func ingestUI(_ sessionID: SessionID, _ event: AgentEvent) async {
-        guard let controller = controllers[sessionID] else { return }
-        await handleNvrsionEvent(sessionID, controller, event)
-        // A "host command looks hung" alert closing out (killed/dismissed/exited/resumed): record its
-        // stall id so the alert row retires its Kill button. Runs on replay too, so a resumed session
-        // shows already-resolved alerts as resolved. Live alerts (resolution == nil) need no state —
-        // the row shows the button until a resolution arrives.
-        if case .note(let note) = event.kind, let stall = note.processStall, stall.resolution != nil {
-            resolvedStalls.insert(stall.id)
-        }
-        // The account-wide rate-limit window the CLI reports out of band: mirror the
-        // latest one as the coarse fallback for the global quota indicator.
-        if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }
-        // Codex pushes its subscription windows the same out-of-band way (there's no endpoint
-        // to poll): keep the freshest snapshot for the Codex quota card, and re-push the
-        // dashboard to paired phones only when it actually changed.
-        if case .codexUsage(let usage) = event.kind, usage != codexUsage {
-            codexUsage = usage
-            broadcast(.dashboard(await dashboardSnapshot()))
-        }
-        // A finished turn just consumed quota; refresh the precise subscription usage
-        // so the indicator reflects it promptly rather than waiting for the next poll.
-        if case .runFinished = event.kind, quotaPollTask != nil {
-            Task { await refreshSubscriptionUsage() }
-        }
-        // Recompute the live diff at turn boundaries so the summary's diffstat is fresh — for an
-        // nvrsion session (no worktree) this measures its per-session trunk contribution instead.
-        switch event.kind {
-        case .turnCompleted, .runFinished:
-            await refreshDiffStat(sessionID, controller)
-        default:
-            break
-        }
-        // A finished turn left the session idle at .awaitingInput; classify (for every
-        // session, not just the open one) whether the agent is actually waiting on the
-        // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
-        if case .runFinished(let finished) = event.kind {
-            if finished.waitingOnBackground {
-                // The agent armed a background watch (`nucleic_monitor`) and ended its turn to
-                // wait for it to fire — neither done nor blocked on the user. Stamp the turn
-                // "Waiting…" synchronously, BEFORE the summary broadcast below, so the phone's
-                // notification gate sees `.waitingBackground` on the first `.awaitingInput`
-                // summary and stays silent. This also skips the AI disposition classifier and the
-                // dead-wait continuation nudge — the agent has a real re-invocation mechanism.
-                await controller.setDisposition(.waitingBackground)
-                // Keep this session's guest resources alive for the wait: the turn ended, so the
-                // backend already released its per-turn container/VM refs, arming the idle timers.
-                // Pin both so neither the sandbox container nor the per-session VM is idle-stopped
-                // or auto-killed out from under a session that's only *waiting* to be re-invoked.
-                await containerManager?.holdForBackgroundWait(sessionID)
-                await macVMManager?.holdForBackgroundWait(sessionID)
-            } else {
-                // A non-waiting turn end: drop any background-wait pin (the monitor ended, or the
-                // agent did other work), so the normal idle-stop / auto-kill policy resumes. A
-                // no-op when the session was never pinned.
-                await containerManager?.releaseBackgroundWait(sessionID)
-                await macVMManager?.releaseBackgroundWait(sessionID)
-                classifyDisposition(sessionID, controller, outcome: finished.outcome)
+    /// Apply one ordered batch of canonical events to the observable UI state in a single
+    /// main-actor transaction. Per-event semantic handling (nvrsion landing, dispositions,
+    /// feed rows, approval bookkeeping) runs for every event in order — exactly as when
+    /// events arrived one at a time — while the expensive tail (controller snapshot,
+    /// summary upsert, open-transcript refresh, wire broadcasts) runs once per batch
+    /// instead of once per event.
+    private func ingestUI(_ sessionID: SessionID, _ batch: [AgentEvent]) async {
+        guard let controller = controllers[sessionID], !batch.isEmpty else { return }
+        var sawRunFinished = false
+        for event in batch {
+            await handleNvrsionEvent(sessionID, controller, event)
+            // A "host command looks hung" alert closing out (killed/dismissed/exited/resumed): record its
+            // stall id so the alert row retires its Kill button. Runs on replay too, so a resumed session
+            // shows already-resolved alerts as resolved. Live alerts (resolution == nil) need no state —
+            // the row shows the button until a resolution arrives.
+            if case .note(let note) = event.kind, let stall = note.processStall, stall.resolution != nil {
+                resolvedStalls.insert(stall.id)
             }
-            // Mesh dispatch: the active-session count changed — refresh the presence card.
-            publishRunnerPresence()
-            // Covalence: a turn just ended — the between-turn window where a managed session may
-            // move to a strictly better host. Debounced; no-ops when nothing here is managed.
-            scheduleCovalenceRebalanceSweep()
-        }
-        // A finished turn is the first point where the agent's actions can sharpen a
-        // weak first-message title; attempt the one-time post-run rename.
-        if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
-        // Orchestra supervisor turn ended. A model occasionally returns prose such as "waiting for
-        // the workers" instead of keeping its blocking `nucleic_supervise` call alive. Previously we
-        // tore the coordinator down here, which cancelled the workers and destroyed the very event
-        // the supervisor claimed it was waiting for — a permanent lost wake-up. On a clean turn end,
-        // keep the channel and queue an automatic follow-up whenever live workers or undrained
-        // terminal events remain. `sendInput` sees the controller's closing `runTask` and queues the
-        // continuation; `finishRun` starts it as soon as the stream actually closes, with all
-        // Orchestra tools re-applied. Injected backend-only (`echoToTranscript: false`) so this
-        // machine nudge steers the supervisor without surfacing in chat as a user message. Stop/
-        // error/max-turn endings still tear down immediately, as does a clean turn that really
-        // drained its workers.
-        if case .runFinished(let finished) = event.kind,
-           let coordinator = orchestraCoordinators[sessionID] {
-            if finished.outcome == .completed, await coordinator.needsSupervision() {
-                let prompt = "[Nucleic automatic continuation] Worker activity is still pending. "
-                    + "Continue the supervise loop now: call `nucleic_supervise`, handle every event, "
-                    + "and do not finish until it reports that no workers remain running and you have "
-                    + "incorporated their results."
-                try? await controller.sendInput(AgentInput(text: prompt), echoToTranscript: false)
-            } else {
-                await teardownOrchestra(supervisor: sessionID)
+            // The account-wide rate-limit window the CLI reports out of band: mirror the
+            // latest one as the coarse fallback for the global quota indicator.
+            if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }
+            // Codex pushes its subscription windows the same out-of-band way (there's no endpoint
+            // to poll): keep the freshest snapshot for the Codex quota card, and re-push the
+            // dashboard to paired phones only when it actually changed.
+            if case .codexUsage(let usage) = event.kind, usage != codexUsage {
+                codexUsage = usage
+                broadcast(.dashboard(await dashboardSnapshot()))
+            }
+            // A finished turn just consumed quota; refresh the precise subscription usage
+            // so the indicator reflects it promptly rather than waiting for the next poll.
+            if case .runFinished = event.kind, quotaPollTask != nil {
+                Task { await refreshSubscriptionUsage() }
+            }
+            // Recompute the live diff at turn boundaries so the summary's diffstat is fresh — for an
+            // nvrsion session (no worktree) this measures its per-session trunk contribution instead.
+            switch event.kind {
+            case .turnCompleted, .runFinished:
+                await refreshDiffStat(sessionID, controller)
+            default:
+                break
+            }
+            // A finished turn left the session idle at .awaitingInput; classify (for every
+            // session, not just the open one) whether the agent is actually waiting on the
+            // user or has finished, so the sidebar's "Awaiting input"/"Done" is accurate.
+            if case .runFinished(let finished) = event.kind {
+                sawRunFinished = true
+                if finished.waitingOnBackground {
+                    // The agent armed a background watch (`nucleic_monitor`) and ended its turn to
+                    // wait for it to fire — neither done nor blocked on the user. Stamp the turn
+                    // "Waiting…" synchronously, BEFORE the summary broadcast below, so the phone's
+                    // notification gate sees `.waitingBackground` on the first `.awaitingInput`
+                    // summary and stays silent. This also skips the AI disposition classifier and the
+                    // dead-wait continuation nudge — the agent has a real re-invocation mechanism.
+                    await controller.setDisposition(.waitingBackground)
+                    // Keep this session's guest resources alive for the wait: the turn ended, so the
+                    // backend already released its per-turn container/VM refs, arming the idle timers.
+                    // Pin both so neither the sandbox container nor the per-session VM is idle-stopped
+                    // or auto-killed out from under a session that's only *waiting* to be re-invoked.
+                    await containerManager?.holdForBackgroundWait(sessionID)
+                    await macVMManager?.holdForBackgroundWait(sessionID)
+                } else {
+                    // A non-waiting turn end: drop any background-wait pin (the monitor ended, or the
+                    // agent did other work), so the normal idle-stop / auto-kill policy resumes. A
+                    // no-op when the session was never pinned.
+                    await containerManager?.releaseBackgroundWait(sessionID)
+                    await macVMManager?.releaseBackgroundWait(sessionID)
+                    classifyDisposition(sessionID, controller, outcome: finished.outcome)
+                }
+                // Mesh dispatch: the active-session count changed — refresh the presence card.
+                publishRunnerPresence()
+                // Covalence: a turn just ended — the between-turn window where a managed session may
+                // move to a strictly better host. Debounced; no-ops when nothing here is managed.
+                scheduleCovalenceRebalanceSweep()
+            }
+            // A finished turn is the first point where the agent's actions can sharpen a
+            // weak first-message title; attempt the one-time post-run rename.
+            if case .runFinished = event.kind { maybeRenameSession(sessionID, controller) }
+            // Orchestra supervisor turn ended. A model occasionally returns prose such as "waiting for
+            // the workers" instead of keeping its blocking `nucleic_supervise` call alive. Previously we
+            // tore the coordinator down here, which cancelled the workers and destroyed the very event
+            // the supervisor claimed it was waiting for — a permanent lost wake-up. On a clean turn end,
+            // keep the channel and queue an automatic follow-up whenever live workers or undrained
+            // terminal events remain. `sendInput` sees the controller's closing `runTask` and queues the
+            // continuation; `finishRun` starts it as soon as the stream actually closes, with all
+            // Orchestra tools re-applied. Injected backend-only (`echoToTranscript: false`) so this
+            // machine nudge steers the supervisor without surfacing in chat as a user message. Stop/
+            // error/max-turn endings still tear down immediately, as does a clean turn that really
+            // drained its workers.
+            if case .runFinished(let finished) = event.kind,
+               let coordinator = orchestraCoordinators[sessionID] {
+                if finished.outcome == .completed, await coordinator.needsSupervision() {
+                    let prompt = "[Nucleic automatic continuation] Worker activity is still pending. "
+                        + "Continue the supervise loop now: call `nucleic_supervise`, handle every event, "
+                        + "and do not finish until it reports that no workers remain running and you have "
+                        + "incorporated their results."
+                    try? await controller.sendInput(AgentInput(text: prompt), echoToTranscript: false)
+                } else {
+                    await teardownOrchestra(supervisor: sessionID)
+                }
             }
         }
         let snapshot = await controller.snapshot
-        // An agent error is often the first sign of a provider-side incident (an api_retry/overload
-        // storm during an Anthropic outage, a failed run) and can beat the 30s status poll. Pull
-        // that provider's status feed now so the incident indicator lights up promptly; the call
-        // coalesces storms and no-ops when polling is off or the provider is disabled.
-        if case .error = event.kind, let provider = StatusProvider.forBackend(snapshot.session.backend) {
-            Task { [weak self] in await self?.refreshStatusFeedOnError(for: provider) }
+        // Per-event follow-ups that need the (batch-final) session record. The snapshot is
+        // pulled once for the whole batch: a feed row or status-feed nudge recorded against
+        // a record at most one coalesce window newer than its event is indistinguishable in
+        // practice, and the per-event snapshot pull was the ingest path's dominant cost.
+        for event in batch {
+            // An agent error is often the first sign of a provider-side incident (an api_retry/overload
+            // storm during an Anthropic outage, a failed run) and can beat the 30s status poll. Pull
+            // that provider's status feed now so the incident indicator lights up promptly; the call
+            // coalesces storms and no-ops when polling is off or the provider is disabled.
+            if case .error = event.kind, let provider = StatusProvider.forBackend(snapshot.session.backend) {
+                Task { [weak self] in await self?.refreshStatusFeedOnError(for: provider) }
+            }
+            // Fleet activity feed (mesh casting): the broadcast-wide "what happened" items.
+            // Approvals record once per ApprovalID (the event fires once); errors record at turn
+            // level only — per-event `.error`s can be transient api_retry noise. The finished/
+            // needs-input pair records from `classifyDisposition` (it knows which one this was).
+            if case .approvalRequested(let req) = event.kind {
+                recordFeedEvent(
+                    .needsApproval, session: snapshot.session, detail: req.title, approvalID: req.id)
+                // Remember what was asked so the matching `approvalResolved` can name it.
+                approvalMetaByID[req.id] = (
+                    title: req.title, isQuestion: req.toolName == AskUserQuestion.toolName)
+            }
+            // The closing bookend to `needsApproval`: a user answered an approval — approved/denied it
+            // or answered its question. Cast it onto the mesh (fleet feed, mesh-wide) and log a
+            // structural diagnostics row so both halves of the exchange show in the Covalence Mesh
+            // Viewer. Sentinel resolvers (session teardown's "system" deny, an always-rule) aren't user
+            // responses — skip them so the feed only reflects deliberate human answers.
+            if case .approvalResolved(let res) = event.kind {
+                recordApprovalResponse(res, session: snapshot.session)
+            }
+            if case .runFinished(let finished) = event.kind, finished.outcome == .errored {
+                recordFeedEvent(
+                    .error, session: snapshot.session,
+                    detail: finished.finalText.map { String($0.prefix(200)) })
+            }
         }
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
-        // Fleet activity feed (mesh casting): the broadcast-wide "what happened" items.
-        // Approvals record once per ApprovalID (the event fires once); errors record at turn
-        // level only — per-event `.error`s can be transient api_retry noise. The finished/
-        // needs-input pair records from `classifyDisposition` (it knows which one this was).
-        if case .approvalRequested(let req) = event.kind {
-            recordFeedEvent(
-                .needsApproval, session: snapshot.session, detail: req.title, approvalID: req.id)
-            // Remember what was asked so the matching `approvalResolved` can name it.
-            approvalMetaByID[req.id] = (
-                title: req.title, isQuestion: req.toolName == AskUserQuestion.toolName)
-        }
-        // The closing bookend to `needsApproval`: a user answered an approval — approved/denied it
-        // or answered its question. Cast it onto the mesh (fleet feed, mesh-wide) and log a
-        // structural diagnostics row so both halves of the exchange show in the Covalence Mesh
-        // Viewer. Sentinel resolvers (session teardown's "system" deny, an always-rule) aren't user
-        // responses — skip them so the feed only reflects deliberate human answers.
-        if case .approvalResolved(let res) = event.kind {
-            recordApprovalResponse(res, session: snapshot.session)
-        }
-        if case .runFinished(let finished) = event.kind, finished.outcome == .errored {
-            recordFeedEvent(
-                .error, session: snapshot.session,
-                detail: finished.finalText.map { String($0.prefix(200)) })
-        }
-        // This event may have flipped whether any chat in the project is mid-turn — the gate the
+        // This batch may have flipped whether any chat in the project is mid-turn — the gate the
         // auto-integrate countdown waits on. Re-evaluate it: a turn ending in the last working chat
         // arms the countdown; a turn starting cancels it.
         reconsiderNvrsionAutoIntegration(snapshot.session.projectID)
@@ -7067,23 +7109,25 @@ public final class AppStore: ConflictArbiter {
         // unread dot now. Disposition-classified completion is handled in classifyDisposition.
         await reconcileUnseenCompletion(sessionID, snapshot)
 
-        // Project to any connected iPhone (SYNC §5): the event itself, the dedicated
-        // approval push for approval kinds, and the updated session summary. Skipped
-        // entirely (including the wire-summary construction) when no sync server is up —
-        // the common case — so a streaming burst doesn't build wire records nobody reads.
+        // Project to any connected iPhone (SYNC §5): the whole batch in one events frame,
+        // the dedicated approval push for approval kinds, and the updated session summary.
+        // Skipped entirely (including the wire-summary construction) when no sync server is
+        // up — the common case — so a streaming burst doesn't build wire records nobody reads.
         if syncBroadcastContinuation != nil {
-            broadcast(.events(sessionID, [event]))
-            switch event.kind {
-            case .approvalRequested(let req):
-                broadcast(.approvalRequested(req))
-            case .approvalResolved(let res): broadcast(.approvalResolved(res))
-            default: break
+            broadcast(.events(sessionID, batch))
+            for event in batch {
+                switch event.kind {
+                case .approvalRequested(let req):
+                    broadcast(.approvalRequested(req))
+                case .approvalResolved(let res): broadcast(.approvalResolved(res))
+                default: break
+                }
             }
             broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         }
         // A finished turn shifts the aggregate counts (active chats, messages); refresh the
         // dashboard caches and push so the phone's Home/Projects stay live without polling.
-        if case .runFinished = event.kind, syncBroadcastContinuation != nil {
+        if sawRunFinished, syncBroadcastContinuation != nil {
             await loadDashboard()
             broadcast(.dashboard(await dashboardSnapshot()))
         }
@@ -7092,29 +7136,29 @@ public final class AppStore: ConflictArbiter {
         // The transcript projection deliberately ignores these (the tool name shows on start,
         // the authoritative full input lands on completion — see TranscriptProjection.flatItems),
         // so a delta changes nothing on screen. But each one still grows `history`, and the open
-        // session block below would, per fragment, re-pull the whole history, re-run the
+        // session block below would, per batch, re-pull the whole history, re-run the
         // O(transcript) tool-group summary pass, and bump `openTranscriptVersion` — which forces
         // the (deliberately eager, non-lazy) transcript VStack to re-lay-out *every* row. A large
         // or streaming tool input (a big Write/MultiEdit, a long heredoc, a fat Task prompt) emits
-        // hundreds of these fragments in a tight burst on the main actor, so on a long chat that
-        // burst wedges the main thread for seconds — the beach ball, while Core Animation keeps the
-        // status spinner turning. Skip the display work for input deltas; the next event that can
-        // actually change the view pulls the full history (these fragments included) in one pass.
-        let eventChangesDisplay: Bool = {
+        // hundreds of these fragments in a tight burst, so skip the display work for a batch of
+        // nothing but input deltas; the next batch that can actually change the view pulls the
+        // full history (these fragments included) in one pass.
+        let batchChangesDisplay = batch.contains { event in
             if case .toolCallInputDelta = event.kind { return false }
             return true
-        }()
-        if sessionID == openSessionID, eventChangesDisplay {
+        }
+        if sessionID == openSessionID, batchChangesDisplay {
             // A turn end must regenerate the summary card even if its refresh is folded
             // into a coalesced window — record it, keyed to the session so a chat switch
             // mid-window can't leak the regen into the newly opened chat.
-            if case .runFinished = event.kind { openDisplayPendingTurnEnd = sessionID }
+            if sawRunFinished { openDisplayPendingTurnEnd = sessionID }
             await refreshOpenDisplayThrottled(sessionID, controller)
         }
         // Record how far the observer has drained this session's event stream — any
-        // work this event spawned (e.g. classification on runFinished) has been issued
+        // work these events spawned (e.g. classification on runFinished) has been issued
         // by now, so awaitOpenSessionSettled can tell when it's safe to drain tasks.
-        lastIngestedSeq[sessionID] = max(lastIngestedSeq[sessionID] ?? 0, event.seq)
+        // Events are delivered in canonical order, so the batch's last seq is its max.
+        lastIngestedSeq[sessionID] = max(lastIngestedSeq[sessionID] ?? 0, batch.last?.seq ?? 0)
     }
 
     /// Refresh the open session's display state at most once per
@@ -10140,6 +10184,7 @@ extension AppStore: SyncHostBridge {
         let removedSummary = summaries.first { $0.id == id }
         let wasOpen = openSessionID == id
         observers[id]?.cancel(); observers[id] = nil
+        projectors[id] = nil
         controllers[id] = nil
         summaries.removeAll { $0.id == id }
         if wasOpen { openSessionID = nil }
