@@ -258,4 +258,55 @@ private func tempRoot() -> URL {
 
         #expect(await store.has(sid) == false)  // archived ⇒ mirror dropped
     }
+
+    /// A device offline during an undo never sees the `.transcriptReverted` push, so its mirror
+    /// keeps the reverted tail. On reconnect the owner's summary reports a *lower* tip than we hold;
+    /// the coordinator must heal by refetching the owner's authoritative history from scratch (a
+    /// blind truncate would keep stale content at seqs the post-revert turns reuse).
+    @Test func healsMirrorThatOutranOwnerAfterMissedRevert() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TranscriptMirrorStore(root: root)
+        let sid = SessionID(rawValue: "s1")
+        // We mirrored up to seq 5, then went offline; the owner reverted to a tip of 3 meanwhile.
+        _ = try await store.writeFull(
+            sid, sourceDeviceID: "owner", header: mirrorHeader(),
+            events: (1...5).map { mirrorEvent(UInt64($0)) })
+        let log = CallLog()
+        let coordinator = TranscriptSyncCoordinator(
+            mirrorStore: store, fetch: makeFetch(log: log, goodHolders: ["owner"], tip: 3))
+
+        await coordinator.sync(
+            sessions: [.init(sessionID: sid, lastSeq: 3, archived: false, ownerDeviceID: "owner")],
+            candidates: ["owner"])
+        await settle(coordinator, sid)
+
+        #expect(await store.heldSeq(sid) == 3)  // healed down to the owner's post-revert tip
+        let url = try #require(await store.url(sid))
+        #expect(try TranscriptReader(url: url).read().events.map(\.seq) == [1, 2, 3])  // 4,5 gone
+        #expect(await log.calls.first?.afterSeq == 0)  // a full refetch, not a gap-fill
+    }
+
+    /// If no holder is reachable to heal from, the stale mirror is still dropped — better to hold
+    /// nothing (a later on-demand open refetches fresh) than to keep serving the reverted tail.
+    @Test func dropsStaleMirrorWhenNoHolderCanHeal() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TranscriptMirrorStore(root: root)
+        let sid = SessionID(rawValue: "s1")
+        _ = try await store.writeFull(
+            sid, sourceDeviceID: "owner", header: mirrorHeader(),
+            events: (1...5).map { mirrorEvent(UInt64($0)) })
+        let log = CallLog()
+        // Owner offline; the only reachable candidate doesn't hold it.
+        let coordinator = TranscriptSyncCoordinator(
+            mirrorStore: store, fetch: makeFetch(log: log, goodHolders: [], tip: 3))
+
+        await coordinator.sync(
+            sessions: [.init(sessionID: sid, lastSeq: 3, archived: false, ownerDeviceID: "owner")],
+            candidates: ["peerB"])
+        await settle(coordinator, sid)
+
+        #expect(await store.has(sid) == false)
+    }
 }

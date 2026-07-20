@@ -56,9 +56,10 @@ public actor TranscriptSyncCoordinator {
     }
 
     /// Reconcile the mesh's active sessions against local mirrors: drop mirrors for archived
-    /// sessions, and start backfills (up to `maxConcurrent`) for active ones that are behind.
-    /// `candidates` are the reachable holder deviceIDs to probe — the caller restricts these to
-    /// LAN/Tailnet peers so proactive bulk sync never rides the metered relay.
+    /// sessions, self-heal mirrors that outran the owner's tip (a revert we missed), and start
+    /// backfills (up to `maxConcurrent`) for active ones that are behind. `candidates` are the
+    /// reachable holder deviceIDs to probe — the caller restricts these to LAN/Tailnet peers so
+    /// proactive bulk sync never rides the metered relay.
     public func sync(sessions: [SessionRef], candidates: [String]) async {
         for ref in sessions {
             if ref.archived {
@@ -67,6 +68,21 @@ public actor TranscriptSyncCoordinator {
             }
             guard activeCount < maxConcurrent, !inFlight.contains(ref.sessionID) else { continue }
             let held = await mirrorStore.heldSeq(ref.sessionID)
+            if held > ref.lastSeq {
+                // The owner's tip regressed *below* what we already hold — it reverted/undid the
+                // chat while we weren't receiving the live `.transcriptReverted` fan-out (offline,
+                // or on a transport that dropped it). We can't just truncate our tail to the new
+                // tip: a revert resets the canonical seq counter, so any turns the owner took after
+                // the revert reuse the dropped seqs with *different* content — our overlapping seqs
+                // may be stale. So drop the mirror and refetch the owner's authoritative history
+                // from scratch. This is what makes undo converge on a device that was offline when
+                // it happened; the live path (`AppStore.applyPeerRevert`) handles connected devices.
+                let holders = orderedCandidates(ref: ref, candidates: candidates)
+                inFlight.insert(ref.sessionID)
+                activeCount += 1
+                Task { await self.runHeal(ref, holders: holders) }
+                continue
+            }
             guard ref.lastSeq > held else { continue }
             let holders = orderedCandidates(ref: ref, candidates: candidates)
             guard !holders.isEmpty else { continue }
@@ -86,6 +102,20 @@ public actor TranscriptSyncCoordinator {
     private func runFetch(_ ref: SessionRef, held: UInt64, holders: [String]) async {
         for holder in holders {
             if await attempt(ref, held: held, holder: holder) { break }  // stop at the first that serves it
+        }
+        inFlight.remove(ref.sessionID)
+        activeCount -= 1
+    }
+
+    /// Heal a mirror that outran the owner's tip (a missed revert): drop the stale copy, then
+    /// refetch the owner's full history from scratch (`held: 0`). The drop comes *first* so that if
+    /// every holder is unreachable we're left holding nothing — a later on-demand open refetches
+    /// fresh — rather than continuing to serve the reverted tail. A successful full fetch rewrites
+    /// the mirror via `writeFull`; a failing one leaves it dropped.
+    private func runHeal(_ ref: SessionRef, holders: [String]) async {
+        await mirrorStore.remove(ref.sessionID)
+        for holder in holders {
+            if await attempt(ref, held: 0, holder: holder) { break }  // stop at the first that serves it
         }
         inFlight.remove(ref.sessionID)
         activeCount -= 1
