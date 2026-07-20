@@ -30,7 +30,7 @@ final class RemoteStore: ObservableObject {
             case .connecting: "Connecting…"
             case .reconnecting: "Reconnecting…"
             case .connected(let transport): "Connected · \(transport.label)"
-            case .hostOffline: "Mac offline"
+            case .hostOffline: "No devices reachable"
             case .failed(let m): m
             }
         }
@@ -109,6 +109,202 @@ final class RemoteStore: ObservableObject {
                 $0.presence.hostName.localizedCaseInsensitiveCompare($1.presence.hostName)
                     == .orderedAscending
             }
+    }
+
+    // MARK: Mesh device roster (per-device connection indicators)
+
+    /// How this phone reaches one device on the mesh — the per-device indicator's trailing state.
+    enum MeshReachability: Equatable {
+        /// A live direct link *from this phone*; the transport is the connection method.
+        case connected(SyncTransportHint)
+        /// Not reached directly, but a device we ARE connected to reports it online — so we reach it
+        /// by way of that device (its name).
+        case viaPeer(String)
+        /// A direct link is being (re)established right now.
+        case connecting
+        /// Known to the mesh but not reachable from here right now.
+        case offline
+
+        /// Counts as "on the mesh right now" — drives the green dot and the online tally.
+        var isOnline: Bool {
+            switch self {
+            case .connected, .viaPeer: true
+            case .connecting, .offline: false
+            }
+        }
+        /// The trailing label: the method for a direct link ("LAN" / "Relay" / "Direct (STUN)"), the
+        /// bridging device for an indirect one ("via MacBook Pro"), or the pending / offline state.
+        var detail: String {
+            switch self {
+            case .connected(.direct): "Direct (STUN)"
+            case .connected(let t): t.label
+            case .viaPeer(let name): "via \(name)"
+            case .connecting: "Connecting…"
+            case .offline: "Offline"
+            }
+        }
+    }
+
+    /// One device on the mesh as this phone sees it — a Mac or cloud runner it dials directly, a
+    /// device it only learns of through another connected host, or this device itself. Powers the
+    /// per-device connection indicators in Settings ▸ Connection and Mesh Info.
+    struct MeshDevice: Identifiable, Equatable {
+        let id: String            // paired host: fingerprint; peer-only: full deviceID; self: "self"
+        let name: String
+        let kind: PeerKind
+        let reachability: MeshReachability
+        /// This iPhone/iPad itself — rendered as "This device", never removable.
+        var isSelf = false
+        /// A directly-paired host this phone dials — offers per-row unpair.
+        var isPairedHost = false
+    }
+
+    /// Whether two device identifiers name the same device. `PairedHost.fingerprint` is the first
+    /// 16 hex of a host's full `deviceID` (sha-256), while peer / runner-card records carry the full
+    /// id — so a match is "one is a prefix of the other" (≥16 chars, the fingerprint length).
+    private static func sameDevice(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        guard min(a.count, b.count) >= 16 else { return false }
+        return a.hasPrefix(b) || b.hasPrefix(a)
+    }
+
+    /// The transports this phone currently holds a live link over (deduped, across all hosts) — for
+    /// the mesh status detail line.
+    private var liveTransports: [SyncTransportHint] {
+        var seen = Set<SyncTransportHint>()
+        var result: [SyncTransportHint] = []
+        for conn in connections.values {
+            if let t = conn.connectivity.transport, seen.insert(t).inserted { result.append(t) }
+        }
+        return result
+    }
+
+    /// Whether this phone can reach the mesh at all — live if ANY host (a Mac OR a cloud runner) is
+    /// connected, so a phone that only talks to cloud runners over the relay still counts. Demo is
+    /// always "connected". This is the mesh-wide truth behind the redesigned Connection headline.
+    var isMeshConnected: Bool { demoMode || hasLiveConnection }
+
+    /// Every device on the mesh with this phone's reachability to it — self first, then online
+    /// devices (directly connected before reached-via-another), then connecting, then offline;
+    /// alphabetical within each group. Built entirely from state the phone already holds (the paired
+    /// registry + each live host's peer list), so it needs no wire change.
+    var meshDevices: [MeshDevice] {
+        let selfDevice = MeshDevice(
+            id: "self", name: deviceName, kind: .iphone,
+            reachability: isMeshConnected ? .connected(connectivity.transport ?? .lan) : .offline,
+            isSelf: true)
+
+        if demoMode {
+            let mac = MeshDevice(
+                id: "demo-mac", name: hostName.isEmpty ? "Demo Mac" : hostName, kind: .mac,
+                reachability: .connected(.lan), isPairedHost: true)
+            return [selfDevice, mac]
+        }
+
+        // Kind lookup by full deviceID, gathered from runner-presence cards + every host's roster.
+        var kindByID: [String: PeerKind] = [:]
+        for (hostID, presence) in runnerPresenceByHost { kindByID[hostID] = presence.kind }
+        for conn in connections.values {
+            for p in conn.meshPeers { kindByID[p.deviceID] = p.kind }
+        }
+        func kind(forFingerprint fp: String) -> PeerKind {
+            kindByID.first { Self.sameDevice($0.key, fp) }?.value ?? .mac
+        }
+
+        // 1. Every host this phone dials directly (Macs + cloud runners), from the paired registry.
+        var devices: [MeshDevice] = []
+        var pairedFingerprints: [String] = []
+        for host in IdentityStore.pairedHosts() {
+            let fp = host.fingerprint
+            pairedFingerprints.append(fp)
+            let reach: MeshReachability
+            switch connections[fp]?.connectivity {
+            case .connected(let t)?: reach = .connected(t)
+            case .connecting?, .reconnecting?: reach = .connecting
+            default:
+                // Not reachable directly — but maybe a host we ARE connected to sees it (a Mac behind
+                // a NAT the phone can't punch, reachable through another Mac): show that route.
+                reach = viaHostName(forFingerprint: fp).map(MeshReachability.viaPeer) ?? .offline
+            }
+            devices.append(MeshDevice(
+                id: fp, name: host.hostName.isEmpty ? "Mac" : host.hostName,
+                kind: kind(forFingerprint: fp), reachability: reach, isPairedHost: true))
+        }
+
+        // 2. Devices we only learn of through a connected host (the "via" rows): online peers in some
+        //    live host's roster that we don't dial ourselves, and that aren't this phone.
+        let myDeviceID = IdentityStore.deviceID()
+        var addedPeerIDs = Set<String>()
+        for conn in connections.values where conn.connectivity.isLive {
+            for p in conn.meshPeers where p.online {
+                guard p.deviceID != myDeviceID,
+                      !pairedFingerprints.contains(where: { Self.sameDevice($0, p.deviceID) }),
+                      addedPeerIDs.insert(p.deviceID).inserted
+                else { continue }
+                devices.append(MeshDevice(
+                    id: p.deviceID, name: p.label.isEmpty ? p.kind.displayName : p.label,
+                    kind: p.kind, reachability: .viaPeer(conn.hostName)))
+            }
+        }
+
+        func rank(_ r: MeshReachability) -> Int {
+            switch r {
+            case .connected: 0
+            case .viaPeer: 1
+            case .connecting: 2
+            case .offline: 3
+            }
+        }
+        let others = devices.sorted {
+            let (ra, rb) = (rank($0.reachability), rank($1.reachability))
+            if ra != rb { return ra < rb }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        return [selfDevice] + others
+    }
+
+    /// The name of a connected host whose roster reports the given (currently-undialed) host online —
+    /// i.e. we reach that host "by way of" this one. Nil when no connected host sees it.
+    private func viaHostName(forFingerprint fp: String) -> String? {
+        for conn in connections.values where conn.connectivity.isLive {
+            if conn.meshPeers.contains(where: { $0.online && Self.sameDevice($0.deviceID, fp) }) {
+                return conn.hostName
+            }
+        }
+        return nil
+    }
+
+    // MARK: Mesh status headline (mesh-wide "Connected")
+
+    /// The one-line mesh connection state for the Settings headline — "connected to the mesh in
+    /// general", not to any one Mac. Live if this phone reaches ANY mesh host (a Mac or a cloud
+    /// runner), so a phone that only talks to cloud runners over the relay still reads "Connected".
+    var meshStatusHeadline: String {
+        if isMeshConnected { return "Connected" }
+        if !isPaired { return "Not paired" }
+        switch connectivity {
+        case .connecting: return "Connecting…"
+        case .reconnecting: return "Reconnecting…"
+        default: return "Not connected"
+        }
+    }
+
+    /// The mesh headline's supporting detail: how many devices are reachable and over what transport,
+    /// or why nothing is.
+    var meshStatusDetail: String {
+        if demoMode { return "Demo mesh" }
+        if !isPaired { return "Scan a Mac's QR code to join a mesh" }
+        if isMeshConnected {
+            let others = meshDevices.filter { !$0.isSelf }
+            let online = others.filter { $0.reachability.isOnline }.count
+            let count = "\(online) of \(others.count) device\(others.count == 1 ? "" : "s") online"
+            let transports = liveTransports.map(\.label).sorted().joined(separator: ", ")
+            return transports.isEmpty ? count : "\(count) · \(transports)"
+        }
+        switch connectivity {
+        case .connecting, .reconnecting: return "Reaching your mesh…"
+        default: return "No mesh devices reachable"
+        }
     }
 
     /// Whether the composer should offer "Auto (Mesh)" for the project the phone has selected:
@@ -1733,13 +1929,13 @@ final class RemoteStore: ObservableObject {
         connections.removeAll()
     }
 
-    /// Connect to every paired Mac at once (mesh P3 multiplexer): each `HostConnection` runs its own
-    /// IK reconnect (Relay-first when configured, with backoff), so all your Macs are live simultaneously and the
-    /// switcher flips between them instantly. Idempotent — an already-live connection is left alone;
-    /// an offline one (re)dials. Connections for since-unpaired Macs are dropped. The launch +
-    /// "Reconnect" path.
-    /// `preferRelay` remains as a source-compatible hint for App Intent callers; Relay-enabled
-    /// hosts now use that fast baseline for foreground and background reconnects alike.
+    /// Connect to every mesh host at once (mesh P3 multiplexer): each `HostConnection` runs its own
+    /// IK reconnect (direct-first — LAN/tailnet — with Relay as the immediate fallback, backoff on
+    /// failure), so all your Macs and cloud runners are live simultaneously and the switcher flips
+    /// between them instantly. Idempotent — an already-live connection is left alone; an offline one
+    /// (re)dials. Connections for since-unpaired hosts are dropped. The launch + "Reconnect" path.
+    /// `preferRelay` is a source-compatible hint for App-Intent / quick-approve callers that forces
+    /// the Relay baseline first (see `HostConnection.buildCandidates`).
     func reconnect(preferRelay: Bool = false) {
         let hosts = IdentityStore.pairedHosts()
         guard !hosts.isEmpty else { connectivity = .unpaired; return }
