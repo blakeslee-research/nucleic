@@ -42,6 +42,11 @@ fn main() {
 
 /// Extracts the command string from a bash-style `-c` invocation, handling
 /// combined short options (`-lc <cmd>`, `-elc <cmd>`, …).
+///
+/// bash keeps parsing short options after `-c` and takes the command from the
+/// first operand, so `-c -l <cmd>` and `-c -- <cmd>` both name `<cmd>`. Skip
+/// those intervening option tokens rather than mistaking one for the command
+/// (which would send the compat fallback the wrong input to check).
 fn dash_c_command() -> Option<String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut iter = args.iter();
@@ -54,7 +59,18 @@ fn dash_c_command() -> Option<String> {
                 && flags.chars().all(|c| c.is_ascii_alphanumeric())
                 && flags.ends_with('c')
             {
-                return iter.next().cloned();
+                for candidate in iter.by_ref() {
+                    // `--` terminates options: the very next token is the command.
+                    if candidate == "--" {
+                        return iter.next().cloned();
+                    }
+                    // Any other `-x`-shaped token is a further option, not the command.
+                    if candidate.len() > 1 && candidate.starts_with('-') {
+                        continue;
+                    }
+                    return Some(candidate.clone());
+                }
+                return None;
             }
         }
     }
