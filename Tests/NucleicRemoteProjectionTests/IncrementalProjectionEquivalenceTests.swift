@@ -275,7 +275,7 @@ import NucleicProtocol
 
     /// Note texts directly in `items` (not descending into subagent children).
     private static func noteTexts(_ items: [TranscriptItem]) -> [String] {
-        items.compactMap { if case .note(let text, _, _, _) = $0.kind { return text } else { return nil } }
+        items.compactMap { if case .note(let text, _, _, _, _) = $0.kind { return text } else { return nil } }
     }
 
     /// The `children` of the subagent spawn whose tool-call id is `cardID`, wherever it renders

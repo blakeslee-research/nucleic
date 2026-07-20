@@ -162,6 +162,22 @@ struct AppStoreTests {
         }
     }
 
+    /// Await `operation`, returning `nil` if it doesn't finish within `timeoutMs`. Used to await a
+    /// lock waiter (`arbitrate`) whose grant depends on the release-reconcile poll: the waiter has no
+    /// timeout of its own, so if a regression stops the poll from releasing, awaiting it directly
+    /// would hang the whole `swift test` run forever. This bounds the wait so it fails fast instead.
+    private func withTimeout<T: Sendable>(
+        _ timeoutMs: Int = 5000, _ operation: @escaping @Sendable () async -> T
+    ) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { await operation() }
+            group.addTask { try? await Task.sleep(for: .milliseconds(timeoutMs)); return nil }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
     /// Autoship transcript notes (e.g. "merging into main…", "merged into main · abc1234")
     /// in event order — the `Autoship:`-prefixed notes `handleShipUpdate` logs.
     private func autoshipNotes(_ events: [AgentEvent]) -> [String] {
@@ -1870,7 +1886,10 @@ struct AppStoreTests {
         try FileManager.default.removeItem(atPath: (worktree as NSString).appendingPathComponent("made.txt"))
 
         // The reconcile poll detects the file landed and grants the waiter — no mediated merge ran.
-        #expect(await arbitration.value.resolution == .proceed)
+        // Bounded so a regression that stops the poll from releasing fails the test rather than
+        // hanging the whole suite (the waiter itself has no timeout).
+        let outcome = await withTimeout { await arbitration.value }
+        #expect(outcome?.resolution == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }

@@ -185,16 +185,17 @@ let package = Package(
     // NucleicRemote iPhone client links. The host-only targets (NucleicCore/App/spike) use
     // macOS-only APIs and are simply never built for iOS.
     //
-    // macOS floor is 26 (Tahoe): the container sandbox is built directly on Apple's
-    // `containerization` framework, whose in-process vmnet networking requires macOS 26 + Apple
-    // silicon. `containerization` is a dependency of NucleicCore ONLY (never of the iOS-linked
-    // NucleicProtocol), so the iOS build resolves the package graph but never compiles it.
+    // macOS floor is 27: the app depends on macOS 27-only features. (The container sandbox is also
+    // built directly on Apple's `containerization` framework, whose in-process vmnet networking
+    // requires macOS 26 + Apple silicon — comfortably below our 27 floor.) `containerization` is a
+    // dependency of NucleicCore ONLY (never of the iOS-linked NucleicProtocol), so the iOS build
+    // resolves the package graph but never compiles it.
     //
     // iOS floor is 18.1: TailscaleKit ships with an 18.1 minimum (its `state()` methods use
     // the Failure-typed `any AsyncSequence` existential, an iOS 18 Swift-runtime feature), and
     // SwiftPM has no per-target floors, so the iOS-linked targets rise with it. Every device
     // that runs iOS 17 also runs 18.1, so this drops no hardware — only stale installs.
-    platforms: [.macOS(.v26), .iOS("18.1")],
+    platforms: [.macOS("27.0"), .iOS("18.1")],
     products: [
         .library(name: "NucleicProtocol", targets: ["NucleicProtocol"]),
         // The Tailnet transport (embedded tsnet node + fd-backed FrameChannel). A separate

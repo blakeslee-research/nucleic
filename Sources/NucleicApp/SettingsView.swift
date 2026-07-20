@@ -1300,7 +1300,8 @@ private struct MacVMSettingsTab: View {
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.message = "Choose “.app” bundles to include in the macOS VM base image"
         panel.prompt = "Add"
-        if panel.runModal() == .OK { addApps(panel.urls) }
+        // `begin()`, not `runModal()`: no nested modal run loop on the main thread.
+        Task { if await panel.begin() == .OK { addApps(panel.urls) } }
     }
 
     // MARK: - Guest-image (.ipsw) catalog
@@ -1710,7 +1711,8 @@ private struct GitHubAccessSection: View {
         panel.allowsMultipleSelection = false
         panel.showsHiddenFiles = true
         panel.message = "Choose an OpenSSH private key"
-        if panel.runModal() == .OK, let url = panel.url { loadKey(from: url.path) }
+        // `begin()`, not `runModal()`: no nested modal run loop on the main thread.
+        Task { if await panel.begin() == .OK, let url = panel.url { loadKey(from: url.path) } }
     }
 
     /// Read a private key from `path` (tilde-expanded) into the editor, where the usual Save flow
@@ -1797,8 +1799,11 @@ private struct GitHubAccessSection: View {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "nucleic-managed.pub"
         panel.canCreateDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            try? (pub + "\n").write(to: url, atomically: true, encoding: .utf8)
+        // `begin()`, not `runModal()`: no nested modal run loop on the main thread.
+        Task {
+            if await panel.begin() == .OK, let url = panel.url {
+                try? (pub + "\n").write(to: url, atomically: true, encoding: .utf8)
+            }
         }
     }
 
@@ -2749,7 +2754,10 @@ private struct RemoteSettingsTab: View {
             let stamp = Date().formatted(.iso8601.year().month().day().timeSeparator(.omitted))
             panel.nameFieldStringValue = "nucleic-mesh-logs-\(stamp).txt"
             panel.canCreateDirectories = true
-            if panel.runModal() == .OK, let url = panel.url {
+            // `begin()`, not `runModal()`: runModal parks the main thread in a nested modal
+            // run loop until the user answers — the Jul 18 hang report caught exactly this
+            // panel wedging the app (docs/MAIN_THREAD_PERFORMANCE_PLAN.md guardrails).
+            if await panel.begin() == .OK, let url = panel.url {
                 try? report.write(to: url, atomically: true, encoding: .utf8)
             }
         }

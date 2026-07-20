@@ -115,11 +115,22 @@ clean_icloud_dupes
 # scripts/lib/build-scratch.sh and BUILD.md "Cross-environment builds".
 SCRATCH_ARGS="$(bash "$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
 
+# Debug info: SwiftBuild's release build generates a .dSYM via dsymutil, whose DWARF verifier
+# floods the build log with benign "input verification failed / while processing …o" warnings on
+# the current Xcode toolchain. Nothing here archives or ships that dSYM — only the executable is
+# copied into the bundle below — so generating it is pure cost (slower build, log noise, no
+# symbolication payoff). Default to `none`, which drops the dsymutil step entirely (no dSYM, no
+# verifier, no warnings). Set NUCLEIC_DEBUG_INFO=dwarf for a one-off build you actually need to
+# symbolicate; if crash symbolication ever becomes a real need, archive the dSYM at release time
+# rather than regenerating-and-discarding it on every package. Must be passed to the --show-bin-path
+# query too so its build plan matches and it doesn't trigger a re-plan.
+DEBUG_INFO_ARGS="-debug-info-format ${NUCLEIC_DEBUG_INFO:-none}"
+
 echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
-NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS -c "$CONFIG" --product "$PRODUCT"
-NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS -c "$CONFIG" \
+NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS $DEBUG_INFO_ARGS -c "$CONFIG" --product "$PRODUCT"
+NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS $DEBUG_INFO_ARGS -c "$CONFIG" \
   --product nucleic-power-helper
-BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS -c "$CONFIG" --product "$PRODUCT" --show-bin-path)"
+BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS $DEBUG_INFO_ARGS -c "$CONFIG" --product "$PRODUCT" --show-bin-path)"
 
 # Build number: ./VERSION (release-maintained, monotonic) → env override → git commit count.
 BUILD_NUMBER="${NUCLEIC_BUILD:-${NUCLEIC_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}}"
@@ -349,7 +360,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<key>CFBundleVersion</key>
 	<string>$BUILD_NUMBER</string>$ICON_PLIST$SPARKLE_PLIST
 	<key>LSMinimumSystemVersion</key>
-	<string>26.0</string>
+	<string>27.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>

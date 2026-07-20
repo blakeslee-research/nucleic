@@ -182,9 +182,9 @@ test("heartbeat re-mints the instance token and fences a stale epoch with 409", 
   assert.equal(stale.status, 409);
 });
 
-// --- wake (relay presence → reboot a specific slept runner) -------------------------------------
+// --- wake (relay presence → a live slot is a no-op; anything else is declined) ------------------
 
-test("wake reboots a specific stale runner slot; a live one is alreadyRunning", async () => {
+test("a targeted wake never reboots — live is alreadyRunning, dead/stale is declined", async () => {
   let now = NOW;
   const { core, started } = makeCore({ now: () => now });
   await core.fetch(req("POST", "/provision", "pool")); // runner-1
@@ -195,17 +195,22 @@ test("wake reboots a specific stale runner slot; a live one is alreadyRunning", 
   assert.equal(live.alreadyRunning, true);
   assert.equal(started.length, 1);
 
-  // Gone stale → reboot that exact slot with a bumped epoch.
+  // Gone stale → DECLINED, not rebooted: a reboot mints a fresh in-container identity that can
+  // never serve the room the device is dialing — it would only boot a mesh-orphan.
   now += HEARTBEAT_STALE_MS + 1;
-  const revived = await bodyOf(await core.fetch(req("POST", "/wake", "pool", { instanceId: "runner-1" })));
-  assert.equal(revived.decision, "boot");
-  assert.equal(revived.instanceId, "runner-1");
-  assert.equal(started.length, 2);
-  assert.equal(started[1].env.NUCLEIC_RUNNER_EPOCH, "2");
+  const declined = await bodyOf(await core.fetch(req("POST", "/wake", "pool", { instanceId: "runner-1" })));
+  assert.equal(declined.decision, "identityRotated");
+  assert.equal(started.length, 1); // nothing booted
 
-  // The old boot's zombie heartbeat is fenced.
-  const zombie = await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0 }));
-  assert.equal(zombie.status, 409);
+  // No epoch bump happened, so a wedged-but-alive container that resumes heartbeating recovers.
+  const recovered = await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0 }));
+  assert.equal(recovered.status, 200);
+
+  // A reaped (stopped) slot is likewise declined rather than rebooted into an orphan.
+  await core.fetch(req("POST", "/stop", "pool"));
+  const stopped = await bodyOf(await core.fetch(req("POST", "/wake", "pool", { instanceId: "runner-1" })));
+  assert.equal(stopped.decision, "identityRotated");
+  assert.equal(started.length, 1);
 });
 
 test("a bodyless wake behaves like provision (ensure one runner under the cap)", async () => {
@@ -336,11 +341,62 @@ test("stop stops every live runner and zeroes sessions", async () => {
   }
 });
 
+test("heartbeat records the runner's mesh roomId; a reboot clears it (fresh identity)", async () => {
+  let now = NOW;
+  const { core } = makeCore({ now: () => now });
+  const room = "ab".repeat(32);
+  await core.fetch(req("POST", "/provision", "pool"));
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0, roomId: room }));
+  let status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    instances: Array<{ roomId?: string }>;
+  };
+  assert.equal(status.instances[0].roomId, room);
+
+  // A malformed roomId is dropped; the recorded one survives a roomId-less heartbeat.
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0, roomId: "nope" }));
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 0 }));
+  status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    instances: Array<{ roomId?: string }>;
+  };
+  assert.equal(status.instances[0].roomId, room);
+
+  // A reboot of the slot mints a fresh in-container identity — the old roomId must not linger
+  // (a device would mistake the orphan for already-joined).
+  now += HEARTBEAT_STALE_MS + 1;
+  await core.fetch(req("POST", "/stop", "pool"));
+  await core.fetch(req("POST", "/provision", "pool")); // runner-1 reborn on the freed slot
+  status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    instances: Array<{ roomId?: string }>;
+  };
+  assert.equal(status.instances[0].roomId, undefined);
+});
+
+test("prune deletes stopped rows only, freeing the list without touching live runners", async () => {
+  const { core } = makeCore();
+  await core.fetch(req("POST", "/provision", "pool")); // runner-1
+  await core.fetch(req("POST", "/provision", "pool")); // runner-2
+  await core.fetch(req("POST", "/stop", "pool")); // both stopped
+  await core.fetch(req("POST", "/provision", "pool")); // runner-1 reborn (live)
+
+  const pruned = await bodyOf(await core.fetch(req("POST", "/prune", "pool")));
+  assert.equal(pruned.removed, 1); // only the stopped runner-2 row
+  const status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    instances: Array<{ instanceId: string; state: string }>;
+  };
+  assert.deepEqual(status.instances.map((i) => i.instanceId), ["runner-1"]);
+  assert.notEqual(status.instances[0].state, "stopped");
+
+  // Idempotent — nothing left to remove.
+  const again = await bodyOf(await core.fetch(req("POST", "/prune", "pool")));
+  assert.equal(again.removed, 0);
+});
+
 test("management verbs require pool auth; heartbeat requires instance auth", async () => {
   const { core } = makeCore();
   assert.equal((await core.fetch(req("GET", "/status", "instance:runner-1"))).status, 403);
   assert.equal((await core.fetch(req("PATCH", "/settings", "instance:runner-1", {}))).status, 403);
   assert.equal((await core.fetch(req("POST", "/provision", "instance:runner-1"))).status, 403);
+  assert.equal((await core.fetch(req("POST", "/prune", "instance:runner-1"))).status, 403);
   assert.equal((await core.fetch(req("POST", "/heartbeat", "pool", { epoch: 1 }))).status, 403);
   assert.equal((await core.fetch(req("POST", "/heartbeat", "", { epoch: 1 }))).status, 403);
 });

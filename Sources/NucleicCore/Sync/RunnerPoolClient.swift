@@ -92,8 +92,11 @@ public actor RunnerPoolClient {
         return json["instanceId"] as? String
     }
 
-    /// Wake a slept runner (provision-by-another-name; the relay presence hook calls the same
-    /// pool verb server-side, targeting the specific runner slot whose room saw a client).
+    /// Bare (untargeted) pool wake — provision-by-another-name: ensure one more runner under
+    /// the cap. Note the relay presence hook's *targeted* wake is different: the pool declines
+    /// to reboot a dead slot there (`identityRotated`), because a reboot mints a fresh identity
+    /// that can never serve the room the device was dialing — capacity returns through
+    /// `provision` + the device-side adopt/join choreography instead.
     public func wake() async throws {
         _ = try await authed("POST", "/v1/pool/wake")
     }
@@ -101,6 +104,13 @@ public actor RunnerPoolClient {
     /// Stop every runner in the pool.
     public func stopAll() async throws {
         _ = try await authed("POST", "/v1/pool/stop")
+    }
+
+    /// Delete every stopped runner row from the pool registry. A stopped row holds no
+    /// container — its slot is already reusable — but rows otherwise pile up in the Settings
+    /// list forever. Live runners are untouched.
+    public func pruneStopped() async throws {
+        _ = try await authed("POST", "/v1/pool/prune")
     }
 
     /// The pool's registry — settings, epoch, and the per-instance rows the Settings list
@@ -130,10 +140,11 @@ public actor RunnerPoolClient {
         _ = try await authed("PATCH", "/v1/pool/settings", body: patch)
     }
 
-    /// The one-shot pairing payload of a freshly provisioned runner container (the Worker proxies
-    /// to that runner's nucleicd loopback control endpoint, addressed by slot id). Returns the
-    /// `nucleic://pair?d=…` string; a second call for the same runner answers 410 — restart it to
-    /// re-provision.
+    /// A one-time pairing payload for a runner container (the Worker proxies to that runner's
+    /// nucleicd control endpoint, addressed by slot id). Returns the `nucleic://pair?d=…`
+    /// string. Current runners mint a fresh code per call, so a failed pull or join is
+    /// recovered by calling again; a runner on an older image burns its single code after one
+    /// serve and answers 410 thereafter (restart it to re-arm).
     public func pairingCode(instance: String) async throws -> String {
         let credential = try await ensureEnrolled()
         var components = URLComponents(
@@ -287,6 +298,11 @@ public struct RunnerPoolStatus: Decodable, Sendable, Equatable {
         public let lastSeenAt: Double
         /// Heartbeat older than the staleness window — running but wedged/gone.
         public let stale: Bool
+        /// The runner's relay roomId (= its mesh HostID), from its heartbeats — how a device
+        /// tells a mesh-joined runner from an orphan whose fresh identity nobody has paired
+        /// (e.g. a wake-hook reboot). Nil until the first heartbeat carries one, or from an
+        /// older Worker.
+        public let roomId: String?
 
         public var id: String { instanceId }
     }

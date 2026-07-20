@@ -1,5 +1,68 @@
 # Main-Thread Performance Plan
 
+## Status (2026-07-20)
+
+- **Item 2 — done.** `SessionUIProjector` (one actor per live session) reduces each
+  controller stream off-main and commits batched deltas (~11/s open, ~3/s background);
+  wired through `AppStore.observe`/`ingestUI`. Contract tests: `SessionUIProjectorTests`.
+- **Item 3 — done.** `SessionController.ingest` stamps `updatedAt` only for user-visible
+  activity or a status transition; `lastSeq` alone advances on streaming deltas, so
+  summaries are value-identical during a token burst and `upsertSummary`'s no-op guard
+  stops the sidebar/Recents/dashboard invalidation at the source. Regression test:
+  `streamingDeltasDoNotRestampUpdatedAt`. (The ID-keyed summary index was judged not
+  worth the churn once upserts dropped to one per coalesced batch.)
+- **Item 4 — incremental projection done; off-main move deferred.**
+  `IncrementalTranscriptProjection` (stable-prefix sealing, live-tail refold, full-fold
+  fallback on any doubt) is wired into `SessionDetailView.projectedTranscript()`.
+  Prefix-equivalence suite: `IncrementalTranscriptProjectionTests` (21 tests). Moving the
+  remaining O(tail) fold off the main actor is deferred until measurement shows it matters.
+- **Item 5 — done.** Literal `type` payloads over the host surface are bounded
+  (`MacVMEngine.typeLongSurfaceText`): text ≤ 64 chars keeps the direct low-latency path;
+  longer text routes through the in-guest agent's `type` op when available (typed in-guest,
+  no host main-actor cost), else is synthesized in 32-character chunks with a 10 ms
+  suspension between them. The chunk loop runs on the (cancellable) MCP handler task, so a
+  stopped action ends at the next chunk boundary; chunks split only between complete
+  strokes, so no modifier is left held. Tests: `typeChunksAreBoundedAndLossless`,
+  `directTypeThresholdKeepsShortTextOnTheDirectPath`.
+- **Item 6 — done.** The launch `.task` keeps project/session hydration strictly ordered
+  (`loadProjects` → `loadSessions(deferringStartupMaintenance: true)`), then runs
+  activity-feed seeding, todo loading, and provider probing concurrently (`async let`).
+  `loadSessions` Phase 2 now installs every reconstructed controller and publishes every
+  re-published summary in one synchronous main-actor commit (`upsertSummaries`; DB writes
+  follow after). Lock/nvrsion reconciliation runs on its own store-owned task; commands —
+  `createSession` and all three send seams — gate on `awaitStartupLockReconciliation()`
+  instead of the reconcile blocking hydration. Container and VM-disk GC reconcile
+  concurrently (`reconcileSessionEnvironments`), and the rest of the maintenance tail
+  (transfer recovery, Orchestra-orphan + scratch-dir cleanup, keyword backfill, stale-base
+  re-provision) runs exactly once after first paint via `runDeferredStartupMaintenanceOnce()`
+  — ordered after the lock gate so an orphan delete can never race `reconstructLocks`.
+  Non-launch callers (revert/undo reloads, nucleicd, tests) keep the original inline tail via
+  the default parameter. Startup signposts (`StartupSignposts`, subsystem `com.nucleic`,
+  category `startup`): `LaunchToFirstFrame`, `Hydration`, `LockReconcile`,
+  `DeferredMaintenance` — this is item 9's "startup hydration and maintenance"
+  instrumentation slice.
+- **Item 7 — done.** `MacVMEngine.changes()` publishes value-deduped, name-sorted
+  `[MacVMEntry]` snapshots (latest-wins buffering, MergeQueue's subscriber idiom) from every
+  registry mutation — boot, readiness/IP flip, stop, suspend (RAM/disk), resume, guest
+  power-off — re-exposed via `MacVMManager.vmChanges()` / `AppStore.macVMChanges()` and primed
+  on subscription. `RootView.watchAutoVMMonitor` now for-awaits that stream (chat switches,
+  settings flips, and PiP fan picks re-derive via their own triggers against the cached
+  snapshot) with a 30 s reconciliation backstop replacing the 2 s poll; every derived
+  assignment is compared first. The remaining 2 s loops were left deliberately: the
+  VM-monitor/PiP capture loops are frame-cadence work, and the Settings VM tab / Control panel
+  polls aggregate base-build/lock/autoship state beyond the registry (Control already
+  no-op-guards its snapshot). Contract test: `registryChangeStreamPrimesEachSubscriberWithCurrentSnapshot`.
+- **Item 8 — done.** `BuildRunRunner` drains/decodes via an off-main `ConsoleBuffer`
+  actor and applies bounded batches (~12/s) with a guaranteed final flush.
+- **Related (hang-report driven):** every `NSSavePanel`/`NSOpenPanel` `runModal` call is
+  now async (`begin()` / `beginSheetModal`) — the Jul 18 00:39 hang report caught
+  `exportMeshLogs` wedging the app in a nested modal run loop. The two
+  `DispatchSemaphore` waits (`LoginShellPATH`, `OAuthLoopback`) were audited: both are
+  reachable only from actor executors, never the main actor.
+- Items 1 and 9 remain (item 9's startup-instrumentation half is already covered by item 6's
+  `StartupSignposts`; the remaining signposts and the scenario/frame-time measurement pass are
+  still open).
+
 ## Objective
 
 Keep the macOS desktop UI responsive while several sessions and virtual machines are active. The

@@ -226,6 +226,11 @@ private struct RunnerSection: View {
                     // containers), so the next Provision is a clean boot with a fresh epoch.
                     Button("Stop runners", role: .destructive) { stopPool() }
                         .disabled(poolBusy || (poolStatus?.instances.allSatisfy { $0.state == "stopped" } ?? true))
+                    // Registry cleanup: stopped rows hold no container — delete them so the
+                    // list shows only live capacity. Live runners are untouched.
+                    Button("Delete stopped") { pruneStopped() }
+                        .disabled(poolBusy
+                            || !(poolStatus?.instances.contains { $0.state == "stopped" } ?? false))
                     if poolBusy { ProgressView().controlSize(.small) }
                 }
 
@@ -246,6 +251,15 @@ private struct RunnerSection: View {
                             Text(instance.instanceId).font(.callout.monospaced())
                             Text(instance.stale ? "stale" : instance.state)
                                 .font(.caption).foregroundStyle(.secondary)
+                            // A running runner whose mesh identity this Mac hasn't paired can't
+                            // take dispatches — "online" in the pool is not "in the mesh".
+                            // Provision adopts it (pull pairing → join) rather than booting more.
+                            if instance.state == "ready", !instance.stale,
+                               let room = instance.roomId,
+                               !store.pairedDevices.contains(where: { $0.deviceID == room }) {
+                                Text("not in mesh — Provision to link")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
                             Spacer()
                             Text("\(instance.sessions) session\(instance.sessions == 1 ? "" : "s")")
                                 .font(.caption).foregroundStyle(.secondary)
@@ -365,6 +379,22 @@ private struct RunnerSection: View {
             do {
                 try await store.runnerPoolClient().stopAll()
                 pairingNote = nil
+                await refreshStatus()
+            } catch {
+                poolError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Delete every stopped runner row from the pool registry (the rows are bookkeeping only —
+    /// their containers are already gone). Live runners are untouched.
+    private func pruneStopped() {
+        poolBusy = true
+        poolError = nil
+        Task {
+            defer { poolBusy = false }
+            do {
+                try await store.runnerPoolClient().pruneStopped()
                 await refreshStatus()
             } catch {
                 poolError = error.localizedDescription

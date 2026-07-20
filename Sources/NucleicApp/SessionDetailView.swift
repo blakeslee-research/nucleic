@@ -870,8 +870,14 @@ struct SessionDetailView: View {
             showDebug: showDebugLines,
             showLock: showLockEvents)
         if projectionCache.token == token { return projectionCache.value }
-        var result = TranscriptProjection.items(
-            store.openTranscript, worktreeRoot: store.openSession?.worktreePath)
+        // Incremental stable-prefix projection (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 4):
+        // sealed turns fold once, only the live tail re-folds per delta, so a streaming
+        // burst costs O(tail) instead of O(transcript). Prefix-equivalence to the full
+        // `TranscriptProjection.items` fold is test-enforced (IncrementalTranscriptProjectionTests);
+        // session switches, reverts, and seq regressions self-heal via a full refold inside
+        // `update`, so this memo's token stays the outer gate exactly as before.
+        var result = projectionCache.projector.update(
+            events: store.openTranscript, worktreeRoot: store.openSession?.worktreePath)
         if !showDebugLines { result.items = result.items.filter { !$0.isDebug } }
         if !showLockEvents { result.items = result.items.filter { !$0.isLockEvent } }
         projectionCache.token = token
@@ -894,6 +900,10 @@ struct SessionDetailView: View {
     private final class ProjectionCache {
         var token: ProjectionToken?
         var value: (items: [TranscriptItem], lockLines: [String: [NoteLock]]) = ([], [:])
+        /// The stateful incremental projector: seals completed turns across calls. Lives in
+        /// this unobserved box so its internal state survives body re-evaluations without
+        /// triggering them.
+        let projector = IncrementalTranscriptProjection()
     }
 
     /// True once the agent's first turn has completed. The summary card stays hidden
@@ -1739,7 +1749,8 @@ struct SessionDetailView: View {
         panel.nameFieldStringValue = export.filename
         panel.canCreateDirectories = true
         panel.title = "Export Chat"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        // `begin()`, not `runModal()`: no nested modal run loop on the main thread.
+        guard await panel.begin() == .OK, let url = panel.url else { return }
         do {
             try export.contents.write(to: url, atomically: true, encoding: .utf8)
             NSWorkspace.shared.activateFileViewerSelecting([url])

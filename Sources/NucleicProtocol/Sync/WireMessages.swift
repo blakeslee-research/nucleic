@@ -240,6 +240,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// re-gossip). A client must not send it unless this is set; an older host throws on the
     /// unknown tag (same gating contract as `canBrokerAgentLogin`). Omitted ⇒ `false`.
     public let canRevokeCredentials: Bool
+    /// Whether this host accepts `ClientMsg.resolveProcessStall` — a remote surface resolving a
+    /// live "host command looks hung" alert (Kill tears down the process tree, Keep-waiting
+    /// dismisses it), the wire counterpart of the Mac's in-transcript Kill/Keep-waiting buttons. A
+    /// client must not send it unless this is set; an older host throws on the unknown tag (same
+    /// gating contract as `canRevokeCredentials`). Omitted ⇒ `false`.
+    public let canResolveProcessStall: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -255,7 +261,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canSyncSettings: Bool = false,
         canDirectConnect: Bool = false,
         canBrokerAgentLogin: Bool = false,
-        canRevokeCredentials: Bool = false
+        canRevokeCredentials: Bool = false,
+        canResolveProcessStall: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -279,6 +286,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canDirectConnect = canDirectConnect
         self.canBrokerAgentLogin = canBrokerAgentLogin
         self.canRevokeCredentials = canRevokeCredentials
+        self.canResolveProcessStall = canResolveProcessStall
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -292,6 +300,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canDirectConnect
         case canBrokerAgentLogin
         case canRevokeCredentials
+        case canResolveProcessStall
     }
 
     public init(from decoder: Decoder) throws {
@@ -335,6 +344,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canBrokerAgentLogin) ?? false
         self.canRevokeCredentials =
             try c.decodeIfPresent(Bool.self, forKey: .canRevokeCredentials) ?? false
+        self.canResolveProcessStall =
+            try c.decodeIfPresent(Bool.self, forKey: .canResolveProcessStall) ?? false
     }
 }
 

@@ -164,14 +164,60 @@ public enum TranscriptProjection {
     /// card (a lock reconstructed at launch, a release whose edit isn't in view) stays a standalone
     /// row in `items`, exactly as before. `worktreeRoot` lets a tool call's absolute `file_path` be
     /// made repo-relative to compare against the note's repo-relative paths.
+    ///
+    /// One-shot form: folds the whole stream in one pass. The live transcript can instead use
+    /// `IncrementalTranscriptProjection`, which folds the stream as seam-delimited segments via
+    /// `buildSegment` — this wrapper is the `priorEdits: []` whole-stream case of that.
     public static func items(_ events: [AgentEvent], worktreeRoot: String?)
         -> (items: [TranscriptItem], lockLines: [String: [NoteLock]])
     {
+        let fold = buildSegment(events[...], worktreeRoot: worktreeRoot, priorEdits: [])
+        return (fold.items, fold.lockLines)
+    }
+
+    /// An edit-class tool call folded in an *earlier* segment, carried forward so a later
+    /// segment's lock notes can still fold onto it across the seam (a lock's `released` note
+    /// lands when the file *lands* in the parent — potentially many turns after the edit).
+    struct PriorEdit: Equatable {
+        let toolCallID: String
+        /// Repo-relative, normalized paths this call writes (`editedPaths` ∘ `normalizeForLock`).
+        let paths: [String]
+    }
+
+    /// The folded output of one contiguous slice of the stream.
+    struct SegmentFold {
+        var items: [TranscriptItem]
+        /// Lock lines folded in this segment, keyed by the edit's tool-call id — including hits
+        /// whose backward path-match crossed the seam onto a `priorEdits` entry. Because the
+        /// macOS projection carries lock lines *beside* the items (rather than inside them), the
+        /// caller just merges this map into its accumulated one, in segment order — that's what
+        /// keeps `fold(prefix) ++ fold(tail)` byte-identical to `fold(whole)` even for a lock
+        /// note released turns after its edit.
+        var lockLines: [String: [NoteLock]]
+        /// This segment's own edit-class calls (in item order), for the caller's registry.
+        var edits: [PriorEdit]
+    }
+
+    /// Fold one contiguous slice of the stream. The slice must be seam-delimited — no coalescing
+    /// key, subagent scope, open tool run, or open thinking-tokens meter straddling either end —
+    /// which is exactly what `IncrementalTranscriptProjection` guarantees before calling. The
+    /// `priorEdits: []` whole-stream case is `items(_:worktreeRoot:)`.
+    static func buildSegment(
+        _ slice: ArraySlice<AgentEvent>, worktreeRoot: String?, priorEdits: [PriorEdit]
+    ) -> SegmentFold {
+        let events = Array(slice)
         let (topLevel, byParent) = partition(events)
         let flat = dropNarratedToolCards(flatItems(topLevel))
-        let (folded, lockLines) = foldLockNotes(flat, worktreeRoot: worktreeRoot)
+        let (folded, lockLines) = foldLockNotes(flat, worktreeRoot: worktreeRoot, priorEdits: priorEdits)
         let items = coalesceToolRuns(folded).map { attachSubagentChildren($0, byParent: byParent, depth: 0) }
-        return (items, lockLines)
+        let edits = flat.compactMap { item -> PriorEdit? in
+            guard case .tool(_, let call, _, _, _) = item else { return nil }
+            let paths = RiskClassifier.editedPaths(toolName: call.name, input: call.input)
+                .map { normalizeForLock($0, worktreeRoot: worktreeRoot) }
+                .filter { !$0.isEmpty }
+            return paths.isEmpty ? nil : PriorEdit(toolCallID: call.toolCallID, paths: paths)
+        }
+        return SegmentFold(items: items, lockLines: lockLines, edits: edits)
     }
 
     /// Split a scope's events into the main agent's own (`topLevel`) and each subagent's, keyed by
@@ -198,9 +244,15 @@ public enum TranscriptProjection {
     /// (`ConflictDetector.pathsOverlap`); a tool call's `file_path` is stripped of `worktreeRoot`
     /// and normalized so it compares against the note's repo-relative paths. A note overlapping no
     /// preceding tool item is left untouched in the list (it renders standalone).
-    private static func foldLockNotes(_ flat: [TranscriptItem], worktreeRoot: String?)
-        -> (items: [TranscriptItem], lockLines: [String: [NoteLock]])
-    {
+    ///
+    /// The backward scan continues past the front of `flat` into `priorEdits` — the edits of
+    /// already-folded earlier segments, oldest first — so a note whose edit was sealed in a prior
+    /// segment (a lock released turns later) still folds under the same tool-call id a
+    /// whole-stream fold would put it under. Whole-stream callers pass the default `[]`, which
+    /// leaves the behavior exactly as before.
+    private static func foldLockNotes(
+        _ flat: [TranscriptItem], worktreeRoot: String?, priorEdits: [PriorEdit] = []
+    ) -> (items: [TranscriptItem], lockLines: [String: [NoteLock]]) {
         // Each tool item's repo-relative edited paths (only edit-class tools have any), by index.
         var editsByIndex: [Int: (id: String, paths: [String])] = [:]
         for (i, item) in flat.enumerated() {
@@ -210,7 +262,7 @@ public enum TranscriptProjection {
                 .filter { !$0.isEmpty }
             if !paths.isEmpty { editsByIndex[i] = (call.toolCallID, paths) }
         }
-        guard !editsByIndex.isEmpty else { return (flat, [:]) }
+        guard !editsByIndex.isEmpty || !priorEdits.isEmpty else { return (flat, [:]) }
 
         var lockLines: [String: [NoteLock]] = [:]
         var folded = Set<Int>()
@@ -230,6 +282,15 @@ public enum TranscriptProjection {
                     guard let edit = editsByIndex[j] else { continue }
                     if edit.paths.contains(where: { ConflictDetector.pathsOverlap($0, path) }) {
                         hitID = edit.id; break
+                    }
+                }
+                if hitID == nil {
+                    // Nothing in this segment — keep scanning backward across the seam, newest
+                    // prior edit first, exactly where a whole-stream scan would look next.
+                    for prior in priorEdits.reversed()
+                    where prior.paths.contains(where: { ConflictDetector.pathsOverlap($0, path) }) {
+                        hitID = prior.toolCallID
+                        break
                     }
                 }
                 guard let hitID else { matchedAll = false; break }

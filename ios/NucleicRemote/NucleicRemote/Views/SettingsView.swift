@@ -12,8 +12,6 @@ struct SettingsView: View {
     @State private var showRenameDevice = false
     @State private var deviceName = IdentityStore.deviceName()
     @State private var deviceNameDraft = ""
-    /// Bumped after removing a paired Mac so the "Paired Macs" list re-reads the registry (mesh P3).
-    @State private var pairedHostsToken = UUID()
     @AppStorage("nucleic.showRawEvents") private var showRaw = false
     @AppStorage("nucleic.showLockEvents") private var showLockEvents = true
     @AppStorage(HeartbeatSettings.shareAnonymousUsageKey) private var shareAnonymousUsage = true
@@ -58,49 +56,57 @@ struct SettingsView: View {
                     Text("")
                 }
 
-                Section("Connection") {
-                    LabeledContent("Status", value: Self.statusLabel(store.connectivity))
-                    // What this pairing can dial — the live transport is in Status above.
-                    if let host = IdentityStore.loadPairedHost() {
-                        LabeledContent("Transports", value: Self.transportsLabel(host))
+                Section {
+                    // Mesh-wide headline — "Connected" means this phone can reach the mesh (any Mac
+                    // OR cloud runner), not one specific Mac. A phone that only talks to cloud runners
+                    // over the relay still reads "Connected".
+                    HStack(spacing: 12) {
+                        Circle()
+                            .fill(store.isMeshConnected ? Color.green
+                                : (store.isPaired ? Color.orange : Color.secondary.opacity(0.4)))
+                            .frame(width: 10, height: 10)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(store.meshStatusHeadline).font(.body.weight(.medium))
+                            Text(store.meshStatusDetail).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Reconnect") { store.reconnect() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!store.isPaired || store.demoMode)
                     }
-                    Button("Reconnect") { store.reconnect() }
-                        .disabled(!store.isPaired)
-                }
+                    .padding(.vertical, 2)
 
-                // Mesh P3: every Mac this phone is paired with — all connected at once and shown
-                // together in the app (no active-host selector). Removing one forgets just that Mac
-                // and drops its connection; the others keep running.
-                let pairedHosts = IdentityStore.pairedHosts()
-                if !pairedHosts.isEmpty {
-                    Section("Mesh") {
-                        // A read-only diagnostics view of the mesh as this phone sees it — the
-                        // iOS analogue of the Mac's Covalence Mesh Viewer.
+                    // One row per device on the mesh: a live dot, its kind, and how it's reached —
+                    // the connection method (LAN / Tailnet / Relay / Direct (STUN)) for a direct link,
+                    // or "via <device>" when reached by way of another mesh device.
+                    ForEach(store.meshDevices) { device in
+                        MeshDeviceRow(device: device)
+                            .swipeActions(edge: .trailing) {
+                                if device.isPairedHost {
+                                    Button(role: .destructive) { store.unpair(device.id) } label: {
+                                        Label("Remove", systemImage: "minus.circle")
+                                    }
+                                }
+                            }
+                    }
+
+                    if store.isPaired {
+                        // Read-only diagnostics view of the mesh — the iOS analogue of the Mac's
+                        // Covalence Mesh Viewer.
                         NavigationLink {
                             MeshInfoView()
                         } label: {
                             Label("Mesh info", systemImage: "point.3.connected.trianglepath.dotted")
                         }
-                        ForEach(pairedHosts, id: \.fingerprint) { host in
-                            HStack(spacing: 10) {
-                                Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(host.hostName.isEmpty ? "Mac" : host.hostName)
-                                    Text(host.fingerprint.prefix(16) + "…")
-                                        .font(.footnote.monospaced()).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button(role: .destructive) {
-                                    store.unpair(host.fingerprint)
-                                    pairedHostsToken = UUID()
-                                } label: {
-                                    Image(systemName: "minus.circle")
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
                     }
-                    .id(pairedHostsToken)
+                } header: {
+                    Text("Connection")
+                } footer: {
+                    Text("“Connected” means this device can reach your mesh — a Mac or a cloud runner "
+                         + "(an iPhone can send jobs to cloud runners without a Mac connection). Each "
+                         + "device shows how it's reached: on your network (LAN), your tailnet, the "
+                         + "relay, a direct link, or by way of another device. Swipe a Mac to remove it.")
                 }
 
                 // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): each connected host's
@@ -211,24 +217,6 @@ struct SettingsView: View {
                 Text("This name identifies your iPhone or iPad to every Mac in the mesh.")
             }
         }
-    }
-
-    /// The live-connection status shown in the Connection section. Matches the generic
-    /// `Connectivity.label` except that a direct (hole-punched) path is named "Direct (STUN)"
-    /// here to surface *how* the peer-to-peer link was established — `.direct` is produced only
-    /// by the STUN-based upgrade. The chip and other surfaces keep the shorter "Direct".
-    private static func statusLabel(_ connectivity: RemoteStore.Connectivity) -> String {
-        if case .connected(.direct) = connectivity { return "Connected · Direct (STUN)" }
-        return connectivity.label
-    }
-
-    /// Every path this pairing can dial: LAN always, plus what the host advertised — a
-    /// tailnet hint from the QR and/or a relay membership (QR or the host's later push).
-    private static func transportsLabel(_ host: PairedHost) -> String {
-        var parts = ["LAN"]
-        if host.tailnetHost != nil { parts.append("Tailnet") }
-        if host.relayMembershipToken?.isEmpty == false { parts.append("Relay") }
-        return parts.joined(separator: " + ")
     }
 }
 

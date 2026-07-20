@@ -398,6 +398,14 @@ public actor MacVMManager {
     public func isWorkingInBackground(name: String) -> Bool { false }
     public func backgroundLog(name: String) async -> [MacVMLogLine] { [] }
     public func runningVMs() async -> [MacVMEntry] { [] }
+    /// Mirrors the macOS manager's registry change stream (plan item 7): no VM service here, so
+    /// yield one empty snapshot and finish — consumers fall back to their backstop poll.
+    public func vmChanges() async -> AsyncStream<[MacVMEntry]> {
+        AsyncStream { continuation in
+            continuation.yield([])
+            continuation.finish()
+        }
+    }
     public func baseMaintenanceVM() async -> MacVMMaintenanceInfo? { nil }
     public func captureScreen(name: String) async -> String? { nil }
     public func captureScreenData(name: String) async -> Data? { nil }

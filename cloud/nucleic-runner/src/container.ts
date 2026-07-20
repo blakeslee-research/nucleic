@@ -9,8 +9,9 @@
 
 import type { Env } from "./env.ts";
 
-/** nucleicd's loopback control port inside the container: serves the one-shot pairing payload
- * and local health. Only ever reached through this DO's authenticated proxy, never exposed. */
+/** nucleicd's loopback control port inside the container: serves per-call one-time pairing
+ * payloads and local health. Only ever reached through this DO's authenticated proxy, never
+ * exposed. */
 export const NUCLEICD_CONTROL_PORT = 9200;
 
 export interface ContainerController {
@@ -85,8 +86,8 @@ export class RunnerContainer implements DurableObject {
           headers: { "content-type": "application/json" },
         });
       case "GET /pairing": {
-        // One-shot provisioning proxy: nucleicd serves its PairingPayload exactly once on its
-        // loopback control port; the Worker only routes this to a pool-credential holder.
+        // Provisioning proxy: nucleicd mints a fresh one-time PairingPayload per call on its
+        // control port; the Worker only routes this to a pool-credential holder.
         if (!this.container.running) return new Response("container not running", { status: 409 });
         return this.container.getTcpPort(NUCLEICD_CONTROL_PORT).fetch("http://container/pairing");
       }

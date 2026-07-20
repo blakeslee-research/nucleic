@@ -53,10 +53,16 @@ private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) 
 /// self-hosted runner (no pool, `NUCLEIC_RUNNER_CONTROL_PORT` opt-in) keeps the loopback
 /// default — there the port genuinely would be host-reachable.
 ///
-///   GET /pairing  → the one-shot `nucleic://pair?d=…` payload for the provisioning channel:
-///                   mint → serve → **burn** (subsequent calls answer 410 Gone), mirroring
-///                   `--print-pairing`'s single stdout line. Re-provisioning means a container
-///                   restart — the pairing secret is one-time by design.
+///   GET /pairing  → a `nucleic://pair?d=…` payload for the provisioning channel. **Every call
+///                   mints a fresh one-time code** (each individual code stays single-use — the
+///                   Noise PSK it carries is consumed by the join): a device whose pull or join
+///                   failed simply pulls again, and a wake-hook reboot (fresh identity, no
+///                   operator) can be adopted by any pool-credential holder at any time. The
+///                   endpoint is only reachable through the pool DO's authenticated proxy, and a
+///                   pool-credential holder could equally provision a fresh runner and take that
+///                   one's code — so re-minting grants no power the caller didn't already have.
+///                   (Earlier builds burned the payload after one serve; every failure mode then
+///                   dead-ended in "stop the runner and provision again".)
 ///   GET /health   → 200 "ok" (local liveness for the container runtime).
 ///
 /// Single-threaded accept loop on a detached task — the proxy makes one request at a time and
@@ -69,7 +75,6 @@ final class ControlEndpoint: @unchecked Sendable {
 
     private let lock = NSLock()
     private var listenFD: Int32 = -1
-    private var pairingServed = false
     private var acceptLoop: Task<Void, Never>?
 
     init(
@@ -164,35 +169,17 @@ final class ControlEndpoint: @unchecked Sendable {
         case "GET /health":
             respond(fd, status: "200 OK", body: "ok\n")
         case "GET /pairing":
-            if isPairingServed() {
-                respond(fd, status: "410 Gone", body: "pairing already served — restart the runner to re-provision\n")
-                return
-            }
+            // Mint fresh per call (see the type doc): each served code is an independent
+            // one-time secret, so a lost response or failed join is recovered by pulling again
+            // rather than dead-ending the runner until a restart.
             guard let code = await mintPairing() else {
                 respond(fd, status: "503 Service Unavailable", body: "pairing unavailable (sync server not accepting?)\n")
                 return
             }
-            // Burn before the bytes go out: a half-delivered payload must count as served —
-            // the secret may already be in flight, and double-arming is worse than a restart.
-            burnPairing()
             respond(fd, status: "200 OK", body: code + "\n")
         default:
             respond(fd, status: "404 Not Found", body: "not found\n")
         }
-    }
-
-    // Sync accessors for the one-shot flag — `NSLock.lock()` is unavailable directly inside
-    // async bodies, so the async `serve` goes through these.
-    private func isPairingServed() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return pairingServed
-    }
-
-    private func burnPairing() {
-        lock.lock()
-        pairingServed = true
-        lock.unlock()
     }
 
     private func respond(_ fd: Int32, status: String, body: String) {

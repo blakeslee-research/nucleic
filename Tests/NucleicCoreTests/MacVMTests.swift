@@ -433,6 +433,28 @@ import Testing
         #expect(MacVMKeyMap.stroke(forCharacter: "!")?.keyCode == 0x12)
     }
 
+    @Test func typeChunksAreBoundedAndLossless() {
+        // Long literal text is synthesized in bounded main-actor slices (plan §5); the split must
+        // reassemble to the exact payload with every chunk within the bound.
+        let text = String(repeating: "let x = 42; // chunk\n", count: 40)  // 840 chars
+        let chunks = MacVMEngine.typeChunks(text, size: MacVMEngine.typeChunkCharacters)
+        #expect(chunks.allSatisfy { $0.count <= MacVMEngine.typeChunkCharacters })
+        #expect(chunks.joined() == text)
+        // Short text and edge cases: one chunk, or none for an empty payload.
+        #expect(MacVMEngine.typeChunks("short", size: 32) == ["short"])
+        #expect(MacVMEngine.typeChunks("", size: 32).isEmpty)
+        // Character (grapheme) boundaries: a multi-scalar emoji never splits mid-sequence.
+        let flags = String(repeating: "🇺🇸", count: 5)
+        #expect(MacVMEngine.typeChunks(flags, size: 2).joined() == flags)
+    }
+
+    @Test func directTypeThresholdKeepsShortTextOnTheDirectPath() {
+        // A chord-sized string stays below the chunking threshold (the low-latency path); the
+        // constants must keep the direct bound at least one full chunk wide.
+        #expect(MacVMEngine.directTypeMaxCharacters >= MacVMEngine.typeChunkCharacters)
+        #expect("cmd+shift+s".count <= MacVMEngine.directTypeMaxCharacters)
+    }
+
     @Test func scrollDeltasMapDirectionToSignedLines() {
         #expect(MacVMEngine.scrollDeltas(direction: "down", amount: 3) == (0, -3))
         #expect(MacVMEngine.scrollDeltas(direction: "up", amount: 5) == (0, 5))
@@ -1226,5 +1248,23 @@ import Testing
             let resolved = try await engine.ensureBaseBundle(for: .macOS)
             #expect(resolved.root == baseDir)
         }
+    }
+
+    // MARK: - Registry change stream (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md)
+
+    /// Every `changes()` subscriber is primed with the current registry snapshot on subscription —
+    /// the contract that lets consumers replace their initial `runningVMs()` fetch with a bare
+    /// `for await`. Booting a guest needs Apple silicon + a base, so this pins the reachable half:
+    /// a fresh engine primes each subscriber, independently, with the (empty) current state.
+    @Test func registryChangeStreamPrimesEachSubscriberWithCurrentSnapshot() async {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macvm-changes-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = MacVMEngine(storageRoot: root)
+        var first = await engine.changes().makeAsyncIterator()
+        var second = await engine.changes().makeAsyncIterator()
+        #expect(await first.next() == [])
+        #expect(await second.next() == [])
+        #expect(await engine.runningVMs() == [])
     }
 }

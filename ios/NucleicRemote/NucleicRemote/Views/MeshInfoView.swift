@@ -16,13 +16,12 @@ import NucleicProtocol
 struct MeshInfoView: View {
     @EnvironmentObject var store: RemoteStore
 
-    private var pairedHosts: [PairedHost] { IdentityStore.pairedHosts() }
     private var runnerCards: [(hostID: String, presence: RunnerPresence)] { store.meshRunnerCards }
 
     var body: some View {
         Form {
             statusSection
-            yourMacsSection
+            devicesSection
             runnerCardsSection
             activitySection
         }
@@ -35,38 +34,32 @@ struct MeshInfoView: View {
     @ViewBuilder
     private var statusSection: some View {
         Section {
-            LabeledContent("Connection", value: store.connectivity.label)
-            LabeledContent("Paired Macs", value: "\(pairedHosts.count)")
+            LabeledContent("Status", value: store.meshStatusHeadline)
+            LabeledContent("Devices", value: "\(store.meshDevices.filter { !$0.isSelf }.count)")
             if !runnerCards.isEmpty {
                 LabeledContent("Runner cards", value: "\(runnerCards.count)")
             }
         } header: {
-            Text("Status")
+            Text("Mesh")
         } footer: {
-            Text("The mesh as this device sees it. Read-only — structural metadata only.")
+            Text("The mesh as this device sees it — “connected” means it can reach any device on the "
+                 + "mesh, a Mac or a cloud runner. Read-only; structural metadata only.")
         }
     }
 
-    // MARK: Your Macs
+    // MARK: Devices
 
     @ViewBuilder
-    private var yourMacsSection: some View {
-        if !pairedHosts.isEmpty {
-            Section("Your Macs") {
-                ForEach(pairedHosts, id: \.fingerprint) { host in
-                    let connectivity = store.connectivity(forPairedHost: host.fingerprint)
-                    HStack(spacing: 10) {
-                        statusDot(online: connectivity?.isLive == true)
-                        Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(host.hostName.isEmpty ? "Mac" : host.hostName)
-                            Text(connectivity?.label ?? "Not connected")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }
-                }
+    private var devicesSection: some View {
+        Section {
+            ForEach(store.meshDevices) { device in
+                MeshDeviceRow(device: device)
             }
+        } header: {
+            Text("Devices")
+        } footer: {
+            Text("Each device on your mesh and how this device reaches it — the connection method "
+                 + "(LAN / Tailnet / Relay / Direct), or the device it's reached by way of.")
         }
     }
 
@@ -105,12 +98,49 @@ struct MeshInfoView: View {
         }
     }
 
-    // MARK: Bits
+}
 
-    private func statusDot(online: Bool) -> some View {
-        Circle()
-            .fill(online ? Color.green : Color.secondary.opacity(0.4))
-            .frame(width: 8, height: 8)
+/// One row in the mesh device list: a status dot, the device's kind icon, its name, and how this
+/// phone reaches it — the connection method (LAN / Tailnet / Relay / Direct (STUN)) for a direct
+/// link, or "via <device>" when it's reached by way of another mesh device. Shared by Settings ▸
+/// Connection and the Mesh Info screen.
+struct MeshDeviceRow: View {
+    let device: RemoteStore.MeshDevice
+
+    private var dotColor: Color {
+        switch device.reachability {
+        case .connected: .green
+        case .viaPeer: .blue
+        case .connecting: .orange
+        case .offline: Color.secondary.opacity(0.4)
+        }
+    }
+
+    private var icon: String {
+        switch device.kind {
+        case .iphone: "iphone"
+        case .cloud: "cloud"
+        default: "desktopcomputer"
+        }
+    }
+
+    /// Trailing text: "This device" for self, else the reachability detail (method or "via …").
+    private var detail: String {
+        device.isSelf ? "This device" : device.reachability.detail
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle().fill(dotColor).frame(width: 8, height: 8)
+            Image(systemName: icon)
+                .foregroundStyle(.secondary)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(device.name).lineLimit(1)
+                Text(detail).font(.footnote).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+        }
     }
 }
 

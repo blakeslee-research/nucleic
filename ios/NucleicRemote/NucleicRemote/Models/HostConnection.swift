@@ -256,9 +256,11 @@ final class HostConnection {
         _ = tryNextCandidate()
     }
 
-    /// Reconnect to the pinned host using IK. Relay admission always establishes the baseline first;
-    /// LAN and STUN optimization happen only after that session is usable. `preferLAN` is reserved
-    /// for a LAN endpoint just proven while Relay remained live.
+    /// Reconnect to the pinned host using IK. Candidates are dialed direct-first (LAN, then tailnet)
+    /// with Relay as the immediate fallback (see `buildCandidates`). `preferRelay` forces the Relay
+    /// baseline first for App-Intent / quick-approve callers; a session that lands on Relay still
+    /// upgrades to LAN/STUN in the background once proven. `preferLAN` leads with a LAN endpoint just
+    /// proven while a relay session stayed live.
     func reconnect(
         to host: PairedHost, preferRelay: Bool = false, preferLAN: Bool = false
     ) {
@@ -360,16 +362,34 @@ final class HostConnection {
         if let tailnet, let host = tailnet.host, let port = tailnet.port, TailnetSupport.isBuiltIn {
             directCandidates.append(.tailnet(host: host, port: port))
         }
-        // `preferRelay` is retained for existing App-Intent callers, but Relay is now first for all
-        // callers whenever it is configured. A proven LAN promotion gets one LAN-first attempt with
-        // Relay immediately behind it; all other direct candidates remain failure fallbacks.
-        _ = preferRelay
+        // Ordering (SYNC_PROTOCOL §3.2, revised for LAN latency). Dial the DIRECT candidates
+        // (LAN, then tailnet) FIRST and keep Relay as the immediate fallback, so a co-located Mac
+        // connects in well under a second instead of paying a Cloudflare round-trip (token mint +
+        // WebSocket + a Noise handshake *through* the relay) before LAN is even attempted. Placing
+        // Relay first — the previous behavior — is what made LAN connects slow: dialing is serial
+        // (`tryNextCandidate`), so a relay attempt that stalls (up to the 10s handshake watchdog when
+        // the host isn't yet in the room, or ~25s of token-mint + WS timeouts if the relay is slow)
+        // blocked LAN entirely even though the Mac was one hop away. An unreachable pinned LAN
+        // address does NOT re-introduce a stall here: `NWFrameChannel` fast-fails a `.waiting` socket
+        // (see NWFrameChannel), so the chain drops straight to Relay and the off-network case stays
+        // quick too.
+        //
+        // Two cases still lead with Relay:
+        //  • `preferRelay` — App-Intent / Live-Activity quick-approve, where a dependable relay
+        //    baseline beats shaving the LAN round-trip (no user is watching a spinner).
+        //  • no direct candidate at all (cellular) — Relay is the only option regardless.
+        // `preferLAN` (a LAN endpoint just proven while a relay session stayed live) still leads
+        // with LAN, Relay immediately behind it. A session that lands on Relay upgrades to LAN/STUN
+        // in the background via `optimizeRelayConnection` once proven.
+        if preferRelay, let relayCandidate {
+            return [relayCandidate] + directCandidates
+        }
         if preferLAN, let first = directCandidates.first,
            case .lan = first, let relayCandidate {
             return [first, relayCandidate] + Array(directCandidates.dropFirst())
         }
-        if let relayCandidate { return [relayCandidate] + directCandidates }
-        return directCandidates
+        guard let relayCandidate else { return directCandidates }
+        return directCandidates.isEmpty ? [relayCandidate] : directCandidates + [relayCandidate]
     }
 
     private func tryNextCandidate() -> Bool {

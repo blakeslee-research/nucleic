@@ -240,11 +240,19 @@ final class BuildRunRunner {
         do {
             let handle = try await host.launch(spec)
             self.handle = handle
+            // Drain and decode off the main actor, then apply bounded batches here
+            // (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 8): a chatty build used to cost
+            // one observable `lines` mutation — and one console re-render — per output
+            // line. The buffer actor absorbs the line-rate; the flush loop commits at
+            // ~12/s and drains whatever remains before the task group ends, so nothing
+            // is lost at process exit.
+            let buffer = ConsoleBuffer(drains: 2)
             await withTaskGroup(of: Void.self) { group in
                 let out = handle.stdoutLines
                 let err = handle.stderrLines
-                group.addTask { [weak self] in await self?.drain(out, isError: false) }
-                group.addTask { [weak self] in await self?.drain(err, isError: true) }
+                group.addTask { await buffer.drain(out, isError: false) }
+                group.addTask { await buffer.drain(err, isError: true) }
+                group.addTask { [weak self] in await self?.flushLoop(buffer) }
             }
             let code = await handle.wait()
             phase = .finished(code)
@@ -253,17 +261,55 @@ final class BuildRunRunner {
         }
     }
 
-    private func drain(_ stream: AsyncThrowingStream<Data, Error>, isError: Bool) async {
-        do {
-            for try await data in stream {
-                append(String(decoding: data, as: UTF8.self), isError: isError)
-            }
-        } catch {}
+    /// Pull batches from the buffer until every drain has finished and it runs dry.
+    /// `take()` returning an empty batch means "still running, nothing new" — sleep out
+    /// the cadence window; `nil` means done (and the final lines were already handed over).
+    private func flushLoop(_ buffer: ConsoleBuffer) async {
+        while let batch = await buffer.take() {
+            if !batch.isEmpty { append(batch) }
+            try? await Task.sleep(for: .milliseconds(80))
+        }
     }
 
-    private func append(_ text: String, isError: Bool) {
-        lines.append(ConsoleLine(id: nextID, text: text, isError: isError))
-        nextID += 1
+    private func append(_ batch: [ConsoleBuffer.Line]) {
+        lines.append(contentsOf: batch.map { line in
+            defer { nextID += 1 }
+            return ConsoleLine(id: nextID, text: line.text, isError: line.isError)
+        })
         if lines.count > maxLines { lines.removeFirst(lines.count - maxLines) }
+    }
+}
+
+/// Off-main collector for a build's console output: both pipes drain on this actor's
+/// executor (stdout/stderr identity preserved per line, arrival order kept), so the
+/// main actor only ever sees the coalesced batches `flushLoop` pulls.
+private actor ConsoleBuffer {
+    struct Line: Sendable {
+        let text: String
+        let isError: Bool
+    }
+
+    private var pending: [Line] = []
+    /// Drains still running; `take()` keeps the flush loop alive until all have ended.
+    private var openDrains: Int
+
+    init(drains: Int) { openDrains = drains }
+
+    func drain(_ stream: AsyncThrowingStream<Data, Error>, isError: Bool) async {
+        do {
+            for try await data in stream {
+                pending.append(Line(text: String(decoding: data, as: UTF8.self), isError: isError))
+            }
+        } catch {}
+        openDrains -= 1
+    }
+
+    /// The buffered lines since the last call, emptying the buffer — or `nil` once every
+    /// drain has ended AND nothing is pending (so the last batch is never dropped).
+    func take() -> [Line]? {
+        if pending.isEmpty && openDrains == 0 { return nil }
+        let batch = pending
+        pending = []
+        return batch
     }
 }

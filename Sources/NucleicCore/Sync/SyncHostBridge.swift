@@ -42,6 +42,13 @@ public protocol SyncHostBridge: Sendable {
     /// Cancel one queued (not-yet-sent) follow-up by id (scope ≥ control).
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws
 
+    /// Resolve a live "host command looks hung" alert (`ClientMsg.resolveProcessStall`, scope ≥
+    /// control): `kill == true` tears down that command's whole process tree, `false` dismisses the
+    /// alert and lets it run on. `stallID` is the `ProcessStallNote.id`. Defaulted no-op so bridges
+    /// that don't run commands keep compiling — they just shouldn't advertise
+    /// `canResolveProcessStall`.
+    func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws
+
     // Control scope: the same actions the Mac can take (UX_IOS §10, lifted to control).
     func dashboardSnapshot() async -> DashboardSnapshot
     func startChat(_ request: StartChatRequest) async throws
@@ -281,6 +288,7 @@ public protocol SyncHostBridge: Sendable {
 extension SyncHostBridge {
     /// Default host kind: a Mac. A runner host overrides this to `.cloud`.
     public var hostKind: PeerKind { get async { .mac } }
+    public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {}
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, events: [AgentEvent])? { nil }

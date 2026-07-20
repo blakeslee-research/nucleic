@@ -35,6 +35,12 @@ public enum ClientMsg: Sendable, Equatable {
     /// Cancel one queued (not-yet-sent) follow-up by id — matches the Mac composer's per-message
     /// ✕. The `UUID` is the `QueuedMessage.id` from the session summary.
     case cancelQueuedMessage(SessionID, UUID)
+    /// Resolve a live "host command looks hung" alert from a remote surface (the Mac's
+    /// `AppStore.resolveProcessStall`, lifted to the wire): `kill == true` tears down that
+    /// command's whole process tree, `false` dismisses the alert and lets it run on. `stallID` is
+    /// the `ProcessStallNote.id` from the alert note. `.control` scope. Send only when the host
+    /// advertised `WireCapabilities.canResolveProcessStall`; an older host throws on the unknown tag.
+    case resolveProcessStall(SessionID, stallID: String, kill: Bool)
     /// Ask for the session's full worktree diff (`HostMsg.sessionDiff`) — the Mac Diff tab's
     /// patch, on demand. Read-only (scope ≥ view). Send only when
     /// `WireCapabilities.canFetchDiff`; an older host treats it as an undecodable frame.
@@ -374,6 +380,8 @@ public enum HostMsg: Sendable, Equatable {
 private enum EnvelopeKey: String, CodingKey {
     case t, sessionID, approvalID, decision, input, tag
     case request, todoID, projectID, todoStatus, title, flag, mode
+    // Remote resolution of a "host command looks hung" alert (the Kill / Keep-waiting buttons).
+    case stallID, kill
     case model, effort, branch, messageID, addresses
     // Session transfer (mesh P5).
     case transferID, offer, chunk, accept, reject, ack
@@ -487,6 +495,11 @@ extension ClientMsg: Codable {
             self = .cancelQueuedMessage(
                 try c.decode(SessionID.self, forKey: .sessionID),
                 try c.decode(UUID.self, forKey: .messageID))
+        case "resolveProcessStall":
+            self = .resolveProcessStall(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                stallID: try c.decode(String.self, forKey: .stallID),
+                kill: try c.decode(Bool.self, forKey: .kill))
         case "fetchDiff":
             self = .fetchDiff(try c.decode(SessionID.self, forKey: .sessionID))
         case "listPeers": self = .listPeers
@@ -638,6 +651,11 @@ extension ClientMsg: Codable {
             try c.encode("cancelQueuedMessage", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encode(messageID, forKey: .messageID)
+        case .resolveProcessStall(let id, let stallID, let kill):
+            try c.encode("resolveProcessStall", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(stallID, forKey: .stallID)
+            try c.encode(kill, forKey: .kill)
         case .fetchDiff(let id):
             try c.encode("fetchDiff", forKey: .t); try c.encode(id, forKey: .sessionID)
         case .listPeers:

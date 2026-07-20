@@ -77,7 +77,10 @@ public enum MacVMSurfaceInput: Sendable {
     case scroll(x: Int, y: Int, dx: Int, dy: Int)
     /// A chord like `cmd+s`, `return`, `cmd+shift+4`.
     case key(chord: String)
-    /// Type a literal string, one synthesized keystroke per character (ASCII).
+    /// Type a literal string, one synthesized keystroke per character (ASCII). The surface delivers
+    /// the whole string in ONE synchronous main-actor pass, so the engine bounds payload size — long
+    /// text arrives as `typeChunkCharacters`-sized sends with a suspension between them (see
+    /// `MacVMEngine.typeLongSurfaceText`), never as one large payload.
     case text(String)
 
     public enum Button: Sendable { case left, right }

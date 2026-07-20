@@ -1814,6 +1814,24 @@ public actor SessionController {
 
     // MARK: - The single-writer ingest pipeline (RUNTIME §2)
 
+    /// Event kinds that count as user-visible session activity — the ones that restamp
+    /// `updatedAt` (the sidebar's "updated X ago", Recents and archived ordering).
+    /// Streaming-progress kinds don't qualify: they arrive at token cadence and their only
+    /// UI effect is the transcript, which never reads `updatedAt`. Account-level pushes
+    /// (`rateLimit`, `codexUsage`) aren't *session* activity either — a quota window
+    /// arriving out of band must not float an idle chat up the Recents list.
+    private static func stampsActivity(_ kind: AgentEvent.Kind) -> Bool {
+        switch kind {
+        case .assistantText, .thinking, .toolCallStarted, .toolCallInputDelta,
+            .toolCallCompleted, .toolResult, .fileChange, .usage, .raw,
+            .rateLimit, .codexUsage:
+            return false
+        case .sessionStarted, .userText, .approvalRequested, .approvalResolved,
+            .turnCompleted, .runFinished, .error, .note:
+            return true
+        }
+    }
+
     private func ingest(_ event: AgentEvent) async {
         // 1. Canonical seq — the single serialization point (RUNTIME §2.1).
         let canonical: AgentEvent
@@ -1824,9 +1842,20 @@ public actor SessionController {
         }
 
         // 2. Derived status + metadata.
+        let statusBefore = session.status
         session.status = derivedStatus(session.status, canonical.kind)
         session.lastSeq = canonical.seq
-        session.updatedAt = now()
+        // Canonical freshness (`lastSeq`) and sidebar-visible freshness (`updatedAt`) are
+        // deliberately separate (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 3): a streaming
+        // delta advances `lastSeq` without restamping `updatedAt`, so a token burst no
+        // longer rewrites the session record every event — which is what kept every
+        // `SessionSummary` "changed" and re-invalidated the whole sidebar, Recents, and
+        // dashboard at streaming cadence. Real activity (turn boundaries, user text,
+        // approvals, errors, notes) and any status transition still restamp, so "updated
+        // X ago", Recents order, and archived order stay honest at turn granularity.
+        if Self.stampsActivity(canonical.kind) || session.status != statusBefore {
+            session.updatedAt = now()
+        }
 
         // Track whether the most recent thing to happen here was a *successful* autoship
         // merge: true only when the newest event is the merge-queue's success note, and

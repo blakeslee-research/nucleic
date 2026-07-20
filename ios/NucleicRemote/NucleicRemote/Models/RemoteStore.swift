@@ -30,7 +30,7 @@ final class RemoteStore: ObservableObject {
             case .connecting: "Connecting…"
             case .reconnecting: "Reconnecting…"
             case .connected(let transport): "Connected · \(transport.label)"
-            case .hostOffline: "Mac offline"
+            case .hostOffline: "No devices reachable"
             case .failed(let m): m
             }
         }
@@ -109,6 +109,202 @@ final class RemoteStore: ObservableObject {
                 $0.presence.hostName.localizedCaseInsensitiveCompare($1.presence.hostName)
                     == .orderedAscending
             }
+    }
+
+    // MARK: Mesh device roster (per-device connection indicators)
+
+    /// How this phone reaches one device on the mesh — the per-device indicator's trailing state.
+    enum MeshReachability: Equatable {
+        /// A live direct link *from this phone*; the transport is the connection method.
+        case connected(SyncTransportHint)
+        /// Not reached directly, but a device we ARE connected to reports it online — so we reach it
+        /// by way of that device (its name).
+        case viaPeer(String)
+        /// A direct link is being (re)established right now.
+        case connecting
+        /// Known to the mesh but not reachable from here right now.
+        case offline
+
+        /// Counts as "on the mesh right now" — drives the green dot and the online tally.
+        var isOnline: Bool {
+            switch self {
+            case .connected, .viaPeer: true
+            case .connecting, .offline: false
+            }
+        }
+        /// The trailing label: the method for a direct link ("LAN" / "Relay" / "Direct (STUN)"), the
+        /// bridging device for an indirect one ("via MacBook Pro"), or the pending / offline state.
+        var detail: String {
+            switch self {
+            case .connected(.direct): "Direct (STUN)"
+            case .connected(let t): t.label
+            case .viaPeer(let name): "via \(name)"
+            case .connecting: "Connecting…"
+            case .offline: "Offline"
+            }
+        }
+    }
+
+    /// One device on the mesh as this phone sees it — a Mac or cloud runner it dials directly, a
+    /// device it only learns of through another connected host, or this device itself. Powers the
+    /// per-device connection indicators in Settings ▸ Connection and Mesh Info.
+    struct MeshDevice: Identifiable, Equatable {
+        let id: String            // paired host: fingerprint; peer-only: full deviceID; self: "self"
+        let name: String
+        let kind: PeerKind
+        let reachability: MeshReachability
+        /// This iPhone/iPad itself — rendered as "This device", never removable.
+        var isSelf = false
+        /// A directly-paired host this phone dials — offers per-row unpair.
+        var isPairedHost = false
+    }
+
+    /// Whether two device identifiers name the same device. `PairedHost.fingerprint` is the first
+    /// 16 hex of a host's full `deviceID` (sha-256), while peer / runner-card records carry the full
+    /// id — so a match is "one is a prefix of the other" (≥16 chars, the fingerprint length).
+    private static func sameDevice(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        guard min(a.count, b.count) >= 16 else { return false }
+        return a.hasPrefix(b) || b.hasPrefix(a)
+    }
+
+    /// The transports this phone currently holds a live link over (deduped, across all hosts) — for
+    /// the mesh status detail line.
+    private var liveTransports: [SyncTransportHint] {
+        var seen = Set<SyncTransportHint>()
+        var result: [SyncTransportHint] = []
+        for conn in connections.values {
+            if let t = conn.connectivity.transport, seen.insert(t).inserted { result.append(t) }
+        }
+        return result
+    }
+
+    /// Whether this phone can reach the mesh at all — live if ANY host (a Mac OR a cloud runner) is
+    /// connected, so a phone that only talks to cloud runners over the relay still counts. Demo is
+    /// always "connected". This is the mesh-wide truth behind the redesigned Connection headline.
+    var isMeshConnected: Bool { demoMode || hasLiveConnection }
+
+    /// Every device on the mesh with this phone's reachability to it — self first, then online
+    /// devices (directly connected before reached-via-another), then connecting, then offline;
+    /// alphabetical within each group. Built entirely from state the phone already holds (the paired
+    /// registry + each live host's peer list), so it needs no wire change.
+    var meshDevices: [MeshDevice] {
+        let selfDevice = MeshDevice(
+            id: "self", name: deviceName, kind: .iphone,
+            reachability: isMeshConnected ? .connected(connectivity.transport ?? .lan) : .offline,
+            isSelf: true)
+
+        if demoMode {
+            let mac = MeshDevice(
+                id: "demo-mac", name: hostName.isEmpty ? "Demo Mac" : hostName, kind: .mac,
+                reachability: .connected(.lan), isPairedHost: true)
+            return [selfDevice, mac]
+        }
+
+        // Kind lookup by full deviceID, gathered from runner-presence cards + every host's roster.
+        var kindByID: [String: PeerKind] = [:]
+        for (hostID, presence) in runnerPresenceByHost { kindByID[hostID] = presence.kind }
+        for conn in connections.values {
+            for p in conn.meshPeers { kindByID[p.deviceID] = p.kind }
+        }
+        func kind(forFingerprint fp: String) -> PeerKind {
+            kindByID.first { Self.sameDevice($0.key, fp) }?.value ?? .mac
+        }
+
+        // 1. Every host this phone dials directly (Macs + cloud runners), from the paired registry.
+        var devices: [MeshDevice] = []
+        var pairedFingerprints: [String] = []
+        for host in IdentityStore.pairedHosts() {
+            let fp = host.fingerprint
+            pairedFingerprints.append(fp)
+            let reach: MeshReachability
+            switch connections[fp]?.connectivity {
+            case .connected(let t)?: reach = .connected(t)
+            case .connecting?, .reconnecting?: reach = .connecting
+            default:
+                // Not reachable directly — but maybe a host we ARE connected to sees it (a Mac behind
+                // a NAT the phone can't punch, reachable through another Mac): show that route.
+                reach = viaHostName(forFingerprint: fp).map(MeshReachability.viaPeer) ?? .offline
+            }
+            devices.append(MeshDevice(
+                id: fp, name: host.hostName.isEmpty ? "Mac" : host.hostName,
+                kind: kind(forFingerprint: fp), reachability: reach, isPairedHost: true))
+        }
+
+        // 2. Devices we only learn of through a connected host (the "via" rows): online peers in some
+        //    live host's roster that we don't dial ourselves, and that aren't this phone.
+        let myDeviceID = IdentityStore.deviceID()
+        var addedPeerIDs = Set<String>()
+        for conn in connections.values where conn.connectivity.isLive {
+            for p in conn.meshPeers where p.online {
+                guard p.deviceID != myDeviceID,
+                      !pairedFingerprints.contains(where: { Self.sameDevice($0, p.deviceID) }),
+                      addedPeerIDs.insert(p.deviceID).inserted
+                else { continue }
+                devices.append(MeshDevice(
+                    id: p.deviceID, name: p.label.isEmpty ? p.kind.displayName : p.label,
+                    kind: p.kind, reachability: .viaPeer(conn.hostName)))
+            }
+        }
+
+        func rank(_ r: MeshReachability) -> Int {
+            switch r {
+            case .connected: 0
+            case .viaPeer: 1
+            case .connecting: 2
+            case .offline: 3
+            }
+        }
+        let others = devices.sorted {
+            let (ra, rb) = (rank($0.reachability), rank($1.reachability))
+            if ra != rb { return ra < rb }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        return [selfDevice] + others
+    }
+
+    /// The name of a connected host whose roster reports the given (currently-undialed) host online —
+    /// i.e. we reach that host "by way of" this one. Nil when no connected host sees it.
+    private func viaHostName(forFingerprint fp: String) -> String? {
+        for conn in connections.values where conn.connectivity.isLive {
+            if conn.meshPeers.contains(where: { $0.online && Self.sameDevice($0.deviceID, fp) }) {
+                return conn.hostName
+            }
+        }
+        return nil
+    }
+
+    // MARK: Mesh status headline (mesh-wide "Connected")
+
+    /// The one-line mesh connection state for the Settings headline — "connected to the mesh in
+    /// general", not to any one Mac. Live if this phone reaches ANY mesh host (a Mac or a cloud
+    /// runner), so a phone that only talks to cloud runners over the relay still reads "Connected".
+    var meshStatusHeadline: String {
+        if isMeshConnected { return "Connected" }
+        if !isPaired { return "Not paired" }
+        switch connectivity {
+        case .connecting: return "Connecting…"
+        case .reconnecting: return "Reconnecting…"
+        default: return "Not connected"
+        }
+    }
+
+    /// The mesh headline's supporting detail: how many devices are reachable and over what transport,
+    /// or why nothing is.
+    var meshStatusDetail: String {
+        if demoMode { return "Demo mesh" }
+        if !isPaired { return "Scan a Mac's QR code to join a mesh" }
+        if isMeshConnected {
+            let others = meshDevices.filter { !$0.isSelf }
+            let online = others.filter { $0.reachability.isOnline }.count
+            let count = "\(online) of \(others.count) device\(others.count == 1 ? "" : "s") online"
+            let transports = liveTransports.map(\.label).sorted().joined(separator: ", ")
+            return transports.isEmpty ? count : "\(count) · \(transports)"
+        }
+        switch connectivity {
+        case .connecting, .reconnecting: return "Reaching your mesh…"
+        default: return "No mesh devices reachable"
+        }
     }
 
     /// Whether the composer should offer "Auto (Mesh)" for the project the phone has selected:
@@ -377,6 +573,27 @@ final class RemoteStore: ObservableObject {
     private var openSessionHostID: String?
     @Published private(set) var openEvents: [AgentEvent] = []
     @Published private(set) var openApprovals: [ApprovalRequest] = []
+
+    /// Stall ids the user acted on locally (Kill / Keep-waiting) before the host's authoritative
+    /// resolution note has arrived — an optimistic set so the alert row retires its buttons
+    /// immediately. The host's resolution note (carried in `openEvents`) is the durable signal;
+    /// `resolvedStalls` unions the two. Mirrors the Mac's `AppStore.resolvedStalls`.
+    @Published private var locallyResolvedStalls: Set<String> = []
+
+    /// Stall ids whose "host command looks hung" alert has been closed out — resolved locally
+    /// (optimistic) or by a resolution note (`ProcessStallNote.resolution != nil`) in the open
+    /// transcript. The transcript's alert row reads this to retire its Kill / Keep-waiting buttons
+    /// once the alert is done. Scans only the open transcript, and only a (rare) alert row reads it.
+    var resolvedStalls: Set<String> {
+        var ids = locallyResolvedStalls
+        for event in openEvents {
+            if case .note(let note) = event.kind, let stall = note.processStall,
+               stall.resolution != nil {
+                ids.insert(stall.id)
+            }
+        }
+        return ids
+    }
 
     /// The open session is blocked on an approval whose details haven't arrived yet — the state
     /// right after opening from a Live Activity or notification while the channel is still
@@ -660,7 +877,7 @@ final class RemoteStore: ObservableObject {
         case .sendInput, .startChat, .captureTodo, .dispatchTodo, .setTodoStatus, .deleteTodo,
              .renameSession, .setFavorite, .setArchived, .deleteSession, .discard, .integrate,
              .interrupt, .cancelQueuedMessage, .setSessionModel, .setSessionEffort, .setSessionAuto,
-             .setSessionAutoShip, .setSessionShipBranch, .approvalRespond:
+             .setSessionAutoShip, .setSessionShipBranch, .approvalRespond, .resolveProcessStall:
             return true
         default:
             return false
@@ -1712,13 +1929,13 @@ final class RemoteStore: ObservableObject {
         connections.removeAll()
     }
 
-    /// Connect to every paired Mac at once (mesh P3 multiplexer): each `HostConnection` runs its own
-    /// IK reconnect (Relay-first when configured, with backoff), so all your Macs are live simultaneously and the
-    /// switcher flips between them instantly. Idempotent — an already-live connection is left alone;
-    /// an offline one (re)dials. Connections for since-unpaired Macs are dropped. The launch +
-    /// "Reconnect" path.
-    /// `preferRelay` remains as a source-compatible hint for App Intent callers; Relay-enabled
-    /// hosts now use that fast baseline for foreground and background reconnects alike.
+    /// Connect to every mesh host at once (mesh P3 multiplexer): each `HostConnection` runs its own
+    /// IK reconnect (direct-first — LAN/tailnet — with Relay as the immediate fallback, backoff on
+    /// failure), so all your Macs and cloud runners are live simultaneously and the switcher flips
+    /// between them instantly. Idempotent — an already-live connection is left alone; an offline one
+    /// (re)dials. Connections for since-unpaired hosts are dropped. The launch + "Reconnect" path.
+    /// `preferRelay` is a source-compatible hint for App-Intent / quick-approve callers that forces
+    /// the Relay baseline first (see `HostConnection.buildCandidates`).
     func reconnect(preferRelay: Bool = false) {
         let hosts = IdentityStore.pairedHosts()
         guard !hosts.isEmpty else { connectivity = .unpaired; return }
@@ -2399,6 +2616,14 @@ final class RemoteStore: ObservableObject {
     /// Throw away the session's branch/worktree without landing it (the Mac's Discard…).
     func discard(_ id: SessionID) { send(.discard(id)) }
     func interrupt(_ id: SessionID) { send(.interrupt(id)) }
+    /// Resolve a live "host command looks hung" alert — the transcript's Kill (`kill: true`, tears
+    /// down the command's process tree) / Keep-waiting (`kill: false`, dismiss) buttons. Optimistically
+    /// marks the alert resolved so its buttons retire at once; the host then emits the authoritative
+    /// resolution note. Mirrors the Mac's `AppStore.resolveProcessStall`.
+    func resolveProcessStall(_ stallID: String, kill: Bool, inSession id: SessionID) {
+        locallyResolvedStalls.insert(stallID)
+        send(.resolveProcessStall(id, stallID: stallID, kill: kill))
+    }
     /// Cancel one queued (not-yet-sent) follow-up by id — the phone's per-message ✕.
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) { send(.cancelQueuedMessage(id, messageID)) }
 
@@ -2525,7 +2750,8 @@ final class RemoteStore: ObservableObject {
              .integrate(let id, _), .renameSession(let id, _), .setFavorite(let id, _),
              .setArchived(let id, _), .setSessionModel(let id, _), .setSessionEffort(let id, _),
              .setSessionAuto(let id, _), .setSessionAutoShip(let id, _), .setSessionShipBranch(let id, _),
-             .sendInput(let id, _), .cancelQueuedMessage(let id, _), .fetchDiff(let id):
+             .sendInput(let id, _), .cancelQueuedMessage(let id, _), .fetchDiff(let id),
+             .resolveProcessStall(let id, _, _):
             connection(owningSession: id)?.send(msg)
 
         // Project-owning intents → the Mac that has this project.
@@ -2758,6 +2984,15 @@ final class RemoteStore: ObservableObject {
             demoUpdateSession(id) { $0.demoCopy(autoShip: autoShip) }
         case .setSessionShipBranch(let id, let branch):
             demoUpdateSession(id) { $0.demoCopy(shipBranch: .some(branch)) }
+        case .resolveProcessStall(let id, let stallID, let kill):
+            // No real command runs in demo; echo the resolution note so the alert row retires just
+            // as it would against a live host (its `resolution` unions into `resolvedStalls`).
+            demoAppend(id, .note(NoteEvent(
+                text: kill ? "Killed the stalled command." : "Dismissed the stall alert.",
+                icon: kill ? "xmark.octagon" : "clock",
+                processStall: ProcessStallNote(
+                    id: stallID, label: "", pidCount: 1, idleSeconds: 0,
+                    resolution: kill ? "killed" : "dismissed"))))
         case .hello, .listSessions, .listDashboard, .subscribe, .unsubscribe,
              .ping, .cancelQueuedMessage, .fetchDiff, .fetchTranscript, .listPeers,
              .addressUpdate, .meshRoster,
