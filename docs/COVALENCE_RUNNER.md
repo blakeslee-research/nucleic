@@ -82,6 +82,18 @@
 > `POST /prune` (DO) deletes stopped registry rows — Settings ▸ "Delete stopped" drives it. The
 > 410 client path survives only for runners on older images and no longer claims success just
 > because some other cloud peer is live.
+> **Follow-up, same day — the wake↔orphan loop is closed at both ends.** (5) The pool's
+> *targeted* wake (`/wake {instanceId}`, the relay-presence hook's path) now **declines** a
+> dead/stale slot (`identityRotated`) instead of rebooting it: a reboot mints a fresh
+> in-container identity that can never serve the room the device is dialing, so it only
+> manufactured orphans (a wedged-but-alive runner that resumes heartbeating now recovers
+> instead of being fenced; a bare untargeted wake still behaves like `provision`). (6) Devices
+> now revoke **every** disconnected `.cloud` tombstone once observed disconnected past a 5-min
+> grace (`AppStore.cloudRunnerRevokeGrace`, stamped by the peer-presence stream — not
+> `lastSeenAt`, which only updates on connect), replacing the "spare the newest" policy that
+> kept exactly one dead identity dialing (and wake-nudging) forever. Scale-from-zero is
+> device-driven: a parked dispatch provisions/adopts via `provisionAndJoinRunner`, which
+> completes the join — the presence hook alone can't, so it no longer boots anything.
 >
 > **(2026-07-18) Scaling model reshaped — fleet of runner peers, not sandboxes in one host.** The
 > "Maximum containers" setting became **"Maximum runners"** (`nucleic.runner.maxRunners`). A pool
@@ -504,9 +516,13 @@ no load balancer in the control plane.
 - **Scale-to-zero.** The DO alarm reaps runners uniformly: idle (zero sessions past
   `idleTimeoutSeconds` — parity with `ContainerManager`'s idle timers), dead (silent past the
   staleness window, with a longer `BOOT_GRACE_MS` while a runner is still cold-pulling its image),
-  or over a lowered cap (drained oldest-first, never evicting live work). A slept runner's room→
-  pool→instance mapping (from its heartbeats) lets the relay-presence wake hook reboot that exact
-  slot; per-boot identity rotation means it rejoins as a fresh peer.
+  or over a lowered cap (drained oldest-first, never evicting live work). Scale-*up* from zero is
+  device-driven only: a parked dispatch calls `provision` and the device completes the mesh join
+  (adopting any ready-but-unjoined runner first). The relay-presence wake hook is a no-op beyond
+  confirming a live slot — it **declines** to reboot a dead one (`identityRotated`), because
+  per-boot identity rotation means a reboot could never serve the room the device was dialing
+  (see the 2026-07-19 note); devices likewise revoke disconnected `.cloud` tombstones after a
+  5-minute grace so dead rooms stop being dialed at all.
 
 ## 8. Control plane (`cloud/nucleic-runner`)
 

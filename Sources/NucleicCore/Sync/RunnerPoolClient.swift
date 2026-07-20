@@ -92,8 +92,11 @@ public actor RunnerPoolClient {
         return json["instanceId"] as? String
     }
 
-    /// Wake a slept runner (provision-by-another-name; the relay presence hook calls the same
-    /// pool verb server-side, targeting the specific runner slot whose room saw a client).
+    /// Bare (untargeted) pool wake — provision-by-another-name: ensure one more runner under
+    /// the cap. Note the relay presence hook's *targeted* wake is different: the pool declines
+    /// to reboot a dead slot there (`identityRotated`), because a reboot mints a fresh identity
+    /// that can never serve the room the device was dialing — capacity returns through
+    /// `provision` + the device-side adopt/join choreography instead.
     public func wake() async throws {
         _ = try await authed("POST", "/v1/pool/wake")
     }

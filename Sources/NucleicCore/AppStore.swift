@@ -8602,6 +8602,21 @@ public final class AppStore: ConflictArbiter {
     /// from the composer / a mesh dispatch) share one in-flight run rather than racing two boots.
     private var runnerProvisionTask: Task<Bool, Never>?
 
+    /// When THIS device first observed each paired `.cloud` peer disconnected (cleared on
+    /// reconnect). A runner's identity is minted per boot, so a disconnected cloud peer can
+    /// never come back — once the stamp ages past ``cloudRunnerRevokeGrace`` its tombstone is
+    /// revoked, which stops the dialer's reconnect loop (and with it the relay-presence wake
+    /// nudges against a room no boot will ever serve again). `lastSeenAt` can't drive this: it
+    /// only updates on connect, so a long-lived connection that drops would look instantly old.
+    private var cloudPeerDisconnectedSince: [String: Date] = [:]
+    /// Pending delayed prune of aged cloud tombstones; single-flight, re-armed while any
+    /// disconnected cloud peer is still inside its grace window.
+    private var cloudTombstonePruneTask: Task<Void, Never>?
+    /// How long a disconnected cloud runner identity is kept before its tombstone is revoked —
+    /// long enough that a transient relay drop reconnects first (reconnect backoff caps at
+    /// 30 s), short enough that dead identities stop being dialed promptly.
+    static let cloudRunnerRevokeGrace: TimeInterval = 300
+
     /// Whether a Covalence Cloud runner is presence-live on the mesh right now (a connected
     /// `.cloud` peer). Drives "is a runner already up?" decisions in the auto-provision paths.
     public var hasLiveCloudRunnerPeer: Bool {
@@ -8744,21 +8759,64 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Per-boot identity rotation (docs/COVALENCE_RUNNER.md §3: the runner's Noise private key
-    /// stays inside its ephemeral container) means a runner that sleeps and is later woken comes
-    /// back as a *new* `.cloud` peer, leaving its prior identity an offline tombstone — an offline
-    /// cloud identity therefore never reconnects. With a fleet of runners, **keep every live one**
-    /// (each is its own mesh peer) and revoke the dead tombstones. A currently-connected peer is
-    /// never revoked, and the freshest peer is spared too so this — called right after a join —
-    /// can't race-revoke a runner that just joined but whose presence hasn't propagated yet.
+    /// stays inside its ephemeral container) means a runner that stops or is rebooted leaves its
+    /// prior identity an offline tombstone that can never reconnect. Revoke every disconnected
+    /// `.cloud` peer that has been observed disconnected past ``cloudRunnerRevokeGrace`` — this
+    /// is what stops the dialer's reconnect loop against dead rooms. A currently-connected peer
+    /// is never revoked, and the grace window (measured from when THIS device first saw the
+    /// disconnect, and from `pairedAt` for a just-joined runner whose first dial is still in
+    /// flight) protects transient relay drops. The old "spare the newest tombstone" policy kept
+    /// exactly one dead identity dialing forever — the perpetual wake-nudge source.
     private func pruneStaleCloudRunnerPeers() async {
-        let cloud = pairedDevices.filter { $0.kind == .cloud }
-        guard cloud.count > 1 else { return }
+        // Drop bookkeeping for identities no longer paired (revoked elsewhere).
+        let paired = Set(pairedDevices.map(\.deviceID))
+        cloudPeerDisconnectedSince = cloudPeerDisconnectedSince.filter { paired.contains($0.key) }
         let connected = inboundConnectedDeviceIDs
             .union(Set(meshPeers.filter(\.connected).map(\.deviceID)))
-        let newest = cloud.max(by: { ($0.lastSeenAt ?? .distantPast) < ($1.lastSeenAt ?? .distantPast) })?
-            .deviceID
-        for device in cloud where device.deviceID != newest && !connected.contains(device.deviceID) {
+        let cutoff = now().addingTimeInterval(-Self.cloudRunnerRevokeGrace)
+        for device in pairedDevices where device.kind == .cloud {
+            guard !connected.contains(device.deviceID),
+                  device.pairedAt < cutoff,
+                  let since = cloudPeerDisconnectedSince[device.deviceID], since < cutoff
+            else { continue }
+            cloudPeerDisconnectedSince.removeValue(forKey: device.deviceID)
+            meshDiag(.peer, "revoking rotated cloud runner identity",
+                detail: meshHostLabel(device.deviceID))
             await revokeDevice(device.deviceID)
+        }
+    }
+
+    /// Fold a presence update into the cloud-tombstone bookkeeping: stamp a `.cloud` peer the
+    /// first time it's observed disconnected, clear it on reconnect, and arm the delayed prune
+    /// while any stamp is outstanding. Called from the peer-presence stream.
+    private func trackCloudRunnerDisconnects(_ peers: [PeerClient.PeerPresence]) {
+        var outstanding = false
+        for peer in peers where peer.kind == .cloud {
+            if peer.connected {
+                cloudPeerDisconnectedSince.removeValue(forKey: peer.deviceID)
+            } else {
+                if cloudPeerDisconnectedSince[peer.deviceID] == nil {
+                    cloudPeerDisconnectedSince[peer.deviceID] = now()
+                }
+                outstanding = true
+            }
+        }
+        if outstanding { scheduleCloudRunnerTombstonePrune() }
+    }
+
+    /// Arm the delayed tombstone prune (single-flight). Fires just past the grace window so the
+    /// prune's age check passes on the stamps that scheduled it; re-arms while any disconnected
+    /// cloud peer remains inside its grace (its stamp will be old enough on the next pass).
+    private func scheduleCloudRunnerTombstonePrune() {
+        guard cloudTombstonePruneTask == nil else { return }
+        cloudTombstonePruneTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.cloudRunnerRevokeGrace + 15))
+            guard let self, !Task.isCancelled else { return }
+            self.cloudTombstonePruneTask = nil
+            await self.pruneStaleCloudRunnerPeers()
+            if !self.cloudPeerDisconnectedSince.isEmpty {
+                self.scheduleCloudRunnerTombstonePrune()
+            }
         }
     }
 
@@ -9122,6 +9180,9 @@ public final class AppStore: ConflictArbiter {
         resolveMacPairing(false)  // a confirm can't outlive the server it arrived on
         peerPresenceTask?.cancel()
         peerPresenceTask = nil
+        cloudTombstonePruneTask?.cancel()
+        cloudTombstonePruneTask = nil
+        cloudPeerDisconnectedSince = [:]
         tailnetAddressTask?.cancel()
         tailnetAddressTask = nil
         transcriptSyncTicker?.cancel()
@@ -9279,6 +9340,10 @@ public final class AppStore: ConflictArbiter {
                 guard let self, !Task.isCancelled else { break }
                 self.recordMeshPeerChanges(from: self.meshPeers, to: peers)
                 self.meshPeers = peers
+                // Rotated-identity cleanup: a disconnected `.cloud` peer can never come back
+                // (per-boot identity rotation), so stamp it and revoke after the grace window —
+                // otherwise the dialer's reconnect loop wake-nudges its dead room forever.
+                self.trackCloudRunnerDisconnects(peers)
                 await self.reconcileTranscriptSync()
             }
         }
