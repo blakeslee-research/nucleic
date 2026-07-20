@@ -1,7 +1,7 @@
 name: Build runner image
 
-# Builds the Covalence runner image (docs/COVALENCE_RUNNER.md §2, §9 — nucleic-sandbox +
-# nucleicd) and pushes it to Cloudflare's OWN managed registry
+# Builds the Covalence runner image (docs/COVALENCE_RUNNER.md §2, §9; docs/NAROS.md N3 —
+# naros-agent + nucleicd) and pushes it to Cloudflare's OWN managed registry
 # (registry.cloudflare.com/<account-id>/nucleic-runner) — the image the `containers` block in
 # cloud/nucleic-runner/wrangler.jsonc references (§0.2 item 3b). NOT GHCR: Wrangler / Cloudflare
 # Containers can't pull a container image from GHCR without an extra `wrangler containers
@@ -14,15 +14,22 @@ name: Build runner image
 #      inside the pinned swift toolchain container (scripts/build-nucleicd-linux.sh — installs
 #      the SDK with a pinned checksum and gives its sysroot the SQLite that GRDB links).
 #   2. Boot-smoke the binary against the deployed relay (must enroll, listen, mint a pairing code).
-#   3. `docker build` it onto the nucleic-sandbox base (which must have its linux/amd64 variant —
-#      sandbox-image.yml publishes the multi-arch index) and `wrangler containers push` it.
+#   3. `docker build` it onto the naros-agent base (naros.yml publishes the multi-arch index;
+#      the amd64 slice is taken here) and `wrangler containers push` it.
 #
 # Cloudflare Containers run linux/amd64 ONLY, so this image is single-arch on purpose; a
 # self-hosted arm64 box runs `nucleicd` natively instead (no container needed).
 #
-# The nucleic-sandbox FROM base still lives on GHCR, but it's pulled only at BUILD time here (by
+# The naros-agent FROM base still lives on GHCR, but it's pulled only at BUILD time here (by
 # Docker, authed with the workflow's GITHUB_TOKEN — permissions: packages: read), never by
 # Cloudflare. The runner image Cloudflare pulls is fully self-contained in the managed registry.
+#
+# Sequencing (NAROS.md N2 caution, inherited by N3): the FROM tag
+# `naros-agent:<os/VERSION>` exists only after naros.yml has run green and pushed the
+# index. The preflight below fails fast with a pointed message when it hasn't — rerun this
+# workflow once naros.yml is green. It also asserts the Dockerfile's NAROS_VERSION default
+# equals os/VERSION (the §8 lockstep: the version constant collapses to one file, and the
+# forced Dockerfile edit on a bump is what naturally retriggers this build).
 #
 # Setup: add a CLOUDFLARE_API_TOKEN repo secret (Workers Scripts:Edit — that permission group
 # includes Cloudflare Containers image/registry writes — scoped to this account). The account id
@@ -74,6 +81,45 @@ jobs:
           tag="${{ github.event.inputs.tag || env.IMAGE_TAG }}"
           echo "image=registry.cloudflare.com/${CLOUDFLARE_ACCOUNT_ID}/nucleic-runner" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR (to pull the naros-agent FROM base only)
+        # Read-only: the base image lives on GHCR and may be private. This authenticates the
+        # preflight inspect below and the `FROM ghcr.io/…/naros-agent` pull in the docker build.
+        # The GITHUB_TOKEN with packages: read can pull same-owner packages. Nothing is pushed
+        # to GHCR.
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Preflight the narOS base (lockstep + availability)
+        # Fail fast — before the (slow) Swift cross-build — when either half of the narOS
+        # version contract is broken:
+        #   1. Lockstep (NAROS.md §8): the Dockerfile's NAROS_VERSION default must equal
+        #      os/VERSION, so the runner can never silently build on a stale base.
+        #   2. Sequencing (NAROS.md N2/N3): the naros-agent tag must already be published
+        #      with an amd64 slice — it exists only after naros.yml ran green. When it
+        #      isn't, this is an ordering problem, not a defect: rerun after naros.yml.
+        run: |
+          ver="$(cat os/VERSION)"
+          pinned="$(sed -n 's/^ARG NAROS_VERSION=\(.*\)$/\1/p' containers/nucleic-runner/Dockerfile)"
+          if [ "$pinned" != "$ver" ]; then
+            echo "::error::containers/nucleic-runner/Dockerfile pins NAROS_VERSION=${pinned:-<missing>} but os/VERSION is ${ver} — bump the Dockerfile ARG in lockstep (NAROS.md §8)"
+            exit 1
+          fi
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          base="ghcr.io/${owner}/naros-agent:${ver}"
+          if ! docker manifest inspect "$base" > /tmp/base-manifest.json 2>/tmp/base-manifest.err; then
+            cat /tmp/base-manifest.err
+            echo "::error::narOS base ${base} is not published — naros.yml must run green (pushing the multi-arch index) before this workflow can build the runner. Rerun once it has (NAROS.md N2 sequencing caution)."
+            exit 1
+          fi
+          if ! grep -q '"architecture": *"amd64"' /tmp/base-manifest.json; then
+            echo "::error::narOS base ${base} has no linux/amd64 slice — Cloudflare Containers are amd64-only; check the naros.yml rootfs matrix"
+            exit 1
+          fi
+          echo "base ${base} present with amd64 slice; lockstep OK (${ver})"
 
       - name: Build static linux/amd64 nucleicd
         run: |
@@ -138,16 +184,6 @@ jobs:
           fi
           grep -q 'listening on: relay' /tmp/smoke.log
           grep -q 'nucleic://pair' /tmp/smoke.log
-
-      - name: Log in to GHCR (to pull the nucleic-sandbox FROM base only)
-        # Read-only: the base image lives on GHCR and may be private. This authenticates the
-        # `FROM ghcr.io/…/nucleic-sandbox` pull in the docker build below. The GITHUB_TOKEN with
-        # packages: read can pull same-owner packages. Nothing is pushed to GHCR.
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build image (linux/amd64)
         # Native amd64 build on the amd64 runner; loads into the local Docker daemon so

@@ -1,7 +1,28 @@
 # narOS — the Nucleic Agent Runtime OS
 
 **Status: N2 implemented (image layer + host-side swap), pending its first CI build +
-the M3 dogfood gates.** The agent tier now exists end-to-end in-tree: `os/images/agent/`
+the M3 dogfood gates; N3 (runner) implemented in-tree, pending the same CI sequencing.**
+N3 state: `containers/nucleic-runner/Dockerfile` is rebased `FROM
+ghcr.io/abkslm/naros-agent:${NAROS_VERSION}` (default = `os/VERSION`, amd64 slice) — it
+keeps the `nucleicd` COPY/ENTRYPOINT + `WITH_TAILSCALE` arg (tailscale suite bumped
+bookworm→trixie; the not-yet-live `naros.sources` hosted-repo entry is parked around its
+`apt-get update`), and stamps the runner tier directly (`VARIANT_ID=runner` + manifest
+`.tier`, since the `naros-tier-runner` meta needs the hosted repo). `runner-image.yml` now
+preflights BOTH the `NAROS_VERSION` ↔ `os/VERSION` lockstep and the published-base
+availability (fails fast with the N2 sequencing message when `naros.yml` hasn't pushed the
+tag yet); a Swift test (`narosVersionLockstepAcrossPins`) holds `os/VERSION`,
+`Project.swift`'s pin, and the runner `ARG` in lockstep locally. **NASH ride-along**
+(NASH.md §7.3): on a narOS host (`/etc/os-release` `ID=naros` —
+`CommandInterceptor.hostIsNarOS`), host-run Claude sessions (`RunSpec.container = nil`,
+exactly the runner's mode) now register the git/gh/command/shell report routes and wire
+`hookEnv` at the loopback approval server, so nash — already `/bin/sh` via the base divert
+— streams exec/data-flow events into the feed with no shim seeding; git/gh observation
+returns via `observeShellEvent`'s argv convergence. Codex/Grok host runs still start no
+approval server (observation there is a follow-up). Remaining for N3 exit: naros.yml green
+→ rerun runner-image.yml (preflight enforces the order) → Cloudflare push + Worker roll →
+a Covalence session end-to-end on narOS with the amd64 event stream in the feed.
+
+Prior status (N2): the agent tier now exists end-to-end in-tree: `os/images/agent/`
 builds `naros-agent` as an OCI **layer** FROM the imported naros-base (naros-tier-agent
 meta = the Debian half incl. sudo/gh/yq; NodeSource Node 22; rustup + stable; Go 1.26.5
 pinned+checksummed; mise; warm caches under `/opt/cache` wired via
@@ -344,6 +365,14 @@ PID-1 swap to naros-init (§5). `containers/nucleic-sandbox/` is retired in favo
 its `nucleicd` COPY/ENTRYPOINT and the `WITH_TAILSCALE` arg; the Cloudflare
 managed-registry push pipeline (`runner-image.yml`) is unchanged. The runner inherits
 nash, naros identity, and the agent-UX layer with zero further work.
+
+Implemented (N3): the base pin is `ARG NAROS_VERSION` (default = `os/VERSION`; the §8
+lockstep is asserted by a `runner-image.yml` preflight AND a Swift test), the image stamps
+`VARIANT_ID=runner` + manifest `.tier = "runner"` directly (the `naros-tier-runner` meta
+waits on the hosted repo), and the preflight also verifies the base tag is published with
+an amd64 slice before the expensive build — encoding the "naros.yml first" sequencing.
+Host-side, nucleicd detects its narOS home via `CommandInterceptor.hostIsNarOS` and wires
+nash observation for host-run sessions (see NASH.md §7.3).
 
 ### 7.3 `linux_container`
 

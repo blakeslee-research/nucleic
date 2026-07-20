@@ -260,6 +260,28 @@ public enum CommandInterceptor {
         ]
     }
 
+    /// Whether THIS process is itself running inside a narOS rootfs — `/etc/os-release` says
+    /// `ID=naros` (docs/NAROS.md §2.3). True for `nucleicd` on the `naros-runner` image
+    /// (NAROS.md N3), where the host-of-record container IS the agent sandbox
+    /// (`RunSpec.container = nil`) and `/bin/sh` is already nash via the base image's divert.
+    /// Host-run backends use this to wire the nash observation env — and register the report
+    /// routes — for otherwise-unsandboxed spawns: with no `ContainerSpec` there is no shim
+    /// seeding on that surface, so the forced shell is its one interception layer
+    /// (docs/NASH.md §7.3). Always false on macOS (the user's real Mac is a non-goal,
+    /// NASH.md §1) and on non-narOS Linux hosts, where the emitted env would be inert anyway.
+    public static let hostIsNarOS: Bool = isNarOSRelease(
+        (try? String(contentsOfFile: "/etc/os-release", encoding: .utf8)) ?? "")
+
+    /// `ID=naros` parse of an os-release document (factored from ``hostIsNarOS`` for tests).
+    /// os-release values may be quoted; `ID_LIKE=debian` must not match.
+    static func isNarOSRelease(_ contents: String) -> Bool {
+        for line in contents.split(separator: "\n") where line.hasPrefix("ID=") {
+            return line.dropFirst(3).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                == "naros"
+        }
+        return false
+    }
+
     private static func base64(_ s: String) -> String {
         Data(s.utf8).base64EncodedString()
     }
