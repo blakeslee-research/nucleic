@@ -35,6 +35,8 @@ impl CommandLineArgs {
     fn try_parse_from(itr: impl IntoIterator<Item = String>) -> Result<Self, clap::Error> {
         let mut args: Vec<String> = itr.into_iter().collect();
 
+        Self::hoist_short_flags_before_c_command(&mut args);
+
         // In bash, `-c` treats `--` as an option terminator and takes its
         // command string from the first argument *after* `--`. (Other
         // value-taking flags like `-o` and `-O` instead consume `--` as their
@@ -76,6 +78,75 @@ impl CommandLineArgs {
         }
 
         Ok(this)
+    }
+
+    /// bash's `-c` does not bind to the token that immediately follows it:
+    /// short-option parsing simply continues, and the command string is the
+    /// first *operand*. So `bash -c -l 'echo hi'` runs `echo hi` as a login
+    /// shell, and `bash -c -e -u 'echo hi'` runs it with `-e -u` set. clap
+    /// instead binds `-c` to the very next token and rejects one that looks
+    /// like an option, failing every such invocation with
+    /// "a value is required for '-c <COMMAND>' but none was supplied".
+    ///
+    /// Move any short options sitting between the `-c` group and its command
+    /// string ahead of that group, so clap sees the equivalent ordering
+    /// (`-c -l cmd` → `-l -c cmd`). Only *short* options are hoisted: bash
+    /// itself rejects long options once short-option parsing has begun
+    /// (`bash -c --norc cmd` → "--: invalid option"). Anything not positively
+    /// identified as a short option (or its value) ends the scan, so a command
+    /// string is never mistaken for an option.
+    fn hoist_short_flags_before_c_command(args: &mut [String]) {
+        let Some(c_idx) = args.iter().position(|a| Self::has_pending_c_flag(a)) else {
+            return;
+        };
+
+        let mut cmd_idx = c_idx + 1;
+        while let Some(consumed) = args.get(cmd_idx).and_then(|a| Self::short_option_width(a)) {
+            cmd_idx += consumed;
+        }
+
+        // Nothing between `-c` and its value, or no value at all (let clap
+        // report the missing-value error as before).
+        if cmd_idx == c_idx + 1 || cmd_idx >= args.len() {
+            return;
+        }
+
+        // Slide the `-c` group down to sit immediately before its command.
+        args[c_idx..cmd_idx].rotate_left(1);
+    }
+
+    /// How many argv tokens `arg` occupies if it is a short-option group
+    /// (`-l`, `-eu`, `-o xtrace`, `-oxtrace`): 1 for a group that takes no
+    /// separate value, 2 when its trailing flag takes one from the next token.
+    /// `None` for anything that is not a pure short-option group — `--`, long
+    /// options, and operands (i.e. the command string).
+    fn short_option_width(arg: &str) -> Option<usize> {
+        let flags = arg.strip_prefix('-')?;
+        if flags.is_empty() || flags.starts_with('-') {
+            return None; // "-", "--", "--long"
+        }
+        let cmd = Self::command();
+        let takes_value = |ch: char| {
+            cmd.get_arguments()
+                .find(|a| a.get_short() == Some(ch))
+                .map(|a| {
+                    matches!(
+                        a.get_action(),
+                        clap::ArgAction::Set | clap::ArgAction::Append
+                    )
+                })
+        };
+
+        // Walk the group; the first value-taking flag consumes the rest of the
+        // token as an attached value, or the following token if there is none.
+        for (i, ch) in flags.char_indices() {
+            match takes_value(ch)? {
+                true if i + ch.len_utf8() == flags.len() => return Some(2),
+                true => return Some(1), // attached value, e.g. "-oxtrace"
+                false => (),
+            }
+        }
+        Some(1)
     }
 
     /// Returns true if `arg` is `-c` or a combined short-flag group ending in
@@ -774,6 +845,67 @@ mod tests {
         assert_eq!(parsed_args.command, Some("echo hi".to_string()));
         assert_eq!(parsed_args.script_args, ["--", "arg0"]);
         Ok(())
+    }
+
+    #[test]
+    fn parse_c_followed_by_short_flag() -> Result<()> {
+        // bash: `-c` keeps parsing short options; the command is the operand.
+        let parsed_args =
+            CommandLineArgs::try_parse_from(args(&["brush", "-c", "-l", "echo hi"]))?;
+        assert_eq!(parsed_args.command, Some("echo hi".to_string()));
+        assert!(parsed_args.login);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_c_followed_by_several_short_flags() -> Result<()> {
+        let parsed_args =
+            CommandLineArgs::try_parse_from(args(&["brush", "-c", "-e", "-u", "echo hi", "arg0"]))?;
+        assert_eq!(parsed_args.command, Some("echo hi".to_string()));
+        assert!(parsed_args.exit_on_nonzero_command_exit);
+        assert!(parsed_args.treat_unset_variables_as_error);
+        assert_eq!(parsed_args.script_args, ["arg0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_c_followed_by_short_flag_and_double_dash() -> Result<()> {
+        let parsed_args =
+            CommandLineArgs::try_parse_from(args(&["brush", "-c", "-l", "--", "echo hi"]))?;
+        assert_eq!(parsed_args.command, Some("echo hi".to_string()));
+        assert!(parsed_args.login);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_c_followed_by_value_taking_flag() -> Result<()> {
+        // `-o` takes "xtrace" with it; the command is still the first operand.
+        let parsed_args =
+            CommandLineArgs::try_parse_from(args(&["brush", "-c", "-o", "xtrace", "echo hi"]))?;
+        assert_eq!(parsed_args.command, Some("echo hi".to_string()));
+        assert_eq!(parsed_args.enabled_options, ["xtrace"]);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_c_followed_by_flag_with_attached_value() -> Result<()> {
+        let parsed_args =
+            CommandLineArgs::try_parse_from(args(&["brush", "-c", "-oxtrace", "echo hi"]))?;
+        assert_eq!(parsed_args.command, Some("echo hi".to_string()));
+        assert_eq!(parsed_args.enabled_options, ["xtrace"]);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_c_with_command_value_unchanged_by_hoisting() -> Result<()> {
+        let parsed_args = CommandLineArgs::try_parse_from(args(&["brush", "-c", "echo hi"]))?;
+        assert_eq!(parsed_args.command, Some("echo hi".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_c_with_only_short_flags_after_it_still_errors() {
+        assert!(CommandLineArgs::try_parse_from(args(&["brush", "-c", "-l"])).is_err());
     }
 
     #[test]

@@ -205,7 +205,11 @@ docs/NASH.md                  # this doc
 - Accepts the bash-compatible invocation matrix we actually use: `nash -c <cmd>`,
   `nash -lc <cmd>`, `nash <script> [args]`, stdin scripts, `-e`/`-x`/`-o pipefail`
   passthrough. Login (`-l`) sources `/etc/profile` + profile.d so the existing
-  `nucleic-path.sh` PATH setup keeps working.
+  `nucleic-path.sh` PATH setup keeps working. `-c` follows bash's rule that short
+  options keep parsing after it and the command is the first *operand*, so
+  `nash -c -l <cmd>` / `nash -c -e -u <cmd>` run `<cmd>` (the fork normalizes the
+  ordering before clap sees it; clap alone would reject them for a missing
+  `-c` value).
 - Reads observation config from env at startup (all optional — absent config means
   "run silently as a plain shell"):
   - `NUCLEIC_SHELL_HOOK_URL` — event endpoint (`http://…/shell-event`)

@@ -5,8 +5,45 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
+
+/// Conservative floor for `sockaddr_un.sun_path` (104 on macOS, 108 on Linux),
+/// leaving room for the NUL terminator. A socket path over this fails to bind
+/// with "path must be shorter than SUN_LEN".
+const MAX_SOCKET_PATH: usize = 100;
+
+/// A fresh, uniquely named scratch directory for one test.
+///
+/// `$TMPDIR` is a long `/var/folders/…` path on macOS and can be set anywhere
+/// by the caller, so a socket placed under it can blow the `sun_path` limit —
+/// keeping the directory name short is necessary but not sufficient. Fall back
+/// to `/tmp` whenever the resulting socket path would not fit; the bind limit
+/// applies to the path we pass, and `/tmp` is short on every platform we run on.
+///
+/// Names combine the pid with a per-process counter, so concurrent test threads
+/// never collide; any leftover directory from an earlier run with a recycled
+/// pid is removed rather than inherited (a stale socket file would otherwise
+/// fail the bind with `AlreadyExists`).
+fn scratch_dir(prefix: &str) -> std::path::PathBuf {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let name = format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+
+    let dir = [std::env::temp_dir(), std::path::PathBuf::from("/tmp")]
+        .into_iter()
+        .map(|base| base.join(&name))
+        .find(|dir| dir.join("control.sock").as_os_str().len() <= MAX_SOCKET_PATH)
+        .expect("no temp base short enough for a unix socket path");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
 
 struct Sink {
     dir: std::path::PathBuf,
@@ -17,10 +54,10 @@ impl Sink {
     /// Starts a unix-socket HTTP sink; each posted batch is parsed and sent
     /// through the channel along with its Authorization header.
     fn start() -> Self {
-        let dir = std::env::temp_dir().join(format!("nash-test-{}-{:?}", std::process::id(), std::time::Instant::now()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("nash-test");
         let socket_path = dir.join("control.sock");
-        let listener = UnixListener::bind(&socket_path).unwrap();
+        let listener = UnixListener::bind(&socket_path)
+            .unwrap_or_else(|e| panic!("bind {} ({} bytes): {e}", socket_path.display(), socket_path.as_os_str().len()));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -91,6 +128,14 @@ impl Sink {
             }
         }
         events
+    }
+}
+
+impl Drop for Sink {
+    /// Don't leave the socket behind: a stale one under a recycled pid is what
+    /// turned a rerun into an `AlreadyExists` bind failure.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -413,8 +458,7 @@ fn pipe_sigpipe_consumer_exits_early() {
 #[test]
 fn pipe_preserves_binary_stream() {
     // Byte-for-byte integrity across a tapped pipe: md5 through nash must match bash.
-    let dir = std::env::temp_dir().join(format!("nash-pipebin-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("nash-pipebin");
     let src = dir.join("rand.bin");
     let data: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2654435761) >> 16) as u8).collect();
     std::fs::write(&src, &data).unwrap();
@@ -438,8 +482,7 @@ fn redirect_preserves_seek_semantics() {
     // A seeking writer (dd with seek=) must see a real, seekable fd — the file
     // must end up byte-identical to bash, proving nash didn't interpose a pipe.
     let sink = Sink::start();
-    let parent = std::env::temp_dir().join(format!("nash-seek-{}", std::process::id()));
-    std::fs::create_dir_all(&parent).unwrap();
+    let parent = scratch_dir("nash-seek");
     let script = "printf '0123456789' > f.bin; dd if=/dev/zero of=f.bin bs=1 seek=3 count=2 conv=notrunc 2>/dev/null; od -An -tx1 f.bin";
     let out = Command::new(env!("CARGO_BIN_EXE_nash"))
         .args(["-c", script])
@@ -455,12 +498,12 @@ fn redirect_preserves_seek_semantics() {
     let text = String::from_utf8_lossy(&out.stdout);
     let hex: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(hex, "30 31 32 00 00 35 36 37 38 39");
+    let _ = std::fs::remove_dir_all(&parent);
 }
 
 #[test]
 fn spool_fallback_when_socket_absent() {
-    let dir = std::env::temp_dir().join(format!("nash-spool-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = scratch_dir("nash-spool");
     let status = Command::new(env!("CARGO_BIN_EXE_nash"))
         .args(["-c", "echo spooled"])
         .env("NUCLEIC_SHELL_SOCKET", "/nonexistent/control.sock")
