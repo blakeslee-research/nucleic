@@ -260,11 +260,15 @@ export class RunnerPoolCore {
     return this.boot(this.nextSlot(instances), settings, instances);
   }
 
-  /** Reboot a specific runner slot — the relay-presence wake hook forwards `{instanceId}` when a
-   * device reconnects to a slept runner's room. An already-live-and-fresh slot is a no-op
-   * (`alreadyRunning`); a stale/stopped one re-boots with a bumped fencing epoch (any zombie
-   * still writing fences out via the 409 path). With no instanceId (e.g. a bare pool `wake`),
-   * behaves like `provision` — ensure one more runner under the cap. */
+  /** Handle a wake targeting a specific runner slot — the relay-presence hook forwards
+   * `{instanceId}` when a device dials a room with no host in it. A live-and-fresh slot is a
+   * no-op (`alreadyRunning` — the dialer's ordinary reconnect will land). Any other state is
+   * **declined**, not rebooted: a runner's mesh identity is minted per boot inside the
+   * container, so a reboot can never serve the room the device is dialing — it would only
+   * manufacture a mesh-orphan that holds a slot until reaped, gets re-woken by the next dial,
+   * and burns containers in a loop. Capacity returns through the device dispatch path
+   * (`provision`, which completes the mesh join and adopts unjoined runners). A bodyless wake
+   * (a pool-credential holder's explicit verb) still behaves like `provision`. */
   private async wake(body: { instanceId?: unknown } | null): Promise<Response> {
     if (typeof body?.instanceId !== "string") return this.provision();
     const instanceId = body.instanceId;
@@ -277,7 +281,7 @@ export class RunnerPoolCore {
     if (isLive) {
       return json({ instanceId, epoch: existing.epoch, alreadyRunning: true });
     }
-    return this.boot(instanceId, await this.settings(), instances);
+    return json({ instanceId, decision: "identityRotated" });
   }
 
   /** Start (or restart) a runner slot: bump the epoch, mint its instance token, drive the
