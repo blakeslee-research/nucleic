@@ -392,10 +392,11 @@ public enum HostBroadcast: Sendable {
     /// placeholder on each card without recomputing the model work themselves.
     case toolSummaries(SessionID, [ToolSummaryLine])
     /// A session's transcript was truncated in place — the owner reverted (undid) the chat to just
-    /// before a prior message (undo). `SyncHost` fans this out to that session's subscribers as
-    /// `HostMsg.transcriptReverted` so their mirrored transcript *shrinks* to the new tip instead of
-    /// waiting for a manual refetch — the revert converges the same way a new message does.
-    /// `throughSeq` is the transcript's new tip (0 ⇒ the whole transcript was cleared).
+    /// before a prior message (undo). `SyncHost` fans this out to *every* connected device as
+    /// `HostMsg.transcriptReverted` — not just this session's live subscribers — so any device that
+    /// holds a stored copy (a peer Mac's proactive mirror, a phone's offline cache) *shrinks* it to
+    /// the new tip instead of resurrecting the reverted tail on its next open. `throughSeq` is the
+    /// transcript's new tip (0 ⇒ the whole transcript was cleared).
     case transcriptReverted(SessionID, throughSeq: UInt64)
     /// A Mac is mid-pairing and needs allow/deny (mesh P4) — fanned out to control-scope clients so
     /// the phone that shared the join code can approve it (`HostMsg.macPairRequested`).
