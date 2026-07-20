@@ -9429,6 +9429,11 @@ public final class AppStore: ConflictArbiter {
         let monitor = MeshPathMonitor { [weak self] in
             Task { @MainActor in
                 guard let self, self.syncHost === host else { return }
+                // Kick the Covalence room socket to redial now if it's down: a cellular/WAN
+                // device reaches this Mac only while it's holding the relay room, so coming
+                // back online must not leave the room hostless for the redial backoff (up to
+                // 30s) or the watchdog interval.
+                self.syncRelayListener?.networkPathChanged()
                 await self.peerClient?.networkPathChanged()
                 await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
             }
@@ -10094,6 +10099,10 @@ extension AppStore: SyncHostBridge {
     /// replay instead of relying on best-effort live broadcasts.
     public func reconcileMeshAfterWake() async {
         guard syncHost != nil else { return }
+        // The relay room socket typically dies while asleep; redial it now so the Mac is back
+        // in its room immediately for cellular/WAN devices, rather than waiting out the redial
+        // backoff. A no-op when the socket survived the wake (leaves the healthy one in place).
+        syncRelayListener?.networkPathChanged()
         await peerClient?.refreshAfterWake()
         await peerClient?.setLocalAddresses(await currentLocalAddresses())
         meshDiag(.peer, "mesh reconciliation requested after wake")
