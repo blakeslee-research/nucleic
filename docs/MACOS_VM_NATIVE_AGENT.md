@@ -18,7 +18,7 @@ a stack of shims over those same frameworks.
 
 **Status:** implemented through §13 phases 1–4 (code + provisioning), **pending real-guest
 validation** (§13 phase 5 / §14). What exists: the guest agent (`guest/NucleicVMAgent` — its own
-SwiftPM package, macOS 14 floor — vsock listener, all §4 ops), the host side (`MacVMAgentClient` +
+SwiftPM package, macOS 27 floor — vsock listener, all §4 ops), the host side (`MacVMAgentClient` +
 the `VZVirtioSocketDevice` config + the ping-probe/fallback routing in `MacVMEngine+ComputerAgent`),
 the extended `mac_vm_computer` tool surface (`ax_*` actions + `ref`/`value`), the app-bundle build
 (`scripts/build-vm-agent.sh`), and provisioning Phase 7d (`scripts/provision-macos-guest.sh`). The
@@ -377,8 +377,8 @@ present.
 ## 12. Fit with the existing code (as built)
 
 - **`guest/NucleicVMAgent`** — the agent, as its own SwiftPM **package** (not a target of the main
-  one): the main package's platform floor is macOS 26 while the agent package keeps a lower macOS 14
-  floor, and SwiftPM has no per-target floors, so they're separate packages. Targets: `CVsock` (C shim
+  one): it's a separate package because it runs inside the guest and SwiftPM has no per-target
+  platform floors. Both it and the main package floor at macOS 27. Targets: `CVsock` (C shim
   — Swift's Darwin
   overlay doesn't surface `sockaddr_vm`), `VMAgentCore` (pure wire/keymap logic, unit-tested), and
   the `NucleicVMAgent` executable (`ApplicationServices`, `ScreenCaptureKit`, `CoreGraphics`,

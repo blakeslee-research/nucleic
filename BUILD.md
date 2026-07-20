@@ -174,9 +174,10 @@ The session sandbox runs each agent inside a Linux VM built **directly on Apple'
 [`containerization`](https://github.com/apple/containerization) framework** (the same framework
 Apple's `container` CLI is built on) — in-process, no external CLI or daemon. Consequences:
 
-- **Platform floor: macOS 26 (Tahoe) on Apple silicon.** The framework's in-process `vmnet`
-  networking — which the approval / git-hook callback flow depends on — requires it. `Package.swift`
-  sets the macOS deployment target to 26 and `package-app.sh` sets `LSMinimumSystemVersion` to 26.
+- **Platform floor: macOS 27 on Apple silicon.** The app uses macOS 27-only features; the
+  framework's in-process `vmnet` networking — which the approval / git-hook callback flow depends
+  on — needs macOS 26+, comfortably below this floor. `Package.swift` sets the macOS deployment
+  target to 27 and `package-app.sh` sets `LSMinimumSystemVersion` to 27.
   (`containerization` is a dependency of `NucleicCore` only, never of the iOS-linked
   `NucleicProtocol`, so the iPhone client's build is unaffected.)
 - **Entitlements.** Two, both in `signing/nucleic.entitlements`, applied at codesign time by

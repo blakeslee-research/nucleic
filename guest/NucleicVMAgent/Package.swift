@@ -3,16 +3,16 @@ import PackageDescription
 
 // The native in-guest automation agent for Nucleic's macOS VMs (docs/MACOS_VM_NATIVE_AGENT.md).
 //
-// A SEPARATE package from the main Nucleic one on purpose: the main package's platform floor is
-// macOS 26 (the host app's deployment floor), but this binary runs INSIDE the guest. SwiftPM has no
-// per-target platform floors, so the agent gets its own package with a macOS 14 floor so it can run
-// in the guest session (`SCScreenshotManager` is macOS 14+).
+// A SEPARATE package from the main Nucleic one on purpose: this binary runs INSIDE the guest, so it
+// has its own package rather than inheriting the host app's target. It floors at macOS 27 — the
+// guest images we provision are macOS 27, and the agent uses macOS 27-only features. (SwiftPM has no
+// per-target platform floors, which is the other reason for the split.)
 //
 // Built on the HOST (scripts/build-vm-agent.sh wraps it into a signed NucleicVMAgent.app) and baked
 // into the golden base image by scripts/provision-macos-guest.sh; never shipped with the host app.
 let package = Package(
     name: "NucleicVMAgent",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("27.0")],
     targets: [
         // C shim for the AF_VSOCK listener: `struct sockaddr_vm` (<sys/vsock.h>) isn't surfaced to
         // Swift by the Darwin overlay, so the socket/bind/listen dance lives in C.

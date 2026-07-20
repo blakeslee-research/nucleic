@@ -256,9 +256,10 @@ slips past the model check still fails at install with the same hint.
 model), or tooling like `ipsw.me`, the `ipsw` CLI, or `mist-cli`. The installed version + build are
 recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" in Settings.
 
-> **No macOS 27 SDK or deployment-target bump is needed** to install/run a 27 guest — the stable
-> `VZMacOSRestoreImage`/`VZMacOSInstaller`/`VZVirtualMachine` API (macOS 12→27) is version-agnostic and
-> `Virtualization.framework` is resolved at runtime from the host. The package stays at `.macOS(26)`.
+> **No macOS 27 deployment-target bump is needed *for the VM path itself*** to install/run a 27
+> guest — the stable `VZMacOSRestoreImage`/`VZMacOSInstaller`/`VZVirtualMachine` API (macOS 12→27) is
+> version-agnostic and `Virtualization.framework` is resolved at runtime from the host. (The package
+> nonetheless floors at `.macOS(27)` because the app uses macOS 27-only features elsewhere.)
 >
 > **Declarative first boot + host-side (HID) bootstrap — network-free.** On a macOS 27 host
 > installing a macOS 27+ guest, `buildBaseImage` publishes the clean install, then runs ONE
