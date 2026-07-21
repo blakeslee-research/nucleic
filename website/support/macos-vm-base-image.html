@@ -196,8 +196,8 @@
 
   <section id="what">
     <h2><span class="n">01</span>What the base image is</h2>
-    <p class="lede">The base image is a golden install of macOS. Nucleic builds it once, stores it in its Application Support folder, and makes every per-session VM a fast <strong>copy-on-write clone</strong> of it. Build and provision once. Reuse for every agent.</p>
-    <p>Each clone shares the base's disk blocks until it writes new ones, so a fresh VM spins up almost instantly. The slow work — installing and provisioning macOS — happens once, baked into the base. Everything an agent needs at runtime is already in that one image.</p>
+    <p class="lede">The base image is a golden install of macOS. Nucleic builds it once, stores it in its Application Support folder, and clones every per-session VM from it in seconds. Build and provision once. Reuse for every agent.</p>
+    <p>A fresh VM spins up almost instantly. The slow work — installing and provisioning macOS — happens once, baked into the base. Everything an agent needs at runtime is already in that one image.</p>
     <div class="callout note"><span class="lbl">Prerequisite</span>You'll need the macOS engine turned on before you can build. In <span class="ui">Settings ▸ Virtual Machines</span>, under <span class="ui">Virtualization engine</span>, turn on <span class="ui">macOS</span>. See <a href="/support/virtual-machines.html">Virtual machines: overview</a> for requirements and disk space.</div>
   </section>
 
@@ -255,7 +255,7 @@
     <h2><span class="n">05</span>Rebuilding / re-provisioning</h2>
     <p>Once you've built a base, the button changes to <span class="ui">Rebuild / re-provision base image</span>. Rebuild whenever the base needs to contain something new — most commonly:</p>
     <ul>
-      <li><strong>After you turn on the semantic AX agent</strong> — rebuilding installs <code>NucleicVMAgent</code> into the base and, on macOS&nbsp;27, writes its permission grants automatically. See <a href="/support/macos-vm-ax-agent.html">setting up AX-based computer use</a>.</li>
+      <li><strong>After you turn on the semantic AX agent</strong> — rebuilding puts the in-guest agent into the base and, on macOS&nbsp;27, grants its permissions automatically. See <a href="/support/macos-vm-ax-agent.html">setting up AX-based computer use</a>.</li>
     </ul>
     <div class="callout warn"><span class="lbl">Heads up</span>Keep plenty of free disk space — <strong>at least 64&nbsp;GB</strong>. Between the base image, the 14&nbsp;GB restore image, and each per-session clone, space adds up fast. And a build needs room to work.</div>
   </section>

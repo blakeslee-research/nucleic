@@ -195,7 +195,7 @@
 
   <section id="what">
     <h2><span class="n">01</span>About virtual machines</h2>
-    <p class="lede">Each macOS VM is a real, disposable Mac. It's an isolated per-session instance built on Apple's Virtualization framework, where <code>xcodebuild</code>, the simulators (<code>xcrun simctl</code>), and <code>codesign</code> run end to end without ever touching your host.</p>
+    <p class="lede">Each macOS VM is a real, disposable Mac. It's an isolated per-session instance where <code>xcodebuild</code>, the simulators (<code>xcrun simctl</code>), and <code>codesign</code> run end to end without ever touching your host.</p>
     <p>Why? Because two agents building on the same host get in each other's way. They corrupt each other's derived-data build output — one clobbers the other's intermediate files mid-compile, and both builds fail in confusing ways. Give each agent its own isolated Mac, and concurrent builds never collide. Every session compiles, simulates, and signs in its own clean environment.</p>
     <p>Agents use this through the <code>mac_vm_exec</code> tool — the per-agent alternative to the shared-host <code>host_exec</code>. Where <code>host_exec</code> runs commands directly on your Mac (shared by every session), <code>mac_vm_exec</code> runs them inside that session's own VM.</p>
     <p>Nucleic offers two kinds of VM, each with its own switch in <span class="ui">Settings ▸ Virtual Machines</span>:</p>
@@ -237,9 +237,9 @@
     <h2><span class="n">04</span>How a per-session VM works</h2>
     <p>The first time a session calls <code>mac_vm_exec</code>, Nucleic spins up a VM just for that session:</p>
     <ul>
-      <li><strong>Clone the golden base.</strong> Nucleic makes a copy-on-write clone of the base image. It's fast and space-efficient — unchanged blocks are shared with the base, not copied.</li>
-      <li><strong>Boot and connect.</strong> Nucleic boots the clone and connects to its native agent over virtio socket.</li>
-      <li><strong>Share the repo.</strong> The session's repository is mounted into the VM over virtiofs at the same absolute path it has on the host, so tools and build artifacts see one consistent project location.</li>
+      <li><strong>Clone the golden base.</strong> Every session's VM is cloned from the base image in seconds, and takes almost no extra disk to start.</li>
+      <li><strong>Boot and connect.</strong> Nucleic boots the clone and connects to it.</li>
+      <li><strong>Share the repo.</strong> The session's repository appears inside the VM at the same absolute path it has on the host, so tools and build artifacts see one consistent project location.</li>
     </ul>
     <p>When the VM sits idle (<strong>15 minutes</strong> by default), it stops to free RAM — but its disk persists, so the next turn reboots quickly instead of re-cloning from scratch. When the session ends or is interrupted, the clone is deleted. And if a crash leaves orphaned clones behind, they're cleaned up the next time the app launches.</p>
   </section>

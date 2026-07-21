@@ -198,8 +198,8 @@
     <p>Three things define a Control project:</p>
     <ul>
       <li><strong>Every session runs inside an isolated Linux sandbox.</strong> The agent's tools run in a per-session container — not loose on your Mac. See <a href="/support/sandboxes.html">how agent sandboxing works</a> for details.</li>
-      <li><strong>Git is observed with certainty.</strong> A git interceptor sits in front of the real <code>git</code> and <code>gh</code> tools and reports every mutating operation — commits, merges, conflicts — to Nucleic as structured <em>events</em>, not guesses parsed from command output. Nucleic knows what happened because the operation said so, not because it scraped a terminal.</li>
-      <li><strong>The control plane runs over a private <code>vsock</code> channel</strong> instead of a TCP port. No macOS firewall prompts, no exposed ports — approval and interceptor traffic never touches the network.</li>
+      <li><strong>Git is observed with certainty.</strong> Nucleic knows what an agent did to git — commits, merges, conflicts, pull requests — reported as they happen, not guessed at from terminal output.</li>
+      <li><strong>The agent's link to Nucleic never touches the network.</strong> No macOS firewall prompts, no open ports.</li>
     </ul>
     <p>Run an agent from an arbitrary folder and you get none of these guarantees: no sandbox, no certain git observation, no private control channel. Control adds all three.</p>
     <div class="callout note"><span class="lbl">The distinction</span>A project is either <strong>Control</strong> — Nucleic clones and manages it, and the guarantees above apply — or an ordinary folder you point an agent at. The features below exist only for Control projects. That's the whole reason to use one.</div>
@@ -251,7 +251,7 @@
     <p>A few additional toggles live under <span class="ui">Settings ▸ Control</span>. Leave the defaults unless you have a reason to change them:</p>
     <ul>
       <li><strong>Agent Lifecycle Protection</strong> — keeps a running agent's container from being torn down out from under it.</li>
-      <li><strong>Control plane over vsock</strong> — routes approval and interceptor traffic over <code>vsock</code> instead of a gateway TCP port. This is the default.</li>
+      <li><strong>Control plane over vsock</strong> — keeps the agent's link to Nucleic off the network entirely. This is the default.</li>
       <li><strong>Trace shell commands</strong> — records the shell commands agents run, for observability.</li>
     </ul>
   </section>

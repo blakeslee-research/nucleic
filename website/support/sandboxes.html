@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>How agent sandboxing works — Nucleic Support</title>
-<meta name="description" content="Nucleic runs every sandboxed coding session in its own lightweight Linux VM on Apple's containerization framework — isolated from your Mac and from every other session." />
+<meta name="description" content="Nucleic runs every sandboxed coding session in its own lightweight Linux VM — isolated from your Mac and from every other session." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -172,7 +172,7 @@
   <div class="wrap">
     <div class="kicker">Sandboxes</div>
     <h1>How agent <span class="em">sandboxing</span> works</h1>
-    <p class="lede">Every sandboxed session gets its own lightweight Linux VM, built on Apple's containerization framework. Isolated from your Mac. Isolated from every other session.</p>
+    <p class="lede">Every sandboxed session gets its own lightweight Linux VM. Isolated from your Mac. Isolated from every other session.</p>
   </div>
 </section>
 
@@ -196,8 +196,8 @@
   <section id="what">
     <h2><span class="n">01</span>What the sandbox is</h2>
     <p class="lede">When you sandbox a session, Nucleic runs the coding agent in its own isolated Linux VM. A fresh one for every session — created on demand, gone when the session ends.</p>
-    <p>The VM is built on Apple's in-process <strong>containerization framework</strong> — the same API behind Apple's <code>container</code> CLI. It isn't <strong>Docker</strong>, and there's <strong>no background daemon</strong>. Everything runs inside the Nucleic app process, so VMs are torn down when Nucleic quits and recreated on demand the next time you launch.</p>
-    <p>The agent runs as a container process, with its input and output carried over a <code>vsock</code> channel back to the host. So Nucleic drives a sandboxed agent exactly as it would a plain local process — the sandbox is invisible to everything upstream. And because your project's git worktree is bind-mounted into the container, the agent edits the files you expect, just from inside the VM.</p>
+    <p>It's a real Linux VM, not a shared runtime — and there's <strong>no background daemon</strong> to babysit. Sandboxes are torn down when Nucleic quits and recreated on demand the next time you launch.</p>
+    <p>Nucleic drives a sandboxed agent exactly as it would a plain local process — the sandbox is invisible to everything upstream. The agent edits the files you expect, from inside its own machine.</p>
     <div class="callout note"><span class="lbl">Good to know</span>Nothing to install. No daemon to keep running. The container service lives and dies with the Nucleic app — quit Nucleic, and every sandbox VM goes with it.</div>
   </section>
 
@@ -206,8 +206,8 @@
     <p>Each sandbox is isolated in three ways — files, network, and the host — so a session can't reach past its own boundary.</p>
     <ul>
       <li><strong>Files.</strong> Every session sees its own worktree and nothing else. Concurrent sessions get separate mounts, so they can't corrupt each other's files.</li>
-      <li><strong>Network.</strong> The container reaches the network through a NAT'd virtual interface. It has internet <em>egress</em> — enough for <code>git</code>, <code>npm</code>, and agent-provider API calls — but <strong>no inbound exposed ports</strong>. Nothing on your network can reach into the sandbox.</li>
-      <li><strong>The host.</strong> The control plane — the approval server plus the git and command interceptors — talks to the host over <code>vsock</code>, not over a network socket. That channel isn't network traffic, so there are <strong>no macOS firewall prompts</strong> to click through.</li>
+      <li><strong>Network.</strong> The sandbox can reach out to the internet — enough for <code>git</code>, <code>npm</code>, and agent-provider API calls — but <strong>nothing on your network can reach into it</strong>.</li>
+      <li><strong>The host.</strong> The parts of Nucleic the agent talks to are reached without ever touching the network, so there are <strong>no macOS firewall prompts</strong> to click through and no open ports.</li>
     </ul>
     <p>The result: a sandboxed agent can do its work and reach the services it legitimately needs, while staying isolated from your Mac and from every other running session.</p>
   </section>
@@ -218,7 +218,7 @@
     <ol class="steps">
       <li>
         <h3>Enable the container service</h3>
-        <p>In <span class="ui">Settings ▸ Sandbox</span>, turn on <span class="ui">Enable container service</span>. This starts the containerization layer that hosts the per-session VMs.</p>
+        <p>In <span class="ui">Settings ▸ Sandbox</span>, turn on <span class="ui">Enable container service</span>. This is what runs the per-session VMs.</p>
       </li>
       <li>
         <h3>Optionally sandbox new projects by default</h3>
