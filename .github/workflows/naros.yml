@@ -221,7 +221,7 @@ jobs:
             # sources.list must be runtime-clean (no build-time copy:// pool left in);
             # scoped away from sources.list.d so the not-yet-live hosted-repo entry
             # (naros-keyring) cannot fail this before the apt domain is provisioned.
-            apt-get update -q -o Dir::Etc::SourcesParts=/dev/null'
+            apt-get update -q -o Dir::Etc::SourceParts=-'
       # The agent tier is an OCI layer FROM the just-built base (NAROS.md §4, N2):
       # naros-tier-agent from the pool, NodeSource Node 22, rustup, Go, mise, caches,
       # the agent user, agent CLIs, Playwright. Under qemu on the arm64 slice — slow
@@ -363,7 +363,7 @@ jobs:
             naros version
             # The VM tier is apt-installed at firstboot, so it is deliberately NOT baked here.
             command -v nucleic-linux-agent > /dev/null && { echo "agent unexpectedly baked" >&2; exit 1; } || true
-            apt-get update -q -o Dir::Etc::SourcesParts=/dev/null'
+            apt-get update -q -o Dir::Etc::SourceParts=-'
       - name: Compress the rootfs tarball
         run: |
           VER="$(cat os/VERSION)"
