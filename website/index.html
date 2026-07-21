@@ -324,6 +324,23 @@
   .lcard p{margin:0;font-size:13.5px;color:var(--ink-soft);line-height:1.6}
   .layer .lfoot{margin:28px 0 0;text-align:center;font-family:var(--mono);font-size:12px;color:var(--ink-faint)}
 
+  /* two-up link cards under a layer's cards — the ground a layer itself stands on */
+  .llinks{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}
+  @media (max-width:760px){.llinks{grid-template-columns:1fr}}
+  .llink{
+    display:flex;align-items:center;gap:14px;text-decoration:none;color:inherit;
+    border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:20px;
+    transition:border-color .14s ease, transform .14s ease;
+  }
+  .llink:hover{border-color:color-mix(in srgb,var(--acc) 50%,var(--line));transform:translateY(-1px)}
+  .llink .lt{display:block;font-size:15.5px;font-weight:600;letter-spacing:-.01em}
+  .llink .ld{display:block;margin-top:4px;font-size:13px;color:var(--ink-soft);line-height:1.55}
+  .llink .arw{margin-left:auto;color:var(--ink-faint)}
+  .llink:hover .arw{color:var(--acc)}
+  .layer-dark .llink{background:rgba(255,255,255,.035);border-color:#2c2738}
+  .layer-dark .llink .ld{color:#b6b0c4}
+  .layer-dark .llink .arw{color:#7d7690}
+
   /* per-layer accents + background washes */
   .layer-carbon{--acc:#b3714e;background:radial-gradient(70% 60% at 50% 0%, color-mix(in srgb,#c47e69 8%,transparent), transparent 72%)}
   .layer-covalence{--acc:#4d88c8;background:radial-gradient(70% 60% at 50% 0%, color-mix(in srgb,#5e9bd8 9%,transparent), transparent 72%)}
@@ -656,6 +673,16 @@
         <p>Code, transcripts, and everything else Carbon keeps stays on your machines, under your keys. Nothing has to be uploaded for Nucleic to run.</p>
       </div>
     </div>
+    <div class="llinks" style="grid-template-columns:1fr">
+      <a class="llink" href="/features/carbon.html">
+        <span>
+          <span class="lt">Carbon in depth</span>
+          <span class="ld">What a Carbon&nbsp;Copy actually holds, how it's mirrored, and what happens when a machine goes down.</span>
+        </span>
+        <span class="arw" aria-hidden="true">&rarr;</span>
+      </a>
+    </div>
+
     <p class="lfoot">every word kept · every change mirrored · a lost machine costs seconds, not work</p>
   </div>
 </section>
@@ -741,6 +768,16 @@
         <p>A headless Nucleic host is just another peer on your mesh — it keeps working while your Mac sleeps. Credentials arrive sealed, encrypted from your device to the runner, so the edge never sees a key.</p>
       </div>
     </div>
+    <div class="llinks" style="grid-template-columns:1fr">
+      <a class="llink" href="/features/covalence.html">
+        <span>
+          <span class="lt">Covalence in depth</span>
+          <span class="ld">How your devices find each other, how a job gets dispatched to the mesh, and what Covalence&nbsp;Cloud adds.</span>
+        </span>
+        <span class="arw" aria-hidden="true">&rarr;</span>
+      </a>
+    </div>
+
     <p class="lfoot">end-to-end encrypted on every path · sealed credentials · one source of truth on every screen</p>
   </div>
 </section>
@@ -829,9 +866,38 @@
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>
         <h3>Seen, not guessed</h3>
-        <p>On ground Nucleic owns, every command an agent runs and every git operation it makes is observed the moment it happens — merges and conflicts land as facts, not inferences. That certainty is what earns unattended work its clearance.</p>
+        <p>On ground Nucleic owns, every command an agent runs and every git operation it makes is observed the moment it happens — by the shell itself. Merges and conflicts land as facts, not inferences. That certainty is what earns unattended work its clearance.</p>
       </div>
     </div>
+
+    <div class="llinks" style="grid-template-columns:1fr">
+      <a class="llink" href="/features/control.html">
+        <span>
+          <span class="lt">Control in depth</span>
+          <span class="ld">Repos Nucleic manages end to end, the machines it summons for a job, and the automation that certainty unlocks.</span>
+        </span>
+        <span class="arw" aria-hidden="true">&rarr;</span>
+      </a>
+    </div>
+
+    <!-- the ground Control itself stands on: Nucleic's own OS and shell -->
+    <div class="llinks">
+      <a class="llink" href="/features/naros.html">
+        <span>
+          <span class="lt">narOS</span>
+          <span class="ld">The operating system Nucleic builds for its agents — one Linux across every sandbox, runner, and VM.</span>
+        </span>
+        <span class="arw" aria-hidden="true">&rarr;</span>
+      </a>
+      <a class="llink" href="/features/nash.html">
+        <span>
+          <span class="lt">nash</span>
+          <span class="ld">The shell they run in — every command, every pipe, every byte written, seen the moment it happens and never interfered with.</span>
+        </span>
+        <span class="arw" aria-hidden="true">&rarr;</span>
+      </a>
+    </div>
+
     <p class="lfoot">one brain · every machine you own · isolation on demand · work that never gets stranded</p>
   </div>
 </section>
@@ -841,9 +907,10 @@
   <div class="wrap">
     <div class="kicker">Why it matters</div>
     <h2>One stack, owned <span class="em">end to end</span>.</h2>
-    <p>Most tools rent their foundations. Nucleic owns all three layers in a single native codebase — the record, the fabric, and the machines — so each one strengthens the others: the mesh moves Carbon&nbsp;Copies, the VMs report to the cockpit, and the whole path from keystroke to merged branch runs on ground Nucleic commands.</p>
+    <p>Most tools rent their foundations. Nucleic owns all three layers in a single native codebase — the record, the fabric, and the machines — and, all the way down, the operating system and shell its agents work in. Each one strengthens the others: the mesh moves Carbon&nbsp;Copies, the VMs report to the cockpit, and the whole path from keystroke to merged branch runs on ground Nucleic commands.</p>
     <div class="proof">
       <span class="pchip">3 layers · 1 codebase</span>
+      <span class="pchip">own OS · own shell</span>
       <span class="pchip">100% Swift &amp; SwiftUI</span>
       <span class="pchip">end-to-end encrypted</span>
       <span class="pchip">local-first · no cloud required</span>

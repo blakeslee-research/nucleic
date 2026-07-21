@@ -246,6 +246,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// client must not send it unless this is set; an older host throws on the unknown tag (same
     /// gating contract as `canRevokeCredentials`). Omitted ⇒ `false`.
     public let canResolveProcessStall: Bool
+    /// Whether this host honors `ClientMsg.requestSessionTransfer` — moving one of *its* sessions
+    /// to a third device on request, so "Transfer…" works from a Mac that doesn't own the chat
+    /// (including "bring it here"). A client must not send it unless this is set; an older host
+    /// throws on the unknown tag (same gating contract as `canResolveProcessStall`). Omitted ⇒
+    /// `false`.
+    public let canTransferOnRequest: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -262,7 +268,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canDirectConnect: Bool = false,
         canBrokerAgentLogin: Bool = false,
         canRevokeCredentials: Bool = false,
-        canResolveProcessStall: Bool = false
+        canResolveProcessStall: Bool = false,
+        canTransferOnRequest: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -287,6 +294,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canBrokerAgentLogin = canBrokerAgentLogin
         self.canRevokeCredentials = canRevokeCredentials
         self.canResolveProcessStall = canResolveProcessStall
+        self.canTransferOnRequest = canTransferOnRequest
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -301,6 +309,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canBrokerAgentLogin
         case canRevokeCredentials
         case canResolveProcessStall
+        case canTransferOnRequest
     }
 
     public init(from decoder: Decoder) throws {
@@ -346,6 +355,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canRevokeCredentials) ?? false
         self.canResolveProcessStall =
             try c.decodeIfPresent(Bool.self, forKey: .canResolveProcessStall) ?? false
+        self.canTransferOnRequest =
+            try c.decodeIfPresent(Bool.self, forKey: .canTransferOnRequest) ?? false
     }
 }
 
@@ -666,6 +677,30 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.lastUserMessageAt = try c.decodeIfPresent(Date.self, forKey: .lastUserMessageAt)
         self.movedTo = try c.decodeIfPresent(MovedDestination.self, forKey: .movedTo)
         self.arrivedFrom = try c.decodeIfPresent(ArrivedFrom.self, forKey: .arrivedFrom)
+    }
+}
+
+extension SessionSummary {
+    /// Whether this session's turn *ended* — a completed/finished chat with nothing required from
+    /// the user. Mirrors the Mac sidebar's "Done" (`AppStore.SessionSummary.isCompleted`): a run
+    /// that finished normally, or an interactive turn classified `.completed`. A session asking a
+    /// question, blocked on an approval, or not yet classified is not done.
+    public var isTurnDone: Bool {
+        switch status {
+        case .finished: return true
+        case .awaitingInput: return disposition == .completed
+        default: return false
+        }
+    }
+
+    /// Whether the session is Done *and* quiet — nothing left for it to do: its turn ended and no
+    /// queued follow-up is waiting to dispatch when it next runs. A cloud runner sums the
+    /// complement of this across its sessions into the heartbeat's `activeSessions`, so the pool
+    /// can sleep a runner once every session it holds is quiescent (docs/COVALENCE_RUNNER.md §7).
+    /// A moved-away tombstone (`archived`) is inert and counts as quiescent.
+    public var isQuiescent: Bool {
+        if archived { return true }
+        return isTurnDone && queuedMessages.isEmpty
     }
 }
 

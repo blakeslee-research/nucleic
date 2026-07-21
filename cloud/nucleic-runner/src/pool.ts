@@ -72,6 +72,13 @@ export interface InstanceRecord {
   /** Live agent sessions the runner reported on its last heartbeat (for the status list and idle
    * reaping — NOT placement; the owning device's mesh dispatcher decides where a chat lands). */
   sessions: number;
+  /** Sessions with active or pending work in that same heartbeat — the complement of "Done and
+   * quiet". A session that finished its turn (Done) with no queued follow-up counts 0 here even
+   * though it still counts in `sessions`; a Done session still holding a queued message counts as
+   * active (its message is waiting to dispatch). Drives the all-done sleep (`DONE_SLEEP_MS`).
+   * Absent on records from a runner/Worker that predates the field ⇒ read as `sessions` (all
+   * active), so an older runner never sleeps down this path. */
+  activeSessions?: number;
   /** Pool-wide monotonic fencing epoch stamped at boot; a heartbeat carrying an older epoch is
    * a zombie (the pool has since re-booted that slot) and is rejected. */
   epoch: number;
@@ -80,6 +87,12 @@ export interface InstanceRecord {
   lastSeenAt: number;
   /** Last moment the runner had ≥1 session (ms) — drives idle reaping. */
   lastActiveAt: number;
+  /** Last moment the runner had ≥1 *active* session (ms) — drives the all-done sleep. Distinct
+   * from `lastActiveAt` (≥1 session of any kind): once every session goes Done this freezes
+   * while `lastActiveAt` keeps counting the still-present finished chats, so `now - lastBusyAt`
+   * measures how long the runner has held nothing but Done work. Absent on older records ⇒ falls
+   * back to `lastActiveAt`. */
+  lastBusyAt?: number;
   /** The runner's relay roomId (= its mesh HostID), from its heartbeats. This is how a device
    * holding the pool credential tells a mesh-joined runner from an orphan (e.g. a wake-hook
    * reboot whose fresh identity nobody has paired yet): a `ready` instance whose roomId isn't a
@@ -96,6 +109,15 @@ export const HEARTBEAT_STALE_MS = 90_000;
  * image pull can take a couple of minutes (docs/COVALENCE_RUNNER.md §11.1), and reaping it at the
  * ready-staleness window would kill a slow first boot. */
 export const BOOT_GRACE_MS = 300_000;
+
+/** All of a runner's sessions are Done (finished, or an interactive turn classified `completed`)
+ * with none still holding a queued follow-up — sleep the runner once they've been settled this
+ * long. The delay keeps a container from being torn down the instant an agent returns, since the
+ * user often sends a follow-up within a few minutes. Deliberately a fixed floor, not the user's
+ * `idleTimeoutSeconds` knob: that governs a *sessionless* runner (scale-to-zero); this governs one
+ * still holding finished chats (docs/COVALENCE_RUNNER.md §7). The pool learns "all Done" from the
+ * runner's per-heartbeat `activeSessions` count. */
+export const DONE_SLEEP_MS = 300_000;
 
 // --- Durable Object ----------------------------------------------------------------------------
 
@@ -301,9 +323,11 @@ export class RunnerPoolCore {
       instanceId,
       state: "starting",
       sessions: 0,
+      activeSessions: 0,
       epoch,
       lastSeenAt: now,
       lastActiveAt: now,
+      lastBusyAt: now,
     };
     await this.saveInstances([...instances.filter((i) => i.instanceId !== instanceId), record]);
     await this.scheduleReap();
@@ -315,7 +339,9 @@ export class RunnerPoolCore {
     for (const i of instances) {
       if (i.state !== "stopped") await this.deps.driver.stop(this.poolId, i.instanceId);
     }
-    await this.saveInstances(instances.map((i) => ({ ...i, state: "stopped" as const, sessions: 0 })));
+    await this.saveInstances(
+      instances.map((i) => ({ ...i, state: "stopped" as const, sessions: 0, activeSessions: 0 })),
+    );
     return json({ stopped: instances.length });
   }
 
@@ -334,7 +360,9 @@ export class RunnerPoolCore {
    * never write. An accepted heartbeat re-mints the instance token. */
   private async heartbeat(
     instanceId: string,
-    body: { epoch?: unknown; sessions?: unknown; state?: unknown; roomId?: unknown } | null,
+    body:
+      | { epoch?: unknown; sessions?: unknown; activeSessions?: unknown; state?: unknown; roomId?: unknown }
+      | null,
   ): Promise<Response> {
     const instances = await this.instances();
     const record = instances.find((i) => i.instanceId === instanceId);
@@ -346,6 +374,14 @@ export class RunnerPoolCore {
       typeof body.sessions === "number" && Number.isFinite(body.sessions)
         ? Math.max(0, Math.floor(body.sessions))
         : record.sessions;
+    // Sessions still doing something (running/blocked, or Done-but-holding-a-queued-message).
+    // An older runner omits it — assume every session is active so it never sleeps down the
+    // all-done path (the pool only sleeps a runner it's sure is quiet). Clamped to `sessions`:
+    // there can't be more active sessions than sessions.
+    const activeSessions =
+      typeof body.activeSessions === "number" && Number.isFinite(body.activeSessions)
+        ? Math.max(0, Math.min(sessions, Math.floor(body.activeSessions)))
+        : sessions;
     // The runner's mesh identity (relay roomId), validated like wake.ts's mapping — status
     // exposes it so a device can tell a joined runner from an orphan needing adoption.
     const roomId =
@@ -357,9 +393,11 @@ export class RunnerPoolCore {
             ...i,
             state: "ready" as const,
             sessions,
+            activeSessions,
             roomId,
             lastSeenAt: now,
             lastActiveAt: sessions > 0 ? now : i.lastActiveAt,
+            lastBusyAt: activeSessions > 0 ? now : (i.lastBusyAt ?? i.lastActiveAt),
           }
         : i,
     );
@@ -376,10 +414,11 @@ export class RunnerPoolCore {
   }
 
   /** Alarm: uniform scale-to-zero. Reap every runner that is idle (zero sessions past the idle
-   * timeout), dead (silent past its staleness window — a wedged/failed boot otherwise holds a
-   * `maxRunners` slot forever), or over a lowered cap. There is no host-of-record: every runner
-   * is an equal, reapable mesh peer. A later `provision`/`wake` (or the relay-presence hook)
-   * re-boots one when work returns. */
+   * timeout), all-done (still holds sessions but every one is Done and quiet past `DONE_SLEEP_MS`
+   * — the runner's `activeSessions` heartbeat count reached 0), dead (silent past its staleness
+   * window — a wedged/failed boot otherwise holds a `maxRunners` slot forever), or over a lowered
+   * cap. There is no host-of-record: every runner is an equal, reapable mesh peer. A later
+   * `provision`/`wake` (or the relay-presence hook) re-boots one when work returns. */
   async alarm(): Promise<void> {
     const [settings, instances] = await Promise.all([this.settings(), this.instances()]);
     const now = this.now();
@@ -391,6 +430,17 @@ export class RunnerPoolCore {
     for (const r of runners) {
       const dead = now - r.lastSeenAt > this.staleWindow(r);
       if (dead) {
+        toStop.add(r.instanceId);
+        continue;
+      }
+      // Every session Done and quiet (no active work, none holding a queued follow-up waiting to
+      // dispatch) and settled past the done-sleep window: sleep the runner even though finished
+      // chats still sit on it. `activeSessions` is absent from an older runner's heartbeat ⇒ read
+      // as `sessions`, so this never fires for one that can't report it.
+      const active = r.activeSessions ?? r.sessions;
+      const doneSettled =
+        r.sessions > 0 && active === 0 && now - (r.lastBusyAt ?? r.lastActiveAt) >= DONE_SLEEP_MS;
+      if (doneSettled) {
         toStop.add(r.instanceId);
         continue;
       }

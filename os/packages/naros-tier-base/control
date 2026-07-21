@@ -4,7 +4,7 @@ Architecture: all
 Maintainer: Nucleic <accounts@abkslm.com>
 Section: metapackages
 Priority: optional
-Depends: nash, nash-default-shell, naros-init, naros, ca-certificates, curl, git, openssh-client, iproute2
+Depends: nash, nash-default-shell, naros-init, naros, naros-identity, ca-certificates, curl, git, openssh-client, iproute2
 Recommends: naros-keyring
 Description: narOS base tier (NAROS.md §4)
  The minimal narOS surface: nash forced as the default shell, naros-init, the

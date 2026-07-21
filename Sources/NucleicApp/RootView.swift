@@ -1301,15 +1301,15 @@ struct RootView: View {
                            systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox") {
                         Task { await store.setSessionArchived(summary, !summary.archived) }
                     }
-                    // Move to a connected peer Mac (mesh P5). Only offered for a live (non-archived)
-                    // session this Mac owns, when at least one peer Mac is connected and advertising
-                    // the capability (the wire has no "pull from its owner" transfer yet).
-                    let destinations = store.transferDestinations()
-                    if summary.hostID == nil, !summary.archived, !destinations.isEmpty {
+                    // Move to another machine (mesh P5). Offered for any live chat, whoever owns it:
+                    // a local one moves from here, a peer's one is moved by its owner on request —
+                    // including "bring it here", which is why this shows on remote rows too.
+                    let destinations = store.transferDestinations(for: summary)
+                    if !destinations.isEmpty {
                         Menu("Transfer…", systemImage: "macbook") {
-                            ForEach(destinations, id: \.deviceID) { peer in
-                                Button(peer.label) {
-                                    Task { await store.moveSessionToPeer(summary.id, to: peer.deviceID, label: peer.label) }
+                            ForEach(destinations) { destination in
+                                Button(destination.label) {
+                                    Task { await store.transferSession(summary, to: destination) }
                                 }
                             }
                         }
@@ -1484,15 +1484,15 @@ struct SessionRow: View {
                         Text(summary.statusLabel)
                             .font(.caption2).foregroundStyle(.secondary)
                     }
-                    if movedToName == nil, let cloudLabel = summary.covalenceHostLabel {
-                        // A Covalence Cloud runner session, folded under its origin local project
-                        // (item 1): an internet globe sits with the other mode markers to say it
-                        // runs on the mesh rather than on this Mac. White on the selection highlight
-                        // so it stays legible.
+                    if movedToName == nil, let foldedHost = summary.foldedHostLabel {
+                        // A chat running on another device — a peer Mac or a Covalence Cloud runner
+                        // — folded under this Mac's section for the same project (every device holds
+                        // the same projects, so the header is shared and the row says where it runs).
+                        // White on the selection highlight so it stays legible.
                         Image(systemName: "globe").font(.system(size: 8))
                             .foregroundStyle(isSelected ? Color.white : .secondary)
-                            .help("Runs on \(cloudLabel) — a Covalence Cloud runner")
-                            .accessibilityLabel("On a cloud runner")
+                            .help("Runs on \(foldedHost) — mirrored live over the mesh")
+                            .accessibilityLabel("On \(foldedHost)")
                     }
                     if movedToName == nil, summary.auto {
                         // Against the mid-gray selection highlight the saturated teal

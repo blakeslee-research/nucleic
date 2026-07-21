@@ -4,6 +4,7 @@ import {
   BOOT_GRACE_MS,
   clampSettings,
   DEFAULT_SETTINGS,
+  DONE_SLEEP_MS,
   HEARTBEAT_STALE_MS,
   RunnerPoolCore,
   type ContainerDriver,
@@ -304,6 +305,92 @@ test("a lowered cap drains idle runners down to maxRunners (oldest-first)", asyn
     instances: Array<{ instanceId: string; state: string }>;
   };
   assert.equal(status.instances.filter((i) => i.state !== "stopped").length, 1);
+});
+
+// --- alarm: all-done sleep (sessions remain, but every one is Done and quiet) -------------------
+
+test("alarm sleeps a runner once all its sessions are Done and settled past the window", async () => {
+  let now = NOW;
+  const { core, stopped } = makeCore({ now: () => now });
+  await core.fetch(req("POST", "/provision", "pool"));
+  // Two live sessions, both actively working — nowhere near sleep.
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 2, activeSessions: 2 }));
+  await core.alarm();
+  assert.deepEqual(stopped, []);
+
+  // Both turns finish: sessions still present (the finished chats sit on the runner), but none is
+  // active. The done-sleep clock starts here.
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 2, activeSessions: 0 }));
+  await core.alarm(); // just went quiet — not settled long enough
+  assert.deepEqual(stopped, []);
+
+  // Still quiet, but not yet past DONE_SLEEP_MS.
+  now += DONE_SLEEP_MS - 1_000;
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 2, activeSessions: 0 }));
+  await core.alarm();
+  assert.deepEqual(stopped, []);
+
+  // Past the window with no active session the whole time → sleep it.
+  now += 2_000;
+  await core.alarm();
+  assert.deepEqual(stopped, ["runner-1"]);
+});
+
+test("a queued follow-up on a Done session keeps the runner awake (activeSessions > 0)", async () => {
+  let now = NOW;
+  const { core, stopped } = makeCore({ now: () => now });
+  await core.fetch(req("POST", "/provision", "pool"));
+  // One session is Done but still holds a queued message waiting to dispatch — the runner reports
+  // it as active, so the pool must not sleep even long past the window.
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 1, activeSessions: 1 }));
+  now += DONE_SLEEP_MS + 60_000;
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 1, activeSessions: 1 }));
+  await core.alarm();
+  assert.deepEqual(stopped, []);
+});
+
+test("a fresh active turn resets the done-sleep clock (activeSessions goes back up)", async () => {
+  let now = NOW;
+  const { core, stopped } = makeCore({ now: () => now });
+  await core.fetch(req("POST", "/provision", "pool"));
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 1, activeSessions: 0 }));
+
+  // Most of the way to sleep, then the user sends a follow-up: the session is active again.
+  now += DONE_SLEEP_MS - 1_000;
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 1, activeSessions: 1 }));
+  now += 5_000; // past the original deadline, but the clock reset when it went active
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 1, activeSessions: 0 }));
+  await core.alarm();
+  assert.deepEqual(stopped, []);
+
+  // Now let it settle for the full window from the reset.
+  now += DONE_SLEEP_MS + 1_000;
+  await core.alarm();
+  assert.deepEqual(stopped, ["runner-1"]);
+});
+
+test("a runner from an older Worker (no activeSessions) never sleeps down the all-done path", async () => {
+  let now = NOW;
+  const { core, stopped } = makeCore({ now: () => now });
+  await core.fetch(req("POST", "/provision", "pool"));
+  // Heartbeats omit activeSessions (pre-field runner) — the pool assumes all sessions are active
+  // and leaves the runner up no matter how long it holds them.
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 2 }));
+  now += DONE_SLEEP_MS + 60_000;
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 2 }));
+  await core.alarm();
+  assert.deepEqual(stopped, []);
+});
+
+test("status surfaces the runner's active-session count", async () => {
+  const { core } = makeCore({ now: () => NOW });
+  await core.fetch(req("POST", "/provision", "pool"));
+  await core.fetch(req("POST", "/heartbeat", "instance:runner-1", { epoch: 1, sessions: 3, activeSessions: 1 }));
+  const status = (await bodyOf(await core.fetch(req("GET", "/status", "pool")))) as unknown as {
+    instances: Array<{ sessions: number; activeSessions: number }>;
+  };
+  assert.equal(status.instances[0].sessions, 3);
+  assert.equal(status.instances[0].activeSessions, 1);
 });
 
 // --- status / stop / auth ----------------------------------------------------------------------

@@ -45,6 +45,20 @@ struct PaneledChatView: View {
             fileSelection.selected.map { ($0.path as NSString).lastPathComponent } ?? "No file open"
         case .subagents:
             subagentsSubtitle
+        case .nashViewer:
+            nashViewerSubtitle
+        }
+    }
+
+    /// The Nash Viewer header's status line: how many shell emissions this chat has produced since
+    /// launch (the lifetime total, not the retained ring — it keeps counting past the trim).
+    private var nashViewerSubtitle: String {
+        guard let id = session?.id else { return "No chat open" }
+        let count = store.nashEvents.total(for: id)
+        switch count {
+        case 0: return "No emissions"
+        case 1: return "1 emission"
+        default: return "\(count) emissions"
         }
     }
 
@@ -64,7 +78,7 @@ struct PaneledChatView: View {
     private func headerAccessory(for kind: PanelKind) -> AnyView {
         switch kind {
         case .editor: AnyView(EditorHeaderControls())
-        case .fileExplorer, .terminal, .vmMonitor, .subagents: AnyView(EmptyView())
+        case .fileExplorer, .terminal, .vmMonitor, .subagents, .nashViewer: AnyView(EmptyView())
         }
     }
 

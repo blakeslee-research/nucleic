@@ -261,6 +261,18 @@ through one abstraction layer rather than a separate mesh section:
   (name-sorted, like the local list); `summaries(for:)`/`archivedSummaries(for:)` serve remote
   projects from the peer's mirrored session list through the same comparators; Recents and the
   recent-count union the mesh. `projectSummary(_:)` is the origin-agnostic `project(_:)`.
+- **One project, one row** (whatever device it's on): every device in a mesh holds the same
+  projects, so a peer's copy of a project we also hold is *never* a second section — its chats fold
+  into ours and carry the origin themselves (`SessionSummary.foldedHostLabel` → a globe on the row).
+  Devices register projects independently, so the same repo has a different `ProjectID` on each one;
+  `AppStore.localProjectID(forPeerProject:on:named:)` maps a peer's id onto ours via
+  `ProjectDescriptor.matches` (UUID → root-commit SHA → normalized remote) read from the peer's
+  presence card, falling back to the project *name* for the window before any card is published
+  (presence is cast-backed, so a LAN-only pair may have none). A runner's clone that matches on
+  none of those is still folded by its `CovalenceSessionMirror` record. Only a project a peer holds
+  and we genuinely don't gets a header of its own, so its chats aren't lost. Tests:
+  `MeshUnifiedSidebarTests.peerCopyOfALocalProjectFoldsIntoOneSection`,
+  `.peerProjectFoldsByRepoIdentityWhenNamesDiffer`, `.sameProjectOnTwoOriginsSharesOneSection`.
 - **Selection**: `openSessionID.didSet` routes remote sessions itself (via
   `remoteSessionLocation`, which prefers local records so tombstones aren't hijacked) — every
   writer of `openSessionID` opens local and remote identically. `openSession(_ summary:)` is the
@@ -271,8 +283,8 @@ through one abstraction layer rather than a separate mesh section:
   (new-chat composer picks across the mesh; `RemoteProjectView` is the overview page). Owner-side
   fixes make mirrors converge: `mutateSession`(+`ForRemote`) broadcast `sessionUpdated`, and
   `deleteSession` pushes a fresh `sessionList` (deletions had no broadcast at all).
-- **Still local-only** (hidden, not inert, for remote): Mark Done (no wire verb), Move to Mac (no
-  pull-transfer), project-level rename/archive/delete/convert, branch/worktree/attachments/ship in
+- **Still local-only** (hidden, not inert, for remote): Mark Done (no wire verb),
+  project-level rename/archive/delete/convert, branch/worktree/attachments/ship in
   the composer, and the worktree-rooted chrome (panels, Build/Run, git ops).
 
 ### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
@@ -400,6 +412,28 @@ the choice (discard also tears down the imported worktree/branch + placed transc
 with per-chat Activate / Discard. Tests: `SessionTransferTests.recoverAndActivateStrandedInboundAfterDestRelaunch`
 + `.discardStrandedInboundClearsStagingAndLock` (real fresh-importer "relaunch" over the same
 store/stagingRoot), `AppStoreSyncBridgeTests.recoverInterruptedTransfersSurfacesStrandedArrival`.
+
+**Transfer from either end — "bring it here" / brokered peer→peer (done + tested):** the menu used to
+appear only on a chat this Mac owns, because the wire had no way to ask another Mac to let go of one.
+`ClientMsg.requestSessionTransfer(SessionID, deviceID)` closes that: the requester only *names* the
+destination and the **owner runs its own `moveSession`**, so every transfer still originates at the
+machine holding the worktree — the 2PC contract above is untouched. Gated by
+`WireCapabilities.canTransferOnRequest` (field-additive; an older owner decodes `false` and the menu
+stays hidden) plus the same `.control`-scope + session-owning-peer check as the transfer verbs, and
+run off the message loop so packaging a session doesn't stall the connection.
+`AppStore.transferDestinations(for:)` answers for either origin: a local chat lists the connected
+session-owning peers as before; a peer's chat lists **this Mac** (always — it's connected to the owner
+by definition) plus the owner's own online session-owning peers, which is what makes a peer→peer move
+this Mac merely brokers possible. `AppStore.transferSession(_:to:)` routes accordingly.
+Tests: `WireMessageTests.transferClientMessagesRoundTrip` + `.transferOnRequestCapabilityToleratesOlderHosts`,
+`MeshUnifiedSidebarTests.remoteSessionOffersThisMacAndTheOwnersOtherPeers`.
+
+**Covalence fold on transfer (done + tested):** moving a chat *to a cloud runner* records the same
+`CovalenceSessionMirror` a runner **dispatch** does (`AppStore.noteTransferLanding`, on both commit
+paths and on tombstone recovery) — the backstop for a runner clone whose repo identity doesn't match
+ours, where the general one-project-one-row fold above can't tie the two together and the user would
+see the project twice, once local and once globe-badged. Test:
+`MeshUnifiedSidebarTests.transferToCloudRunnerFoldsUnderTheOriginProject`.
 
 **Remaining:** the prerequisite spike (hand-copy a native transcript between two Macs, try
 `claude --resume`) still gates whether memory carry stays on by default or the importer forces the

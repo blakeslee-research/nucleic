@@ -163,12 +163,13 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// roll up its *entire* descendant tree, not just its direct workers. `nil` for a user-started
     /// chat; like `spawnedBySessionID`, not carried on the wire. See `Session.rootSpawnedBySessionID`.
     public var rootSpawnedBySessionID: SessionID?
-    /// Set when this is a **Covalence Cloud runner** session folded under its origin *local* project
-    /// (docs/COVALENCE_RUNNER.md §3): the runner's display label. Non-nil ⇒ the row draws an internet
-    /// globe beside the auto/orchestra/autoship markers, since it sits under a local project header
-    /// that carries no globe of its own. `nil` for a local chat or a row already shown under a remote
-    /// project header (whose header globe says it). See `AppStore.sessionPool(of:)`.
-    public var covalenceHostLabel: String? = nil
+    /// Set when this chat runs on another device but is folded under *this* Mac's project section —
+    /// a peer Mac's chat or a Covalence Cloud runner's (docs/COVALENCE_RUNNER.md §3): the owning
+    /// device's display label. Every device holds the same projects, so a project is one sidebar row
+    /// and the *rows under it* carry the origin: non-nil ⇒ the row draws an internet globe beside the
+    /// auto/orchestra/autoship markers. `nil` for a chat that runs here. See
+    /// `AppStore.sessionPool(of:)`.
+    public var foldedHostLabel: String? = nil
 
     public init(
         _ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil,
@@ -1182,6 +1183,11 @@ public final class AppStore: ConflictArbiter {
     /// mesh choke points; every record also lands on the "mesh" unified-logging category.
     public let meshDiagnostics = MeshDiagnosticsLog()
 
+    /// Everything the nash agent shell emitted, per session (NashEventLog.swift) — the Nash Viewer
+    /// panel's source. Fed at the top of `observeShellEvent`, so it holds *every* kind, including
+    /// the data-flow ones (redirect/cmdsub/pipe) that the command feed drops on the floor.
+    public let nashEvents = NashEventLog()
+
     /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
     /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
     /// every Mac in the mesh shows identical totals. Equal to the local counts when no peer is
@@ -1212,34 +1218,66 @@ public final class AppStore: ConflictArbiter {
         var items = projects.map(ProjectSummary.init)
         for peer in meshPeers where peer.connected {
             let label = peer.label.isEmpty ? "another Mac" : peer.label
-            // A Covalence Cloud runner isn't its own project section — its sessions fold under the
-            // local project they were dispatched from (item 1). So skip a runner's cloned-project
-            // headers entirely and synthesize rows only for any of its sessions this device did NOT
-            // dispatch (e.g. issued from another of the user's devices), so those aren't lost.
-            let isCloud = isCloudRunnerHost(peer.deviceID)
+            // Every device in the mesh holds the same projects, so a project is ONE row: a peer's
+            // copy of a project we also hold never becomes a second header — its chats fold under
+            // ours (`sessionPool(of:)`) wearing a globe. Only a project we genuinely don't hold
+            // yet (a repo added on that device and not here) gets a header of its own, so its
+            // chats aren't lost.
             var seen: Set<ProjectID> = []
-            if !isCloud {
-                for wire in peer.dashboard?.projects ?? [] {
-                    seen.insert(wire.id)
-                    items.append(ProjectSummary(
-                        id: wire.id, name: wire.name,
-                        isNucleicControlled: wire.isNucleicControlled,
-                        hostID: peer.deviceID, hostLabel: label))
-                }
+            for wire in peer.dashboard?.projects ?? [] {
+                seen.insert(wire.id)
+                guard localProjectID(forPeerProject: wire.id, on: peer.deviceID, named: wire.name) == nil
+                else { continue }
+                items.append(ProjectSummary(
+                    id: wire.id, name: wire.name,
+                    isNucleicControlled: wire.isNucleicControlled,
+                    hostID: peer.deviceID, hostLabel: label))
             }
             for s in peer.sessions where !s.archived {
-                if isCloud, let mirror = covalenceMirrors[s.sessionID],
-                    projectsByID[mirror.originProjectID] != nil {
-                    continue  // folded under its origin local project
-                }
+                // A chat this device dispatched to (or moved onto) a runner is folded by its mirror
+                // record even when the repo identity doesn't line up — the runner's clone may carry
+                // neither our root commit nor our remote.
+                if let mirror = covalenceMirrors[s.sessionID],
+                    projectsByID[mirror.originProjectID] != nil { continue }
                 let pid = ProjectID(rawValue: s.projectID)
                 guard !seen.contains(pid) else { continue }
                 seen.insert(pid)
+                guard localProjectID(forPeerProject: pid, on: peer.deviceID, named: s.projectName) == nil
+                else { continue }
                 items.append(ProjectSummary(
                     id: pid, name: s.projectName, hostID: peer.deviceID, hostLabel: label))
             }
         }
         return items.sorted { $0.name < $1.name }
+    }
+
+    /// This Mac's id for a project as `hostID` knows it, or `nil` if we don't hold that repo.
+    ///
+    /// The mesh guarantees every device holds the same projects — but each device *registers* them
+    /// independently, so the same repo carries a different `ProjectID` per device. The real identity
+    /// is `ProjectDescriptor.matches`: UUID, then root-commit SHA, then normalized remote, read from
+    /// the peer's presence card. Name is the last resort, for the window before either device has
+    /// published a presence card (it's cast-backed, so a LAN-only pair may have none): the name is
+    /// what the user sees under both rows, and a missed match is the visible bug — the project
+    /// showing up twice.
+    func localProjectID(
+        forPeerProject peerID: ProjectID, on hostID: String, named name: String
+    ) -> ProjectID? {
+        if projectsByID[peerID] != nil { return peerID }
+        if let remote = runnerPresenceByHost[hostID]?.projects.first(where: { $0.projectID == peerID }) {
+            for project in projects where descriptor(for: project).matches(remote) { return project.id }
+        }
+        let folded = name.lowercased()
+        return projects.first { $0.name.lowercased() == folded }?.id
+    }
+
+    /// A project's repo identity for matching, from the cache the presence publisher warms. Falls
+    /// back to a UUID-only descriptor until that first publish, so matching degrades rather than
+    /// crashing into a git probe on the main actor.
+    private func descriptor(for project: Project) -> ProjectDescriptor {
+        projectDescriptorCache[project.id] ?? ProjectDescriptor(
+            projectID: project.id, name: project.name, rootCommitSHA: nil,
+            normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
     }
 
     /// Resolve a project *anywhere in the mesh* — local first, then each connected peer's
@@ -5007,6 +5045,11 @@ public final class AppStore: ConflictArbiter {
     /// While the shims and nash coexist, exec events dedupe naturally by feed. Purely observational
     /// for the non-git kinds.
     public func observeShellEvent(sessionID: SessionID, call: MCPApprovalServer.ShellReportCall) async {
+        // The Nash Viewer's feed, recorded first and for *every* kind — the routing below is lossy
+        // by design (it forwards exec onto the git/command feeds and reduces the rest to a log
+        // line), whereas the viewer's promise is the complete emission stream for this session.
+        nashEvents.record(sessionID: sessionID, call: call, at: now())
+
         switch call.kind {
         case .exec(let argv, let cwd, let exitCode, let durationMs):
             guard let head = argv.first else { return }
@@ -5608,12 +5651,23 @@ public final class AppStore: ConflictArbiter {
     /// when that peer is gone — its rows leave with it).
     private func sessionPool(of project: ProjectSummary) -> [SessionSummary] {
         guard let hostID = project.hostID else {
-            // A local project's own records, plus the Covalence Cloud runner sessions this device
-            // dispatched from it (item 1): they run on a runner but belong to this project's
-            // section, marked with a globe. Live rows come from connected runners; cached rows
-            // render at launch before the mesh reconnects (item 4).
-            return summaries.filter { $0.projectID == project.id }
-                + foldedCloudSessions(originProjectID: project.id)
+            // A local project's own records, plus every mesh chat that belongs to this same project
+            // on another device — a peer Mac's or a Covalence Cloud runner's. One project, one
+            // section: the rows carry the globe instead of the header. Cached runner rows render at
+            // launch before the mesh reconnects (item 4) and are superseded by live rows.
+            var folded: [SessionID: SessionSummary] = [:]
+            for cached in foldedCloudSessions(originProjectID: project.id) { folded[cached.id] = cached }
+            for peer in meshPeers where peer.connected {
+                for wire in peer.sessions
+                where localProjectID(
+                    forPeerProject: ProjectID(rawValue: wire.projectID), on: peer.deviceID,
+                    named: wire.projectName) == project.id {
+                    var row = SessionSummary(wire: wire, hostID: peer.deviceID)
+                    row.foldedHostLabel = meshHostLabel(peer.deviceID)
+                    folded[row.id] = row
+                }
+            }
+            return summaries.filter { $0.projectID == project.id } + Array(folded.values)
         }
         guard let peer = meshPeers.first(where: { $0.connected && $0.deviceID == hostID }) else {
             return []
@@ -5648,7 +5702,7 @@ public final class AppStore: ConflictArbiter {
 
     private func foldedCloudRow(from wire: WireSessionSummary, hostID: String) -> SessionSummary {
         var row = SessionSummary(wire: wire, hostID: hostID)
-        row.covalenceHostLabel = meshHostLabel(hostID)
+        row.foldedHostLabel = meshHostLabel(hostID)
         return row
     }
 
@@ -6948,6 +7002,7 @@ public final class AppStore: ConflictArbiter {
         observers[id] = nil
         projectors[id] = nil
         controllers[id] = nil
+        nashEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
         try? await database.deleteSession(id: id)
         summaries.removeAll { $0.id == id }
@@ -10141,7 +10196,10 @@ extension AppStore: SyncHostBridge {
             canRevokeCredentials: true,
             // Remote stall resolution: every AppStore-backed host runs the commands whose stalls
             // the alert reports, so it can honor a remote Kill / Keep-waiting (`resolveProcessStall`).
-            canResolveProcessStall: true)
+            canResolveProcessStall: true,
+            // "Transfer…" from a Mac that doesn't own the chat: every AppStore-backed host can move
+            // one of its own sessions on a peer's request — it's the local move, re-triggered.
+            canTransferOnRequest: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -10581,10 +10639,16 @@ extension AppStore: SyncHostBridge {
               let channel = await peerClient.openTransferChannel(to: lock.peerDeviceID) else { return }
         let session = try? await database.loadSession(id: lock.sessionID)
         let project = session.flatMap { projectsByID[$0.projectID] }
-        _ = await SessionTransferCoordinator.recoverTombstoned(
+        let confirmed = await SessionTransferCoordinator.recoverTombstoned(
             lock: lock, session: session, project: project, channel: channel,
             store: database, worktrees: worktrees, now: now())
         await peerClient.closeTransferChannel(to: lock.peerDeviceID)
+        // A move to a runner that only finished here on recovery still needs its fold record, or the
+        // arrived chat shows up under a second, globe-badged copy of the project.
+        if confirmed, let project {
+            await noteTransferLanding(
+                lock.sessionID, on: lock.peerDeviceID, originProjectID: project.id)
+        }
     }
 
     /// Match an incoming project descriptor to a local project (mesh P5): by UUID first, then by
@@ -10653,6 +10717,71 @@ extension AppStore: SyncHostBridge {
     /// (docs/COVALENCE_RUNNER.md §3).
     public func transferDestinations() -> [PeerClient.PeerPresence] {
         meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind.canOwnSessions }
+    }
+
+    /// One entry in a chat's "Transfer…" menu: where it can go, and how to say so. `isThisMac`
+    /// marks the bring-it-here destination — reachable only for a chat another device owns, since
+    /// a session can't be moved to the machine already running it.
+    public struct TransferDestination: Identifiable, Sendable, Equatable {
+        public var id: String { deviceID }
+        public let deviceID: String
+        public let label: String
+        public let isThisMac: Bool
+    }
+
+    /// Where `summary` can be moved right now, whoever owns it.
+    ///
+    /// A chat this Mac owns goes to any connected session-owning peer, exactly as before. A chat a
+    /// *peer* owns is moved by asking that peer (`ClientMsg.requestSessionTransfer`) — the transfer
+    /// always runs from the machine holding the worktree — so the destinations are the devices
+    /// **it** can see: this Mac (always offered; it's connected to us by definition) plus its own
+    /// online session-owning peers, which covers peer→peer moves this Mac merely brokers. Empty
+    /// when the owner predates `canTransferOnRequest`, so the menu stays hidden rather than
+    /// offering a move that would be rejected as an unknown tag.
+    public func transferDestinations(for summary: SessionSummary) -> [TransferDestination] {
+        guard !summary.archived, summary.movedTo == nil else { return [] }
+        guard let hostID = summary.hostID else {
+            return transferDestinations().map {
+                TransferDestination(deviceID: $0.deviceID, label: $0.label, isThisMac: false)
+            }
+        }
+        guard let owner = meshPeers.first(where: { $0.connected && $0.deviceID == hostID }),
+              owner.canTransferOnRequest else { return [] }
+        let me = castOriginID
+        var items = [TransferDestination(
+            deviceID: me, label: syncHostName.isEmpty ? "This Mac" : "\(syncHostName) (this Mac)",
+            isThisMac: true)]
+        for peer in owner.remotePeers
+        where peer.online && peer.kind.canOwnSessions && peer.deviceID != me && peer.deviceID != hostID {
+            items.append(TransferDestination(
+                deviceID: peer.deviceID, label: peer.label, isThisMac: false))
+        }
+        return items
+    }
+
+    /// Move `summary` to `destination` from wherever it lives: locally owned chats run the transfer
+    /// here; a peer's chat is moved by its owner on request. Reports failures via `lastError`, so
+    /// the sidebar menu can fire it in a plain `Task`.
+    public func transferSession(_ summary: SessionSummary, to destination: TransferDestination) async {
+        guard let hostID = summary.hostID else {
+            await moveSessionToPeer(summary.id, to: destination.deviceID, label: destination.label)
+            return
+        }
+        // The owner drives it; we only name the destination. Its progress and outcome arrive as the
+        // usual mirrored session-list updates (the row lands here, or stays there on a rejection).
+        await sendToPeer(
+            .requestSessionTransfer(summary.id, destination.deviceID),
+            host: hostID, about: summary.title)
+    }
+
+    /// A peer asked us to move a session we own (`ClientMsg.requestSessionTransfer`) — the
+    /// "Transfer…" menu on a Mac that doesn't hold the chat. Same path as the local menu, so every
+    /// classification, quiesce and 2-phase commit still runs here; the error rides back as a
+    /// `WireError` for the requester.
+    public func transferSession(_ id: SessionID, to destinationDeviceID: String) async throws {
+        meshDiag(.transfer, "transfer requested by peer → \(meshHostLabel(destinationDeviceID))",
+            detail: "session \(id.short)")
+        try await moveSession(id, to: destinationDeviceID)
     }
 
     /// Move an idle session to a paired peer Mac (mesh P5). Classifies transferability, quiesces
@@ -10763,6 +10892,7 @@ extension AppStore: SyncHostBridge {
             meshDiag(.transfer, level: .warning,
                 "transfer out: \"\(session.title)\" committed but unconfirmed — recovery finishes it")
             await close()
+            await noteTransferLanding(id, on: peerDeviceID, originProjectID: project.id)
             await finalizeMovedTeardown(id, controller: controller)
             throw SessionTransferError.committedButUnconfirmed
         } catch {
@@ -10775,7 +10905,26 @@ extension AppStore: SyncHostBridge {
         meshDiag(.transfer,
             "transfer out: \"\(session.title)\" committed to \(meshHostLabel(peerDeviceID))")
         await close()
+        await noteTransferLanding(id, on: peerDeviceID, originProjectID: project.id)
         await finalizeMovedTeardown(id, controller: controller)
+    }
+
+    /// Record where a just-moved session landed. A Covalence Cloud runner destination gets a mirror
+    /// record so the sidebar folds the arrived chat under the local project it left (item 1) — the
+    /// same bookkeeping `dispatch` does when it *starts* a chat on a runner. Without it the runner's
+    /// copy of the project surfaces as a second, globe-badged section. A peer-Mac destination keeps
+    /// its own project section, so it isn't mirrored.
+    func noteTransferLanding(
+        _ id: SessionID, on peerDeviceID: String, originProjectID: ProjectID
+    ) async {
+        guard isCloudRunnerHost(peerDeviceID) else { return }
+        // Pull the runner's fresh list first so the mirror caches the arrived row's summary for an
+        // immediate (and next-launch) render; the fold works either way once presence catches up.
+        if let peerClient {
+            _ = await peerClient.sendCommand(.listSessions, to: peerDeviceID)
+        }
+        recordCovalenceDispatch(
+            sessionID: id, hostID: peerDeviceID, originProjectID: originProjectID)
     }
 
     /// Finish tearing down an already-detached moved session: broadcast the archived departure,
@@ -11408,7 +11557,7 @@ extension AppStore: SyncHostBridge {
     /// This device's cast origin id — its `HostID`, independent of whether the sync server is
     /// up (a cast published while sync is off must still be durably sequenced so late joiners
     /// catch up on it once the server returns).
-    private var castOriginID: String { syncHostID ?? HostIdentityStore.loadOrCreate().hostID }
+    var castOriginID: String { syncHostID ?? HostIdentityStore.loadOrCreate().hostID }
 
     /// Publish one cast onto the mesh as this host: durably assign its per-(origin, channel)
     /// seq, then fan it out to subscribed connections. The origin-side entry point for every
@@ -12285,6 +12434,24 @@ extension AppStore: SyncHostBridge {
     /// an unreachable relay or unenrolled pool becomes a note in the report, never a
     /// failure — this is exactly the tool for when things are broken.
     public func exportMeshDiagnostics() async -> String {
+        await meshDiagnosticsReport(detailed: false)
+    }
+
+    /// Assemble the **detailed** Covalence diagnostics export: everything
+    /// `exportMeshDiagnostics()` reports, plus the Covalence-specific state a placement or
+    /// rebalance bug actually lives in — the managed sessions with their cooldowns, every
+    /// dispatch candidate with the load ratio the scorer ranks on, the durable parked queue,
+    /// this launch's pending dispatches, the session-mirror table, in-flight transfers, the
+    /// lifetime event totals, and one extra rotation generation of the on-disk trail.
+    ///
+    /// Same redaction invariant as the diagnostics ring (`MeshDiagnosticsEvent`): structural
+    /// metadata only. Queued/pending dispatches carry the user's prompt, so their bodies are
+    /// reported as a character count and never quoted.
+    public func exportDetailedCovalenceDiagnostics() async -> String {
+        await meshDiagnosticsReport(detailed: true)
+    }
+
+    private func meshDiagnosticsReport(detailed: Bool) async -> String {
         var out: [String] = []
         let stamp = ISO8601DateFormatter().string(from: now())
         let bundle = Bundle.main
@@ -12292,7 +12459,8 @@ extension AppStore: SyncHostBridge {
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let identity = HostIdentityStore.loadOrCreate()
 
-        out.append("Nucleic Covalence mesh diagnostics — exported \(stamp)")
+        out.append("Nucleic Covalence \(detailed ? "detailed " : "")mesh diagnostics "
+            + "— exported \(stamp)")
         out.append("App: \(version) (\(build))  Host: \(syncHostName)")
         out.append("Room: \(identity.hostID)")
         out.append("Relay: \(RelayAccess.resolveBaseURL().absoluteString)")
@@ -12313,6 +12481,10 @@ extension AppStore: SyncHostBridge {
         }
         out.append("")
 
+        if detailed {
+            out.append(contentsOf: await covalenceDetailSections())
+        }
+
         out.append("== Diagnostics events (this launch, newest last) ==")
         if meshDiagnostics.events.isEmpty { out.append("(none recorded)") }
         let eventStamp = DateFormatter()
@@ -12323,6 +12495,13 @@ extension AppStore: SyncHostBridge {
                 + "\(event.category.rawValue): \(line)")
         }
         out.append("")
+
+        if detailed, let previous = MeshDebugLog.previousText() {
+            out.append("== Debug trail, previous generation "
+                + "(\(MeshDebugLog.previousLogFileURL.path)) ==")
+            out.append(previous)
+            out.append("")
+        }
 
         out.append("== Debug trail (\(MeshDebugLog.logFileURL.path)) ==")
         out.append(MeshDebugLog.recentText()
@@ -12356,6 +12535,126 @@ extension AppStore: SyncHostBridge {
         out.append("")
 
         return out.joined(separator: "\n")
+    }
+
+    /// The Covalence-specific sections of the detailed export — the state the summary report
+    /// leaves out because it's only interesting when placement or rebalancing is misbehaving.
+    /// Best-effort like every other section: a missing store or an unreadable table becomes a
+    /// note, never a failure.
+    private func covalenceDetailSections() async -> [String] {
+        var out: [String] = []
+        let at = now()
+        let stamp = DateFormatter()
+        stamp.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        func age(_ date: Date) -> String {
+            "\(stamp.string(from: date)) (\(Int(at.timeIntervalSince(date)))s ago)"
+        }
+        func seconds(_ interval: TimeInterval) -> String { "\(Int(interval.rounded()))s" }
+
+        out.append("== Covalence sessions managed here ==")
+        out.append("Rebalance cooldown: \(seconds(Self.covalenceRebalanceCooldown))  "
+            + "margin: \(MeshDispatchScorer.rebalanceMargin)  "
+            + "sweep armed: \(covalenceRebalanceSweepTask != nil)")
+        let managed = await covalenceSessionDiagnostics()
+        if managed.isEmpty { out.append("(none — no Covalence-managed session runs on this host)") }
+        for session in managed {
+            out.append("Session \(session.sessionID.rawValue) “\(session.title)” "
+                + "[\(session.projectName)] status \(String(describing: session.status))")
+            out.append("  origin \(meshHostLabel(session.originDeviceID)) "
+                + "[\(session.originDeviceID.prefix(12))] — excluded from its rebalances")
+            out.append("  rebalancing: \(session.isRebalancing)  "
+                + "last attempt: \(session.lastRebalanceAttempt.map(age) ?? "never this launch")  "
+                + "cooldown left: \(seconds(session.cooldownRemaining))")
+        }
+        out.append("")
+
+        // The scorer's inputs, verbatim: when a chat lands somewhere surprising (or won't move),
+        // this table is what `MeshDispatchScorer.rank` saw.
+        out.append("== Dispatch candidates (scorer inputs) ==")
+        if let local = await localRunnerPresence() {
+            out.append("This host \(syncHostName): "
+                + "load \(String(format: "%.3f", MeshDispatchScorer.loadRatio(local))) "
+                + "(\(local.activeSessionCount)/\(local.maxConcurrent.map(String.init) ?? "∞"))  "
+                + "accepts \(local.acceptsMeshDispatch)  projects \(local.projects.count)")
+        }
+        if runnerPresenceByHost.filter({ $0.key != castOriginID }).isEmpty {
+            out.append("(no presence cards — nothing on the mesh is dispatchable right now)")
+        }
+        for (hostID, presence) in runnerPresenceByHost.sorted(by: { $0.key < $1.key })
+        where hostID != castOriginID {
+            let peer = meshPeers.first { $0.deviceID == hostID }
+            out.append("Candidate \(presence.hostName) [\(hostID.prefix(12))] "
+                + "kind \(String(describing: presence.kind))")
+            out.append("  load \(String(format: "%.3f", MeshDispatchScorer.loadRatio(presence))) "
+                + "(\(presence.activeSessionCount)/\(presence.maxConcurrent.map(String.init) ?? "∞"))"
+                + "  accepts \(presence.acceptsMeshDispatch)"
+                + "  agents \(presence.canRunAgents)"
+                + "  canClone \(presence.canCreateProjects)")
+            out.append("  live \(peer?.connected ?? false)"
+                + "  ack \(peer?.canAcknowledgeDispatch ?? false)"
+                + "  transferable \(peer?.canReceiveSessionTransfer ?? false)"
+                + "  projects \(presence.projects.count)"
+                + "  backends \(presence.backends.map { String(describing: $0) }.sorted().joined(separator: ",") )")
+            out.append("  presence updated \(age(presence.updatedAt))")
+        }
+        out.append("")
+
+        // Prompt bodies stay out (redaction invariant) — length only, so a truncated or empty
+        // message is still diagnosable.
+        out.append("== Parked dispatch queue (durable) ==")
+        let queued = await queuedMeshDispatchRecords()
+        if queued.isEmpty { out.append("(empty)") }
+        for record in queued {
+            out.append("Dispatch \(record.id) project \(record.projectID.rawValue) "
+                + "queued \(age(record.createdAt))")
+            out.append("  model \(record.model ?? "default")  effort \(record.effort ?? "default")"
+                + "  auto \(record.auto.map(String.init) ?? "default")"
+                + "  message \(record.message.count) chars (withheld)")
+        }
+        out.append("")
+
+        out.append("== Pending Covalence dispatches (this launch) ==")
+        if pendingCovalenceDispatches.isEmpty { out.append("(none)") }
+        for pending in pendingCovalenceDispatches {
+            out.append("Pending \(pending.id) project \(pending.projectID.rawValue) "
+                + "created \(age(pending.createdAt))")
+            out.append("  waitingForRunner \(pending.waitingForRunner)"
+                + "  failure \(pending.failure ?? "none")"
+                + "  message \(pending.message.count) chars (withheld)")
+        }
+        out.append("")
+
+        out.append("== Covalence session mirrors ==")
+        out.append("Loaded from defaults: \(covalenceMirrorsLoaded)")
+        if covalenceMirrors.isEmpty { out.append("(none — nothing dispatched from this host)") }
+        for mirror in covalenceMirrors.values.sorted(by: { $0.sessionID.rawValue < $1.sessionID.rawValue }) {
+            out.append("Mirror \(mirror.sessionID.rawValue) → \(meshHostLabel(mirror.hostID)) "
+                + "[\(mirror.hostID.prefix(12))]  origin project \(mirror.originProjectID.rawValue)")
+            out.append("  summary \(mirror.summary == nil ? "not yet seen" : "cached")"
+                + "  refreshed \(age(mirror.updatedAt))")
+        }
+        out.append("")
+
+        out.append("== Active session transfers ==")
+        let transfers = await activeTransferDiagnostics()
+        if transfers.isEmpty { out.append("(none in flight)") }
+        for lock in transfers {
+            out.append("Transfer \(lock.transferID) session \(lock.sessionID.rawValue) "
+                + "\(String(describing: lock.direction)) \(meshHostLabel(lock.peerDeviceID))")
+            out.append("  state \(String(describing: lock.state))"
+                + "  opened \(age(lock.createdAt))  updated \(age(lock.updatedAt))")
+        }
+        out.append("")
+
+        // Lifetime totals outlive ring trimming — they say whether a category ever fired at all.
+        out.append("== Event totals since launch ==")
+        out.append("Retained \(meshDiagnostics.events.count)/\(meshDiagnostics.capacity) events")
+        for category in MeshDiagnosticsEvent.Category.allCases {
+            out.append("  \(category.rawValue): \(meshDiagnostics.totalsByCategory[category] ?? 0)")
+        }
+        out.append("")
+
+        return out
     }
 
     /// Render the relay's `/v1/relay/roomlog` JSON (`{"events":[{"at":ms,"ev":"…"}]}`) as

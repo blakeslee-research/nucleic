@@ -75,6 +75,15 @@ jobs:
           python3 -m ziglang cc -target "$zt" -O2 -static -pthread \
             -o os/dist/bin/nucleic-linux-agent-${{ matrix.arch }} \
             guest/nucleic-linux-agent/src/agent.c
+      - name: Install cross toolchain for the identity shim
+        if: matrix.arch == 'arm64'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+      - name: Build naros-identity shim (glibc shared, ${{ matrix.arch }})
+        # The kernel identity interposer (NAROS.md §2.3). Stock cross-gcc, not the zig
+        # toolchain above: this is the one artifact in os/ that must be a DYNAMIC glibc
+        # shared object — it interposes uname(2) in glibc processes via /etc/ld.so.preload,
+        # which a musl or static build could not do.
+        run: os/src/naros-identity/build.sh ${{ matrix.arch }}
       - name: Collect
         run: |
           mkdir -p os/dist/bin
@@ -218,6 +227,18 @@ jobs:
             test -x /usr/bin/bash.real
             naros version
             naros info --json > /dev/null
+            # Kernel identity shim (NAROS.md §2.3). Every command in this smoke test
+            # already runs under the global preload, so a broken .so fails the job long
+            # before here; these assert the tag is actually applied and correctly scoped.
+            grep -qxF /usr/lib/naros/libnaros-uname.so /etc/ld.so.preload
+            # VERSION_ID comes from the os-release sourced above; the outer $VER is not
+            # in scope here (this whole script is single-quoted for the container shell).
+            uname -r | grep -q -- "-naros$VERSION_ID"
+            # sysname must stay "Linux" — build tooling switches on it.
+            test "$(uname -s)" = Linux
+            # The escape hatch /lib/modules consumers depend on must really bypass. Compare
+            # against procfs, which the shim cannot touch (a file read, not a syscall).
+            test "$(NAROS_UNAME_PASSTHROUGH=1 uname -r)" = "$(cat /proc/sys/kernel/osrelease)"
             # sources.list must be runtime-clean (no build-time copy:// pool left in);
             # scoped away from sources.list.d so the not-yet-live hosted-repo entry
             # (naros-keyring) cannot fail this before the apt domain is provisioned.
@@ -234,6 +255,11 @@ jobs:
             set -e
             . /etc/os-release; test "$ID" = naros; test "$VARIANT_ID" = agent
             test "$(id -u agent)" = 501
+            # The identity tag must survive the agent layer, and must reach the runtime the
+            # harness actually reads it through: os.type()+os.release() is what Claude Code
+            # renders as its "OS Version:" line (NAROS.md §2.3).
+            uname -r | grep -q -- "-naros$VERSION_ID"
+            node -p "require(\"os\").type() + \" \" + require(\"os\").release()" | grep -q -- "^Linux .*-naros"
             sudo -l -U agent | grep -q NOPASSWD
             node --version | grep -q "^v22\."
             python3 --version > /dev/null; pip3 --version > /dev/null
