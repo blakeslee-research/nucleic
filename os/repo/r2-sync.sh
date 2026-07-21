@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sync the published apt tree to Cloudflare R2 (served as apt.naros.nucleic.blakeslee.xyz;
+# Sync the published apt tree to Cloudflare R2 (served as apt.nucleic.blakeslee.xyz;
 # NAROS.md §3.2).
 # Uses rclone's S3 backend with env-provided credentials (CI secrets):
 #   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET (default naros-apt)
