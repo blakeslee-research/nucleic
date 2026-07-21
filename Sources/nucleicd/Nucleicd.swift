@@ -214,11 +214,17 @@ struct Nucleicd {
         let heartbeats: Task<Void, Never>? = control.map { client in
             Task { [weak store] in
                 while !Task.isCancelled {
-                    let sessions = await store?.sessionSummaries().count ?? 0
+                    let summaries = await store?.sessionSummaries() ?? []
+                    let sessions = summaries.count
+                    // Sessions still doing something — the complement of Done-and-quiet. The pool
+                    // sleeps a runner once this reaches 0 and stays there past its window
+                    // (COVALENCE_RUNNER §7): all sessions Done, none holding a queued follow-up.
+                    let activeSessions = summaries.filter { !$0.isQuiescent }.count
                     // The host's relay roomId rides every heartbeat so the pool can register the
                     // room → pool mapping the relay's presence→wake hook resolves (§0.2 item 3e).
                     let roomID = store?.syncHostID
-                    switch await client.heartbeat(sessions: sessions, roomID: roomID) {
+                    switch await client.heartbeat(
+                        sessions: sessions, activeSessions: activeSessions, roomID: roomID) {
                     case .ok: break
                     case .fenced:
                         log("fenced by the pool (stale epoch) — exiting")
@@ -404,12 +410,14 @@ private actor RunnerControlClient {
         case unreachable(String)
     }
 
-    func heartbeat(sessions: Int, roomID: String? = nil) async -> Outcome {
+    func heartbeat(sessions: Int, activeSessions: Int, roomID: String? = nil) async -> Outcome {
         var request = URLRequest(url: baseURL.appendingPathComponent("v1/pool/heartbeat"))
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body: [String: Any] = ["epoch": epoch, "sessions": sessions]
+        // `activeSessions` (Done-and-quiet sessions excluded) lets the pool sleep an all-done
+        // runner (COVALENCE_RUNNER §7); `sessions` stays the total for the status list.
+        var body: [String: Any] = ["epoch": epoch, "sessions": sessions, "activeSessions": activeSessions]
         // The relay roomId (= this host's HostID) — the Worker registers room→pool from it so
         // relay presence can wake this pool after the container sleeps (§0.2 item 3e).
         if let roomID { body["roomId"] = roomID }

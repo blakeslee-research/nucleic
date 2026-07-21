@@ -680,6 +680,30 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     }
 }
 
+extension SessionSummary {
+    /// Whether this session's turn *ended* — a completed/finished chat with nothing required from
+    /// the user. Mirrors the Mac sidebar's "Done" (`AppStore.SessionSummary.isCompleted`): a run
+    /// that finished normally, or an interactive turn classified `.completed`. A session asking a
+    /// question, blocked on an approval, or not yet classified is not done.
+    public var isTurnDone: Bool {
+        switch status {
+        case .finished: return true
+        case .awaitingInput: return disposition == .completed
+        default: return false
+        }
+    }
+
+    /// Whether the session is Done *and* quiet — nothing left for it to do: its turn ended and no
+    /// queued follow-up is waiting to dispatch when it next runs. A cloud runner sums the
+    /// complement of this across its sessions into the heartbeat's `activeSessions`, so the pool
+    /// can sleep a runner once every session it holds is quiescent (docs/COVALENCE_RUNNER.md §7).
+    /// A moved-away tombstone (`archived`) is inert and counts as quiescent.
+    public var isQuiescent: Bool {
+        if archived { return true }
+        return isTurnDone && queuedMessages.isEmpty
+    }
+}
+
 /// How the phone asks the host to land a session's branch (control scope). Mirrors the Mac's
 /// integrate strategies.
 public enum IntegrationMode: String, Sendable, Codable {

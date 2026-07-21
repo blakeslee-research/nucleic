@@ -740,6 +740,41 @@ import Testing
         #expect(back.arrivedFrom?.deviceName == "Andrew's Laptop")
     }
 
+    @Test func sessionSummaryQuiescenceDrivesRunnerSleep() {
+        // A cloud runner sums `!isQuiescent` across its sessions into the heartbeat's
+        // `activeSessions`; the pool sleeps a runner once every session it holds is quiescent.
+        func make(status: SessionStatus, disposition: TurnDisposition? = nil,
+                  queued: [QueuedMessage] = [], archived: Bool = false) -> SessionSummary {
+            SessionSummary(
+                sessionID: SessionID(rawValue: "s"), projectID: "p", projectName: "P",
+                backend: .claudeCode, status: status, disposition: disposition,
+                title: "t", branch: "b", lastSeq: 1, diffStat: nil, archived: archived,
+                queuedMessages: queued, updatedAt: Date(timeIntervalSince1970: 1))
+        }
+        let queued = [QueuedMessage(text: "follow up")]
+
+        // "Done" = a finished run, or an interactive turn classified `.completed`.
+        #expect(make(status: .finished).isTurnDone)
+        #expect(make(status: .awaitingInput, disposition: .completed).isTurnDone)
+        #expect(!make(status: .awaitingInput, disposition: .awaitingInput).isTurnDone)
+        #expect(!make(status: .awaitingInput, disposition: .waitingBackground).isTurnDone)
+        #expect(!make(status: .running).isTurnDone)
+        #expect(!make(status: .awaitingApproval).isTurnDone)
+
+        // Quiescent = Done and holding no queued follow-up (or a moved-away tombstone).
+        #expect(make(status: .finished).isQuiescent)
+        #expect(make(status: .awaitingInput, disposition: .completed).isQuiescent)
+        #expect(make(status: .running, archived: true).isQuiescent) // inert tombstone
+        // A Done session still holding a queued message is NOT quiescent — its message is waiting
+        // to dispatch, so the runner reports it active and stays awake.
+        #expect(!make(status: .finished, queued: queued).isQuiescent)
+        #expect(!make(status: .awaitingInput, disposition: .completed, queued: queued).isQuiescent)
+        // Anything mid-turn or awaiting the user is active.
+        #expect(!make(status: .running).isQuiescent)
+        #expect(!make(status: .awaitingApproval).isQuiescent)
+        #expect(!make(status: .awaitingInput, disposition: .awaitingInput).isQuiescent)
+    }
+
     @Test func dashboardRoundTrips() throws {
         let snapshot = DashboardSnapshot(
             counts: DashboardCounts(projects: 2, chats: 7, activeChats: 3, messages: 140, activeDays: 5, tokens: 98_765),

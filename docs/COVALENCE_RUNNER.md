@@ -497,10 +497,12 @@ the owning device by the existing mesh dispatcher (`runnerPresenceByHost`, least
 peer fleet) — the same code that spreads chats across sibling Macs. There is no host-of-record and
 no load balancer in the control plane.
 
-- **The fleet registry.** `RunnerPool` DO owns `{instanceId, state, sessions, epoch, lastSeenAt,
-  lastActiveAt}` per runner slot (`runner-<n>`). Every boot stamps a **monotonic fencing epoch**
-  (a stale slot's heartbeat is 409'd — CLOUD_RUNTIME §3.3's zombie-writer answer). `sessions` is
-  reported on each heartbeat for the status list and idle reaping, not placement.
+- **The fleet registry.** `RunnerPool` DO owns `{instanceId, state, sessions, activeSessions,
+  epoch, lastSeenAt, lastActiveAt, lastBusyAt}` per runner slot (`runner-<n>`). Every boot stamps a
+  **monotonic fencing epoch** (a stale slot's heartbeat is 409'd — CLOUD_RUNTIME §3.3's
+  zombie-writer answer). `sessions` (total) and `activeSessions` (still doing something — total
+  minus the Done-and-quiet chats) are reported on each heartbeat for the status list and reaping,
+  not placement.
 - **Demand-driven scale-up.** `POST /v1/pool/provision` boots one more runner if the live count is
   below the cap (lowest free `runner-<n>` slot), else answers `at_capacity`. The owning device
   calls it when a mesh dispatch is parked and `liveCloudRunnerCount < maxRunners`
@@ -514,9 +516,12 @@ no load balancer in the control plane.
   and pool.ts `MAX_RUNNERS_RANGE` in lockstep). Past the cap, new chats simply queue on the mesh
   until a runner frees up — never a failed dispatch.
 - **Scale-to-zero.** The DO alarm reaps runners uniformly: idle (zero sessions past
-  `idleTimeoutSeconds` — parity with `ContainerManager`'s idle timers), dead (silent past the
-  staleness window, with a longer `BOOT_GRACE_MS` while a runner is still cold-pulling its image),
-  or over a lowered cap (drained oldest-first, never evicting live work). Scale-*up* from zero is
+  `idleTimeoutSeconds` — parity with `ContainerManager`'s idle timers), all-done (still holds
+  sessions but every one is Done and quiet — `activeSessions` reached 0 — for longer than
+  `DONE_SLEEP_MS` = 300 s, so a container isn't torn down the instant an agent returns and the user
+  can still follow up; a Done session holding a queued follow-up counts as active and blocks this),
+  dead (silent past the staleness window, with a longer `BOOT_GRACE_MS` while a runner is still
+  cold-pulling its image), or over a lowered cap (drained oldest-first, never evicting live work). Scale-*up* from zero is
   device-driven only: a parked dispatch calls `provision` and the device completes the mesh join
   (adopting any ready-but-unjoined runner first). The relay-presence wake hook is a no-op beyond
   confirming a live slot — it **declines** to reboot a dead one (`identityRotated`), because

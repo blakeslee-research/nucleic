@@ -293,6 +293,10 @@ public struct RunnerPoolStatus: Decodable, Sendable, Equatable {
         /// "starting" | "ready" | "stopped".
         public let state: String
         public let sessions: Int
+        /// Sessions still doing something — total minus the Done-and-quiet ones. When this is 0
+        /// while `sessions > 0`, the runner holds only finished chats and the pool sleeps it once
+        /// they settle (`DONE_SLEEP_MS`). Nil from a Worker that predates the field.
+        public let activeSessions: Int?
         public let epoch: Int
         /// ms since epoch (the Worker's clock).
         public let lastSeenAt: Double
