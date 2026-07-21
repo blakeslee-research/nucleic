@@ -49,11 +49,16 @@ extension MacVMEngine {
 
     /// Delete the engine-built Linux base so the next ``buildLinuxBaseImage`` rebuilds from scratch.
     /// Refuses while the base is busy. A configured *prebuilt* base is left untouched.
+    ///
+    /// Deletes the downloaded artifacts too, so "delete and rebuild" really does start over. Keeping
+    /// them meant a base broken by a bad or stale download rebuilt from the very same bytes and failed
+    /// identically — the cache is exactly what a user reaches for this button to clear.
     public func deleteLinuxBaseImage() throws {
         guard !baseIsBusy else {
             throw MacVMError.baseBusy("a base image build is in progress — wait for it to finish, then delete.")
         }
         try? FileManager.default.removeItem(at: builtLinuxBaseDir)
+        purgeLinuxArtifactCache()
         baseProgress = nil
     }
 }
@@ -173,9 +178,15 @@ extension MacVMEngine {
             let initrdSrc = URL(string: MacVMSettings.linuxInitrdURL)
         else { throw MacVMError.kernelMissing("the configured Linux kernel/initrd URLs are invalid") }
 
-        let kernelDL = try await downloadLinuxArtifact(from: kernelSrc, label: "kernel")
-        let kernel = try prepareBootableKernel(kernelDL, to: linuxArtifactsDir.appendingPathComponent("vmlinux"))
-        let initrd = try await downloadLinuxArtifact(from: initrdSrc, label: "initrd")
+        // The unwrapped `vmlinux` is *derived* from the downloaded vmlinuz, so it is declared as such:
+        // when Ubuntu respins the rolling cloud-image directory the derived Image must be discarded
+        // too, or ``prepareBootableKernel``'s "dest exists" fast path would keep booting the previous
+        // kernel against the new kernel's modules (MacVMEngine+LinuxArtifactCache).
+        let vmlinux = linuxArtifactsDir.appendingPathComponent("vmlinux")
+        let kernelDL = try await downloadLinuxArtifact(
+            from: kernelSrc, label: "the Linux kernel", derived: [vmlinux])
+        let kernel = try prepareBootableKernel(kernelDL, to: vmlinux)
+        let initrd = try await downloadLinuxArtifact(from: initrdSrc, label: "the Linux initrd")
         let rootfs = try await resolveLinuxRootfs()
         return LinuxArtifacts(kernel: kernel, initrd: initrd, rootfsTarball: rootfs)
     }
@@ -186,24 +197,21 @@ extension MacVMEngine {
     func resolveLinuxRootfs() async throws -> URL {
         let override = MacVMSettings.linuxRootfsURL
         if !override.isEmpty, let url = URL(string: override) {
-            return try await downloadLinuxArtifact(from: url, label: "rootfs")
+            return try await downloadLinuxArtifact(from: url, label: "the narOS VM rootfs")
         }
         let ref = MacVMSettings.linuxRootfsImage
         // The OCI blob is a gzip tar; name the cache `.tar.gz` so the payload stager + bootstrap `/init`
-        // take the gunzip path (stageProvisioningPayload keys on the file extension).
+        // take the gunzip path (stageProvisioningPayload keys on the file extension). The tag stays in
+        // the name so a *tag* bump is visible on disk, but freshness is decided by the layer digest —
+        // `:26.07` is republished in place whenever os/ is rebuilt at the same version.
         let cached = linuxArtifactsDir.appendingPathComponent("naros-vm-" + Self.linuxRefSlug(ref) + ".tar.gz")
-        if FileManager.default.fileExists(atPath: cached.path) { return cached }
-        baseProgress = MacVMBaseProgress(
-            phase: .downloadingRestoreImage, fraction: nil, detail: "Downloading the narOS VM rootfs")
-        try FileManager.default.createDirectory(at: linuxArtifactsDir, withIntermediateDirectories: true)
         do {
-            try await OCIArtifact.fetchSingleBlob(imageRef: ref, to: cached)
+            return try await cachedOCIArtifact(ref: ref, cache: cached, label: "the narOS VM rootfs")
         } catch {
             throw MacVMError.installFailed(
                 "couldn't download the narOS VM rootfs from \(ref): \(error). Check your network "
                     + "connection, or set \(MacVMSettings.linuxRootfsURLKey) to a local rootfs tarball.")
         }
-        return cached
     }
 
     /// A filesystem-safe slug for an image ref, so a version/tag bump lands in a fresh cache file.
@@ -212,23 +220,25 @@ extension MacVMEngine {
             .reduce(into: "") { $0.append($1) }
     }
 
-    /// Download `url` into the version-keyed cache unless present, reporting progress.
-    private func downloadLinuxArtifact(from url: URL, label: String) async throws -> URL {
-        let fm = FileManager.default
-        let dest = linuxArtifactsDir.appendingPathComponent(Self.linuxCacheName(for: url))
-        if fm.fileExists(atPath: dest.path) { return dest }
-        try await downloadFile(from: url, to: dest) { [weak self] fraction in
-            Task {
-                await self?.setBaseProgress(.init(
-                    phase: .downloadingRestoreImage, fraction: fraction,
-                    detail: "Downloading the Linux \(label)"))
-            }
-        }
-        return dest
+    /// Download `url` into the cache, reporting progress, and reuse the cached copy only while it still
+    /// matches upstream (``cachedHTTPArtifact``). `derived` names files computed from this download that
+    /// must be discarded with it when upstream moves.
+    ///
+    /// "Present on disk" is deliberately *not* the freshness test: these artifacts come from Ubuntu's
+    /// rolling `releases/<series>/release/` directory, whose filenames are identical across kernel
+    /// respins, so a name-keyed cache pins the first download forever (MacVMEngine+LinuxArtifactCache).
+    private func downloadLinuxArtifact(
+        from url: URL, label: String, derived: [URL] = []
+    ) async throws -> URL {
+        try await cachedHTTPArtifact(
+            from: url,
+            to: linuxArtifactsDir.appendingPathComponent(Self.linuxCacheName(for: url)),
+            label: label, derived: derived)
     }
 
-    /// A filesystem-safe cache filename for a Linux artifact URL — its own leaf (which encodes the
-    /// release), so different versions land in different files. Unlike ``restoreCacheName`` it does not
+    /// A filesystem-safe cache filename for a Linux artifact URL — its own leaf. Note this leaf does
+    /// **not** encode the release for Ubuntu's rolling cloud-image URLs, which is why freshness is
+    /// decided by the upstream validator rather than the name. Unlike ``restoreCacheName`` it does not
     /// force an `.ipsw` suffix.
     static func linuxCacheName(for url: URL) -> String {
         var leaf = url.lastPathComponent

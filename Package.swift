@@ -365,6 +365,7 @@ let package = Package(
                     "MacVM/MacVMEngine+InstallApps.swift",
                     "MacVM/MacVMEngine+InstallPackages.swift",
                     "MacVM/MacVMEngine+MDM.swift",
+                    "MacVM/MacVMEngine+LinuxArtifactCache.swift",
                     "MacVM/MacVMEngine+LinuxBase.swift",
                     "MacVM/MacVMEngine+LinuxConfig.swift",
                     "MacVM/MacVMEngine+LinuxProvision.swift",

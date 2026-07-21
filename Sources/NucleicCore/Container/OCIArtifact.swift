@@ -31,11 +31,48 @@ enum OCIArtifact {
         }
     }
 
+    /// Resolve the **content digest** of `imageRef`'s single layer blob without downloading it — the
+    /// stable identity of what a (mutable) tag currently points at. Callers cache the digest alongside
+    /// a downloaded blob so a republished `:latest` / `:26.07` invalidates the cache instead of being
+    /// silently reused forever (docs/LINUX_VM.md §artifact cache).
+    static func resolveLayerDigest(imageRef: String, explicitToken: String? = nil) async throws -> String {
+        try await resolve(imageRef: imageRef, explicitToken: explicitToken).digest
+    }
+
     /// Download the single layer blob of `imageRef` (`host/repo[:tag]`) to `dest`. Resolves a pull
     /// token from `explicitToken`, else `NUCLEIC_REGISTRY_TOKEN`, else the app's GitHub token, else
     /// anonymous. Overwrites `dest` atomically. Does not set execute permissions — that's the
-    /// caller's call.
-    static func fetchSingleBlob(imageRef: String, to dest: URL, explicitToken: String? = nil) async throws {
+    /// caller's call. Returns the layer's content digest (the cache key callers pin against).
+    @discardableResult
+    static func fetchSingleBlob(imageRef: String, to dest: URL, explicitToken: String? = nil) async throws
+        -> String
+    {
+        let r = try await resolve(imageRef: imageRef, explicitToken: explicitToken)
+
+        // Download the layer blob (URLSession follows the redirect to blob storage).
+        let blobURL = URL(string: "https://\(r.host)/v2/\(r.repo)/blobs/\(r.digest)")!
+        var req = URLRequest(url: blobURL)
+        req.setValue("Bearer \(r.bearer)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        let (tmpFile, dlResp) = try await URLSession.shared.download(for: req)
+        guard (dlResp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw FetchError.blobFailed(
+                ref: "\(r.repo):\(r.tag)", status: (dlResp as? HTTPURLResponse)?.statusCode ?? -1)
+        }
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: tmpFile, to: dest)
+        return r.digest
+    }
+
+    /// What a pull needs after authenticating and walking the manifest: the bearer to reuse for the
+    /// blob GET, the parsed ref, and the single layer's digest.
+    private struct Resolved {
+        let host: String, repo: String, tag: String, bearer: String, digest: String
+    }
+
+    /// Authenticate and resolve `imageRef`'s single layer digest. Shared by ``resolveLayerDigest``
+    /// (digest only) and ``fetchSingleBlob`` (digest + blob), so both speak one code path.
+    private static func resolve(imageRef: String, explicitToken: String?) async throws -> Resolved {
         let (host, repo, tag) = try ContainerEngine.parseImageRef(imageRef)
         let env = ProcessInfo.processInfo.environment
         let token: String? = explicitToken.flatMap { $0.isEmpty ? nil : $0 }
@@ -96,16 +133,6 @@ enum OCIArtifact {
         else {
             throw FetchError.noLayer(ref: "\(repo):\(tag)")
         }
-
-        // 3. Download the layer blob (URLSession follows the redirect to blob storage).
-        let blobURL = URL(string: "https://\(host)/v2/\(repo)/blobs/\(digest)")!
-        let (tmpFile, dlResp) = try await URLSession.shared.download(
-            for: authed(blobURL, accept: "application/octet-stream"))
-        guard (dlResp as? HTTPURLResponse)?.statusCode == 200 else {
-            throw FetchError.blobFailed(
-                ref: "\(repo):\(tag)", status: (dlResp as? HTTPURLResponse)?.statusCode ?? -1)
-        }
-        try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.moveItem(at: tmpFile, to: dest)
+        return Resolved(host: host, repo: repo, tag: tag, bearer: bearer, digest: digest)
     }
 }

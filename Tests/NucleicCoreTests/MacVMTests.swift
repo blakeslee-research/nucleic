@@ -1117,6 +1117,55 @@ import Testing
         // Unlike restoreCacheName, it must NOT append .ipsw.
         #expect(!MacVMEngine.linuxCacheName(for: url).hasSuffix(".ipsw"))
     }
+
+    /// The kernel-release parser behind the modules/kernel coherence check. Ubuntu's rolling
+    /// cloud-image URLs keep one filename across respins, so the *name* can't say which kernel a
+    /// cached Image is — only the embedded banner can, and it's what pairs the right modules with it.
+    @Test func kernelReleaseIsReadFromTheEmbeddedBanner() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("kver-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        // Shaped like the real banner: binary padding, then the version string mid-file.
+        let img = dir.appendingPathComponent("vmlinux")
+        var bytes = Data(repeating: 0, count: 64)
+        bytes.append(Data("Linux version 7.0.0-28-generic (buildd@bos03-arm64-093) #28-Ubuntu".utf8))
+        try bytes.write(to: img)
+        #expect(MacVMEngine.kernelRelease(of: img) == "7.0.0-28-generic")
+
+        // A file with no banner yields nil rather than a bogus release (the check then no-ops).
+        let blank = dir.appendingPathComponent("blank")
+        try Data(repeating: 0x41, count: 256).write(to: blank)
+        #expect(MacVMEngine.kernelRelease(of: blank) == nil)
+    }
+
+    /// Upstream-identity stamping: a cached artifact is reused only while its recorded identity still
+    /// matches, and purging takes the stamp and anything derived from it along. This is what makes a
+    /// republished mutable tag (`:latest`, `:26.07`) or an Ubuntu respin actually reach an install.
+    @Test func upstreamStampGatesReuseAndPurgeTakesDerivedFiles() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("stamp-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let cache = dir.appendingPathComponent("vmlinuz-generic")
+        let derived = dir.appendingPathComponent("vmlinux")
+        try Data("kernel".utf8).write(to: cache)
+        try Data("unwrapped".utf8).write(to: derived)
+
+        // No stamp yet: an artifact predating this mechanism reads as unknown, i.e. stale.
+        #expect(MacVMEngine.readUpstreamStamp(for: cache) == nil)
+        MacVMEngine.writeUpstreamStamp("sha256:abc", for: cache)
+        #expect(MacVMEngine.readUpstreamStamp(for: cache) == "sha256:abc")
+
+        // Purging clears the artifact, its stamp, and the file derived from it — leaving the derived
+        // copy behind is exactly how a stale kernel would survive a re-download.
+        MacVMEngine.purgeCachedArtifact(cache, derived: [derived])
+        #expect(fm.fileExists(atPath: cache.path) == false)
+        #expect(fm.fileExists(atPath: MacVMEngine.upstreamStampURL(for: cache).path) == false)
+        #expect(fm.fileExists(atPath: derived.path) == false)
+    }
     #endif
 
     // MARK: - Common packages (MacVMPackage)
