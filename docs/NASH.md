@@ -489,15 +489,17 @@ today, so their runner sessions stay observation-silent — a follow-up, not a r
 
 | Site | Today | Change |
 | --- | --- | --- |
-| `guest/nucleic-linux-agent/src/agent.c:440` | `execl("/bin/sh","sh","-c",command,…)` | `execl("/usr/local/bin/nash","nash","-c",command,…)` with fallback to `/bin/sh` if nash missing (old base images) |
-| `guest/linux-base/provision/provision-linux-guest.sh:147` | `useradd -m -s /bin/bash …` | `-s /usr/local/bin/nash`; provision step installs the nash binary (fetched like the agent, from the GHCR OCI artifact) and applies the same divert block as §7.1 |
-| `provision-linux-guest.sh:241-245` (profile.d PATH) | targets `/bin/sh` execs | unchanged — nash `-l`/profile sourcing honors it |
+| `provision-linux-guest.sh` (profile.d PATH) | targets `/bin/sh` execs | unchanged — nash `-l`/profile sourcing honors it |
 | Agent publish | `linux-vm-agents.yml` | gains the drain op (§6.2) and republishes |
 
-With narOS N4 ([NAROS.md](NAROS.md) §7.4), this provisioning converges: the guest rootfs
-becomes narOS and nash + the divert arrive via the `naros-tier-vm` meta-package instead of
-hand-installed provisioner steps — the table above remains the contract for pre-narOS
-Ubuntu guests. The GNOME 50 desktop flavor rides narOS N5.
+With narOS N4 ([NAROS.md](NAROS.md) §7.4) the guest rootfs **is** narOS, so nash forcing here
+is entirely a **rootfs property**: nash + the `/bin/sh`→nash divert arrive baked via the
+`naros-tier-vm` meta-package, exactly as on the sandbox/runner tiers. Because the divert makes
+`/bin/sh` resolve to nash, the agent's existing `execl("/bin/sh"…)` (`agent.c:440`) already
+lands in nash — **no agent.c exec swap is needed**, and the old hand-installed provisioner
+steps (`useradd -s nash`, fetch-and-install nash, apply the divert) collapse into the tier.
+The only VM-specific M4 work left is the spool-drain op (§6.2). The GNOME 50 desktop flavor
+rides narOS N5.
 
 Bootstrap-phase scripts (`guest/linux-base/bootstrap/init`, busybox `sh` at
 `scripts/build-linux-bootstrap.sh:46`) stay on busybox — they run before provisioning,
@@ -656,7 +658,7 @@ coordinator → AppStore → feed):
 | **M1 — exec events** | Gate trait patch (allow-all); exec/cd/fallback events; unix-socket transport; `/shell-event` route → feed; `SHELL`+`linux_container` argv switched (no divert yet); tracer retired | Feed shows nash events for a live session; tracer deleted; compat suite green |
 | **M2 — data-flow taps** | Redirect read-back + pipe/heredoc tees; caps + redaction; UI preview rows | Tap test matrix green; overhead <3% on corpus wall-clock |
 | **M3 — force sandbox/runner** | narOS v1 with the divert baked (`naros-agent`, [NAROS.md](NAROS.md) N2 — supersedes the v8 image); `Project.swift` pin flip; custom-image probe/degrade incl. the narOS fast path; `legacyShell` rollback lever | Week of dogfood sessions, zero fallback-event regressions unresolved (these double as narOS v1 ship gates) |
-| **M4 — Linux VM** | agent.c exec swap + provisioner install + spool drain (converges with narOS N4: nash via `naros-tier-vm` on a narOS guest rootfs) | `linux_vm_exec` events in feed; VM compat parity |
+| **M4 — Linux VM** | spool drain op + host poll (nash forcing is handled by narOS N4's baked divert — nash via `naros-tier-vm` on a narOS guest rootfs — so no agent.c exec swap or hand-installed provisioner steps) | `linux_vm_exec` events in feed; VM compat parity |
 | **M5 — macOS VM (gated)** | universal binary, `Ops+Exec` swap with zsh escape hatch | zsh-ism fallback rate ≈0 in dogfood, else hold |
 | **M6 — converge** | git/gh shim retirement behind nash-native classification; upstream the Gate trait | locks/autoship driven by nash events for a full dogfood cycle |
 
