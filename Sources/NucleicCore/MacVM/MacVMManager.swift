@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 
 /// One running guest VM, for the VM settings panel and the Control panel's Virtual Machines section.
 /// `os` lets the Control panel show whether the guest is a macOS or Linux VM as its subtext; it
@@ -189,6 +190,14 @@ public actor MacVMManager {
         return try await engine.run(
             name: name, command: command, workdir: workdir, env: env, tap: true,
             timeoutNanos: timeoutNanos)
+    }
+
+    /// Drain nash's spooled shell-event batches from a Linux guest (docs/NASH.md §6.2, §7.4; forwards to
+    /// ``MacVMEngine/drainShellEvents(name:)``). The `linux_vm_exec` handler polls this after each run to
+    /// pull nash's observations out of the VM and into the feed. Best-effort, no lifecycle effect;
+    /// returns `[]` when there's nothing to drain.
+    public func drainShellEvents(name: String) async -> [JSONValue] {
+        await engine.drainShellEvents(name: name)
     }
 
     /// Perform one computer-use action (screenshot / click / type / ax_dump / ax_press / …) in the

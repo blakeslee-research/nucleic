@@ -17,7 +17,24 @@ registers the git/gh/command/shell report routes for those runs, and merges `hoo
 (tracer off, `legacyShell` lever honored) into the host spawn env pointed at the
 loopback approval server — so nash events flow to the feed, and git/gh observation on
 the runner arrives via `observeShellEvent`'s argv convergence rather than shims.
-Codex/Grok host runs still start no approval server; wiring them is a follow-up. M2: the `Gate`
+Codex/Grok host runs still start no approval server; wiring them is a follow-up. **M4's Linux-VM
+spool-drain (§6.2, §7.4) is implemented; N4-baked nash in the guest is the remaining dependency.**
+A VM-resident nash can't reach the host control socket, so it spools batches to
+`/var/spool/nucleic-nash/*.jsonl`; `nucleic-linux-agent` gained a non-streaming **`shell-events`**
+op (`agent.c`) that reads those files, returns them base64 as NDJSON, and truncates what it
+delivered — at-least-once (files are unlinked only after a successful send). The agent also
+`setenv`s `NUCLEIC_SHELL_SPOOL` + `NUCLEIC_SHELL_CAPTURE=tap` in its own environment so every
+exec'd shell (nash under the N4 `/bin/sh`→nash divert) spools by inheritance — inert on the current
+Ubuntu guest where the shell isn't nash. Host side: `MacVMAgentWire.ShellEvents` +
+`MacVMEngine.drainShellEvents` decode the reply (NDJSON split skips any mid-write partial line), and
+`ClaudeCodeBackend.handleLinuxVMExecCall` polls the drain after every `manager.run`, feeding each
+batch through the existing `parseShellBatch` → `observeShellEvent` seam — the same pipeline as the
+container surface, with the backend's session id authoritative (as in `handleShellReport`). No
+`agent.c` exec swap and no provisioner changes (nash forcing is narOS N4's baked divert). Verified:
+guest loopback tests (ping/exec unchanged, plus drain of two spool files, truncate-on-drain,
+non-`.jsonl` skip, and missing-dir → empty), and Swift `ShellReportParsingTests` **7/7** incl.
+base64-NDJSON split with a partial-trailing-line skip. Live `linux_vm_exec` feed events await narOS
+N4 baking nash into the guest rootfs. M2: the `Gate`
 gained redirect/cmdsub/pipe hooks. nash reads back the affected byte range of
 every regular-file redirection (`>` head, `>>` delta, `<`/`2>`/`&>` head),
 captures heredoc/here-string inline, captures `$(…)` output, and **tees every

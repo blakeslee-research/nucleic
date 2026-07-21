@@ -2423,9 +2423,28 @@ public actor ClaudeCodeBackend: AgentBackend {
                 + MacVMSpec.workdirPrefix([guestWorkdir, sharePath, guestMountRoot])
                 + call.command
             let result = try await manager.run(name: name, command: wrapped, workdir: nil)
+            // Pull nash's spooled shell-event batches out of the guest and into the feed (NASH.md M4).
+            await drainLinuxVMShellEvents(vmName: name)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "Linux"))
+        }
+    }
+
+    /// After a `linux_vm_exec`, poll the guest for nash's spooled shell-event batches and forward them
+    /// through the shared `ConflictCoordinator` — the same seam ``handleShellReport(_:)`` uses for the
+    /// container surface (docs/NASH.md §6.2, §7.4). nash inside a VM spools rather than POSTing, so this
+    /// host poll is what lands `linux_vm_exec` shell/data-flow events in the feed. Best-effort: no-ops
+    /// without a manager/coordinator/session, and each drained batch reuses `parseShellBatch` unchanged
+    /// (the batch's own `sessionId` may be absent, so the backend's session id is authoritative — as in
+    /// `handleShellReport`).
+    private func drainLinuxVMShellEvents(vmName: String) async {
+        guard let manager = macVMManager, let sessionID, let conflictCoordinator else { return }
+        let batches = await manager.drainShellEvents(name: vmName)
+        for batch in batches {
+            for call in MCPApprovalServer.parseShellBatch(batch) {
+                await conflictCoordinator.observeShellEvent(sessionID: sessionID, call: call)
+            }
         }
     }
 

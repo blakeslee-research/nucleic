@@ -6,6 +6,7 @@
 #include "../src/agent.c"
 
 #include <pthread.h>
+#include <sys/stat.h>
 
 static int fails = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL: %s\n", msg); fails++; } else { printf("ok: %s\n", msg); } } while (0)
@@ -124,6 +125,67 @@ int main(void) {
         close(c);
         pthread_join(t, NULL);
         CHECK(strcmp(sout, "a\"b") == 0, "exec command with escaped quote");
+    }
+
+    // ---- shell-events: drain a spool dir, then truncate ----
+    {
+        // Build a throwaway spool dir with two *.jsonl batches (plus a non-matching file to ignore).
+        char dir[] = "/tmp/nash-drain-XXXXXX";
+        CHECK(mkdtemp(dir) != NULL, "shell-events: made temp spool dir");
+        char p1[256], p2[256], p3[256];
+        snprintf(p1, sizeof p1, "%s/aaa.jsonl", dir);
+        snprintf(p2, sizeof p2, "%s/bbb.jsonl", dir);
+        snprintf(p3, sizeof p3, "%s/ignore.txt", dir);
+        const char *b1 = "{\"type\":\"shell-batch\",\"shellId\":\"aaa\",\"events\":[]}\n";
+        const char *b2 = "{\"type\":\"shell-batch\",\"shellId\":\"bbb\",\"events\":[]}\n";
+        FILE *f;
+        f = fopen(p1, "w"); fwrite(b1, 1, strlen(b1), f); fclose(f);
+        f = fopen(p2, "w"); fwrite(b2, 1, strlen(b2), f); fclose(f);
+        f = fopen(p3, "w"); fwrite("nope\n", 1, 5, f); fclose(f);
+
+        pthread_t t;
+        int c = open_conn(&t);
+        char reqbuf[512];
+        snprintf(reqbuf, sizeof reqbuf, "{\"op\":\"shell-events\",\"dir\":\"%s\",\"truncate\":1}\n", dir);
+        write(c, reqbuf, strlen(reqbuf));
+        char *reply = read_line_fd(c);
+        char events[4096] = "";
+        int ndrained = 0;
+        if (reply) {
+            CHECK(strstr(reply, "\"ok\":true") != NULL, "shell-events ok:true");
+            CHECK(strstr(reply, "\"files\":2") != NULL, "shell-events drained 2 files");
+            CHECK(strstr(reply, "\"truncated\":false") != NULL, "shell-events not over cap");
+            char *ev = NULL;
+            if (json_get_string(reply, "events", &ev) == 0) {
+                size_t n; unsigned char *b = base64_decode(ev, strlen(ev), &n);
+                memcpy(events, b, n); events[n] = 0; free(b); free(ev);
+            }
+        }
+        close(c);
+        pthread_join(t, NULL);
+        // Both batches present (order is readdir-dependent, so just check each substring).
+        CHECK(strstr(events, "\"shellId\":\"aaa\"") && strstr(events, "\"shellId\":\"bbb\""),
+              "shell-events returned both batches");
+        // truncate:1 → the .jsonl files are gone, the non-matching file remains.
+        if (access(p1, F_OK) != 0) ndrained++;
+        if (access(p2, F_OK) != 0) ndrained++;
+        CHECK(ndrained == 2, "shell-events truncated drained files");
+        CHECK(access(p3, F_OK) == 0, "shell-events left non-.jsonl file alone");
+        unlink(p3);
+        rmdir(dir);
+    }
+
+    // ---- shell-events: missing spool dir is not an error ----
+    {
+        pthread_t t;
+        int c = open_conn(&t);
+        const char *req = "{\"op\":\"shell-events\",\"dir\":\"/tmp/nash-does-not-exist-xyz\"}\n";
+        write(c, req, strlen(req));
+        char *reply = read_line_fd(c);
+        CHECK(reply && strstr(reply, "\"ok\":true") && strstr(reply, "\"files\":0"),
+              "shell-events: missing dir → ok, 0 files");
+        close(c);
+        pthread_join(t, NULL);
     }
 
     printf(fails ? "\n%d FAILURES\n" : "\nALL PASS\n", fails);
