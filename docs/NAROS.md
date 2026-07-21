@@ -190,6 +190,46 @@ Cloudflare's amd64 runners — the same dual-arch requirement that forced sandbo
 - A short, useful MOTD/issue for interactive debugging (which images, versions, where the
   manifest lives) — informational only; agents get the same via `naros info`.
 
+#### Kernel identity (`naros-identity`)
+
+The files above are only found by a caller that knows to read them. Anything deriving an OS
+string from `uname(2)` — including the `OS Version:` line agent harnesses put in their
+environment block, which is `os.type()` + `os.release()` — sees the *host* kernel and no
+narOS at all. On Cloudflare Containers that surfaces as `Linux 6.x-cloudflare-firecracker`,
+which is what the runner reports to a Claude agent.
+
+narOS builds no kernel to fix this at the source: containers share the host's, and the VM
+tiers boot an externally-fetched `vmlinux` (`scripts/fetch-kernel.sh`), so there is no
+`CONFIG_LOCALVERSION` to set. Instead `naros-identity` ships
+`/usr/lib/naros/libnaros-uname.so`, registered in `/etc/ld.so.preload` by its postinst, and
+appends a release tag the way a distro kernel package does — Debian's own kernels report
+`6.1.0-18-amd64`:
+
+```
+$ uname -sr
+Linux 6.18.15-naros26.07
+```
+
+The tag is recorded as `kernel_tag` in `manifest.json` so a reader can tell it from the
+host kernel's own version and strip it.
+
+Deliberately narrow, and the constraints are the design:
+
+- **`sysname` stays `Linux`.** It is the most-switched-on `uname` field in build tooling —
+  `config.guess`, `CMAKE_SYSTEM_NAME`, node-gyp, the Go and rustup installers all compare it
+  against `Linux`. Only `release` is tagged; `version` is untouched.
+- **`NAROS_UNAME_PASSTHROUGH=1` returns the kernel's answer verbatim.** Required because
+  `/lib/modules/$(uname -r)` is a real path that kmod, depmod and udev resolve through.
+  `naros-identity-modules.service` uses it at boot to symlink the tagged name onto the real
+  module directory, so autoloading works on the VM tiers without per-caller plumbing. Inert
+  on container tiers, which run naros-init as PID 1 and load no modules.
+- **Static binaries and Go programs that issue the raw syscall bypass it.** The tag is an
+  identity marker, never a security or correctness boundary.
+
+Because a bad `.so` in `/etc/ld.so.preload` would make the loader warn on *every* exec, the
+base and agent smoke tests (§10) assert the tag, the untouched `sysname`, and the
+passthrough — and every other command in those tests runs under the preload already.
+
 ---
 
 ## 3. The Nucleic package layer
@@ -205,6 +245,7 @@ Nucleic components become real Debian packages, built in CI from in-repo sources
 | `nash-default-shell` | The NASH.md §7.1 divert block as maintainer scripts: divert `bash`/`dash`/`sh` → `.real`, symlink to nash, set `NUCLEIC_REAL_BASH`; `prerm` cleanly reverts. Depends: `nash` | new |
 | `naros-init` | PID-1 supervisor (§5) | new crate, `shell/naros-init` |
 | `naros` (CLI) | `naros info/version` introspection tool (§6.3); may ship as a multi-call binary with naros-init | new |
+| `naros-identity` | `uname(2)` release-tag interposer + `/etc/ld.so.preload` registration and the `/lib/modules` alias unit (§2.3) — the one artifact in `os/` that is a dynamic glibc `.so`, since it must interpose glibc processes | `os/src/naros-identity` |
 | `nucleic-bridge` | `/opt/nucleic/control-bridge.js` (Depends: `nodejs`) | `containers/nucleic-sandbox/control-bridge.js` |
 | `nucleic-linux-agent` | the vsock exec agent (VM tier) | `guest/nucleic-linux-agent` |
 | `naros-keyring` | apt signing public key + sources.list.d entry | new |
@@ -458,6 +499,8 @@ os/
     profiles/<tier>.naros-pkgs # Nucleic packages per tier (from the pool)
   packages/                    # one dir per package: control (+files/, stage.sh,
     build-all.sh               #   maintainer scripts); built with dpkg-deb into dist/pool
+  src/naros-identity/          # uname(2) release-tag interposer (§2.3) + its boot unit;
+                               #   build.sh → dist/bin/libnaros-uname-<arch>.so
   repo/
     publish.sh                 # pool → apt tree (dists/<channel>), signs when keyed
     r2-sync.sh                 # apt tree → Cloudflare R2 (apt.naros.nucleic.blakeslee.xyz)
