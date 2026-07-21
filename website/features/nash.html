@@ -167,9 +167,9 @@
       <circle cx="420" cy="116" r="3.2" fill="#5fa775"/>
       <rect x="40" y="230" width="560" height="118" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
       <g font-family="'JetBrains Mono',monospace" font-size="11.5" fill="#5b5560">
-        <circle cx="66" cy="260" r="3.2" fill="#5fa775"/><text x="82" y="264">exec      curl -s api/token          0.21 s   exit 0</text>
-        <circle cx="66" cy="292" r="3.2" fill="#5fa775"/><text x="82" y="296">pipe      curl → jq                  1.2 kB</text>
-        <circle cx="66" cy="324" r="3.2" fill="#5fa775"/><text x="82" y="328">redirect  &gt; out.json                 41 B</text>
+        <circle cx="66" cy="260" r="3.2" fill="#5fa775"/><text x="82" y="264">command   curl -s api/token             recorded</text>
+        <circle cx="66" cy="292" r="3.2" fill="#5fa775"/><text x="82" y="296">data      curl → jq                    captured</text>
+        <circle cx="66" cy="324" r="3.2" fill="#5fa775"/><text x="82" y="328">file      out.json                     recorded</text>
       </g>
       <text x="320" y="378" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">what ran · what it carried · what came of it</text>
     </svg></div></div>
@@ -214,23 +214,23 @@
 <section class="beat">
   <div class="wrap split rev rise">
     <div class="txt"><div class="eyebrow">The whole story</div><h2 class="bh">What ran, and<br/>what it carried.</h2><p class="bl">Knowing an agent ran <code>curl … | sh</code> tells you almost nothing. You want what came down that pipe, what landed in that file, what a command quietly handed back — and that's what you get. Anything credential-shaped is masked on the machine before it leaves, so the record is <strong>safe to keep and safe to share</strong>: your secrets stay secrets, even in your own audit trail.</p></div>
-    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 340" role="img" aria-label="A captured preview of data crossing a pipe, with secrets redacted">
+    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 340" role="img" aria-label="Data crossing a pipe, with its secrets masked before it leaves the machine">
       <rect x="34" y="34" width="572" height="120" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
       <g font-family="'JetBrains Mono',monospace" font-size="11.5">
-        <text x="58" y="62" fill="#8b8590" font-size="10.5">PIPE · curl → sh · 1.2 kB · sha256 9f2a…</text>
+        <text x="58" y="62" fill="#8b8590" font-size="10.5">WHAT CAME DOWN THE PIPE</text>
         <text x="58" y="92" fill="#5b5560">#!/bin/sh</text>
         <text x="58" y="114" fill="#5b5560">export TOKEN=<tspan fill="#c264ad">[redacted]</tspan></text>
         <text x="58" y="136" fill="#5b5560">install -m 755 ./bin/agent /usr/local/bin</text>
       </g>
       <rect x="34" y="182" width="278" height="72" rx="14" fill="#fffdfb" stroke="#e6ded4"/>
       <g font-family="'JetBrains Mono',monospace" font-size="11.5">
-        <text x="58" y="210" fill="#8b8590" font-size="10.5">EXPORT</text>
-        <text x="58" y="234" fill="#5b5560">AWS_SECRET_ACCESS_KEY</text>
+        <text x="58" y="210" fill="#8b8590" font-size="10.5">MASKED AT THE SOURCE</text>
+        <text x="58" y="234" fill="#5b5560">before it leaves the machine</text>
       </g>
       <rect x="328" y="182" width="278" height="72" rx="14" fill="#fffdfb" stroke="#e6ded4"/>
       <g font-family="'JetBrains Mono',monospace" font-size="11.5">
-        <text x="352" y="210" fill="#8b8590" font-size="10.5">CAPPED</text>
-        <text x="352" y="234" fill="#5b5560">64 kB preview · full size kept</text>
+        <text x="352" y="210" fill="#8b8590" font-size="10.5">SAFE TO KEEP</text>
+        <text x="352" y="234" fill="#5b5560">and safe to hand to anyone</text>
       </g>
       <text x="320" y="298" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">the whole story · none of your secrets</text>
     </svg></div><div class="fcap">a record you can hand to anyone</div></div>
@@ -254,8 +254,8 @@
       <g font-family="'JetBrains Mono',monospace" font-size="10.5" fill="#8b8590"><text x="58" y="63">ACTIVITY</text></g>
       <g font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">
         <circle cx="60" cy="104" r="3.2" fill="#5fa775"/><text x="76" y="108">git commit -m "fix"</text>
-        <circle cx="60" cy="140" r="3.2" fill="#5e9bd8"/><text x="76" y="144">pipe · 1.2 kB</text>
-        <circle cx="60" cy="176" r="3.2" fill="#c47e69"/><text x="76" y="180">redirect · out.json</text>
+        <circle cx="60" cy="140" r="3.2" fill="#5e9bd8"/><text x="76" y="144">data captured</text>
+        <circle cx="60" cy="176" r="3.2" fill="#c47e69"/><text x="76" y="180">file written</text>
         <circle cx="60" cy="212" r="3.2" fill="#d7a23f"/><text x="76" y="216">git push origin</text>
       </g>
       <g fill="none" stroke="#5fa775" stroke-width="1.5" stroke-dasharray="3 4"><path d="M364 145 L446 145"/></g>
@@ -263,8 +263,8 @@
       <path d="M496 66h30" stroke="#181520" stroke-width="1.8" stroke-linecap="round"/>
       <g font-family="'JetBrains Mono',monospace" font-size="9" fill="#5b5560">
         <circle cx="474" cy="104" r="2.6" fill="#5fa775"/><text x="486" y="107">commit</text>
-        <circle cx="474" cy="136" r="2.6" fill="#5e9bd8"/><text x="486" y="139">pipe</text>
-        <circle cx="474" cy="168" r="2.6" fill="#c47e69"/><text x="486" y="171">redirect</text>
+        <circle cx="474" cy="136" r="2.6" fill="#5e9bd8"/><text x="486" y="139">data</text>
+        <circle cx="474" cy="168" r="2.6" fill="#c47e69"/><text x="486" y="171">file</text>
         <circle cx="474" cy="200" r="2.6" fill="#d7a23f"/><text x="486" y="203">push</text>
       </g>
       <text x="320" y="292" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">the moment it happens · encrypted end to end</text>
