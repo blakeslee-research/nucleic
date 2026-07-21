@@ -39,15 +39,25 @@ public enum MeshDebugLog {
     /// The tail of the current log (and how much was skipped), for the export bundle.
     /// nil when no log exists yet.
     public static func recentText(maxBytes: Int = 512 * 1024) -> String? {
-        queue.sync {
-            guard let data = try? Data(contentsOf: logFileURL), !data.isEmpty else { return nil }
-            let tail = data.count > maxBytes ? data.suffix(maxBytes) : data
-            var text = String(decoding: tail, as: UTF8.self)
-            if data.count > maxBytes {
-                text = "… (\(data.count - maxBytes) earlier bytes trimmed; full file at \(logFileURL.path))\n" + text
-            }
-            return text
+        queue.sync { tail(of: logFileURL, maxBytes: maxBytes) }
+    }
+
+    /// The tail of the rotated previous generation — the detailed export reaches back one
+    /// rotation, so a problem that scrolled past the 2 MB mark is still recoverable.
+    /// nil when nothing has rotated yet.
+    public static func previousText(maxBytes: Int = 512 * 1024) -> String? {
+        queue.sync { tail(of: previousLogFileURL, maxBytes: maxBytes) }
+    }
+
+    private static func tail(of url: URL, maxBytes: Int) -> String? {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        let bytes = data.count > maxBytes ? data.suffix(maxBytes) : data
+        var text = String(decoding: bytes, as: UTF8.self)
+        if data.count > maxBytes {
+            text = "… (\(data.count - maxBytes) earlier bytes trimmed; full file at \(url.path))\n"
+                + text
         }
+        return text
     }
 
     private static func write(_ text: String) {

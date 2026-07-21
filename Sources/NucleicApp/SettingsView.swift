@@ -2683,7 +2683,7 @@ private struct RemoteSettingsTab: View {
                     + "relaunches, so problems can be diagnosed after the fact.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button {
-                    exportMeshLogs()
+                    exportMeshLogs(detailed: false)
                 } label: {
                     if exportingLogs {
                         Label("Gathering logs…", systemImage: "square.and.arrow.up")
@@ -2695,6 +2695,17 @@ private struct RemoteSettingsTab: View {
                 Text("Saves one report with this Mac's mesh state and event trail plus the "
                     + "Covalence cloud view: the relay room's connection log and the runner "
                     + "pool's status.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    exportMeshLogs(detailed: true)
+                } label: {
+                    Label("Export Detailed Covalence Logs…", systemImage: "doc.text.magnifyingglass")
+                }
+                .disabled(exportingLogs)
+                Text("Everything in the report above plus the Covalence internals: managed "
+                    + "sessions and their rebalance cooldowns, every dispatch candidate with the "
+                    + "load the scorer ranked it on, the parked queue, in-flight transfers, and "
+                    + "one extra generation of the debug trail. For filing a bug.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button(role: .destructive) {
                     confirmReset = true
@@ -2725,14 +2736,18 @@ private struct RemoteSettingsTab: View {
 
     /// Gather the mesh + cloud diagnostics report (async — it fetches the relay room log
     /// and pool status) and hand it to a save panel.
-    private func exportMeshLogs() {
+    private func exportMeshLogs(detailed: Bool) {
         exportingLogs = true
         Task {
-            let report = await store.exportMeshDiagnostics()
+            let report = detailed
+                ? await store.exportDetailedCovalenceDiagnostics()
+                : await store.exportMeshDiagnostics()
             exportingLogs = false
             let panel = NSSavePanel()
             let stamp = Date().formatted(.iso8601.year().month().day().timeSeparator(.omitted))
-            panel.nameFieldStringValue = "nucleic-mesh-logs-\(stamp).txt"
+            panel.nameFieldStringValue = detailed
+                ? "nucleic-covalence-detailed-\(stamp).txt"
+                : "nucleic-mesh-logs-\(stamp).txt"
             panel.canCreateDirectories = true
             // `begin()`, not `runModal()`: runModal parks the main thread in a nested modal
             // run loop until the user answers — the Jul 18 hang report caught exactly this

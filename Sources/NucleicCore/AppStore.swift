@@ -12285,6 +12285,24 @@ extension AppStore: SyncHostBridge {
     /// an unreachable relay or unenrolled pool becomes a note in the report, never a
     /// failure — this is exactly the tool for when things are broken.
     public func exportMeshDiagnostics() async -> String {
+        await meshDiagnosticsReport(detailed: false)
+    }
+
+    /// Assemble the **detailed** Covalence diagnostics export: everything
+    /// `exportMeshDiagnostics()` reports, plus the Covalence-specific state a placement or
+    /// rebalance bug actually lives in — the managed sessions with their cooldowns, every
+    /// dispatch candidate with the load ratio the scorer ranks on, the durable parked queue,
+    /// this launch's pending dispatches, the session-mirror table, in-flight transfers, the
+    /// lifetime event totals, and one extra rotation generation of the on-disk trail.
+    ///
+    /// Same redaction invariant as the diagnostics ring (`MeshDiagnosticsEvent`): structural
+    /// metadata only. Queued/pending dispatches carry the user's prompt, so their bodies are
+    /// reported as a character count and never quoted.
+    public func exportDetailedCovalenceDiagnostics() async -> String {
+        await meshDiagnosticsReport(detailed: true)
+    }
+
+    private func meshDiagnosticsReport(detailed: Bool) async -> String {
         var out: [String] = []
         let stamp = ISO8601DateFormatter().string(from: now())
         let bundle = Bundle.main
@@ -12292,7 +12310,8 @@ extension AppStore: SyncHostBridge {
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let identity = HostIdentityStore.loadOrCreate()
 
-        out.append("Nucleic Covalence mesh diagnostics — exported \(stamp)")
+        out.append("Nucleic Covalence \(detailed ? "detailed " : "")mesh diagnostics "
+            + "— exported \(stamp)")
         out.append("App: \(version) (\(build))  Host: \(syncHostName)")
         out.append("Room: \(identity.hostID)")
         out.append("Relay: \(RelayAccess.resolveBaseURL().absoluteString)")
@@ -12313,6 +12332,10 @@ extension AppStore: SyncHostBridge {
         }
         out.append("")
 
+        if detailed {
+            out.append(contentsOf: await covalenceDetailSections())
+        }
+
         out.append("== Diagnostics events (this launch, newest last) ==")
         if meshDiagnostics.events.isEmpty { out.append("(none recorded)") }
         let eventStamp = DateFormatter()
@@ -12323,6 +12346,13 @@ extension AppStore: SyncHostBridge {
                 + "\(event.category.rawValue): \(line)")
         }
         out.append("")
+
+        if detailed, let previous = MeshDebugLog.previousText() {
+            out.append("== Debug trail, previous generation "
+                + "(\(MeshDebugLog.previousLogFileURL.path)) ==")
+            out.append(previous)
+            out.append("")
+        }
 
         out.append("== Debug trail (\(MeshDebugLog.logFileURL.path)) ==")
         out.append(MeshDebugLog.recentText()
@@ -12356,6 +12386,126 @@ extension AppStore: SyncHostBridge {
         out.append("")
 
         return out.joined(separator: "\n")
+    }
+
+    /// The Covalence-specific sections of the detailed export — the state the summary report
+    /// leaves out because it's only interesting when placement or rebalancing is misbehaving.
+    /// Best-effort like every other section: a missing store or an unreadable table becomes a
+    /// note, never a failure.
+    private func covalenceDetailSections() async -> [String] {
+        var out: [String] = []
+        let at = now()
+        let stamp = DateFormatter()
+        stamp.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        func age(_ date: Date) -> String {
+            "\(stamp.string(from: date)) (\(Int(at.timeIntervalSince(date)))s ago)"
+        }
+        func seconds(_ interval: TimeInterval) -> String { "\(Int(interval.rounded()))s" }
+
+        out.append("== Covalence sessions managed here ==")
+        out.append("Rebalance cooldown: \(seconds(Self.covalenceRebalanceCooldown))  "
+            + "margin: \(MeshDispatchScorer.rebalanceMargin)  "
+            + "sweep armed: \(covalenceRebalanceSweepTask != nil)")
+        let managed = await covalenceSessionDiagnostics()
+        if managed.isEmpty { out.append("(none — no Covalence-managed session runs on this host)") }
+        for session in managed {
+            out.append("Session \(session.sessionID.rawValue) “\(session.title)” "
+                + "[\(session.projectName)] status \(String(describing: session.status))")
+            out.append("  origin \(meshHostLabel(session.originDeviceID)) "
+                + "[\(session.originDeviceID.prefix(12))] — excluded from its rebalances")
+            out.append("  rebalancing: \(session.isRebalancing)  "
+                + "last attempt: \(session.lastRebalanceAttempt.map(age) ?? "never this launch")  "
+                + "cooldown left: \(seconds(session.cooldownRemaining))")
+        }
+        out.append("")
+
+        // The scorer's inputs, verbatim: when a chat lands somewhere surprising (or won't move),
+        // this table is what `MeshDispatchScorer.rank` saw.
+        out.append("== Dispatch candidates (scorer inputs) ==")
+        if let local = await localRunnerPresence() {
+            out.append("This host \(syncHostName): "
+                + "load \(String(format: "%.3f", MeshDispatchScorer.loadRatio(local))) "
+                + "(\(local.activeSessionCount)/\(local.maxConcurrent.map(String.init) ?? "∞"))  "
+                + "accepts \(local.acceptsMeshDispatch)  projects \(local.projects.count)")
+        }
+        if runnerPresenceByHost.filter({ $0.key != castOriginID }).isEmpty {
+            out.append("(no presence cards — nothing on the mesh is dispatchable right now)")
+        }
+        for (hostID, presence) in runnerPresenceByHost.sorted(by: { $0.key < $1.key })
+        where hostID != castOriginID {
+            let peer = meshPeers.first { $0.deviceID == hostID }
+            out.append("Candidate \(presence.hostName) [\(hostID.prefix(12))] "
+                + "kind \(String(describing: presence.kind))")
+            out.append("  load \(String(format: "%.3f", MeshDispatchScorer.loadRatio(presence))) "
+                + "(\(presence.activeSessionCount)/\(presence.maxConcurrent.map(String.init) ?? "∞"))"
+                + "  accepts \(presence.acceptsMeshDispatch)"
+                + "  agents \(presence.canRunAgents)"
+                + "  canClone \(presence.canCreateProjects)")
+            out.append("  live \(peer?.connected ?? false)"
+                + "  ack \(peer?.canAcknowledgeDispatch ?? false)"
+                + "  transferable \(peer?.canReceiveSessionTransfer ?? false)"
+                + "  projects \(presence.projects.count)"
+                + "  backends \(presence.backends.map { String(describing: $0) }.sorted().joined(separator: ",") )")
+            out.append("  presence updated \(age(presence.updatedAt))")
+        }
+        out.append("")
+
+        // Prompt bodies stay out (redaction invariant) — length only, so a truncated or empty
+        // message is still diagnosable.
+        out.append("== Parked dispatch queue (durable) ==")
+        let queued = await queuedMeshDispatchRecords()
+        if queued.isEmpty { out.append("(empty)") }
+        for record in queued {
+            out.append("Dispatch \(record.id) project \(record.projectID.rawValue) "
+                + "queued \(age(record.createdAt))")
+            out.append("  model \(record.model ?? "default")  effort \(record.effort ?? "default")"
+                + "  auto \(record.auto.map(String.init) ?? "default")"
+                + "  message \(record.message.count) chars (withheld)")
+        }
+        out.append("")
+
+        out.append("== Pending Covalence dispatches (this launch) ==")
+        if pendingCovalenceDispatches.isEmpty { out.append("(none)") }
+        for pending in pendingCovalenceDispatches {
+            out.append("Pending \(pending.id) project \(pending.projectID.rawValue) "
+                + "created \(age(pending.createdAt))")
+            out.append("  waitingForRunner \(pending.waitingForRunner)"
+                + "  failure \(pending.failure ?? "none")"
+                + "  message \(pending.message.count) chars (withheld)")
+        }
+        out.append("")
+
+        out.append("== Covalence session mirrors ==")
+        out.append("Loaded from defaults: \(covalenceMirrorsLoaded)")
+        if covalenceMirrors.isEmpty { out.append("(none — nothing dispatched from this host)") }
+        for mirror in covalenceMirrors.values.sorted(by: { $0.sessionID.rawValue < $1.sessionID.rawValue }) {
+            out.append("Mirror \(mirror.sessionID.rawValue) → \(meshHostLabel(mirror.hostID)) "
+                + "[\(mirror.hostID.prefix(12))]  origin project \(mirror.originProjectID.rawValue)")
+            out.append("  summary \(mirror.summary == nil ? "not yet seen" : "cached")"
+                + "  refreshed \(age(mirror.updatedAt))")
+        }
+        out.append("")
+
+        out.append("== Active session transfers ==")
+        let transfers = await activeTransferDiagnostics()
+        if transfers.isEmpty { out.append("(none in flight)") }
+        for lock in transfers {
+            out.append("Transfer \(lock.transferID) session \(lock.sessionID.rawValue) "
+                + "\(String(describing: lock.direction)) \(meshHostLabel(lock.peerDeviceID))")
+            out.append("  state \(String(describing: lock.state))"
+                + "  opened \(age(lock.createdAt))  updated \(age(lock.updatedAt))")
+        }
+        out.append("")
+
+        // Lifetime totals outlive ring trimming — they say whether a category ever fired at all.
+        out.append("== Event totals since launch ==")
+        out.append("Retained \(meshDiagnostics.events.count)/\(meshDiagnostics.capacity) events")
+        for category in MeshDiagnosticsEvent.Category.allCases {
+            out.append("  \(category.rawValue): \(meshDiagnostics.totalsByCategory[category] ?? 0)")
+        }
+        out.append("")
+
+        return out
     }
 
     /// Render the relay's `/v1/relay/roomlog` JSON (`{"events":[{"at":ms,"ev":"…"}]}`) as
