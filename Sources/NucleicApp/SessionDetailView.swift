@@ -107,7 +107,7 @@ struct SessionDetailView: View {
     /// Caps the transcript to a word-processor-style measure, centered in the
     /// viewport, so prose lines stay a comfortable length on wide windows instead of
     /// running edge to edge.
-    private let contentMaxWidth: CGFloat = 900
+    private let contentMaxWidth: CGFloat = 720
 
     /// The summary card's expanded width — the breakpoint below uses this (not the
     /// live width) so the card doesn't hop between margin and overlay as it grows.
