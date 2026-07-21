@@ -1306,7 +1306,7 @@ struct RootView: View {
                     // the capability (the wire has no "pull from its owner" transfer yet).
                     let destinations = store.transferDestinations()
                     if summary.hostID == nil, !summary.archived, !destinations.isEmpty {
-                        Menu("Move to Mac", systemImage: "macbook") {
+                        Menu("Transfer…", systemImage: "macbook") {
                             ForEach(destinations, id: \.deviceID) { peer in
                                 Button(peer.label) {
                                     Task { await store.moveSessionToPeer(summary.id, to: peer.deviceID, label: peer.label) }
