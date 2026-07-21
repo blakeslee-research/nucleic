@@ -87,7 +87,8 @@ fn format_prompt_piece(
             if users::is_root() {
                 "#".to_owned()
             } else {
-                "$".to_owned()
+                // nash: the interactive shell symbol is the atom sign (U+269B) rather than `$`.
+                "\u{269B}".to_owned()
             }
         }
         // NOTE: We mimic bash and convert \[ into \001, a.k.a. RL_PROMPT_START_IGNORE.
