@@ -42,6 +42,13 @@ public actor ClaudeCredentialBroker {
     /// Presents the copy-paste fallback: given the consent URL, returns the code the user pasted (or
     /// nil if they cancelled). Injected by the app; nil disables the fallback (loopback-only).
     public typealias CodePrompt = @Sendable (URL) async -> String?
+    /// Whether THIS device may advance the rotating refresh token right now. The mesh elects a
+    /// single refresher per credential (``CredentialRefreshLease``); when another member holds the
+    /// lease, the local broker must not rotate too — two concurrent refreshers revoke each other's
+    /// token, which is exactly how a still-connected runner can strand this device's login. Returns
+    /// true when this device is the elected holder (or no live lease exists). `nil` ⇒ always permit
+    /// (single-device setups, tests) — the previous unconditional behavior.
+    public typealias RefreshPolicy = @Sendable () async -> Bool
 
     private let oauth: ClaudeOAuth
     private let processHost: ProcessHost
@@ -50,6 +57,7 @@ public actor ClaudeCredentialBroker {
     private let now: @Sendable () -> Date
     private let refreshLeeway: TimeInterval
     private let loginTimeoutNanos: UInt64
+    private let localRefreshPermitted: RefreshPolicy?
     /// Reserved for future container-side operations; the OAuth flow no longer needs it, but the
     /// app still constructs the broker with it and tests may exercise container paths.
     private let containerManager: ContainerManager?
@@ -66,7 +74,8 @@ public actor ClaudeCredentialBroker {
         promptForCode: CodePrompt? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         refreshLeeway: TimeInterval = 30 * 60,
-        loginTimeoutNanos: UInt64 = 10 * 60 * 1_000_000_000
+        loginTimeoutNanos: UInt64 = 10 * 60 * 1_000_000_000,
+        localRefreshPermitted: RefreshPolicy? = nil
     ) {
         self.containerManager = containerManager
         self.oauth = oauth
@@ -76,6 +85,7 @@ public actor ClaudeCredentialBroker {
         self.now = now
         self.refreshLeeway = refreshLeeway
         self.loginTimeoutNanos = loginTimeoutNanos
+        self.localRefreshPermitted = localRefreshPermitted
     }
 
     // MARK: - Per-turn preparation
@@ -118,24 +128,59 @@ public actor ClaudeCredentialBroker {
             return .ready(accessToken: currentAccessToken)
         }
 
+        // Near expiry, but another mesh member holds the refresh lease: don't rotate here (a second
+        // refresher would revoke the holder's token). Use the current token while it is still valid
+        // and let the holder's mirror-back converge us; only sign-in when nothing usable remains.
+        if await localRefreshPermitted?() == false {
+            claudeAuthLog.notice("Claude refresh deferred to the mesh lease holder; using current token")
+            return recoverAfterFailedRefresh(into: home)
+        }
+
         // Near expiry: rotate the token ourselves against Anthropic's endpoint. No container, no
         // CLI — the same code path a runner or paired device can use to keep the mesh fresh.
-        guard let refreshedJSON = await oauth.refresh(refreshToken: material.refreshToken),
-              ClaudeLoginKeychain.isValidLogin(refreshedJSON)
+        switch await oauth.refresh(refreshToken: material.refreshToken) {
+        case .refreshed(let refreshedJSON) where ClaudeLoginKeychain.isValidLogin(refreshedJSON):
+            persistRefreshed(refreshedJSON)
+            ClaudeLoginKeychain.reconcileAndExport(into: home)
+            guard let refreshed = ClaudeLoginKeychain.read(),
+                  let refreshedAccessToken = ClaudeLoginKeychain.accessToken(refreshed),
+                  let refreshedExpiry = ClaudeLoginKeychain.expiresAt(refreshed),
+                  !Self.needsRefresh(expiresAt: refreshedExpiry, now: now(), leeway: refreshLeeway)
+            else {
+                return .loginRequired("Claude did not return a usable refreshed login")
+            }
+            return .refreshed(accessToken: refreshedAccessToken)
+        case .refreshed:
+            // A 2xx that isn't a usable login (should not happen) — treat as transient.
+            return recoverAfterFailedRefresh(into: home)
+        case .invalidGrant:
+            // The refresh token was rejected — almost always because another mesh member already
+            // rotated it and the newer credential hasn't been mirrored back yet. Recover from the
+            // store rather than blocking a turn that still has a usable access token.
+            claudeAuthLog.error(
+                "Claude refresh rejected (invalid_grant) preparing a turn — refresh token is stale or revoked")
+            return recoverAfterFailedRefresh(into: home)
+        case .transientFailure:
+            claudeAuthLog.notice("Claude refresh failed transiently preparing a turn — using current token if valid")
+            return recoverAfterFailedRefresh(into: home)
+        }
+    }
+
+    /// Recover after a refresh that did not rotate the token. A mirror-back from another mesh
+    /// member lands straight in the store, so re-read for it first; then hand back the current
+    /// access token only while it has not actually expired — never a definitively-dead token — and
+    /// require sign-in only when nothing usable remains.
+    private func recoverAfterFailedRefresh(into home: String) -> Preparation {
+        ClaudeLoginKeychain.reconcileAndExport(into: home)
+        guard let credential = ClaudeLoginKeychain.read(),
+              ClaudeLoginKeychain.isValidLogin(credential),
+              let accessToken = ClaudeLoginKeychain.accessToken(credential),
+              let expiresAt = ClaudeLoginKeychain.expiresAt(credential),
+              expiresAt > now().timeIntervalSince1970 * 1_000
         else {
             return .loginRequired("Claude could not refresh the login — sign in again")
         }
-        persistRefreshed(refreshedJSON)
-        ClaudeLoginKeychain.reconcileAndExport(into: home)
-
-        guard let refreshed = ClaudeLoginKeychain.read(),
-              let refreshedAccessToken = ClaudeLoginKeychain.accessToken(refreshed),
-              let refreshedExpiry = ClaudeLoginKeychain.expiresAt(refreshed),
-              !Self.needsRefresh(expiresAt: refreshedExpiry, now: now(), leeway: refreshLeeway)
-        else {
-            return .loginRequired("Claude did not return a usable refreshed login")
-        }
-        return .refreshed(accessToken: refreshedAccessToken)
+        return .ready(accessToken: accessToken)
     }
 
     /// The current subscription access token, refreshed through Nucleic's own OAuth when near
@@ -155,14 +200,39 @@ public actor ClaudeCredentialBroker {
         guard Self.needsRefresh(expiresAt: material.expiresAt, now: now(), leeway: refreshLeeway)
         else { return ClaudeLoginKeychain.accessToken(credential) }
 
-        // Near expiry: rotate ourselves. On failure (revoked/offline) fall back to the current
-        // token — the caller's fetch may still succeed or will surface the 401.
-        guard let refreshedJSON = await oauth.refresh(refreshToken: material.refreshToken),
-              ClaudeLoginKeychain.isValidLogin(refreshedJSON)
-        else { return ClaudeLoginKeychain.accessToken(credential) }
-        persistRefreshed(refreshedJSON)
-        let current = ClaudeLoginKeychain.read() ?? refreshedJSON
-        return ClaudeLoginKeychain.accessToken(current)
+        // Another mesh member holds the refresh lease: defer to it rather than racing a rotation.
+        if await localRefreshPermitted?() == false {
+            return currentAccessTokenIfUnexpired()
+        }
+
+        // Near expiry: rotate ourselves.
+        switch await oauth.refresh(refreshToken: material.refreshToken) {
+        case .refreshed(let refreshedJSON) where ClaudeLoginKeychain.isValidLogin(refreshedJSON):
+            persistRefreshed(refreshedJSON)
+            let current = ClaudeLoginKeychain.read() ?? refreshedJSON
+            return ClaudeLoginKeychain.accessToken(current)
+        case .refreshed, .transientFailure:
+            // Transient — the current token may still authenticate; hand it back only if it hasn't
+            // actually expired, so a caller never fetches with a definitively-dead token.
+            return currentAccessTokenIfUnexpired()
+        case .invalidGrant:
+            // The lineage is dead. A mirror-back may have landed a newer token; prefer it, else the
+            // current one while valid, else nil so the caller surfaces a clean re-login.
+            claudeAuthLog.error("Claude refresh rejected (invalid_grant) out-of-turn — refresh token is stale or revoked")
+            return currentAccessTokenIfUnexpired()
+        }
+    }
+
+    /// The current access token, but only while it has not actually expired — the store is re-read
+    /// so a token another mesh member just mirrored back is preferred. Returns nil when nothing
+    /// usable remains, so a caller cleanly surfaces re-login instead of fetching with a dead token.
+    private func currentAccessTokenIfUnexpired() -> String? {
+        guard let credential = ClaudeLoginKeychain.read(),
+              ClaudeLoginKeychain.isValidLogin(credential),
+              let expiresAt = ClaudeLoginKeychain.expiresAt(credential),
+              expiresAt > now().timeIntervalSince1970 * 1_000
+        else { return nil }
+        return ClaudeLoginKeychain.accessToken(credential)
     }
 
     /// Persist a freshly-minted credential, newest-wins, so a token another session or a paired

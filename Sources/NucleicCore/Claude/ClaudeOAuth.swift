@@ -8,6 +8,16 @@ import CryptoKit
 #else
 import Crypto
 #endif
+// os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Claude subscription auth tracing (category "claudeauth"), shared by ``ClaudeOAuth`` and
+/// ``ClaudeCredentialBroker``. The refresh path is otherwise silent, so a stale/revoked refresh
+/// token or a transient endpoint failure is invisible in production — exactly the "refresh isn't
+/// working" case. Everything logged here is token-free (statuses and OAuth error codes only).
+let claudeAuthLog = Logger(subsystem: "com.nucleic", category: "claudeauth")
 
 /// The OAuth 2.0 + PKCE mechanics Nucleic uses to sign a user into their Claude subscription
 /// **itself**, without shelling out to the `claude` CLI or requiring an external terminal.
@@ -163,19 +173,69 @@ public struct ClaudeOAuth: Sendable {
         return json
     }
 
-    /// Rotate a `refreshToken` into a fresh credential. Returns the new
-    /// `{ "claudeAiOauth": { … } }` JSON, or nil when the server rejects/garbles the exchange —
-    /// the caller treats nil as "re-login required" rather than crashing a turn.
-    public func refresh(refreshToken: String) async -> String? {
+    /// The result of a refresh attempt. The distinction matters to the caller: a rejected refresh
+    /// token (``invalidGrant``) is unrecoverable without re-login (it was rotated away by another
+    /// mesh member, or revoked), whereas a ``transientFailure`` (network, 5xx, garbled body) leaves
+    /// the current credential usable and may succeed on a later attempt — so the caller keeps the
+    /// current token instead of forcing a needless sign-in.
+    public enum RefreshOutcome: Sendable, Equatable {
+        /// Rotation succeeded — the new `{ "claudeAiOauth": { … } }` credential JSON.
+        case refreshed(String)
+        /// The refresh token was rejected (token-endpoint 400/401, typically `invalid_grant`):
+        /// the lineage is dead and only a new sign-in restores it.
+        case invalidGrant
+        /// A recoverable failure (network, 429/5xx, unparseable body): keep the current credential.
+        case transientFailure
+    }
+
+    /// Rotate a `refreshToken` into a fresh credential. Never throws — every failure is classified
+    /// so the caller can tell a dead lineage apart from a transient blip (see ``RefreshOutcome``).
+    public func refresh(refreshToken: String) async -> RefreshOutcome {
         let body: [String: Any] = [
             "grant_type": "refresh_token",
             "refresh_token": refreshToken,
             "client_id": Self.clientID,
         ]
-        guard let data = try? await post(body) else { return nil }
-        return Self.credentialJSON(
+        let data: Data
+        do {
+            data = try await post(body)
+        } catch let OAuthError.httpStatus(code, responseBody) {
+            // On a `refresh_token` grant a 400/401 means the token itself was rejected (rotated
+            // away or revoked) — re-login is the only fix. 429/5xx/other are transient.
+            let summary = Self.tokenErrorSummary(responseBody)
+            if code == 400 || code == 401 {
+                claudeAuthLog.error(
+                    "Claude token refresh rejected: HTTP \(code, privacy: .public) \(summary, privacy: .public)")
+                return .invalidGrant
+            }
+            claudeAuthLog.notice(
+                "Claude token refresh failed transiently: HTTP \(code, privacy: .public) \(summary, privacy: .public)")
+            return .transientFailure
+        } catch {
+            claudeAuthLog.notice(
+                "Claude token refresh failed (network): \(String(describing: error), privacy: .public)")
+            return .transientFailure
+        }
+        guard let json = Self.credentialJSON(
             fromTokenResponse: data, requestedScopes: Self.scopes, now: now(),
             fallbackRefreshToken: refreshToken)
+        else {
+            claudeAuthLog.error("Claude token refresh returned an unparseable token response")
+            return .transientFailure
+        }
+        return .refreshed(json)
+    }
+
+    /// A short, token-free summary of a token-endpoint error body for logs: the OAuth `error` /
+    /// `error_description` fields when the body is JSON, else empty. Never logs the raw body — it
+    /// can echo the submitted refresh token or other request parameters.
+    static func tokenErrorSummary(_ body: String) -> String {
+        guard let data = body.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return "" }
+        let code = (obj["error"] as? String) ?? ""
+        let desc = (obj["error_description"] as? String) ?? ""
+        return [code, desc].filter { !$0.isEmpty }.joined(separator: ": ")
     }
 
     private func post(_ body: [String: Any]) async throws -> Data {
