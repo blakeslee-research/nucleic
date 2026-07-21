@@ -388,3 +388,84 @@ jobs:
             --artifact-type application/vnd.nucleic.rootfs \
             "os/dist/naros-vm-$VER-arm64.tar.gz:application/gzip"
           oras tag "$img:$VER" "$CHANNEL"
+
+  linux-vm-desktop:
+    # The naros-vm DESKTOP flavor (NAROS.md §7.4, milestone N5): GNOME 50 / Mutter baked from a
+    # pinned Debian FORKY snapshot (build-rootfs.sh maps vm-desktop→forky), for computer-use +
+    # the AT-SPI semantic agent. arm64-only, like the headless flavor. Heavy (~1.5 GB GNOME pull
+    # from snapshot.debian.org) — so it runs only off-PR; a snapshot mirror-cache (§11) is future
+    # work. The a11y agent rides its committed guest/ binary (linux-vm-agents.yml keeps it fresh).
+    name: naros-vm desktop rootfs (arm64, GNOME 50 / forky)
+    needs: packages
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04-arm # native arm64 — no qemu needed to build an arm64 rootfs
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: naros-pool
+          path: os/dist/pool
+      - name: Tools
+        env:
+          NAROS_DEBIAN_KEYRING_VERSION: "2025.1"
+          NAROS_DEBIAN_KEYRING_SHA256: 9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mmdebstrap dpkg-dev
+          keyring_deb="$RUNNER_TEMP/debian-archive-keyring_${NAROS_DEBIAN_KEYRING_VERSION}_all.deb"
+          curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
+            --output "$keyring_deb" \
+            "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/$(basename "$keyring_deb")"
+          echo "$NAROS_DEBIAN_KEYRING_SHA256  $keyring_deb" | sha256sum --check --strict
+          keyring_root="$RUNNER_TEMP/debian-archive-keyring"
+          dpkg-deb --extract "$keyring_deb" "$keyring_root"
+          sudo install -m 0644 "$keyring_root/usr/share/keyrings/debian-archive-keyring.gpg" \
+            /usr/share/keyrings/debian-archive-keyring.gpg
+      - name: Build naros-vm-desktop rootfs (arm64, forky)
+        run: |
+          sudo -E env \
+            NAROS_STRICT=${{ secrets.NAROS_APT_SIGNING_KEY != '' && '1' || '0' }} \
+            DEBIAN_ARCHIVE_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg \
+            os/mkimage/build-rootfs.sh vm-desktop arm64 --pool os/dist/pool --channel "$CHANNEL"
+      - name: Smoke test (identity + forced shell + GNOME 50 + agent user + semantic surface)
+        run: |
+          VER="$(cat os/VERSION)"
+          docker import --platform linux/arm64 "os/dist/naros-vm-desktop-$VER-arm64.tar" naros-vm-desktop-test
+          docker run --rm --platform linux/arm64 naros-vm-desktop-test /usr/bin/nash -lc '
+            set -e
+            . /etc/os-release; test "$ID" = naros; test "$VARIANT_ID" = vm
+            readlink /bin/sh | grep -q nash; test -x /usr/bin/bash.real
+            naros info --json | jq -e ".variant == \"vm\" and .flavor == \"desktop\"" > /dev/null
+            test "$(id -u agent)" = 501
+            test -x /usr/lib/systemd/systemd || test -x /lib/systemd/systemd
+            command -v gnome-shell > /dev/null
+            gnome-shell --version | grep -qE "GNOME Shell 5[0-9]"
+            command -v gdm3 > /dev/null || test -x /usr/sbin/gdm3
+            test -x /usr/local/bin/nucleic-a11y-agent
+            test -x /usr/local/bin/nucleic-linux-agent
+            test -f /usr/share/gnome-shell/extensions/nucleic-geometry@nucleic.xyz/metadata.json
+            grep -q "AutomaticLogin=agent" /etc/gdm3/daemon.conf'
+      - name: Compress the rootfs tarball
+        run: |
+          VER="$(cat os/VERSION)"
+          gzip -9 -c "os/dist/naros-vm-desktop-$VER-arm64.tar" > "os/dist/naros-vm-desktop-$VER-arm64.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: naros-vm-desktop-rootfs-arm64
+          path: os/dist/naros-vm-desktop-*-arm64.tar.gz
+          if-no-files-found: error
+      - uses: oras-project/setup-oras@v1
+      - name: Log in to GHCR
+        run: oras login ghcr.io -u '${{ github.actor }}' -p '${{ secrets.GITHUB_TOKEN }}'
+      - name: Push the desktop rootfs as an OCI single-blob artifact
+        run: |
+          VER="$(cat os/VERSION)"
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          img="ghcr.io/${owner}/naros-vm-desktop"
+          oras push "$img:$VER" \
+            --artifact-type application/vnd.nucleic.rootfs \
+            "os/dist/naros-vm-desktop-$VER-arm64.tar.gz:application/gzip"
+          oras tag "$img:$VER" "$CHANNEL"

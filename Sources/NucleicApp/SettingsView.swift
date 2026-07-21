@@ -1035,7 +1035,7 @@ private struct MacVMSettingsTab: View {
     /// ``baseStatusView`` for macOS.
     @ViewBuilder private func linuxBaseStatusView(_ status: MacVMBaseStatus) -> some View {
         if status.provisioned {
-            Label("Ready — narOS headless guest (exec + vsock).", systemImage: "checkmark.seal.fill")
+            Label("Ready — narOS desktop guest (GNOME 50 + computer use).", systemImage: "checkmark.seal.fill")
                 .font(.caption).foregroundStyle(.green)
         } else {
             Label("Installed — firstboot provisioning incomplete; rebuild.",

@@ -592,8 +592,9 @@ struct ContainerSandboxTests {
             encoding: .utf8)
         #expect(runnerDockerfile.contains("ARG NAROS_VERSION=\(version)\n"))
         #expect(runnerDockerfile.contains("FROM ghcr.io/abkslm/naros-agent:${NAROS_VERSION}"))
-        // N4: the Linux-VM headless rootfs pin (§7.4) and the OS version the base reports.
-        #expect(MacVMSettings.defaultLinuxRootfsImage == "ghcr.io/abkslm/naros-vm:\(version)")
+        // N4/N5: the default Linux-VM rootfs pin (§7.4 — the desktop flavor is the default) and the
+        // OS version the base reports. Both track os/VERSION.
+        #expect(MacVMSettings.defaultLinuxRootfsImage == "ghcr.io/abkslm/naros-vm-desktop:\(version)")
         #expect(MacVMSettings.defaultLinuxOSVersion == version)
     }
 

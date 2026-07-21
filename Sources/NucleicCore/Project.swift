@@ -1006,13 +1006,14 @@ public enum MacVMSettings {
     /// narOS OCI artifact below, not a URL. When set, ``resolveLinuxArtifacts`` downloads this instead.
     public static let defaultLinuxRootfsURL = ""
 
-    /// The **narOS headless VM rootfs** (NAROS.md §7.4, N4): a bootable naros base + systemd, published
-    /// by `naros.yml` as a single-blob OCI artifact — the same distribution channel as the guest agents
-    /// / the pre-unwrapped kernel. The two-phase build boots this as the payload rootfs; at firstboot it
-    /// `apt install`s `naros-tier-vm` (the vsock agent, sudoers, tier). Override the ref via the key;
-    /// empty → the pinned default. Bump the tag with `os/VERSION`.
+    /// The **narOS VM rootfs** the two-phase build boots, published by `naros.yml` as a single-blob OCI
+    /// artifact (same channel as the guest agents / the pre-unwrapped kernel). Default: the **desktop
+    /// flavor** (`naros-vm-desktop`, N5) — GNOME 50 / Mutter baked from a pinned Debian forky snapshot,
+    /// for computer-use + the AT-SPI semantic agent (it replaces the retired Ubuntu guest). The headless
+    /// flavor (`naros-vm`, N4 — exec-only, trixie) is available by overriding the key. Override the ref
+    /// via the key; empty → the pinned default. Bump the tag with `os/VERSION`.
     public static let linuxRootfsImageKey = "nucleic.linuxvm.rootfsImage"
-    public static let defaultLinuxRootfsImage = "ghcr.io/abkslm/naros-vm:26.07"
+    public static let defaultLinuxRootfsImage = "ghcr.io/abkslm/naros-vm-desktop:26.07"
 
     /// The cloud-image manifest pinning the **external kernel's** `linux-modules-<ver>-generic` version
     /// (`scripts/fetch-kernel-modules.sh`). Tied to the Ubuntu kernel/initrd above — the modules must

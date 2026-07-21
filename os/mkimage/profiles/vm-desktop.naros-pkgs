@@ -1,0 +1,12 @@
+# Nucleic packages baked into the naros-vm desktop rootfs, from the local pool. The base
+# layer (nash forced + naros identity + hosted-repo trust) plus BOTH guest agents — the vsock
+# control-plane agent (exec) and the AT-SPI semantic agent (ax_*). They install via apt
+# --include (deps resolved) with no divert trigger; the divert + tier metas configure last
+# (vm-desktop.late-pkgs). The GNOME-Shell geometry helper + desktop config ride
+# naros-desktop-config (a late meta), not this list.
+nash
+naros-init
+naros
+naros-keyring
+nucleic-linux-agent
+nucleic-a11y-agent
