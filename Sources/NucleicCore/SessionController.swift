@@ -371,8 +371,15 @@ public actor SessionController {
             each agent gets its own VM with its own Mac toolchain, so parallel Mac builds don't thrash \
             the one shared host the way host_exec does. Your repo is available in the VM at its \
             **original host path** (the same absolute path as on the host, so build artifacts that \
-            hardcode it resolve); virtiofs is mounted directly there, and `mac_vm_exec` uses it by \
-            default. Like host_exec, calling the tool \
+            hardcode it resolve); virtiofs is mounted directly there, and `mac_vm_exec` runs your \
+            command *in* that directory by default — so you do NOT need to `cd` into it, and you must \
+            NOT hunt for the repo under `/Volumes/My Shared Files` (a legacy automount path; globbing it \
+            in the VM's zsh aborts the whole command). Each command must be non-interactive and exit on \
+            its own: a build/test is fine, but don't launch a server or foreground a `.app` that never \
+            returns (use `mac_vm_computer` to drive a GUI), and don't pipe a long, quiet build through \
+            `| tail` — a non-follow `tail` withholds all output until the command finishes. A command \
+            that never exits is killed after a timeout and you get its partial output plus a note back \
+            (rather than an infinite hang). Like host_exec, calling the tool \
             IS how you request approval; pass a `reason` explaining why the task needs the macOS \
             toolchain. The first call boots the VM (a minute or two); later calls reuse it.
             """ : ""

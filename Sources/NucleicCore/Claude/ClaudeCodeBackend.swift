@@ -2046,8 +2046,13 @@ public actor ClaudeCodeBackend: AgentBackend {
                     text: "Running in the macOS VM: \(Self.oneLine(call.command))",
                     icon: "play.fill")),
                 nativeType: nil)
+            // Bound the wait with the same timeout host_exec uses: a guest command that never exits (a
+            // foregrounded server, a stdin-blocked process, a long build piped through `| tail`) must not
+            // wedge the tool call forever — the exec vsock channel has no timeout of its own. On timeout
+            // the guest process is signalled and the agent gets its partial output plus a note.
             let result = try await manager.run(
-                name: name, command: call.command, workdir: guestWorkdir)
+                name: name, command: call.command, workdir: guestWorkdir,
+                timeoutNanos: configuration.hostCommandTimeoutNanos)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))

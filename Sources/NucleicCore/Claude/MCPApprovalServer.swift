@@ -2012,12 +2012,18 @@ public actor MCPApprovalServer {
                                 + "way host_exec does (host_exec escapes onto that single shared host). Do "
                                 + "NOT use it for work the Linux container already does (JavaScript, "
                                 + "Python, C/C++, ordinary shell/file/git) — that belongs in the "
-                                + "container. The command runs in the VM; the session's repo is mounted "
-                                + "at its original absolute host path. Pass a single "
-                                + "shell `command` (combine build + run, e.g. \"xcodebuild -scheme App "
-                                + "test\"), plus `reason`: why this needs the macOS VM specifically. "
-                                + "Returns {exit_code, stdout, stderr}. Every call needs explicit user "
-                                + "approval and is NEVER auto-approved."),
+                                + "container. The command runs in the VM, already IN the session's repo "
+                                + "— its working directory is the repo at its original absolute host "
+                                + "path, so do NOT `cd` there yourself and do NOT look for it under "
+                                + "\"/Volumes/My Shared Files\" (a legacy automount; globbing that path "
+                                + "in zsh aborts the command). The command must be non-interactive and "
+                                + "exit on its own: a build/test that never returns (a launched server, a "
+                                + "foregrounded app, or a long build piped through `| tail`) is "
+                                + "terminated after a timeout and returns its partial output. Pass a "
+                                + "single shell `command` (combine build + run, e.g. \"xcodebuild "
+                                + "-scheme App test\"), plus `reason`: why this needs the macOS VM "
+                                + "specifically. Returns {exit_code, stdout, stderr}. Every call needs "
+                                + "explicit user approval and is NEVER auto-approved."),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
