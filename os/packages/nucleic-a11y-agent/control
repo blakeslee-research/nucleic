@@ -1,0 +1,13 @@
+Package: nucleic-a11y-agent
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Nucleic <accounts@abkslm.com>
+Section: admin
+Priority: optional
+Depends: at-spi2-core
+Description: Nucleic Linux guest AT-SPI semantic agent (NAROS.md §7.4 N5; LINUX_VM_SEMANTIC_AGENT.md)
+ The Rust (zbus/tokio) accessibility agent — the ax_* semantic control plane over
+ AF_VSOCK port 2036. A systemd USER service inside the graphical session so it can
+ reach that session's AT-SPI a11y bus. Baked into the naros-vm desktop flavor
+ (pulled by naros-tier-vm-desktop); complements the static-C nucleic-linux-agent
+ (exec, port 2035). Absent → the host falls back to screenshot + pixel actions.

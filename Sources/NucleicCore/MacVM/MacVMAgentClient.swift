@@ -45,6 +45,34 @@ enum MacVMAgentWire {
         static let messageKey = "m"
         static let signalKey = "n"
     }
+    /// The **`shell-events`** drain op (docs/NASH.md §6.2, §7.4), mirror of the guest agent's op.
+    /// Inside a VM nash can't POST to the host socket, so it spools each `shell-batch` as a line of
+    /// JSONL under `/var/spool/nucleic-nash/*.jsonl`; the host polls this op after each exec to collect
+    /// them. One request → one reply (not the streaming exec sub-protocol). Request fields are optional;
+    /// the reply carries the concatenated JSONL base64 in ``eventsKey``.
+    enum ShellEvents {
+        static let op = "shell-events"
+        // request (all optional)
+        static let dirKey = "dir"           // spool dir override (default /var/spool/nucleic-nash)
+        static let maxBytesKey = "maxBytes" // cap on bytes returned this poll
+        static let truncateKey = "truncate" // nonzero → delete fully-drained files after the reply
+        // reply
+        static let eventsKey = "events"     // base64 of the concatenated JSONL batches
+        static let filesKey = "files"       // count of files drained
+        static let bytesKey = "bytes"       // total JSONL bytes returned
+        static let truncatedKey = "truncated" // more remains for the next poll
+
+        /// Decode a `shell-events` reply's ``eventsKey`` (base64 of concatenated JSONL) into its
+        /// individual `shell-batch` objects. NDJSON: one batch per line; blank lines and any partial
+        /// trailing line the guest captured mid-write are skipped (that file is left for the next poll,
+        /// so nothing is lost). Pure, unit-tested; the drain feeds each result to `parseShellBatch`.
+        static func decodeBatches(base64: String) -> [JSONValue] {
+            guard !base64.isEmpty, let blob = Data(base64Encoded: base64), !blob.isEmpty else { return [] }
+            return blob.split(separator: 0x0A, omittingEmptySubsequences: true).compactMap { line in
+                try? JSONValue(parsing: Data(line))
+            }
+        }
+    }
     /// Default per-request deadline. Generous enough for a full-display SCK screenshot or a deep
     /// AX walk; a hung agent surfaces as `.timeout` instead of wedging the tool call.
     static let requestTimeout: TimeInterval = 20

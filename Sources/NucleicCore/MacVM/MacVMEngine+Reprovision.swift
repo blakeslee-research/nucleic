@@ -34,7 +34,9 @@ extension MacVMEngine {
     /// assets change in a way that must re-provision an already-built base — a new step in
     /// `guest/linux-base/provision/provision-linux-guest.sh`, a new `nucleic-linux-agent` build, the
     /// a11y agent / desktop helper, etc.
-    public static let linuxProvisioningRecipe = 1
+    // v2: default rootfs flipped from Ubuntu to narOS and then to the narOS desktop flavor
+    //     (naros-vm-desktop, N5) — force a rebuild so existing Ubuntu/headless bases pick up narOS.
+    public static let linuxProvisioningRecipe = 2
 
     /// The current recipe version for `os`.
     public static func provisioningRecipe(for os: GuestOS) -> Int {

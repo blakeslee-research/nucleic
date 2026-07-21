@@ -7,6 +7,9 @@
 //
 //   • ping — capability/readiness handshake (reports protocol version + a synthetic display).
 //   • exec — the streaming shell-exec sub-protocol the host's MacVMExecChannel speaks.
+//   • shell-events — drain nash's spooled shell-event batches (NASH.md §6.2): read the JSONL the
+//     guest's nash writes to /var/spool/nucleic-nash/*.jsonl, hand them to the host (base64), and
+//     truncate what was delivered. One request → one reply; the host polls it after each exec.
 //
 // Transport: NDJSON over AF_VSOCK port 2035 — one JSON request object per line, one JSON reply per
 // line. This mirrors `VMAgentCore.AgentWire` / `MacVMAgentWire` byte-for-byte (see
@@ -17,6 +20,7 @@
 // connection; in practice there is one client (the host), but a host reconnect must not need a restart.
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -329,6 +333,154 @@ static int send_ping_reply(int fd) {
     return write_all(fd, reply, sizeof(reply) - 1);
 }
 
+// ---- shell-events (nash spool drain) ---------------------------------------------------------------
+
+// Where nash writes its spooled shell-event batches when it cannot reach the host directly
+// (NASH.md §6.2). One *.jsonl file per nash process; each line is one `shell-batch` JSON envelope.
+#define SHELL_SPOOL_DEFAULT "/var/spool/nucleic-nash"
+// Soft cap on bytes returned in one drain reply. The host re-polls, so exceeding this just splits the
+// backlog across polls; a single file larger than this is still drained whole to guarantee progress.
+#define SHELL_DRAIN_CAP (4u * 1024u * 1024u)
+
+// Read up to `cap` bytes of the file at `path` into a malloc'd buffer (*out, *outlen; caller frees).
+// Returns 0 on success, -1 on open/alloc error. Sets *hit_cap when the file was longer than `cap` (the
+// returned bytes are then truncated to `cap` — a partial trailing JSON line the host simply skips, and
+// the file is left intact for a later poll so nothing is lost).
+static int read_file_capped(const char *path, unsigned char **out, size_t *outlen, size_t cap, int *hit_cap) {
+    *hit_cap = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    size_t bufcap = 8192, len = 0;
+    unsigned char *buf = (unsigned char *)malloc(bufcap);
+    if (!buf) { close(fd); return -1; }
+    for (;;) {
+        if (len == bufcap) {
+            bufcap *= 2;
+            unsigned char *nb = (unsigned char *)realloc(buf, bufcap);
+            if (!nb) { free(buf); close(fd); return -1; }
+            buf = nb;
+        }
+        ssize_t n = read(fd, buf + len, bufcap - len);
+        if (n > 0) {
+            len += (size_t)n;
+            if (len >= cap) { *hit_cap = 1; if (len > cap) len = cap; break; }
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            free(buf); close(fd); return -1;
+        }
+    }
+    close(fd);
+    *out = buf;
+    *outlen = len;
+    return 0;
+}
+
+// Drain nash's spool directory. Request fields (all optional):
+//   "dir"       — spool directory (default /var/spool/nucleic-nash)
+//   "maxBytes"  — cap on bytes returned this poll (default SHELL_DRAIN_CAP)
+//   "truncate"  — nonzero to delete fully-drained files after the reply is sent (default: keep)
+// Reply: {"ok":true,"files":<n>,"bytes":<n>,"truncated":<bool>,"events":"<base64 concatenated JSONL>"}.
+// `truncated` means more remains for the next poll. Deletion happens only after a successful write, so
+// the drain is at-least-once (a failed send re-delivers rather than loses); the host dedupes on
+// (shellId, seq). A missing/empty spool dir is not an error — it just drains nothing.
+static void run_shell_events(int fd, const char *req) {
+    char *dir = NULL;
+    if (json_get_string(req, "dir", &dir) != 0) dir = NULL;
+    const char *spool = dir ? dir : SHELL_SPOOL_DEFAULT;
+
+    size_t budget = SHELL_DRAIN_CAP;
+    long maxb = 0;
+    if (json_get_number(req, "maxBytes", &maxb) == 0 && maxb > 0 && (size_t)maxb < budget) budget = (size_t)maxb;
+
+    long trunc = 0;
+    int do_truncate = (json_get_number(req, "truncate", &trunc) == 0 && trunc != 0);
+
+    DIR *d = opendir(spool);
+    if (!d) {
+        const char *r = "{\"ok\":true,\"files\":0,\"bytes\":0,\"truncated\":false,\"events\":\"\"}\n";
+        write_all(fd, r, strlen(r));
+        free(dir);
+        return;
+    }
+
+    unsigned char *acc = NULL;
+    size_t acc_len = 0, acc_cap = 0;
+    int files = 0, truncated = 0;
+    char **drained = NULL;  // fully-read files eligible for unlink (only when do_truncate)
+    size_t drained_n = 0, drained_cap = 0;
+
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        const char *name = ent->d_name;
+        size_t nl = strlen(name);
+        if (nl < 6 || strcmp(name + nl - 6, ".jsonl") != 0) continue;
+        if (acc_len >= budget) { truncated = 1; break; }
+
+        size_t pl = strlen(spool) + 1 + nl + 1;
+        char *path = (char *)malloc(pl);
+        if (!path) continue;
+        snprintf(path, pl, "%s/%s", spool, name);
+
+        unsigned char *fbuf = NULL;
+        size_t flen = 0;
+        int hit = 0;
+        if (read_file_capped(path, &fbuf, &flen, budget - acc_len, &hit) != 0) { free(path); continue; }
+
+        if (acc_len + flen + 1 > acc_cap) {
+            acc_cap = (acc_len + flen) * 2 + 64;
+            unsigned char *na = (unsigned char *)realloc(acc, acc_cap);
+            if (!na) { free(fbuf); free(path); break; }
+            acc = na;
+        }
+        memcpy(acc + acc_len, fbuf, flen);
+        acc_len += flen;
+        free(fbuf);
+        files++;
+        if (hit) {
+            // File exceeded the remaining budget: keep it for a later poll, don't delete.
+            truncated = 1;
+            free(path);
+        } else if (do_truncate) {
+            if (drained_n == drained_cap) {
+                drained_cap = drained_cap ? drained_cap * 2 : 8;
+                char **nd = (char **)realloc(drained, drained_cap * sizeof(char *));
+                if (nd) { drained = nd; drained[drained_n++] = path; } else { free(path); }
+            } else {
+                drained[drained_n++] = path;
+            }
+        } else {
+            free(path);
+        }
+    }
+    closedir(d);
+
+    char *b64 = acc_len ? base64_encode(acc, acc_len) : NULL;
+    const char *b64s = b64 ? b64 : "";
+    size_t cap = strlen(b64s) + 128;
+    char *out = (char *)malloc(cap);
+    int rc = -1;
+    if (out) {
+        int n = snprintf(out, cap, "{\"ok\":true,\"files\":%d,\"bytes\":%zu,\"truncated\":%s,\"events\":\"%s\"}\n",
+                         files, acc_len, truncated ? "true" : "false", b64s);
+        rc = write_all(fd, out, (size_t)n);
+    }
+
+    // At-least-once: only remove drained files once the host has the bytes.
+    if (rc == 0) {
+        for (size_t i = 0; i < drained_n; i++) unlink(drained[i]);
+    }
+    for (size_t i = 0; i < drained_n; i++) free(drained[i]);
+
+    free(drained);
+    free(out);
+    free(b64);
+    free(acc);
+    free(dir);
+}
+
 // ---- exec ------------------------------------------------------------------------------------------
 
 // Send one framed output chunk: {"t":<tag>,"d":"<base64>"}\n. tag is "o" or "e".
@@ -552,6 +704,8 @@ static void handle_connection(int fd) {
                 return;  // exec connections are single-use
             } else if (strcmp(op, "ping") == 0) {
                 send_ping_reply(fd);
+            } else if (strcmp(op, "shell-events") == 0) {
+                run_shell_events(fd, line);
             } else {
                 char err[128];
                 int n = snprintf(err, sizeof err,
@@ -585,6 +739,14 @@ static void *connection_thread(void *arg) {
 int main(void) {
     // A peer that vanishes mid-write must not kill us — writes surface EPIPE instead.
     signal(SIGPIPE, SIG_IGN);
+
+    // Turn on nash's spool-based observation for every shell we exec (NASH.md §6.2). nash reads these
+    // at startup, and since we exec `/bin/sh` (→ nash under narOS) inheriting our environment, the
+    // top-level shell of each command spools its events to SHELL_SPOOL_DEFAULT, where the host's
+    // `shell-events` drain collects them. `setenv(…, 0)` won't clobber an override from the unit/env,
+    // and the vars are inert when the guest shell isn't nash (plain bash/dash ignore them).
+    setenv("NUCLEIC_SHELL_SPOOL", SHELL_SPOOL_DEFAULT, 0);
+    setenv("NUCLEIC_SHELL_CAPTURE", "tap", 0);
 
     unsigned int port = AGENT_PORT;
     const char *env_port = getenv("NUCLEIC_AGENT_PORT");

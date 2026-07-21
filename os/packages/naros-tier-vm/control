@@ -4,9 +4,10 @@ Architecture: all
 Maintainer: Nucleic <accounts@abkslm.com>
 Section: metapackages
 Priority: optional
-Depends: naros-tier-base, systemd, dbus, sudo
+Depends: naros-tier-base, nucleic-linux-agent, systemd, dbus, sudo
 Description: narOS VM guest tier — headless scope (NAROS.md §4, §7.4, milestone N4)
- The bootable-guest surface. Headless scope for now: systemd (the VM flavor
- keeps it as PID 1), dbus, sudo. nucleic-linux-agent packaging, the firstboot
- provisioning glue, and the GNOME 50 desktop stack (naros-desktop, N5) land in
- later milestones and will extend this meta.
+ The bootable-guest surface, apt-installed at firstboot onto the naros base
+ rootfs the two-phase build boots (§7.4). Headless scope: systemd (the VM flavor
+ keeps it as PID 1), dbus, sudo, and the vsock control-plane agent
+ (nucleic-linux-agent) so linux_vm_exec works with no provisioner hand-install.
+ The GNOME 50 desktop stack (naros-desktop, N5) lands later and extends this meta.

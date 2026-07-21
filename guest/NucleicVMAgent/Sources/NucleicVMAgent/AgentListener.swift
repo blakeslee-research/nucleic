@@ -85,6 +85,12 @@ final class ConnectionHandler {
                     runExec(requestLine: line)
                     return
                 }
+                // `shell-events` writes its own reply (it deletes drained files only after a successful
+                // send — at-least-once), then the connection stays open like any other op.
+                if Self.requestOp(line) == AgentWire.ShellEvents.op {
+                    runShellEvents(requestLine: line)
+                    continue
+                }
                 var reply = handle(requestLine: line)
                 reply.append(0x0A)
                 guard writeAll(reply) else { return }
@@ -96,11 +102,17 @@ final class ConnectionHandler {
 
     /// Peek a framed request line for `"op":"exec"` without disturbing dispatch of every other op.
     private static func isExecRequest(_ line: Data) -> Bool {
+        requestOp(line) == AgentWire.Exec.op
+    }
+
+    /// The `"op"` of a framed request line, or `nil` if it doesn't parse — lets `run` route the two
+    /// ops that write their own reply (`exec`, `shell-events`) before the generic `dispatch`.
+    static func requestOp(_ line: Data) -> String? {
         guard
             let parsed = try? JSONSerialization.jsonObject(with: line),
             let request = parsed as? [String: Any]
-        else { return false }
-        return (request["op"] as? String) == AgentWire.Exec.op
+        else { return nil }
+        return request["op"] as? String
     }
 
     func writeAll(_ data: Data) -> Bool {

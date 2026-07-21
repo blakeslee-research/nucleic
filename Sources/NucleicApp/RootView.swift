@@ -202,6 +202,10 @@ struct RootView: View {
                 Group {
                     if store.openSessionID != nil {
                         PaneledChatView()
+                    } else if let pending = store.openPendingCovalence {
+                        // A Covalence chat still waiting for a runner (item 5): live provisioning
+                        // progress until the real session lands and replaces this view.
+                        CovalenceProvisioningView(pending: pending)
                     } else if let projectID = store.openProjectID, let project = store.project(projectID) {
                         ProjectView(project: project)
                     } else if let projectID = store.openProjectID,
@@ -552,6 +556,15 @@ struct RootView: View {
                             .environment(\.appPalette, pal)
                             .opacity(isMoving ? 0.45 : 1)
                             .disabled(isMoving)
+                    }
+                    // Covalence chats dispatched from this project that are still waiting for a
+                    // runner (item 5) — a provisioning row until the real session lands.
+                    ForEach(store.pendingCovalenceDispatches.filter { $0.projectID == project.id }) { pending in
+                        pendingCovalenceRow(pending, pal: pal)
+                            .environment(\.appPalette, pal)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     }
                     // Only worth offering the collapse once there's something hidden by it (and
                     // never while searching, when the collapse is overridden).
@@ -1293,7 +1306,7 @@ struct RootView: View {
                     // the capability (the wire has no "pull from its owner" transfer yet).
                     let destinations = store.transferDestinations()
                     if summary.hostID == nil, !summary.archived, !destinations.isEmpty {
-                        Menu("Move to Mac", systemImage: "macbook") {
+                        Menu("Transfer…", systemImage: "macbook") {
                             ForEach(destinations, id: \.deviceID) { peer in
                                 Button(peer.label) {
                                     Task { await store.moveSessionToPeer(summary.id, to: peer.deviceID, label: peer.label) }
@@ -1341,6 +1354,42 @@ struct RootView: View {
                     .tint(.gray)
                 }
             }
+    }
+
+    /// A sidebar row for a Covalence chat still waiting for a runner (item 5): a globe, the queued
+    /// message, and a live provisioning status. Tapping it reopens the provisioning pane.
+    @ViewBuilder
+    private func pendingCovalenceRow(_ pending: PendingCovalenceDispatch, pal: AppPalette) -> some View {
+        let isSelected = store.openPendingCovalence?.id == pending.id
+        HStack(spacing: 6) {
+            if pending.failure != nil {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 9)).foregroundStyle(pal.attention).frame(width: 8, height: 8)
+            } else {
+                ProgressView().controlSize(.mini).frame(width: 8, height: 8)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(pending.titleLine).lineLimit(1)
+                    Image(systemName: "globe")
+                        .font(.system(size: 8)).foregroundStyle(.secondary)
+                }
+                Text(store.pendingCovalenceStatus(pending))
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+        }
+        .padding(.vertical, 4).padding(.horizontal, 6)
+        .background(isSelected ? pal.accent.opacity(0.18) : .clear, in: .rect(cornerRadius: 6))
+        .contentShape(Rectangle())
+        .onTapGesture { store.reopenPendingCovalence(pending.id) }
+        .contextMenu {
+            Button(role: .destructive) {
+                Task { await store.cancelPendingCovalence(pending.id) }
+            } label: {
+                Label("Cancel", systemImage: "xmark.circle")
+            }
+        }
     }
 }
 
@@ -1434,6 +1483,16 @@ struct SessionRow: View {
                     } else {
                         Text(summary.statusLabel)
                             .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if movedToName == nil, let cloudLabel = summary.covalenceHostLabel {
+                        // A Covalence Cloud runner session, folded under its origin local project
+                        // (item 1): an internet globe sits with the other mode markers to say it
+                        // runs on the mesh rather than on this Mac. White on the selection highlight
+                        // so it stays legible.
+                        Image(systemName: "globe").font(.system(size: 8))
+                            .foregroundStyle(isSelected ? Color.white : .secondary)
+                            .help("Runs on \(cloudLabel) — a Covalence Cloud runner")
+                            .accessibilityLabel("On a cloud runner")
                     }
                     if movedToName == nil, summary.auto {
                         // Against the mid-gray selection highlight the saturated teal

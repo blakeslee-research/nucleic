@@ -1537,4 +1537,39 @@ import Testing
             .object(["type": .string("command-batch"), "events": .array([])]))
         #expect(notBatch.isEmpty)
     }
+
+    /// The Linux-VM drain path (docs/NASH.md §6.2, §7.4, M4): nash inside a VM spools batches to disk
+    /// and the guest agent hands them back as base64 NDJSON. `decodeBatches` splits that blob back into
+    /// `shell-batch` objects — one per line — which then run through `parseShellBatch` exactly as the
+    /// container `/shell-event` route does. A partial trailing line (a batch the guest caught mid-write)
+    /// must be skipped, not throw.
+    @Test func drainDecodesBase64NDJSONBatches() throws {
+        let b1 = batch([
+            .object([
+                "kind": .string("exec"), "argv": .array([.string("git"), .string("status")]),
+                "cwd": .string("/workspace"), "exitCode": .number(0),
+            ])
+        ])
+        let b2 = batch([
+            .object(["kind": .string("cd"), "from": .string("/workspace"), "to": .string("/tmp")])
+        ])
+        var blob = Data()
+        blob.append(try b1.encodedData()); blob.append(0x0A)
+        blob.append(try b2.encodedData()); blob.append(0x0A)
+        blob.append(Data(#"{"type":"shell-batch","even"#.utf8))  // truncated, no trailing newline
+
+        let batches = MacVMAgentWire.ShellEvents.decodeBatches(base64: blob.base64EncodedString())
+        #expect(batches.count == 2)  // the partial trailing line is dropped, not fatal
+        let calls = batches.flatMap { MCPApprovalServer.parseShellBatch($0) }
+        #expect(calls.count == 2)
+        #expect(
+            calls[0].kind
+                == .exec(argv: ["git", "status"], cwd: "/workspace", exitCode: 0, durationMs: nil))
+        #expect(calls[1].kind == .cd(from: "/workspace", to: "/tmp"))
+    }
+
+    @Test func drainHandlesEmptyAndGarbage() {
+        #expect(MacVMAgentWire.ShellEvents.decodeBatches(base64: "").isEmpty)
+        #expect(MacVMAgentWire.ShellEvents.decodeBatches(base64: "not valid base64!!!").isEmpty)
+    }
 }

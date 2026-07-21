@@ -1,7 +1,8 @@
 // RunnerContainer Durable Object: one per container slot (`<poolId>/<instanceId>`), wrapping the
 // Cloudflare Containers runtime attached to the DO (`ctx.container`). Deliberately thin — all
 // policy (placement, caps, fencing, reaping) lives in the RunnerPool DO; this class only starts,
-// stops, and proxies to its one container.
+// stops, proxies to its one container, and keeps itself resident while the container runs (the
+// keepalive alarm below).
 //
 // The container image is containers/nucleic-runner (nucleic-sandbox + nucleicd). The raw
 // `ctx.container` API is modeled structurally below because the pinned @cloudflare/workers-types
@@ -13,6 +14,16 @@ import type { Env } from "./env.ts";
  * payloads and local health. Only ever reached through this DO's authenticated proxy, never
  * exposed. */
 export const NUCLEICD_CONTROL_PORT = 9200;
+
+/** How often the DO's alarm re-fires to renew its own activity while the container runs. A
+ * container's lifetime is tied to its Durable Object, and a DO is evicted after 70–140 s
+ * without events — taking the container down with SIGTERM. This DO gets no traffic after
+ * `/start` (+ one `/pairing` read); heartbeats go to the *pool* DO — so without a self-renewing
+ * alarm every runner died ~2 minutes after boot (the 2026-07 "runner dies mid-provision"
+ * incidents). The alarm firing is itself the activity that staves off eviction, so the cadence
+ * MUST sit well inside the 70 s eviction floor (asserted in container.test.ts). The pool's
+ * heartbeat-staleness / idle reaping (pool.ts) remains the thing that decides to STOP a runner. */
+export const KEEPALIVE_INTERVAL_MS = 30_000;
 
 export interface ContainerController {
   running: boolean;
@@ -51,10 +62,20 @@ export function buildContainerEnv(base: {
 }
 
 export class RunnerContainer implements DurableObject {
+  private readonly state: DurableObjectState;
   private readonly container: ContainerController | undefined;
 
   constructor(state: DurableObjectState, _env: Env) {
+    this.state = state;
     this.container = (state as unknown as { container?: ContainerController }).container;
+  }
+
+  /** Keepalive (see KEEPALIVE_INTERVAL_MS): re-arm while the container runs; once it has
+   * stopped — pool stop or its own exit — let the chain lapse so the DO can idle out. */
+  async alarm(): Promise<void> {
+    if (this.container?.running) {
+      await this.state.storage.setAlarm(Date.now() + KEEPALIVE_INTERVAL_MS);
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -75,12 +96,14 @@ export class RunnerContainer implements DurableObject {
         if (!this.container.running) {
           this.container.start({ env: body?.env ?? {}, enableInternet: true });
         }
+        await this.state.storage.setAlarm(Date.now() + KEEPALIVE_INTERVAL_MS);
         return new Response(JSON.stringify({ running: true }), {
           headers: { "content-type": "application/json" },
         });
       }
       case "POST /stop": {
         if (this.container.running) await this.container.destroy("pool stop");
+        await this.state.storage.deleteAlarm();
         return new Response(JSON.stringify({ running: false }), {
           headers: { "content-type": "application/json" },
         });

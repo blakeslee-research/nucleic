@@ -289,6 +289,45 @@ $END_MARKER
 EOF
 echo "  ✓ PATH written to $ZSHENV (prefix: $BREW_PREFIX)."
 
+# ── Phase 5⅓: nash — the Nucleic agent shell (docs/NASH.md §7.5) ─────────────────────────────────
+# nash is the forced default shell that makes every agent command observable (NASH.md). On macOS the
+# system shell can't be diverted (SIP), so we install nash to /usr/local/bin and the in-guest agent
+# runs commands under it (`nash -lc`) instead of `/bin/zsh -c`, falling back to zsh when nash is
+# absent. Because a non-login `nash -l` sources /etc/profile + /etc/profile.d (not /etc/zshenv), we
+# MIRROR the same toolchain PATH into a profile.d drop-in so node/npm/python/xcodebuild resolve there
+# too. Entirely guarded: when no nash binary is staged alongside this script, we skip — the agent's
+# exec path then simply stays on zsh (no regression). The universal nash binary is a build artifact
+# (NASH.md §8); stage it next to this script the way NucleicVMAgent.app is staged.
+echo "▸ [5⅓] Installing nash (the Nucleic agent shell) if staged …"
+NASH_SRC=""
+for cand in \
+  "$(cd "$(dirname "$0")" && pwd)/nash" \
+  "$AGENT_HOME/nash" \
+  "${SHARED_WORKSPACE:-}/nash"; do
+  if [ -n "$cand" ] && [ -f "$cand" ]; then NASH_SRC="$cand"; break; fi
+done
+if [ -n "$NASH_SRC" ]; then
+  sudo mkdir -p /usr/local/bin
+  sudo cp "$NASH_SRC" /usr/local/bin/nash
+  sudo chmod 0755 /usr/local/bin/nash
+  # Mirror the toolchain PATH into a profile.d drop-in that `nash -l` sources (sh syntax; same value
+  # as the /etc/zshenv block above). Idempotent — overwrite the file each run.
+  sudo mkdir -p /etc/profile.d
+  sudo tee /etc/profile.d/nucleic-nash-path.sh >/dev/null <<EOF
+# Added by scripts/provision-macos-guest.sh so \`nash -l\` shells find the toolchain (NASH.md §7.5).
+# Mirrors the /etc/zshenv PATH block used by the guest's zsh shells.
+export PATH="$BREW_PREFIX/bin:$BREW_PREFIX/sbin:\$HOME/.cargo/bin:\$HOME/go/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\$PATH"
+EOF
+  # Set the agent account's login shell to nash (dscl). The vsock agent spawns nash directly, so this
+  # is belt-and-suspenders for any interactive/SSH shell; re-provisioning (or pointing it back to
+  # /bin/zsh) fully reverts it.
+  sudo /usr/bin/dscl . -create "/Users/$AGENT_USER" UserShell /usr/local/bin/nash || \
+    echo "    ⚠ could not set login shell to nash (non-fatal; exec still uses nash directly)." >&2
+  echo "  ✓ nash installed → /usr/local/bin/nash ($("/usr/local/bin/nash" --version 2>/dev/null || echo 'version unknown')); PATH mirrored to /etc/profile.d."
+else
+  echo "  ⚠ no nash binary staged — SKIPPING. The in-guest agent will run commands under /bin/zsh (NASH.md §7.5 fallback)."
+fi
+
 # ── Phase 5½: disable sleep / display-blanking (the guest must never nod off) ─────────────────────
 # A session clone is a headless, auto-login worker that the host drives and SCREENSHOTS over vsock.
 # With Apple's default energy-saver timers, after ~10 idle minutes macOS blanks the (virtual) display

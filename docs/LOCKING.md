@@ -14,6 +14,17 @@ the tree consistent as work lands upward.
 one worktree ↔ one branch" still holds) and §4, and RUNTIME §4 (two new tables). Git commands
 are spelled out so the plumbing is reviewable; the Swift surface (§7) is the stable contract.
 
+> **Amended 2026-07-21 — the locking system moves into Carbon and becomes mesh-wide.** See
+> [CARBON_SHARDING.md](CARBON_SHARDING.md) §17. Everything in this doc — acquisition, the
+> queue, grant/re-ground, cascade, landing detection — **remains normative**; what changes is
+> where the state lives (a replicated per-domain **lock ledger**), the actor's home
+> (`CarbonLockManager` in `Sources/NucleicCore/Carbon/`, run by the domain's **lock
+> authority**), and release visibility: release is **fenced on Carbon propagation** — no
+> device observes a lock as released until it holds the landed project files via Carbon
+> (CARBON_SHARDING §17.4). Carbon (the data storage/integrity layer) is the natural home for
+> locks, and Carbon + Covalence are now **mandatory features**, so the move carries no
+> on/off-state concerns.
+
 ---
 
 ## 0. Problem & motivation
@@ -83,6 +94,11 @@ The leak follows from three compounding facts:
 7. **Fail toward progress, not deadlock.** A blocked next-up waiter yields its place (§4.3); a
    gone/terminal holder or waiter is reaped; granting is gated by *readiness*, never by a stuck
    predecessor.
+8. **Mesh-consistent release (2026-07-21).** A release is *published* once — by the domain's
+   lock authority, when the work has landed — but *observed* per device: a device treats a
+   lock as released only when it holds the landed project files via Carbon (manifests +
+   shards, packs applied — CARBON_SHARDING §17.4). The landing host observes its own release
+   immediately; a device that lacks the content keeps seeing the lock held. Never fail open.
 
 ---
 
@@ -238,8 +254,11 @@ columns.
 
 ## 4. `LockManager` — the dedicated system
 
-A new `actor LockManager` (`Sources/NucleicCore/LockManager.swift`) owns all lock state. It is
-decoupled from git/session internals via **injected collaborators** (the same pattern as
+A new `actor LockManager` (`Sources/NucleicCore/LockManager.swift`) owns all lock state.
+*(2026-07-21: the actor relocates to `Sources/NucleicCore/Carbon/CarbonLockManager.swift` and
+runs on the domain's lock authority — CARBON_SHARDING §17.3/§17.7. Its state is backed by the
+replicated lock ledger; every semantic in this section is unchanged.)* It is decoupled from
+git/session internals via **injected collaborators** (the same pattern as
 `MergeQueue.setIntegrator`), so it is unit-testable with fakes:
 
 ```swift
@@ -394,6 +413,19 @@ A lock releases when its file's work has **landed in the parent**, by any path:
    escape hatch.
 
 Each release calls `poll(D)` so blocked waiters are granted immediately, not on the next tick.
+
+**Mesh release fence (2026-07-21).** Each of the four release paths above is the *publication*
+half of release: the domain's lock authority appends `released(paths, requiredHeads)` to the
+Carbon lock ledger, where `requiredHeads` names the Carbon heads carrying the landed content —
+for this (autoship/worktree) flow, the project-base `history` head covering the parent tip
+that now contains the work, emitted synchronously at the landing site before the release is
+appended (plus the session-branch `history` head for a nested child whose parent is another
+session's branch). *Observation* is per-device: a device's sessions see the lock released —
+and can be granted — only once that device holds those heads (manifests + shards, packs
+applied, local refs fast-forwarded). The landing host holds them by construction, so local
+behavior and a mesh of one are unchanged; a remote device that hasn't synced renders
+`releasing — syncing files` and its acquires queue. Full spec: CARBON_SHARDING §17.4; the
+nvrsion release path gets the same fence with the trunk `history` head (NVRSION §4).
 
 ### 4.5 Update-on-grant — bring parent (and ship target) in; re-ground the agent; pause on conflict
 
@@ -589,6 +621,10 @@ same landed-sweep that reconstruction gets for free.)
 
 ## 7. Swift surface (the stable contract)
 
+*(2026-07-21: home is now `Sources/NucleicCore/Carbon/CarbonLockManager.swift`; the contract
+below is unchanged, plus ledger-append/fold collaborators and the authority proxy —
+CARBON_SHARDING §17.5, §17.7.)*
+
 ```swift
 public actor LockManager {
     // Wiring (set once by AppStore, mirrors MergeQueue.setIntegrator).
@@ -678,6 +714,10 @@ diff/UI and as the basis of `hasLanded`, not as the lock authority.
 | Session archived / finished / interrupted | Released (all) | Lifecycle |
 | "Release File Locks" pressed | Released (all) | Manual |
 
+*(2026-07-21: every "Released" above is the release **publication**; a given device
+additionally observes the release only once it holds the landed content via Carbon —
+CARBON_SHARDING §17.4.)*
+
 ---
 
 ## 10. Test matrix
@@ -703,6 +743,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 14 | Lock migration on re-target | Child's held locks carried to grandparent domain; contended delta queued |
 | 15 | Persistence/reconcile | Locks + queue survive restart; landed-during-downtime locks reaped; order preserved |
 | 16 | Orphan | Parent vanished → child re-targeted to nearest ancestor / default, flagged |
+| 17 | Mesh release fence (2026-07-21) | A remote member without `requiredHeads` still sees the lock held (`releasing — syncing files`); it observes release — and can be granted — only after manifests + shards are held and packs applied (CARBON_SHARDING §17.9) |
 
 ---
 
@@ -717,9 +758,11 @@ Each phase builds + `swift test` green before the next; commits land on
 | **B — `LockManager`** (§4.1–4.3, §6, §7) | Authoritative locks, all-or-nothing, demotion queue, persistence; retire the implicit machinery; rewire `arbitrate`/`lockQueueSnapshot` | Dedicated lock system; deterministic, testable. |
 | **C — Release + update-on-grant** (§4.4–4.5) | Mediated `releaseAll`, `hasLanded` poll, merge-parent-in on grant + conflict pause | Closes the agent-merge leak; worktrees refresh on grant. |
 | **D — Nesting end-to-end** (§5, §8) | Cascade re-target, lock migration, create-child flow, tree view, orphan UX, iOS parity | Full nested capability. |
+| **E — Carbon-native mesh locking** (2026-07-21; CARBON_SHARDING §17) | Relocate `LockManager` → `CarbonLockManager`; lock ledger stream + authority fencing; the release fence over both the autoship and nvrsion release paths; lock viewer re-sourced from the ledger fold | Locks work across the mesh; release visibility gated on Carbon content propagation. Requires CARBON_SHARDING phases 1–3. |
 
 Phase A is independently shippable and is the fastest path to stopping the reported leak;
-B–D layer the dedicated system and nesting on top.
+B–D layer the dedicated system and nesting on top; E lifts the finished system into Carbon
+and across the mesh.
 
 ---
 

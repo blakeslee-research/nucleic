@@ -66,11 +66,11 @@ extension MacVMEngine {
     /// Linux filesystem tooling, so the ext4 root disk is assembled *inside the guest* across two boots:
     ///
     ///   1. **bootstrap** — boot the downloaded kernel + a tiny busybox initramfs with the empty root
-    ///      disk attached and the provisioning payload (Ubuntu rootfs tarball, the vsock agent, the
-    ///      provisioning script + systemd units) shared in over virtiofs. Its `/init` formats the disk,
-    ///      unpacks the rootfs, bakes in the agent + first-boot unit, and powers off.
-    ///   2. **provision** — boot the installed rootfs; the first-boot unit installs a minimal Wayland
-    ///      desktop + dev toolchain, then writes the readiness flag the host waits on before sealing.
+    ///      disk attached and the provisioning payload (narOS-vm rootfs tarball, the vsock agent, the
+    ///      provisioning script + systemd units) handed in on a virtio-blk disk. Its `/init` formats the
+    ///      disk, unpacks the rootfs, bakes in the agent + first-boot unit, and powers off.
+    ///   2. **provision** — boot the installed rootfs; the first-boot unit `apt install`s naros-tier-vm
+    ///      (the vsock agent + tier), then writes the readiness flag the host waits on before sealing.
     ///
     /// Long-running (multi-GB download, then two boots with an `apt` install); progress rides
     /// ``currentBaseProgress()``. Invoke explicitly (Settings ▸ Build Linux base image / the spike),
@@ -132,7 +132,7 @@ extension MacVMEngine {
             // Publish the installed-but-unprovisioned base first (so a provisioning failure doesn't
             // discard the multi-GB rootfs), then provision in place.
             var status = MacVMBaseStatus(
-                installed: true, provisioned: false, osVersion: "26.04", os: .linux)
+                installed: true, provisioned: false, osVersion: MacVMSettings.defaultLinuxOSVersion, os: .linux)
             writeBaseStatus(tmp, status)
             try? fm.removeItem(at: builtLinuxBaseDir)
             try fm.moveItem(at: tmp.root, to: builtLinuxBaseDir)
@@ -160,24 +160,56 @@ extension MacVMEngine {
     // MARK: - Artifact resolution
 
     struct LinuxArtifacts {
-        let kernel: URL           // uncompressed arm64 Image
-        let initrd: URL           // Ubuntu generic initrd (phase-2 boot)
-        let rootfsTarball: URL     // Ubuntu root tarball (.tar.xz/.gz), fed to the bootstrap
+        let kernel: URL           // uncompressed arm64 Image (external Ubuntu kernel)
+        let initrd: URL           // external Ubuntu generic initrd (phase-2 boot)
+        let rootfsTarball: URL     // narOS-vm root tarball (.tar.gz/.xz), fed to the bootstrap
     }
 
-    /// Download (and cache, version-keyed by filename) the kernel + initrd + rootfs tarball, gunzipping
-    /// the kernel if it arrived as a gzip `vmlinuz` (VZLinuxBootLoader needs an uncompressed `Image`).
+    /// Download (and cache) the external kernel + initrd and resolve the narOS-vm rootfs tarball. The
+    /// kernel is gunzipped/zboot-unwrapped if needed (VZLinuxBootLoader needs an uncompressed `Image`);
+    /// the rootfs comes from the narOS OCI artifact (``resolveLinuxRootfs``).
     func resolveLinuxArtifacts() async throws -> LinuxArtifacts {
         guard let kernelSrc = URL(string: MacVMSettings.linuxKernelURL),
-            let initrdSrc = URL(string: MacVMSettings.linuxInitrdURL),
-            let rootfsSrc = URL(string: MacVMSettings.linuxRootfsURL)
-        else { throw MacVMError.kernelMissing("the configured Linux artifact URLs are invalid") }
+            let initrdSrc = URL(string: MacVMSettings.linuxInitrdURL)
+        else { throw MacVMError.kernelMissing("the configured Linux kernel/initrd URLs are invalid") }
 
         let kernelDL = try await downloadLinuxArtifact(from: kernelSrc, label: "kernel")
         let kernel = try prepareBootableKernel(kernelDL, to: linuxArtifactsDir.appendingPathComponent("vmlinux"))
         let initrd = try await downloadLinuxArtifact(from: initrdSrc, label: "initrd")
-        let rootfs = try await downloadLinuxArtifact(from: rootfsSrc, label: "rootfs")
+        let rootfs = try await resolveLinuxRootfs()
         return LinuxArtifacts(kernel: kernel, initrd: initrd, rootfsTarball: rootfs)
+    }
+
+    /// Resolve the payload rootfs tarball. Default: the **narOS-vm** single-blob OCI artifact
+    /// (``MacVMSettings/linuxRootfsImage``), cached like the other artifacts. Escape hatch: a non-empty
+    /// plain ``MacVMSettings/linuxRootfsURL`` override (e.g. a `file://` local tarball) takes precedence.
+    func resolveLinuxRootfs() async throws -> URL {
+        let override = MacVMSettings.linuxRootfsURL
+        if !override.isEmpty, let url = URL(string: override) {
+            return try await downloadLinuxArtifact(from: url, label: "rootfs")
+        }
+        let ref = MacVMSettings.linuxRootfsImage
+        // The OCI blob is a gzip tar; name the cache `.tar.gz` so the payload stager + bootstrap `/init`
+        // take the gunzip path (stageProvisioningPayload keys on the file extension).
+        let cached = linuxArtifactsDir.appendingPathComponent("naros-vm-" + Self.linuxRefSlug(ref) + ".tar.gz")
+        if FileManager.default.fileExists(atPath: cached.path) { return cached }
+        baseProgress = MacVMBaseProgress(
+            phase: .downloadingRestoreImage, fraction: nil, detail: "Downloading the narOS VM rootfs")
+        try FileManager.default.createDirectory(at: linuxArtifactsDir, withIntermediateDirectories: true)
+        do {
+            try await OCIArtifact.fetchSingleBlob(imageRef: ref, to: cached)
+        } catch {
+            throw MacVMError.installFailed(
+                "couldn't download the narOS VM rootfs from \(ref): \(error). Check your network "
+                    + "connection, or set \(MacVMSettings.linuxRootfsURLKey) to a local rootfs tarball.")
+        }
+        return cached
+    }
+
+    /// A filesystem-safe slug for an image ref, so a version/tag bump lands in a fresh cache file.
+    static func linuxRefSlug(_ ref: String) -> String {
+        ref.map { ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") ? $0 : "_" }
+            .reduce(into: "") { $0.append($1) }
     }
 
     /// Download `url` into the version-keyed cache unless present, reporting progress.

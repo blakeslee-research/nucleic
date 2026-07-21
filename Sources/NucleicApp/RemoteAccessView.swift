@@ -4,7 +4,19 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// Settings ▸ Covalence ▸ "Mesh" section (host side, UX_IOS §7): pairs devices while the
+/// SF Symbol for a peer, matching the Covalence Mesh Viewer's per-kind icon
+/// (`MeshHostRow.kindSymbol`) so the Peers section and the viewer stay visually consistent.
+extension PeerKind {
+    var meshSymbol: String {
+        switch self {
+        case .iphone: "iphone"
+        case .cloud: "cloud"
+        default: "desktopcomputer"   // .mac and any unknown kind
+        }
+    }
+}
+
+/// Settings ▸ Covalence ▸ "Peers" section (host side, UX_IOS §7): pairs devices while the
 /// Covalence-wide switch owns the required meshing-service lifecycle. "Add device…" shows the
 /// pairing QR a phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are
 /// folded in via `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were
@@ -19,7 +31,7 @@ struct RemoteAccessSection: View {
     }
 
     var body: some View {
-        Section("Mesh") {
+        Section("Peers") {
             // Shown while remote access is on *or* mid-(re)start — a connection-method
             // change bounces the server, and gating on `syncRunning` alone made the whole
             // pairing UI blink out during the restart. `beginPairing` needs the live host,
@@ -39,7 +51,7 @@ struct RemoteAccessSection: View {
                         // (mirrors the Paired Macs dot) — otherwise it's paired but offline.
                         let online = store.inboundConnectedDeviceIDs.contains(device.deviceID)
                         HStack {
-                            Label(device.label, systemImage: "iphone")
+                            Label(device.label, systemImage: device.kind.meshSymbol)
                             Circle()
                                 .fill(online ? Color.green : Color.secondary.opacity(0.4))
                                 .frame(width: 7, height: 7)
@@ -527,7 +539,7 @@ private struct MeshMacsView: View {
                         Label {
                             Text(mac.label)
                         } icon: {
-                            Image(systemName: "macbook")
+                            Image(systemName: mac.kind.meshSymbol)
                         }
                         Circle()
                             .fill(online ? Color.green : Color.secondary.opacity(0.4))

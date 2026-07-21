@@ -22,10 +22,12 @@ public enum SyncTransportHint: String, Sendable, Codable, CaseIterable {
     /// the enabled-method that produces it is `.relay` (the Covalence toggle).
     case direct
 
-    /// Short user-facing name ("Connected · LAN", the Settings picker, …).
+    /// Short user-facing name ("Connected · Direct (LAN)", the Settings picker, …). LAN is a
+    /// same-network *direct* path, so it reads "Direct (LAN)" — parallel to the hole-punched
+    /// "Direct (STUN)" (SYNC_PROTOCOL §3.3).
     public var label: String {
         switch self {
-        case .lan: "LAN"
+        case .lan: "Direct (LAN)"
         case .tailnet: "Tailnet"
         case .relay: "Relay"
         case .direct: "Direct"

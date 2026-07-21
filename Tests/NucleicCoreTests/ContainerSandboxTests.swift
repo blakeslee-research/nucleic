@@ -68,6 +68,28 @@ struct ContainerSandboxTests {
         #expect(authenticated.runAsUID == wired.runAsUID)
     }
 
+    /// The opt-in Claude token-proxy socket relays like the control socket: default nil, and both
+    /// copy helpers (`renamed`, `mergingEnvironment`) must carry it through — a dropped path would
+    /// silently disable the relay and point `claude` at a dead `ANTHROPIC_BASE_URL`.
+    @Test func tokenProxyRelayPlumbing() {
+        let base = ContainerSpec(
+            name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
+            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h")
+        #expect(base.proxySocketHostPath == nil)  // default: no proxy relay
+
+        let wired = ContainerSpec(
+            name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
+            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h",
+            controlSocketHostPath: "/tmp/nuc-control.sock",
+            proxySocketHostPath: "/tmp/nuc-proxy.sock")
+        #expect(wired.proxySocketHostPath == "/tmp/nuc-proxy.sock")
+        #expect(wired.renamed("nucleic-7f3a9c21").proxySocketHostPath == "/tmp/nuc-proxy.sock")
+        #expect(wired.mergingEnvironment(["X": "y"]).proxySocketHostPath == "/tmp/nuc-proxy.sock")
+        #expect(ContainerSpec.proxySocketGuestPath == "/run/nucleic/proxy.sock")
+        #expect(ContainerSpec.proxyBridgePort == 9098)
+        #expect(ContainerSpec.proxyBridgePort != ContainerSpec.controlBridgePort)
+    }
+
     // MARK: - stable naming
 
     @Test func containerNameDerivesFromSessionShortID() {
@@ -573,9 +595,10 @@ struct ContainerSandboxTests {
     }
 
     /// The narOS version lockstep (NAROS.md §8): `os/VERSION` is the one version constant, and
-    /// both in-tree pins must carry it — the sandbox default image tag (`Project.swift`) and the
+    /// every in-tree pin must carry it — the sandbox default image tag (`Project.swift`), the
     /// runner Dockerfile's `NAROS_VERSION` base arg (N3; also asserted by runner-image.yml's CI
-    /// preflight, but catching a drifted pin here means it never leaves a local build).
+    /// preflight), and the Linux-VM rootfs image tag + reported OS version (N4). Catching a drifted
+    /// pin here means it never leaves a local build.
     @Test func narosVersionLockstepAcrossPins() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()  // ContainerSandboxTests.swift
@@ -591,6 +614,10 @@ struct ContainerSandboxTests {
             encoding: .utf8)
         #expect(runnerDockerfile.contains("ARG NAROS_VERSION=\(version)\n"))
         #expect(runnerDockerfile.contains("FROM ghcr.io/abkslm/naros-agent:${NAROS_VERSION}"))
+        // N4/N5: the default Linux-VM rootfs pin (§7.4 — the desktop flavor is the default) and the
+        // OS version the base reports. Both track os/VERSION.
+        #expect(MacVMSettings.defaultLinuxRootfsImage == "ghcr.io/abkslm/naros-vm-desktop:\(version)")
+        #expect(MacVMSettings.defaultLinuxOSVersion == version)
     }
 
     /// narOS host detection (NAROS.md N3): on the Covalence runner image the host-of-record

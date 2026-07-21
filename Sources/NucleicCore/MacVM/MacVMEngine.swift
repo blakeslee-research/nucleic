@@ -601,31 +601,93 @@ public actor MacVMEngine {
     /// housekeeping runs (the resource probe's `vm_stat`/`top`, computer-use cursor probes, MDM, host-path
     /// setup) leave it `false` so the console stays a faithful mirror of `mac_vm_exec` — not a dumping
     /// ground for the polling probes that would otherwise drown out the user's own output.
+    ///
+    /// `timeoutNanos` bounds the wait so a guest command that never exits — a foregrounded server, a
+    /// process blocked on stdin, or the agent's own `… | tail` (which buffers until an EOF that never
+    /// comes) — can't wedge the tool call forever the way it used to (there is no timeout on the exec
+    /// vsock channel itself). `nil` (the default, used by internal housekeeping) waits unbounded; the
+    /// `mac_vm_exec` tool path passes the same bound host_exec uses. On timeout the guest process is
+    /// signalled and the streams are force-closed, so the agent still gets whatever output was captured
+    /// plus a note, and a nonzero (`-1`) exit code — never an infinite hang.
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:],
-        tap: Bool = false
+        tap: Bool = false, timeoutNanos: UInt64? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         let handle = try await execHandle(name: name, workdir: workdir, env: env, remoteBody: command)
         guard tap else {
             // Untapped (internal) run: just drain both streams concurrently, no background-log echo.
             async let out = Self.collect(handle.stdoutLines)
             async let err = Self.collect(handle.stderrLines)
+            let outcome = await Self.awaitExit(handle, timeoutNanos: timeoutNanos)
             let stdout = await out
             let stderr = await err
-            let code = await handle.wait()
-            return (code, stdout, stderr)
+            return Self.finalize(outcome, stdout: stdout, stderr: stderr, timeoutNanos: timeoutNanos)
         }
         // Echo the command into the guest's background-output tail, then drain both streams concurrently
         // — tapping each line into that same tail as it arrives so the live monitor can show the running
         // command's output under its static screen. Concurrent drain avoids deadlocking on a full stderr
-        // pipe while we read stdout (or vice versa); the exit is awaited after.
+        // pipe while we read stdout (or vice versa); the exit is awaited after. The drains are child tasks
+        // that keep running while `awaitExit` waits; on timeout it force-closes the streams so they finish.
         appendBackgroundLog(name: name, kind: .command, text: Self.commandMarker(command))
         async let out = collectTapping(handle.stdoutLines, name: name, kind: .stdout)
         async let err = collectTapping(handle.stderrLines, name: name, kind: .stderr)
+        let outcome = await Self.awaitExit(handle, timeoutNanos: timeoutNanos)
         let stdout = await out
         let stderr = await err
-        let code = await handle.wait()
-        return (code, stdout, stderr)
+        if case .timedOut = outcome, let timeoutNanos {
+            appendBackgroundLog(name: name, kind: .stderr, text: Self.timeoutNote(timeoutNanos))
+        }
+        return Self.finalize(outcome, stdout: stdout, stderr: stderr, timeoutNanos: timeoutNanos)
+    }
+
+    /// Outcome of a bounded exec wait: a real guest exit code, or a timeout that we terminated.
+    /// `internal` (not `private`) only so ``MacVMExecTimeoutTests`` can drive the helpers below directly.
+    enum ExecOutcome {
+        case exited(Int32)
+        case timedOut
+    }
+
+    /// Await the guest command's exit, bounded by `timeoutNanos` when set. On timeout, best-effort kill
+    /// the remote process (a guest→signal frame) and force-close the exec streams so the concurrent
+    /// drains finish and the caller returns whatever output arrived. Deliberately does NOT go through the
+    /// host `terminateTree()` reaper the host_exec path uses: this handle's `processID` is a vsock fd, not
+    /// a host pid, so a host tree-walk would kill the wrong process. `forceCloseStreams()` alone
+    /// guarantees the local side unblocks even if the guest never honors the signal.
+    static func awaitExit(
+        _ handle: any ProcessHandle, timeoutNanos: UInt64?
+    ) async -> ExecOutcome {
+        guard let timeoutNanos else { return .exited(await handle.wait()) }
+        if await handle.waitForExit(within: timeoutNanos) {
+            return .exited(await handle.wait())
+        }
+        handle.sendSignal(SIGKILL)
+        handle.forceCloseStreams()
+        return .timedOut
+    }
+
+    /// Assemble the tool result from an ``ExecOutcome``, appending a diagnostic note to stderr when the
+    /// command was terminated for exceeding its timeout.
+    static func finalize(
+        _ outcome: ExecOutcome, stdout: String, stderr: String, timeoutNanos: UInt64?
+    ) -> (exitCode: Int32, stdout: String, stderr: String) {
+        switch outcome {
+        case .exited(let code):
+            return (code, stdout, stderr)
+        case .timedOut:
+            let note = timeoutNote(timeoutNanos ?? 0)
+            return (-1, stdout, stderr.isEmpty ? note : stderr + "\n" + note)
+        }
+    }
+
+    /// The stderr note handed back when a `mac_vm_exec` command is killed for running past its timeout —
+    /// tells the agent both what happened and why (the common self-inflicted causes) so it can adjust.
+    static func timeoutNote(_ nanos: UInt64) -> String {
+        let minutes = nanos / 1_000_000_000 / 60
+        return "… mac_vm_exec command exceeded \(minutes)m with no exit and was terminated (its guest "
+            + "process was signalled). A headless command must run non-interactively and exit on its own: "
+            + "don't launch a server or foreground a .app that never returns (use mac_vm_computer to drive "
+            + "a GUI), and don't wrap a long, quiet build in `| tail` — that withholds all output until the "
+            + "command finishes. Re-run with a narrower scope if it legitimately needs longer."
     }
 
     /// Run a command in the guest over SSH and return its stdout up to `maxBytes`, plus whether it was

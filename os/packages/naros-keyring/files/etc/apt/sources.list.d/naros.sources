@@ -1,5 +1,5 @@
 Types: deb
 URIs: https://apt.naros.nucleic.blakeslee.xyz
-Suites: stable
+Suites: @CHANNEL@
 Components: main
 Signed-By: /usr/share/keyrings/naros-archive-keyring.gpg

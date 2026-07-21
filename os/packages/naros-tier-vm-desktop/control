@@ -1,0 +1,15 @@
+Package: naros-tier-vm-desktop
+Version: @VERSION@
+Architecture: all
+Maintainer: Nucleic <accounts@abkslm.com>
+Section: metapackages
+Priority: optional
+Depends: naros-tier-vm, naros-desktop-config, nucleic-a11y-agent, gnome-session, gnome-shell, gdm3, at-spi2-core, xwayland, firefox-esr
+Description: narOS VM guest tier — desktop flavor (GNOME 50, NAROS.md §7.4, milestone N5)
+ The full computer-use / semantic-agent surface, layered on the headless VM tier
+ (naros-tier-vm). Ties together the GNOME 50 / Mutter Wayland session (baked from
+ the pinned Debian forky snapshot), GDM auto-login, the AT-SPI accessibility bus,
+ the Rust semantic agent (nucleic-a11y-agent), and the Nucleic desktop config
+ (naros-desktop-config: agent auto-login user, dconf defaults, Mutter geometry
+ helper, Firefox policy). Built into the naros-vm-desktop rootfs, not apt-installed
+ at firstboot.

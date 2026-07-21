@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 
 /// One running guest VM, for the VM settings panel and the Control panel's Virtual Machines section.
 /// `os` lets the Control panel show whether the guest is a macOS or Linux VM as its subtext; it
@@ -166,9 +167,11 @@ public actor MacVMManager {
     }
 
     /// One-shot: run a shell `command` in the named VM and capture exit code + stdout/stderr (the
-    /// `mac_vm_exec` tool path). No lifecycle effect.
+    /// `mac_vm_exec` tool path). No lifecycle effect. `timeoutNanos` bounds the wait so a command that
+    /// never exits can't hang the tool call forever (see ``MacVMEngine/run``); `nil` waits unbounded.
     public func run(
-        name: String, command: String, workdir: String?, env: [String: String] = [:]
+        name: String, command: String, workdir: String?, env: [String: String] = [:],
+        timeoutNanos: UInt64? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         // Track this as headless (screen-idle) work for the monitor's background overlay: mark it busy
         // for the whole command and stamp the end time so the overlay lingers briefly after it returns.
@@ -184,7 +187,17 @@ public actor MacVMManager {
             lastExecActiveAt[name] = Date()
         }
         if beginsEpisode { await engine.resetBackgroundLog(name: name) }
-        return try await engine.run(name: name, command: command, workdir: workdir, env: env, tap: true)
+        return try await engine.run(
+            name: name, command: command, workdir: workdir, env: env, tap: true,
+            timeoutNanos: timeoutNanos)
+    }
+
+    /// Drain nash's spooled shell-event batches from a Linux guest (docs/NASH.md §6.2, §7.4; forwards to
+    /// ``MacVMEngine/drainShellEvents(name:)``). The `linux_vm_exec` handler polls this after each run to
+    /// pull nash's observations out of the VM and into the feed. Best-effort, no lifecycle effect;
+    /// returns `[]` when there's nothing to drain.
+    public func drainShellEvents(name: String) async -> [JSONValue] {
+        await engine.drainShellEvents(name: name)
     }
 
     /// Perform one computer-use action (screenshot / click / type / ax_dump / ax_press / …) in the

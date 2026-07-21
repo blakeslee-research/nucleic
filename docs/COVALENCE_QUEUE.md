@@ -12,6 +12,12 @@
 
 ## 1. What it is
 
+> **Amended 2026-07-21: Covalence is mandatory.** The mesh stack — pairing, presence, casts,
+> transfer, Carbon replication — always runs; the `covalenceEnabled` master gate is removed
+> (a mesh of one is simply quiet). "Here" vs "Covalence" remains a per-chat *run-target*
+> choice: mandatory means the subsystem, not the routing. This is a precondition for
+> Carbon-native mesh locking (CARBON_SHARDING §17.6), which cannot sit behind a feature flag.
+
 The composer on every device gains a **run target**: **Here** (the local device — unchanged
 behavior) or **Covalence** (the mesh work queue). A Covalence job runs each turn on the optimal host
 currently available on the user's Covalence mesh, under two invariants:

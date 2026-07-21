@@ -15,6 +15,13 @@
 > (its §6.3 step 4 and §6.2 election preference); this layer never bypasses the resuscitation
 > ownership fence. Design decisions below were resolved with the project owner on 2026-07-13
 > (§0); code seams were verified by a 3-lane reconnaissance and are cited inline.
+>
+> **Amended 2026-07-21 (owner sign-off):** (1) **Carbon and Covalence are mandatory** — the
+> master toggle and per-project opt-out are removed (D17); the enrollment repo-shape gate
+> remains an honest *inability*, never a preference. (2) **Carbon subsumes the locking
+> system** — [LOCKING.md](LOCKING.md)'s `LockManager` moves into Carbon and becomes
+> mesh-native (§17), and every lock release is **fenced on Carbon propagation**: no device
+> observes a lock as released until it holds the updated project files via Carbon (§17.4).
 
 ---
 
@@ -38,6 +45,9 @@
 | D14 | R2 / off-mesh sink | **Design the `ShardSink` interface, do not build the R2 implementation** in this effort | §11 |
 | D15 | Wave-1 UI | **Full surface**: durability chip, Settings pane, **and the per-session snapshot/restore browser** | §12 |
 | D16 | Origin-trust mode | Default: negatives may assume origin holds previously-fetched SHAs; per-project **paranoid mode** shards everything and trusts origin for nothing | §6.6, §13 |
+| D17 | Mandatory status *(2026-07-21)* | **Carbon and Covalence are mandatory**: no master toggle, no per-project opt-out (repo-shape / disk-cap remain honest inabilities); the Covalence mesh stack always runs | §12, §17.6 |
+| D18 | Locking *(2026-07-21)* | The [LOCKING.md](LOCKING.md) system **moves into Carbon**: per-domain single-writer **lock ledger** stream arbitrated by a fenced **lock authority**; LOCKING's acquisition/queue/grant semantics stay normative | §17 |
+| D19 | Release fence *(2026-07-21)* | A lock release names the Carbon heads carrying the landed files (autoship/worktree: base-branch `history` head; nvrsion: trunk `history` head); **no device observes "released" until it holds them** | §3.2, §17.4 |
 
 ---
 
@@ -103,6 +113,12 @@ Substrate facts an implementor must know before writing code:
 - **Head** — the newest manifest of a stream: `(manifestID, ownerGeneration, snapshotSeq)`.
 - **Mesh-durable** — a head is mesh-durable when ≥ min(R, |replica set|) replica-set members
   have gossiped holding it (§5.3).
+- **Lock ledger** — the per-domain `lock` stream (§17.2): the append-only, single-writer record
+  of lock events; a member's current lock table is a pure fold of it.
+- **Lock authority** — the single host arbitrating a lock domain (§17.3), fenced by
+  `authorityGeneration` under the §10 head-advance discipline.
+- **Release fence** — the rule that a `released` ledger event is observed by a device only once
+  that device holds the event's `requiredHeads` — the landed project files (§17.4).
 
 ---
 
@@ -123,11 +139,17 @@ Git objects the origin does not have, without which snapshot packs cannot be app
 - **Per session:** commits on `nucleic/<slug>` from `baseSHA` to the branch tip, produced every
   time the tip moves (§6.6). *Required* for restore whenever the branch tip was never pushed —
   i.e. almost always.
-- **Per project (`sessionID = nil`), only for `localOnly` projects** (no origin remote, created
-  by the from-scratch `createProject` path,
-  [`AppStore.swift:1744-1820`](../Sources/NucleicCore/AppStore.swift)): the first manifest packs
-  the **entire reachable graph** (D9); subsequent manifests pack deltas as local base branches
-  move. For cloned projects this chain does not exist — origin is the base.
+- **Per project (`sessionID = nil`)** — the project-base chain. Two shapes:
+  - **`localOnly` projects** (no origin remote, created by the from-scratch `createProject`
+    path, [`AppStore.swift:1744-1820`](../Sources/NucleicCore/AppStore.swift)): the first
+    manifest packs the **entire reachable graph** (D9); subsequent manifests pack deltas as
+    local base branches move.
+  - **Cloned projects** *(added 2026-07-21 for D19)*: deltas of the local base branches (and
+    the nvrsion trunk `nucleic/trunk`, when nvrsion is active) **ahead of origin** — typically
+    just the merge/land commits produced at ship/integrate/promote and at each nvrsion land
+    (§6.6). Previously this chain did not exist for cloned projects (origin was the base);
+    the lock-release fence (§17.4) requires the landed base/trunk content to be replicable
+    across the mesh *without* waiting for an origin push, so it now does.
 
 ### 3.3 `nativeTranscript` (per session)
 
@@ -136,6 +158,15 @@ transfer, [`TransferChannel.swift:116-132`](../Sources/NucleicCore/Transfer/Tran
 Append-only: each manifest's payload is the byte range since the previous manifest
 (`payloadKind = .jsonlSegment`). Restoring the full concatenation + the `backendSessionID`
 gives true `claude --resume` after resuscitation.
+
+### 3.4 `lock` (per lock domain) *(added 2026-07-21, D18 — not wave-1; ships with §15 phase 7)*
+
+The append-only **lock ledger** of §17.2. Not a file stream — it carries no project content;
+its payloads are small CBOR lock events (`payloadKind = lockEvent`, usually one shard) and its
+`released` events *reference* content heads (§17.4). Ledger manifests reuse the §6.3 schema
+with `stream = "lock"`, `sessionID = nil`, `branch` = the domain ref, and `ownerGeneration`
+carrying the **`authorityGeneration`** (§17.3) — the §10 head-advance rule applies verbatim.
+Single writer: the domain's lock authority.
 
 **Not sharded:** the Nucleic transcript (already mirrored byte-faithfully by the existing
 mirror — do not duplicate), the GRDB database (gossip + transfer records already carry its
@@ -330,7 +361,7 @@ lengths). Field order/names are frozen by tests.
 CarbonManifest v1 {
   v:                1
   project:          { uuid, rootCommitSHA, normalizedRemote?, cloneURL?, localOnly: Bool }
-  stream:           "worktreeSnapshot" | "history" | "nativeTranscript"
+  stream:           "worktreeSnapshot" | "history" | "nativeTranscript" | "lock"   // "lock": §3.4, §17
   sessionID:        String?              // nil only for the localOnly project-base history chain
   branch:           String?              // session streams
   baseSHA:          String?              // session streams; the diff anchor, preserved verbatim
@@ -344,7 +375,7 @@ CarbonManifest v1 {
   idxCommitSHA:     String?              //   "  (nil when indexUnavailable)
   indexTreeSHA:     String?              //   "
   indexUnavailable: Bool                 // default false
-  payloadKind:      "gitPack" | "jsonlSegment"
+  payloadKind:      "gitPack" | "jsonlSegment" | "lockEvent"
   segmentOffset:    UInt64?              // jsonlSegment: byte offset of this segment in the file
   backendSessionID: String?              // nativeTranscript stream
   shards:           [ { id: String, byteCount: UInt64 } ]   // ordered; plaintext concatenation = payload
@@ -372,7 +403,11 @@ rewrote/compacted the file): emit a **rebase manifest** — `segmentOffset = 0`,
 ### 6.6 `history` producer and origin-trust (D16)
 
 Trigger: the branch tip moved — hook the existing `onCommit` callback that `finalize` already
-fires (`WorktreeManager.swift:449-476`) plus the ship/integrate/reclaim sites. Pack:
+fires (`WorktreeManager.swift:449-476`) plus the ship/integrate/reclaim sites. *(2026-07-21:)*
+base-branch and nvrsion-trunk tip moves at the integrate/promote/interceptor-landing sites and
+at each nvrsion land also produce **project-base chain** manifests (§3.2) — emitted
+**synchronously at the landing site, before any lock-release publication**, because those
+heads are the release fence (§17.4). Pack:
 
 ```
 positives:  <newTipSHA>
@@ -668,8 +703,11 @@ IDs rather than invent a parallel format. Total-device-loss recovery then = iClo
 
 ## 12. Settings & UI (D15) — Settings ▸ Covalence ▸ Carbon
 
-- Master toggle `nucleic.carbon.enabled` (default **on** once shipped; per-project opt-out).
-- Per-project: opt-out, paranoid mode (D16), disk cap (default 2 GiB), relay policy + 4 MiB
+- **No master toggle, no per-project opt-out — Carbon is mandatory (D17, 2026-07-21).** Every
+  project enrolls; the only non-enrolled states are honest *inabilities* (repo shape, disk
+  cap), surfaced per §5.3/§13, never a preference. (The former `nucleic.carbon.enabled`
+  toggle and per-project opt-out are removed; §17.6 explains why locking requires this.)
+- Per-project: paranoid mode (D16), disk cap (default 2 GiB), relay policy + 4 MiB
   threshold.
 - Cadence `nucleic.carbon.snapshotSeconds` (default 20, clamp 5…300).
 - Pinned members editor (surface `alwaysOn`; runners pre-checked).
@@ -720,6 +758,9 @@ logs the top offenders to help.
 | `Sources/NucleicCore/Carbon/CarbonSyncCoordinator.swift` | §8 reconciler |
 | `Sources/NucleicCore/Carbon/CarbonRestore.swift` | §9 algorithm |
 | `Sources/NucleicCore/Carbon/ShardSink.swift` | §11 protocol only |
+| `Sources/NucleicCore/Carbon/CarbonLockLedger.swift` | §17.2 event model, fold, compaction snapshots |
+| `Sources/NucleicCore/Carbon/CarbonLockManager.swift` | LOCKING's `LockManager` relocated (§17.7): authority arbitration + ledger append/fold collaborators |
+| `Sources/NucleicProtocol/Sync/CarbonMessages.swift` (same file as row 1) | + §17.5 lock verbs |
 | GRDB migration (next version slot) | enrollment/opt-out flags, paranoid mode, disk caps — additive columns, the v23/v24 pattern (`GRDBMetadataStore.swift:203-238`) |
 
 ---
@@ -750,6 +791,14 @@ Each phase lands only with its acceptance criteria green.
 6. **Surfaces.** Chip, Settings pane, restore browser (§9.4), notifications. *Accept:* every
    §13 row has a visible, worded surface; restore browser's "open as new worktree" and
    "roll back" both covered by UI tests.
+7. **Carbon Locks** *(added 2026-07-21; requires phases 1–3, parallel to 4–6).* Ledger stream
+   + fold (§17.2), authority + generation fencing (§17.3), the release fence in both the
+   autoship/worktree and nvrsion release flows (§17.4), project-base `history` chains for
+   cloned projects (§3.2), relocation of `LockManager` → `CarbonLockManager` (§17.7), lock
+   wire verbs (§17.5), lock-viewer re-source. *Accept:* §17.9 suites green; the LOCKING §10
+   matrix passes unchanged against `CarbonLockManager` on a single host (degenerate case);
+   3-member contention loopback — never a double grant, release invisible without content, a
+   partitioned straggler keeps seeing "held".
 
 ## 16. Tests (required deliverables, per house discipline)
 
@@ -774,5 +823,189 @@ Each phase lands only with its acceptance criteria green.
   never advance heads or get selected; durability ack only after shards+manifests persisted;
   window flow control (server never exceeds 4 unacked); relay size threshold; bulk backfill
   restricted to LAN candidates; `keyMissing` surfaced.
+- **Locks:** the §17.9 suite (ledger fold determinism, release fence under autoship + nvrsion,
+  authority election/fencing, cross-host contention, repo-shape gate).
 - **Cross-platform:** protocol + core suites green on Linux and Darwin; iOS `xcodebuild` with
   every new wire case inert.
+
+---
+
+## 17. Carbon Locks — the locking system, mesh-native (added 2026-07-21)
+
+> **What changed:** the file-locking system specified in [LOCKING.md](LOCKING.md) **moves into
+> Carbon** and its state becomes mesh state. Locking's semantics — all-or-nothing acquisition,
+> the waiter queue with demotion, update-on-grant + re-ground, cascade, and the landing
+> detection of LOCKING §4.4 — are **unchanged and stay normative in LOCKING.md**. What Carbon
+> adds is *where the state lives* (a replicated lock ledger), *who can contend* (every mesh
+> device, not just the host that happens to run the sessions), and *when release is visible*
+> (fenced on the landed files having propagated). This is possible only because Carbon and
+> Covalence are mandatory (D17): a lock subsystem cannot sit behind a feature flag.
+
+### 17.1 Why Carbon owns locks
+
+A lock is a claim about **data integrity** — "this file's next content is being produced by
+exactly one session, and everyone else must see that content before acting on the file." That
+is a data-layer statement, and Carbon is the data storage/integrity layer: it already owns the
+authoritative replicated record of every project's content (manifest chains) and the machinery
+to move that content (replication, heads, durability accounting). Housing locks anywhere else
+would force the lock and the content it guards to travel separately and reunite — the exact
+race the release fence (§17.4) exists to close.
+
+### 17.2 The lock ledger (stream `lock`)
+
+Per **lock domain** — `(project identity, domainRef)`, where `domainRef` is the LOCKING §2
+`rootRef` for worktree projects, or the trunk branch for nvrsion projects — Carbon keeps one
+append-only **lock ledger**: a manifest chain (stream `lock`, §3.4) of lock events:
+
+```
+CarbonLockEvent (CBOR, the manifest payload — small, usually one shard)
+  kind:            acquired | queued | released | retargeted | authorityChanged | snapshot
+  sessionID:       String?
+  deviceID:        String                      // the host running the session
+  paths:           [String]
+  requiredHeads:   [CarbonHead]?               // `released` only — the release fence (§17.4)
+  ledgerSeq:       UInt64                      // per-domain, monotonic within one authority generation
+```
+
+Single writer per chain (§10 discipline): the domain's **lock authority** (§17.3). Every mesh
+member replicates the ledger like any other stream; a member's *current* lock table is a pure
+fold of the chain (compacted periodically by a `snapshot` event so replay stays bounded). The
+LOCKING §8 lock/queue viewer re-sources from the local fold on Macs/runners; phones hold no
+Carbon store (D13) and keep rendering the existing sync-protocol lock snapshots (LOCKING §8
+iOS parity), now sourced from their host's ledger fold — read-only, as ever.
+
+### 17.3 The lock authority
+
+Exactly one host arbitrates a domain at a time — acquisition, queue order, grant, demotion all
+run there, preserving LOCKING §4's single-actor semantics (the `LockManager` actor simply runs
+on the authority; §17.7). Concretely:
+
+- **Who:** the project's owner-of-record host — for a control project, the host running its
+  shared control container. Bootstrap: the first host to open a session in the domain appends
+  `authorityChanged(gen+1)` and becomes the authority.
+- **Fencing:** `authorityGeneration` rides `ownerGeneration` on every ledger manifest (§3.4);
+  the §10 head-advance rule applies verbatim — a stale authority's events are stored as chain
+  ancestors but never advance the head. Same discipline as the resuscitation fence;
+  deliberately not consensus.
+- **Remote sessions:** a session on another host acquires/releases via the §17.5 verbs, routed
+  to the authority; `arbitrate` on the remote host becomes a thin proxy. The agent-facing
+  contract (LOCKING §4.6) is unchanged — the suspension just spans the wire.
+- **Authority loss:** if the authority dies, the AGENT_RESUSCITATION §6.2 election (preferring
+  replica-set members holding the newest ledger head) elects a successor, which folds the
+  ledger, bumps the generation, and resumes arbitration. In-flight waiter continuations on the
+  dead host died with it (so did its agents); their sessions re-acquire — exactly the LOCKING
+  §6.2 restart argument, mesh-wide.
+- **Unreachable ≠ dead:** a partitioned remote session's acquire waits, surfaced as "waiting
+  for lock authority" — never fail-open (fail-open would permit a concurrent edit, the one
+  thing the system exists to prevent). A mesh of one degenerates to today's fully local
+  behavior with zero added latency (§17.4).
+
+### 17.4 The release fence — no device sees "released" before it has the files
+
+**Requirement (load-bearing):** before a lock releases, Carbon updates the project files
+across the mesh; a device must not observe the lock as released until it holds all of the
+updated files via Carbon.
+
+Release is therefore **two-stage**:
+
+1. **Publication (authority-side).** When the landing is certain, the authority appends
+   `released(paths, requiredHeads)` to the ledger. `requiredHeads` names the Carbon heads that
+   *carry the landed content*, per release flow:
+
+   | Release flow | Landing signal (unchanged) | `requiredHeads` |
+   |---|---|---|
+   | **Standard autoship / worktree** (LOCKING §4.4: mediated merge, interceptor event, `hasLanded` poll) | the work landed in the session's `parentRef` | the **project-base `history` head** (§3.2) whose pack covers the parent tip now containing the work — emitted *synchronously at the landing site* (§6.6), before the release is appended; plus the session-branch `history` head when the parent is another session's branch (nested child) |
+   | **nvrsion** (NVRSION §4: host-certain release at turn-end / idle / file-switch) | the trunk commit(s) already landed per edit | the **trunk `history` head** (§3.2) covering the last landed commit touching `paths` — emitted per land, so it always exists before any release fires |
+
+2. **Observation (per-device).** A device treats the lock as released **iff** its local
+   `CarbonShardStore` holds every `requiredHead` — manifests *and* all referenced shards (the
+   honest-head rule, §8.2 step 3) — and, for a device with a local clone of the project, the
+   coordinator has applied the heads' `gitPack` payloads (`index-pack`) and **fast-forwarded
+   the named local branch ref** to the manifest's `branchTipSHA`. Until then the device's fold
+   renders the lock as **`releasing — syncing files`**: a local session's acquire of those
+   paths queues exactly as if the lock were still held, and the UI says why.
+
+Properties:
+
+- **The landing host releases immediately.** It holds `requiredHeads` by construction (it
+  produced them), so single-host operation — and a mesh of one — has zero added latency.
+  Today's behavior is the degenerate case, not a special case.
+- **A granted remote session always has the content.** Its device could not have observed the
+  release (and so could not be granted) without holding the landed objects, so LOCKING §4.5
+  update-on-grant always finds its merge source present locally. The fence is what makes a
+  mesh-wide grant *sound*, not merely visible.
+- **Non-fast-forward on ref apply** (the local base diverged from the manifest's tip — e.g.
+  the user committed to `dev` on that host out-of-band): never force; hold the lock at
+  `releasing`, surface the divergence like an update-on-grant conflict (LOCKING §4.5), let a
+  human resolve, then the fold resumes.
+- **Fail toward safety on readers, progress on the writer.** A device that cannot fetch
+  (partition, relay-deferred bulk) simply keeps seeing the lock held — correct, since it
+  provably lacks the content. The authority and the landing host are never blocked by a
+  straggler.
+
+### 17.5 Wire additions (extends §8.1; same rules — capability-gated, additive)
+
+```
+ClientMsg.carbonLockAcquire(domain, sessionID, paths: [String])     // remote session → authority
+ClientMsg.carbonLockRelease(domain, sessionID, paths: [String]?)    // remote → authority; nil = all
+HostMsg.carbonLockDecision(domain, sessionID, outcome)              // granted | queued | cancelled
+HostMsg.carbonLockLedgerAdvanced(CarbonHead)                        // authority push; pull-fetch per §8.2
+```
+
+Ledger manifests/shards ride the existing fetch verbs unchanged. All four cases follow the
+§8.1 checklist (envelope tag, `SyncClient.Event`, the four exhaustive switches); the iOS cases
+are **inert** (phones hold no Carbon store and never acquire, D13) — the phone lock viewer
+keeps riding the sync-protocol lock snapshots (LOCKING §8), sourced from its host's fold.
+
+### 17.6 Mandatory status (D17) and the enrollment gate
+
+Carbon has **no master toggle and no per-project opt-out** (§12 amended); Covalence's mesh
+stack likewise always runs (the old `covalenceEnabled` gate is removed — COVALENCE_QUEUE §1).
+This is what lets locking live here: behind a feature flag, flipping the flag would change
+*correctness*, not preference. What remains honest and unchanged:
+
+- **The repo-shape gate (§3) is an inability, not an opt-out.** A shallow/partial/LFS repo
+  cannot be sharded, so its lock domain cannot be mesh-fenced: locking for it stays
+  **single-host exactly as today** (LOCKING applies locally; no ledger), the chip says
+  `not mesh-protected: <reason>`, and Covalence dispatch of its sessions to other hosts is
+  refused — running them elsewhere without mesh locks would reintroduce the unlocked race.
+- **Paranoid mode, disk caps, relay thresholds** stay per-project knobs — they tune transport
+  and trust, never whether Carbon runs.
+- Locking remains **Nucleic-Control-only** (LOCKING §4.4 scope note) — unchanged by the move.
+
+### 17.7 What moves, what retires
+
+| LOCKING.md component | Disposition |
+|---|---|
+| `LockManager` actor (acquire / queue / demotion / grant / re-ground) | **Moves** to `Sources/NucleicCore/Carbon/CarbonLockManager.swift`, semantics intact; runs on the domain authority; gains ledger append + fold collaborators |
+| Landing detection (mediated, interceptor, `hasLanded` poll) | **Kept** — now the *publication* trigger (§17.4 stage 1) |
+| Release effect (`releaseAll` → waiters granted) | **Split**: publication (authority) + per-device observation (the fence) |
+| Launch reconstruction (LOCKING §6) | **Kept** on the authority for its own sessions; cross-checked against the folded ledger (the ledger wins on conflict — it is the authoritative record; divergence is logged and corrected with follow-up events) |
+| nvrsion release governor (NVRSION §4) | **Kept**; its release calls now publish with trunk `requiredHeads` |
+| `lockQueueSnapshot` / lock viewer | **Re-sourced** from the local ledger fold on Macs/runners; phones keep the sync-protocol snapshots (LOCKING §8), fed from their host's fold |
+
+### 17.8 Failure handling (extends §13; normative)
+
+| Failure | Behavior |
+|---|---|
+| Device cannot fetch `requiredHeads` | Lock renders `releasing — syncing files`; local acquires queue; **no timeout-release, ever** |
+| Authority host dies | §6.2-style election; successor folds the ledger, bumps the generation; the dead host's waiters re-acquire |
+| Stale authority partitioned back | Its ledger events never advance the head (§10); its local grants are void — those sessions re-acquire against the live authority |
+| Release published, then the landing host dies before any replica holds `requiredHeads` | If a replica got the shards, normal durability recovers; if none did, the content is lost with the host and the lock **stays `releasing` on other devices** — surfaced after 10 min as `release stranded: content lost with <host>` with a manual force-release (re-opens the file at its pre-landing content; destructive, confirm dialog) |
+| Fold divergence from the authority's live state | The ledger wins; the authority logs and appends corrective events |
+| Non-fast-forward applying a base-branch head | Hold at `releasing`; surface as a conflict (§17.4); never force |
+
+### 17.9 Tests (extends §16)
+
+- **Ledger:** fold determinism (same chain ⇒ same table on every member); compaction-snapshot
+  equivalence; stale-generation events ignored by the fold.
+- **Fence:** a release is invisible on a member until manifests + shards are held AND packs
+  applied — exercised under both the autoship/worktree flow and nvrsion; the landing host
+  releases immediately; a granted remote session finds its update-on-grant merge source
+  present (soundness).
+- **Authority:** remote acquire/queue/grant round-trip; authority death → election →
+  generation bump → re-acquire; a partitioned stale authority's grants are void.
+- **3-member loopback:** two hosts contending on one file — never both granted; release
+  propagates only with content; a partitioned straggler keeps seeing "held".
+- **Gate:** a repo-shape-blocked project keeps single-host locking and refuses cross-host
+  dispatch.

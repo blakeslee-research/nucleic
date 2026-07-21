@@ -598,6 +598,20 @@ public enum ContainerServiceSettings {
         defaults.bool(forKey: legacyShellKey)
     }
 
+    /// Route a Claude session's API traffic through Nucleic's in-process token-injecting proxy
+    /// (``ClaudeTokenProxy``) instead of handing the session a single static `CLAUDE_CODE_OAUTH_TOKEN`.
+    /// The proxy rewrites `Authorization` with a broker-fresh access token on every request, so a long
+    /// turn that outlives the ~1h token no longer 401s mid-turn — while the rotating refresh token
+    /// stays broker-only. **Opt-in (default off):** the host path is self-contained, but the
+    /// containerized path additionally relays a second unix socket + in-guest bridge that requires the
+    /// sandbox image/`naros-init` to launch it, so enable only on an image that carries the second
+    /// bridge. Takes effect for agent turns started after the change.
+    public static let claudeTokenProxyEnabledKey = "nucleic.claude.tokenProxy"
+
+    public static var claudeTokenProxyEnabled: Bool {
+        defaults.bool(forKey: claudeTokenProxyEnabledKey)
+    }
+
     /// Whether the app keeps the sandbox **base image** up to date automatically. Two effects, both
     /// gated on this and the container service being on: (1) a periodic registry check (a cheap
     /// manifest-digest HEAD, `ContainerEngine.checkDefaultImageUpdate`) that surfaces a newer image in
@@ -985,11 +999,11 @@ public enum MacVMSettings {
     /// set and complete, the engine clones it directly and skips the download+build path.
     public static let linuxBasePrebuiltPathKey = "nucleic.linuxvm.basePrebuiltPath"
 
-    /// Pinned Ubuntu arm64 defaults (**26.04 LTS "resolute"**). Cloud-image kernel + initrd
-    /// (self-consistent with the rootfs's kernel modules) and the cloud root filesystem tarball. The
-    /// latest LTS: long support window, and it ships **GNOME 50 / Mutter** on Wayland — the compositor
-    /// the semantic (accessibility) agent targets (docs/LINUX_VM_SEMANTIC_AGENT.md §3, §Phase 3). A
-    /// GNOME bump is a deliberate, scoped port.
+    /// The **kernel + initrd stay the externally-sourced Ubuntu arm64 artifacts** (26.04 LTS
+    /// "resolute"). Changing the kernel/initrd flow is a narOS non-goal (NAROS.md §non-goals: "the VM
+    /// continues to use the externally-sourced kernel/initrd flow… narOS owns the *rootfs*") — so N4
+    /// swaps only the rootfs, below. The rootfs's kernel *modules* still match this Ubuntu kernel
+    /// (``defaultLinuxModulesManifestURL``), independent of the rootfs userland.
     ///
     /// Kernel note: modern Ubuntu arm64 `vmlinuz` is an **EFI-zboot** self-decompressing PE (zstd
     /// payload), which `VZLinuxBootLoader` cannot boot — it needs a raw arm64 `Image`. The artifact
@@ -1002,9 +1016,30 @@ public enum MacVMSettings {
     public static let defaultLinuxInitrdURL =
         "https://cloud-images.ubuntu.com/releases/resolute/release/unpacked/"
         + "ubuntu-26.04-server-cloudimg-arm64-initrd-generic"
-    public static let defaultLinuxRootfsURL =
+    /// Plain-URL rootfs override (escape hatch). **Empty by default** — the default rootfs is the
+    /// narOS OCI artifact below, not a URL. When set, ``resolveLinuxArtifacts`` downloads this instead.
+    public static let defaultLinuxRootfsURL = ""
+
+    /// The **narOS VM rootfs** the two-phase build boots, published by `naros.yml` as a single-blob OCI
+    /// artifact (same channel as the guest agents / the pre-unwrapped kernel). Default: the **desktop
+    /// flavor** (`naros-vm-desktop`, N5) — GNOME 50 / Mutter baked from a pinned Debian forky snapshot,
+    /// for computer-use + the AT-SPI semantic agent (it replaces the retired Ubuntu guest). The headless
+    /// flavor (`naros-vm`, N4 — exec-only, trixie) is available by overriding the key. Override the ref
+    /// via the key; empty → the pinned default. Bump the tag with `os/VERSION`.
+    public static let linuxRootfsImageKey = "nucleic.linuxvm.rootfsImage"
+    public static let defaultLinuxRootfsImage = "ghcr.io/abkslm/naros-vm-desktop:26.07"
+
+    /// The cloud-image manifest pinning the **external kernel's** `linux-modules-<ver>-generic` version
+    /// (`scripts/fetch-kernel-modules.sh`). Tied to the Ubuntu kernel/initrd above — the modules must
+    /// match the kernel we boot — and therefore kept **independent of the (narOS) rootfs source**.
+    public static let linuxModulesManifestURLKey = "nucleic.linuxvm.modulesManifestURL"
+    public static let defaultLinuxModulesManifestURL =
         "https://cloud-images.ubuntu.com/releases/resolute/release/"
-        + "ubuntu-26.04-server-cloudimg-arm64-root.tar.xz"
+        + "ubuntu-26.04-server-cloudimg-arm64.manifest"
+
+    /// The OS version the Linux VM base reports (stamped into `bundle.json`, shown in Settings). Bump
+    /// with `os/VERSION`.
+    public static let defaultLinuxOSVersion = "26.07"
 
     /// GHCR image references for the prebuilt **Linux guest agents** — the arm64 Linux binaries the
     /// Mac host can't compile itself, published by `.github/workflows/linux-vm-agents.yml` as
@@ -1047,6 +1082,10 @@ public enum MacVMSettings {
     public static var linuxKernelURL: String { linuxURL(linuxKernelURLKey, default: defaultLinuxKernelURL) }
     public static var linuxInitrdURL: String { linuxURL(linuxInitrdURLKey, default: defaultLinuxInitrdURL) }
     public static var linuxRootfsURL: String { linuxURL(linuxRootfsURLKey, default: defaultLinuxRootfsURL) }
+    public static var linuxRootfsImage: String { linuxURL(linuxRootfsImageKey, default: defaultLinuxRootfsImage) }
+    public static var linuxModulesManifestURL: String {
+        linuxURL(linuxModulesManifestURLKey, default: defaultLinuxModulesManifestURL)
+    }
     public static var linuxAgentImage: String { linuxURL(linuxAgentImageKey, default: defaultLinuxAgentImage) }
     public static var linuxA11yAgentImage: String {
         linuxURL(linuxA11yAgentImageKey, default: defaultLinuxA11yAgentImage)

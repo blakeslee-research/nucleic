@@ -1,0 +1,11 @@
+# dpkg -i in a finish hook, after every Debian + GNOME package is configured (build-rootfs.sh).
+# nash-default-shell MUST configure last — its divert flips /bin/sh to nash, and nothing may
+# configure under nash mid-build (the reason the whole desktop stack is --include'd first).
+# dpkg orders this batch by dependency, so the divert lands before the metas that depend on it,
+# and naros-desktop-config (agent user, GDM auto-login, dconf, geometry helper, Firefox policy)
+# before the tier meta that pulls it.
+nash-default-shell
+naros-tier-base
+naros-tier-vm
+naros-desktop-config
+naros-tier-vm-desktop

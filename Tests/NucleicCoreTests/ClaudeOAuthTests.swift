@@ -144,18 +144,39 @@ struct ClaudeOAuthTests {
         }
     }
 
-    @Test func refreshReturnsNilOnServerRejection() async {
-        let client = oauth(status: 401, body: Data("revoked".utf8))
-        #expect(await client.refresh(refreshToken: "r") == nil)
+    @Test func refreshReportsInvalidGrantOnServerRejection() async {
+        // A rejected refresh token (400/401) is a dead lineage — re-login, not a retry.
+        #expect(await oauth(status: 401, body: Data("revoked".utf8)).refresh(refreshToken: "r")
+            == .invalidGrant)
+        #expect(await oauth(status: 400, body: Data(#"{"error":"invalid_grant"}"#.utf8))
+            .refresh(refreshToken: "r") == .invalidGrant)
+    }
+
+    @Test func refreshReportsTransientFailureOnServerError() async {
+        // 5xx / rate-limit leave the current credential usable; the caller should keep it.
+        #expect(await oauth(status: 503, body: Data("upstream".utf8)).refresh(refreshToken: "r")
+            == .transientFailure)
+        #expect(await oauth(status: 429, body: Data("slow down".utf8)).refresh(refreshToken: "r")
+            == .transientFailure)
     }
 
     @Test func refreshRotatesCredential() async throws {
         let now = Date(timeIntervalSince1970: 4_000_000)
         let client = oauth(
             body: tokenResponse(access: "rotated", refresh: "new-ref", expiresIn: 3600), now: now)
-        let json = try #require(await client.refresh(refreshToken: "old-ref"))
+        guard case .refreshed(let json) = await client.refresh(refreshToken: "old-ref") else {
+            Issue.record("expected a refreshed credential")
+            return
+        }
         #expect(ClaudeLoginKeychain.accessToken(json) == "rotated")
         #expect(ClaudeCredentialBroker.refreshMaterial(from: json)?.refreshToken == "new-ref")
+    }
+
+    @Test func tokenErrorSummaryExtractsOAuthErrorWithoutLeakingBody() {
+        #expect(ClaudeOAuth.tokenErrorSummary(#"{"error":"invalid_grant","error_description":"expired"}"#)
+            == "invalid_grant: expired")
+        // A non-JSON body yields nothing (never echoed into logs).
+        #expect(ClaudeOAuth.tokenErrorSummary("refresh_token=secret").isEmpty)
     }
 
     // MARK: - Loopback callback parsing (macOS)
