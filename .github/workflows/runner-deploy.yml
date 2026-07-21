@@ -2,9 +2,16 @@ name: Deploy runner Worker
 
 # Deploys the nucleic-runner control plane (cloud/nucleic-runner) to Cloudflare. Two triggers:
 #   • Worker-code changes on main/dev — the control plane itself changed.
-#   • Manual dispatch — e.g. to roll out a freshly pushed container image digest (Cloudflare
-#     pins the `containers` image at deploy time, so a re-pushed :v1 only reaches production
-#     with a Worker deploy; runner-image.yml runs its own deploy job for exactly that reason).
+#   • Manual dispatch — e.g. to re-roll the container image (see below).
+#
+# Container image handling: `wrangler deploy` diffs the container application by its image
+# REFERENCE STRING — deploying the checked-in mutable `:v1` verbatim would either report
+# "no changes" (string unchanged → a re-pushed tag never rolls out; the 2026-07 stale-runner
+# incident) or, worse, replace a digest-pinned production reference with whatever `:v1`
+# resolves to. So this workflow resolves the registry's CURRENT digest for the tag and pins
+# the wrangler.jsonc reference to it before deploying — a code-only deploy then always keeps
+# (or converges on) the newest pushed image. runner-image.yml's own deploy job does the same
+# with the digest it just pushed.
 #
 # Secrets (RUNNER_TOKEN_SECRET / RUNNER_ADMIN_SECRET / RUNNER_WAKE_SECRET) live on the Worker
 # and survive deploys — this workflow never touches them. Uses the same CLOUDFLARE_API_TOKEN
@@ -39,6 +46,28 @@ jobs:
           node-version: 22
       # No lockfile in cloud/nucleic-runner (dev deps only, pinned exactly in package.json).
       - run: npm install
+      - name: Pin the containers image to the registry's current digest
+        # Resolve what the tag in wrangler.jsonc currently points at and pin the reference to
+        # that digest (see the header). Best-effort on the LOOKUP only: if the digest can't be
+        # extracted (CLI output drift), fall back to deploying the tag reference as committed —
+        # still a correct image, since runner-image.yml re-pushes the tag on every build — and
+        # warn loudly so the parsing gets fixed. The sed+grep, once a digest IS found, are
+        # strict: a rewrite that stops matching must fail the deploy, not silently ship.
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -o pipefail
+          tag=$(sed -nE 's#.*"image": "registry\.cloudflare\.com/[^"]+/nucleic-runner:([^"]+)".*#\1#p' wrangler.jsonc)
+          test -n "$tag"  # a committed digest reference would be a mistake — the tag is the source of truth
+          npx --yes wrangler@4.105.0 containers images list 2>&1 | tee /tmp/images.log
+          digest=$(grep "nucleic-runner" /tmp/images.log | grep -w "$tag" | grep -oE 'sha256:[0-9a-f]{64}' | head -1)
+          if [ -z "$digest" ]; then
+            echo "::warning::could not resolve the current digest of nucleic-runner:${tag} from 'wrangler containers images list' — deploying the tag reference as committed. Fix the digest extraction; until then, prefer rolling images via runner-image.yml (its deploy pins the digest it pushed)."
+            exit 0
+          fi
+          echo "resolved nucleic-runner:${tag} → ${digest}"
+          sed -i -E "s#(\"image\": \"registry\\.cloudflare\\.com/[^\"]+/nucleic-runner)[:@][^\"]+#\\1@${digest}#" wrangler.jsonc
+          grep -F "@${digest}" wrangler.jsonc
       - name: Test + typecheck + dry-run
         run: npm test && npm run typecheck && npm run check
       - name: Deploy

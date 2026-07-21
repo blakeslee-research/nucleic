@@ -18,6 +18,7 @@ test("buildContainerEnv carries the full instance contract", () => {
     NUCLEIC_RUNNER_EPOCH: "7",
     NUCLEIC_RUNNER_INSTANCE_TOKEN: "tok",
     NUCLEIC_RUNNER_CONTROL_URL: "https://runner.example",
+    NUCLEIC_RUNNER_NAME: "Cloud Runner",
     NUCLEIC_RELAY_URL: "https://relay.example",
     NUCLEIC_RUNNER_INTELLIGENCE_MODE: "agent",
   });

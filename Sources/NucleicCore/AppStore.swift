@@ -8976,6 +8976,9 @@ public final class AppStore: ConflictArbiter {
                     credentialMirrorDigests[record.kind] = vault.digest(for: record.kind)  // seed: don't mirror what we just got
                     landedAny = true
                     print("nucleicd: credential \(record.kind.rawValue) landed at \(path) (from \(deviceID.prefix(8)))")
+                    if record.kind == .githubToken, vault.adoptGitHubTokenFallback() {
+                        print("nucleicd: adopted landed github token as the Managed Git credential (token mode)")
+                    }
                 } catch {
                     print("nucleicd: credential \(record.kind.rawValue) failed to land: \(error)")
                 }
@@ -11026,16 +11029,40 @@ extension AppStore: SyncHostBridge {
             return WireProjectCreated(
                 requestID: request.requestID, projectID: existing.id, name: existing.name)
         }
+        // Devices fire `createProject` moments after connecting — usually before the credential
+        // mesh has landed a git credential (observed: the bundle/token trail the connect by up
+        // to ~90 s). Cloning a private repo immediately would fail on auth, so give the
+        // credential a bounded window to land, then clone either way (a public repo needs none).
+        await waitForGitCredential()
         guard let created = await addClonedProject(
             name: request.name ?? "", gitURL: url, nucleicControl: true,
             destinationParent: nil, branch: request.branch.map { GitRef($0) })
         else {
-            throw WireError(
-                code: .backpressure, message: lastError ?? "createProject: clone failed")
+            var message = lastError ?? "createProject: clone failed"
+            if runnerCredentialVault != nil, !GitHubCredentialConfig.current().isActive {
+                message += " — no git credential has landed on this runner yet; check that the "
+                    + "connected device holds a GitHub token or Managed Git key"
+            }
+            throw WireError(code: .backpressure, message: message)
         }
         await pushDashboard()
         return WireProjectCreated(
             requestID: request.requestID, projectID: created.id, name: created.name)
+    }
+
+    /// Runner-only (no-op without the credential vault, i.e. on a cockpit Mac): poll briefly
+    /// for a usable Managed Git credential before a remote-requested clone, so the
+    /// createProject-vs-credential-landing race only fails when a credential truly never
+    /// arrives. Landing flips `GitHubCredentialConfig.current()` active — via the device's
+    /// `gitCredentialBundle` or the adopted github token (`adoptGitHubTokenFallback`). Bounded;
+    /// afterwards the clone proceeds regardless, since a public repo clones credential-less.
+    private func waitForGitCredential(timeout: Duration = .seconds(60)) async {
+        guard runnerCredentialVault != nil, !GitHubCredentialConfig.current().isActive else { return }
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .seconds(2))
+            if GitHubCredentialConfig.current().isActive { return }
+        }
     }
 
     /// The registered project whose `origin` remote matches `gitURL` (normalized, so the

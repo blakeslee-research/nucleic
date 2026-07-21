@@ -40,6 +40,10 @@ export function buildContainerEnv(base: {
     NUCLEIC_RUNNER_EPOCH: base.epoch,
     NUCLEIC_RUNNER_INSTANCE_TOKEN: base.instanceToken,
     NUCLEIC_RUNNER_CONTROL_URL: base.controlPlaneURL,
+    // Explicit mesh display name: a Cloudflare container is always a cloud runner, so say so
+    // from the control plane rather than relying on nucleicd's headless-host fallback (which
+    // once mislabeled these "Mac Runner" when Linux's machine name came back nil).
+    NUCLEIC_RUNNER_NAME: "Cloud Runner",
   };
   if (base.relayURL) env.NUCLEIC_RELAY_URL = base.relayURL;
   if (base.intelligenceMode) env.NUCLEIC_RUNNER_INTELLIGENCE_MODE = base.intelligenceMode;

@@ -51,7 +51,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Image tag to push (keep in sync with the wrangler.jsonc containers block)"
+        description: "Image tag to push (the deploy job pins the Worker to this build's digest regardless of tag)"
         required: false
         default: v1
 
@@ -70,6 +70,10 @@ jobs:
     permissions:
       contents: read
       packages: read   # pull the nucleic-sandbox FROM base from GHCR at build time (below)
+    outputs:
+      # The manifest digest of the image this run pushed — the deploy job below pins the
+      # Worker's containers block to it, which is what actually rolls the new image out.
+      image_digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
 
@@ -199,10 +203,14 @@ jobs:
             containers/nucleic-runner
 
       - name: Push to Cloudflare's managed registry
+        id: push
         # Uploads the locally-built image to registry.cloudflare.com/<account>/nucleic-runner,
         # authenticating with CLOUDFLARE_API_TOKEN via wrangler's registry credential helper — no
         # `docker login` to Cloudflare and no `wrangler containers registries configure`. Cloudflare
         # then pulls it at deploy with no further config. Pinned to the repo's wrangler version.
+        # The manifest digest from the push (`<tag>: digest: sha256:… size: …` in the docker
+        # output wrangler streams) is captured as a step output: the deploy job pins the
+        # containers block to it, since a re-pushed mutable tag alone never rolls out (below).
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # Confine the docker auth `wrangler containers push` writes (via its under-the-hood
@@ -213,9 +221,19 @@ jobs:
           # where a later step, artifact upload, or cache could pick it up.
           DOCKER_CONFIG: ${{ runner.temp }}/docker-push-config
         run: |
+          set -o pipefail
           mkdir -p "$DOCKER_CONFIG"
-          npx --yes wrangler@4.105.0 containers push "${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}"
+          npx --yes wrangler@4.105.0 containers push "${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}" 2>&1 \
+            | tee /tmp/push.log
           npx --yes wrangler@4.105.0 containers push "${{ steps.ref.outputs.image }}:latest"
+          # The tag push ends with the manifest digest line; :latest is the same manifest.
+          digest=$(grep -oE 'sha256:[0-9a-f]{64}' /tmp/push.log | tail -1)
+          if [ -z "$digest" ]; then
+            echo "::error::could not extract the pushed image digest from the wrangler push output — the deploy job pins the containers block by digest and cannot roll out without it"
+            exit 1
+          fi
+          echo "pushed digest: $digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Scrub stored registry credentials
         # Defense-in-depth: even though the runner is ephemeral, remove the throwaway docker config
@@ -229,10 +247,14 @@ jobs:
           docker logout registry.cloudflare.com || true
           rm -rf "$DOCKER_CONFIG"
 
-  # Cloudflare pins the `containers` image DIGEST at Worker deploy time — a re-pushed :v1 tag
-  # reaches production only when the Worker is redeployed. So every successful image publish
-  # rolls the Worker (same steps as runner-deploy.yml; shared concurrency group so the two
-  # never interleave).
+  # Roll the freshly pushed image out to the container application. CAUTION (learned the hard
+  # way, 2026-07): `wrangler deploy` diffs the container application by its image REFERENCE
+  # STRING — an unchanged mutable tag like `:v1` reports "no changes" and creates NO rollout,
+  # even when the registry tag now points at a new digest. Production runners then boot stale
+  # images forever (the "Mac Runner"/clone-failed incident). So this job rewrites the
+  # wrangler.jsonc image reference to the exact digest build-push captured before deploying;
+  # the reference changes whenever the image content does, which is what forces the rollout.
+  # (Same concurrency group as runner-deploy.yml so the two deploys never interleave.)
   deploy-worker:
     needs: build-push
     runs-on: ubuntu-latest
@@ -251,12 +273,37 @@ jobs:
           node-version: 22
       # No lockfile in cloud/nucleic-runner (dev deps only, pinned exactly in package.json).
       - run: npm install
+      - name: Pin the containers image to the pushed digest
+        # Rewrite `…/nucleic-runner:<tag>` → `…/nucleic-runner@sha256:<digest>` in
+        # wrangler.jsonc (not committed — the checked-in file keeps the human-readable tag).
+        # The grep both asserts the rewrite landed and guards against a future edit that
+        # reshapes the image line so the sed silently stops matching.
+        run: |
+          digest="${{ needs.build-push.outputs.image_digest }}"
+          test -n "$digest"
+          sed -i -E "s#(\"image\": \"registry\\.cloudflare\\.com/[^\"]+/nucleic-runner)[:@][^\"]+#\\1@${digest}#" wrangler.jsonc
+          grep -F "@${digest}" wrangler.jsonc
       - name: Test + typecheck + dry-run
         run: npm test && npm run typecheck && npm run check
-      - name: Deploy (rolls out the fresh image digest)
+      - name: Deploy (rolls out the pushed digest)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: npm run deploy
+        run: |
+          set -o pipefail
+          npm run deploy 2>&1 | tee /tmp/deploy.log
+          # Staleness guard: the deploy must have considered the container application at all.
+          # With a digest-pinned reference, "no changes" is only possible when production
+          # already runs exactly this digest — so either outcome (rollout started, or
+          # already-current) is success; the failure mode is the app never being mentioned.
+          if ! grep -q "nucleic-runner-runnercontainer" /tmp/deploy.log; then
+            echo "::error::wrangler deploy never mentioned the container application — the containers block may have been dropped or renamed; the pushed image was NOT rolled out"
+            exit 1
+          fi
+          if grep -q "no changes" /tmp/deploy.log; then
+            echo "container application already runs the pushed digest (no rollout needed)"
+          else
+            echo "rollout created for the pushed digest"
+          fi
       - name: Live health check
         run: |
           code=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' https://runner.nucleic.blakeslee.xyz/health)
