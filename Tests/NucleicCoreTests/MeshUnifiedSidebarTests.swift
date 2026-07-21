@@ -175,9 +175,11 @@ struct MeshUnifiedSidebarTests {
         #expect(store.summaries(for: project).map(\.title) == ["quiet", "chatty"])
     }
 
-    /// Two Macs holding the same ProjectID (a migrated app database) must not cross their
-    /// session lists: the origin-aware overloads key by the summary's own origin.
-    @Test func sameProjectIDOnTwoOriginsKeepsSessionListsApart() async throws {
+    /// Two Macs holding the same project is the normal case, not a collision: its section lists
+    /// both Macs' chats, the peer's marked with the owner's label. Asking for the *peer's* copy by
+    /// origin still answers with only that peer's rows — the origin-aware overloads stay keyed by
+    /// the summary's own origin, which is what routing and selection rely on.
+    @Test func sameProjectOnTwoOriginsSharesOneSection() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
@@ -189,8 +191,15 @@ struct MeshUnifiedSidebarTests {
 
         let localSummary = ProjectSummary(project)
         let remoteSummary = ProjectSummary(id: project.id, name: "demo", hostID: "peer-A")
-        #expect(store.summaries(for: localSummary).map(\.id) == [localID])
+        // One section, both chats — and the peer's row says where it runs.
+        let pooled = store.summaries(for: localSummary)
+        #expect(Set(pooled.map(\.id)) == [localID, SessionID(rawValue: "s-remote")])
+        #expect(pooled.first { $0.id.rawValue == "s-remote" }?.foldedHostLabel == "Studio")
+        #expect(pooled.first { $0.id == localID }?.foldedHostLabel == nil)
+        // The peer's own copy of the project resolves to just its rows.
         #expect(store.summaries(for: remoteSummary).map(\.title) == ["remote chat"])
+        // …and the sidebar shows the project once.
+        #expect(store.sidebarProjects.map(\.name) == ["demo"])
     }
 
     @Test func recentsUnionTheMeshAndPreferLocalTwins() async throws {
@@ -311,6 +320,143 @@ struct MeshUnifiedSidebarTests {
             }
         }
         #expect(removed)
+    }
+
+    // MARK: Transfer destinations for a chat this Mac doesn't own
+
+    /// "Transfer…" has to work from either end: a chat a peer owns can be pulled here ("this Mac")
+    /// or pushed on to a third device the *owner* can see, which this Mac merely brokers.
+    @Test func remoteSessionOffersThisMacAndTheOwnersOtherPeers() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.syncHostName = "Laptop"
+        let me = store.castOriginID
+        var owner = peer("peer-A", label: "Studio", sessions: [wireSession("s-1")])
+        owner.canTransferOnRequest = true
+        owner.remotePeers = [
+            PeerSummary(deviceID: me, label: "Laptop", kind: .mac, online: true),
+            PeerSummary(deviceID: "runner-1", label: "Cloud", kind: .cloud, online: true),
+            // Offline, and a phone: neither can hold a session.
+            PeerSummary(deviceID: "peer-C", label: "Mini", kind: .mac, online: false),
+            PeerSummary(deviceID: "phone-1", label: "iPhone", kind: .iphone, online: true),
+        ]
+        store.setMeshPeersForTesting([owner])
+
+        let remote = SessionSummary(wire: wireSession("s-1"), hostID: "peer-A")
+        let destinations = store.transferDestinations(for: remote)
+        #expect(destinations.map(\.deviceID) == [me, "runner-1"])
+        #expect(destinations.first?.isThisMac == true)
+        #expect(destinations.first?.label == "Laptop (this Mac)")
+
+        // An owner that predates the verb gets no menu at all, rather than a move it would reject.
+        var legacy = owner
+        legacy.canTransferOnRequest = false
+        store.setMeshPeersForTesting([legacy])
+        #expect(store.transferDestinations(for: remote).isEmpty)
+
+        // A moved-away tombstone is already gone — nothing left here to transfer.
+        var tombstone = SessionSummary(wire: wireSession("s-2"), hostID: "peer-A")
+        tombstone.hostID = nil
+        tombstone.movedTo = MovedDestination(deviceID: "peer-A", deviceName: "Studio")
+        store.setMeshPeersForTesting([owner])
+        #expect(store.transferDestinations(for: tombstone).isEmpty)
+    }
+
+    // MARK: Transfer to a Covalence Cloud runner
+
+    /// Moving a chat to a runner ("Transfer…" in the sidebar menu) has to leave the same fold record
+    /// a runner *dispatch* does — the backstop for a runner clone whose repo identity doesn't line
+    /// up with ours (here: a differently-named clone with no presence card), which would otherwise
+    /// surface as a second, globe-badged section next to the local one.
+    @Test func transferToCloudRunnerFoldsUnderTheOriginProject() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let local = try #require(
+            await store.addProject(name: "bravo", rootPath: repo.root, defaultBranch: "main"))
+        store.runnerPresenceByHost["runner-1"] = RunnerPresence(
+            hostName: "Cloud", kind: .cloud, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 1, backends: [.claudeCode], projects: [], updatedAt: t0)
+        // The arrived chat, as the runner now reports it: same session id, the runner's own copy of
+        // the project — a distinct ProjectID under a name that doesn't match ours either.
+        store.setMeshPeersForTesting([peer(
+            "runner-1", label: "Cloud",
+            sessions: [wireSession("s-moved", project: "runner-p1", projectName: "bravo-clone")])])
+
+        // Nothing ties the two together yet, so the runner's copy is its own section.
+        #expect(store.sidebarProjects.map(\.name) == ["bravo", "bravo-clone"])
+
+        await store.noteTransferLanding(
+            SessionID(rawValue: "s-moved"), on: "runner-1", originProjectID: local.id)
+
+        let projects = store.sidebarProjects
+        #expect(projects.map(\.name) == ["bravo"])
+        let bravo = try #require(projects.first)
+        #expect(!bravo.isRemote)
+        // …and the moved chat rides under it, globe-badged with the runner's label.
+        let rows = store.summaries(for: bravo)
+        #expect(rows.map(\.id.rawValue) == ["s-moved"])
+        #expect(rows.first?.foldedHostLabel == "Cloud")
+    }
+
+    // MARK: One project per repo, whatever device it's on
+
+    /// Every device in the mesh holds the same projects, so a peer's copy of one is never a second
+    /// section — its chats fold under ours, wearing a globe. Matching is by repo identity from the
+    /// peer's presence card, falling back to the project name before any card has been published.
+    @Test func peerCopyOfALocalProjectFoldsIntoOneSection() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        _ = await store.addProject(name: "bravo", rootPath: repo.root, defaultBranch: "main")
+        // The peer registered the same repo separately, so it carries its own ProjectID.
+        store.setMeshPeersForTesting([peer(
+            sessions: [wireSession("s-peer", project: "peer-p1", projectName: "bravo")],
+            projects: [WireProject(id: ProjectID(rawValue: "peer-p1"), name: "bravo",
+                                   defaultBranch: "main", sessionCount: 1, activeCount: 1)])])
+
+        let projects = store.sidebarProjects
+        #expect(projects.map(\.name) == ["bravo"])
+        let bravo = try #require(projects.first)
+        #expect(!bravo.isRemote)   // the shared project is ours; the row underneath says where it runs
+        let rows = store.summaries(for: bravo)
+        #expect(rows.map(\.id.rawValue) == ["s-peer"])
+        #expect(rows.first?.hostID == "peer-A")        // verbs still dispatch to its owner
+        #expect(rows.first?.foldedHostLabel == "Studio")
+
+        // A project the peer holds and we genuinely don't keeps its own header, so its chats
+        // aren't lost.
+        store.setMeshPeersForTesting([peer(
+            sessions: [wireSession("s-other", project: "peer-p2", projectName: "zulu")])])
+        #expect(store.sidebarProjects.map(\.name) == ["bravo", "zulu"])
+    }
+
+    /// Same fold, driven by repo identity rather than the name — the peer renamed its copy, and its
+    /// presence card carries the root commit both sides share.
+    @Test func peerProjectFoldsByRepoIdentityWhenNamesDiffer() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let local = try #require(
+            await store.addProject(name: "bravo", rootPath: repo.root, defaultBranch: "main"))
+        // Warm the identity cache the presence publisher fills, then have the peer advertise the
+        // same repo under its own id and a different name.
+        _ = await store.projectDescriptors()
+        let identity = try #require(store.projectDescriptorCache[local.id]?.rootCommitSHA)
+        store.runnerPresenceByHost["peer-A"] = RunnerPresence(
+            hostName: "Studio", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 0, backends: [.claudeCode],
+            projects: [ProjectDescriptor(
+                projectID: ProjectID(rawValue: "peer-p1"), name: "bravo-on-studio",
+                rootCommitSHA: identity, normalizedRemote: nil, defaultBranch: "main")],
+            updatedAt: t0)
+        store.setMeshPeersForTesting([peer(
+            sessions: [wireSession("s-peer", project: "peer-p1", projectName: "bravo-on-studio")])])
+
+        #expect(store.sidebarProjects.map(\.name) == ["bravo"])
+        let bravo = try #require(store.sidebarProjects.first)
+        #expect(store.summaries(for: bravo).map(\.id.rawValue) == ["s-peer"])
     }
 }
 

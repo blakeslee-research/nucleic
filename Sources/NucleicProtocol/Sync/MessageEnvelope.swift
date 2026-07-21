@@ -70,6 +70,13 @@ public enum ClientMsg: Sendable, Equatable {
     case transferCommit(String)
     /// The source is abandoning the transfer (user cancelled / error); discard any staged data.
     case transferCancel(String)
+    /// Ask the *owner* of a session to move it to a third device — the "Transfer…" menu on a chat
+    /// this device doesn't own (mesh P5 follow-up). The owner runs its own `moveSession`, so every
+    /// transfer still originates at the machine holding the worktree; this only names the
+    /// destination (`deviceID`, which may be the requester itself — "bring it here"). `.control`
+    /// scope + a session-owning peer. Send only when the owner advertised
+    /// `WireCapabilities.canTransferOnRequest`; an older host throws on the unknown tag.
+    case requestSessionTransfer(SessionID, String)
 
     /// Ask a peer for a session's full transcript after a seq cursor (full-transcript mesh sync).
     /// The requester acts as a client of the holder; the holder answers with `transcriptChunk`
@@ -515,6 +522,10 @@ extension ClientMsg: Codable {
             self = .transferCommit(try c.decode(String.self, forKey: .transferID))
         case "transferCancel":
             self = .transferCancel(try c.decode(String.self, forKey: .transferID))
+        case "requestSessionTransfer":
+            self = .requestSessionTransfer(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(String.self, forKey: .deviceID))
         case "fetchTranscript":
             self = .fetchTranscript(try c.decode(TranscriptFetch.self, forKey: .fetch))
         case "registerLiveActivity":
@@ -674,6 +685,10 @@ extension ClientMsg: Codable {
             try c.encode("transferCommit", forKey: .t); try c.encode(id, forKey: .transferID)
         case .transferCancel(let id):
             try c.encode("transferCancel", forKey: .t); try c.encode(id, forKey: .transferID)
+        case .requestSessionTransfer(let id, let deviceID):
+            try c.encode("requestSessionTransfer", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(deviceID, forKey: .deviceID)
         case .fetchTranscript(let f):
             try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
         case .registerLiveActivity(let token, let activityID):

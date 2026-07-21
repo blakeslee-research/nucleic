@@ -469,6 +469,20 @@ actor ConnectionHandler {
         case .transferCancel(let id):
             guard requireTransferPeer() else { return }
             await bridge.receiveTransferCancel(id)
+        case .requestSessionTransfer(let id, let destinationDeviceID):
+            // A peer asking us to move a session *we* own to a third device (possibly itself).
+            // Same gate as receiving a transfer — control scope + a session-owning peer — because
+            // it moves a session just as decisively; the transfer itself still runs from here.
+            guard requireTransferPeer(), requireControl(id) else { return }
+            // Off the message loop: the move packages and streams a whole session, which would
+            // otherwise stall every other verb (and our pings) on this connection for its duration.
+            // The reply still rides the pump, so the requester hears about a failure either way.
+            Task { [weak self] in
+                guard let self else { return }
+                await self.guardedCall(sessionID: id) {
+                    try await self.bridge.transferSession(id, to: destinationDeviceID)
+                }
+            }
         case .fetchDiff(let id):
             // Read-only (every scope may read diffs — DeviceScope.view's charter).
             if let diff = await bridge.sessionDiff(id) {

@@ -156,6 +156,10 @@ public actor PeerClient {
         /// Whether this peer acknowledges mesh-dispatched chats (`startChat` + requestID →
         /// `chatStarted`) — the Mesh-candidacy gate. Learned from the welcome.
         public var canAcknowledgeDispatch: Bool
+        /// Whether this peer will move one of *its* sessions on our request
+        /// (`ClientMsg.requestSessionTransfer`) — what makes "Transfer…" appear on a chat this Mac
+        /// doesn't own. Learned from the welcome.
+        public var canTransferOnRequest: Bool
         public var lastError: String?
 
         public init(
@@ -165,6 +169,7 @@ public actor PeerClient {
             sessions: [WireSessionSummary] = [], dashboard: DashboardSnapshot? = nil,
             canReceiveSessionTransfer: Bool = false,
             canAcknowledgeDispatch: Bool = false,
+            canTransferOnRequest: Bool = false,
             lastError: String? = nil
         ) {
             self.deviceID = deviceID
@@ -178,6 +183,7 @@ public actor PeerClient {
             self.dashboard = dashboard
             self.canReceiveSessionTransfer = canReceiveSessionTransfer
             self.canAcknowledgeDispatch = canAcknowledgeDispatch
+            self.canTransferOnRequest = canTransferOnRequest
             self.lastError = lastError
         }
     }
@@ -914,6 +920,7 @@ public actor PeerClient {
                     $0.grantedScope = welcome.grantedScope
                     $0.canReceiveSessionTransfer = welcome.capabilities.canReceiveSessionTransfer
                     $0.canAcknowledgeDispatch = welcome.capabilities.canAcknowledgeDispatch
+                    $0.canTransferOnRequest = welcome.capabilities.canTransferOnRequest
                     $0.lastError = nil
                 }
                 if transport == .lan { skipLANOptimization.remove(deviceID) }

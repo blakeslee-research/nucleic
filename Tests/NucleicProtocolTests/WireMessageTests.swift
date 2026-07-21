@@ -454,8 +454,25 @@ import Testing
             .transferChunk(chunk),
             .transferCommit("xfer-1"),
             .transferCancel("xfer-1"),
+            // "Transfer…" driven from a Mac that doesn't own the chat: the owner is told where to
+            // send it (here, back to the requester).
+            .requestSessionTransfer(SessionID(rawValue: "s1"), "device-b"),
         ]
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
+    }
+
+    /// The capability that gates `requestSessionTransfer` is field-additive: an older host omits it
+    /// and decodes as `false`, so a newer Mac keeps the menu hidden instead of sending a tag that
+    /// host would reject.
+    @Test func transferOnRequestCapabilityToleratesOlderHosts() throws {
+        let caps = WireCapabilities(
+            canModifyToolInput: false, allowAlwaysScopes: [], canTransferOnRequest: true)
+        #expect(try roundTrip(caps).canTransferOnRequest)
+        let legacy = try CBORDecoder().decode(
+            WireCapabilities.self,
+            from: CBOREncoder().encode(
+                WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: [])))
+        #expect(!legacy.canTransferOnRequest)
     }
 
     @Test func transferHostMessagesRoundTrip() throws {

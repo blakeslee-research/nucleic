@@ -159,6 +159,14 @@ public protocol SyncHostBridge: Sendable {
     /// The source abandoned the transfer; discard any staged data.
     func receiveTransferCancel(_ transferID: String) async
 
+    /// Move a session *this* host owns to `destinationDeviceID`, on a peer's request
+    /// (`ClientMsg.requestSessionTransfer`) — the sending peer may name itself ("bring it here")
+    /// or any other device it can see. Throws the same `SessionTransferError`s the local menu
+    /// surfaces, so the requester gets a `WireError` instead of silence. Defaulted to throw so
+    /// bridges that can't move sessions keep compiling — they just shouldn't advertise
+    /// `canTransferOnRequest`.
+    func transferSession(_ id: SessionID, to destinationDeviceID: String) async throws
+
     // MARK: Covalence runner — intelligence delegation + credential mesh
     // (docs/COVALENCE_RUNNER.md §5–6.) All defaulted no-op: a Mac host today neither delegates
     // intelligence nor ingests mesh credentials — it just doesn't advertise
@@ -317,6 +325,10 @@ extension SyncHostBridge {
         [.transferReject(TransferReject(transferID: transferID, reason: .internalError))]
     }
     public func receiveTransferCancel(_ transferID: String) async {}
+    public func transferSession(_ id: SessionID, to destinationDeviceID: String) async throws {
+        throw SessionTransferError.rejected(
+            .internalError, message: "This device can't move sessions.")
+    }
 
     public func receiveIntelligenceResult(
         _ result: WireIntelligenceResult, from deviceID: String

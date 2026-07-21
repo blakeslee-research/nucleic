@@ -163,12 +163,13 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// roll up its *entire* descendant tree, not just its direct workers. `nil` for a user-started
     /// chat; like `spawnedBySessionID`, not carried on the wire. See `Session.rootSpawnedBySessionID`.
     public var rootSpawnedBySessionID: SessionID?
-    /// Set when this is a **Covalence Cloud runner** session folded under its origin *local* project
-    /// (docs/COVALENCE_RUNNER.md §3): the runner's display label. Non-nil ⇒ the row draws an internet
-    /// globe beside the auto/orchestra/autoship markers, since it sits under a local project header
-    /// that carries no globe of its own. `nil` for a local chat or a row already shown under a remote
-    /// project header (whose header globe says it). See `AppStore.sessionPool(of:)`.
-    public var covalenceHostLabel: String? = nil
+    /// Set when this chat runs on another device but is folded under *this* Mac's project section —
+    /// a peer Mac's chat or a Covalence Cloud runner's (docs/COVALENCE_RUNNER.md §3): the owning
+    /// device's display label. Every device holds the same projects, so a project is one sidebar row
+    /// and the *rows under it* carry the origin: non-nil ⇒ the row draws an internet globe beside the
+    /// auto/orchestra/autoship markers. `nil` for a chat that runs here. See
+    /// `AppStore.sessionPool(of:)`.
+    public var foldedHostLabel: String? = nil
 
     public init(
         _ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil,
@@ -1212,34 +1213,66 @@ public final class AppStore: ConflictArbiter {
         var items = projects.map(ProjectSummary.init)
         for peer in meshPeers where peer.connected {
             let label = peer.label.isEmpty ? "another Mac" : peer.label
-            // A Covalence Cloud runner isn't its own project section — its sessions fold under the
-            // local project they were dispatched from (item 1). So skip a runner's cloned-project
-            // headers entirely and synthesize rows only for any of its sessions this device did NOT
-            // dispatch (e.g. issued from another of the user's devices), so those aren't lost.
-            let isCloud = isCloudRunnerHost(peer.deviceID)
+            // Every device in the mesh holds the same projects, so a project is ONE row: a peer's
+            // copy of a project we also hold never becomes a second header — its chats fold under
+            // ours (`sessionPool(of:)`) wearing a globe. Only a project we genuinely don't hold
+            // yet (a repo added on that device and not here) gets a header of its own, so its
+            // chats aren't lost.
             var seen: Set<ProjectID> = []
-            if !isCloud {
-                for wire in peer.dashboard?.projects ?? [] {
-                    seen.insert(wire.id)
-                    items.append(ProjectSummary(
-                        id: wire.id, name: wire.name,
-                        isNucleicControlled: wire.isNucleicControlled,
-                        hostID: peer.deviceID, hostLabel: label))
-                }
+            for wire in peer.dashboard?.projects ?? [] {
+                seen.insert(wire.id)
+                guard localProjectID(forPeerProject: wire.id, on: peer.deviceID, named: wire.name) == nil
+                else { continue }
+                items.append(ProjectSummary(
+                    id: wire.id, name: wire.name,
+                    isNucleicControlled: wire.isNucleicControlled,
+                    hostID: peer.deviceID, hostLabel: label))
             }
             for s in peer.sessions where !s.archived {
-                if isCloud, let mirror = covalenceMirrors[s.sessionID],
-                    projectsByID[mirror.originProjectID] != nil {
-                    continue  // folded under its origin local project
-                }
+                // A chat this device dispatched to (or moved onto) a runner is folded by its mirror
+                // record even when the repo identity doesn't line up — the runner's clone may carry
+                // neither our root commit nor our remote.
+                if let mirror = covalenceMirrors[s.sessionID],
+                    projectsByID[mirror.originProjectID] != nil { continue }
                 let pid = ProjectID(rawValue: s.projectID)
                 guard !seen.contains(pid) else { continue }
                 seen.insert(pid)
+                guard localProjectID(forPeerProject: pid, on: peer.deviceID, named: s.projectName) == nil
+                else { continue }
                 items.append(ProjectSummary(
                     id: pid, name: s.projectName, hostID: peer.deviceID, hostLabel: label))
             }
         }
         return items.sorted { $0.name < $1.name }
+    }
+
+    /// This Mac's id for a project as `hostID` knows it, or `nil` if we don't hold that repo.
+    ///
+    /// The mesh guarantees every device holds the same projects — but each device *registers* them
+    /// independently, so the same repo carries a different `ProjectID` per device. The real identity
+    /// is `ProjectDescriptor.matches`: UUID, then root-commit SHA, then normalized remote, read from
+    /// the peer's presence card. Name is the last resort, for the window before either device has
+    /// published a presence card (it's cast-backed, so a LAN-only pair may have none): the name is
+    /// what the user sees under both rows, and a missed match is the visible bug — the project
+    /// showing up twice.
+    func localProjectID(
+        forPeerProject peerID: ProjectID, on hostID: String, named name: String
+    ) -> ProjectID? {
+        if projectsByID[peerID] != nil { return peerID }
+        if let remote = runnerPresenceByHost[hostID]?.projects.first(where: { $0.projectID == peerID }) {
+            for project in projects where descriptor(for: project).matches(remote) { return project.id }
+        }
+        let folded = name.lowercased()
+        return projects.first { $0.name.lowercased() == folded }?.id
+    }
+
+    /// A project's repo identity for matching, from the cache the presence publisher warms. Falls
+    /// back to a UUID-only descriptor until that first publish, so matching degrades rather than
+    /// crashing into a git probe on the main actor.
+    private func descriptor(for project: Project) -> ProjectDescriptor {
+        projectDescriptorCache[project.id] ?? ProjectDescriptor(
+            projectID: project.id, name: project.name, rootCommitSHA: nil,
+            normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
     }
 
     /// Resolve a project *anywhere in the mesh* — local first, then each connected peer's
@@ -5608,12 +5641,23 @@ public final class AppStore: ConflictArbiter {
     /// when that peer is gone — its rows leave with it).
     private func sessionPool(of project: ProjectSummary) -> [SessionSummary] {
         guard let hostID = project.hostID else {
-            // A local project's own records, plus the Covalence Cloud runner sessions this device
-            // dispatched from it (item 1): they run on a runner but belong to this project's
-            // section, marked with a globe. Live rows come from connected runners; cached rows
-            // render at launch before the mesh reconnects (item 4).
-            return summaries.filter { $0.projectID == project.id }
-                + foldedCloudSessions(originProjectID: project.id)
+            // A local project's own records, plus every mesh chat that belongs to this same project
+            // on another device — a peer Mac's or a Covalence Cloud runner's. One project, one
+            // section: the rows carry the globe instead of the header. Cached runner rows render at
+            // launch before the mesh reconnects (item 4) and are superseded by live rows.
+            var folded: [SessionID: SessionSummary] = [:]
+            for cached in foldedCloudSessions(originProjectID: project.id) { folded[cached.id] = cached }
+            for peer in meshPeers where peer.connected {
+                for wire in peer.sessions
+                where localProjectID(
+                    forPeerProject: ProjectID(rawValue: wire.projectID), on: peer.deviceID,
+                    named: wire.projectName) == project.id {
+                    var row = SessionSummary(wire: wire, hostID: peer.deviceID)
+                    row.foldedHostLabel = meshHostLabel(peer.deviceID)
+                    folded[row.id] = row
+                }
+            }
+            return summaries.filter { $0.projectID == project.id } + Array(folded.values)
         }
         guard let peer = meshPeers.first(where: { $0.connected && $0.deviceID == hostID }) else {
             return []
@@ -5648,7 +5692,7 @@ public final class AppStore: ConflictArbiter {
 
     private func foldedCloudRow(from wire: WireSessionSummary, hostID: String) -> SessionSummary {
         var row = SessionSummary(wire: wire, hostID: hostID)
-        row.covalenceHostLabel = meshHostLabel(hostID)
+        row.foldedHostLabel = meshHostLabel(hostID)
         return row
     }
 
@@ -10141,7 +10185,10 @@ extension AppStore: SyncHostBridge {
             canRevokeCredentials: true,
             // Remote stall resolution: every AppStore-backed host runs the commands whose stalls
             // the alert reports, so it can honor a remote Kill / Keep-waiting (`resolveProcessStall`).
-            canResolveProcessStall: true)
+            canResolveProcessStall: true,
+            // "Transfer…" from a Mac that doesn't own the chat: every AppStore-backed host can move
+            // one of its own sessions on a peer's request — it's the local move, re-triggered.
+            canTransferOnRequest: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -10581,10 +10628,16 @@ extension AppStore: SyncHostBridge {
               let channel = await peerClient.openTransferChannel(to: lock.peerDeviceID) else { return }
         let session = try? await database.loadSession(id: lock.sessionID)
         let project = session.flatMap { projectsByID[$0.projectID] }
-        _ = await SessionTransferCoordinator.recoverTombstoned(
+        let confirmed = await SessionTransferCoordinator.recoverTombstoned(
             lock: lock, session: session, project: project, channel: channel,
             store: database, worktrees: worktrees, now: now())
         await peerClient.closeTransferChannel(to: lock.peerDeviceID)
+        // A move to a runner that only finished here on recovery still needs its fold record, or the
+        // arrived chat shows up under a second, globe-badged copy of the project.
+        if confirmed, let project {
+            await noteTransferLanding(
+                lock.sessionID, on: lock.peerDeviceID, originProjectID: project.id)
+        }
     }
 
     /// Match an incoming project descriptor to a local project (mesh P5): by UUID first, then by
@@ -10653,6 +10706,71 @@ extension AppStore: SyncHostBridge {
     /// (docs/COVALENCE_RUNNER.md §3).
     public func transferDestinations() -> [PeerClient.PeerPresence] {
         meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind.canOwnSessions }
+    }
+
+    /// One entry in a chat's "Transfer…" menu: where it can go, and how to say so. `isThisMac`
+    /// marks the bring-it-here destination — reachable only for a chat another device owns, since
+    /// a session can't be moved to the machine already running it.
+    public struct TransferDestination: Identifiable, Sendable, Equatable {
+        public var id: String { deviceID }
+        public let deviceID: String
+        public let label: String
+        public let isThisMac: Bool
+    }
+
+    /// Where `summary` can be moved right now, whoever owns it.
+    ///
+    /// A chat this Mac owns goes to any connected session-owning peer, exactly as before. A chat a
+    /// *peer* owns is moved by asking that peer (`ClientMsg.requestSessionTransfer`) — the transfer
+    /// always runs from the machine holding the worktree — so the destinations are the devices
+    /// **it** can see: this Mac (always offered; it's connected to us by definition) plus its own
+    /// online session-owning peers, which covers peer→peer moves this Mac merely brokers. Empty
+    /// when the owner predates `canTransferOnRequest`, so the menu stays hidden rather than
+    /// offering a move that would be rejected as an unknown tag.
+    public func transferDestinations(for summary: SessionSummary) -> [TransferDestination] {
+        guard !summary.archived, summary.movedTo == nil else { return [] }
+        guard let hostID = summary.hostID else {
+            return transferDestinations().map {
+                TransferDestination(deviceID: $0.deviceID, label: $0.label, isThisMac: false)
+            }
+        }
+        guard let owner = meshPeers.first(where: { $0.connected && $0.deviceID == hostID }),
+              owner.canTransferOnRequest else { return [] }
+        let me = castOriginID
+        var items = [TransferDestination(
+            deviceID: me, label: syncHostName.isEmpty ? "This Mac" : "\(syncHostName) (this Mac)",
+            isThisMac: true)]
+        for peer in owner.remotePeers
+        where peer.online && peer.kind.canOwnSessions && peer.deviceID != me && peer.deviceID != hostID {
+            items.append(TransferDestination(
+                deviceID: peer.deviceID, label: peer.label, isThisMac: false))
+        }
+        return items
+    }
+
+    /// Move `summary` to `destination` from wherever it lives: locally owned chats run the transfer
+    /// here; a peer's chat is moved by its owner on request. Reports failures via `lastError`, so
+    /// the sidebar menu can fire it in a plain `Task`.
+    public func transferSession(_ summary: SessionSummary, to destination: TransferDestination) async {
+        guard let hostID = summary.hostID else {
+            await moveSessionToPeer(summary.id, to: destination.deviceID, label: destination.label)
+            return
+        }
+        // The owner drives it; we only name the destination. Its progress and outcome arrive as the
+        // usual mirrored session-list updates (the row lands here, or stays there on a rejection).
+        await sendToPeer(
+            .requestSessionTransfer(summary.id, destination.deviceID),
+            host: hostID, about: summary.title)
+    }
+
+    /// A peer asked us to move a session we own (`ClientMsg.requestSessionTransfer`) — the
+    /// "Transfer…" menu on a Mac that doesn't hold the chat. Same path as the local menu, so every
+    /// classification, quiesce and 2-phase commit still runs here; the error rides back as a
+    /// `WireError` for the requester.
+    public func transferSession(_ id: SessionID, to destinationDeviceID: String) async throws {
+        meshDiag(.transfer, "transfer requested by peer → \(meshHostLabel(destinationDeviceID))",
+            detail: "session \(id.short)")
+        try await moveSession(id, to: destinationDeviceID)
     }
 
     /// Move an idle session to a paired peer Mac (mesh P5). Classifies transferability, quiesces
@@ -10763,6 +10881,7 @@ extension AppStore: SyncHostBridge {
             meshDiag(.transfer, level: .warning,
                 "transfer out: \"\(session.title)\" committed but unconfirmed — recovery finishes it")
             await close()
+            await noteTransferLanding(id, on: peerDeviceID, originProjectID: project.id)
             await finalizeMovedTeardown(id, controller: controller)
             throw SessionTransferError.committedButUnconfirmed
         } catch {
@@ -10775,7 +10894,26 @@ extension AppStore: SyncHostBridge {
         meshDiag(.transfer,
             "transfer out: \"\(session.title)\" committed to \(meshHostLabel(peerDeviceID))")
         await close()
+        await noteTransferLanding(id, on: peerDeviceID, originProjectID: project.id)
         await finalizeMovedTeardown(id, controller: controller)
+    }
+
+    /// Record where a just-moved session landed. A Covalence Cloud runner destination gets a mirror
+    /// record so the sidebar folds the arrived chat under the local project it left (item 1) — the
+    /// same bookkeeping `dispatch` does when it *starts* a chat on a runner. Without it the runner's
+    /// copy of the project surfaces as a second, globe-badged section. A peer-Mac destination keeps
+    /// its own project section, so it isn't mirrored.
+    func noteTransferLanding(
+        _ id: SessionID, on peerDeviceID: String, originProjectID: ProjectID
+    ) async {
+        guard isCloudRunnerHost(peerDeviceID) else { return }
+        // Pull the runner's fresh list first so the mirror caches the arrived row's summary for an
+        // immediate (and next-launch) render; the fold works either way once presence catches up.
+        if let peerClient {
+            _ = await peerClient.sendCommand(.listSessions, to: peerDeviceID)
+        }
+        recordCovalenceDispatch(
+            sessionID: id, hostID: peerDeviceID, originProjectID: originProjectID)
     }
 
     /// Finish tearing down an already-detached moved session: broadcast the archived departure,
@@ -11408,7 +11546,7 @@ extension AppStore: SyncHostBridge {
     /// This device's cast origin id — its `HostID`, independent of whether the sync server is
     /// up (a cast published while sync is off must still be durably sequenced so late joiners
     /// catch up on it once the server returns).
-    private var castOriginID: String { syncHostID ?? HostIdentityStore.loadOrCreate().hostID }
+    var castOriginID: String { syncHostID ?? HostIdentityStore.loadOrCreate().hostID }
 
     /// Publish one cast onto the mesh as this host: durably assign its per-(origin, channel)
     /// seq, then fan it out to subscribed connections. The origin-side entry point for every

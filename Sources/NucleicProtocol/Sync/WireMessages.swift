@@ -246,6 +246,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// client must not send it unless this is set; an older host throws on the unknown tag (same
     /// gating contract as `canRevokeCredentials`). Omitted ⇒ `false`.
     public let canResolveProcessStall: Bool
+    /// Whether this host honors `ClientMsg.requestSessionTransfer` — moving one of *its* sessions
+    /// to a third device on request, so "Transfer…" works from a Mac that doesn't own the chat
+    /// (including "bring it here"). A client must not send it unless this is set; an older host
+    /// throws on the unknown tag (same gating contract as `canResolveProcessStall`). Omitted ⇒
+    /// `false`.
+    public let canTransferOnRequest: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -262,7 +268,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canDirectConnect: Bool = false,
         canBrokerAgentLogin: Bool = false,
         canRevokeCredentials: Bool = false,
-        canResolveProcessStall: Bool = false
+        canResolveProcessStall: Bool = false,
+        canTransferOnRequest: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -287,6 +294,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canBrokerAgentLogin = canBrokerAgentLogin
         self.canRevokeCredentials = canRevokeCredentials
         self.canResolveProcessStall = canResolveProcessStall
+        self.canTransferOnRequest = canTransferOnRequest
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -301,6 +309,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canBrokerAgentLogin
         case canRevokeCredentials
         case canResolveProcessStall
+        case canTransferOnRequest
     }
 
     public init(from decoder: Decoder) throws {
@@ -346,6 +355,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canRevokeCredentials) ?? false
         self.canResolveProcessStall =
             try c.decodeIfPresent(Bool.self, forKey: .canResolveProcessStall) ?? false
+        self.canTransferOnRequest =
+            try c.decodeIfPresent(Bool.self, forKey: .canTransferOnRequest) ?? false
     }
 }
 
