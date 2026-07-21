@@ -51,7 +51,7 @@
 			"class_name": "RunnerContainer",
 			"image": "registry.cloudflare.com/c0b8e2a01e80cd7106e0e98e96f5415f/nucleic-runner:v1",
 			"max_instances": 16,
-			"instance_type": "standard-1"
+			"instance_type": "standard-2"
 		}
 	],
 	// Enroll challenges, pool credential hashes, revocations.

@@ -163,6 +163,12 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// roll up its *entire* descendant tree, not just its direct workers. `nil` for a user-started
     /// chat; like `spawnedBySessionID`, not carried on the wire. See `Session.rootSpawnedBySessionID`.
     public var rootSpawnedBySessionID: SessionID?
+    /// Set when this is a **Covalence Cloud runner** session folded under its origin *local* project
+    /// (docs/COVALENCE_RUNNER.md §3): the runner's display label. Non-nil ⇒ the row draws an internet
+    /// globe beside the auto/orchestra/autoship markers, since it sits under a local project header
+    /// that carries no globe of its own. `nil` for a local chat or a row already shown under a remote
+    /// project header (whose header globe says it). See `AppStore.sessionPool(of:)`.
+    public var covalenceHostLabel: String? = nil
 
     public init(
         _ session: Session, pendingApprovalCount: Int, pendingQuestionCount: Int? = nil,
@@ -456,6 +462,8 @@ public final class AppStore: ConflictArbiter {
     public var openSessionID: SessionID? {
         didSet {
             guard oldValue != openSessionID else { return }
+            // Opening a real session supersedes any pending-Covalence provisioning view (item 5).
+            if openSessionID != nil { openPendingCovalence = nil }
             // Tear down any open *remote* session subscription (mesh session sync): stop consuming
             // the peer's stream and unsubscribe on it. `openHostID` resets to local; a remote open
             // re-sets it right after assigning `openSessionID` (see `openRemoteSession`).
@@ -1067,6 +1075,21 @@ public final class AppStore: ConflictArbiter {
     /// The latest runner-presence card per host (the `runner.presence` state channel, all
     /// origins merged) — the mesh dispatcher's candidate pool. Includes this host's own card.
     public internal(set) var runnerPresenceByHost: [String: RunnerPresence] = [:]
+    /// Persisted record of the Covalence Cloud runner sessions this device dispatched, so the
+    /// sidebar folds them under their origin *local* project (item 1) and renders them the instant
+    /// the app launches — before the mesh sync server reconnects and republishes them (item 4).
+    /// Keyed by the session's stable id. Loaded once at startup (`loadCovalenceMirrors`) and kept
+    /// warm from live presence (`refreshCovalenceMirrors`). Cloud-only by construction.
+    let covalenceMirrorStore = CovalenceSessionMirrorStore()
+    var covalenceMirrors: [SessionID: CovalenceSessionMirror] = [:]
+    private var covalenceMirrorsLoaded = false
+    /// Covalence chats the user started that are still waiting for a runner (item 5). Each opens a
+    /// session view immediately with live provisioning progress; the entry is cleared and the real
+    /// session opened the moment the chat lands. Keyed by the parked `MeshDispatchRecord.id`.
+    public internal(set) var pendingCovalenceDispatches: [PendingCovalenceDispatch] = []
+    /// The pending Covalence dispatch currently shown in the detail pane (its provisioning view), or
+    /// `nil` when an ordinary session (or nothing) is open. Cleared whenever a real session opens.
+    public internal(set) var openPendingCovalence: PendingCovalenceDispatch?
     /// Debounce for `publishRunnerPresence` (presence publishes on change, never as a heartbeat).
     var presencePublishTask: Task<Void, Never>?
     /// The live remote typer per session (mesh composer streaming) — folded from
@@ -1150,7 +1173,9 @@ public final class AppStore: ConflictArbiter {
     /// the membership-changed callers too).
     private var lastGossipedRoster: MeshRosterPush?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
-    public private(set) var meshPeers: [PeerClient.PeerPresence] = []
+    public private(set) var meshPeers: [PeerClient.PeerPresence] = [] {
+        didSet { refreshOpenRemoteSessionStatus() }
+    }
     /// The Covalence mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
     /// of structural mesh events (peer churn, presence folds, dispatch/rebalance decisions,
     /// transfer phases) the Covalence Mesh Viewer window renders live. Fed by `meshDiag` at the
@@ -1187,15 +1212,26 @@ public final class AppStore: ConflictArbiter {
         var items = projects.map(ProjectSummary.init)
         for peer in meshPeers where peer.connected {
             let label = peer.label.isEmpty ? "another Mac" : peer.label
+            // A Covalence Cloud runner isn't its own project section — its sessions fold under the
+            // local project they were dispatched from (item 1). So skip a runner's cloned-project
+            // headers entirely and synthesize rows only for any of its sessions this device did NOT
+            // dispatch (e.g. issued from another of the user's devices), so those aren't lost.
+            let isCloud = isCloudRunnerHost(peer.deviceID)
             var seen: Set<ProjectID> = []
-            for wire in peer.dashboard?.projects ?? [] {
-                seen.insert(wire.id)
-                items.append(ProjectSummary(
-                    id: wire.id, name: wire.name,
-                    isNucleicControlled: wire.isNucleicControlled,
-                    hostID: peer.deviceID, hostLabel: label))
+            if !isCloud {
+                for wire in peer.dashboard?.projects ?? [] {
+                    seen.insert(wire.id)
+                    items.append(ProjectSummary(
+                        id: wire.id, name: wire.name,
+                        isNucleicControlled: wire.isNucleicControlled,
+                        hostID: peer.deviceID, hostLabel: label))
+                }
             }
             for s in peer.sessions where !s.archived {
+                if isCloud, let mirror = covalenceMirrors[s.sessionID],
+                    projectsByID[mirror.originProjectID] != nil {
+                    continue  // folded under its origin local project
+                }
                 let pid = ProjectID(rawValue: s.projectID)
                 guard !seen.contains(pid) else { continue }
                 seen.insert(pid)
@@ -1533,6 +1569,12 @@ public final class AppStore: ConflictArbiter {
     /// tail for every other caller — mid-run rebuilds (revert/undo), nucleicd, and tests all
     /// rely on locks and maintenance being settled when this returns.
     public func loadSessions(deferringStartupMaintenance: Bool = false) async {
+        // Fold the persisted Covalence Cloud runner rows in before the first sidebar render, so
+        // dispatched cloud sessions show immediately at launch instead of blinking in once the mesh
+        // sync server reconnects seconds later (item 4).
+        loadCovalenceMirrors()
+        // Restore any still-parked Covalence chats as provisioning rows (item 5).
+        await rehydratePendingCovalence()
         // Match the original scope: only sessions of *active* (non-archived) projects feed
         // the sidebar and get a reconstructed controller.
         let activeProjectIDs = Set(projects.map(\.id))
@@ -5566,7 +5608,12 @@ public final class AppStore: ConflictArbiter {
     /// when that peer is gone — its rows leave with it).
     private func sessionPool(of project: ProjectSummary) -> [SessionSummary] {
         guard let hostID = project.hostID else {
+            // A local project's own records, plus the Covalence Cloud runner sessions this device
+            // dispatched from it (item 1): they run on a runner but belong to this project's
+            // section, marked with a globe. Live rows come from connected runners; cached rows
+            // render at launch before the mesh reconnects (item 4).
             return summaries.filter { $0.projectID == project.id }
+                + foldedCloudSessions(originProjectID: project.id)
         }
         guard let peer = meshPeers.first(where: { $0.connected && $0.deviceID == hostID }) else {
             return []
@@ -5574,6 +5621,133 @@ public final class AppStore: ConflictArbiter {
         return peer.sessions
             .filter { $0.projectID == project.id.rawValue }
             .map { SessionSummary(wire: $0, hostID: hostID) }
+    }
+
+    /// The Covalence Cloud runner sessions this device dispatched from `originProjectID`, as sidebar
+    /// rows folded under that local project (item 1). Live rows (from a connected runner) supersede
+    /// the cached snapshot the mirror persists for an instant cold-start render (item 4). Each row
+    /// carries the runner's label so `SessionRow` draws the globe.
+    private func foldedCloudSessions(originProjectID: ProjectID) -> [SessionSummary] {
+        var rows: [SessionID: SessionSummary] = [:]
+        // Cached snapshots first (present even before the mesh connects).
+        for mirror in covalenceMirrors.values
+        where mirror.originProjectID == originProjectID {
+            guard let summary = mirror.summary, !summary.archived else { continue }
+            rows[mirror.sessionID] = foldedCloudRow(from: summary, hostID: mirror.hostID)
+        }
+        // Live rows from connected runners overwrite the cache with current status.
+        for peer in meshPeers where peer.connected && isCloudRunnerHost(peer.deviceID) {
+            for wire in peer.sessions where !wire.archived {
+                guard let mirror = covalenceMirrors[wire.sessionID],
+                    mirror.originProjectID == originProjectID else { continue }
+                rows[wire.sessionID] = foldedCloudRow(from: wire, hostID: peer.deviceID)
+            }
+        }
+        return Array(rows.values)
+    }
+
+    private func foldedCloudRow(from wire: WireSessionSummary, hostID: String) -> SessionSummary {
+        var row = SessionSummary(wire: wire, hostID: hostID)
+        row.covalenceHostLabel = meshHostLabel(hostID)
+        return row
+    }
+
+    /// Load the persisted Covalence mirror once, so the first sidebar render at launch already
+    /// carries the cloud rows (item 4). Idempotent.
+    func loadCovalenceMirrors() {
+        guard !covalenceMirrorsLoaded else { return }
+        covalenceMirrorsLoaded = true
+        let now = self.now()
+        var live: [SessionID: CovalenceSessionMirror] = [:]
+        for record in covalenceMirrorStore.all()
+        where now.timeIntervalSince(record.updatedAt) < CovalenceSessionMirrorStore.staleTTL {
+            live[record.sessionID] = record
+        }
+        covalenceMirrors = live
+        if live.count != covalenceMirrorStore.all().count {
+            covalenceMirrorStore.replaceAll(Array(live.values))  // drop TTL-expired ghosts
+        }
+    }
+
+    /// Remember a Covalence Cloud runner session this device just dispatched, so the sidebar folds
+    /// it under `originProjectID`. Called from the dispatch-landing path once a runner accepts.
+    func recordCovalenceDispatch(sessionID: SessionID, hostID: String, originProjectID: ProjectID) {
+        loadCovalenceMirrors()
+        let summary = meshPeers.first(where: { $0.deviceID == hostID })?
+            .sessions.first(where: { $0.sessionID == sessionID })
+        let record = CovalenceSessionMirror(
+            sessionID: sessionID, originProjectID: originProjectID, hostID: hostID,
+            summary: summary, updatedAt: now())
+        covalenceMirrors[sessionID] = record
+        covalenceMirrorStore.upsert(record)
+    }
+
+    /// Keep the Covalence mirror warm from live presence and prune ended sessions. Called whenever
+    /// the roster changes. Only sessions this device already tracks are touched — the mirror never
+    /// adopts a cloud session it didn't dispatch. A tracked session absent from every connected
+    /// runner (with at least one runner up to speak for it) has ended and ages out after a short
+    /// grace; a longer TTL and a deleted origin project also drop it.
+    func refreshCovalenceMirrors() {
+        loadCovalenceMirrors()
+        guard !covalenceMirrors.isEmpty else { return }
+        let now = self.now()
+        let anyRunnerConnected = meshPeers.contains { $0.connected && isCloudRunnerHost($0.deviceID) }
+        var live: [SessionID: WireSessionSummary] = [:]
+        var liveHost: [SessionID: String] = [:]
+        for peer in meshPeers where peer.connected && isCloudRunnerHost(peer.deviceID) {
+            for wire in peer.sessions {
+                live[wire.sessionID] = wire
+                liveHost[wire.sessionID] = peer.deviceID
+            }
+        }
+        var next: [SessionID: CovalenceSessionMirror] = [:]
+        for (sid, original) in covalenceMirrors {
+            var record = original
+            if let wire = live[sid] {
+                record.summary = wire
+                record.hostID = liveHost[sid] ?? record.hostID
+                record.updatedAt = now
+                next[sid] = record
+                continue
+            }
+            let projectGone = projectsByID[record.originProjectID] == nil
+            let ended = anyRunnerConnected
+                && now.timeIntervalSince(record.updatedAt) > Self.covalenceMirrorEndedGrace
+            let expired = now.timeIntervalSince(record.updatedAt) > CovalenceSessionMirrorStore.staleTTL
+            if !(projectGone || ended || expired) { next[sid] = record }
+        }
+        guard mirrorProjectionChanged(from: covalenceMirrors, to: next) else {
+            covalenceMirrors = next  // absorb timestamp-only churn without a disk write
+            return
+        }
+        covalenceMirrors = next
+        covalenceMirrorStore.replaceAll(Array(next.values))
+    }
+
+    /// A tracked cloud session unseen on any connected runner this long is treated as ended (long
+    /// enough to ride out a between-turn rebalance / transient runner drop).
+    static let covalenceMirrorEndedGrace: TimeInterval = 120
+
+    /// Whether two mirror tables differ in a way worth persisting — membership or a rendered summary
+    /// field. Pure timestamp/lastSeq drift is ignored so frequent presence broadcasts don't thrash
+    /// the defaults store.
+    private func mirrorProjectionChanged(
+        from a: [SessionID: CovalenceSessionMirror], to b: [SessionID: CovalenceSessionMirror]
+    ) -> Bool {
+        if Set(a.keys) != Set(b.keys) { return true }
+        for (sid, ra) in a {
+            guard let rb = b[sid] else { return true }
+            if ra.hostID != rb.hostID || ra.originProjectID != rb.originProjectID { return true }
+            let sa = ra.summary, sb = rb.summary
+            if (sa == nil) != (sb == nil) { return true }
+            if let sa, let sb,
+                sa.status != sb.status || sa.title != sb.title || sa.archived != sb.archived
+                    || sa.favorite != sb.favorite || sa.diffStat != sb.diffStat
+                    || sa.pendingApprovalCount != sb.pendingApprovalCount {
+                return true
+            }
+        }
+        return false
     }
 
     /// Whether any non-archived chat in this project is mid-turn (provisioning, running, or
@@ -7578,6 +7752,21 @@ public final class AppStore: ConflictArbiter {
             sessionID, throughSeq: throughSeq, revertEpoch: revertEpoch)
     }
 
+    /// Keep the open *remote* session's header/status in lockstep with the authoritative roster.
+    /// Previously a peer session's `openSession` was refreshed only when the transcript stream
+    /// delivered a `.snapshot`, so a turn that finished via the `.events`/roster path left the
+    /// detail view's `status` stale — the "Thinking…" indicator re-asserted after a cloud runner
+    /// had already completed its turn. The roster is the same source the sidebar reads, so mirroring
+    /// it here makes the detail status converge with the row the instant the owner broadcasts the
+    /// turn's end. Local sessions (`openHostID == nil`) are unaffected — their status is authored here.
+    private func refreshOpenRemoteSessionStatus() {
+        guard let hostID = openHostID, let sessionID = openSessionID else { return }
+        guard let wire = meshPeers.first(where: { $0.connected && $0.deviceID == hostID })?
+            .sessions.first(where: { $0.sessionID == sessionID }) else { return }
+        let refreshed = Self.remoteSession(from: wire)
+        if openSession != refreshed { openSession = refreshed }
+    }
+
     /// A display-only `Session` reconstructed from a peer's mirrored summary (mesh session sync) — it
     /// drives the detail header; the transcript streams into `openTranscript`. No local worktree or
     /// transcript file exist for it, so those are nil/empty.
@@ -8685,6 +8874,13 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Whether `hostID` is a Covalence Cloud runner (a `.cloud` presence peer, never this device).
+    /// The sidebar folds only cloud-runner sessions under their origin project; a Covalence chat
+    /// that lands on a peer Mac keeps that Mac's own project section.
+    func isCloudRunnerHost(_ hostID: String) -> Bool {
+        hostID != castOriginID && runnerPresenceByHost[hostID]?.kind == .cloud
+    }
+
     /// How many Covalence Cloud runner peers are presence-live right now. Each runner is its own
     /// `.cloud` mesh peer, so this is the current fleet size — the demand-driven scale-up boots one
     /// more (up to `RunnerSettings.maxRunners`) only while this is below the cap.
@@ -9403,6 +9599,9 @@ public final class AppStore: ConflictArbiter {
                 guard let self, !Task.isCancelled else { break }
                 self.recordMeshPeerChanges(from: self.meshPeers, to: peers)
                 self.meshPeers = peers
+                // Fold the runner's live sessions under their origin project and warm the cache for
+                // the next cold start (items 1 & 4).
+                self.refreshCovalenceMirrors()
                 // Rotated-identity cleanup: a disconnected `.cloud` peer can never come back
                 // (per-boot identity rotation), so stamp it and revoke after the grace window —
                 // otherwise the dialer's reconnect loop wake-nudges its dead room forever.
@@ -11448,6 +11647,9 @@ extension AppStore: SyncHostBridge {
         if changed, queuedMeshDispatchCount > 0 {
             Task { [weak self] in await self?.retryQueuedMeshDispatches() }
         }
+        // Presence just told us which peers are `.cloud`; re-fold the mirror so runner sessions
+        // land under their origin project (items 1 & 4).
+        if changed { refreshCovalenceMirrors() }
         // …and the "a more optimal host opened after a turn" moment for idle Covalence-managed
         // sessions sitting here — re-rank them against the fresh card (debounced).
         if changed { scheduleCovalenceRebalanceSweep() }
@@ -11685,7 +11887,7 @@ extension AppStore: SyncHostBridge {
             return landed
         }
         // Transient: no runner free now — park it durably and retry when one appears.
-        await enqueueMeshDispatch(
+        let recordID = await enqueueMeshDispatch(
             project: project, message: message, model: model, effort: effort, auto: auto)
         // Zero-touch, demand-driven scale-up (COVALENCE_RUNNER §3): if the Covalence Cloud runner
         // is enabled and the live fleet is below `maxRunners`, boot one more now. It joins the mesh
@@ -11693,42 +11895,149 @@ extension AppStore: SyncHostBridge {
         // that presence change — lands this parked chat with no further user action. Single-flight
         // in `provisionAndJoinRunner`, so a burst of queued dispatches boots exactly one more runner
         // per round; a later parked dispatch grows the fleet again until the cap is reached.
-        if RunnerSettings.serviceEnabled, liveCloudRunnerCount < RunnerSettings.maxRunners {
-            lastError = "Starting a Covalence Cloud runner — your chat begins as soon as it's up."
+        let willProvision = RunnerSettings.serviceEnabled && liveCloudRunnerCount < RunnerSettings.maxRunners
+        // Open a session view immediately with live provisioning progress (item 5) — no more
+        // opaque toast-then-wait. `waitingForRunner` distinguishes "at capacity, just waiting" from
+        // "a runner is booting for this chat right now".
+        if let recordID {
+            openPendingCovalenceDispatch(PendingCovalenceDispatch(
+                id: recordID, projectID: project.id, message: message, createdAt: now(),
+                waitingForRunner: !willProvision))
+        }
+        if willProvision {
             meshDiag(.dispatch, "Covalence fleet below cap — auto-provisioning another cloud runner",
                 detail: project.name)
-            // Await the choreography and surface its failure: a fire-and-forget provision left the
-            // optimistic "Starting…" toast up forever whenever provision/pair/join failed, so the
-            // user saw a chat that "never starts" with no reason. On success the parked dispatch is
-            // landed by `retryQueuedMeshDispatches` (fired on the runner's presence change).
+            // Await the choreography and surface its failure in the provisioning view (not a toast):
+            // a fire-and-forget provision used to leave an optimistic banner up forever whenever
+            // provision/pair/join failed. On success the parked dispatch is landed by
+            // `retryQueuedMeshDispatches` (fired on the runner's presence change), which opens it.
             Task { [weak self] in
                 guard let self else { return }
                 guard await self.provisionAndJoinRunner() else {
                     if case .failed(let reason) = self.runnerProvisionPhase {
-                        self.lastError = reason
+                        if let recordID { self.failPendingCovalence(recordID: recordID, reason: reason) }
                         self.meshDiag(.dispatch, level: .error,
                             "cloud runner auto-provision failed", detail: reason)
                     }
                     return
                 }
+                // The runner is fully joined now — its dispatch capabilities are known, so place the
+                // parked chat deterministically instead of waiting for the next presence cast. This
+                // kills the "runner declines, then accepts on retry" churn (item 3), where the first
+                // retry fired on the presence cast before the peer's welcome/capabilities landed.
+                await self.retryQueuedMeshDispatches()
             }
         } else {
-            lastError = "No Covalence host is free right now — the chat is queued and starts when one comes online."
             meshDiag(.dispatch, level: .warning,
                 "no Covalence host free — chat parked durably", detail: project.name)
         }
         return nil
     }
 
-    /// Enqueue a mesh dispatch for later retry (durable queue).
+    // MARK: - Pending Covalence provisioning (item 5)
+
+    /// Show a just-parked Covalence chat in the detail pane with live provisioning progress, and
+    /// list it in its project's sidebar section. Opening it clears any real open session so the
+    /// provisioning view takes the pane.
+    func openPendingCovalenceDispatch(_ pending: PendingCovalenceDispatch) {
+        pendingCovalenceDispatches.removeAll { $0.id == pending.id }
+        pendingCovalenceDispatches.append(pending)
+        openSessionID = nil          // didSet clears remote streaming / open session
+        openPendingCovalence = pending
+    }
+
+    /// Re-open an existing pending dispatch (a sidebar tap on its provisioning row).
+    public func reopenPendingCovalence(_ id: String) {
+        guard let pending = pendingCovalenceDispatches.first(where: { $0.id == id }) else { return }
+        openSessionID = nil
+        openPendingCovalence = pending
+    }
+
+    /// The parked chat landed on a runner: drop the pending entry and, if the user was watching its
+    /// provisioning view, open the real session in its place.
+    func resolvePendingCovalence(recordID: String, landed: (hostID: String, sessionID: SessionID)) {
+        let wasOpen = openPendingCovalence?.id == recordID
+        pendingCovalenceDispatches.removeAll { $0.id == recordID }
+        if wasOpen {
+            openPendingCovalence = nil
+            openSessionID = landed.sessionID   // remote routing in didSet opens the runner's session
+        }
+    }
+
+    /// Provisioning failed — keep the chat's view up with a reason instead of a vanishing toast.
+    func failPendingCovalence(recordID: String, reason: String) {
+        mutatePendingCovalence(recordID) { $0.failure = reason }
+    }
+
+    /// Drop a pending entry entirely (its parked record was removed — project gone, or cancelled).
+    public func removePendingCovalence(recordID: String) {
+        pendingCovalenceDispatches.removeAll { $0.id == recordID }
+        if openPendingCovalence?.id == recordID { openPendingCovalence = nil }
+    }
+
+    /// User cancelled a Covalence chat still waiting for a runner: drop the durable parked record so
+    /// it never lands, and clear its provisioning row/view.
+    public func cancelPendingCovalence(_ id: String) async {
+        try? await meshDispatchStore?.removeMeshDispatch(id: id)
+        await refreshQueuedDispatchCount()
+        removePendingCovalence(recordID: id)
+    }
+
+    private func mutatePendingCovalence(_ id: String, _ body: (inout PendingCovalenceDispatch) -> Void) {
+        if let idx = pendingCovalenceDispatches.firstIndex(where: { $0.id == id }) {
+            body(&pendingCovalenceDispatches[idx])
+        }
+        if openPendingCovalence?.id == id, var open = openPendingCovalence {
+            body(&open)
+            openPendingCovalence = open
+        }
+    }
+
+    /// Rebuild the in-memory pending-Covalence list from the durable dispatch queue at launch, so a
+    /// chat still waiting for a runner when the app quit shows its provisioning row again (item 5).
+    func rehydratePendingCovalence() async {
+        guard let store = meshDispatchStore else { return }
+        let queued = (try? await store.queuedMeshDispatches()) ?? []
+        let existing = Set(pendingCovalenceDispatches.map(\.id))
+        for record in queued
+        where !existing.contains(record.id) && projectsByID[record.projectID] != nil {
+            pendingCovalenceDispatches.append(PendingCovalenceDispatch(
+                id: record.id, projectID: record.projectID, message: record.message,
+                createdAt: record.createdAt, waitingForRunner: true))
+        }
+    }
+
+    /// A one-line, user-facing status for a pending Covalence chat's provisioning view — the phase
+    /// wording items 5 asks for ("provisioning", "waiting for a runner", …). Failures win; then a
+    /// runner actively booting (the shared `runnerProvisionPhase`); otherwise it's simply queued.
+    public func pendingCovalenceStatus(_ pending: PendingCovalenceDispatch) -> String {
+        if let failure = pending.failure { return failure }
+        if !pending.waitingForRunner {
+            switch runnerProvisionPhase {
+            case .booting: return "Provisioning a cloud runner…"
+            case .pairing: return "Runner ready — joining the mesh…"
+            case .joined: return "Runner joined — starting your chat…"
+            case .failed(let why): return why
+            case .idle: return "Provisioning a cloud runner…"
+            }
+        }
+        return "Waiting for a runner to free up…"
+    }
+
+    /// Enqueue a mesh dispatch for later retry (durable queue). Returns the record id — the stable
+    /// handle the pending-Covalence provisioning view (item 5) correlates on — or `nil` if there's
+    /// no durable store to hold it.
+    @discardableResult
     private func enqueueMeshDispatch(
         project: Project, message: String, model: String?, effort: String?, auto: Bool?
-    ) async {
-        guard let store = meshDispatchStore else { return }
+    ) async -> String? {
+        guard let store = meshDispatchStore else { return nil }
+        let id = UUID().uuidString
         try? await store.enqueueMeshDispatch(MeshDispatchRecord(
-            id: UUID().uuidString, projectID: project.id, message: message,
+            id: id, projectID: project.id, message: message,
             model: model, effort: effort, auto: auto, createdAt: now()))
         await refreshQueuedDispatchCount()
+        return id
     }
 
     /// Retry every parked mesh dispatch (durable queue) — driven when a runner's presence
@@ -11744,6 +12053,7 @@ extension AppStore: SyncHostBridge {
         for record in queued {
             guard let project = projectsByID[record.projectID], !project.isArchived else {
                 try? await store.removeMeshDispatch(id: record.id)  // project gone — drop it
+                removePendingCovalence(recordID: record.id)
                 meshDiag(.dispatch, level: .warning, "parked dispatch dropped — project gone")
                 continue
             }
@@ -11752,10 +12062,12 @@ extension AppStore: SyncHostBridge {
                 continue
             }
             // Reveal only in the interactive path — a background retry must not yank the user's view.
-            if await attemptMeshDispatch(
+            // The pending-Covalence view (item 5) is resolved explicitly below regardless of `reveal`.
+            if let landed = await attemptMeshDispatch(
                 project: project, descriptor: descriptor, message: record.message,
-                model: record.model, effort: record.effort, auto: record.auto, reveal: false) != nil {
+                model: record.model, effort: record.effort, auto: record.auto, reveal: false) {
                 try? await store.removeMeshDispatch(id: record.id)
+                resolvePendingCovalence(recordID: record.id, landed: landed)
                 meshDiag(.dispatch, "parked dispatch placed", detail: project.name)
             }
         }
@@ -11835,6 +12147,13 @@ extension AppStore: SyncHostBridge {
                 if let peerClient {
                     _ = await peerClient.sendCommand(.listSessions, to: pick.hostID)
                     _ = await peerClient.sendCommand(.listDashboard, to: pick.hostID)
+                }
+                // Remember a Covalence Cloud runner landing so the sidebar folds it under this local
+                // project (item 1) and renders it at next launch (item 4). A peer-Mac landing keeps
+                // that Mac's own project section, so it isn't mirrored.
+                if isCloudRunnerHost(pick.hostID) {
+                    recordCovalenceDispatch(
+                        sessionID: sessionID, hostID: pick.hostID, originProjectID: project.id)
                 }
                 meshDiag(.dispatch, "chat started on \(meshHostLabel(pick.hostID))",
                     detail: "session \(sessionID.short)")

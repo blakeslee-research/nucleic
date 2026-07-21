@@ -186,28 +186,9 @@ struct SessionDetailView: View {
             usedTokens: used, windowTokens: ModelCatalog.contextWindow(for: effectiveModel))
     }
 
-    /// Shown when the open session lives on a peer Mac (mesh session sync): the transcript is
-    /// mirrored live, and messages, approvals, and the header's session controls (rename,
-    /// model/effort, Auto/Ship, interrupt) route to the owning Mac. Worktree-rooted chrome
-    /// (files/terminal/editor panels, Build/Run, git ops) stays local-only.
-    @ViewBuilder
-    private var meshViewingBanner: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "globe")
-            Text("On another Mac — it runs there; your messages, approvals, and controls go to it.")
-                .font(.caption)
-            Spacer()
-        }
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .frame(maxWidth: .infinity)
-        .background(.regularMaterial)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             header
-            if store.openHostID != nil { meshViewingBanner }
             Divider()
             transcript
             if let approval = store.openApprovals.first {

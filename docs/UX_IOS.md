@@ -168,7 +168,7 @@ The connection chip (and detail action area) reflect transport truth:
 
 | State | Chip | Behavior |
 | --- | --- | --- |
-| Connected · LAN | ● green "LAN" | full interactivity, `.full` verbosity allowed |
+| Connected · Direct (LAN) | ● green "Direct (LAN)" | full interactivity, `.full` verbosity allowed |
 | Connected · Relay | ● green "Relay" | full interactivity, default `.coalesced` |
 | Reconnecting | ◐ amber | last snapshot shown, **stamped "as of HH:MM"**, actions disabled |
 | Disconnected | ○ gray | read-only stale view; actions disabled with "reconnect to act" |
