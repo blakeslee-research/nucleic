@@ -73,7 +73,7 @@ unbranded) **data** layer.
 | --- | --- | --- |
 | `carbonOriginDeviceID` (51×) | `covalenceOriginDeviceID` | property; see wire/DB migration §4d |
 | `carbon_origin_device_id` (GRDB col) | `covalence_origin_device_id` | migration §4d |
-| `carbonEnabled` (7×) | `covalenceEnabled` | `@AppStorage` gate; keep defaults **key string** stable or migrate (§4d) |
+| `carbonEnabled` (7×) | *(removed — see note)* | **Superseded 2026-07-21:** Covalence is mandatory (COVALENCE_QUEUE §1, CARBON_SHARDING D17), so the gate is deleted rather than renamed; §4d item 3's key migration is moot |
 | `CarbonSessionDiagnostic` (6×) | `CovalenceSessionDiagnostic` | type |
 | `carbonSessions` / `carbonSessionCount` / `carbonSessionDiagnostics()` | `covalence…` | |
 | `carbonRebalancingSessions`, `carbonRebalanceLastAttempt`, `carbonRebalanceCooldown`, `carbonRebalanceSweepTask`, `scheduleCarbonRebalanceSweep`, `rebalanceCarbonSession`, `sweepCarbonRebalance` | `covalence…` / `…CovalenceSession` | mesh rebalance machinery |
@@ -117,9 +117,11 @@ unbranded) **data** layer.
    from the legacy key so a mixed-version mesh (older Mac/phone/runner) still interops.
    `SyncProtocol.version` stays 1 (field-additive/tolerant, matching how it was added).
 3. **`@AppStorage` key** behind `carbonEnabled` (`AppStore.remoteEnabledDefaultsKey`):
-   **DECISION: migrate the key too.** Rename the stored key to the Covalence-branded
+   ~~**DECISION: migrate the key too.** Rename the stored key to the Covalence-branded
    string and add a **one-time defaults migration** that copies the old key's value (if
-   present) to the new key on first launch, then clears the old key.
+   present) to the new key on first launch, then clears the old key.~~
+   **Superseded 2026-07-21:** Covalence is mandatory (COVALENCE_QUEUE §1, CARBON_SHARDING
+   D17) — delete the gate, its stored key, and the gated code paths instead of migrating.
 
 ---
 
