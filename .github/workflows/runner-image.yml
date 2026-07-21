@@ -227,7 +227,9 @@ jobs:
             | tee /tmp/push.log
           npx --yes wrangler@4.105.0 containers push "${{ steps.ref.outputs.image }}:latest"
           # The tag push ends with the manifest digest line; :latest is the same manifest.
-          digest=$(grep -oE 'sha256:[0-9a-f]{64}' /tmp/push.log | tail -1)
+          # `|| true`: under bash -e a failing $(grep …) assignment would abort the step before
+          # the pointed error below could print (the runner-deploy.yml lesson).
+          digest=$(grep -oE 'sha256:[0-9a-f]{64}' /tmp/push.log | tail -1 || true)
           if [ -z "$digest" ]; then
             echo "::error::could not extract the pushed image digest from the wrangler push output — the deploy job pins the containers block by digest and cannot roll out without it"
             exit 1

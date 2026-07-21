@@ -48,21 +48,41 @@ jobs:
       - run: npm install
       - name: Pin the containers image to the registry's current digest
         # Resolve what the tag in wrangler.jsonc currently points at and pin the reference to
-        # that digest (see the header). Best-effort on the LOOKUP only: if the digest can't be
-        # extracted (CLI output drift), fall back to deploying the tag reference as committed —
-        # still a correct image, since runner-image.yml re-pushes the tag on every build — and
-        # warn loudly so the parsing gets fixed. The sed+grep, once a digest IS found, are
-        # strict: a rewrite that stops matching must fail the deploy, not silently ship.
+        # that digest (see the header). `wrangler containers images list` NEVER prints digests
+        # (hardcoded off in 4.105 — it broke the first version of this step), so resolve it the
+        # way wrangler does internally: mint a short-lived pull credential from the containers
+        # API, then read `Docker-Content-Digest` off the registry's standard v2 manifest
+        # endpoint. The LOOKUP is best-effort: every failure routes to the tag fallback (each
+        # command is `|| var=""`-guarded — a bare failing $(…) assignment aborts the whole step
+        # under bash -e before the fallback can run, which is exactly how v1 of this step died).
+        # Falling back to the committed tag is safe but churny: the reference string still
+        # differs from the live digest-pinned one, so wrangler rolls out — to the tag's newest
+        # image (runner-image.yml re-pushes the tag on every build) — restarting containers.
+        # Once a digest IS found, the sed+grep pin is strict: a rewrite that stops matching
+        # must fail the deploy, not silently ship.
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          # Account that owns the managed registry. NOT secret — committed in the wrangler.jsonc
+          # image reference; keep in sync with runner-image.yml.
+          CLOUDFLARE_ACCOUNT_ID: c0b8e2a01e80cd7106e0e98e96f5415f
         run: |
           set -o pipefail
           tag=$(sed -nE 's#.*"image": "registry\.cloudflare\.com/[^"]+/nucleic-runner:([^"]+)".*#\1#p' wrangler.jsonc)
           test -n "$tag"  # a committed digest reference would be a mistake — the tag is the source of truth
-          npx --yes wrangler@4.105.0 containers images list 2>&1 | tee /tmp/images.log
-          digest=$(grep "nucleic-runner" /tmp/images.log | grep -w "$tag" | grep -oE 'sha256:[0-9a-f]{64}' | head -1)
+          password=$(curl -sfS -X POST \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" -H "Content-Type: application/json" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/containers/registries/registry.cloudflare.com/credentials" \
+            -d '{"expiration_minutes":5,"permissions":["pull"]}' \
+            | jq -r '.result.password // .password // empty') || password=""
+          digest=""
+          if [ -n "$password" ]; then
+            digest=$(curl -sfSI -u "v1:${password}" \
+              -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://registry.cloudflare.com/v2/${CLOUDFLARE_ACCOUNT_ID}/nucleic-runner/manifests/${tag}" \
+              | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }') || digest=""
+          fi
           if [ -z "$digest" ]; then
-            echo "::warning::could not resolve the current digest of nucleic-runner:${tag} from 'wrangler containers images list' — deploying the tag reference as committed. Fix the digest extraction; until then, prefer rolling images via runner-image.yml (its deploy pins the digest it pushed)."
+            echo "::warning::could not resolve the current digest of nucleic-runner:${tag} from the managed registry — deploying the tag reference as committed (wrangler still rolls out to the tag's newest image; containers restart). Fix the digest lookup to avoid the churn."
             exit 0
           fi
           echo "resolved nucleic-runner:${tag} → ${digest}"
