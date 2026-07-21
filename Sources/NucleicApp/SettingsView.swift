@@ -958,7 +958,16 @@ private struct MacVMSettingsTab: View {
     @ViewBuilder private var linuxSection: some View {
         Section("Linux virtual machines") {
             if let s = linuxBaseStatus, s.installed {
-                LabeledContent("Base image", value: linuxDistroLabel(s))
+                LabeledContent("Base image") {
+                    HStack(spacing: 3) {
+                        Text(linuxDistroLabel(s))
+                        // The arrow reads as "there's more to this name" — narOS gets its own page.
+                        Link(destination: URL(
+                            string: "https://nucleic.blakeslee.xyz/features/naros.html")!) {
+                            Image(systemName: "arrow.up.right").imageScale(.small)
+                        }
+                    }
+                }
             }
             if let baseProgress, linuxBuilding {
                 VStack(alignment: .leading, spacing: 8) {
