@@ -287,6 +287,38 @@ struct MeshUnifiedSidebarTests {
         #expect(store.openHostID == "peer-B")
     }
 
+    /// A remote row whose owner isn't in the live roster must still open. The sidebar renders
+    /// Covalence rows from the persisted mirror at launch — before any peer presence lands, and
+    /// forever if that runner never comes back — and clicking one used to return without touching
+    /// any state, so the row didn't even highlight (selection is origin-qualified on `openHostID`).
+    @Test func openSessionOnOfflineOwnerStillSelectsTheRow() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.setMeshPeersForTesting([])  // mesh not yet reconnected after a relaunch
+
+        // No cached wire summary: the row itself carries enough to open read-only.
+        let row = SessionSummary(wire: wireSession("s-cached", title: "cloud chat"), hostID: "runner-1")
+        store.openSession(row)
+        #expect(store.openSessionID?.rawValue == "s-cached")
+        #expect(store.openHostID == "runner-1")
+        #expect(store.openSession?.title == "cloud chat")
+        // Announced, not silent — and benign, since the mirrored copy is still readable.
+        #expect(store.lastError != nil)
+        #expect(store.lastErrorIsBenign)
+
+        // With a cached wire summary, the owner's own fields open instead of the row's.
+        store.openSessionID = nil
+        store.covalenceMirrors[SessionID(rawValue: "s-cached")] = CovalenceSessionMirror(
+            sessionID: SessionID(rawValue: "s-cached"),
+            originProjectID: ProjectID(rawValue: "local-p1"), hostID: "runner-1",
+            summary: wireSession("s-cached", title: "cloud chat (cached)"), updatedAt: t0)
+        store.openSession(row)
+        #expect(store.openHostID == "runner-1")
+        #expect(store.openSession?.title == "cloud chat (cached)")
+        #expect(store.openSession?.branch == "nucleic/x")  // wire-only field the row can't carry
+    }
+
     // MARK: Owner-side broadcasts that keep viewers' mirrors fresh
 
     @Test func favoriteAndDeleteBroadcastToViewers() async throws {

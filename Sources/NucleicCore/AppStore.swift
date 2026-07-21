@@ -7693,7 +7693,23 @@ public final class AppStore: ConflictArbiter {
         if let wire = meshPeers.first(where: { $0.deviceID == hostID })?
             .sessions.first(where: { $0.sessionID == summary.id }) {
             openRemoteSession(wire, on: hostID)
+            return
         }
+        // The owning device isn't in the live roster. That's the *normal* state for the seconds
+        // between launch and the mesh reconnecting — Covalence rows render from the persisted
+        // mirror first (`foldedCloudSessions`), so they're on screen and clickable before any peer
+        // presence lands — and the permanent state for a runner that never came back. Opening must
+        // never be a silent no-op here: selection is origin-qualified on `openHostID`, so returning
+        // without touching state leaves the row un-highlighted and the pane unchanged, which reads
+        // as a dead app. Open it anyway from whatever summary we hold; `streamRemoteSession` renders
+        // the on-disk transcript mirror read-only and heals live if the owner reconnects.
+        if let cached = covalenceMirrors[summary.id]?.summary {
+            openRemoteSession(cached, on: hostID)
+        } else {
+            openRemoteSession(Self.remoteSession(from: summary), on: hostID)
+        }
+        lastError = "\(summary.title) is on a device that's offline — showing the last synced copy."
+        lastErrorIsBenign = true
     }
 
     /// Open a session that lives on a peer Mac: stream its transcript + approvals here so the
@@ -7705,20 +7721,26 @@ public final class AppStore: ConflictArbiter {
     /// same-session re-click after the owning Mac dropped and came back (the didSet no-ops on
     /// a same-value assignment, so the re-click is the user's re-subscribe action).
     public func openRemoteSession(_ summary: WireSessionSummary, on deviceID: String) {
-        let sameSelection = openSessionID == summary.sessionID
-        openSessionID = summary.sessionID       // didSet resets state + routes if resolvable
+        openRemoteSession(Self.remoteSession(from: summary), on: deviceID)
+    }
+
+    /// The shared wiring behind both remote-open entries: the live-roster one above, and
+    /// `openSession`'s cached-row fallback, which has no wire summary to hand (its row was
+    /// restored from the Covalence mirror before the mesh reconnected).
+    private func openRemoteSession(_ session: Session, on deviceID: String) {
+        let sameSelection = openSessionID == session.id
+        openSessionID = session.id              // didSet resets state + routes if resolvable
         // A changed selection the didSet already routed to this same host must not
         // double-subscribe; everything else re-wires to the caller's host.
         if !sameSelection, openHostID == deviceID { return }
         openHostID = deviceID
-        openSession = Self.remoteSession(from: summary)
-        let sessionID = summary.sessionID
+        openSession = session
+        let sessionID = session.id
         remoteSessionTask?.cancel()
         remoteSessionTask = Task { [weak self] in await self?.streamRemoteSession(sessionID, on: deviceID) }
     }
 
     private func streamRemoteSession(_ sessionID: SessionID, on deviceID: String) async {
-        guard let pc = peerClient else { return }
         // Cancelled before ever running (openRemoteSession re-wired to a different host in
         // the same main-actor turn the didSet spawned this) — don't subscribe at all.
         guard !Task.isCancelled else { return }
@@ -7750,6 +7772,10 @@ public final class AppStore: ConflictArbiter {
             applyOpenTranscript(mirrored, for: sessionID)
             seededSeq = mirrored.last?.seq ?? 0
         }
+        // Seeding happens above this guard on purpose: with no sync server running (or none yet
+        // at launch) the mirror is all we have, and returning before the seed left the pane blank
+        // for a session whose full history is sitting on disk.
+        guard let pc = peerClient else { return }
         let stream = await pc.openRemoteSession(sessionID, on: deviceID, sinceSeq: seededSeq)
         for await update in stream {
             guard openSessionID == sessionID, openHostID == deviceID else { break }
@@ -7838,6 +7864,20 @@ public final class AppStore: ConflictArbiter {
             favorite: s.favorite, archived: s.archived,
             queuedMessage: s.queuedMessage, queuedMessages: s.queuedMessages,
             createdAt: s.updatedAt, updatedAt: s.updatedAt)
+    }
+
+    /// The same remote `Session`, built from a *sidebar row* instead of a wire summary — for
+    /// opening a remote chat whose owner isn't in the live roster and whose wire summary we never
+    /// cached. The fields the row doesn't carry (backend, branch, model, `lastSeq`) don't affect
+    /// the read-only mirror render, and the live subscription replaces this wholesale with the
+    /// owner's own summary the moment it reconnects (`streamRemoteSession`'s `.snapshot` branch).
+    static func remoteSession(from s: SessionSummary) -> Session {
+        Session(
+            id: s.id, projectID: s.projectID, backend: .claudeCode,
+            title: s.title, status: s.status, worktreePath: nil, branch: nil,
+            effort: s.effort, transcriptPath: "", diffStat: s.diffStat,
+            auto: s.auto, favorite: s.favorite, archived: s.archived,
+            createdAt: s.createdAt, updatedAt: s.updatedAt)
     }
 
     // MARK: - Intelligence: summary + auto-naming
