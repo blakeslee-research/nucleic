@@ -32,7 +32,7 @@ else
     log "waiting for network"
     progress "Waiting for network"
     for i in $(seq 1 60); do
-        getent hosts apt.nucleic.blakeslee.xyz >/dev/null 2>&1 && break
+        getent hosts apt.naros.nucleic.blakeslee.xyz >/dev/null 2>&1 && break
         sleep 2
     done
     # The one substantive step: pull the VM tier (vsock agent, sudoers, systemd/dbus). Everything

@@ -226,7 +226,7 @@ fast channel for nash fixes; the deb is the deterministic baseline being overrid
 ### 3.2 The apt repository
 
 A static, signed apt tree published to **Cloudflare R2** behind a custom domain
-(`apt.nucleic.blakeslee.xyz`), fronted by Cloudflare's CDN:
+(`apt.naros.nucleic.blakeslee.xyz`), fronted by Cloudflare's CDN:
 
 - CI builds `.deb`s → `aptly`/`reprepro` generates the pool + `InRelease` (signed with a
   CI-held key; public half ships in `naros-keyring` and is embedded in the mmdebstrap
@@ -460,7 +460,7 @@ os/
     build-all.sh               #   maintainer scripts); built with dpkg-deb into dist/pool
   repo/
     publish.sh                 # pool → apt tree (dists/<channel>), signs when keyed
-    r2-sync.sh                 # apt tree → Cloudflare R2 (apt.nucleic.blakeslee.xyz)
+    r2-sync.sh                 # apt tree → Cloudflare R2 (apt.naros.nucleic.blakeslee.xyz)
   images/                      # (N2) per-tier extras: agent CLI layer, playwright layer,
                                #   runner Dockerfile once rebased
 shell/naros-init/              # init crate, in the existing cargo workspace
