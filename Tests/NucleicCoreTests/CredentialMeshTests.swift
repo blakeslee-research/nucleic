@@ -120,6 +120,48 @@ struct CredentialMeshTests {
         #expect(vault.missingKinds().contains(.gitCredentialBundle))
     }
 
+    #if !canImport(Security)
+    /// A landed github token is adopted as the Managed Git credential (token mode) when nothing
+    /// else is configured — closing the createProject-before-gitCredentialBundle race — and a
+    /// mesh-wide token deletion tears the adopted config back down. Linux-only: adoption writes
+    /// the real credential store, which on a Mac is the developer's own Keychain.
+    @Test func landedGitHubTokenAdoptedAndRevoked() throws {
+        let home = tempHome()
+        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
+        let vault = RunnerCredentialVault(
+            home: home, sealingKeyBytes: runnerKey.rawRepresentation,
+            tombstones: tempTombstoneStore())
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            GitHubCredentialStore.deleteToken()
+            UserDefaults.standard.removeObject(forKey: GitHubCredentialSettings.authModeKey)
+            unsetenv("GITHUB_TOKEN")
+        }
+        #expect(!GitHubCredentialConfig.current().isActive)  // the test domain starts unconfigured
+
+        // Land a sealed github token (writes the 0600 file + exports GITHUB_TOKEN).
+        let token = Data("ghp_adopted".utf8)
+        let stub = SealedCredentialRecord(
+            kind: .githubToken, updatedAt: Date(),
+            box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+        let box = try SealedCredentialBox.seal(
+            token, to: runnerKey.publicKey.rawRepresentation, additionalData: stub.additionalData)
+        _ = try vault.land(SealedCredentialRecord(kind: .githubToken, updatedAt: Date(), box: box))
+
+        #expect(vault.adoptGitHubTokenFallback())
+        #expect(GitHubCredentialSettings.authMode == .token)
+        #expect(GitHubCredentialStore.loadToken() == "ghp_adopted")
+        #expect(GitHubCredentialConfig.current().isActive)
+        // A second adopt is a no-op: the config is already active.
+        #expect(!vault.adoptGitHubTokenFallback())
+
+        // Mesh-wide deletion: the adopted token-mode config is torn down with the file.
+        #expect(vault.remove(.githubToken))
+        #expect(GitHubCredentialSettings.authMode == .none)
+        #expect(GitHubCredentialStore.loadToken() == nil)
+    }
+    #endif
+
     /// A newly added kind (Codex auth) lands to its CLI path and mirrors back like Claude.
     @Test func codexAuthLandsAndMirrors() throws {
         let home = tempHome()

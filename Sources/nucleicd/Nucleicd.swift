@@ -106,6 +106,12 @@ struct Nucleicd {
         // kinds it's missing, and lands sealed records as 0600 files the CLIs read directly.
         let vault = RunnerCredentialVault.loadOrCreate()
         vault.exportPersistedTokens()  // a github token landed on a prior boot → back into env
+        if vault.adoptGitHubTokenFallback() {
+            // A persisted github token with no other git credential configured (e.g. the
+            // bundle never arrived before the last shutdown) → token-mode Managed Git, so
+            // clones/pushes authenticate from the first request of this boot.
+            log("git credential: adopted persisted github token (token mode)")
+        }
         store.runnerCredentialVault = vault
         let missing = vault.missingKinds()
         if !missing.isEmpty {

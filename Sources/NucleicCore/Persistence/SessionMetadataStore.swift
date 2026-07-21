@@ -8,6 +8,12 @@ import Foundation
 /// is stale and gets recomputed.
 public struct ActivityCacheEntry: Sendable, Equatable {
     public let lastSeq: UInt64
+    /// The session's revert epoch the rollup was computed at (`Session.revertEpoch`). A revert
+    /// resets the seq counter, so a revert-then-regrow can land the transcript back on the exact
+    /// `lastSeq` this entry was keyed to while its content — and so the rollup — changed; the
+    /// epoch is what makes that case read as stale. 0 for entries that predate the field (they
+    /// recompute once on the next dashboard load of an ever-reverted session).
+    public let revertEpoch: UInt64
     /// Total user messages in the transcript.
     public let messageCount: Int
     /// User-message counts bucketed by start-of-day.
@@ -21,10 +27,11 @@ public struct ActivityCacheEntry: Sendable, Equatable {
     public let tokensByDay: [Date: Int]
 
     public init(
-        lastSeq: UInt64, messageCount: Int, activityByDay: [Date: Int],
+        lastSeq: UInt64, revertEpoch: UInt64 = 0, messageCount: Int, activityByDay: [Date: Int],
         tokenCount: Int = 0, tokensByDay: [Date: Int] = [:]
     ) {
         self.lastSeq = lastSeq
+        self.revertEpoch = revertEpoch
         self.messageCount = messageCount
         self.activityByDay = activityByDay
         self.tokenCount = tokenCount

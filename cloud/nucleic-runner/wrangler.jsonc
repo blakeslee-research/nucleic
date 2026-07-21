@@ -38,6 +38,14 @@
 	// includes this block (deploying before the image exists 404s). The multi-arch
 	// nucleic-sandbox base (sandbox-image.yml, COVALENCE_RUNNER §0.2 item 3a) is this image's
 	// build-time FROM only — pulled by Docker in CI, never by Cloudflare.
+	//
+	// NOTE on the tag: `wrangler deploy` diffs the container application by this reference
+	// STRING, so deploying the mutable `:v1` verbatim after a re-push reports "no changes" and
+	// rolls nothing out. Both deploy workflows therefore rewrite this line to the exact
+	// `@sha256:` digest (runner-image.yml: the digest it just pushed; runner-deploy.yml: the
+	// registry's current digest for the tag) before running `wrangler deploy`. The committed
+	// tag is the human-readable source of truth for WHICH stream of images this Worker runs;
+	// the digest pin is applied in CI only, never committed.
 	"containers": [
 		{
 			"class_name": "RunnerContainer",

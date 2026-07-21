@@ -200,6 +200,15 @@ public struct RunnerCredentialVault: Sendable {
     public func remove(_ kind: CredentialKind) -> Bool {
         guard let landing = landing(for: kind) else { return false }
         if let env = landing.envVar { unsetenv(env) }
+        // A deleted github token also tears down the token-mode Managed Git config it was
+        // adopted into (`adoptGitHubTokenFallback`) — matched on the stored value, so a token
+        // the user configured independently of the landed file is left alone.
+        if kind == .githubToken, GitHubCredentialSettings.authMode == .token,
+           let data = currentPlaintext(for: .githubToken),
+           let token = Self.envValue(from: data), GitHubCredentialStore.loadToken() == token {
+            GitHubCredentialStore.deleteToken()
+            UserDefaults.standard.removeObject(forKey: GitHubCredentialSettings.authModeKey)
+        }
         let destination = home.appendingPathComponent(landing.relativePath)
         guard FileManager.default.fileExists(atPath: destination.path) else { return false }
         return (try? FileManager.default.removeItem(at: destination)) != nil
@@ -225,6 +234,26 @@ public struct RunnerCredentialVault: Sendable {
             else { continue }
             setenv(env, value, 1)
         }
+    }
+
+    /// Adopt a landed `github-token` as the runner's Managed Git credential (token mode) when no
+    /// git credential is configured — so a remote `createProject` clone, and every later
+    /// push/PR, can authenticate even before (or without) the device's `gitCredentialBundle`.
+    /// Writes the same stores `GitCredentialBundle.apply()` does, so
+    /// `GitHubCredentialConfig.current()` resolves it and every provisioning path picks it up
+    /// unchanged; a bundle that lands later overwrites it wholesale (its apply is total), so the
+    /// fallback never shadows the user's real choice. No-op when a credential is already active
+    /// or no token has landed. Returns whether it adopted (for logging).
+    @discardableResult
+    public func adoptGitHubTokenFallback() -> Bool {
+        guard !GitHubCredentialConfig.current().isActive,
+              let data = currentPlaintext(for: .githubToken),
+              let token = Self.envValue(from: data)
+        else { return false }
+        UserDefaults.standard.set(
+            GitHubAuthMode.token.rawValue, forKey: GitHubCredentialSettings.authModeKey)
+        GitHubCredentialStore.saveToken(token)
+        return true
     }
 
     // MARK: - Mirror-back (runner → device, the syncClaudeLoginBack analogue)
