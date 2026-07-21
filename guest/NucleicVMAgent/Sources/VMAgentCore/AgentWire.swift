@@ -49,6 +49,29 @@ public enum AgentWire {
         public static let codeKey = "code"   // exit status (exit frame)
         public static let messageKey = "m"   // human message (spawnError frame)
         public static let signalKey = "n"    // signal number (signal frame)
+
+        /// Optional request field: the login shell to force. `"zsh"` is the escape hatch that runs the
+        /// command under `/bin/zsh` even when nash is installed (docs/NASH.md §7.5) — for the rare
+        /// zsh-ism nash can't parse. Absent → nash when present, else zsh.
+        public static let shellKey = "shell"
+    }
+
+    /// The **`shell-events`** drain op (docs/NASH.md §6.2, §7.5) — the macOS twin of the Linux agent's
+    /// op and mirror of the host's `MacVMAgentWire.ShellEvents`. Inside a VM nash can't POST to the host
+    /// socket, so it spools each `shell-batch` as a line of JSONL under ``ShellSpool/defaultDir``; the
+    /// host polls this op after each `mac_vm_exec` to collect them. One request → one reply (not the
+    /// streaming exec sub-protocol); the reply carries the concatenated JSONL base64 in ``eventsKey``.
+    public enum ShellEvents {
+        public static let op = "shell-events"
+        // request (all optional)
+        public static let dirKey = "dir"           // spool dir override (default ShellSpool.defaultDir)
+        public static let maxBytesKey = "maxBytes" // cap on bytes returned this poll
+        public static let truncateKey = "truncate" // nonzero → delete fully-drained files after the reply
+        // reply
+        public static let eventsKey = "events"     // base64 of the concatenated JSONL batches
+        public static let filesKey = "files"       // count of files drained
+        public static let bytesKey = "bytes"       // total JSONL bytes returned
+        public static let truncatedKey = "truncated" // more remains for the next poll
     }
 }
 

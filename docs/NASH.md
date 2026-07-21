@@ -34,7 +34,23 @@ container surface, with the backend's session id authoritative (as in `handleShe
 guest loopback tests (ping/exec unchanged, plus drain of two spool files, truncate-on-drain,
 non-`.jsonl` skip, and missing-dir → empty), and Swift `ShellReportParsingTests` **7/7** incl.
 base64-NDJSON split with a partial-trailing-line skip. Live `linux_vm_exec` feed events await narOS
-N4 baking nash into the guest rootfs. M2: the `Gate`
+N4 baking nash into the guest rootfs. **M5's macOS-VM path (§7.5) is implemented behind the
+nash-binary gate; the universal nash build (§8) is the remaining dependency.** The macOS guest agent
+(`NucleicVMAgent`) gained the same `shell-events` drain op — `VMAgentCore.ShellSpool` reads
+`~/Library/Caches/nucleic-nash/*.jsonl` (per-user, since the agent runs as `agent`, not root), the
+`Ops+ShellDrain` handler returns them base64/NDJSON and truncates after a successful send
+(at-least-once), and `AgentListener` routes it alongside `exec`. `Ops+Exec` now runs commands under
+**`/usr/local/bin/nash -lc`** when nash is installed — falling back to `/bin/zsh -c` when it's absent,
+when `NUCLEIC_NASH_DISABLE=1`, or when the host asks `shell:"zsh"` (the §7.5 escape hatch) — and points
+nash at the spool via env. Host side: the M4 drain helper generalized to `drainVMShellEvents` and is now
+polled after `mac_vm_exec` too (the drain wire is guest-OS-agnostic, so it needed no new host protocol
+code). Provisioning (`provision-macos-guest.sh`) installs a staged nash, mirrors the toolchain PATH into
+`/etc/profile.d` for `nash -l`, and sets the agent login shell — all guarded to a clean skip when no
+nash binary is staged. Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` **11/11**
+incl. the drain (concatenate + non-`.jsonl` skip, missing-dir → empty, oversize-file-left-for-next-poll).
+Because the swap is gated on the binary's presence and no `nash.yml` darwin universal artifact exists
+yet, the macOS VM stays on zsh until that binary ships and provisioning stages it — matching M5's
+"gated, last" posture (activation waits on the dogfood zsh-ism metric). M2: the `Gate`
 gained redirect/cmdsub/pipe hooks. nash reads back the affected byte range of
 every regular-file redirection (`>` head, `>>` delta, `<`/`2>`/`&>` head),
 captures heredoc/here-string inline, captures `$(…)` output, and **tees every
