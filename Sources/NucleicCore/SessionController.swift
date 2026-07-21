@@ -829,6 +829,12 @@ public actor SessionController {
         // sandbox image ≥ v4; a custom image must carry `node` + the bridge script, enforced by
         // the engine's fresh-clone preflight so a bridge-less image fails loudly at start.
         let controlSocketHostPath = ApprovalServerRegistry.controlSocketPath(for: name)
+        // Claude token proxy (opt-in): relay a second socket so the backend can run its per-request
+        // token-injecting proxy for this container. Only for Claude sessions and only when enabled —
+        // otherwise nil, and the container behaves exactly as before (static token, no proxy relay).
+        let proxySocketHostPath: String? =
+            (session.backend == .claudeCode && ContainerServiceSettings.claudeTokenProxyEnabled)
+            ? ApprovalServerRegistry.proxySocketPath(for: name) : nil
 
         return ContainerSpec(
             name: name,
@@ -844,7 +850,8 @@ public actor SessionController {
             memoryGiB: memoryGiB,
             runAsUID: hostUID,
             runAsGID: hostGID,
-            controlSocketHostPath: controlSocketHostPath)
+            controlSocketHostPath: controlSocketHostPath,
+            proxySocketHostPath: proxySocketHostPath)
     }
 
     /// Build the turn's container spec, then let the shared Claude broker refresh and re-export

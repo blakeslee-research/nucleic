@@ -124,6 +124,25 @@ public struct ContainerSpec: Sendable, Equatable {
     /// the default in `containers/nucleic-sandbox/control-bridge.js`.
     public static let controlBridgePort: UInt16 = 9099
 
+    /// Host path of the per-container **Claude token proxy** socket (opt-in, see
+    /// ``ContainerServiceSettings/claudeTokenProxyEnabled``). When set, ``ContainerEngine`` relays it
+    /// into the guest at ``proxySocketGuestPath`` (a second `UnixSocketConfiguration(.into)`) and the
+    /// in-guest bridge forwards ``proxyBridgePort`` to it, so `claude` — pointed at
+    /// `http://127.0.0.1:<proxyBridgePort>` via `ANTHROPIC_BASE_URL` — reaches the host proxy, which
+    /// rewrites `Authorization` with a broker-fresh token per request (``ClaudeTokenProxy``). `nil`
+    /// (default) leaves the session on the static token alone. Same short-path constraint as
+    /// ``controlSocketHostPath`` (AF_UNIX `sun_path` cap).
+    public let proxySocketHostPath: String?
+
+    /// Fixed in-guest path the relayed proxy socket appears at; the bridge forwards to it. Paired
+    /// with ``proxySocketHostPath`` on the host side.
+    public static let proxySocketGuestPath = "/run/nucleic/proxy.sock"
+
+    /// Fixed in-guest loopback port the bridge exposes for the token proxy (distinct from
+    /// ``controlBridgePort``). `ANTHROPIC_BASE_URL` points `claude` at `http://127.0.0.1:<this>`.
+    /// Must match the `NUCLEIC_PROXY_BRIDGE_PORT` default in `control-bridge.js`.
+    public static let proxyBridgePort: UInt16 = 9098
+
     /// The uid the narOS agent image bakes for its `agent` user (NAROS.md §6.1) — chosen to equal
     /// `getuid()` on a default single-user Mac, the value `SessionController` passes as `runAsUID`,
     /// so the baked passwd entry and host-side seeding agree without an appended entry. Keep in
@@ -146,7 +165,8 @@ public struct ContainerSpec: Sendable, Equatable {
         memoryGiB: Int = ContainerServiceSettings.defaultContainerMemoryGiB,
         runAsUID: Int? = nil,
         runAsGID: Int? = nil,
-        controlSocketHostPath: String? = nil
+        controlSocketHostPath: String? = nil,
+        proxySocketHostPath: String? = nil
     ) {
         self.name = name
         self.image = image
@@ -162,6 +182,7 @@ public struct ContainerSpec: Sendable, Equatable {
         self.runAsUID = runAsUID
         self.runAsGID = runAsGID
         self.controlSocketHostPath = controlSocketHostPath
+        self.proxySocketHostPath = proxySocketHostPath
     }
 
     /// A copy with additional environment values. Used by the credential broker after the base
@@ -173,7 +194,8 @@ public struct ContainerSpec: Sendable, Equatable {
             idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
             claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
-            controlSocketHostPath: controlSocketHostPath)
+            controlSocketHostPath: controlSocketHostPath,
+            proxySocketHostPath: proxySocketHostPath)
     }
 
     /// A copy of this spec under a different container `name`. `ContainerManager` runs shared control
@@ -186,7 +208,8 @@ public struct ContainerSpec: Sendable, Equatable {
             idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
             claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
-            controlSocketHostPath: controlSocketHostPath)
+            controlSocketHostPath: controlSocketHostPath,
+            proxySocketHostPath: proxySocketHostPath)
     }
 }
 

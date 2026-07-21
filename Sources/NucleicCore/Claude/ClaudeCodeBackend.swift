@@ -206,6 +206,12 @@ public actor ClaudeCodeBackend: AgentBackend {
     private let oauthTokenProvider: (@Sendable () async -> String?)?
 
     private var handle: (any ProcessHandle)?
+    /// The per-session Claude token proxy (opt-in) — a loopback TCP listener for a host run, or the
+    /// host end of the relayed unix socket for a container run. Started lazily and reused across this
+    /// session's turns; torn down in ``shutdown()``. `nil` until first started / when disabled.
+    private var tokenProxy: ClaudeTokenProxy?
+    /// Memoized host-run base URL, so repeated turns reuse the one loopback listener.
+    private var hostTokenProxyBaseURL: String?
     /// In-flight host `host_exec` command handles, keyed by a monotonic id. Tracked so Stop
     /// (``interrupt``) and session teardown (``shutdown``) can reap a running host build/test — and
     /// its whole process tree — instead of leaving it orphaned on the shared host (see ``runOnHost``).
@@ -659,6 +665,13 @@ public actor ClaudeCodeBackend: AgentBackend {
         // SwiftPM build lock. Done before the CLI-handle guard below so it runs even for a session
         // that has no live CLI process (e.g. one torn down between turns).
         await reapInFlightHostCommands()
+        // Tear down the token proxy (its loopback TCP listener, or the relayed unix socket) if this
+        // session started one.
+        #if canImport(Network)
+        await tokenProxy?.stop()
+        tokenProxy = nil
+        hostTokenProxyBaseURL = nil
+        #endif
         guard let handle else { return }
         handle.closeStdin()
         await handle.terminate()
@@ -666,6 +679,53 @@ public actor ClaudeCodeBackend: AgentBackend {
         if let serverToken {
             await activeServer.unregister(token: serverToken)
         }
+    }
+
+    /// Start (once) the session's host token proxy and return its `ANTHROPIC_BASE_URL`. Reused across
+    /// this session's turns. Returns nil if the platform has no loopback listener or the bind fails —
+    /// the caller then leaves `claude` on the static token alone (no regression, just no mid-turn
+    /// rotation).
+    private func ensureHostTokenProxyBaseURL(
+        tokenProvider: @escaping @Sendable () async -> String?
+    ) async -> String? {
+        #if canImport(Network)
+        if let base = hostTokenProxyBaseURL { return base }
+        let proxy = ClaudeTokenProxy(tokenProvider: tokenProvider)
+        do {
+            let port = try await proxy.start(host: "127.0.0.1")
+            let base = "http://127.0.0.1:\(port)"
+            tokenProxy = proxy
+            hostTokenProxyBaseURL = base
+            return base
+        } catch {
+            claudeAuthLog.error("Claude token proxy failed to start: \(String(describing: error), privacy: .public)")
+            return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    /// Start (once) the session's token proxy on the relayed unix socket for a container run. Returns
+    /// whether it's listening — the caller sets `ANTHROPIC_BASE_URL` only then, so a bind failure
+    /// leaves `claude` on the static token rather than pointing it at a dead endpoint.
+    private func startContainerTokenProxy(
+        socketPath: String, tokenProvider: @escaping @Sendable () async -> String?
+    ) async -> Bool {
+        #if canImport(Network)
+        if tokenProxy != nil { return true }  // reused across this session's turns
+        let proxy = ClaudeTokenProxy(tokenProvider: tokenProvider)
+        do {
+            try await proxy.start(unixSocketPath: socketPath)
+            tokenProxy = proxy
+            return true
+        } catch {
+            claudeAuthLog.error("Claude token proxy (container) failed to start: \(String(describing: error), privacy: .public)")
+            return false
+        }
+        #else
+        return false
+        #endif
     }
 
     // MARK: - Run loop
@@ -970,6 +1030,19 @@ public actor ClaudeCodeBackend: AgentBackend {
                             commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
                 }
+                // Claude token proxy (opt-in): start the host end of the relayed proxy socket and
+                // point the guest `claude` at it via `ANTHROPIC_BASE_URL`, so every request is
+                // re-bearered with a broker-fresh token — fixing mid-turn expiry while the refresh
+                // token stays broker-only. `CLAUDE_CODE_OAUTH_TOKEN` (in cspec.env) still lets
+                // `claude` start; the proxy supersedes it per request. On any failure we leave the
+                // static token alone (no base-URL override), so the turn is never worse off.
+                if ContainerServiceSettings.claudeTokenProxyEnabled,
+                   let proxySocket = cspec.proxySocketHostPath,
+                   let oauthTokenProvider,
+                   await startContainerTokenProxy(
+                       socketPath: proxySocket, tokenProvider: oauthTokenProvider) {
+                    env["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:\(ContainerSpec.proxyBridgePort)"
+                }
                 // Exec inside the running container VM; the returned handle streams the guest
                 // process's stdio over vsock and satisfies the same `ProcessHandle` contract as a
                 // host spawn, so the decode loop below is identical in-container and on the host.
@@ -1005,6 +1078,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                 if let oauthTokenProvider, let token = await oauthTokenProvider(),
                    !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     hostEnv["CLAUDE_CODE_OAUTH_TOKEN"] = token
+                    // Token proxy (opt-in): a static `CLAUDE_CODE_OAUTH_TOKEN` can't rotate for the
+                    // life of the process, so a turn outliving the ~1h token 401s mid-turn. When
+                    // enabled, also point `claude` at the loopback proxy, which overwrites the bearer
+                    // with a broker-fresh token on every request — the static token above still lets
+                    // `claude` start and is simply superseded per request.
+                    if ContainerServiceSettings.claudeTokenProxyEnabled,
+                       let base = await ensureHostTokenProxyBaseURL(tokenProvider: oauthTokenProvider) {
+                        hostEnv["ANTHROPIC_BASE_URL"] = base
+                    }
                 }
                 let spec = ProcessSpec(
                     executable: configuration.executable,

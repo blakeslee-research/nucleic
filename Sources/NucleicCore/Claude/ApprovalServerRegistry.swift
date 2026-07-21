@@ -60,4 +60,15 @@ public actor ApprovalServerRegistry {
             ?? "/tmp/nucleic"
         return "\(dir)/\(containerName).sock"
     }
+
+    /// The **host** path for a container's Claude token-proxy socket (opt-in), a sibling of
+    /// ``controlSocketPath(for:)`` in the same short, reaper-safe `Nucleic/run` dir so it stays under
+    /// the AF_UNIX `sun_path` cap. Relayed into the guest at ``ContainerSpec/proxySocketGuestPath``.
+    public nonisolated static func proxySocketPath(for containerName: String) -> String {
+        let base = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let dir = base?.appendingPathComponent("Nucleic/run", isDirectory: true).path
+            ?? "/tmp/nucleic"
+        return "\(dir)/\(containerName)-proxy.sock"
+    }
 }

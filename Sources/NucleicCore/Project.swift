@@ -598,6 +598,20 @@ public enum ContainerServiceSettings {
         defaults.bool(forKey: legacyShellKey)
     }
 
+    /// Route a Claude session's API traffic through Nucleic's in-process token-injecting proxy
+    /// (``ClaudeTokenProxy``) instead of handing the session a single static `CLAUDE_CODE_OAUTH_TOKEN`.
+    /// The proxy rewrites `Authorization` with a broker-fresh access token on every request, so a long
+    /// turn that outlives the ~1h token no longer 401s mid-turn — while the rotating refresh token
+    /// stays broker-only. **Opt-in (default off):** the host path is self-contained, but the
+    /// containerized path additionally relays a second unix socket + in-guest bridge that requires the
+    /// sandbox image/`naros-init` to launch it, so enable only on an image that carries the second
+    /// bridge. Takes effect for agent turns started after the change.
+    public static let claudeTokenProxyEnabledKey = "nucleic.claude.tokenProxy"
+
+    public static var claudeTokenProxyEnabled: Bool {
+        defaults.bool(forKey: claudeTokenProxyEnabledKey)
+    }
+
     /// Whether the app keeps the sandbox **base image** up to date automatically. Two effects, both
     /// gated on this and the container service being on: (1) a periodic registry check (a cheap
     /// manifest-digest HEAD, `ContainerEngine.checkDefaultImageUpdate`) that surfaces a newer image in

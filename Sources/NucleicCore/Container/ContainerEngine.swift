@@ -545,10 +545,21 @@ public actor ContainerEngine {
                 // recreated.
                 let narosInit = "/usr/sbin/naros-init"
                 if spec.controlSocketHostPath != nil {
+                    // When the token-proxy socket is relayed (opt-in), pass its bridge port + guest
+                    // socket to the SAME `control-bridge.js` via env — it opens a second forwarder
+                    // (loopback `proxyBridgePort` → the relayed proxy socket) alongside the control
+                    // one. The env is set inline before both the `naros-init` exec (whose supervised
+                    // `node` inherits it) and the non-narOS fallback `node`, so no init change is
+                    // needed. Absent when the proxy isn't relayed → the bridge opens only the control
+                    // forwarder, exactly as before.
+                    let proxyBridgeEnv = spec.proxySocketHostPath != nil
+                        ? "NUCLEIC_PROXY_BRIDGE_PORT=\(ContainerSpec.proxyBridgePort) "
+                            + "NUCLEIC_PROXY_BRIDGE_SOCKET=\(ContainerSpec.proxySocketGuestPath) "
+                        : ""
                     config.process.arguments = [
                         "/bin/sh", "-c",
-                        "if [ -x \(narosInit) ]; then NAROS_BRIDGE=1 exec \(narosInit); fi; "
-                            + "(while true; do node \(Self.controlBridgeGuestPath); sleep 1; done) & "
+                        "if [ -x \(narosInit) ]; then \(proxyBridgeEnv)NAROS_BRIDGE=1 exec \(narosInit); fi; "
+                            + "(while true; do \(proxyBridgeEnv)node \(Self.controlBridgeGuestPath); sleep 1; done) & "
                             + "exec /bin/sleep infinity",
                     ]
                 } else {
@@ -578,12 +589,23 @@ public actor ContainerEngine {
                 // listening before the agent execs. `permissions` is left default here; the guest
                 // socket's access for the non-root agent uid is set when the bridge lands.
                 if let controlSocket = spec.controlSocketHostPath {
-                    config.sockets = [
+                    var sockets = [
                         UnixSocketConfiguration(
                             source: URL(fileURLWithPath: controlSocket),
                             destination: URL(fileURLWithPath: ContainerSpec.controlSocketGuestPath),
                             direction: .into)
                     ]
+                    // Second relayed socket for the opt-in Claude token proxy (the in-guest bridge
+                    // forwards `proxyBridgePort` to it). Only when the host started a proxy for this
+                    // container; otherwise the session stays on the static token, unrelayed.
+                    if let proxySocket = spec.proxySocketHostPath {
+                        sockets.append(
+                            UnixSocketConfiguration(
+                                source: URL(fileURLWithPath: proxySocket),
+                                destination: URL(fileURLWithPath: ContainerSpec.proxySocketGuestPath),
+                                direction: .into))
+                    }
+                    config.sockets = sockets
                 }
                 if let balloon { config.vmExtensions = [balloon] }  // [vendored patch] attach balloon
             }

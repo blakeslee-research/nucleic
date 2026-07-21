@@ -68,6 +68,28 @@ struct ContainerSandboxTests {
         #expect(authenticated.runAsUID == wired.runAsUID)
     }
 
+    /// The opt-in Claude token-proxy socket relays like the control socket: default nil, and both
+    /// copy helpers (`renamed`, `mergingEnvironment`) must carry it through — a dropped path would
+    /// silently disable the relay and point `claude` at a dead `ANTHROPIC_BASE_URL`.
+    @Test func tokenProxyRelayPlumbing() {
+        let base = ContainerSpec(
+            name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
+            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h")
+        #expect(base.proxySocketHostPath == nil)  // default: no proxy relay
+
+        let wired = ContainerSpec(
+            name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
+            idleTimeout: 60, claudeHomeStaging: "/s", claudeHomeWritable: "/h",
+            controlSocketHostPath: "/tmp/nuc-control.sock",
+            proxySocketHostPath: "/tmp/nuc-proxy.sock")
+        #expect(wired.proxySocketHostPath == "/tmp/nuc-proxy.sock")
+        #expect(wired.renamed("nucleic-7f3a9c21").proxySocketHostPath == "/tmp/nuc-proxy.sock")
+        #expect(wired.mergingEnvironment(["X": "y"]).proxySocketHostPath == "/tmp/nuc-proxy.sock")
+        #expect(ContainerSpec.proxySocketGuestPath == "/run/nucleic/proxy.sock")
+        #expect(ContainerSpec.proxyBridgePort == 9098)
+        #expect(ContainerSpec.proxyBridgePort != ContainerSpec.controlBridgePort)
+    }
+
     // MARK: - stable naming
 
     @Test func containerNameDerivesFromSessionShortID() {
