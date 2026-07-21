@@ -1635,7 +1635,7 @@ public final class AppStore: ConflictArbiter {
         for (session, _, prep) in installable {
             guard let prep else { continue }
             try? await database.saveActivityCache(session.id, ActivityCacheEntry(
-                lastSeq: session.lastSeq,
+                lastSeq: session.lastSeq, revertEpoch: session.revertEpoch,
                 messageCount: prep.messageCount, activityByDay: prep.activityByDay,
                 tokenCount: prep.tokenCount, tokensByDay: prep.tokensByDay))
         }
@@ -5471,13 +5471,18 @@ public final class AppStore: ConflictArbiter {
         var messages = 0
         var tokens = 0
         // A cache entry is fresh only when its cursor exactly matches the session's live
-        // lastSeq — so a grown OR truncated/reverted transcript both invalidate it. A missing
-        // or stale entry is recomputed off-main below.
+        // lastSeq — so a grown OR truncated/reverted transcript both invalidate it — AND its
+        // revert epoch matches: a revert resets the seq counter, so a revert-then-regrow can
+        // land back on the same lastSeq with different content that seq arithmetic alone would
+        // wrongly serve as fresh. A missing or stale entry is recomputed off-main below.
         var stale: [(id: SessionID, path: String)] = []
         var lastSeqByID: [SessionID: UInt64] = [:]
+        var revertEpochByID: [SessionID: UInt64] = [:]
         for session in sessions {
             lastSeqByID[session.id] = session.lastSeq
-            if let entry = cache[session.id], entry.lastSeq == session.lastSeq {
+            revertEpochByID[session.id] = session.revertEpoch
+            if let entry = cache[session.id], entry.lastSeq == session.lastSeq,
+               entry.revertEpoch == session.revertEpoch {
                 messages += entry.messageCount
                 tokens += entry.tokenCount
                 for (day, count) in entry.activityByDay { activity[day, default: 0] += count }
@@ -5500,7 +5505,7 @@ public final class AppStore: ConflictArbiter {
             for (day, count) in prep.activityByDay { activity[day, default: 0] += count }
             for (day, used) in prep.tokensByDay { tokensByDay[day, default: 0] += used }
             try? await database.saveActivityCache(id, ActivityCacheEntry(
-                lastSeq: lastSeqByID[id] ?? 0,
+                lastSeq: lastSeqByID[id] ?? 0, revertEpoch: revertEpochByID[id] ?? 0,
                 messageCount: prep.messageCount, activityByDay: prep.activityByDay,
                 tokenCount: prep.tokenCount, tokensByDay: prep.tokensByDay))
         }

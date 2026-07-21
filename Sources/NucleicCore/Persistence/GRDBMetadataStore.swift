@@ -321,6 +321,15 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(
                 sql: "ALTER TABLE session ADD COLUMN revert_epoch INTEGER NOT NULL DEFAULT 0;")
         }
+        migrator.registerMigration("v33-activity-revert-epoch") { db in
+            // The revert epoch the dashboard activity rollup was computed at (see
+            // `ActivityCacheEntry.revertEpoch`): a revert-then-regrow can return a transcript to
+            // the exact `last_seq` an entry was keyed to with different content, so freshness
+            // needs both cursors. Existing entries default to 0 — an ever-reverted session's
+            // entry reads stale once and recomputes.
+            try db.execute(
+                sql: "ALTER TABLE session_activity ADD COLUMN revert_epoch INTEGER NOT NULL DEFAULT 0;")
+        }
         return migrator
     }
 
@@ -820,6 +829,7 @@ private struct ActivityRow: Codable, FetchableRecord, PersistableRecord {
     static let databaseTableName = "session_activity"
     var session_id: String
     var last_seq: Int64
+    var revert_epoch: Int64
     var message_count: Int
     var activity_json: String  // JSON map of day-epoch-seconds (string) → message count
     var token_count: Int
@@ -828,6 +838,7 @@ private struct ActivityRow: Codable, FetchableRecord, PersistableRecord {
     init(sessionID: SessionID, entry: ActivityCacheEntry) {
         session_id = sessionID.rawValue
         last_seq = Int64(entry.lastSeq)
+        revert_epoch = Int64(entry.revertEpoch)
         message_count = entry.messageCount
         activity_json = Self.encodeByDay(entry.activityByDay)
         token_count = entry.tokenCount
@@ -836,7 +847,8 @@ private struct ActivityRow: Codable, FetchableRecord, PersistableRecord {
 
     func toEntry() -> ActivityCacheEntry {
         ActivityCacheEntry(
-            lastSeq: UInt64(max(0, last_seq)), messageCount: message_count,
+            lastSeq: UInt64(max(0, last_seq)), revertEpoch: UInt64(max(0, revert_epoch)),
+            messageCount: message_count,
             activityByDay: Self.decodeByDay(activity_json),
             tokenCount: token_count, tokensByDay: Self.decodeByDay(tokens_json))
     }
