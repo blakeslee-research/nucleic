@@ -1183,6 +1183,11 @@ public final class AppStore: ConflictArbiter {
     /// mesh choke points; every record also lands on the "mesh" unified-logging category.
     public let meshDiagnostics = MeshDiagnosticsLog()
 
+    /// Everything the nash agent shell emitted, per session (NashEventLog.swift) — the Nash Viewer
+    /// panel's source. Fed at the top of `observeShellEvent`, so it holds *every* kind, including
+    /// the data-flow ones (redirect/cmdsub/pipe) that the command feed drops on the floor.
+    public let nashEvents = NashEventLog()
+
     /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
     /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
     /// every Mac in the mesh shows identical totals. Equal to the local counts when no peer is
@@ -5040,6 +5045,11 @@ public final class AppStore: ConflictArbiter {
     /// While the shims and nash coexist, exec events dedupe naturally by feed. Purely observational
     /// for the non-git kinds.
     public func observeShellEvent(sessionID: SessionID, call: MCPApprovalServer.ShellReportCall) async {
+        // The Nash Viewer's feed, recorded first and for *every* kind — the routing below is lossy
+        // by design (it forwards exec onto the git/command feeds and reduces the rest to a log
+        // line), whereas the viewer's promise is the complete emission stream for this session.
+        nashEvents.record(sessionID: sessionID, call: call, at: now())
+
         switch call.kind {
         case .exec(let argv, let cwd, let exitCode, let durationMs):
             guard let head = argv.first else { return }
@@ -6992,6 +7002,7 @@ public final class AppStore: ConflictArbiter {
         observers[id] = nil
         projectors[id] = nil
         controllers[id] = nil
+        nashEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
         try? await database.deleteSession(id: id)
         summaries.removeAll { $0.id == id }

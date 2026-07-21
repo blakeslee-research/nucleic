@@ -28,6 +28,8 @@ struct PanelHost: View {
             VMMonitorPanel(session: session)
         case .subagents:
             SubagentsPanel(session: session)
+        case .nashViewer:
+            NashViewerPanel(session: session)
         }
     }
 
