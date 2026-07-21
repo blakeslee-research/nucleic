@@ -9,7 +9,15 @@ rollback lever is live (`ContainerServiceSettings.legacyShell` → execs use the
 preserved `bash.real` and every hook env carries `NUCLEIC_NASH_DISABLE=1`). Still open
 before the forcing is *shipped*: the M3 gate set — ≥99% corpus parity replayed
 **in-image**, <3% overhead, one clean dogfood week, zero unresolved fallback
-regressions. M2: the `Gate`
+regressions. **Runner surface (§7.3) implemented via narOS N3**: `nucleic-runner`
+rebases FROM `naros-agent` (nash forced by inheritance), and — because runner sessions
+are *host runs* (`RunSpec.container = nil`, no shim seeding) — `ClaudeCodeBackend` now
+detects a narOS host (`CommandInterceptor.hostIsNarOS`, `/etc/os-release` `ID=naros`),
+registers the git/gh/command/shell report routes for those runs, and merges `hookEnv`
+(tracer off, `legacyShell` lever honored) into the host spawn env pointed at the
+loopback approval server — so nash events flow to the feed, and git/gh observation on
+the runner arrives via `observeShellEvent`'s argv convergence rather than shims.
+Codex/Grok host runs still start no approval server; wiring them is a follow-up. M2: the `Gate`
 gained redirect/cmdsub/pipe hooks. nash reads back the affected byte range of
 every regular-file redirection (`>` head, `>>` delta, `<`/`2>`/`&>` head),
 captures heredoc/here-string inline, captures `$(…)` output, and **tees every
@@ -464,6 +472,18 @@ the tracer.
 `containers/nucleic-runner/Dockerfile` inherits everything from §7.1 via the base-image
 bump; `nucleicd` stays PID 1 (no ENTRYPOINT change). Runner-side execs that shell out pick
 up nash through the divert. Cloudflare registry push pipeline unchanged.
+
+**Implemented with narOS N3** (NAROS.md §7.2). The runner's one wrinkle vs the sandbox:
+its sessions are **host runs** (`RunSpec.container = nil` — the container is the sandbox),
+so no `ContainerSpec` seeding and no shims, and the containerized `hookEnv` merge never
+fires. Delivered instead: `CommandInterceptor.hostIsNarOS` (`/etc/os-release` `ID=naros`)
+keys a host-run variant in `ClaudeCodeBackend` — the report routes register and `hookEnv`
+(tracer off; `legacyShell` → `NUCLEIC_NASH_DISABLE=1` still honored) merges into the host
+spawn env, pointed at the run's loopback approval server. nash exec/data-flow events reach
+the feed as on any surface, and the §9.4 argv convergence (`observeShellEvent` → git/gh
+ops) substitutes for the absent shims. Codex/Grok host runs start no approval server
+today, so their runner sessions stay observation-silent — a follow-up, not a regression
+(they were equally silent pre-narOS).
 
 ### 7.4 Linux VM
 

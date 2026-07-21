@@ -314,6 +314,13 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // generated as background AFM work and persisted so relaunch reuses them.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN keywords TEXT;")
         }
+        migrator.registerMigration("v32-session-revert-epoch") { db in
+            // Monotonic count of transcript reverts (undo), bumped alongside the seq-counter
+            // reset so mirrors/caches can detect a revert they missed (see
+            // `Session.revertEpoch`). Existing rows start at 0 = never reverted.
+            try db.execute(
+                sql: "ALTER TABLE session ADD COLUMN revert_epoch INTEGER NOT NULL DEFAULT 0;")
+        }
         return migrator
     }
 
@@ -634,6 +641,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var model: String?
     var effort: String?
     var last_seq: Int64
+    var revert_epoch: Int64
     var transcript_path: String
     var native_transcript_path: String?
     var diff_files: Int?
@@ -681,6 +689,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         model = s.model
         effort = s.effort
         last_seq = Int64(s.lastSeq)
+        revert_epoch = Int64(s.revertEpoch)
         transcript_path = s.transcriptPath
         native_transcript_path = s.nativeTranscriptPath
         diff_files = s.diffStat?.filesChanged
@@ -733,6 +742,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             model: model,
             effort: effort,
             lastSeq: UInt64(max(0, last_seq)),
+            revertEpoch: UInt64(max(0, revert_epoch)),
             transcriptPath: transcript_path,
             nativeTranscriptPath: native_transcript_path,
             diffStat: diffStat,

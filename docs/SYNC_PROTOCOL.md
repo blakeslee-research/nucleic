@@ -22,7 +22,15 @@ layer is transport-agnostic.
    encrypted `Frame`s and the application messages inside them are identical.
 4. **Resumable & idempotent.** Every subscription is driven by the monotonic `seq` from the
    backend protocol. Reconnect → re-handshake → re-subscribe `sinceSeq` → catch up. No
-   message is required exactly once; consumers dedupe on `(sessionID, seq)`.
+   message is required exactly once; consumers dedupe on `(sessionID, seq)` — **within one
+   revert epoch**. A revert/undo truncates the transcript and resets the seq counter, so
+   post-revert turns reuse dropped seqs with different content; `SessionSummary.revertEpoch`
+   (a per-session monotonic revert count, also stamped on the transcript header and carried
+   on `transcriptReverted` / `transcriptFetchComplete`) is what scopes the dedupe. A device
+   holding events under a different epoch than the owner advertises must drop and refetch
+   them — every seq-gated merge below assumes epoch equality (the Mac mirror coordinator and
+   the phone cache both heal on mismatch; a nil epoch means "predates the field": legacy
+   behavior, tip-regression heals only).
 5. **Capability-scoped per device.** A paired device is granted a scope (`view` / `approve` /
    `control`). v1 iPhone = `approve`. The host enforces; the protocol carries it.
 
@@ -243,7 +251,12 @@ struct SessionSnapshot: Codable {
 - **Warm resubscribe** (`sinceSeq = k`): host replays events `> k` from the canonical
   transcript JSONL, then live-tails. Because the transcript is the source of truth
   (BACKEND_PROTOCOL §6), catch-up is just a file read from offset.
-- Client dedupes on `(sessionID, seq)`; replays are harmless.
+- Client dedupes on `(sessionID, seq)`; replays are harmless — but only within a revert
+  epoch (§1.4). A client that missed a revert (offline across it) detects the moved
+  `revertEpoch` on the next `sessionList`/`sessionUpdated` and rebuilds: drop the held copy,
+  refetch/resubscribe cold. Full-transcript fetches verify the holder's served epoch against
+  the owner's advertised one before committing, so a stale third-party holder (or a fetch
+  racing a fresh revert) is rejected rather than stitched in at reused seqs.
 
 ### 5.4 Approvals across multiple clients (first-responder-wins)
 

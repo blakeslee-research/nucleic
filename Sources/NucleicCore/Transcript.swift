@@ -18,6 +18,14 @@ public struct SessionHeader: Sendable, Codable, Equatable {
     public let model: String?
     public let nativeTranscriptPath: String?
     public let createdAt: Date
+    /// Monotonic count of reverts (undo) this transcript has undergone. A revert resets the seq
+    /// counter (`TranscriptWriter.truncate`), so seqs only identify content *within* one epoch;
+    /// stamping the epoch on line 0 makes the file self-describing — a mirror synced via a full
+    /// fetch (which ships this header verbatim) holds the epoch on disk, a re-serving holder
+    /// propagates it, and a session transfer carries it to the new owner. `nil` = written before
+    /// the field existed (equivalent to 0: never reverted, or provenance unknown). Optional and
+    /// version-neutral (`version` stays 1) so old builds read new files and vice versa.
+    public var revertEpoch: UInt64?
 
     public init(
         version: Int = 1,
@@ -27,7 +35,8 @@ public struct SessionHeader: Sendable, Codable, Equatable {
         worktree: WorktreePath,
         model: String? = nil,
         nativeTranscriptPath: String? = nil,
-        createdAt: Date
+        createdAt: Date,
+        revertEpoch: UInt64? = nil
     ) {
         self.version = version
         self.sessionID = sessionID
@@ -37,6 +46,7 @@ public struct SessionHeader: Sendable, Codable, Equatable {
         self.model = model
         self.nativeTranscriptPath = nativeTranscriptPath
         self.createdAt = createdAt
+        self.revertEpoch = revertEpoch
     }
 
     /// Encode/decode the header for the wire (full-transcript mesh sync carries it as opaque
@@ -122,16 +132,22 @@ public actor TranscriptWriter {
     }
 
     /// Rewrite the transcript so it ends at `events` (the session header on line 0 is
-    /// preserved verbatim), discarding everything after — used when the user reverts the
-    /// conversation to an earlier point. Events keep their existing canonical seqs; the
-    /// append cursor is repositioned to the new end and `lastSeq` reset, so the next turn
-    /// continues numbering cleanly. Append-only is the steady state (RUNTIME §2.1); this
-    /// is the one deliberate, user-initiated rewrite.
-    public func truncate(to events: [AgentEvent]) throws {
-        let existing = try Data(contentsOf: url)
-        let headerLine: Data =
-            existing.firstIndex(of: 0x0A).map { existing.subdata(in: existing.startIndex..<$0) }
-            ?? existing
+    /// preserved verbatim, or replaced by `header` when provided — the revert path stamps the
+    /// bumped `revertEpoch` there in the same rewrite), discarding everything after — used when
+    /// the user reverts the conversation to an earlier point. Events keep their existing
+    /// canonical seqs; the append cursor is repositioned to the new end and `lastSeq` reset, so
+    /// the next turn continues numbering cleanly. Append-only is the steady state (RUNTIME
+    /// §2.1); this is the one deliberate, user-initiated rewrite.
+    public func truncate(to events: [AgentEvent], header: SessionHeader? = nil) throws {
+        let headerLine: Data
+        if let header {
+            headerLine = try encoder.encode(header)
+        } else {
+            let existing = try Data(contentsOf: url)
+            headerLine =
+                existing.firstIndex(of: 0x0A).map { existing.subdata(in: existing.startIndex..<$0) }
+                ?? existing
+        }
         var out = headerLine
         out.append(0x0A)
         for event in events {
@@ -180,8 +196,10 @@ public enum TranscriptHeaderRewriter {
     }
 
     /// Build the destination header from a received one: keep the identity fields (version,
-    /// sessionID, backend, model, createdAt), point `worktree`/`nativeTranscriptPath` at the
-    /// destination's recomputed paths, and set `backendSessionID` (nil ⇒ fresh-context fallback).
+    /// sessionID, backend, model, createdAt, revertEpoch — the new owner must *continue* the
+    /// revert counter, not restart it, or every existing mirror would read as diverged), point
+    /// `worktree`/`nativeTranscriptPath` at the destination's recomputed paths, and set
+    /// `backendSessionID` (nil ⇒ fresh-context fallback).
     public static func destinationHeader(
         from source: SessionHeader, worktree: WorktreePath,
         nativeTranscriptPath: String?, backendSessionID: String?
@@ -194,7 +212,8 @@ public enum TranscriptHeaderRewriter {
             worktree: worktree,
             model: source.model,
             nativeTranscriptPath: nativeTranscriptPath,
-            createdAt: source.createdAt)
+            createdAt: source.createdAt,
+            revertEpoch: source.revertEpoch)
     }
 }
 
@@ -205,6 +224,16 @@ public struct TranscriptReader: Sendable {
 
     public init(url: URL) {
         self.url = url
+    }
+
+    /// Decode just line 0 — for callers that need the header (e.g. the revert path stamping
+    /// `revertEpoch`, the fetch server attaching it) without paying to decode every event.
+    public func readHeader() throws -> SessionHeader {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let data = try Data(contentsOf: url)
+        let line = data.firstIndex(of: 0x0A).map { data.subdata(in: data.startIndex..<$0) } ?? data
+        return try decoder.decode(SessionHeader.self, from: line)
     }
 
     public func read() throws -> (header: SessionHeader, events: [AgentEvent]) {

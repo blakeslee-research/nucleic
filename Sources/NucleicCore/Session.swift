@@ -87,6 +87,12 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// Reasoning effort passed via `--effort` (low/medium/high/xhigh/max; nil = default).
     public var effort: String?
     public var lastSeq: UInt64
+    /// Monotonic count of transcript reverts (undo) this session has performed. Bumped by
+    /// `SessionController.revert` alongside the seq-counter reset and stamped into the
+    /// transcript header, so devices holding a copy can tell "the transcript was rewritten and
+    /// these seqs were reissued" apart from ordinary growth (SessionSummary.revertEpoch carries
+    /// it on the wire; mirrors/caches heal on mismatch). 0 = never reverted.
+    public var revertEpoch: UInt64
     public var transcriptPath: String
     public var nativeTranscriptPath: String?
     public var diffStat: DiffStat?
@@ -212,6 +218,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         model: String? = nil,
         effort: String? = nil,
         lastSeq: UInt64 = 0,
+        revertEpoch: UInt64 = 0,
         transcriptPath: String,
         nativeTranscriptPath: String? = nil,
         diffStat: DiffStat? = nil,
@@ -258,6 +265,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.model = model
         self.effort = effort
         self.lastSeq = lastSeq
+        self.revertEpoch = revertEpoch
         self.transcriptPath = transcriptPath
         self.nativeTranscriptPath = nativeTranscriptPath
         self.diffStat = diffStat

@@ -516,6 +516,12 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     public let title: String
     public let branch: String
     public let lastSeq: UInt64
+    /// Monotonic count of transcript reverts (undo) this session has performed. A revert resets
+    /// the seq counter, so `(sessionID, seq)` only identifies content *within* one epoch — a
+    /// receiver holding events under a different epoch than the owner advertises must drop and
+    /// refetch them (its copy may hold pre-revert content at reused seqs). 0 = never reverted;
+    /// `nil` = a host that predates the field (no comparison possible — legacy behavior).
+    public let revertEpoch: UInt64?
     public let diffStat: DiffStat?
     public let pendingApprovalCount: Int
     /// When the active pending block is an `AskUserQuestion`, the number of questions it
@@ -576,7 +582,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     public init(
         sessionID: SessionID, projectID: String, projectName: String, backend: BackendID,
         status: SessionStatus, disposition: TurnDisposition? = nil, title: String, branch: String,
-        lastSeq: UInt64, diffStat: DiffStat?, pendingApprovalCount: Int = 0,
+        lastSeq: UInt64, revertEpoch: UInt64? = nil, diffStat: DiffStat?,
+        pendingApprovalCount: Int = 0,
         pendingQuestionCount: Int? = nil,
         firstApprovalID: ApprovalID? = nil, firstApprovalIsHighRisk: Bool? = nil,
         favorite: Bool = false, archived: Bool = false, queuedMessage: String? = nil,
@@ -595,6 +602,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.title = title
         self.branch = branch
         self.lastSeq = lastSeq
+        self.revertEpoch = revertEpoch
         self.diffStat = diffStat
         self.pendingApprovalCount = pendingApprovalCount
         self.pendingQuestionCount = pendingQuestionCount
@@ -618,7 +626,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case sessionID, projectID, projectName, backend, status, disposition, title, branch
-        case lastSeq, diffStat, pendingApprovalCount, pendingQuestionCount
+        case lastSeq, revertEpoch, diffStat, pendingApprovalCount, pendingQuestionCount
         case firstApprovalID, firstApprovalIsHighRisk, favorite, archived, queuedMessage
         case queuedMessages
         case model, effort, auto, autoShip, shipBranch, contextInputTokens, updatedAt
@@ -637,6 +645,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.title = try c.decode(String.self, forKey: .title)
         self.branch = try c.decode(String.self, forKey: .branch)
         self.lastSeq = try c.decode(UInt64.self, forKey: .lastSeq)
+        self.revertEpoch = try c.decodeIfPresent(UInt64.self, forKey: .revertEpoch)
         self.diffStat = try c.decodeIfPresent(DiffStat.self, forKey: .diffStat)
         self.pendingApprovalCount = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalCount) ?? 0
         self.pendingQuestionCount = try c.decodeIfPresent(Int.self, forKey: .pendingQuestionCount)
@@ -738,10 +747,16 @@ public struct EventBatch: Sendable, Codable, Equatable {
 public struct TranscriptReverted: Sendable, Codable, Equatable {
     public let sessionID: SessionID
     public let throughSeq: UInt64
+    /// The session's revert epoch *after* this revert (see `SessionSummary.revertEpoch`). A
+    /// receiver that truncates to `throughSeq` records this as its held epoch, so the next
+    /// reconcile pass doesn't mistake its (now converged) copy for one that missed the revert.
+    /// `nil` from a host that predates the field.
+    public let revertEpoch: UInt64?
 
-    public init(sessionID: SessionID, throughSeq: UInt64) {
+    public init(sessionID: SessionID, throughSeq: UInt64, revertEpoch: UInt64? = nil) {
         self.sessionID = sessionID
         self.throughSeq = throughSeq
+        self.revertEpoch = revertEpoch
     }
 }
 

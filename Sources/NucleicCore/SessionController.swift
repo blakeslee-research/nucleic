@@ -1299,7 +1299,21 @@ public actor SessionController {
             _ = Self.truncateNativeTranscript(at: nativePath, keepingRealUserPrompts: retainedUserTurns)
         }
 
-        try? await transcript.truncate(to: retained)
+        // Bump the revert epoch before the rewrite: the seq counter resets below, so the seqs
+        // being dropped will be *reissued* with different content — the epoch is how a device
+        // holding a copy (mirror/offline cache) that missed this revert tells its overlap is
+        // stale (SessionSummary.revertEpoch; mirror/cache heal on mismatch). Stamp it into the
+        // transcript header in the same rewrite so the file itself carries it to mirrors and
+        // across transfers; if the header can't be read the row still advances and the owner's
+        // serve path re-stamps the header epoch from the row.
+        session.revertEpoch += 1
+        let header = (try? TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath))
+            .readHeader()).map { h in
+                var h = h
+                h.revertEpoch = session.revertEpoch
+                return h
+            }
+        try? await transcript.truncate(to: retained, header: header)
 
         history = retained
         userTurnCount = retainedUserTurns

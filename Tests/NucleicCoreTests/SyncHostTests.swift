@@ -552,6 +552,34 @@ import NucleicProtocol
         await host.stop()
     }
 
+    /// A revert/undo must reach a device that is *not* subscribed to that session — it may still
+    /// hold a background copy (a peer Mac's proactive mirror, a phone's offline cache) that has to
+    /// shrink to the new tip. Unlike `.events`/`.approvalRequested` (which are subscriber-scoped),
+    /// `.transcriptReverted` fans out to every connection. Regression for undo not converging on
+    /// devices that mirror a session without viewing it.
+    @Test func transcriptRevertReachesNonSubscribers() async throws {
+        let sid = SessionID(rawValue: "s1")
+        let bridge = FakeSyncBridge(sessions: [summary("s1")], snapshots: [sid: snapshot(for: "s1")])
+        let (host, _, client, recorder, _) = try await makePaired(bridge: bridge)
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        // Deliberately do NOT subscribe: this connection is a background mirror holder.
+        await bridge.push(.transcriptReverted(sid, throughSeq: 3, revertEpoch: 2))
+
+        let got = await recorder.waitFor {
+            if case .transcriptReverted = $0 { return true } else { return false }
+        }
+        guard case .transcriptReverted(let reverted) = got else {
+            Issue.record("no transcriptReverted push to a non-subscriber"); return
+        }
+        #expect(reverted.sessionID == sid)
+        #expect(reverted.throughSeq == 3)
+        // The owner's post-revert epoch rides along so the receiver's (truncated) copy records
+        // it and isn't re-healed as "missed this revert" on the next reconcile.
+        #expect(reverted.revertEpoch == 2)
+        await host.stop()
+    }
+
     @Test func sendInputReachesHost() async throws {
         let sid = SessionID(rawValue: "s1")
         let bridge = FakeSyncBridge(sessions: [summary("s1")])

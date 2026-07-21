@@ -771,7 +771,18 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Git-interceptor bridge (Nucleic Control containers): the in-container `git` shim
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
-            if run.container?.installGitInterceptor == true {
+            //
+            // A host run on a narOS host takes the same routes (docs/NAROS.md N3): on the
+            // Covalence runner image the container IS the sandbox (`RunSpec.container = nil`),
+            // no shims are seeded, but `/bin/sh` is nash by the base's divert — so the shell
+            // route is that surface's whole interception layer, and the git/gh convergence in
+            // `AppStore.observeShellEvent` (nash exec events whose argv head is git/gh feed
+            // `observeGitOp`/`observeGhOp`, docs/NASH.md §9.4) restores git/gh observation the
+            // shims provide elsewhere. The git/gh/command routes are registered alongside for
+            // uniformity; without shims they simply stay idle.
+            if run.container?.installGitInterceptor == true
+                || (run.container == nil && CommandInterceptor.hostIsNarOS)
+            {
                 await server.registerGitReport(token: token) { [weak self] call in
                     Task { await self?.handleGitReport(call) }
                 }
@@ -970,6 +981,22 @@ public actor ClaudeCodeBackend: AgentBackend {
                 var hostEnv = Self.pinnedChildEnv
                     .merging(run.extraEnv) { _, new in new }
                     .merging(hostManagedGitEnv) { _, new in new }
+                // narOS host (the Covalence runner container — docs/NAROS.md N3): the spawned
+                // agent's `/bin/sh` IS nash (forced by the base image's divert), so point the
+                // shell observation env at this run's loopback approval server — exec/data-flow
+                // events reach the feed exactly as a containerized run's do (docs/NASH.md §6.2,
+                // §7.3), including the `legacyShell` lever's `NUCLEIC_NASH_DISABLE=1`. The git/gh
+                // hook vars ride along inertly (no shims on this surface; real git ignores them)
+                // and the bash tracer stays off — its trace script is container-seeded and absent
+                // here. On every other host (macOS, non-narOS Linux) this branch is skipped and
+                // the env unchanged.
+                if CommandInterceptor.hostIsNarOS {
+                    hostEnv.merge(
+                        CommandInterceptor.hookEnv(
+                            host: controlHost, port: port, token: token,
+                            sessionID: run.sessionID, commandTracing: false)
+                    ) { _, new in new }
+                }
                 // Host-run `claude` reads its OWN credential store, not Nucleic's mediated login, so a
                 // stale external login fails auth ("OAuth session expired and could not be refreshed").
                 // Inject the token the user signed into through Nucleic (refreshed on demand) so a

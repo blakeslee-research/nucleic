@@ -38,6 +38,11 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
     /// True while a redial loop is live — the single-flight guard (two concurrent loops
     /// would double-dial and double-report status).
     private var redialing = false
+    /// Bumped on each (re)start of the redial loop. A `networkPathChanged` kick cancels the
+    /// backing-off loop and starts a fresh one; this stamps the generations so the cancelled
+    /// loop — which may still be mid-`dial()` — neither installs its late-arriving socket over
+    /// the new loop's nor unlatches the `redialing` flag the new loop now owns.
+    private var redialGeneration = 0
     private var stopped = false
 
     /// How often the watchdog checks that a disconnected listener is actually redialing.
@@ -221,22 +226,38 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
     }
 
     /// The lock-held half of `redial()` — for callers (`start`) already inside the lock.
-    private func redialLocked() {
+    /// `immediate` (a `networkPathChanged` kick) skips the initial backoff so the first dial
+    /// fires now instead of sitting out the redial cadence.
+    private func redialLocked(immediate: Bool = false) {
         guard !stopped, !redialing else { return }
         redialing = true
+        redialGeneration &+= 1
+        let generation = redialGeneration
         redialTask = Task { [weak self] in
-            defer { self?.locked { self?.redialing = false } }
+            // Clear the single-flight flag only if we're still the current loop: a
+            // `networkPathChanged` kick supersedes us with a fresh loop that already owns
+            // `redialing`, so our (cancelled) exit must not unlatch it.
+            defer { self?.locked { if self?.redialGeneration == generation { self?.redialing = false } } }
             var attempt = 0
+            var settleFirst = !immediate
             while let self, !Task.isCancelled {
                 if self.locked({ self.stopped }) { return }
-                attempt += 1
-                try? await Task.sleep(for: self.retryDelay(attempt))
+                // Back off before each dial — except the first dial of a path-change kick,
+                // which is the whole point: don't sit out the remaining backoff (up to 30s).
+                if settleFirst {
+                    attempt += 1
+                    try? await Task.sleep(for: self.retryDelay(attempt))
+                }
+                settleFirst = true
                 if Task.isCancelled { return }
                 do {
                     let socket = try await self.dial()
                     let stillWanted = self.locked {
-                        if !self.stopped { self.socket = socket }
-                        return !self.stopped
+                        // A superseding kick (newer generation) or a stop raced our dial —
+                        // drop the socket we just opened rather than install it over theirs.
+                        guard !self.stopped, self.redialGeneration == generation else { return false }
+                        self.socket = socket
+                        return true
                     }
                     if !stillWanted {
                         socket.close()
@@ -252,6 +273,24 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// A network path change (Wi-Fi ⇄ wired ⇄ cellular, or offline → online) just fired. If the
+    /// room socket is down, dial *now* rather than sitting out the redial loop's backoff (up to
+    /// 30s) or the watchdog interval (45s) — that idle window is exactly when a cellular/WAN
+    /// device finds the room hostless and can't reach this Mac. A live socket is left untouched:
+    /// the `RelayWebSocket` keepalive ping reaps a silently-orphaned one within an interval, and
+    /// recycling a healthy socket would needlessly tear down every relayed device channel.
+    public func networkPathChanged() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, socket == nil else { return }
+        // Supersede any backing-off loop with one that dials immediately. Cancel it, drop the
+        // single-flight latch, then restart: `redialLocked` bumps the generation, so the
+        // cancelled loop can neither install a late socket nor unlatch the new loop's `redialing`.
+        redialTask?.cancel()
+        redialing = false
+        redialLocked(immediate: true)
     }
 
     // MARK: - Channel callbacks

@@ -314,6 +314,11 @@ import Testing
         #expect(try roundTrip(HostMsg.transcriptReverted(reverted)) == .transcriptReverted(reverted))
         let cleared = TranscriptReverted(sessionID: SessionID(rawValue: "s1"), throughSeq: 0)
         #expect(try roundTrip(HostMsg.transcriptReverted(cleared)) == .transcriptReverted(cleared))
+        // The owner's post-revert epoch rides along; absent (an old host) it decodes nil.
+        let stamped = TranscriptReverted(
+            sessionID: SessionID(rawValue: "s1"), throughSeq: 42, revertEpoch: 3)
+        #expect(try roundTrip(stamped) == stamped)
+        #expect(try roundTrip(reverted).revertEpoch == nil)
     }
 
     /// An old client decoding a host message with a tag it doesn't know must degrade to

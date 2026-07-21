@@ -267,6 +267,39 @@ import NucleicProtocol
         #expect(attempts.total <= 7)
     }
 
+    /// Coming back online must redial the room socket *now*, not sit out the redial backoff
+    /// (up to 30s) or the watchdog interval — that idle window is exactly when a cellular/WAN
+    /// device finds the room hostless. The loop is parked on a 60s backoff; `networkPathChanged`
+    /// supersedes it with an immediate dial that connects well inside that window.
+    @Test func networkPathChangeRedialsImmediately() async throws {
+        let socket = FakeRoomSocket()
+        let attempts = Counter()
+        let listener = RelayListener(
+            dial: { _ = attempts.next(); return socket },
+            retryDelay: { _ in .seconds(60) },   // a parked loop can't dial in the test window
+            watchdogInterval: .seconds(60))       // rule out the watchdog doing the reconnect
+        _ = try listener.start()                  // no connect() → parked in backoff, disconnected
+
+        // Let the redial loop reach its 60s sleep, and confirm it hasn't dialed on its own.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!listener.isConnected)
+        #expect(attempts.total == 0)
+
+        listener.networkPathChanged()
+        for _ in 0..<200 where !listener.isConnected {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(listener.isConnected)
+
+        // A kick while already connected is a no-op — it must not recycle the live socket.
+        listener.networkPathChanged()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(listener.isConnected)
+        #expect(!socket.closed)
+
+        listener.stop()
+    }
+
     final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var value = 0

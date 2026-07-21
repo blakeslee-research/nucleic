@@ -572,6 +572,42 @@ struct ContainerSandboxTests {
         #expect(ProjectSandbox.legacyImage == "ghcr.io/abkslm/nucleic-sandbox:v7")
     }
 
+    /// The narOS version lockstep (NAROS.md §8): `os/VERSION` is the one version constant, and
+    /// both in-tree pins must carry it — the sandbox default image tag (`Project.swift`) and the
+    /// runner Dockerfile's `NAROS_VERSION` base arg (N3; also asserted by runner-image.yml's CI
+    /// preflight, but catching a drifted pin here means it never leaves a local build).
+    @Test func narosVersionLockstepAcrossPins() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // ContainerSandboxTests.swift
+            .deletingLastPathComponent()  // NucleicCoreTests
+            .deletingLastPathComponent()  // Tests
+        let version = try String(
+            contentsOf: repoRoot.appendingPathComponent("os/VERSION"), encoding: .utf8
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(!version.isEmpty)
+        #expect(ProjectSandbox.defaultImage == "ghcr.io/abkslm/naros-agent:\(version)")
+        let runnerDockerfile = try String(
+            contentsOf: repoRoot.appendingPathComponent("containers/nucleic-runner/Dockerfile"),
+            encoding: .utf8)
+        #expect(runnerDockerfile.contains("ARG NAROS_VERSION=\(version)\n"))
+        #expect(runnerDockerfile.contains("FROM ghcr.io/abkslm/naros-agent:${NAROS_VERSION}"))
+    }
+
+    /// narOS host detection (NAROS.md N3): on the Covalence runner image the host-of-record
+    /// container is itself narOS (`RunSpec.container = nil` — no seeding step), and the host-run
+    /// backends key nash observation wiring off `ID=naros`. The parse must ignore `ID_LIKE`
+    /// (narOS sets `ID_LIKE=debian`; a debian-derived *other* distro must not match) and accept
+    /// the quoted form.
+    @Test func narosOsReleaseDetection() {
+        #expect(
+            CommandInterceptor.isNarOSRelease(
+                "PRETTY_NAME=\"narOS 26.07\"\nID=naros\nID_LIKE=debian\nVARIANT_ID=runner\n"))
+        #expect(CommandInterceptor.isNarOSRelease("ID=\"naros\"\n"))
+        #expect(!CommandInterceptor.isNarOSRelease("ID=debian\nID_LIKE=naros\n"))
+        #expect(!CommandInterceptor.isNarOSRelease("PRETTY_NAME=\"Debian\"\nID=debian\n"))
+        #expect(!CommandInterceptor.isNarOSRelease(""))
+    }
+
     // MARK: - sandbox build-environment guidance
 
     /// With host-exec available the guidance must (a) state the container lacks the Swift/Xcode

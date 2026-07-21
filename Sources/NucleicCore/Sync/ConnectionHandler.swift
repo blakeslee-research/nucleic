@@ -743,7 +743,7 @@ actor ConnectionHandler {
                 requestID: req.requestID, sessionID: req.sessionID, reason: .unsupportedFormat)))
             return
         }
-        guard let (header, events) =
+        guard let (header, revertEpoch, events) =
             await bridge.transcriptEvents(req.sessionID, afterSeq: req.afterSeq)
         else {
             send(.transcriptUnavailable(TranscriptUnavailable(
@@ -767,7 +767,8 @@ actor ConnectionHandler {
         if req.afterSeq == 0, let header { headerJSON = try? header.encodedForWire() }
         send(.transcriptFetchComplete(TranscriptFetchComplete(
             requestID: req.requestID, sessionID: req.sessionID,
-            throughSeq: events.last?.seq ?? req.afterSeq, headerJSON: headerJSON)))
+            throughSeq: events.last?.seq ?? req.afterSeq, headerJSON: headerJSON,
+            revertEpoch: revertEpoch)))
     }
 
     /// Answer a `castSubscribe` (mesh casting): record the subscription (live casts flow from
@@ -831,13 +832,21 @@ actor ConnectionHandler {
             if subscriptions[sid] != nil, !summaries.isEmpty {
                 send(.toolSummaries(ToolSummaryBatch(sessionID: sid, summaries: summaries)))
             }
-        case .transcriptReverted(let sid, let throughSeq):
-            // A revert/undo truncated the transcript. Only viewers subscribed to this session care;
-            // scope it like `.events`. Verbosity is irrelevant — a revert is a structural change
-            // every subscriber must apply, so even a statusOnly subscriber gets it.
-            if subscriptions[sid] != nil {
-                send(.transcriptReverted(TranscriptReverted(sessionID: sid, throughSeq: throughSeq)))
-            }
+        case .transcriptReverted(let sid, let throughSeq, let revertEpoch):
+            // A revert/undo truncated the transcript. Send it to EVERY device, not just this
+            // session's live subscribers — unlike `.events` (a firehose only a viewer wants), a
+            // revert is a tiny structural fact any device holding a *copy* must apply. Peer Macs
+            // proactively mirror sessions they aren't viewing (via `fetchTranscript`, which never
+            // registers a subscription), and phones keep an offline `SessionCache`; both truncate
+            // that stored copy on receipt (`applyPeerRevert`/`SessionCache.truncateEvents`) whether
+            // or not the session is on screen. Scoping to subscribers left those background copies
+            // holding the reverted tail — a later open re-seeded it through the grow-only merge, and
+            // the mirror coordinator only ever *grows* a mirror, so nothing healed it. Broadcasting
+            // unconditionally (like `.sessionUpdated`/`.sessionList`) is what makes undo converge
+            // across the mesh; the message is a `(sessionID, throughSeq)` pair, so the fan-out is
+            // cheap and a no-op on any device that holds nothing for `sid`.
+            send(.transcriptReverted(TranscriptReverted(
+                sessionID: sid, throughSeq: throughSeq, revertEpoch: revertEpoch)))
         case .macPairRequested(let req):
             // Forward a Mac-pair confirm to control-scope clients so the phone that shared the join
             // code can approve it. Old clients ignore the unknown tag; a view/approve-scope client

@@ -93,6 +93,11 @@ final class HostConnection {
         /// (the one callback that *shrinks* the on-screen transcript). Carries the sessionID so
         /// RemoteStore can confirm it's still the open one before mutating.
         var openReverted: (SessionID, UInt64) -> Void = { _, _ in }
+        /// Any session was reverted on the owner (open or not) — fired alongside the truncation
+        /// handling so RemoteStore can record the owner's post-revert epoch as applied. That
+        /// record is what stops the summary-level missed-revert heal from re-dropping a cache
+        /// this live message already truncated precisely.
+        var transcriptReverted: (TranscriptReverted) -> Void = { _ in }
         /// A background transcript prefetch finished — everything it fetched (empty when the
         /// host had nothing / the fetch died with the connection). RemoteStore merges it into
         /// the offline cache and starts the next queued prefetch either way.
@@ -794,6 +799,9 @@ final class HostConnection {
             break
         case .transcriptReverted(let reverted):
             // The owner reverted/undid this chat — the transcript was truncated to `throughSeq`.
+            // Tell RemoteStore first (it records the applied revert epoch so the summary-level
+            // missed-revert heal knows this device converged via this precise path).
+            callbacks.transcriptReverted(reverted)
             if reverted.sessionID == openSessionID {
                 // On screen: drop our cursor/dedup state for the dropped seqs (so a warm-resubscribe
                 // replays from the new tip, not the stale one) and have RemoteStore shrink the live
