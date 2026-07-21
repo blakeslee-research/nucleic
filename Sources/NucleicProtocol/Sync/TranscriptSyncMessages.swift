@@ -79,14 +79,22 @@ public struct TranscriptFetchComplete: Sendable, Codable, Equatable {
     public let sessionID: SessionID
     public let throughSeq: UInt64
     public let headerJSON: Data?
+    /// The holder's revert epoch for this session at serve time (see
+    /// `SessionSummary.revertEpoch`), on full fetches *and* top-ups. The requester compares it
+    /// against the owner's advertised epoch before committing, so a fetch that raced a revert —
+    /// or a holder re-serving a stale mirror — is rejected instead of stitched onto the mirror
+    /// at reused seqs. `nil` from a holder that predates the field (no verification possible).
+    public let revertEpoch: UInt64?
 
     public init(
-        requestID: String, sessionID: SessionID, throughSeq: UInt64, headerJSON: Data? = nil
+        requestID: String, sessionID: SessionID, throughSeq: UInt64, headerJSON: Data? = nil,
+        revertEpoch: UInt64? = nil
     ) {
         self.requestID = requestID
         self.sessionID = sessionID
         self.throughSeq = throughSeq
         self.headerJSON = headerJSON
+        self.revertEpoch = revertEpoch
     }
 }
 

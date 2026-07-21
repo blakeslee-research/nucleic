@@ -22,6 +22,13 @@ public actor TranscriptMirrorStore {
         let sourceDeviceID: String
         let url: URL
         var heldSeq: UInt64
+        /// The revert epoch this mirror was synced at, from the mirror file's own header (line 0
+        /// — the full fetch ships the owner's header verbatim, so the file self-describes). The
+        /// coordinator compares it against the owner's advertised `SessionSummary.revertEpoch`:
+        /// a mismatch means a revert happened that this mirror missed, so its events at reused
+        /// seqs may be stale even when `heldSeq <=` the owner's tip. `nil` = written before the
+        /// epoch existed (or by an old build that stripped it) — provenance unknown.
+        var revertEpoch: UInt64?
     }
 
     /// Lazily built on first access by scanning `root`. `nil` until then.
@@ -35,6 +42,12 @@ public actor TranscriptMirrorStore {
     /// `afterSeq` cursor a top-up fetch resumes from.
     public func heldSeq(_ id: SessionID) -> UInt64 {
         ensureIndex()[id]?.heldSeq ?? 0
+    }
+
+    /// The revert epoch the mirror for `id` was synced at (from its header), or `nil` when no
+    /// mirror exists / the mirror predates epoch stamping. See `Entry.revertEpoch`.
+    public func heldEpoch(_ id: SessionID) -> UInt64? {
+        ensureIndex()[id]?.revertEpoch
     }
 
     /// The mirror transcript file for `id`, if one exists — the on-disk source a non-owning peer
@@ -73,7 +86,9 @@ public actor TranscriptMirrorStore {
             held = event.seq
         }
         try await writer.close()
-        map[id] = Entry(sourceDeviceID: sourceDeviceID, url: fileURL, heldSeq: held)
+        map[id] = Entry(
+            sourceDeviceID: sourceDeviceID, url: fileURL, heldSeq: held,
+            revertEpoch: header.revertEpoch)
         index = map
         return held
     }
@@ -102,15 +117,25 @@ public actor TranscriptMirrorStore {
     /// Truncate the mirror for `id` to `throughSeq` — drop every event with `seq > throughSeq`,
     /// so a peer's revert/undo (full-transcript mesh sync) converges here instead of leaving the
     /// mirror holding the reverted tail. Rewrites the file in place, preserving line 0 (the header)
-    /// and the retained events, and resets the held cursor. A no-op (returns the current held seq)
-    /// when no mirror exists or it's already at/below `throughSeq`. `throughSeq == 0` keeps only the
-    /// header. Throws only on a read/rewrite failure — the caller can leave the stale mirror in
-    /// place and let the next full refetch overwrite it.
+    /// and the retained events, and resets the held cursor. `revertEpoch`, when the wire carried
+    /// it, is the owner's epoch *after* the revert — stamped into the rewritten header so this
+    /// (now converged) mirror doesn't read as having missed the revert on the next reconcile
+    /// pass; nil (an old host) leaves the header's epoch as-is. A truncate is applied even when
+    /// the mirror is already at/below `throughSeq` if the epoch needs stamping; a no-op otherwise
+    /// (returns the current held seq). `throughSeq == 0` keeps only the header. Throws only on a
+    /// read/rewrite failure — the caller can leave the stale mirror in place and let the next
+    /// full refetch overwrite it.
     @discardableResult
-    public func truncate(_ id: SessionID, throughSeq: UInt64) async throws -> UInt64 {
+    public func truncate(
+        _ id: SessionID, throughSeq: UInt64, revertEpoch: UInt64? = nil
+    ) async throws -> UInt64 {
         var map = ensureIndex()
-        guard let entry = map[id], entry.heldSeq > throughSeq else { return map[id]?.heldSeq ?? 0 }
-        let (header, events) = try TranscriptReader(url: entry.url).read()
+        guard let entry = map[id] else { return 0 }
+        let needsEpochStamp = revertEpoch != nil && entry.revertEpoch != revertEpoch
+        guard entry.heldSeq > throughSeq || needsEpochStamp else { return entry.heldSeq }
+        let (readHeader, events) = try TranscriptReader(url: entry.url).read()
+        var header = readHeader
+        if let revertEpoch { header.revertEpoch = revertEpoch }
         let retained = events.filter { $0.seq <= throughSeq }
         // Rewrite from scratch: `TranscriptWriter(url:header:)` recreates the file with the header
         // as line 0, then the retained events are re-appended verbatim (their canonical seqs stand).
@@ -123,6 +148,7 @@ public actor TranscriptMirrorStore {
         try await writer.close()
         var updated = entry
         updated.heldSeq = held
+        updated.revertEpoch = header.revertEpoch
         map[id] = updated
         index = map
         return held
@@ -170,7 +196,8 @@ public actor TranscriptMirrorStore {
                 let id = SessionID(rawValue: sessionDir.lastPathComponent)
                 map[id] = Entry(
                     sourceDeviceID: deviceID, url: fileURL,
-                    heldSeq: Self.tailSeq(ofFileAt: fileURL))
+                    heldSeq: Self.tailSeq(ofFileAt: fileURL),
+                    revertEpoch: (try? TranscriptReader(url: fileURL).readHeader())?.revertEpoch)
             }
         }
         index = map

@@ -107,6 +107,10 @@ struct AppStoreSyncBridgeTests {
         let full = try #require(await store.transcriptEvents(sessionID, afterSeq: 0))
         #expect(full.header != nil)
         #expect(full.header?.sessionID == sessionID)
+        // A never-reverted session serves epoch 0 (and stamps it on the header) so requesters
+        // can verify against the advertised `SessionSummary.revertEpoch`.
+        #expect(full.revertEpoch == 0)
+        #expect(full.header?.revertEpoch == 0)
         #expect(full.events.count >= 2)
         #expect(full.events.contains {
             if case .assistantText(let c) = $0.kind { return c.text == "on it" } else { return false }

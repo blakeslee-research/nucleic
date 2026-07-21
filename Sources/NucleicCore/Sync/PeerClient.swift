@@ -282,7 +282,7 @@ public actor PeerClient {
     /// of the open-remote-session stream (which shrinks the on-screen view via `.reverted`); this
     /// converges the on-disk mirror even when the session isn't the one being viewed. Nil in
     /// tests/minimal hosts → the mirror is left for the next full refetch to overwrite.
-    private var revertHandler: (@Sendable (SessionID, UInt64, String) async -> Void)?
+    private var revertHandler: (@Sendable (SessionID, UInt64, UInt64?, String) async -> Void)?
     /// The cursors this device subscribes with — tips for **every origin it holds**, not just
     /// the dialed peer, so any holder tops up any origin (convergence-via-any-holder: B catches
     /// up on A's casts from C while A is offline). Nil → subscribe from zero.
@@ -423,8 +423,10 @@ public actor PeerClient {
     /// Route a peer's transcript revert/undo into the app so it can truncate any mirror it holds
     /// for that session (full-transcript mesh sync). The open-remote-session view is shrunk
     /// separately via the `.reverted` stream update; this keeps the on-disk mirror in step.
+    /// Parameters: sessionID, throughSeq, the owner's post-revert epoch (nil from an old host),
+    /// and the sending peer's deviceID.
     public func setRevertHandler(
-        _ handler: @escaping @Sendable (SessionID, UInt64, String) async -> Void
+        _ handler: @escaping @Sendable (SessionID, UInt64, UInt64?, String) async -> Void
     ) {
         revertHandler = handler
     }
@@ -1100,7 +1102,7 @@ public actor PeerClient {
                 if let sub = openSessionSub, sub.deviceID == deviceID, sub.sessionID == r.sessionID {
                     sub.continuation.yield(.reverted(throughSeq: r.throughSeq))
                 }
-                await revertHandler?(r.sessionID, r.throughSeq, deviceID)
+                await revertHandler?(r.sessionID, r.throughSeq, r.revertEpoch, deviceID)
             // Session transfer replies (mesh P5) — route to the active transfer channel for this
             // peer, if one is open. Dropped otherwise (no transfer in flight).
             case .transferAccept(let a): transferSinks[deviceID]?.yield(.accept(a))

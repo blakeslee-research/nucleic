@@ -80,10 +80,13 @@ public protocol SyncHostBridge: Sendable {
     /// (`ClientMsg.fetchTranscript`). Served from a live controller OR an on-disk transcript this
     /// device holds — owned, or mirrored from another device — so a peer that doesn't *run* the
     /// session can still serve its history. Returns nil when this device holds no transcript for
-    /// `id` (⇒ `transcriptUnavailable(notHeld)`). Defaulted nil so bridges that don't serve
-    /// transcripts keep compiling — they just shouldn't advertise `canSyncTranscripts`.
+    /// `id` (⇒ `transcriptUnavailable(notHeld)`). `revertEpoch` is this holder's revert epoch for
+    /// the session (`SessionSummary.revertEpoch`) — rides `TranscriptFetchComplete` so the
+    /// requester can verify the serve matches the owner's advertised transcript generation before
+    /// committing; nil when unknown (a pre-epoch transcript). Defaulted nil so bridges that don't
+    /// serve transcripts keep compiling — they just shouldn't advertise `canSyncTranscripts`.
     func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
-        -> (header: SessionHeader?, events: [AgentEvent])?
+        -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])?
 
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
@@ -291,7 +294,7 @@ extension SyncHostBridge {
     public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {}
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
-        -> (header: SessionHeader?, events: [AgentEvent])? { nil }
+        -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? { nil }
     public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }
@@ -396,8 +399,10 @@ public enum HostBroadcast: Sendable {
     /// `HostMsg.transcriptReverted` — not just this session's live subscribers — so any device that
     /// holds a stored copy (a peer Mac's proactive mirror, a phone's offline cache) *shrinks* it to
     /// the new tip instead of resurrecting the reverted tail on its next open. `throughSeq` is the
-    /// transcript's new tip (0 ⇒ the whole transcript was cleared).
-    case transcriptReverted(SessionID, throughSeq: UInt64)
+    /// transcript's new tip (0 ⇒ the whole transcript was cleared). `revertEpoch` is the session's
+    /// revert count *after* this revert — receivers record it as their held epoch so the next
+    /// reconcile pass knows their truncated copy converged (SessionSummary.revertEpoch).
+    case transcriptReverted(SessionID, throughSeq: UInt64, revertEpoch: UInt64?)
     /// A Mac is mid-pairing and needs allow/deny (mesh P4) — fanned out to control-scope clients so
     /// the phone that shared the join code can approve it (`HostMsg.macPairRequested`).
     case macPairRequested(WireMacPairRequest)

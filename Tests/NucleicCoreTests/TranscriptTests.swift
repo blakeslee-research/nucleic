@@ -47,6 +47,67 @@ import Testing
         #expect(readEvents.map(\.kind) == events)
     }
 
+    // MARK: revert epoch (truncate + header stamp)
+
+    @Test func truncateWithReplacementHeaderStampsLine0() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let header = SessionHeader(
+            sessionID: SessionID(rawValue: "t-session"), backend: .claudeCode,
+            worktree: "/tmp/wt", createdAt: Date(timeIntervalSince1970: 1_750_000_000))
+        let writer = try TranscriptWriter(url: url, header: header)
+        var appended: [AgentEvent] = []
+        for i in 1...5 {
+            appended.append(try await writer.append(makeEvent(
+                seq: 0,
+                kind: .assistantText(TextChunk(messageID: "m\(i)", text: "t\(i)", isPartial: false)))))
+        }
+
+        // The revert path: keep 1..3 and stamp the bumped epoch into line 0 in the same rewrite.
+        var stamped = header
+        stamped.revertEpoch = 1
+        try await writer.truncate(to: Array(appended.prefix(3)), header: stamped)
+
+        let (readBack, events) = try TranscriptReader(url: url).read()
+        #expect(readBack.revertEpoch == 1)
+        #expect(events.map(\.seq) == [1, 2, 3])
+
+        // `readHeader` decodes just line 0 to the same value.
+        #expect(try TranscriptReader(url: url).readHeader().revertEpoch == 1)
+
+        // The seq counter reset to the new tip — the next turn reuses seq 4 (why the epoch exists).
+        let next = try await writer.append(makeEvent(
+            seq: 0, kind: .assistantText(TextChunk(messageID: "m6", text: "new", isPartial: false))))
+        #expect(next.seq == 4)
+        try await writer.close()
+    }
+
+    @Test func headerWithoutRevertEpochDecodesAsNil() throws {
+        // A header written by a build that predates the field (or an old build that re-encoded
+        // one, stripping it) must decode cleanly as "epoch unknown". Encoding with a nil epoch
+        // omits the key entirely — byte-identical to a legacy header — so this round-trip is
+        // exactly the legacy-bytes case.
+        let legacy = SessionHeader(
+            sessionID: SessionID(rawValue: "t-session"), backend: .claudeCode,
+            worktree: "/tmp/wt", createdAt: Date(timeIntervalSince1970: 1_750_000_000))
+        let bytes = try legacy.encodedForWire()
+        #expect(!String(decoding: bytes, as: UTF8.self).contains("revertEpoch"))
+        #expect(try SessionHeader.decodeFromWire(bytes).revertEpoch == nil)
+    }
+
+    @Test func destinationHeaderCarriesRevertEpochAcrossTransfer() {
+        let source = SessionHeader(
+            sessionID: SessionID(rawValue: "t-session"), backend: .claudeCode,
+            worktree: "/src/wt", createdAt: Date(timeIntervalSince1970: 1_750_000_000),
+            revertEpoch: 3)
+        let dest = TranscriptHeaderRewriter.destinationHeader(
+            from: source, worktree: "/dst/wt", nativeTranscriptPath: nil, backendSessionID: nil)
+        // The new owner continues the revert counter — restarting at 0 would make every
+        // existing mirror of this session read as diverged.
+        #expect(dest.revertEpoch == 3)
+    }
+
     // MARK: header versioning + rewrite (mesh P5)
 
     @Test func rewriteHeaderRepointsPathsAndPreservesEvents() async throws {

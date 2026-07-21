@@ -21,14 +21,24 @@ public actor TranscriptSyncCoordinator {
         public let sessionID: SessionID
         /// The owner's current transcript tip — the target the mirror catches up to.
         public let lastSeq: UInt64
+        /// The owner's advertised revert epoch (`SessionSummary.revertEpoch`) — how many times
+        /// the transcript has been reverted/rewritten. A mirror synced at a different epoch holds
+        /// (potentially) stale content at reused seqs even when its cursor is at/below `lastSeq`,
+        /// so it must be healed, not topped up. `nil` = an owner that predates the field (no
+        /// epoch comparison possible; only the `held > lastSeq` heal applies).
+        public let revertEpoch: UInt64?
         /// Archived sessions are out of proactive scope — their mirror is dropped, not fetched.
         public let archived: Bool
         /// The device that owns/runs the session — the preferred (freshest) holder to fetch from.
         public let ownerDeviceID: String
 
-        public init(sessionID: SessionID, lastSeq: UInt64, archived: Bool, ownerDeviceID: String) {
+        public init(
+            sessionID: SessionID, lastSeq: UInt64, revertEpoch: UInt64? = nil,
+            archived: Bool, ownerDeviceID: String
+        ) {
             self.sessionID = sessionID
             self.lastSeq = lastSeq
+            self.revertEpoch = revertEpoch
             self.archived = archived
             self.ownerDeviceID = ownerDeviceID
         }
@@ -43,6 +53,15 @@ public actor TranscriptSyncCoordinator {
     /// once the fetch clears the guard, and tops it up.
     private var inFlight: Set<SessionID> = []
     private var activeCount = 0
+    /// The owner epoch each session was last *epoch-healed* at — the loop guard for a heal that
+    /// can't be confirmed. A heal refetches from any holder; an old-build holder re-serves a
+    /// header whose epoch was stripped at its own mirror write, so the refetched copy still can't
+    /// prove it matches the owner's epoch and would re-trigger the mismatch every tick. While the
+    /// owner itself is unreachable we heal once per advertised epoch and then hold what we got
+    /// (best effort); the owner appearing among the candidates bypasses this guard, and an
+    /// owner-served refetch stamps a definitive epoch that ends the cycle. In-memory only — a
+    /// relaunch retries at most one extra heal per session.
+    private var attemptedHealEpochs: [SessionID: UInt64] = [:]
 
     public init(
         mirrorStore: TranscriptMirrorStore,
@@ -56,8 +75,9 @@ public actor TranscriptSyncCoordinator {
     }
 
     /// Reconcile the mesh's active sessions against local mirrors: drop mirrors for archived
-    /// sessions, self-heal mirrors that outran the owner's tip (a revert we missed), and start
-    /// backfills (up to `maxConcurrent`) for active ones that are behind. `candidates` are the
+    /// sessions, self-heal mirrors that missed a revert (tip regression, or a revert-epoch
+    /// mismatch when the owner regrew past our cursor), and start backfills (up to
+    /// `maxConcurrent`) for active ones that are behind. `candidates` are the
     /// reachable holder deviceIDs to probe — the caller restricts these to LAN/Tailnet peers so
     /// proactive bulk sync never rides the metered relay.
     public func sync(sessions: [SessionRef], candidates: [String]) async {
@@ -68,15 +88,32 @@ public actor TranscriptSyncCoordinator {
             }
             guard activeCount < maxConcurrent, !inFlight.contains(ref.sessionID) else { continue }
             let held = await mirrorStore.heldSeq(ref.sessionID)
-            if held > ref.lastSeq {
-                // The owner's tip regressed *below* what we already hold — it reverted/undid the
-                // chat while we weren't receiving the live `.transcriptReverted` fan-out (offline,
-                // or on a transport that dropped it). We can't just truncate our tail to the new
-                // tip: a revert resets the canonical seq counter, so any turns the owner took after
-                // the revert reuse the dropped seqs with *different* content — our overlapping seqs
-                // may be stale. So drop the mirror and refetch the owner's authoritative history
-                // from scratch. This is what makes undo converge on a device that was offline when
-                // it happened; the live path (`AppStore.applyPeerRevert`) handles connected devices.
+            let diverged = await epochDiverged(ref)
+            if held > ref.lastSeq || diverged {
+                // A revert/undo we missed (offline, or a transport that dropped the live
+                // `.transcriptReverted` fan-out). Two detectors:
+                // - `held > lastSeq`: the owner's tip regressed below what we hold — the revert
+                //   dropped more than any regrowth added back.
+                // - epoch mismatch: the owner's advertised `revertEpoch` differs from the one our
+                //   mirror was synced at — catches the case tip arithmetic can't: the owner
+                //   reverted and then *regrew to the same length or longer*, reusing our held
+                //   seqs with different content.
+                // Either way we can't just truncate our tail to the new tip: a revert resets the
+                // canonical seq counter, so post-revert turns reuse the dropped seqs with
+                // *different* content — our overlapping seqs may be stale. So drop the mirror and
+                // refetch the owner's authoritative history from scratch. This is what makes undo
+                // converge on a device that was offline when it happened; the live path
+                // (`AppStore.applyPeerRevert`) handles connected devices.
+                // Epoch-only heals are guarded to run once per advertised epoch while the owner
+                // is unreachable (`attemptedHealEpochs`): a refetch from an old-build holder
+                // can't confirm the epoch, and re-dropping every tick would loop.
+                if held <= ref.lastSeq, let ownerEpoch = ref.revertEpoch,
+                    attemptedHealEpochs[ref.sessionID] == ownerEpoch,
+                    !candidates.contains(ref.ownerDeviceID)
+                { continue }
+                if let ownerEpoch = ref.revertEpoch {
+                    attemptedHealEpochs[ref.sessionID] = ownerEpoch
+                }
                 let holders = orderedCandidates(ref: ref, candidates: candidates)
                 inFlight.insert(ref.sessionID)
                 activeCount += 1
@@ -97,6 +134,22 @@ public actor TranscriptSyncCoordinator {
     /// Whether a backfill is currently running for `id` — for tests/observability.
     public func isFetching(_ id: SessionID) -> Bool { inFlight.contains(id) }
 
+    /// Whether the mirror for `ref` was synced at a different revert epoch than the owner now
+    /// advertises — the tip-independent "we missed a revert" detector. No mirror or no advertised
+    /// epoch (old owner) ⇒ false. A mirror with no recorded epoch (written before the field, or
+    /// through an old-build holder that stripped it) counts as diverged only when the owner has
+    /// ever reverted (`revertEpoch > 0`) — its history *may* include a rewrite we can't rule out;
+    /// a never-reverted session's old mirror is fine as-is.
+    private func epochDiverged(_ ref: SessionRef) async -> Bool {
+        guard let ownerEpoch = ref.revertEpoch, await mirrorStore.has(ref.sessionID) else {
+            return false
+        }
+        guard let heldEpoch = await mirrorStore.heldEpoch(ref.sessionID) else {
+            return ownerEpoch > 0
+        }
+        return heldEpoch != ownerEpoch
+    }
+
     // MARK: - Fetch
 
     private func runFetch(_ ref: SessionRef, held: UInt64, holders: [String]) async {
@@ -107,7 +160,8 @@ public actor TranscriptSyncCoordinator {
         activeCount -= 1
     }
 
-    /// Heal a mirror that outran the owner's tip (a missed revert): drop the stale copy, then
+    /// Heal a mirror that missed a revert (its cursor outran the owner's tip, or its revert
+    /// epoch mismatches the owner's): drop the stale copy, then
     /// refetch the owner's full history from scratch (`held: 0`). The drop comes *first* so that if
     /// every holder is unreachable we're left holding nothing — a later on-demand open refetches
     /// fresh — rather than continuing to serve the reverted tail. A successful full fetch rewrites
@@ -132,7 +186,9 @@ public actor TranscriptSyncCoordinator {
                 buffer.append(contentsOf: chunk.events)
             case .complete(let done):
                 let header = done.headerJSON.flatMap { try? SessionHeader.decodeFromWire($0) }
-                return await commit(ref, held: held, holder: holder, header: header, events: buffer)
+                return await commit(
+                    ref, held: held, holder: holder, header: header,
+                    servedEpoch: done.revertEpoch, events: buffer)
             case .unavailable, .disconnected:
                 return false
             }
@@ -142,8 +198,22 @@ public actor TranscriptSyncCoordinator {
 
     private func commit(
         _ ref: SessionRef, held: UInt64, holder: String,
-        header: SessionHeader?, events: [AgentEvent]
+        header: SessionHeader?, servedEpoch: UInt64?, events: [AgentEvent]
     ) async -> Bool {
+        // Verify the holder served the epoch the owner advertises before committing anything:
+        // a mismatch means the holder's copy predates (or postdates — the fetch raced a fresh
+        // revert) the transcript generation we're converging to, and stitching it in would plant
+        // stale content at reused seqs. Reject ⇒ the caller probes the next holder; the raced
+        // case self-corrects on the next reconcile tick against the new advertised epoch. An
+        // unknown epoch (old-build holder: nil `servedEpoch`, and a re-encoded mirror header that
+        // stripped the field) is accepted best-effort — `attemptedHealEpochs` keeps that from
+        // looping, and an owner-served fetch always carries a definitive epoch.
+        if let expected = ref.revertEpoch {
+            if let servedEpoch, servedEpoch != expected { return false }
+            if held == 0, let headerEpoch = header?.revertEpoch, headerEpoch != expected {
+                return false
+            }
+        }
         do {
             if held == 0 {
                 // A full fetch must carry the header so the mirror file's line 0 is faithful.

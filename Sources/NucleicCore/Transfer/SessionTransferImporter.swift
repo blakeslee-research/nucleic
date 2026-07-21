@@ -400,7 +400,10 @@ public actor SessionTransferImporter {
         let staged = draftSession(
             record: record, project: project, worktreePath: worktreePath,
             transcriptPath: destTranscript.path, backendSessionID: carriedBackendSessionID,
-            nativeTranscriptPath: destNativePath, arrivedFromDeviceID: entry.sourceDeviceID)
+            nativeTranscriptPath: destNativePath, arrivedFromDeviceID: entry.sourceDeviceID,
+            // Continue the source's revert counter (carried on the transcript header) — restarting
+            // at 0 would make every existing mirror of this session read as diverged.
+            revertEpoch: sourceHeader.revertEpoch ?? 0)
         entry.stagedSession = staged
 
         // 6. Persist the staged session to the staging dir so a destination relaunch (which loses
@@ -414,7 +417,7 @@ public actor SessionTransferImporter {
     private func draftSession(
         record: SessionTransferRecord, project: Project, worktreePath: String,
         transcriptPath: String, backendSessionID: String?, nativeTranscriptPath: String?,
-        arrivedFromDeviceID: String? = nil
+        arrivedFromDeviceID: String? = nil, revertEpoch: UInt64 = 0
     ) -> Session {
         Session(
             id: record.sessionID, projectID: project.id, backend: record.backend,
@@ -422,6 +425,7 @@ public actor SessionTransferImporter {
             status: record.lastSeq > 0 ? .awaitingInput : .idle,
             worktreePath: worktreePath, branch: record.branch, baseSHA: record.baseSHA,
             model: record.model, effort: record.effort, lastSeq: record.lastSeq,
+            revertEpoch: revertEpoch,
             transcriptPath: transcriptPath, nativeTranscriptPath: nativeTranscriptPath,
             arrivedFromDeviceID: arrivedFromDeviceID, arrivedAt: arrivedFromDeviceID == nil ? nil : now(),
             // Covalence: the management duty rides the transfer — the new owner keeps rebalancing.

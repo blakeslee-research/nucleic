@@ -6404,7 +6404,9 @@ public final class AppStore: ConflictArbiter {
         // them on the pre-revert transcript until a manual refresh. `.events` can only *grow* a
         // mirrored transcript, so the truncate rides its own `.transcriptReverted`; the trailing
         // `.sessionUpdated` carries the now-lower `lastSeq` so the sidebar/cursor converge too.
-        broadcast(.transcriptReverted(sessionID, throughSeq: snapshot.session.lastSeq))
+        broadcast(.transcriptReverted(
+            sessionID, throughSeq: snapshot.session.lastSeq,
+            revertEpoch: snapshot.session.revertEpoch))
         broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         return text
     }
@@ -7490,8 +7492,26 @@ public final class AppStore: ConflictArbiter {
         // before the live stream lands, and resume the subscription from what we already hold so
         // the host replays only the gap — no 200-event cap, no hole. With no mirror, `sinceSeq: 0`
         // pulls the whole transcript on demand (what the user opening a peer session expects).
+        //
+        // Revert-epoch guard: skip the seed when the mirror was synced at a different revert
+        // epoch than the owner now advertises — the mirror may hold pre-revert content at reused
+        // seqs, and the grow-only `.snapshot`/`.events` merges below would keep it on screen
+        // forever (the host only replays `seq > sinceSeq`). Opening unseeded renders the host's
+        // snapshot instead (the no-mirror experience) while the reconcile pass heals the mirror
+        // in the background. This closes the "user opens the session before the reconcile tick
+        // notices the missed revert" race.
         var seededSeq: UInt64 = 0
-        if let url = await mirrorStore.url(sessionID),
+        let ownerEpoch = meshPeers.first(where: { $0.deviceID == deviceID })?
+            .sessions.first(where: { $0.sessionID == sessionID })?.revertEpoch
+        let mirrorDiverged: Bool
+        if let ownerEpoch {
+            let heldEpoch = await mirrorStore.heldEpoch(sessionID)
+            mirrorDiverged = heldEpoch.map { $0 != ownerEpoch } ?? (ownerEpoch > 0)
+        } else {
+            mirrorDiverged = false
+        }
+        if !mirrorDiverged,
+           let url = await mirrorStore.url(sessionID),
            let mirrored = try? TranscriptReader(url: url).read().events, !mirrored.isEmpty {
             applyOpenTranscript(mirrored, for: sessionID)
             seededSeq = mirrored.last?.seq ?? 0
@@ -7540,12 +7560,17 @@ public final class AppStore: ConflictArbiter {
 
     /// Apply a peer's transcript revert/undo to our on-disk mirror (full-transcript mesh sync):
     /// truncate the mirror for `sessionID` down to `throughSeq` so a later open doesn't re-seed the
-    /// dropped tail. An actively-open peer session's on-screen view is shrunk separately by
+    /// dropped tail, and stamp the owner's post-revert epoch into the mirror's header so the next
+    /// reconcile pass reads this (now converged) copy as current instead of drop-and-refetching it.
+    /// An actively-open peer session's on-screen view is shrunk separately by
     /// `streamRemoteSession`'s `.reverted` branch; this keeps the persistent mirror in step even for
     /// sessions that aren't being viewed. Best-effort — a rewrite failure leaves the stale mirror,
-    /// which the next full refetch overwrites.
-    private func applyPeerRevert(_ sessionID: SessionID, throughSeq: UInt64, from deviceID: String) async {
-        _ = try? await mirrorStore.truncate(sessionID, throughSeq: throughSeq)
+    /// which the next epoch-mismatch heal or full refetch overwrites.
+    private func applyPeerRevert(
+        _ sessionID: SessionID, throughSeq: UInt64, revertEpoch: UInt64?, from deviceID: String
+    ) async {
+        _ = try? await mirrorStore.truncate(
+            sessionID, throughSeq: throughSeq, revertEpoch: revertEpoch)
     }
 
     /// A display-only `Session` reconstructed from a peer's mirrored summary (mesh session sync) — it
@@ -9330,8 +9355,9 @@ public final class AppStore: ConflictArbiter {
             })
         // Transcript revert/undo (full-transcript mesh sync): when a peer reverts a session, drop
         // the reverted tail from any mirror we hold for it so a later open doesn't re-seed it.
-        await client.setRevertHandler { [weak self] sessionID, throughSeq, deviceID in
-            await self?.applyPeerRevert(sessionID, throughSeq: throughSeq, from: deviceID)
+        await client.setRevertHandler { [weak self] sessionID, throughSeq, revertEpoch, deviceID in
+            await self?.applyPeerRevert(
+                sessionID, throughSeq: throughSeq, revertEpoch: revertEpoch, from: deviceID)
         }
         // Mesh dispatch: route peers' `chatStarted` acks into the requestID correlation map.
         await client.setChatStartedHandler { [weak self] outcome in
@@ -9472,6 +9498,7 @@ public final class AppStore: ConflictArbiter {
             for summary in peer.sessions {
                 refs.append(TranscriptSyncCoordinator.SessionRef(
                     sessionID: summary.sessionID, lastSeq: summary.lastSeq,
+                    revertEpoch: summary.revertEpoch,
                     archived: summary.archived, ownerDeviceID: peer.deviceID))
             }
         }
@@ -9779,6 +9806,7 @@ public final class AppStore: ConflictArbiter {
             title: session.title,
             branch: session.branch ?? "",
             lastSeq: session.lastSeq,
+            revertEpoch: session.revertEpoch,
             diffStat: session.diffStat,
             pendingApprovalCount: pendingApprovals.count,
             pendingQuestionCount: SessionSummary.questionCount(of: pendingApprovals.first),
@@ -10728,35 +10756,45 @@ extension AppStore: SyncHostBridge {
     /// file); a positive cursor returns only `seq > afterSeq` and no header (a top-up). Returns
     /// nil when this device holds no transcript for `id` (⇒ `transcriptUnavailable(notHeld)`).
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
-        -> (header: SessionHeader?, events: [AgentEvent])? {
+        -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? {
         func slice(_ all: [AgentEvent]) -> [AgentEvent] {
             afterSeq == 0 ? all : all.filter { $0.seq > afterSeq }
         }
 
-        // 1. Live controller.
+        // 1. Live controller. As the owner we serve the session row's revert epoch — the
+        // authoritative counter — and re-stamp it onto the served header, so a mirror built from
+        // this fetch records the exact epoch we advertise in summaries even if the on-disk
+        // header's stamp lagged (e.g. a failed header rewrite during a past revert).
         if !transferringSessions.contains(id), let controller = controllers[id] {
             let all = await controller.transcriptSoFar()
+            let session = await controller.snapshot.session
             var header: SessionHeader?
             if afterSeq == 0 {
-                let path = await controller.snapshot.session.transcriptPath
-                header = try? TranscriptReader(url: URL(fileURLWithPath: path)).read().header
+                header = try? TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath))
+                    .readHeader()
+                header?.revertEpoch = session.revertEpoch
             }
-            return (header, slice(all))
+            return (header, session.revertEpoch, slice(all))
         }
 
-        // 2. Owned on-disk transcript (session exists here but no live controller).
+        // 2. Owned on-disk transcript (session exists here but no live controller). The row's
+        // epoch is authoritative here too (same re-stamp as above).
         if let session = try? await database.loadSession(id: id) {
             let url = URL(fileURLWithPath: session.transcriptPath)
             if FileManager.default.fileExists(atPath: url.path),
-               let (header, all) = try? TranscriptReader(url: url).read() {
-                return (afterSeq == 0 ? header : nil, slice(all))
+               let (readHeader, all) = try? TranscriptReader(url: url).read() {
+                var header = readHeader
+                header.revertEpoch = session.revertEpoch
+                return (afterSeq == 0 ? header : nil, session.revertEpoch, slice(all))
             }
         }
 
-        // 3. Mirror synced from another device.
+        // 3. Mirror synced from another device — re-served with the epoch its own header was
+        // synced at (nil if it predates epoch stamping; the requester then can't verify and
+        // treats the copy as best-effort).
         if let url = await mirrorStore.url(id),
            let (header, all) = try? TranscriptReader(url: url).read() {
-            return (afterSeq == 0 ? header : nil, slice(all))
+            return (afterSeq == 0 ? header : nil, header.revertEpoch, slice(all))
         }
 
         return nil

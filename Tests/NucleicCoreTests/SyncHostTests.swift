@@ -564,7 +564,7 @@ import NucleicProtocol
         _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
 
         // Deliberately do NOT subscribe: this connection is a background mirror holder.
-        await bridge.push(.transcriptReverted(sid, throughSeq: 3))
+        await bridge.push(.transcriptReverted(sid, throughSeq: 3, revertEpoch: 2))
 
         let got = await recorder.waitFor {
             if case .transcriptReverted = $0 { return true } else { return false }
@@ -574,6 +574,9 @@ import NucleicProtocol
         }
         #expect(reverted.sessionID == sid)
         #expect(reverted.throughSeq == 3)
+        // The owner's post-revert epoch rides along so the receiver's (truncated) copy records
+        // it and isn't re-healed as "missed this revert" on the next reconcile.
+        #expect(reverted.revertEpoch == 2)
         await host.stop()
     }
 

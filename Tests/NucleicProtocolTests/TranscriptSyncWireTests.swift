@@ -39,6 +39,16 @@ import Testing
         let topUp = HostMsg.transcriptFetchComplete(TranscriptFetchComplete(
             requestID: "r1", sessionID: SessionID(rawValue: "s1"), throughSeq: 3))
         #expect(try roundTrip(topUp) == topUp)
+        // The holder's revert epoch rides the completion (requester-side commit verification);
+        // absent (an old holder) it decodes nil.
+        let stamped = HostMsg.transcriptFetchComplete(TranscriptFetchComplete(
+            requestID: "r1", sessionID: SessionID(rawValue: "s1"), throughSeq: 3, revertEpoch: 2))
+        #expect(try roundTrip(stamped) == stamped)
+        if case .transcriptFetchComplete(let decoded) = try roundTrip(topUp) {
+            #expect(decoded.revertEpoch == nil)
+        } else {
+            Issue.record("top-up did not round-trip as transcriptFetchComplete")
+        }
     }
 
     @Test func unavailableReplyRoundTrips() throws {

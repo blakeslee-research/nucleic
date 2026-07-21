@@ -743,7 +743,7 @@ actor ConnectionHandler {
                 requestID: req.requestID, sessionID: req.sessionID, reason: .unsupportedFormat)))
             return
         }
-        guard let (header, events) =
+        guard let (header, revertEpoch, events) =
             await bridge.transcriptEvents(req.sessionID, afterSeq: req.afterSeq)
         else {
             send(.transcriptUnavailable(TranscriptUnavailable(
@@ -767,7 +767,8 @@ actor ConnectionHandler {
         if req.afterSeq == 0, let header { headerJSON = try? header.encodedForWire() }
         send(.transcriptFetchComplete(TranscriptFetchComplete(
             requestID: req.requestID, sessionID: req.sessionID,
-            throughSeq: events.last?.seq ?? req.afterSeq, headerJSON: headerJSON)))
+            throughSeq: events.last?.seq ?? req.afterSeq, headerJSON: headerJSON,
+            revertEpoch: revertEpoch)))
     }
 
     /// Answer a `castSubscribe` (mesh casting): record the subscription (live casts flow from
@@ -831,7 +832,7 @@ actor ConnectionHandler {
             if subscriptions[sid] != nil, !summaries.isEmpty {
                 send(.toolSummaries(ToolSummaryBatch(sessionID: sid, summaries: summaries)))
             }
-        case .transcriptReverted(let sid, let throughSeq):
+        case .transcriptReverted(let sid, let throughSeq, let revertEpoch):
             // A revert/undo truncated the transcript. Send it to EVERY device, not just this
             // session's live subscribers — unlike `.events` (a firehose only a viewer wants), a
             // revert is a tiny structural fact any device holding a *copy* must apply. Peer Macs
@@ -844,7 +845,8 @@ actor ConnectionHandler {
             // unconditionally (like `.sessionUpdated`/`.sessionList`) is what makes undo converge
             // across the mesh; the message is a `(sessionID, throughSeq)` pair, so the fan-out is
             // cheap and a no-op on any device that holds nothing for `sid`.
-            send(.transcriptReverted(TranscriptReverted(sessionID: sid, throughSeq: throughSeq)))
+            send(.transcriptReverted(TranscriptReverted(
+                sessionID: sid, throughSeq: throughSeq, revertEpoch: revertEpoch)))
         case .macPairRequested(let req):
             // Forward a Mac-pair confirm to control-scope clients so the phone that shared the join
             // code can approve it. Old clients ignore the unknown tag; a view/approve-scope client
