@@ -167,9 +167,9 @@ extension MacVMEngine {
     // MARK: - Provisioning payload + bootstrap initramfs
 
     /// Stage the phase-1 provisioning payload into a temp directory (packed into the payload disk by
-    /// ``makePayloadDiskImage``): the Ubuntu rootfs tarball, the vsock agent binary, the provisioning
+    /// ``makePayloadDiskImage``): the narOS-vm rootfs tarball, the vsock agent binary, the provisioning
     /// script + systemd units, and the **kernel modules** matching the external kernel (baked into the
-    /// rootfs by the bootstrap — the cloud rootfs ships none, and modern kernels modularize vsock/gpu).
+    /// rootfs by the bootstrap — the minimal rootfs ships none, and modern kernels modularize vsock/gpu).
     func stageProvisioningPayload(rootfsTarball: URL) async throws -> URL {
         let fm = FileManager.default
         let dir = storageRoot.appendingPathComponent("linux-prov-payload", isDirectory: true)
@@ -220,12 +220,10 @@ extension MacVMEngine {
     /// base boots an external kernel against a modules-less cloud rootfs; without these the in-guest
     /// agent can't bind AF_VSOCK (module) and the desktop has no virtio_gpu.
     private func stageKernelModules(into dir: URL) throws {
-        // Derive the image manifest URL from the rootfs URL (…-root.tar.xz → ….manifest).
-        var manifest = MacVMSettings.linuxRootfsURL
-        for suffix in ["-root.tar.xz", "-root.tar.gz"] where manifest.hasSuffix(suffix) {
-            manifest = String(manifest.dropLast(suffix.count)) + ".manifest"
-            break
-        }
+        // The modules must match the EXTERNAL kernel (Ubuntu), NOT the narOS rootfs userland — so the
+        // manifest is its own pinned URL (NAROS.md §7.4), decoupled from the rootfs source (which is now
+        // a narOS OCI artifact, not the Ubuntu cloud tarball this used to derive the manifest from).
+        let manifest = MacVMSettings.linuxModulesManifestURL
         let script = linuxAsset("scripts/fetch-kernel-modules.sh")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")

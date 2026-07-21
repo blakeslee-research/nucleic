@@ -1035,19 +1035,19 @@ private struct MacVMSettingsTab: View {
     /// ``baseStatusView`` for macOS.
     @ViewBuilder private func linuxBaseStatusView(_ status: MacVMBaseStatus) -> some View {
         if status.provisioned {
-            Label("Ready — desktop, builds, and computer use.", systemImage: "checkmark.seal.fill")
+            Label("Ready — narOS headless guest (exec + vsock).", systemImage: "checkmark.seal.fill")
                 .font(.caption).foregroundStyle(.green)
         } else {
-            Label("Installed — desktop/toolchain provisioning incomplete; rebuild.",
+            Label("Installed — firstboot provisioning incomplete; rebuild.",
                 systemImage: "checkmark.circle").font(.caption)
         }
     }
 
-    /// A friendly distro label for the installed Linux base (e.g. "Ubuntu 26.04 LTS"), the Linux
+    /// A friendly distro label for the installed Linux base (e.g. "narOS 26.07"), the Linux
     /// counterpart to the macOS "Installed guest macOS" version line.
     private func linuxDistroLabel(_ status: MacVMBaseStatus) -> String {
-        if let v = status.osVersion, !v.isEmpty { return "Ubuntu \(v) LTS" }
-        return "Ubuntu LTS"
+        if let v = status.osVersion, !v.isEmpty { return "narOS \(v)" }
+        return "narOS"
     }
 
     // MARK: - Shared sections (apply across both guests)

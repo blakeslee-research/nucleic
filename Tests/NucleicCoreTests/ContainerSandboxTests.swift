@@ -573,9 +573,10 @@ struct ContainerSandboxTests {
     }
 
     /// The narOS version lockstep (NAROS.md §8): `os/VERSION` is the one version constant, and
-    /// both in-tree pins must carry it — the sandbox default image tag (`Project.swift`) and the
+    /// every in-tree pin must carry it — the sandbox default image tag (`Project.swift`), the
     /// runner Dockerfile's `NAROS_VERSION` base arg (N3; also asserted by runner-image.yml's CI
-    /// preflight, but catching a drifted pin here means it never leaves a local build).
+    /// preflight), and the Linux-VM rootfs image tag + reported OS version (N4). Catching a drifted
+    /// pin here means it never leaves a local build.
     @Test func narosVersionLockstepAcrossPins() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()  // ContainerSandboxTests.swift
@@ -591,6 +592,9 @@ struct ContainerSandboxTests {
             encoding: .utf8)
         #expect(runnerDockerfile.contains("ARG NAROS_VERSION=\(version)\n"))
         #expect(runnerDockerfile.contains("FROM ghcr.io/abkslm/naros-agent:${NAROS_VERSION}"))
+        // N4: the Linux-VM headless rootfs pin (§7.4) and the OS version the base reports.
+        #expect(MacVMSettings.defaultLinuxRootfsImage == "ghcr.io/abkslm/naros-vm:\(version)")
+        #expect(MacVMSettings.defaultLinuxOSVersion == version)
     }
 
     /// narOS host detection (NAROS.md N3): on the Covalence runner image the host-of-record
