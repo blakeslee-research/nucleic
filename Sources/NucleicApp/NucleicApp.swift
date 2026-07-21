@@ -277,11 +277,11 @@ struct NucleicApp: App {
                     store.startQuotaPolling()
                     store.startStatusPolling()
                     store.startAutoArchivePolling()
-                    // Restore remote access if the user last had it on. An update relaunches the
-                    // process, and the sync server's running state is otherwise in-memory only, so
-                    // without this the toggle comes back off and paired devices never reconnect. Off
+                    // Start Covalence remote access. It's a mandatory, always-on feature, and the
+                    // sync server's running state is in-memory only, so it must start on every
+                    // launch (an update relaunches the process) for paired devices to reconnect. Off
                     // the startup path — a tailnet start can block on a browser login for minutes.
-                    Task { await store.resumeRemoteAccessIfEnabled() }
+                    Task { await store.resumeRemoteAccess() }
                     // Anonymous, opt-out, once-a-day DAI heartbeat (docs/CLOUD_INFRA.md §4).
                     Task { await HeartbeatReporter.reportIfDue() }
                     // Deferred startup maintenance (plan item 6), now that the first paint and

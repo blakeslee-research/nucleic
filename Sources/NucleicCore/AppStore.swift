@@ -8553,19 +8553,13 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Sync server lifecycle (iPhone remote access)
 
-    /// UserDefaults key recording whether the user has remote access ("Allow paired devices to
-    /// monitor and approve") switched on, so it can be restored after the process relaunches —
-    /// notably a Sparkle auto-update, which quits and respawns the app. `syncRunning` itself is
-    /// in-memory only; without this the toggle came back off after every update and paired devices
-    /// never reconnected. Written from the user's toggle action, not the internal `restartIfRunning`
-    /// bounces, so a transport/relay change never clears the intent.
-    public static let remoteEnabledDefaultsKey = "nucleic.remote.enabled"
-
-    /// Restore remote access on launch when the user last had it on. Called once from the app's
-    /// startup task; a no-op when it was off. Safe to await off the main startup path — the tailnet
-    /// branch can block on a browser login for minutes, and `startSyncServer` is single-flight.
-    public func resumeRemoteAccessIfEnabled() async {
-        guard UserDefaults.standard.bool(forKey: Self.remoteEnabledDefaultsKey) else { return }
+    /// Start remote access on launch. Covalence is a mandatory, always-on feature, so this starts
+    /// the sync server unconditionally — there is no user toggle to gate it. Called once from the
+    /// app's startup task; needed on every launch because the sync server's running state is
+    /// in-memory only and the process relaunches on each Sparkle auto-update. Safe to await off the
+    /// main startup path — the tailnet branch can block on a browser login for minutes, and
+    /// `startSyncServer` is single-flight.
+    public func resumeRemoteAccess() async {
         await startSyncServer()
     }
 
@@ -9885,9 +9879,9 @@ public final class AppStore: ConflictArbiter {
     /// the debugging escape hatch when the mesh is stuck in a state no single revoke/leave fixes.
     /// Broader than `leaveMesh()` (which only forgets sibling Macs): this forgets paired phones
     /// too and mints a fresh host identity, so it's the one action that recovers from a corrupted
-    /// pairing store or a stale identity a peer refuses to talk to. Leaves Covalence off afterward —
-    /// every existing pairing QR/relay room is invalidated regardless of what's kept, so a clean
-    /// re-enable (fresh identity, empty roster) is safer than silently restarting.
+    /// pairing store or a stale identity a peer refuses to talk to. Covalence is mandatory, so it
+    /// restarts on the fresh identity afterward — every existing pairing QR/relay room is invalidated
+    /// regardless, so this is a clean re-mint (fresh identity, empty roster), not a silent bounce.
     public func resetCovalenceMeshConfig() async {
         await stopSyncServer()
         for device in pairedDevices {
@@ -9901,7 +9895,9 @@ public final class AppStore: ConflictArbiter {
         HostIdentityStore.reset()
         RelayRoomCredentialStore.clear()
         syncHostID = nil
-        UserDefaults.standard.set(false, forKey: Self.remoteEnabledDefaultsKey)
+        // Covalence is mandatory, so bring it straight back up on the fresh identity — there's no
+        // longer a toggle for the user to turn it back on.
+        await startSyncServer()
     }
 
     /// Collects per-transport start failures from `CompositeSyncListener`, which reports on

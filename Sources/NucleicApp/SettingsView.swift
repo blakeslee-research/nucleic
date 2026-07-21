@@ -2630,14 +2630,12 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// The "Covalence" tab: the global Covalence switch plus its mesh, transport, relay, and runner
-/// settings.
+/// The "Covalence" tab: mesh, transport, relay, and runner settings. Covalence itself is a
+/// mandatory, always-on feature, so there is no enable/disable switch here.
 private struct RemoteSettingsTab: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(AppStore.remoteEnabledDefaultsKey) private var covalenceEnabled = false
     // Mesh participation knobs — moved here from the Agents tab so every cloud/mesh setting
-    // lives on the Covalence tab. Both only take effect while the mesh (Covalence) is on, so they
-    // ride the same `covalenceEnabled` gate as the rest of the pane.
+    // lives on the Covalence tab.
     @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
     @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
     @AppStorage(MeshDebugLog.enabledKey) private var meshDebugLogging = false
@@ -2646,49 +2644,30 @@ private struct RemoteSettingsTab: View {
 
     var body: some View {
         Form {
-            Section {
-                Toggle("Covalence", isOn: Binding(
-                    get: { covalenceEnabled },
-                    set: { enabled in
-                        covalenceEnabled = enabled
-                        Task {
-                            enabled
-                                ? await store.startSyncServer()
-                                : await store.stopSyncServer()
-                        }
-                    }
-                ))
+            Section("Covalence dispatch") {
+                Toggle("Accept Covalence-dispatched chats", isOn: $acceptsMeshDispatch)
+                Text("Lets the composer's \"Covalence\" destination on your other devices "
+                    + "auto-route new chats here when this host is the best fit — and lets "
+                    + "idle Covalence chats move here between turns when this host frees up.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
+                Text("Lets agents send short messages to sessions on this Mac and your other "
+                    + "meshed Macs/runners (`nucleic_send_message`). Deliveries land as visible "
+                    + "user turns in the target chat. Applies to chats started after toggling.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .onChange(of: acceptsMeshDispatch) {
+                // The presence card carries this flag — re-announce it mesh-wide.
+                store.publishRunnerPresence()
             }
 
-            Group {
-                Section("Covalence dispatch") {
-                    Toggle("Accept Covalence-dispatched chats", isOn: $acceptsMeshDispatch)
-                    Text("Lets the composer's \"Covalence\" destination on your other devices "
-                        + "auto-route new chats here when this host is the best fit — and lets "
-                        + "idle Covalence chats move here between turns when this host frees up.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
-                    Text("Lets agents send short messages to sessions on this Mac and your other "
-                        + "meshed Macs/runners (`nucleic_send_message`). Deliveries land as visible "
-                        + "user turns in the target chat. Applies to chats started after toggling.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .onChange(of: acceptsMeshDispatch) {
-                    // The presence card carries this flag — re-announce it mesh-wide.
-                    store.publishRunnerPresence()
-                }
+            RemoteAccessSection()
 
-                RemoteAccessSection()
-            }
-            .disabled(!covalenceEnabled)
-            .opacity(covalenceEnabled ? 1 : 0.5)
-
-            // Left outside the `covalenceEnabled` gate on purpose — this is the escape hatch for
-            // when the mesh is stuck or Covalence won't come back up on its own, so it needs to
-            // work whether or not the toggle above currently reads "on". The viewer sits with
-            // it for the same reason: diagnosing a stuck mesh is exactly when you need it.
+            // The escape hatch for when the mesh is stuck or Covalence won't come back up on its
+            // own. The viewer sits with it for the same reason: diagnosing a stuck mesh is exactly
+            // when you need it.
             Section {
                 Button {
                     CovalenceMeshViewerWindowController.shared.open(store: store)
@@ -2724,8 +2703,9 @@ private struct RemoteSettingsTab: View {
                 }
             } footer: {
                 Text("Wipes this Mac's local mesh identity, paired devices, and relay credentials, "
-                    + "then turns Covalence off. For debugging, or when the mesh is stuck and nothing "
-                    + "else fixes it. Every paired device will need to re-pair afterward.")
+                    + "then restarts Covalence with a fresh identity. For debugging, or when the mesh "
+                    + "is stuck and nothing else fixes it. Every paired device will need to re-pair "
+                    + "afterward.")
             }
             .confirmationDialog(
                 "Reset Covalence?", isPresented: $confirmReset, titleVisibility: .visible
@@ -2736,8 +2716,8 @@ private struct RemoteSettingsTab: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("This forgets every paired phone and Mac, deletes this Mac's mesh identity "
-                    + "and relay credentials, and turns Covalence off. Nothing else on this Mac is "
-                    + "affected. You can re-enable Covalence and re-pair devices anytime.")
+                    + "and relay credentials, and restarts Covalence with a fresh identity. Nothing "
+                    + "else on this Mac is affected. You'll need to re-pair devices afterward.")
             }
         }
         .formStyle(.grouped)
