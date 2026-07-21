@@ -115,10 +115,15 @@
   .nav{display:flex;align-items:center;gap:22px;font-size:14px;color:var(--ink-soft)}
   .nav a{text-decoration:none}
   .nav .lk:hover{color:var(--ink)}
-  /* Top-bar download (and the Support + iPhone-app links beside it) stay hidden until
-     the hero's download scrolls out of view — the hero carries them until then */
-  #nav-dl,#nav-ip{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);transition:opacity .2s ease, transform .2s ease, visibility .2s ease}
-  #nav-dl.show,#nav-ip.show{opacity:1;visibility:visible;pointer-events:auto;transform:none}
+  /* The top-bar download stays hidden until the hero's own download scrolls out of
+     view — the hero carries it until then. While it's hidden, Features and Support
+     sit out at the bar's right edge (where the download's right edge will land);
+     when the download appears, they slide left to make room for it. */
+  #nav-dl{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);transition:opacity .2s ease, transform .2s ease, visibility .2s ease}
+  #nav-dl.show{opacity:1;visibility:visible;pointer-events:auto;transform:none}
+  .nav-lks{display:flex;align-items:center;gap:22px;transform:translateX(var(--nav-shift,0px));transition:transform .34s cubic-bezier(.2,.7,.2,1)}
+  .nav-lks.slid{transform:none}
+  @media (prefers-reduced-motion:reduce){ .nav-lks{transition:none} }
   .btn{
     font-family:var(--sans);font-size:14px;font-weight:500;
     text-decoration:none;cursor:pointer;border:0;
@@ -438,7 +443,10 @@
       <span class="tag">Beta</span>
     </div>
     <nav class="nav">
-      <a class="lk" id="nav-ip" href="/iphone.html">iPhone&nbsp;app</a>
+      <div class="nav-lks" id="nav-lks">
+        <a class="lk" href="/features.html">Features</a>
+        <a class="lk" href="/support.html">Support</a>
+      </div>
       <div id="nav-dl" class="dl">
         <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
         <button class="dl-toggle" type="button" aria-label="Choose a version" aria-haspopup="true" aria-expanded="false">
@@ -1110,16 +1118,35 @@
 </script>
 
 <script>
-  // Reveal the top-bar "Download for Apple Silicon" button and the "iPhone app"
-  // link only once the hero's own download button has scrolled out of view above
-  // the viewport — until then the hero carries them, and the bar stays aligned.
+  // Reveal the top-bar "Download for Apple Silicon" button only once the hero's own
+  // download button has scrolled out of view above the viewport — until then the hero
+  // carries it. While it's hidden, Features and Support slide right to occupy the space
+  // it reserves, so they sit flush with the bar's right edge; when it appears, they
+  // slide back left and the download takes that edge.
   (function () {
     var navBtn = document.getElementById("nav-dl");
-    var navIp = document.getElementById("nav-ip");
+    var navLks = document.getElementById("nav-lks");
     var heroBtn = document.getElementById("hero-dl");
-    var items = [navBtn, navIp].filter(Boolean);
-    if (!items.length || !heroBtn) return;
-    function set(show) { items.forEach(function (el) { el.classList.toggle("show", show); }); }
+    if (!navBtn || !heroBtn) return;
+
+    // The links' resting offset is the width the (hidden but still laid out) download
+    // reserves, plus the flex gap between them. Measured, so it tracks font/zoom changes.
+    function measure() {
+      if (!navLks) return;
+      var gap = parseFloat(getComputedStyle(navLks.parentNode).columnGap || 0) || 0;
+      var w = navBtn.offsetWidth;
+      navLks.style.setProperty("--nav-shift", (w ? w + gap : 0) + "px");
+    }
+    function set(show) {
+      navBtn.classList.toggle("show", show);
+      if (navLks) navLks.classList.toggle("slid", show);
+    }
+    measure();
+    addEventListener("resize", measure, { passive: true });
+    // The button widens when the webfont swaps in, so take the measurement again
+    // once fonts settle — otherwise the links rest short of the right edge.
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(measure);
+
     if (!("IntersectionObserver" in window)) { set(true); return; }
     var io = new IntersectionObserver(function (entries) {
       set(!entries[0].isIntersecting);
