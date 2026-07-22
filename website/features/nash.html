@@ -4,9 +4,9 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>nash — Nucleic</title>
-<meta name="description" content="nash is the shell your agents work in — so you know exactly what they did. Every command, every file touched, every byte that crossed a pipe, on the record as it happens." />
+<meta name="description" content="nash — the Nucleic Agent Shell. A shell built for agents that sees everything: every command, every file touched, every byte that crossed a pipe, on the record as it happens." />
 <meta property="og:title" content="nash — Nucleic" />
-<meta property="og:description" content="Know exactly what your agents did — not what a transcript says they did." />
+<meta property="og:description" content="The Nucleic Agent Shell — a shell that sees everything your agents do." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -142,8 +142,8 @@
     <div class="rise">
       <div class="beta-tag">In development</div><br/>
       <div class="eyebrow">nash</div>
-      <h1>Know exactly<br/><span class="em">what happened.</span></h1>
-      <p class="sub">nash is the shell your agents work in. Every command they run, every file they touch, every byte that crosses a pipe — on the record the moment it happens. So you never have to read a transcript and hope it's telling the truth.</p>
+      <h1>The shell that<br/><span class="em">sees everything.</span></h1>
+      <p class="sub">nash — the <strong>Nucleic Agent Shell</strong> — is the shell narOS gives every agent, built for how agents actually work. Every command they run, every file they touch, every byte that crosses a pipe: on the record the moment it happens. So you never have to read a transcript and hope it's telling the truth.</p>
     </div>
     <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="A shell pipeline whose data is observed on the way through and reported to the cockpit">
       <text x="40" y="44" font-family="'JetBrains Mono',monospace" font-size="12.5" fill="#8b8590">$ curl -s api/token | jq -r .id &gt; out.json</text>
@@ -179,14 +179,15 @@
 
 <section class="beat tint">
   <div class="wrap split rise">
-    <div class="txt"><div class="eyebrow">No blind spots</div><h2 class="bh">One door.<br/><span class="em">Nothing slips by.</span></h2><p class="bl">Keeping an eye on the few tools you're worried about works right up until an agent reaches for one nobody thought of. nash sits where everything already has to pass — inside a script, deep in a Makefile, in a package's install hook, three subshells down. There's no list to keep current and nothing to anticipate: <strong>if it ran, you saw it.</strong></p></div>
+    <div class="txt"><div class="eyebrow">Not a wrapper</div><h2 class="bh">It doesn't watch<br/>the shell. <span class="em">It is the shell.</span></h2><p class="bl">nash isn't something you run your commands through — it's what narOS runs commands <em>with</em>. The login session, every <code>sh -c</code>, every Makefile recipe, every package install hook, three subshells down: all of it is already nash, because there's nothing else down there. Nothing to opt into, no list of tools to keep current, nothing to anticipate — <strong>if it ran, you saw it.</strong></p></div>
     <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 360" role="img" aria-label="Every tool an agent runs passes through one shell">
       <g font-family="'JetBrains Mono',monospace" font-size="12.5">
         <rect x="24" y="152" width="110" height="52" rx="13" fill="#fffdfb" stroke="#e6ded4"/>
         <text x="79" y="183" text-anchor="middle" fill="#5b5560">agent</text>
         <rect x="196" y="132" width="148" height="92" rx="18" fill="#fffdfb" stroke="#5fa775" stroke-width="1.8"/>
-        <text x="270" y="172" text-anchor="middle" fill="#181520" font-size="17">nash</text>
-        <text x="270" y="194" text-anchor="middle" fill="#8b8590" font-size="10.5">one door</text>
+        <text x="270" y="170" text-anchor="middle" fill="#181520" font-size="17">nash</text>
+        <text x="270" y="192" text-anchor="middle" fill="#8b8590" font-size="10.5">narOS's own shell</text>
+        <text x="270" y="208" text-anchor="middle" fill="#8b8590" font-size="10.5">nothing underneath</text>
       </g>
       <g stroke="#181520" stroke-width="1.5" fill="none">
         <path d="M134 178 L190 178"/><path d="M184 173 L190 178 L184 183"/>
@@ -207,7 +208,7 @@
         <rect x="440" y="246" width="176" height="38" rx="11" fill="#fffdfb" stroke="#e6ded4"/><text x="462" y="270">rm · mv · chmod</text>
         <rect x="440" y="301" width="176" height="38" rx="11" fill="#fffdfb" stroke="#e6ded4"/><text x="462" y="325">…and everything else</text>
       </g>
-    </svg></div><div class="fcap">no list to maintain, nothing to miss</div></div>
+    </svg></div><div class="fcap">part of the machine, not bolted onto it</div></div>
   </div>
 </section>
 
@@ -291,8 +292,8 @@
   <div class="wrap rise">
     <div class="head">Keep exploring</div>
     <div class="morerow">
-    <a class="morecard" href="/features/naros.html">narOS — where your agents work<span class="arw" aria-hidden="true">&rarr;</span></a>
-    <a class="morecard" href="/features/approvals.html">Interactive approvals<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/features/naros.html">narOS — an OS built for agents<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/features/environment.html">The environment — narOS and nash together<span class="arw" aria-hidden="true">&rarr;</span></a>
     </div>
   </div>
 </section>

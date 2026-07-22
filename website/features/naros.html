@@ -4,9 +4,9 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>narOS — Nucleic</title>
-<meta name="description" content="narOS is where your agents work. Every machine in your fleet arrives ready — tools installed, caches warm, permissions sorted — so the first turn is the actual work, and what passes in one place passes everywhere." />
+<meta name="description" content="narOS is an operating system built for agents, not for people. Every machine arrives ready — tools installed, caches warm, permissions sorted — so the first turn is the actual work, and what passes in one place passes everywhere." />
 <meta property="og:title" content="narOS — Nucleic" />
-<meta property="og:description" content="Agents that show up ready to work, on ground solid enough to leave them on." />
+<meta property="og:description" content="An operating system built for agents — ground solid enough to leave them on." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -142,8 +142,8 @@
     <div class="rise">
       <div class="beta-tag">In development</div><br/>
       <div class="eyebrow">narOS</div>
-      <h1>Your agents arrive<br/><span class="em">ready to work.</span></h1>
-      <p class="sub">narOS is the machine every agent in your fleet lands on. Tools already installed, caches already warm, permissions already sorted — so the first turn is the actual work, and what passes in one place passes everywhere.</p>
+      <h1>An operating system<br/><span class="em">built for agents.</span></h1>
+      <p class="sub">Every OS your agents work on today was designed for a person at a keyboard. narOS wasn't. It's built from the ground up for the thing actually typing — tools already installed, caches already warm, permissions already sorted — so the first turn is the actual work, and what passes in one place passes everywhere.</p>
     </div>
     <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="One machine standing behind every place an agent works">
       <g font-family="'JetBrains Mono',monospace" font-size="12.5">
@@ -234,9 +234,23 @@
 
 <section class="beat tint center">
   <div class="wrap rise">
-    <div class="eyebrow">Solid ground</div>
-    <h2 class="bh">Nothing moves<br/><span class="em">underneath you.</span></h2>
-    <p class="bl">The machine your agent gets today is the machine it got last month, down to the package. So when something breaks, it broke because of the change you made — not because the floor shifted overnight. Updates arrive when you take them, and a run you can't reproduce becomes a genuine surprise instead of a Tuesday.</p>
+    <div class="eyebrow">No human in the loop</div>
+    <h2 class="bh">Nothing sits waiting<br/><span class="em">for someone to type.</span></h2>
+    <p class="bl">A desktop OS is full of moments that quietly assume a person is watching: a prompt that wants <code>y</code>, a pager that never exits, a dialog behind the window. Each one is an agent stuck until something times out. narOS is built the other way around — no interactive stalls, no invented TTY, and errors written to be <strong>read by the thing that has to fix them</strong>: what failed, and what to do about it.</p>
+    <div class="fig"><svg viewBox="0 0 640 300" role="img" aria-label="A prompt that stalls an agent versus a narOS error that says what to do next">
+      <g font-family="'JetBrains Mono',monospace" font-size="11.5">
+        <text x="34" y="38" font-size="10.5" letter-spacing="1.6" fill="#8b8590">BUILT FOR A PERSON</text>
+        <rect x="34" y="54" width="574" height="66" rx="14" fill="#f3ede6" stroke="#e6ded4"/>
+        <text x="58" y="82" fill="#8b8590">Do you want to continue? [Y/n] _</text>
+        <text x="58" y="104" fill="#8b8590">…waiting…</text>
+        <text x="34" y="166" font-size="10.5" letter-spacing="1.6" fill="#c47e69">BUILT FOR AN AGENT</text>
+        <rect x="34" y="182" width="574" height="66" rx="14" fill="#fffdfb" stroke="#c47e69"/>
+        <text x="58" y="210" fill="#181520">error: port 5432 already bound by pid 812</text>
+        <text x="58" y="232" fill="#5b5560">fix: stop it, or set PGPORT to a free port</text>
+        <circle cx="588" cy="215" r="5" fill="#5fa775"/>
+      </g>
+    </svg></div>
+    <div class="fcap">an answer an agent can act on, first try</div>
   </div>
 </section>
 
@@ -287,8 +301,8 @@
   <div class="wrap rise">
     <div class="head">Keep exploring</div>
     <div class="morerow">
-    <a class="morecard" href="/features/nash.html">nash — know exactly what happened<span class="arw" aria-hidden="true">&rarr;</span></a>
-    <a class="morecard" href="/features/virtualization.html">Virtualization — the right machine for the job<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/features/nash.html">nash — the shell that sees everything<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/features/environment.html">The environment — narOS and nash together<span class="arw" aria-hidden="true">&rarr;</span></a>
     </div>
   </div>
 </section>
