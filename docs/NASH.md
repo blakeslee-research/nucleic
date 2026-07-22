@@ -65,7 +65,14 @@ Verified: **16/16 Rust integration tests**, corpus **100% with all taps active**
 (redirect + cmdsub + 32 pipe events captured, output byte-identical to bash),
 brush compat suite unchanged (1684/6). Swift: `redirect`/`cmdsub`/`pipe` decode
 into `ShellReportCall` (**48/48 tests**), logged via `CMDTRACE` pending the §9.5
-feed rows.
+feed rows. **The macOS host surface (§7.7, milestone M5.5) is newly planned and
+entirely unimplemented** — it reverses this doc's original "user's real Mac excluded"
+non-goal, narrowed to *Nucleic-spawned* host shells (`host_exec`, host monitors,
+Build/Run, and — last and separately gated — the Terminal panel) with no divert, no
+install outside the app bundle, and no change to the user's own shells. It shares M5's
+blocking dependency (the darwin universal nash binary, which nothing builds yet) and
+carries one prerequisite of its own: the `LoginShellEnv` snapshot (§7.7.2), without which
+flipping the argv would strip Homebrew/toolchain env from every host command.
 
 Prior milestone detail: M0: vendored brush
 (`brush-shell-v0.4.0`) at `third_party/brush/`; replay harness at
@@ -107,12 +114,14 @@ Nucleic controls the interpreter that launches all of them.
 This doc locks down: the fork base, the crate/repo layout, the interception design (exec
 events, redirection taps, pipe tees), the event schema and transport, host-side integration,
 how nash becomes the **forced default shell on every surface** (sandbox containers, the
-control/runner container, MCP `linux_container`, Linux VM, macOS VM), build/distribution,
+control/runner container, MCP `linux_container`, Linux VM, macOS VM, and — argv-only, for
+Nucleic-spawned shells only — the macOS host itself), build/distribution,
 testing, rollout phases, and risks.
 
 Related docs: [NAROS.md](NAROS.md) (the distro that bakes and forces nash on every Linux
 surface — narOS v1 is the M3 vehicle; §7.1/§7.4/§7.6/§8 below now deliver through it),
-[VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md) (transport this rides on),
+[HOST_EXEC_CONCURRENCY.md](HOST_EXEC_CONCURRENCY.md) (the other consumer of host command
+structure; §7.7 feeds it), [VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md) (transport this rides on),
 [CONTAINER_ISOLATION.md](CONTAINER_ISOLATION.md), [LINUX_VM.md](LINUX_VM.md),
 [MACOS_VM.md](MACOS_VM.md), [OBSERVABILITY_AND_TESTING.md](OBSERVABILITY_AND_TESTING.md)
 (redaction posture), [LOCKING.md](LOCKING.md) (consumer of git observations).
@@ -126,7 +135,11 @@ surface — narOS v1 is the M3 vehicle; §7.1/§7.4/§7.6/§8 below now deliver 
 | Data-flow retention | **Persist to transcript** — redirect/pipe events (incl. redacted previews) join the session transcript/GRDB as durable audit history, with retention caps (§9.4) |
 | Compat posture | **Auto-fallback + telemetry** — on parse failure, re-exec preserved real bash and emit a `fallback` event; agents never break (§4.1) |
 | Event delivery | **Near-live batching** — ~500 ms / 200-event / on-exit flushes over the existing POST pipeline; no persistent streaming channel in v1 (§6.1) |
-| Forced surfaces | Sandbox, runner, `linux_container`, Linux VM; macOS VM last and gated (§7.5). User's real Mac excluded |
+| Forced surfaces | Sandbox, runner, `linux_container`, Linux VM; macOS VM last and gated (§7.5); the user's real Mac **in scope but argv-only** — every *Nucleic-spawned* host shell (`host_exec`, host monitors, Build/Run, and — last, separately gated — the Terminal panel), never a divert, never the user's own shells (§7.7) |
+| Host forcing mechanism | **Spawn-site argv only.** macOS system shells are SIP-protected and belong to the user; nash replaces `/bin/zsh -lc` at Nucleic's own `ProcessSpec` sites and nowhere else. `LoginShellPATH`'s probe stays on the user's real `$SHELL` by definition (§7.7) |
+| Host login-shell env | **Snapshot-and-inject** — `nash -c` under an inherited env, with the user's login-shell exported env captured once via `$SHELL -ilc` and merged in (`LoginShellEnv`, generalizing `LoginShellPATH`), rather than asking nash to emulate zsh's rc chain (§7.7.2) |
+| Host capture default | **`meta`, not `tap`** — the host filesystem is the user's, so data-flow previews are opt-in there; the container default stays `tap` (§7.7.4) |
+| Host distribution | **In-app-bundle binary** (`Nucleic.app/Contents/MacOS/nash`), signed/notarized with the app. No installer, no `/usr/local/bin` write, no PATH change on the user's Mac (§8) |
 | Fork home | **In-repo subtree** — `shell/` workspace + `third_party/brush/` subtree in this repo; Rust CI isolated from Swift CI (§3, §8) |
 | Update channel | **Hybrid** — image-baked baseline + host boot-time seed override of a newer binary via the rootfs file-copy path (§8) |
 | Capture depth | Redirections, pipes, **and command-substitution results**; plain un-redirected stdout/stderr stays untapped (transcript already has it) (§5.3) |
@@ -155,16 +168,30 @@ surface — narOS v1 is the M3 vehicle; §7.1/§7.4/§7.6/§8 below now deliver 
    outcome. On any internal nash failure, the command still runs.
 4. **Forced default everywhere Nucleic controls the OS image**: sandbox containers, the
    cloud runner container, agent-created `linux_container`s, the Linux VM, the macOS VM.
-5. **Subsume the tracer, converge the shims.** The `BASH_ENV` command tracer
+5. **No observability cliff at the sandbox escape.** `host_exec` is the one path by which an
+   agent's command leaves every observed surface and runs on the shared macOS host — precisely
+   the commands that matter most (builds, signing, deploys, `git push` from the real machine),
+   and today the only ones with no exec events, no data-flow capture, and no structured argv.
+   Every shell *Nucleic itself spawns on the host* runs under nash and reports on the same
+   pipeline, so the feed does not go dark at the moment the blast radius gets largest (§7.7).
+6. **Subsume the tracer, converge the shims.** The `BASH_ENV` command tracer
    (`CommandInterceptor.swift`) is retired once nash lands; the git/gh shims remain initially
    (they feed locks/autoship) and are retired once nash-native classification is proven.
 
 **Non-goals**
 
-- The **user's real Mac** (host `zsh` surfaces: `TerminalPanel.swift`, `BuildRunPanel.swift`,
-  `host_exec` via `/bin/zsh -lc`, `LoginShellPATH.swift`). We do not change the operator's
-  machine shell. `host_exec` stays on the user's shell; its guardrail remains
-  `HostExecPolicy.swift`.
+- **The user's Mac as a machine.** §7.7 brings the host's *Nucleic-spawned* shells under nash,
+  but nothing about the operator's own environment changes: no `dpkg-divert` analogue (macOS
+  system shells are SIP-protected and are the user's anyway), no `/usr/local/bin` install, no
+  `chsh`, no PATH edit, no touching `~/.zshrc`. A terminal the user opens themselves is
+  untouched, and `LoginShellPATH` (`LoginShellPATH.swift:95-109`) keeps probing the user's real
+  `$SHELL` — reading the user's rc files is its entire purpose, so nash could not replace it
+  even in principle. nash on the host is an argv substitution at Nucleic's own `ProcessSpec`
+  sites, nothing more.
+- **`host_exec`'s guardrail.** nash observes; it does not gate. `HostExecPolicy.swift`
+  (`classify` at `:86`, the dotenv block at `:127`, the reason gate at `:163`) and the approval
+  prompt remain the enforcement layer for the sandbox escape, exactly as today. §7.7 adds no
+  policy and removes none — consistent with the v1 non-goal below.
 - An interactive daily-driver shell. nash runs non-interactive agent commands; interactive
   features (highlighting, completion) are stripped from the build.
 - A security boundary **in v1**. nash ships as an *observability* layer; enforcement stays
@@ -263,6 +290,9 @@ docs/NASH.md                  # this doc
   - `NUCLEIC_NASH_DISABLE=1` — kill switch: immediately `exec` the real bash
     (`NUCLEIC_REAL_BASH`, default `/usr/bin/bash.real`, falling back to `/bin/bash`)
     with identical argv. This is the "get out of jail" lever for compat emergencies.
+  - `NUCLEIC_FALLBACK_SHELL` — the re-exec target for the §4.1 parse-failure path,
+    defaulting to the real bash on Linux and `/bin/zsh` on macOS, where bash is not what
+    the surrounding commands were written against (§7.5, §7.7.6)
 - **Parse-failure fallback**: if brush-parser rejects input that looks like valid bash
   (parse error on `-c` input or a sourced file), nash emits a `fallback` event and re-execs
   the real bash with the same argv, so the agent's command still succeeds. This converts
@@ -442,6 +472,7 @@ changing the event model.
 | Sandbox / runner / `linux_container` | **Directly** HTTP over the vsock-relayed unix socket `/run/nucleic/control.sock` (`NUCLEIC_SHELL_SOCKET`). nash is a native binary, so unlike the Node shims it needs no loopback bridge; this removes a Node cold-start per command and works even if `control-bridge.js` is down. Fallback: `NUCLEIC_SHELL_HOOK_URL` via the existing `127.0.0.1:9099` bridge. |
 | Linux VM | Phase 1: spool to `NUCLEIC_SHELL_SPOOL` (`/var/spool/nucleic-nash/*.jsonl`); the existing `nucleic-linux-agent` gains a tiny `shell-events` drain op the host polls after each exec. Phase 2 (optional): agent exposes a local socket forwarding to its vsock channel. |
 | macOS VM | Same spool-and-drain via `NucleicVMAgent` (new wire op alongside exec in `AgentWire.swift`). |
+| **macOS host** (§7.7) | **Direct loopback POST — the simplest surface of all.** No vsock, no bridge, no spool: nash is a child of the app on the same machine as the listener, so it posts straight to `http://127.0.0.1:<port>/shell-event`. Session-scoped spawns (`host_exec`, host monitors) use that run's own approval server (`MCPApprovalServer.start(host: "127.0.0.1")`, `ClaudeCodeBackend.swift:815-825`) — the same `controlHost`/`port`/`token` triple the narOS host-run branch already passes to `hookEnv` (`:1066-1072`). App-scoped spawns (Build/Run, Terminal) have no session server; see §7.7.3. |
 
 Auth is the existing per-session bearer token (`NUCLEIC_HOOK_TOKEN`); unknown tokens get
 401 and nash stops posting (spools) for that process.
@@ -455,6 +486,10 @@ The provisioning inventory below is exhaustive (from a full-repo sweep). "Force"
 and `/bin/bash` are **diverted** to nash so even shebangs and tools that hardcode
 `/bin/sh -c` (including the agent CLI's internal Bash tool spawn) land in nash. Real shells
 are preserved at `.real` paths — nash's fallback depends on them.
+
+One surface deliberately gets a **weaker** definition: on the user's real Mac (§7.7) only
+clause (2) applies. There is no divert and no `$SHELL` change — the OS image isn't ours, so
+"forced" there means "every shell Nucleic starts", not "every shell that runs".
 
 ### 7.1 Sandbox container image (base for runner and `linux_container`)
 
@@ -570,6 +605,185 @@ the probe is done — and any Debian-family custom image can be converted in pla
 `apt install naros-keyring naros-tier-agent`. The seed/degrade path above remains for
 everything else.
 
+### 7.7 The macOS host — Nucleic-spawned shells
+
+The one surface where Nucleic does not own the OS, and the one where the observability gap
+hurts most: `host_exec` is the deliberate sandbox escape (§1 goal 5). A containerized agent's
+`swift build` produces exec events, redirect taps, and pipe tees; the same agent's
+`host_exec("swift build")` produces a transcript blob and nothing else. Everything §5 captures
+disappears at exactly the call that reaches the shared machine.
+
+nash closes that gap **without becoming a fact about the user's Mac**. The mechanism is
+narrow by construction: Nucleic replaces `/bin/zsh -lc` with nash in its *own* `ProcessSpec`s.
+No divert (SIP forbids it, and `/bin/sh` on the user's Mac is not ours to redefine), no
+`$SHELL` change, no `chsh`, no install outside the app bundle. A shell the user starts is a
+shell nash never sees.
+
+#### 7.7.1 Inventory: which host shells, and which stay zsh
+
+Four `/bin/zsh` spawn sites plus one probe. They do not all get the same treatment, because
+they are not all the same kind of shell:
+
+| Site | Today | Disposition |
+| --- | --- | --- |
+| `ClaudeCodeBackend.runOnHost` (`:3065-3067`) — `host_exec` | `/bin/zsh -lc` | **nash** (M5.5 core). Agent-authored, non-interactive, already approval-gated — the whole point of the section |
+| `ClaudeCodeBackend.spawnMonitorProcess` host branch (`:1679-1686`) | `/bin/zsh -lc` | **nash.** Its container twin already uses `CommandInterceptor.agentShellArgv` (`:1677`), so this is the arm that makes the two branches symmetric |
+| `BuildRunPanel.run` (`:238`) | `/bin/zsh -lc` | **nash.** User-authored but Nucleic-spawned and non-interactive; its comment already says it mirrors `runOnHost` (`:232`), so it should keep mirroring it |
+| `TerminalPanel` (`:56-61`) | `$SHELL -l` in a pty | **nash last, separately gated** — see §7.7.5. A human at a prompt, not an agent |
+| `LoginShellPATH.resolve` (`:95-109`) | `$SHELL -ilc` | **Stays zsh, permanently.** It exists to read the user's rc files; running it under nash would defeat its purpose and break provider discovery |
+
+The first three share one shape — Nucleic hands a command string to a non-interactive shell —
+and should share one helper (§7.7.6), the host analogue of `agentShellArgv`.
+
+#### 7.7.2 The real problem: `-lc` is doing work we'd be dropping
+
+The naive change (`/bin/zsh -lc` → `nash -lc`) is wrong, and it's worth being precise about
+why, because this — not brush's bash compatibility — is the hard part of the host surface.
+
+`zsh -l` sources `/etc/zshenv`, `/etc/zprofile`, `~/.zprofile`, `~/.zlogin`. `nash -l` sources
+`/etc/profile` + `profile.d` + `~/.profile`, which on a typical Mac **do not exist**. So
+`nash -lc "swift build"` would run with launchd's minimal environment: no Homebrew, no
+`asdf`/`nvm`/`rbenv` shims, no Xcode toolchain override, no `ANDROID_HOME`. Commands would
+fail with `command not found` — a far more visible regression than any brush parse gap, and
+one that has nothing to do with the shell's correctness.
+
+Half of this is already solved: `ChildProcess` widens `PATH` for **every** host spawn via
+`LoginShellPATH.augment` at the single chokepoint (`ProcessHost.swift:246-263`), using a
+memoized `$SHELL -ilc` probe. PATH would survive the switch untouched.
+
+The other half — *non-PATH* exported state from the user's rc files — would not. The fix
+generalizes the mechanism that already works:
+
+- **`LoginShellEnv`**, a sibling of `LoginShellPATH` using the identical shape (memoized,
+  sentinel-fenced, 5 s timeout, injectable runner for tests): run `$SHELL -ilc 'env -0'` once
+  per app launch, diff against the app's own environment, and keep the delta.
+- Inject that delta beneath `spec.env` at the same chokepoint, so an explicit `ProcessSpec`
+  value always wins and the Managed Git pins (`GIT_SSH_COMMAND`, signing config from
+  `GitHubCredentialProvisioner.provisionHost()`) are never clobbered.
+- Filter the delta: drop `PATH` (already handled), shell-internal noise (`SHLVL`, `PWD`, `_`,
+  `OLDPWD`, `ZSH*`), and anything on the existing `removeFromEnvironment` credential list.
+- Then spawn **`nash -c`**, not `-lc`. With the env snapshot injected, login-shell sourcing
+  has nothing left to contribute, and skipping it is strictly faster than today's `zsh -lc`
+  (which re-sources the user's rc files on *every* `host_exec`).
+
+This is a net improvement independent of nash: it makes host spawns deterministic and removes
+per-command rc-sourcing latency. It is also the piece most likely to surface surprises in
+dogfood, so it lands and bakes **before** the argv flip, behind its own setting.
+
+#### 7.7.3 Wiring: env, transport, attribution
+
+Session-scoped spawns (`host_exec`, host monitors) already have everything needed — the
+narOS host-run branch (`ClaudeCodeBackend.swift:1066-1072`) is the exact pattern, and the
+`registerShellReport` gate at `:843-866` already fires for host runs. Two changes:
+
+- **Widen the route gate.** Today: `run.container?.installGitInterceptor == true || (run.container
+  == nil && CommandInterceptor.hostIsNarOS)`. `hostIsNarOS` is false on macOS by construction
+  (`CommandInterceptor.swift:272`), so a Mac host run registers no shell route. Add a third
+  disjunct — host runs on a Mac with the host shell enabled — so `/shell-event` is live.
+- **Reach the triple from `runOnHost`.** `controlHost`/`port`/`token` are locals inside the
+  spawn `do` block (`:790-1100`); `runOnHost` (`:3047`) can't see them. Store them on the
+  backend actor when the server starts (they're already stable for the run's lifetime) and read
+  them in `runOnHost`/`spawnMonitorProcess`. Pure plumbing, no new coupling.
+
+`hookEnv` is then reused as-is with `commandTracing: false` — the git/gh keys ride along
+inertly (no shims on the host; real git ignores them), `NUCLEIC_SESSION_ID` gives attribution,
+`NUCLEIC_HOOK_TOKEN` authenticates, and the `legacyShell` lever's `NUCLEIC_NASH_DISABLE=1`
+keeps working. Only `shellCapture` differs (§7.7.4).
+
+**App-scoped spawns** (Build/Run, and later Terminal) have no session and no approval server.
+Rather than start one, add a small loopback `HostShellEventListener` owned by `AppStore`:
+bound to `127.0.0.1` on an ephemeral port, started lazily on the first such spawn, per-spawn
+bearer token, and it feeds the *same* `observeShellEvent` seam. Events carry a synthetic origin
+id (`buildrun:<projectID>`, `terminal:<paneID>`) instead of a `SessionID`, so the feed can
+attribute them without inventing a fake session.
+
+**Spool fallback is unnecessary here** and should be omitted: an unreachable loopback listener
+on the same machine means the app is gone, and a spool would then only accumulate the user's
+own filesystem data with nobody to drain it. On post failure nash drops events (§5.4's
+`dropped` counter) and the command runs normally.
+
+#### 7.7.4 Capture posture — the host is not a sandbox
+
+Every other surface taps a filesystem Nucleic created. This one taps the user's own machine:
+their home directory, their SSH keys, their browser profile, their unrelated work. A
+`host_exec("cat ~/.aws/credentials")` under `capture=tap` would put a preview of a real
+credential file into the persisted transcript (§9.4) and sync it to the phone (§9.7) — redacted
+by §5.4's patterns, but the redaction is pattern-based and the file is real.
+
+So the host surface **defaults to `capture=meta`** (exec events, `cd`, `export` names — no
+redirect/pipe/cmdsub previews), inverting the container default. `tap` is available per the
+`nucleic.host.shellCapture` setting for users who want full host data-flow, and the same
+§5.4 caps and in-process redaction apply when they do. Rationale: exec events alone deliver
+most of §1 goal 5's value — structured argv for the shared-host commands that matter — while
+the marginal signal from previewing the user's own files carries the most privacy cost of any
+capture in this plan.
+
+Two consequences worth naming: host data-flow events, when enabled, are marked
+host-originated end to end so §9.7's phone-side retention can be configured separately; and
+`HostExecPolicy`'s `secretFileBlocked` (`HostExecPolicy.swift:127`) already refuses dotenv
+reads before a shell ever starts, so the sharpest case is blocked upstream regardless.
+
+#### 7.7.5 Terminal panel — in scope, but not the same problem
+
+`TerminalPanel` (`:56-61`) runs `$SHELL -l` interactively in a pty via SwiftTerm. It is in
+scope, but it inherits neither the schedule nor the posture of the other three, for two
+reasons that are worth separating:
+
+1. **nash has no interactive surface today.** §1's non-goals strip line editing, completion,
+   and prompt rendering from the build. Dropping that into the user's terminal pane would be a
+   plain downgrade. brush *does* implement an interactive layer upstream, so the prerequisite
+   is a `nash-interactive` build flavor (or a feature flag) that re-enables it — real work, and
+   its own gate: line editing, history, job control, and `Ctrl-C`/`Ctrl-Z` behavior at parity
+   with zsh before it becomes the pane's default.
+2. **It is a human's shell, not an agent's.** The user typing into a pane has a reasonable
+   expectation that Nucleic isn't transcribing and syncing their keystrokes. So the panel
+   defaults to `capture=off` — nash runs, but reports nothing until the user opts in — and
+   even `meta` there is a deliberate choice, not an inherited default.
+
+Given both, the panel ships **behind its own setting, default off, after M5.5's core lands**.
+If the interactive build proves not worth it, the fallback is honest and cheap: leave the pane
+on `$SHELL` permanently and record the exclusion here. Nothing else in §7.7 depends on it.
+
+#### 7.7.6 Argv helper, fallback, and escape hatches
+
+The three non-interactive sites share `CommandInterceptor.hostShellArgv(_:)` — the host twin of
+`agentShellArgv` (`:248-261`), and simpler, since the host has no `/bin/sh` shim layer to route
+through: it returns `[bundledNashPath, "-c", command]` when the bundled binary is present and
+enabled, and `["/bin/zsh", "-lc", command]` otherwise. Degradation is silent and total, exactly
+as §7.6's container probe degrades — never refuse to run.
+
+The zsh-ism question is sharper here than in the macOS VM (§7.5), because host commands are
+authored against the user's actual machine. Layered response:
+
+- **Parse-failure fallback (§4.1 doctrine).** nash's re-exec target becomes platform-aware:
+  `NUCLEIC_FALLBACK_SHELL`, defaulting to `/bin/bash` on Linux and `/bin/zsh` on macOS. A
+  command using `setopt`, `=~` zsh-style, `**` globbing, or `$~foo` fails to parse, emits a
+  `fallback` event, and re-execs under zsh before anything has run — safe, since parse failure
+  precedes execution.
+- **Silent-divergence is the real risk, and fallback doesn't cover it.** A command that *parses*
+  under nash but *means* something different under zsh — unquoted word splitting (zsh doesn't
+  split; bash does), no-match glob behavior (zsh errors, bash passes the pattern through) — runs
+  to completion with different semantics and no `fallback` event. This is the one genuinely new
+  failure mode the host surface introduces, and it argues for the gate below being a
+  *differential* one, not just a fallback-rate one (§10 item 6).
+- **Tell the agent.** The `host_exec` tool description (`MCPApprovalServer.swift:1952-1985`) gains
+  one line: the host shell is bash-compatible. Cheapest possible mitigation, and it moves the
+  distribution of authored commands rather than catching failures after the fact.
+- **Escape hatches.** A per-call `shell: "zsh"` field on `host_exec`, mirroring the macOS VM
+  wire op (`AgentWire.swift:54`); the `nucleic.host.legacyShell` setting reverting all sites to
+  `/bin/zsh -lc`; and `NUCLEIC_NASH_DISABLE=1` still honored inside nash itself.
+
+#### 7.7.7 What this unlocks beyond the feed
+
+Structured host argv has a second consumer already waiting.
+[HOST_EXEC_CONCURRENCY.md](HOST_EXEC_CONCURRENCY.md) detects colliding host commands by running
+`CommandSummary.classify` over the raw command *string* before it runs — necessarily a fuzzy
+guess (§3 there). nash reports post-expansion argv for every command in the pipeline, including
+the ones a wrapper script spawns, so the slot registry can eventually key on what actually ran
+(the `swift build` inside a `make`) rather than the string the agent typed. Same convergence
+story as §9.4's git/gh argv path retiring the shims — noted here as a downstream opportunity,
+not scheduled work in this plan.
+
 ---
 
 ## 8. Build and distribution
@@ -582,7 +796,21 @@ everything else.
   - Linux binaries → GHCR **OCI artifact** `ghcr.io/abkslm/nucleic-nash:<ver>` (same
     single-blob pattern as `nucleic-linux-agent`, `docs/LINUX_VM.md:98-104`), consumed by
     the sandbox Dockerfile (build stage `nash-dist`) and the Linux VM provisioner.
-  - macOS universal binary → artifact consumed by `provision-macos-guest.sh`.
+  - macOS universal binary → artifact consumed by `provision-macos-guest.sh` (§7.5, staging at
+    `scripts/provision-macos-guest.sh:292-329`) **and** embedded in the app bundle (below).
+    This single artifact is the shared dependency of M5 and M5.5; neither can start without it,
+    and today nothing builds it — `naros.yml` produces musl Linux binaries only (`:64`, `:105`).
+- **Host distribution (locked decision: in-bundle)**: the host copy ships as
+  `Nucleic.app/Contents/MacOS/nash`, not an install to `/usr/local/bin`. It needs no installer,
+  no admin rights, and no PATH change on the user's machine; its version is the app's version,
+  so the §8 seeding/drift machinery doesn't apply to the host at all — an app update *is* the
+  update channel. Requirements this imposes: the binary is signed with the app's Team ID under
+  the hardened runtime and notarized with the bundle (an unsigned Mach-O in the bundle fails
+  Gatekeeper outright), it lives in `Contents/MacOS/` rather than `Resources/` per bundle
+  convention, and the universal slice is mandatory — the app runs on both architectures.
+  Resolution is `Bundle.main.bundleURL/Contents/MacOS/nash` with an existence check; a missing
+  or unexecutable binary degrades to `/bin/zsh -lc` (§7.7.6), so a stripped or repackaged build
+  is never a hard failure.
 - **Debian packaging (narOS)**: the same CI also emits `nash` + `nash-default-shell`
   `.deb`s into the signed narOS apt repository (NAROS §3) — the deterministic baseline the
   naros images install at build, and a third in-place update channel (`apt upgrade nash`)
@@ -642,7 +870,13 @@ coordinator → AppStore → feed):
    persisted data-flow history (per-session rows + global size budget, §9.4). A separate
    rollback lever `nucleic.container.legacyShell` (default false) injects
    `NUCLEIC_NASH_DISABLE=1` and restores the tracer wiring — one toggle to fully revert
-   behavior without an image rollback.
+   behavior without an image rollback. The host surface (§7.7) gets its **own** namespace,
+   deliberately not sharing the container keys — a container rollback and a host rollback are
+   different decisions: `nucleic.host.shell` (`nash | zsh`, default `zsh` until M5.5's gates
+   pass), `nucleic.host.shellCapture` (default `meta`, §7.7.4), `nucleic.host.loginEnvSnapshot`
+   (the §7.7.2 `LoginShellEnv` injection, shippable and revertible on its own), and
+   `nucleic.host.terminalShell` (default `zsh`, §7.7.5). `nucleic.host.legacyShell` is the
+   single revert-everything lever mirroring the container one.
 7. **iPhone sync (locked decision: full event sync)**: shell events enter the normalized
    `AgentEvent`/`HostMsg` stream ([SYNC_PROTOCOL.md](SYNC_PROTOCOL.md)) as their own event
    family with the canonical `seq` cursor, so catch-up after disconnect works unchanged.
@@ -680,6 +914,29 @@ coordinator → AppStore → feed):
 5. **Fault injection**: control socket absent (spool fills, commands unaffected); host 401
    (posting stops, commands unaffected); `nash-observe` panic (hook boundary catches;
    command completes).
+6. **Host surface (§7.7)** — the corpus here is different in kind, because the risk is
+   semantic divergence rather than parse failure:
+   - **Differential replay against zsh.** Extract the real `host_exec` command corpus from
+     session transcripts and run each under both `zsh -lc` and `nash -c` in a scratch worktree,
+     diffing stdout/stderr/exit **and** the resulting file-system delta. This is the M5.5 gate,
+     and it must catch the silent cases §7.7.6 names — word splitting and no-match globbing —
+     which a fallback-rate metric cannot see. Commands with side effects run in a disposable
+     clone; non-reproducible ones (network, `git push`) are classified and excluded explicitly
+     rather than silently skipped.
+   - **`LoginShellEnv` (§7.7.2)**: pure unit tests on the diff/filter (credential keys dropped,
+     `PATH`/`SHLVL`/`PWD` excluded, explicit `spec.env` wins over the snapshot, Managed Git pins
+     survive); integration test that a `host_exec` under nash resolves the same `swift`,
+     `brew`, and `node` as one under `zsh -lc` on a machine using Homebrew + a version manager.
+   - **Wiring**: `/shell-event` route registers for a macOS host run (the widened gate,
+     §7.7.3); `host_exec` produces exec events attributed to the right `SessionID`; Build/Run
+     events reach `observeShellEvent` through `HostShellEventListener` with a synthetic origin
+     id; the listener refuses a wrong bearer token.
+   - **Degradation**: bundled binary absent → `/bin/zsh -lc`, command succeeds, session marked
+     `shellObservability: degraded`; `nucleic.host.legacyShell` on → every site back on zsh;
+     `shell: "zsh"` per call honored; listener down → command unaffected, events dropped.
+   - **Bundle integrity** (CI, not unit): the built `.app` contains
+     `Contents/MacOS/nash`, it is universal (`lipo -archs`), and it is signed with the app's
+     identity under the hardened runtime (`codesign -dv --verbose=4`).
 
 ---
 
@@ -693,6 +950,7 @@ coordinator → AppStore → feed):
 | **M3 — force sandbox/runner** | narOS v1 with the divert baked (`naros-agent`, [NAROS.md](NAROS.md) N2 — supersedes the v8 image); `Project.swift` pin flip; custom-image probe/degrade incl. the narOS fast path; `legacyShell` rollback lever | Week of dogfood sessions, zero fallback-event regressions unresolved (these double as narOS v1 ship gates) |
 | **M4 — Linux VM** | spool drain op + host poll (nash forcing is handled by narOS N4's baked divert — nash via `naros-tier-vm` on a narOS guest rootfs — so no agent.c exec swap or hand-installed provisioner steps) | `linux_vm_exec` events in feed; VM compat parity |
 | **M5 — macOS VM (gated)** | universal binary, `Ops+Exec` swap with zsh escape hatch | zsh-ism fallback rate ≈0 in dogfood, else hold |
+| **M5.5 — macOS host (gated)** | `LoginShellEnv` snapshot + injection (ships and bakes first, on its own setting); nash embedded/signed in the app bundle; `hostShellArgv`; `runOnHost` + host monitor + Build/Run flipped; widened `/shell-event` route gate + `HostShellEventListener`; `capture=meta` default; `shell:"zsh"` escape hatch and `nucleic.host.legacyShell` | **Differential** replay green (§10.6 — semantic diffs, not just parse failures); `LoginShellEnv` a full dogfood week with zero `command not found` regressions; feed shows exec events for `host_exec`; zero unresolved fallbacks. `TerminalPanel` explicitly **not** in this gate (§7.7.5) |
 | **M6 — converge** | git/gh shim retirement behind nash-native classification; upstream the Gate trait | locks/autoship driven by nash events for a full dogfood cycle |
 
 Post-M6 (explicitly out of scope here, enabled by the locked hook design): activating
@@ -716,3 +974,8 @@ round-trip, per surface, with its own design doc.
 | Image/tag lockstep mistakes | Superseded by narOS: one `os/VERSION` constant + a CI assertion that the `Project.swift` pin matches a published stable `naros-agent` tag (NAROS §8) |
 | Agent bypasses nash (`exec /usr/bin/bash.real`) | Accepted (non-goal §1); the exec event recording the bypass is itself the observability win; `.real` paths can be policy-flagged in feed classification |
 | macOS zsh-isms | M5 gated; per-op `shell:` escape hatch; auto-fallback to zsh on parse failure |
+| **Host commands silently change meaning** under nash (parse fine, differ in word splitting / no-match globbing) — the one new failure mode §7.7 introduces, invisible to fallback telemetry | M5.5's gate is a **differential** replay diffing output *and* file-system delta vs zsh (§10.6), not a fallback-rate metric; `host_exec`'s tool description states the shell is bash-compatible so authored commands shift; per-call `shell:"zsh"`; `nucleic.host.legacyShell` |
+| **Host env regression** — `nash -l` doesn't source the user's zsh rc files, so a naive flip loses Homebrew/version-manager/toolchain env and commands fail `command not found` | `LoginShellEnv` snapshot lands and bakes on its own setting *before* the argv flip (§7.7.2); `PATH` already survives via the existing `LoginShellPATH.augment` chokepoint; explicit `spec.env` and Managed Git pins always win over the snapshot; degradation to `zsh -lc` is one setting away |
+| **Capturing the user's own files** — host taps read a real home directory, not a sandbox | Host defaults to `capture=meta`: no redirect/pipe/cmdsub previews unless explicitly opted in (§7.7.4); `HostExecPolicy.secretFileBlocked` already refuses dotenv reads pre-shell; host-originated events tagged so §9.7 phone retention is separately configurable; §5.4 caps + in-process redaction still apply when `tap` is on |
+| **Terminal panel transcribes a human's keystrokes**, and nash has no interactive layer today | Panel is last, default off, own setting; `capture=off` there even when nash is enabled; gated on a `nash-interactive` build reaching zsh parity for line editing/history/job control — and if that isn't worth building, the pane stays on `$SHELL` permanently (§7.7.5) |
+| Bundled nash unsigned / stripped by a repackaged build | Signed with the app's Team ID under the hardened runtime and notarized with the bundle; CI asserts presence, universality, and signature (§10.6); a missing or unexecutable binary degrades to `/bin/zsh -lc` rather than failing the command |
