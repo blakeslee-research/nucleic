@@ -13546,16 +13546,21 @@ extension AppStore: SyncHostBridge {
     }
 
     /// The `nucleic_monitor` event sink for a session: deliver a fired monitor's output back into
-    /// the session as a fresh user turn (the cross-turn re-invocation the native `Monitor` can't do
+    /// the session as a fresh turn (the cross-turn re-invocation the native `Monitor` can't do
     /// under Nucleic's single-shot turn model). Injection is an ordinary `sendInput` — it starts a
-    /// turn when the session is idle, queues (and coalesces) when one is in flight — and is
-    /// transcript-visible, so every wake-up is auditable. Supplied unconditionally; the backend only
-    /// calls it for a monitor the agent itself armed.
+    /// turn when the session is idle, queues (and coalesces) when one is in flight. The agent sees
+    /// the wake-up as user-role text, but it is *not* echoed to the transcript as a user message:
+    /// nobody typed it, and a wall of monitored command output masquerading as the user's own bubble
+    /// misreads the conversation badly. A muted note carries the same payload instead, so every
+    /// wake-up stays auditable while reading as what it is — machine output. Supplied
+    /// unconditionally; the backend only calls it for a monitor the agent itself armed.
     func monitorEventSink(for sessionID: SessionID) -> MonitorEventSink {
         { [weak self] description, event in
             guard let self, let controller = self.controllers[sessionID] else { return }
             let header = "[Monitor: \(description)]"
-            try? await controller.sendInput(AgentInput(text: "\(header)\n\(event)"))
+            await controller.note("\(header)\n\(event)", icon: "binoculars")
+            try? await controller.sendInput(
+                AgentInput(text: "\(header)\n\(event)"), echoToTranscript: false)
         }
     }
 
