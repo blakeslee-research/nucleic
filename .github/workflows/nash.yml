@@ -63,11 +63,14 @@ jobs:
 
       - name: Sanity-check slice + execution
         run: |
-          # `lipo -archs` reports the single arch for a thin Mach-O too. Assert *exactly*
-          # arm64 — a stray x86_64 slice means the build regressed back to a lipo.
+          # Assert the two properties independently rather than string-equalling lipo's
+          # whole output: arm64 present, x86_64 absent (a stray slice means the build
+          # regressed back to a lipo). Substring matching can't false-fail on however
+          # `lipo -archs` chooses to space or order its output for a thin Mach-O.
           archs="$(lipo -archs dist/nash-macos/nash)"
           echo "slices: $archs"
-          test "$archs" = arm64 || { echo "✗ expected arm64 only, got: $archs" >&2; exit 1; }
+          case "$archs" in *arm64*) ;; *) echo "✗ no arm64 slice: $archs" >&2; exit 1 ;; esac
+          case "$archs" in *x86_64*) echo "✗ stray x86_64 slice: $archs" >&2; exit 1 ;; esac
           dist/nash-macos/nash --version
           test "$(dist/nash-macos/nash -lc 'echo ok')" = ok
 
