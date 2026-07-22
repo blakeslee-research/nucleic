@@ -55,6 +55,33 @@ struct CarbonWireTests {
         }
     }
 
+    @Test func lockVerbsRoundTrip() throws {
+        // CARBON_SHARDING §17.5: the lock verbs ride the same envelope codec.
+        let clientCases: [ClientMsg] = [
+            .carbonLockAcquire(CarbonLockRequest(
+                requestID: "l1", projectUUID: projectUUID, domainRef: "dev",
+                sessionID: "sess-1", paths: ["src/a.swift", "src/b.swift"])),
+            .carbonLockRelease(CarbonLockRequest(
+                requestID: "l2", projectUUID: projectUUID, domainRef: "dev",
+                sessionID: "sess-1", paths: nil)),
+        ]
+        for original in clientCases {
+            #expect(try roundTrip(original) == original)
+        }
+        let hostCases: [HostMsg] = [
+            .carbonLockDecision(CarbonLockDecisionMsg(
+                requestID: "l1", projectUUID: projectUUID, domainRef: "dev",
+                sessionID: "sess-1", outcome: .queued)),
+            .carbonLockDecision(CarbonLockDecisionMsg(
+                requestID: "l1", projectUUID: projectUUID, domainRef: "dev",
+                sessionID: "sess-1", outcome: .granted)),
+            .carbonLockLedgerAdvanced(head),
+        ]
+        for original in hostCases {
+            #expect(try roundTrip(original) == original)
+        }
+    }
+
     @Test func headKeyMissingDecodeDefaultsFalse() throws {
         // An old peer's head frame omits `keyMissing` — it must decode as false, not throw.
         let json = """

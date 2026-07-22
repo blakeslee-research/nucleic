@@ -958,6 +958,9 @@ public final class AppStore: ConflictArbiter {
     /// session releases everything or is forgotten. Turn-end still reaps never-written declarations
     /// via `releaseCompletedSessionLocks`, which is a deliberate lifecycle sweep, not this poll.
     private var materializedLockWork: [SessionID: Set<String>] = [:]
+    /// Sessions arbitrated over the wire (CARBON_SHARDING §17.5) — they have no local
+    /// controller by design, so the waiter-reap check must not cull them as "gone".
+    private var remoteLockSessions: Set<SessionID> = []
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -3893,6 +3896,16 @@ public final class AppStore: ConflictArbiter {
             guard let self else { return true }
             return await self.lockWaiterIsDead(sid)
         }
+        // Carbon locks (CARBON_SHARDING §17): publish every lock-table mutation to the owning
+        // project's lock ledger, and fence landing-driven releases on this device holding the
+        // landed content (trivially satisfied on the landing host — §17.4).
+        await lockManager.setLedgerAppend { [weak self] record in
+            await self?.appendLockLedgerRecord(record)
+        }
+        await lockManager.setFenceCheck { [weak self] heads in
+            guard let self else { return true }
+            return await self.carbonLockFenceSatisfied(heads)
+        }
         guard mergeQueueObserver == nil else { return }
         let stream = await mergeQueue.updates()
         mergeQueueObserver = Task { [weak self] in
@@ -4042,7 +4055,11 @@ public final class AppStore: ConflictArbiter {
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
                 icon: "checkmark.seal", autoshipShipped: true)
-            await lockManager.releaseAll(update.sessionID)
+            // Fenced release (§17.4): the base-history head covering the landed parent tip is
+            // produced synchronously here, before the release publishes.
+            await lockManager.releaseAll(
+                update.sessionID,
+                requiredHeads: await landedRequiredHeads(for: update.sessionID))
             // This work is now shipped (by the queue). Mark it so a follow-up agent sync-merge
             // observed in-container doesn't re-post a duplicate "merged by the agent" note;
             // cleared when the session edits again (`arbitrate`).
@@ -4126,6 +4143,115 @@ public final class AppStore: ConflictArbiter {
     private func isNvrsionSession(_ session: Session, in project: Project) -> Bool {
         guard let wt = session.worktreePath else { return false }
         return wt == project.resolvedTrunkPath
+    }
+
+    // MARK: Carbon lock ledger + release fence (CARBON_SHARDING §17)
+
+    /// `CarbonLockManager.setLedgerAppend` collaborator: publish one lock-table mutation to
+    /// the owning project's lock ledger (§17.2). No-op until the Carbon producer runs (the
+    /// same `carbonTicker` gate as turn-boundary snapshots), and for domains that don't
+    /// resolve to an enrolled control project.
+    private func appendLockLedgerRecord(_ record: CarbonLockLedgerRecord) async {
+        guard carbonTicker != nil else { return }
+        guard let project = await lockLedgerProject(for: record) else { return }
+        await carbonService.appendLockEvent(record, project: project)
+    }
+
+    /// The control project owning a lock domain: resolved via the record's session (fast
+    /// path), else by scanning live sessions for one sharing the domain. (A record for a
+    /// purely remote session — no local controller — currently resolves only via the scan;
+    /// remote arbitration is proxied, not yet ledger-attributed per device.)
+    private func lockLedgerProject(for record: CarbonLockLedgerRecord) async -> CarbonService.ProjectInput? {
+        if let sid = record.session, let controller = controllers[sid] {
+            let session = await controller.session
+            guard let project = projectsByID[session.projectID], project.isNucleicControlled
+            else { return nil }
+            return carbonProjectInput(for: project)
+        }
+        for (_, controller) in controllers {
+            let session = await controller.session
+            guard lockDomain(for: session)?.ref == record.domain.ref,
+                let project = projectsByID[session.projectID]
+            else { continue }
+            return carbonProjectInput(for: project)
+        }
+        return nil
+    }
+
+    /// `CarbonLockManager.setFenceCheck` collaborator (§17.4 stage 2): does this device hold
+    /// the landed content — chains persisted, packs applied, refs fast-forwarded? The repo
+    /// map is snapshotted here (main actor) so the fence itself runs unisolated.
+    private func carbonLockFenceSatisfied(_ heads: [CarbonHead]) async -> Bool {
+        var rootsByUUID: [UUID: String] = [:]
+        for project in projects {
+            guard let input = carbonProjectInput(for: project) else { continue }
+            rootsByUUID[input.uuid] = input.rootPath
+        }
+        let roots = rootsByUUID
+        let fence = carbonService.makeLockFence(repoPath: { roots[$0] })
+        return await fence.satisfied(heads)
+    }
+
+    /// §17.4 stage-1 publication input: produce — synchronously, at the landing site, before
+    /// the release publishes — the Carbon history head(s) carrying the content a
+    /// landing-driven release fences on. Empty (⇒ unfenced release, today's local behavior)
+    /// when the producer isn't running or the project doesn't enroll.
+    ///
+    /// The landed ref is the session's release target: the nvrsion trunk for a trunk
+    /// session, else its `parentRef` (a project branch — the per-project base chain — or
+    /// another live session's branch, whose own `history` chain then carries the content:
+    /// the nested-child row of the §17.4 table).
+    func landedRequiredHeads(for sessionID: SessionID) async -> [CarbonHead] {
+        guard carbonTicker != nil, let controller = controllers[sessionID] else { return [] }
+        let session = await controller.session
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled,
+            let input = carbonProjectInput(for: project)
+        else { return [] }
+        let landingRef: String
+        if isNvrsionSession(session, in: project) {
+            landingRef = project.nvrsion?.trunkBranch ?? ProjectNvrsion.defaultTrunkBranch
+        } else {
+            landingRef = session.parentRef ?? project.defaultBranch.value
+        }
+        if let parent = await liveWorktreeSessionInput(
+            branch: landingRef, project: input, excluding: sessionID),
+            let head = await carbonService.produceSessionHistoryNow(parent)
+        {
+            return [head]
+        }
+        if let head = await carbonService.produceBaseHistoryNow(input, branch: landingRef) {
+            return [head]
+        }
+        return []
+    }
+
+    /// A live, worktree-backed session of `project` whose branch is `branch` — the nested-
+    /// child parent lookup for `landedRequiredHeads`.
+    private func liveWorktreeSessionInput(
+        branch: String, project: CarbonService.ProjectInput, excluding: SessionID
+    ) async -> CarbonService.SessionInput? {
+        for (id, controller) in controllers
+        where id != excluding && !transferringSessions.contains(id) {
+            let s = await controller.session
+            guard s.branch == branch, !s.status.isTerminal, !s.archived,
+                let worktreePath = s.worktreePath, !worktreePath.isEmpty,
+                let p = projectsByID[s.projectID],
+                carbonProjectInput(for: p)?.uuid == project.uuid
+            else { continue }
+            return CarbonService.SessionInput(
+                sessionID: id.rawValue, worktreePath: worktreePath, branch: branch,
+                baseSHA: s.baseSHA, project: project)
+        }
+        return nil
+    }
+
+    /// The replicated lock-ledger fold for a project (§17.2) — the mesh-side lock view a
+    /// non-authority member (or a test) reads.
+    public func carbonLockFold(projectID: ProjectID) async -> CarbonLockFold? {
+        guard let project = projectsByID[projectID],
+            let input = carbonProjectInput(for: project)
+        else { return nil }
+        return await carbonService.lockFold(projectUUID: input.uuid)
     }
 
     /// Update-on-grant hook for the LockManager (LOCKING §4.5): bring a just-granted session's
@@ -4633,8 +4759,11 @@ public final class AppStore: ConflictArbiter {
                     files: landed.sorted())
                 foldNvrsionSummary(projectID: session.projectID, trunkPath: trunkPath, digest: digest)
             }
-            // Release every file the turn held warm (NVRSION §4).
-            await lockManager.releaseAll(sessionID)
+            // Release every file the turn held warm (NVRSION §4). Fenced on the trunk history
+            // head covering the turn's landed commits (§17.4 — emitted per land, so it always
+            // exists before this release fires).
+            await lockManager.releaseAll(
+                sessionID, requiredHeads: await landedRequiredHeads(for: sessionID))
             await nvrsionGovernor.forget(sessionID)
         default:
             break
@@ -4663,7 +4792,9 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     func runNvrsionSweep() async -> Bool {
         for (session, paths) in await nvrsionGovernor.sweep() {
-            await lockManager.release(session, paths: paths)
+            await lockManager.release(
+                session, paths: paths,
+                requiredHeads: await landedRequiredHeads(for: session))
         }
         return await nvrsionGovernor.isEmpty
     }
@@ -4998,7 +5129,9 @@ public final class AppStore: ConflictArbiter {
             materialized.formIntersection(held)    // prune to the live held set
             materializedLockWork[sid] = materialized.isEmpty ? nil : materialized
             if !landed.isEmpty {
-                await lockManager.release(sid, paths: Array(landed))
+                await lockManager.release(
+                    sid, paths: Array(landed),
+                    requiredHeads: await landedRequiredHeads(for: sid))
             } else {
                 // Still held: either its files still differ from the parent, or their edit hasn't
                 // materialized yet (held pre-write / mid-re-ground). This line reveals *why* a lock
@@ -5354,10 +5487,15 @@ public final class AppStore: ConflictArbiter {
                 return
             }
             lockLog.notice("LOCKTRACE completion release-landed session=\(sessionID.rawValue, privacy: .public) landed=\(landed.sorted().joined(separator: ","), privacy: .public)")
-            await lockManager.release(sessionID, paths: Array(landed))
+            await lockManager.release(
+                sessionID, paths: Array(landed),
+                requiredHeads: await landedRequiredHeads(for: sessionID))
         } else {
+            // Worktree-less: the branch IS the parent, so finishing the turn is the landing
+            // (LOCKING §3.4) — fenced on the branch's own base-chain head.
             lockLog.notice("LOCKTRACE completion release-all(worktree-less) session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public)")
-            await lockManager.releaseAll(sessionID)
+            await lockManager.releaseAll(
+                sessionID, requiredHeads: await landedRequiredHeads(for: sessionID))
         }
     }
 
@@ -5394,6 +5532,9 @@ public final class AppStore: ConflictArbiter {
     /// archived — so the `LockManager` reaps it instead of granting a lock nobody will use
     /// (LOCKING invariant 7). Wired as the manager's `reapCheck`.
     private func lockWaiterIsDead(_ sessionID: SessionID) async -> Bool {
+        // A remote session (CARBON_SHARDING §17.5) has no local controller by design — its
+        // liveness is its own host's concern; never reap it for being unknown here.
+        if remoteLockSessions.contains(sessionID) { return false }
         guard let controller = controllers[sessionID] else { return true }
         let session = await controller.snapshot.session
         return session.status.isTerminal || session.archived
@@ -5618,7 +5759,9 @@ public final class AppStore: ConflictArbiter {
                 holders: dedupedParticipants(fileHolders[path] ?? []),
                 waiters: dedupedParticipants(fileWaiters[path] ?? []))
         }
-        return LockQueueSnapshot(files: files, waiters: waitingSessions)
+        return LockQueueSnapshot(
+            files: files, waiters: waitingSessions,
+            releasing: await lockManager.allReleasingPaths())
     }
 
     /// Drop repeat sessions (a session can hold/want a path via more than one entry),
@@ -7177,7 +7320,10 @@ public final class AppStore: ConflictArbiter {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
         do {
             let result = try await controller.integrate(strategy: strategy)
-            if case .clean = result { await lockManager.releaseAll(sessionID) }  // mediated release
+            if case .clean = result {  // mediated release, fenced (§17.4)
+                await lockManager.releaseAll(
+                    sessionID, requiredHeads: await landedRequiredHeads(for: sessionID))
+            }
             return result
         } catch { lastError = "Integrate failed: \(error)"; return nil }
     }
@@ -10090,6 +10236,10 @@ public final class AppStore: ConflictArbiter {
             // clients; mirrors pull-fetch what they lack.
             self?.broadcast(.carbonHeadAdvanced(head))
         }
+        carbonService.onLockLedgerAdvanced = { [weak self] head in
+            // §17.5: push every lock-ledger append; members chain-sync + re-fold.
+            self?.broadcast(.carbonLockLedgerAdvanced(head))
+        }
         carbonTicker = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(10))
@@ -10148,6 +10298,9 @@ public final class AppStore: ConflictArbiter {
             .filter { $0.connected && $0.deviceID != deviceID }
             .map(\.deviceID)
         await carbonService.observePeerHead(head, from: deviceID, candidates: candidates)
+        // Newly-synced content may satisfy a pending release fence (§17.4): a lock shown
+        // `releasing — syncing files` clears the moment its heads land here.
+        await lockManager.recheckFences()
     }
 
     /// The §8.4 transport class of a live peer connection (relay = metered, size-limited).
@@ -11518,6 +11671,46 @@ extension AppStore: SyncHostBridge {
         await carbonService.store.shard(id: id, projectUUID: projectUUID)
     }
 
+    // Carbon lock arbitration (CARBON_SHARDING §17.5): this host is the lock authority for
+    // the projects it controls (§17.3); a remote session's acquire/release routes here and
+    // runs through the same `CarbonLockManager` as local sessions — single-actor semantics
+    // preserved, the suspension just spans the wire.
+    public func carbonLockWouldBlock(_ request: CarbonLockRequest, from deviceID: String) async -> Bool {
+        await lockManager.wouldBlock(
+            SessionID(rawValue: request.sessionID), domain: LockDomain(request.domainRef),
+            files: request.paths ?? [])
+    }
+
+    public func carbonLockAcquire(_ request: CarbonLockRequest, from deviceID: String) async
+        -> CarbonLockDecisionMsg.Outcome
+    {
+        guard let paths = request.paths, !paths.isEmpty else { return .cancelled }
+        let sid = SessionID(rawValue: request.sessionID)
+        // A remote session has no local controller; exempt it from the local-liveness reap so
+        // its parked waiter isn't culled as "gone" (its own host re-acquires after a crash —
+        // the LOCKING §6.2 restart argument, mesh-wide per §17.3).
+        remoteLockSessions.insert(sid)
+        switch await lockManager.acquire(sid, domain: LockDomain(request.domainRef), files: paths) {
+        case .granted, .grantedNeedsReground, .updateConflict:
+            // Update-on-grant/re-ground run on the session's own host against its worktree;
+            // the authority's answer is simply "you hold the locks".
+            return .granted
+        case .cancelled:
+            remoteLockSessions.remove(sid)
+            return .cancelled
+        }
+    }
+
+    public func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async {
+        let sid = SessionID(rawValue: request.sessionID)
+        if let paths = request.paths {
+            await lockManager.release(sid, paths: paths)
+        } else {
+            remoteLockSessions.remove(sid)
+            await lockManager.releaseAll(sid)
+        }
+    }
+
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? {
         func slice(_ all: [AgentEvent]) -> [AgentEvent] {
@@ -11756,7 +11949,10 @@ extension AppStore: SyncHostBridge {
         }
         do {
             let result = try await controller.integrate(strategy: strategy)
-            if case .clean = result { await lockManager.releaseAll(id) }  // mediated release
+            if case .clean = result {  // mediated release, fenced (§17.4)
+                await lockManager.releaseAll(
+                    id, requiredHeads: await landedRequiredHeads(for: id))
+            }
         } catch { throw WireError(code: .backpressure, message: "integrate failed: \(error)", sessionID: id) }
         await pushDashboard()
     }

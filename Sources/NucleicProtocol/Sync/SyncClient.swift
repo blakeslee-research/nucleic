@@ -49,6 +49,10 @@ public actor SyncClient {
         case carbonManifestUnavailable(CarbonBlobUnavailable)
         case carbonShardData(CarbonBlobData)
         case carbonShardUnavailable(CarbonBlobUnavailable)
+        // Carbon lock verbs (CARBON_SHARDING §17.5): the authority's arbitration answer for a
+        // remote acquire, and its unsolicited push on every lock-ledger append.
+        case carbonLockDecision(CarbonLockDecisionMsg)
+        case carbonLockLedgerAdvanced(CarbonHead)
         /// The owner pushed the current collapsed Bash summaries for a subscribed session (mesh
         /// session sync) — a viewer drops each line onto its matching card.
         case toolSummaries(ToolSummaryBatch)
@@ -357,6 +361,8 @@ public actor SyncClient {
             case .carbonManifestUnavailable(let un): emit?.yield(.carbonManifestUnavailable(un))
             case .carbonShardData(let data): emit?.yield(.carbonShardData(data))
             case .carbonShardUnavailable(let un): emit?.yield(.carbonShardUnavailable(un))
+            case .carbonLockDecision(let d): emit?.yield(.carbonLockDecision(d))
+            case .carbonLockLedgerAdvanced(let head): emit?.yield(.carbonLockLedgerAdvanced(head))
             case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
             case .transcriptReverted(let r): emit?.yield(.transcriptReverted(r))
             case .relayMembership(let m): emit?.yield(.relayMembership(m))

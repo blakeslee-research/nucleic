@@ -524,6 +524,33 @@ actor ConnectionHandler {
                 carbonShardQueues[ack.requestID] = state
                 await pumpCarbonShards(ack.requestID)
             }
+        case .carbonLockAcquire(let req):
+            // Lock arbitration (CARBON_SHARDING §17.5). Mutating — control scope, like the
+            // other verbs that drive edits. The acquire legitimately parks for as long as
+            // contention lasts (LOCKING §4.2), so it runs off the message loop; an interim
+            // `queued` decision tells the requester its waiter is parked.
+            guard requireControl() else { return }
+            guard req.formatVersion <= CarbonFormat.version else {
+                send(.carbonLockDecision(CarbonLockDecisionMsg(
+                    requestID: req.requestID, projectUUID: req.projectUUID,
+                    domainRef: req.domainRef, sessionID: req.sessionID, outcome: .cancelled)))
+                return
+            }
+            let requesterID = deviceID
+            if await bridge.carbonLockWouldBlock(req, from: requesterID) {
+                send(.carbonLockDecision(CarbonLockDecisionMsg(
+                    requestID: req.requestID, projectUUID: req.projectUUID,
+                    domainRef: req.domainRef, sessionID: req.sessionID, outcome: .queued)))
+            }
+            Task { [weak self, bridge] in
+                let outcome = await bridge.carbonLockAcquire(req, from: requesterID)
+                await self?.send(.carbonLockDecision(CarbonLockDecisionMsg(
+                    requestID: req.requestID, projectUUID: req.projectUUID,
+                    domainRef: req.domainRef, sessionID: req.sessionID, outcome: outcome)))
+            }
+        case .carbonLockRelease(let req):
+            guard requireControl() else { return }
+            await bridge.carbonLockRelease(req, from: deviceID)
         case .startChat(let request):
             guard requireControl() else { return }
             if let requestID = request.requestID {
@@ -983,6 +1010,11 @@ actor ConnectionHandler {
             // store and would drop it anyway; skipping saves the metered relay bytes.
             guard clientMirrorsCarbon else { return }
             send(.carbonHeadAdvanced(head))
+        case .carbonLockLedgerAdvanced(let head):
+            // Lock-ledger push (CARBON_SHARDING §17.5): same mirror gate — members chain-sync
+            // the `lock` stream and re-fold; phones hold no store (inert, D13).
+            guard clientMirrorsCarbon else { return }
+            send(.carbonLockLedgerAdvanced(head))
         }
     }
 

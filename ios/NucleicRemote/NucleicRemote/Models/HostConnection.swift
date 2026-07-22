@@ -804,6 +804,10 @@ final class HostConnection {
             // phone never sends the fetch verbs (it doesn't advertise `canMirrorCarbon`), so
             // these arrive only if a future host misroutes; ignoring them is the contract.
             break
+        case .carbonLockDecision, .carbonLockLedgerAdvanced:
+            // Carbon lock verbs (CARBON_SHARDING §17.5): phones never acquire and hold no
+            // ledger fold — the lock viewer rides the sync-protocol snapshots. Inert (D13).
+            break
         case .transcriptReverted(let reverted):
             // The owner reverted/undid this chat — the transcript was truncated to `throughSeq`.
             // Tell RemoteStore first (it records the applied revert epoch so the summary-level

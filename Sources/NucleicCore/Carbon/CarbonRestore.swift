@@ -152,8 +152,9 @@ public struct CarbonRestore: Sendable {
     }
 
     /// Walk `parentManifest` links from a head to the chain start; returns oldest → newest.
-    /// A missing link throws — chain integrity is a precondition (§9.1 step 2).
-    private func chain(
+    /// A missing link throws — chain integrity is a precondition (§9.1 step 2). Internal so
+    /// the release fence (`CarbonLockFence`) reuses the exact same chain/apply plumbing.
+    func chain(
         from headID: String, projectUUID: UUID
     ) async throws -> [(id: String, manifest: CarbonManifest)] {
         var entries: [(id: String, manifest: CarbonManifest)] = []
@@ -169,7 +170,7 @@ public struct CarbonRestore: Sendable {
 
     /// Apply one manifest's git pack into the repo's object store. `--fix-thin` completes
     /// thin packs against the objects earlier chain applications (or origin) provided.
-    private func apply(
+    func apply(
         _ manifest: CarbonManifest, crypto: CarbonCrypto, repoPath: String
     ) async throws {
         guard manifest.payloadKind == .gitPack, !manifest.shards.isEmpty else { return }

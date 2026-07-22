@@ -634,7 +634,8 @@ public actor SyncHost {
                 scheduleLiveActivityPush()
             }
         case .events, .dashboard, .toolSummaries, .transcriptReverted, .macPairRequested,
-             .macPairResolved, .casts, .settings, .carbonHeadAdvanced:
+             .macPairResolved, .casts, .settings, .carbonHeadAdvanced,
+             .carbonLockLedgerAdvanced:
             break
         }
     }

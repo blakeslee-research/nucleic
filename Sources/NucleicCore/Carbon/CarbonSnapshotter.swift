@@ -204,10 +204,21 @@ public actor CarbonSnapshotter {
         let previous = try await latestManifest(key: chainKey, generation: ownerGeneration)
 
         let newTip = try await git.checked(["rev-parse", ref], in: repoPath)
-        if previous?.manifest.branchTipSHA == newTip { return nil }
+        // Dedup against the newest manifest covering THIS ref: the per-project chain
+        // (`sessionID == nil`) interleaves branches — base branches plus the nvrsion trunk
+        // (§3.2) — so the immediate previous may be another branch's manifest whose tip
+        // legitimately differs while `ref` hasn't moved at all.
+        let previousForRef = try await latestManifest(
+            forRef: ref, from: previous, projectUUID: projectUUID)
+        if previousForRef?.manifest.branchTipSHA == newTip { return nil }
 
         var revs = [newTip]
         if let prevTip = previous?.manifest.branchTipSHA { revs.append("^\(prevTip)") }
+        if let sameRefTip = previousForRef?.manifest.branchTipSHA,
+            sameRefTip != previous?.manifest.branchTipSHA
+        {
+            revs.append("^\(sameRefTip)")  // held by any chain holder; shrinks the pack
+        }
         if let originSafeSHA { revs.append("^\(originSafeSHA)") }
         let pack = try await packObjects(revs: revs, in: repoPath)
 
@@ -310,6 +321,26 @@ public actor CarbonSnapshotter {
                 id: head.manifestID, projectUUID: key.projectUUID)
         else { return nil }
         return (head.manifestID, manifest)
+    }
+
+    /// Walk back from `start` to the newest chain manifest whose `branch` equals `ref` —
+    /// the dedup anchor for interleaved per-project chains (§3.2). Bounded: an interleaved
+    /// chain rarely runs more than a few manifests deep between touches of one ref.
+    private func latestManifest(
+        forRef ref: String, from start: (id: String, manifest: CarbonManifest)?,
+        projectUUID: UUID
+    ) async throws -> (id: String, manifest: CarbonManifest)? {
+        var cursor = start
+        var hops = 0
+        while let entry = cursor, hops < 32 {
+            if entry.manifest.branch == ref { return entry }
+            guard let parentID = entry.manifest.parentManifest,
+                let parent = try await store.manifest(id: parentID, projectUUID: projectUUID)
+            else { return nil }
+            cursor = (parentID, parent)
+            hops += 1
+        }
+        return cursor?.manifest.branch == ref ? cursor : nil
     }
 
     private func persist(_ manifest: CarbonManifest, crypto: CarbonCrypto) async throws -> String {

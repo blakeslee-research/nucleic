@@ -81,6 +81,18 @@ public final class CarbonService {
     /// Fired on every locally produced manifest so `AppStore` can push `carbonHeadAdvanced`
     /// to connected mirrors (§8.2 step 1).
     public var onHeadAdvanced: (@MainActor (CarbonHead) -> Void)?
+    /// Fired on every lock-ledger append so `AppStore` can push `carbonLockLedgerAdvanced`
+    /// to connected mirrors (§17.5).
+    public var onLockLedgerAdvanced: (@MainActor (CarbonHead) -> Void)?
+    /// The per-project lock ledger (§17.2) — this host appends as lock authority (§17.3).
+    public private(set) lazy var lockLedger = CarbonLockLedger(
+        store: store, keyProvider: { [custody] in custody.key(for: $0) })
+    /// The lock authority's fence stamp (§17.3). Rides the resuscitation generation once the
+    /// phase 4 fence ships; constant 1 until then, same as `ownerGeneration`.
+    private let authorityGeneration: UInt64 = 1
+    /// Projects whose ledger chain this launch has verified/bootstrapped (an
+    /// `authorityChanged` event opens a chain the first time a project locks, §17.3).
+    private var lockAuthorityBootstrapped: Set<UUID> = []
 
     public init(
         root: URL, git: GitRunner = GitRunner(),
@@ -228,17 +240,118 @@ public final class CarbonService {
     }
 
     /// The per-project base chain (§3.2 as amended): the local default branch's delta over
-    /// origin — what the §17.4 release fence will ride. localOnly projects shard everything.
+    /// origin — what the §17.4 release fence rides. localOnly projects shard everything.
     private func produceProjectBaseHistory(_ project: ProjectInput) async {
+        _ = await produceBaseHistoryNow(project)
+    }
+
+    /// Landing-site production (§6.6 as amended): extend the per-project base chain for
+    /// `branch` (default: the project's default branch; nvrsion callers pass the trunk)
+    /// **synchronously**, returning the chain head that now covers the branch tip — the
+    /// `requiredHeads` input for a fenced lock release (§17.4). Must run *before* the release
+    /// is published. Returns the current chain head even when the tip was already covered
+    /// (no new manifest ⇒ the existing head is the fence).
+    public func produceBaseHistoryNow(
+        _ project: ProjectInput, branch: String? = nil
+    ) async -> CarbonHead? {
+        guard await enrollmentState(for: project) == .enrolled,
+            custodyKeyEnsured(for: project)
+        else { return nil }
         let ref = await projectRef(for: project)
         let originSafe = ref.localOnly ? nil : await lastKnownOriginDefault(project)
-        if let id = try? await snapshotter.snapshotHistory(
+        let produced = try? await snapshotter.snapshotHistory(
             project: ref, sessionID: nil, repoPath: project.rootPath,
-            ref: "refs/heads/\(project.defaultBranch)", originSafeSHA: originSafe,
-            ownerDeviceID: ownerDeviceID(), ownerGeneration: ownerGeneration), id != nil
-        {
+            ref: "refs/heads/\(branch ?? project.defaultBranch)", originSafeSHA: originSafe,
+            ownerDeviceID: ownerDeviceID(), ownerGeneration: ownerGeneration)
+        if produced != nil {
             await announceHead(stream: .history, sessionID: nil, project: project.uuid)
         }
+        let key = CarbonStreamKey(projectUUID: project.uuid, stream: .history, sessionID: nil)
+        return await store.heads(projectUUID: project.uuid)[key]
+    }
+
+    /// Landing-site production of a **session-branch** history head (§17.4: a nested child's
+    /// release also fences on its parent session's branch content). Same synchronous
+    /// discipline as `produceBaseHistoryNow`.
+    public func produceSessionHistoryNow(_ session: SessionInput) async -> CarbonHead? {
+        guard await enrollmentState(for: session.project) == .enrolled,
+            custodyKeyEnsured(for: session.project)
+        else { return nil }
+        let ref = await projectRef(for: session.project)
+        let originSafe = await originSafeSHA(
+            project: session.project, ref: ref, baseSHA: session.baseSHA,
+            repoPath: session.worktreePath)
+        let produced = try? await snapshotter.snapshotHistory(
+            project: ref, sessionID: session.sessionID, repoPath: session.worktreePath,
+            ref: "refs/heads/\(session.branch)", baseSHA: session.baseSHA,
+            originSafeSHA: originSafe, ownerDeviceID: ownerDeviceID(),
+            ownerGeneration: ownerGeneration)
+        if produced != nil {
+            await announceHead(
+                stream: .history, sessionID: session.sessionID, project: session.project.uuid)
+        }
+        let key = CarbonStreamKey(
+            projectUUID: session.project.uuid, stream: .history, sessionID: session.sessionID)
+        return await store.heads(projectUUID: session.project.uuid)[key]
+    }
+
+    // MARK: - Lock ledger (§17.2–17.5)
+
+    /// Append one lock-table mutation to the owning project's ledger — the
+    /// `CarbonLockManager.setLedgerAppend` collaborator, resolved per domain by `AppStore`.
+    /// Bootstraps the chain with an `authorityChanged` event the first time a project locks
+    /// this launch (§17.3). Pushes `onLockLedgerAdvanced` for mesh fan-out.
+    public func appendLockEvent(
+        _ record: CarbonLockLedgerRecord, project: ProjectInput, sessionDeviceID: String? = nil
+    ) async {
+        guard await enrollmentState(for: project) == .enrolled,
+            custodyKeyEnsured(for: project)
+        else { return }
+        let ref = await projectRef(for: project)
+        let device = ownerDeviceID()
+        if !lockAuthorityBootstrapped.contains(project.uuid) {
+            lockAuthorityBootstrapped.insert(project.uuid)
+            let chainKey = CarbonStreamKey(
+                projectUUID: project.uuid, stream: .lock, sessionID: nil)
+            if await store.heads(projectUUID: project.uuid)[chainKey] == nil {
+                _ = try? await lockLedger.append(
+                    CarbonLockEvent(kind: .authorityChanged, deviceID: device),
+                    project: ref, ownerDeviceID: device, generation: authorityGeneration)
+            }
+        }
+        let event = CarbonLockEvent(
+            kind: record.kind, domainRef: record.domain.ref,
+            sessionID: record.session?.rawValue, deviceID: sessionDeviceID ?? device,
+            paths: record.paths,
+            requiredHeads: record.requiredHeads.isEmpty ? nil : record.requiredHeads)
+        guard var head = try? await lockLedger.append(
+            event, project: ref, ownerDeviceID: device, generation: authorityGeneration)
+        else { return }
+        // §17.2 compaction: every N appends, fold the chain into a `snapshot` event so replay
+        // (and a joining member's backfill walk) stays bounded.
+        if head.snapshotSeq.isMultiple(of: 64),
+            let compacted = try? await lockLedger.compact(
+                project: ref, ownerDeviceID: device, generation: authorityGeneration)
+        {
+            head = compacted
+        }
+        onLockLedgerAdvanced?(head)
+    }
+
+    /// The locally-held ledger's fold (§17.2) — the lock viewer's mesh-side source and the
+    /// remote-member observed view. nil when the chain is unreadable (no key) or absent.
+    public func lockFold(projectUUID: UUID) async -> CarbonLockFold? {
+        try? await lockLedger.fold(projectUUID: projectUUID)
+    }
+
+    /// Build the §17.4 observation fence for `CarbonLockManager.setFenceCheck`. `repoPath`
+    /// resolves a project's local clone root (nil ⇒ store-level check only).
+    public func makeLockFence(
+        repoPath: @escaping @Sendable (UUID) -> String?
+    ) -> CarbonLockFence {
+        CarbonLockFence(
+            git: git, store: store, keyProvider: { [custody] in custody.key(for: $0) },
+            repoPath: repoPath)
     }
 
     /// §6.6 `originSafeSHA` for a session chain: the fork base when origin provably has it,

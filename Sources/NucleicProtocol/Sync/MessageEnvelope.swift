@@ -99,6 +99,16 @@ public enum ClientMsg: Sendable, Equatable {
     /// Window ack for received `carbonShardData` frames — the server sends more as these arrive.
     case carbonShardAck(CarbonShardAck)
 
+    // Carbon lock verbs (CARBON_SHARDING §17.5) — a remote session's host acts as a client of
+    // the domain's lock authority. Both gated on `WireCapabilities.canServeCarbon`; an older
+    // peer throws on the unknown tag. Mutating (scope ≥ control): they arbitrate edits.
+    /// Acquire `paths` in a lock domain for a remote session. Answered by `carbonLockDecision`
+    /// (an interim `queued` may precede the final `granted`/`cancelled`).
+    case carbonLockAcquire(CarbonLockRequest)
+    /// Release a remote session's locks (`paths == nil` = all). No reply; the ledger carries
+    /// the released state to every member.
+    case carbonLockRelease(CarbonLockRequest)
+
     /// Register (or refresh) this device's Live Activity push token so the host can keep the
     /// lock-screen glance fresh over APNs while the phone is backgrounded and its socket is
     /// suspended (UX_IOS §5.3). Carries the per-activity update token (hex) and the activity's id.
@@ -282,6 +292,12 @@ public enum HostMsg: Sendable, Equatable {
     /// One shard ciphertext answering `fetchCarbonShards` (§8.3 window applies).
     case carbonShardData(CarbonBlobData)
     case carbonShardUnavailable(CarbonBlobUnavailable)
+    /// Lock-arbitration outcome for a `carbonLockAcquire` (CARBON_SHARDING §17.5). Safe as a
+    /// new tag (`.unknown` fallback) but needs its `SyncClient.Event` case + branch.
+    case carbonLockDecision(CarbonLockDecisionMsg)
+    /// Authority push on every lock-ledger append (§17.5) — members chain-sync the `lock`
+    /// stream exactly like any other Carbon head and re-fold.
+    case carbonLockLedgerAdvanced(CarbonHead)
 
     /// The current collapsed Bash summary lines for a subscribed session (mesh session sync),
     /// pushed to peers viewing it as the owner (re)computes them. Safe as a new tag (`.unknown`
@@ -424,6 +440,8 @@ private enum EnvelopeKey: String, CodingKey {
     case fetch, transcriptChunk, transcriptComplete, transcriptUnavailable
     // Carbon shard replication (docs/CARBON_SHARDING.md §8.1).
     case carbonFetch, carbonHeads, carbonHead, carbonBlob, carbonUnavailable, carbonAck
+    // Carbon lock verbs (CARBON_SHARDING §17.5).
+    case carbonLock, carbonLockDecision
     // Collapsed tool-call summaries (mesh session sync).
     case toolSummaries
     // Transcript revert/undo fan-out (a truncate-to-tip across the mesh).
@@ -566,6 +584,10 @@ extension ClientMsg: Codable {
             self = .fetchCarbonShards(try c.decode(CarbonBlobsFetch.self, forKey: .carbonFetch))
         case "carbonShardAck":
             self = .carbonShardAck(try c.decode(CarbonShardAck.self, forKey: .carbonAck))
+        case "carbonLockAcquire":
+            self = .carbonLockAcquire(try c.decode(CarbonLockRequest.self, forKey: .carbonLock))
+        case "carbonLockRelease":
+            self = .carbonLockRelease(try c.decode(CarbonLockRequest.self, forKey: .carbonLock))
         case "registerLiveActivity":
             self = .registerLiveActivity(
                 try c.decode(String.self, forKey: .pushToken),
@@ -739,6 +761,12 @@ extension ClientMsg: Codable {
         case .carbonShardAck(let ack):
             try c.encode("carbonShardAck", forKey: .t)
             try c.encode(ack, forKey: .carbonAck)
+        case .carbonLockAcquire(let req):
+            try c.encode("carbonLockAcquire", forKey: .t)
+            try c.encode(req, forKey: .carbonLock)
+        case .carbonLockRelease(let req):
+            try c.encode("carbonLockRelease", forKey: .t)
+            try c.encode(req, forKey: .carbonLock)
         case .fetchTranscript(let f):
             try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
         case .registerLiveActivity(let token, let activityID):
@@ -848,6 +876,11 @@ extension HostMsg: Codable {
         case "carbonShardUnavailable":
             self = .carbonShardUnavailable(
                 try c.decode(CarbonBlobUnavailable.self, forKey: .carbonUnavailable))
+        case "carbonLockDecision":
+            self = .carbonLockDecision(
+                try c.decode(CarbonLockDecisionMsg.self, forKey: .carbonLockDecision))
+        case "carbonLockLedgerAdvanced":
+            self = .carbonLockLedgerAdvanced(try c.decode(CarbonHead.self, forKey: .carbonHead))
         case "toolSummaries":
             self = .toolSummaries(try c.decode(ToolSummaryBatch.self, forKey: .toolSummaries))
         case "transcriptReverted":
@@ -957,6 +990,12 @@ extension HostMsg: Codable {
         case .carbonShardUnavailable(let un):
             try c.encode("carbonShardUnavailable", forKey: .t)
             try c.encode(un, forKey: .carbonUnavailable)
+        case .carbonLockDecision(let decision):
+            try c.encode("carbonLockDecision", forKey: .t)
+            try c.encode(decision, forKey: .carbonLockDecision)
+        case .carbonLockLedgerAdvanced(let head):
+            try c.encode("carbonLockLedgerAdvanced", forKey: .t)
+            try c.encode(head, forKey: .carbonHead)
         case .transcriptChunk(let chunk):
             try c.encode("transcriptChunk", forKey: .t)
             try c.encode(chunk, forKey: .transcriptChunk)

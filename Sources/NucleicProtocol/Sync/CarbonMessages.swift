@@ -59,7 +59,7 @@ public struct CarbonStreamKey: Sendable, Codable, Hashable {
 /// The newest manifest of a stream a member holds — gossiped as *state*, not an event, so a
 /// missed push is irrelevant (spec §2, §8.2). Advancing a head is fenced by the §10 rule
 /// (`CarbonShardStore.advanceHead`): `(generation, seq)` may only increase.
-public struct CarbonHead: Sendable, Codable, Equatable {
+public struct CarbonHead: Sendable, Codable, Hashable {
     public let key: CarbonStreamKey
     public let manifestID: String
     public let ownerGeneration: UInt64
@@ -192,5 +192,61 @@ public struct CarbonShardAck: Sendable, Codable, Equatable {
     public init(requestID: String, ids: [String]) {
         self.requestID = requestID
         self.ids = ids
+    }
+}
+
+// MARK: - Lock verbs (§17.5)
+
+/// Remote session → lock authority: acquire (`paths` non-nil) or release (`paths == nil` = all,
+/// else partial) in one lock domain. Routed to the host arbitrating the domain (§17.3); the
+/// agent-side contract is unchanged — its suspension just spans the wire, answered by
+/// `carbonLockDecision` frames correlated on `requestID`.
+public struct CarbonLockRequest: Sendable, Codable, Equatable {
+    public let requestID: String
+    public let projectUUID: UUID
+    /// The LOCKING §2 `rootRef` (worktree projects) or the trunk branch (nvrsion).
+    public let domainRef: String
+    public let sessionID: String
+    public let paths: [String]?
+    public let formatVersion: Int
+
+    public init(
+        requestID: String, projectUUID: UUID, domainRef: String, sessionID: String,
+        paths: [String]?, formatVersion: Int = CarbonFormat.version
+    ) {
+        self.requestID = requestID
+        self.projectUUID = projectUUID
+        self.domainRef = domainRef
+        self.sessionID = sessionID
+        self.paths = paths
+        self.formatVersion = formatVersion
+    }
+}
+
+/// Lock authority → remote session: the arbitration outcome for one `carbonLockAcquire`.
+/// `queued` is an interim notice (the waiter parked); a final `granted`/`cancelled` follows
+/// on the same `requestID`.
+public struct CarbonLockDecisionMsg: Sendable, Codable, Equatable {
+    public enum Outcome: String, Sendable, Codable {
+        case granted
+        case queued
+        case cancelled
+    }
+
+    public let requestID: String
+    public let projectUUID: UUID
+    public let domainRef: String
+    public let sessionID: String
+    public let outcome: Outcome
+
+    public init(
+        requestID: String, projectUUID: UUID, domainRef: String, sessionID: String,
+        outcome: Outcome
+    ) {
+        self.requestID = requestID
+        self.projectUUID = projectUUID
+        self.domainRef = domainRef
+        self.sessionID = sessionID
+        self.outcome = outcome
     }
 }

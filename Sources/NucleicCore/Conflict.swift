@@ -176,11 +176,15 @@ public struct WaitingSession: Sendable, Equatable, Identifiable {
 public struct LockQueueSnapshot: Sendable, Equatable {
     public let files: [FileLock]
     public let waiters: [WaitingSession]
-    public init(files: [FileLock], waiters: [WaitingSession]) {
+    /// Paths whose release is published but fenced on Carbon content this device doesn't
+    /// hold yet (CARBON_SHARDING §17.4) — rendered `releasing — syncing files`.
+    public let releasing: [String]
+    public init(files: [FileLock], waiters: [WaitingSession], releasing: [String] = []) {
         self.files = files
         self.waiters = waiters
+        self.releasing = releasing
     }
-    public var isEmpty: Bool { files.isEmpty && waiters.isEmpty }
+    public var isEmpty: Bool { files.isEmpty && waiters.isEmpty && releasing.isEmpty }
 }
 
 /// The seam the backend's `check_conflict` handler calls. `AppStore` (which alone

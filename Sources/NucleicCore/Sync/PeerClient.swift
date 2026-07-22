@@ -1268,6 +1268,13 @@ public actor PeerClient {
                 if let observer = carbonHeadObserver {
                     Task { await observer(head, deviceID) }
                 }
+            case .carbonLockLedgerAdvanced(let head):
+                // Lock-ledger push (CARBON_SHARDING §17.5): a `lock`-stream head is chain-
+                // synced exactly like any other Carbon head; the observer's sync completion
+                // also re-folds lock state and re-checks release fences.
+                if let observer = carbonHeadObserver {
+                    Task { await observer(head, deviceID) }
+                }
             case .carbonManifestData(let data):
                 settleCarbonBlob(requestID: data.requestID, id: data.id, blob: data.blob, on: nil)
             case .carbonManifestUnavailable(let un):
