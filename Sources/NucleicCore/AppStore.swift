@@ -442,6 +442,17 @@ public final class AppStore: ConflictArbiter {
     private var familySummaryLines: [Int: [String]] = [:]
     /// Family signatures with a summary task in flight (summarize each settled family once).
     private var familyLinesInFlight: Set<Int> = []
+    /// Per-command gists read back from the metadata store for the open chat, keyed by the
+    /// command's own `toolCallID`. The in-memory `bashCallSummaries` is keyed by content
+    /// signature — a per-process `Hasher` value, meaningless across launches — so the durable
+    /// cache keys on the backend-assigned call id instead, and this map is folded into
+    /// `bashCallSummaries` as each block is scheduled.
+    private var persistedBashGists: [String: String] = [:]
+    /// The input cursor each persisted block line was merged from (block id → the newline-joined
+    /// ordered `toolCallID`s of its commands). A cached line is adopted only when the block's
+    /// current command list still matches, so a line merged from a shorter prefix — the run was
+    /// interrupted mid-block — is re-merged rather than shown as if it covered the whole block.
+    private var persistedBlockInputs: [String: String] = [:]
     /// Tool-group signatures already present when the open chat was loaded from a PRIOR
     /// app run — its pre-existing history. These are never AI-summarized: opening an old
     /// chat must not fire a burst of on-device model calls over its whole transcript.
@@ -759,7 +770,10 @@ public final class AppStore: ConflictArbiter {
     /// plainly, so the AFM summary work for tool-call groups is skipped entirely.
     /// Toggling it re-summarizes (or clears) the open transcript's groups right away.
     public var summarizeToolCalls: Bool = true {
-        didSet { if summarizeToolCalls != oldValue { regenerateToolGroupSummaries() } }
+        didSet {
+            guard summarizeToolCalls != oldValue else { return }
+            refreshToolGroupSummaries()
+        }
     }
 
     /// Which tool-call families the AI rewrites when `summarizeToolCalls` is on (Bash
@@ -770,7 +784,7 @@ public final class AppStore: ConflictArbiter {
         didSet {
             guard toolSummaryScope != oldValue else { return }
             clearToolGroupSummaries()
-            regenerateToolGroupSummaries()
+            refreshToolGroupSummaries()
         }
     }
 
@@ -7741,6 +7755,10 @@ public final class AppStore: ConflictArbiter {
         await reconcileUnseenCompletion(sessionID, snapshot)
         let events = await controller.transcriptSoFar()
         applyOpenTranscript(events, for: sessionID)
+        // Bring back the Bash headlines the model already wrote for this chat, before either
+        // the heuristic seed or the summary pass runs — so a reopened chat renders its real
+        // lines instead of re-summarizing (or degrading to the deterministic merge).
+        await hydrateToolSummaries(sessionID)
         if sessionID == openSessionID {
             // Baseline the tool groups present at open as "history" for a chat carried
             // over from a previous run, so opening it doesn't retroactively AI-summarize
@@ -8058,6 +8076,68 @@ public final class AppStore: ConflictArbiter {
         bashCallSummaries = [:]; bashCallSummariesInFlight = []
         bashBlockLines = [:]; bashBlockInputs = [:]; bashBlocksInFlight = []
         familySummaryLines = [:]; familyLinesInFlight = []
+        persistedBashGists = [:]; persistedBlockInputs = [:]
+    }
+
+    // MARK: Bash summary persistence (survive close/reopen)
+
+    /// Load the open chat's cached Bash summary lines from the metadata store into the
+    /// in-memory caches. Without this, closing and reopening a chat throws away every line
+    /// the on-device model wrote for it: a chat created this run re-summarizes its whole
+    /// transcript from scratch, and one carried over from a previous run falls back to the
+    /// deterministic heuristic forever. Idempotent; a no-op for remote (peer-owned) sessions,
+    /// whose lines arrive over the mesh instead.
+    private func hydrateToolSummaries(_ sessionID: SessionID) async {
+        guard summarizeToolCalls else { return }  // off → the view renders heuristics directly
+        let entries = (try? await database.loadToolSummaries(sessionID: sessionID)) ?? []
+        // The model may have finished a fresher line for this block while the read was in
+        // flight, so a cached row never overwrites one already in memory.
+        guard sessionID == openSessionID, openHostID == nil, summarizeToolCalls else { return }
+        for entry in entries {
+            switch entry.kind {
+            case .gist:
+                if persistedBashGists[entry.toolCallID] == nil {
+                    persistedBashGists[entry.toolCallID] = entry.line
+                }
+            case .block:
+                guard bashBlockLines[entry.toolCallID] == nil else { continue }
+                bashBlockLines[entry.toolCallID] = entry.line
+                persistedBlockInputs[entry.toolCallID] = entry.inputs
+            }
+        }
+    }
+
+    /// Re-read the persisted lines and then re-run the summary pass. Used when a settings
+    /// change invalidated the in-memory caches: they hold exactly what the store holds, so
+    /// rebuilding them from disk is what keeps a toggle from costing a fresh round of model
+    /// work over the whole transcript.
+    private func refreshToolGroupSummaries() {
+        guard summarizeToolCalls, openHostID == nil, let sessionID = openSessionID else {
+            regenerateToolGroupSummaries()
+            return
+        }
+        toolGroupTask = Task {
+            await self.hydrateToolSummaries(sessionID)
+            guard sessionID == self.openSessionID else { return }
+            self.regenerateToolGroupSummaries()
+        }
+    }
+
+    /// Write summary lines through to the metadata store so the next open reuses them.
+    /// Fire-and-forget: the cache is derived, so a failed write only costs a re-summarize.
+    private func persistToolSummaries(
+        _ entries: [ToolSummaryCacheEntry], sessionID: SessionID?
+    ) {
+        guard let sessionID, !entries.isEmpty else { return }
+        let database = self.database
+        Task.detached { try? await database.saveToolSummaries(entries, sessionID: sessionID) }
+    }
+
+    /// The freshness cursor for a block's merged line: its commands' ids, in run order. Stable
+    /// across launches and Macs (unlike the in-memory gist hash), so a persisted line can be
+    /// matched against the block it's reopened onto. See `persistedBlockInputs`.
+    private static func blockInputCursor(_ calls: [ToolCall]) -> String {
+        calls.map(\.toolCallID).joined(separator: "\n")
     }
 
     /// Seed the deterministic heuristic line for every tool group baselined as history at
@@ -8075,7 +8155,12 @@ public final class AppStore: ConflictArbiter {
             for family in HeuristicSummary.families(unit.calls) where family.aiEligible(scope: scope) {
                 let line = HeuristicSummary.line(for: family, relativeTo: root)
                 if family.isBash {
-                    if let first = family.calls.first { bashBlockLines[first.toolCallID] = line }
+                    // Never over-write a line hydrated from the store: a persisted AI headline
+                    // is strictly better than the heuristic, and it's the whole point of the
+                    // cache that a reopened chat shows it instead of falling back.
+                    if let first = family.calls.first, bashBlockLines[first.toolCallID] == nil {
+                        bashBlockLines[first.toolCallID] = line
+                    }
                 } else {
                     familySummaryLines[TranscriptProjection.toolGroupSignature(family.calls)] = [line]
                 }
@@ -8105,12 +8190,14 @@ public final class AppStore: ConflictArbiter {
 
         // Collect the live keys (per-command, per-block, per-family) to GC stale caches.
         var liveCallSigs = Set<Int>(), liveBlockIDs = Set<String>(), liveFamilySigs = Set<Int>()
+        var liveCallIDs = Set<String>()
         for group in groups {
             for family in HeuristicSummary.families(group.calls) where family.aiEligible(scope: scope) {
                 if family.isBash {
                     if let first = family.calls.first { liveBlockIDs.insert(first.toolCallID) }
                     for call in family.calls where Self.bashCommandReady(call) {
                         liveCallSigs.insert(TranscriptProjection.toolGroupSignature([call]))
+                        liveCallIDs.insert(call.toolCallID)
                     }
                 } else {
                     liveFamilySigs.insert(TranscriptProjection.toolGroupSignature(family.calls))
@@ -8122,6 +8209,8 @@ public final class AppStore: ConflictArbiter {
         bashBlockLines = bashBlockLines.filter { liveBlockIDs.contains($0.key) }
         bashBlockInputs = bashBlockInputs.filter { liveBlockIDs.contains($0.key) }
         bashBlocksInFlight = bashBlocksInFlight.intersection(liveBlockIDs)
+        persistedBlockInputs = persistedBlockInputs.filter { liveBlockIDs.contains($0.key) }
+        persistedBashGists = persistedBashGists.filter { liveCallIDs.contains($0.key) }
         familySummaryLines = familySummaryLines.filter { liveFamilySigs.contains($0.key) }
         familyLinesInFlight = familyLinesInFlight.intersection(liveFamilySigs)
 
@@ -8164,14 +8253,32 @@ public final class AppStore: ConflictArbiter {
         // re-summarizing the block. Wait for the text so each command is gisted exactly once.
         let readyCalls = family.calls.filter { Self.bashCommandReady($0) }
         guard !readyCalls.isEmpty else { return }
-        // The gists already cached for this block's commands; if every command is gisted and
-        // the line was built from this exact list, there's nothing to do.
         let callSigs = readyCalls.map { TranscriptProjection.toolGroupSignature([$0]) }
+        // Fold any gist persisted by a previous run into this run's signature-keyed cache. The
+        // durable cache keys on `toolCallID` because content signatures don't survive a launch;
+        // this is where the two keyings meet, so the loop below sees a reopened chat's gists as
+        // already-cached and skips the model entirely.
+        for (call, sig) in zip(readyCalls, callSigs) where bashCallSummaries[sig] == nil {
+            if let saved = persistedBashGists[call.toolCallID] { bashCallSummaries[sig] = saved }
+        }
+        // The gists now cached for this block's commands; if every command is gisted and
+        // the line was built from this exact list, there's nothing to do.
         let cachedGists = callSigs.compactMap { bashCallSummaries[$0] }
-        if cachedGists.count == readyCalls.count, bashBlockInputs[blockID] == hashStrings(cachedGists) {
-            return
+        if cachedGists.count == readyCalls.count {
+            if bashBlockInputs[blockID] == hashStrings(cachedGists) { return }
+            // Fully gisted, and the hydrated line was merged from exactly these commands (not
+            // from a shorter prefix of a block that kept growing after it was written) — adopt
+            // it as this run's line without a merge call.
+            if bashBlockLines[blockID] != nil,
+                persistedBlockInputs[blockID] == Self.blockInputCursor(readyCalls) {
+                bashBlockInputs[blockID] = hashStrings(cachedGists)
+                return
+            }
         }
         let calls = readyCalls
+        // Captured up front so a write lands on the chat that was summarized even if the user
+        // navigates away mid-merge. nil for a remote session — a viewer caches nothing.
+        let persistTarget = openHostID == nil ? openSessionID : nil
         intelligenceWorkSeq += 1
         bashBlocksInFlight.insert(blockID)
         // Tag the block's model work with the open session (the transcript it's summarizing)
@@ -8190,6 +8297,12 @@ public final class AppStore: ConflictArbiter {
                     self.bashBlocksInFlight.remove(blockID); return
                 }
                 self.bashCallSummaries[sig] = gist
+                self.persistedBashGists[call.toolCallID] = gist
+                // Persist per command, not per block: the gists are the expensive half of the
+                // map→reduce, and a run interrupted mid-block should not have to redo them.
+                self.persistToolSummaries(
+                    [ToolSummaryCacheEntry(toolCallID: call.toolCallID, kind: .gist, line: gist)],
+                    sessionID: persistTarget)
                 gists.append(gist)
             }
             // Reduce: condense the running gist list into the block's one live line.
@@ -8199,6 +8312,13 @@ public final class AppStore: ConflictArbiter {
             }
             self.bashBlockLines[blockID] = line
             self.bashBlockInputs[blockID] = self.hashStrings(gists)
+            // Cache the merged headline against the exact command list it covers, so reopening
+            // this chat shows it straight away instead of re-running the whole map→reduce.
+            let cursor = Self.blockInputCursor(calls)
+            self.persistedBlockInputs[blockID] = cursor
+            self.persistToolSummaries(
+                [ToolSummaryCacheEntry(toolCallID: blockID, kind: .block, line: line, inputs: cursor)],
+                sessionID: persistTarget)
             // The line just changed — push it to any peer viewing this session (mesh session sync).
             self.broadcastOpenToolSummaries()
             // Clear in-flight BEFORE re-checking so a command that landed while we were

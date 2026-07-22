@@ -39,6 +39,41 @@ public struct ActivityCacheEntry: Sendable, Equatable {
     }
 }
 
+/// Which step of the Bash map→reduce a cached tool-summary row holds.
+public enum ToolSummaryKind: String, Sendable, Codable {
+    /// The merged headline for one Bash block, keyed by the block's first call's `toolCallID`.
+    case block
+    /// One command's gist (the map step), keyed by that command's own `toolCallID`.
+    case gist
+}
+
+/// A persisted AI tool-call summary line — the on-device model's output for one Bash block or
+/// one command, cached so reopening a chat shows the line it already generated instead of
+/// paying for it again (or falling back to the deterministic heuristic). Pure cache:
+/// rebuildable by re-running the model, dropped with its session.
+///
+/// Keyed by `toolCallID` rather than by content signature, because `Hasher` is seeded per
+/// process — a signature computed in one app run means nothing in the next. A `toolCallID`
+/// comes from the backend and is stable across runs and across Macs.
+public struct ToolSummaryCacheEntry: Sendable, Equatable {
+    public let toolCallID: String
+    public let kind: ToolSummaryKind
+    public let line: String
+    /// Freshness cursor, `.block` rows only: the newline-joined ordered `toolCallID`s of the
+    /// commands whose gists were merged into `line`. A block grows as its run appends, so a
+    /// line cached from a shorter prefix must not be adopted for the longer block — comparing
+    /// this against the block's current command list is what detects that. Empty for `.gist`
+    /// rows (a gist is a pure function of its one command).
+    public let inputs: String
+
+    public init(toolCallID: String, kind: ToolSummaryKind, line: String, inputs: String = "") {
+        self.toolCallID = toolCallID
+        self.kind = kind
+        self.line = line
+        self.inputs = inputs
+    }
+}
+
 /// The metadata persistence surface (RUNTIME §4) — the public API of Nucleic's **Carbon**
 /// layer, the data layer. Event bodies stay in the JSONL transcript; this stores only what must
 /// be *queried* — session lists, status, resume pointers, the live approval queue, and the
@@ -67,6 +102,12 @@ public protocol SessionMetadataStore: Sendable {
     func loadActivityCache() async throws -> [SessionID: ActivityCacheEntry]
     /// Insert-or-update one session's cached activity rollup.
     func saveActivityCache(_ sessionID: SessionID, _ entry: ActivityCacheEntry) async throws
+
+    /// Every cached AI tool-summary line for one session (both merged block lines and the
+    /// per-command gists behind them), read once when the chat is opened.
+    func loadToolSummaries(sessionID: SessionID) async throws -> [ToolSummaryCacheEntry]
+    /// Insert-or-update cached tool-summary lines for one session, as the model produces them.
+    func saveToolSummaries(_ entries: [ToolSummaryCacheEntry], sessionID: SessionID) async throws
 
     /// Record an approval as pending (resolved_at IS NULL).
     func saveApproval(_ request: ApprovalRequest) async throws
