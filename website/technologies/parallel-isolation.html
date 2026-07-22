@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>nvrsion — Nucleic</title>
-<meta name="description" content="nvrsion is an opt-in versioning mode for Nucleic Control projects: many agents collaborate on one shared trunk in real time, each edit landing instantly, with no branch juggling." />
-<meta property="og:title" content="nvrsion — Nucleic" />
-<meta property="og:description" content="nvrsion is an opt-in versioning mode for Nucleic Control projects: many agents collaborate on one shared trunk in real time, each edit landing instantly, with no branch juggling." />
+<title>Parallel isolation — Nucleic</title>
+<meta name="description" content="Every Nucleic session works in its own private copy of your code on its own branch — so you can run as many agents as you want at once, with zero collisions." />
+<meta property="og:title" content="Parallel isolation — Nucleic" />
+<meta property="og:description" content="Every Nucleic session works in its own private copy of your code on its own branch — so you can run as many agents as you want at once, with zero collisions." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -124,13 +124,13 @@
   @media (prefers-reduced-motion:reduce){.rise{opacity:1;transform:none;transition:none}}
 </style>
 </head>
-<body style="--accent:#c264ad">
+<body style="--accent:#5e9bd8">
 
 <header>
   <div class="wrap bar">
-    <a class="brand" href="/"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span><span class="fname">nvrsion</span></a>
+    <a class="brand" href="/"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span><span class="fname">Parallel isolation</span></a>
     <nav class="nav">
-      <a class="lk" href="/features.html">Features</a>
+      <a class="lk" href="/technologies.html">Technologies</a>
       <a class="lk" href="/support.html">Support</a>
       <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download</a>
     </nav>
@@ -140,60 +140,96 @@
 <section class="mhero">
   <div class="wrap">
     <div class="rise">
-      <div class="beta-tag">Beta</div><br/>
-      <div class="eyebrow">nvrsion</div>
-      <h1>One shared trunk.<br/><span class="em">Many hands.</span></h1>
-      <p class="sub">A different way to run a fleet: instead of each agent working in its own copy, they all collaborate on one shared trunk in real time — every edit landing the instant it’s made.</p>
+      
+      <div class="eyebrow">Parallel isolation</div>
+      <h1>Ten agents.<br/><span class="em">Zero collisions.</span></h1>
+      <p class="sub">Every session works in its own private copy of your code. Point as many agents as you like at the same repository — they physically cannot step on each other.</p>
     </div>
-    <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="Many agents landing edits onto one shared trunk in real time">
-    <path d="M150 82 L150 236" stroke="#e6ded4" stroke-width="1.8" stroke-dasharray="3 4"/>
-    <circle cx="150" cy="70" r="12" fill="#fffdfb" stroke="#5e9bd8" stroke-width="2"/><circle cx="150" cy="70" r="4" fill="#5e9bd8"/>
-    <circle cx="150" cy="240" r="6" fill="#5e9bd8"/><path d="M250 122 L250 236" stroke="#e6ded4" stroke-width="1.8" stroke-dasharray="3 4"/>
-    <circle cx="250" cy="110" r="12" fill="#fffdfb" stroke="#c264ad" stroke-width="2"/><circle cx="250" cy="110" r="4" fill="#c264ad"/>
-    <circle cx="250" cy="240" r="6" fill="#c264ad"/><path d="M350 82 L350 236" stroke="#e6ded4" stroke-width="1.8" stroke-dasharray="3 4"/>
-    <circle cx="350" cy="70" r="12" fill="#fffdfb" stroke="#5fa775" stroke-width="2"/><circle cx="350" cy="70" r="4" fill="#5fa775"/>
-    <circle cx="350" cy="240" r="6" fill="#5fa775"/><path d="M450 122 L450 236" stroke="#e6ded4" stroke-width="1.8" stroke-dasharray="3 4"/>
-    <circle cx="450" cy="110" r="12" fill="#fffdfb" stroke="#c47e69" stroke-width="2"/><circle cx="450" cy="110" r="4" fill="#c47e69"/>
-    <circle cx="450" cy="240" r="6" fill="#c47e69"/><path d="M540 82 L540 236" stroke="#e6ded4" stroke-width="1.8" stroke-dasharray="3 4"/>
-    <circle cx="540" cy="70" r="12" fill="#fffdfb" stroke="#d7a23f" stroke-width="2"/><circle cx="540" cy="70" r="4" fill="#d7a23f"/>
-    <circle cx="540" cy="240" r="6" fill="#d7a23f"/>
-    <line x1="90" y1="240" x2="560" y2="240" stroke="#181520" stroke-width="2.6"/>
-    <text x="90" y="270" font-family="'JetBrains Mono',monospace" font-size="12" fill="#5b5560">one shared trunk</text>
-    <g transform="translate(470 292)"><rect x="0" y="0" width="120" height="40" rx="10" fill="#fffdfb" stroke="#c264ad"/><text x="60" y="25" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="13" font-weight="600" fill="#181520">→ base branch</text></g>
-    <path d="M545 246 C 545 270 545 280 545 292" stroke="#e6ded4" stroke-width="1.6" fill="none"/>
+    <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="One repository fanning out into four isolated agent workspaces">
+    <rect x="42" y="150" width="118" height="100" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
+    <ellipse cx="101" cy="168" rx="40" ry="12" fill="none" stroke="#181520" stroke-width="2"/>
+    <path d="M61 168v64c0 6.6 17.9 12 40 12s40-5.4 40-12v-64" fill="none" stroke="#181520" stroke-width="2"/>
+    <text x="101" y="270" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="12" fill="#5b5560">one repo</text>
+    <path d="M175 200 C 250 200 250 91 320 91" fill="none" stroke="#e6ded4" stroke-width="2"/>
+    <g transform="translate(320 64)">
+      <rect x="0" y="0" width="278" height="54" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+      <circle cx="26" cy="27" r="6" fill="#5e9bd8"/>
+      <text x="46" y="24" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">refactor auth</text>
+      <text x="46" y="41" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">nucleic/refactor</text>
+      <text x="262" y="32" text-anchor="end" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5e9bd8">+124 −18</text>
+    </g><path d="M175 200 C 250 200 250 165 320 165" fill="none" stroke="#e6ded4" stroke-width="2"/>
+    <g transform="translate(320 138)">
+      <rect x="0" y="0" width="278" height="54" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+      <circle cx="26" cy="27" r="6" fill="#db5f97"/>
+      <text x="46" y="24" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">fix flaky tests</text>
+      <text x="46" y="41" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">nucleic/fix</text>
+      <text x="262" y="32" text-anchor="end" font-family="'JetBrains Mono',monospace" font-size="11" fill="#db5f97">+40 −5</text>
+    </g><path d="M175 200 C 250 200 250 239 320 239" fill="none" stroke="#e6ded4" stroke-width="2"/>
+    <g transform="translate(320 212)">
+      <rect x="0" y="0" width="278" height="54" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+      <circle cx="26" cy="27" r="6" fill="#c264ad"/>
+      <text x="46" y="24" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">docs sweep</text>
+      <text x="46" y="41" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">nucleic/docs</text>
+      <text x="262" y="32" text-anchor="end" font-family="'JetBrains Mono',monospace" font-size="11" fill="#c264ad">+312 −87</text>
+    </g><path d="M175 200 C 250 200 250 313 320 313" fill="none" stroke="#e6ded4" stroke-width="2"/>
+    <g transform="translate(320 286)">
+      <rect x="0" y="0" width="278" height="54" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+      <circle cx="26" cy="27" r="6" fill="#5fa775"/>
+      <text x="46" y="24" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">spike: search</text>
+      <text x="46" y="41" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">nucleic/spike:</text>
+      <text x="262" y="32" text-anchor="end" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5fa775">+66 −2</text>
+    </g>
   </svg></div></div>
     <div class="scrollcue rise"><span>Scroll</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg></div>
   </div>
 </section>
 
 <section class="beat tint">
-  <div class="wrap split rise">
-    <div class="txt"><div class="eyebrow">What it does</div><h2 class="bh">Collaboration,<br/>edit by edit.</h2><p class="bl">Where isolation gives each session its own copy, nvrsion does the opposite on purpose: every agent works on one shared trunk, and each edit lands the moment it’s made. They build on each other’s work in real time instead of discovering it at merge — and they still can’t overwrite one another. <strong>No branches to reconcile</strong>, no stale copies, no merge day.</p></div>
-    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="Many agents landing edits onto one shared trunk in real time">
-    <path d="M150 82 L150 236" stroke="#e6ded4" stroke-width="1.8" stroke-dasharray="3 4"/>
-    <circle cx="150" cy="70" r="12" fill="#fffdfb" stroke="#5e9bd8" stroke-width="2"/><circle cx="150" cy="70" r="4" fill="#5e9bd8"/>
-    <circle cx="150" cy="240" r="6" fill="#5e9bd8"/><path d="M250 122 L250 236" stroke="#e6ded4" stroke-width="1.8" stroke-dasharray="3 4"/>
-    <circle cx="250" cy="110" r="12" fill="#fffdfb" stroke="#c264ad" stroke-width="2"/><circle cx="250" cy="110" r="4" fill="#c264ad"/>
-    <circle cx="250" cy="240" r="6" fill="#c264ad"/><path d="M350 82 L350 236" stroke="#e6ded4" stroke-width="1.8" stroke-dasharray="3 4"/>
-    <circle cx="350" cy="70" r="12" fill="#fffdfb" stroke="#5fa775" stroke-width="2"/><circle cx="350" cy="70" r="4" fill="#5fa775"/>
-    <circle cx="350" cy="240" r="6" fill="#5fa775"/><path d="M450 122 L450 236" stroke="#e6ded4" stroke-width="1.8" stroke-dasharray="3 4"/>
-    <circle cx="450" cy="110" r="12" fill="#fffdfb" stroke="#c47e69" stroke-width="2"/><circle cx="450" cy="110" r="4" fill="#c47e69"/>
-    <circle cx="450" cy="240" r="6" fill="#c47e69"/><path d="M540 82 L540 236" stroke="#e6ded4" stroke-width="1.8" stroke-dasharray="3 4"/>
-    <circle cx="540" cy="70" r="12" fill="#fffdfb" stroke="#d7a23f" stroke-width="2"/><circle cx="540" cy="70" r="4" fill="#d7a23f"/>
-    <circle cx="540" cy="240" r="6" fill="#d7a23f"/>
-    <line x1="90" y1="240" x2="560" y2="240" stroke="#181520" stroke-width="2.6"/>
-    <text x="90" y="270" font-family="'JetBrains Mono',monospace" font-size="12" fill="#5b5560">one shared trunk</text>
-    <g transform="translate(470 292)"><rect x="0" y="0" width="120" height="40" rx="10" fill="#fffdfb" stroke="#c264ad"/><text x="60" y="25" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="13" font-weight="600" fill="#181520">→ base branch</text></g>
-    <path d="M545 246 C 545 270 545 280 545 292" stroke="#e6ded4" stroke-width="1.6" fill="none"/>
-  </svg></div><div class="fcap">many hands, one clean commit</div></div>
+  <div class="wrap split rev rise">
+    <div class="txt"><div class="eyebrow">What it does</div><h2 class="bh">A private workspace<br/>for every agent.</h2><p class="bl">Start a session and it gets a fresh, isolated copy of your repository on a branch of its own. The agent reads, edits, and runs commands there — never touching your copy or anyone else’s.</p></div>
+    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="One repository fanning out into four isolated agent workspaces">
+    <rect x="42" y="150" width="118" height="100" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
+    <ellipse cx="101" cy="168" rx="40" ry="12" fill="none" stroke="#181520" stroke-width="2"/>
+    <path d="M61 168v64c0 6.6 17.9 12 40 12s40-5.4 40-12v-64" fill="none" stroke="#181520" stroke-width="2"/>
+    <text x="101" y="270" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="12" fill="#5b5560">one repo</text>
+    <path d="M175 200 C 250 200 250 91 320 91" fill="none" stroke="#e6ded4" stroke-width="2"/>
+    <g transform="translate(320 64)">
+      <rect x="0" y="0" width="278" height="54" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+      <circle cx="26" cy="27" r="6" fill="#5e9bd8"/>
+      <text x="46" y="24" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">refactor auth</text>
+      <text x="46" y="41" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">nucleic/refactor</text>
+      <text x="262" y="32" text-anchor="end" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5e9bd8">+124 −18</text>
+    </g><path d="M175 200 C 250 200 250 165 320 165" fill="none" stroke="#e6ded4" stroke-width="2"/>
+    <g transform="translate(320 138)">
+      <rect x="0" y="0" width="278" height="54" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+      <circle cx="26" cy="27" r="6" fill="#db5f97"/>
+      <text x="46" y="24" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">fix flaky tests</text>
+      <text x="46" y="41" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">nucleic/fix</text>
+      <text x="262" y="32" text-anchor="end" font-family="'JetBrains Mono',monospace" font-size="11" fill="#db5f97">+40 −5</text>
+    </g><path d="M175 200 C 250 200 250 239 320 239" fill="none" stroke="#e6ded4" stroke-width="2"/>
+    <g transform="translate(320 212)">
+      <rect x="0" y="0" width="278" height="54" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+      <circle cx="26" cy="27" r="6" fill="#c264ad"/>
+      <text x="46" y="24" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">docs sweep</text>
+      <text x="46" y="41" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">nucleic/docs</text>
+      <text x="262" y="32" text-anchor="end" font-family="'JetBrains Mono',monospace" font-size="11" fill="#c264ad">+312 −87</text>
+    </g><path d="M175 200 C 250 200 250 313 320 313" fill="none" stroke="#e6ded4" stroke-width="2"/>
+    <g transform="translate(320 286)">
+      <rect x="0" y="0" width="278" height="54" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+      <circle cx="26" cy="27" r="6" fill="#5fa775"/>
+      <text x="46" y="24" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">spike: search</text>
+      <text x="46" y="41" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">nucleic/spike:</text>
+      <text x="262" y="32" text-anchor="end" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5fa775">+66 −2</text>
+    </g>
+  </svg></div><div class="fcap">one repo → many isolated workspaces</div></div>
   </div>
 </section>
 
 <section class="beat center">
   <div class="wrap rise">
-    <div class="eyebrow">A clearly-labeled Beta</div>
-    <h2 class="bh">A deeper model,<br/><span class="em">for when you want it.</span></h2>
-    <p class="bl">nvrsion is fully built and available, but it’s a different mental model from the default. Classic <a href="/features/parallel-isolation.html">worktree isolation</a> stays the recommended way to run a fleet — reach for nvrsion when you specifically want many agents on one shared tree.</p>
+    <div class="eyebrow">Why it’s useful</div>
+    <h2 class="bh">Run the whole to-do list<br/><span class="em">at once.</span></h2>
+    <p class="bl">A refactor, a test-fixing pass, a docs sweep, and a spike — kicked off together, each in its own space. No stashing. No branch-juggling. No waiting for one to finish before the next begins.</p>
     
   </div>
 </section>
@@ -202,13 +238,13 @@
   <div class="wrap">
     <div class="head rise">
       <div class="kicker">Why it matters</div>
-      <h2 class="bh" style="margin-top:10px">Real-time teamwork on one tree.</h2>
+      <h2 class="bh" style="margin-top:10px">Parallelism, without the danger.</h2>
     </div>
     <div class="pgrid rise">
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12c0-2 1.5-3.4 3.5-3.4S12 10 12 12s1.5 3.4 3.5 3.4S19 14 19 12s-1.5-3.4-3.5-3.4S12 10 12 12s-1.5 3.4-3.5 3.4S5 14 5 12z"/></svg></div><h3>In real time</h3><p>Agents build on each other’s work as it happens, not in branches you merge later.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 8v8M8 6h6a4 4 0 0 1 4 4v.5"/></svg></div><h3>No branch juggling</h3><p>One trunk, always current — no stack of branches to reconcile.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.3l2.4 2.4 4.6-4.9"/></svg></div><h3>Clean history</h3><p>However many agents touched it, the work lands as one readable commit.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg></div><h3>Control-only</h3><p>An opt-in mode on Nucleic Control projects, where the work stays contained.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg></div><h3>No collisions</h3><p>Two agents editing the same file is a non-event — they’re editing different copies.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 8v8M8 6h6a4 4 0 0 1 4 4v.5"/></svg></div><h3>Review each on its own</h3><p>Every session has its own diff and branch, so you merge each back independently.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg></div><h3>Your copy stays put</h3><p>Your own checkout is untouched while the fleet works around it.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg></div><h3>As many as you want</h3><p>Ten agents run like one agent, ten times over — all live at once.</p></div>
     </div>
   </div>
 </section>
@@ -217,8 +253,8 @@
   <div class="wrap rise">
     <div class="head">Keep exploring</div>
     <div class="morerow">
-    <a class="morecard" href="/features/parallel-isolation.html">Parallel isolation — the default model<span class="arw" aria-hidden="true">&rarr;</span></a>
-    <a class="morecard" href="/features/control.html">Control — required for nvrsion<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/technologies/agents.html">Claude Code, Codex & Grok — one cockpit<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/technologies/autoship.html">Autoship — work that ships itself<span class="arw" aria-hidden="true">&rarr;</span></a>
     </div>
   </div>
 </section>
@@ -227,11 +263,11 @@
   <div class="wrap">
     <div class="panel rise">
       <div class="eyebrow">Open beta</div>
-      <h2>Put many hands on one trunk.</h2>
+      <h2>Give every agent room to work.</h2>
       <p>Nucleic is in open beta. All it asks is macOS&nbsp;27 on Apple&nbsp;Silicon.</p>
       <div class="cta-row">
         <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
-        <a class="btn ghost" href="/features.html">All features</a>
+        <a class="btn ghost" href="/technologies.html">All technologies</a>
       </div>
       <div class="note">No account required · private by design · runs offline</div>
     </div>
@@ -243,7 +279,7 @@
     <div class="brand" style="font-size:15px"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span></div>
     <div class="foot-links">
       <a href="/">Home</a>
-      <a href="/features.html">Features</a>
+      <a href="/technologies.html">Technologies</a>
       <a href="/support.html">Support</a>
       <a href="/privacy.html">Privacy</a>
       <a href="/terms.html">Terms</a>

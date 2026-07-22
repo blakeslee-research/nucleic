@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Interactive approvals — Nucleic</title>
-<meta name="description" content="Every command and edit an agent wants to make pauses for a real, risk-classified decision — allow, deny, or edit-and-allow — from your Mac or your phone. First responder wins." />
-<meta property="og:title" content="Interactive approvals — Nucleic" />
-<meta property="og:description" content="Every command and edit an agent wants to make pauses for a real, risk-classified decision — allow, deny, or edit-and-allow — from your Mac or your phone. First responder wins." />
+<title>Virtualization — Nucleic</title>
+<meta name="description" content="Nucleic summons the right machine for the job on demand — a container for quick work, a real Linux VM for real dev work, a whole Mac when only a Mac will do. Each walled off from yours and gone when done." />
+<meta property="og:title" content="Virtualization — Nucleic" />
+<meta property="og:description" content="Nucleic summons the right machine for the job on demand — a container for quick work, a real Linux VM for real dev work, a whole Mac when only a Mac will do. Each walled off from yours and gone when done." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -124,13 +124,13 @@
   @media (prefers-reduced-motion:reduce){.rise{opacity:1;transform:none;transition:none}}
 </style>
 </head>
-<body style="--accent:#d7a23f">
+<body style="--accent:#5fa775">
 
 <header>
   <div class="wrap bar">
-    <a class="brand" href="/"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span><span class="fname">Approvals</span></a>
+    <a class="brand" href="/"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span><span class="fname">Virtualization</span></a>
     <nav class="nav">
-      <a class="lk" href="/features.html">Features</a>
+      <a class="lk" href="/technologies.html">Technologies</a>
       <a class="lk" href="/support.html">Support</a>
       <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download</a>
     </nav>
@@ -141,57 +141,37 @@
   <div class="wrap">
     <div class="rise">
       
-      <div class="eyebrow">Approvals</div>
-      <h1>Real approvals.<br/><span class="em">Not a rubber stamp.</span></h1>
-      <p class="sub">Agents ask before they do anything that matters. Nucleic turns those asks into fast, real decisions — from the Mac or your phone — without babysitting a terminal.</p>
+      <div class="eyebrow">Virtualization</div>
+      <h1>The right machine<br/><span class="em">for the job.</span></h1>
+      <p class="sub">When an agent needs somewhere safe to work, Nucleic conjures the right machine — a lightweight container, a full Linux box, or a whole Mac. Each walled off from yours, and gone the moment the work is done.</p>
     </div>
-    <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="A permission prompt with a risk label and allow, deny, and edit-and-allow choices">
-    <g transform="translate(150 60)">
-      <rect x="0" y="0" width="340" height="280" rx="20" fill="#fffdfb" stroke="#e6ded4"/>
-      <circle cx="42" cy="46" r="18" fill="none" stroke="#d7a23f" stroke-width="2"/>
-      <path d="M42 39v9M42 53v.5" stroke="#d7a23f" stroke-width="2.4" stroke-linecap="round"/>
-      <text x="74" y="42" font-family="'Space Grotesk',sans-serif" font-size="17" font-weight="600" fill="#181520">Run command</text>
-      <g transform="translate(74 52)"><rect x="0" y="0" width="86" height="22" rx="11" fill="none" stroke="#d7a23f"/><text x="43" y="15" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="10.5" fill="#d7a23f">EXECUTE</text></g>
-      <rect x="28" y="96" width="284" height="42" rx="10" fill="#faf7f3" stroke="#efe9e1"/>
-      <text x="44" y="122" font-family="'JetBrains Mono',monospace" font-size="14" fill="#5b5560">$ rm -rf ./build</text>
-      <text x="28" y="168" font-family="'Space Grotesk',sans-serif" font-size="12.5" fill="#8b8590">Edit &amp; allow</text>
-      <path d="M124 164 h10" stroke="#e6ded4"/>
-      <g transform="translate(28 196)"><rect x="0" y="0" width="134" height="44" rx="11" fill="none" stroke="#e6ded4"/><text x="67" y="28" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="15" font-weight="500" fill="#181520">Deny</text></g>
-      <g transform="translate(178 196)"><rect x="0" y="0" width="134" height="44" rx="11" fill="#181520"/><text x="67" y="28" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="15" font-weight="500" fill="#fff">Allow</text></g>
-    </g>
-    <g transform="translate(470 250)" opacity="0.9"><rect x="0" y="0" width="120" height="96" rx="18" fill="#fffdfb" stroke="#e6ded4"/><rect x="46" y="82" width="28" height="5" rx="2.5" fill="#e6ded4"/><rect x="14" y="16" width="92" height="18" rx="6" fill="#faf7f3" stroke="#efe9e1"/><text x="60" y="29" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="8.5" fill="#8b8590">on iPhone</text><rect x="14" y="44" width="92" height="26" rx="8" fill="#181520"/><text x="60" y="61" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="11" fill="#fff">Allow</text></g>
+    <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="Three machine tiers: a container, a Linux VM, and a whole Mac">
+    <g transform="translate(40 180)"><rect x="0" y="0" width="150" height="120" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="120" rx="3" fill="#5fa775"/><rect x="52" y="34" width="56" height="42" rx="6" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M80 34v42M52 55h56" stroke="#5fa775" stroke-width="1.4" opacity="0.5"/><text x="75" y="144" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">container</text></g>
+    <g transform="translate(232 125)"><rect x="0" y="0" width="164" height="175" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="175" rx="3" fill="#c264ad"/><rect x="46" y="40" width="72" height="48" rx="5" fill="none" stroke="#c264ad" stroke-width="1.8"/><path d="M70 88h24M82 82v6" stroke="#c264ad" stroke-width="1.8"/><path d="M60 55l8 8-8 8" fill="none" stroke="#c264ad" stroke-width="1.6"/><path d="M84 71h16" stroke="#c264ad" stroke-width="1.6"/><text x="82" y="199" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">Linux VM</text></g>
+    <g transform="translate(436 75)"><rect x="0" y="0" width="176" height="225" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="225" rx="3" fill="#c47e69"/><rect x="44" y="40" width="86" height="58" rx="6" fill="none" stroke="#c47e69" stroke-width="1.8"/><path d="M44 52h86" stroke="#c47e69" stroke-width="1.4"/><circle cx="52" cy="46" r="2" fill="#c47e69"/><circle cx="60" cy="46" r="2" fill="#c47e69"/><path d="M72 110h30M87 98v12" stroke="#c47e69" stroke-width="1.8"/><text x="88" y="249" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">macOS VM</text></g>
+    <text x="320" y="352" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">lightest that fits the job → disposable, isolated</text>
   </svg></div></div>
     <div class="scrollcue rise"><span>Scroll</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg></div>
   </div>
 </section>
 
-<section class="beat">
-  <div class="wrap split rev rise">
-    <div class="txt"><div class="eyebrow">What it does</div><h2 class="bh">Every ask,<br/>flagged by risk.</h2><p class="bl">When an agent wants to run a command or change something risky, it stops and asks — and Nucleic tells you what kind of ask it is. A harmless read never looks like <code>rm&nbsp;-rf</code>. Allow it, deny it, edit it first, or always-allow that kind of action for the session.</p></div>
-    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="A permission prompt with a risk label and allow, deny, and edit-and-allow choices">
-    <g transform="translate(150 60)">
-      <rect x="0" y="0" width="340" height="280" rx="20" fill="#fffdfb" stroke="#e6ded4"/>
-      <circle cx="42" cy="46" r="18" fill="none" stroke="#d7a23f" stroke-width="2"/>
-      <path d="M42 39v9M42 53v.5" stroke="#d7a23f" stroke-width="2.4" stroke-linecap="round"/>
-      <text x="74" y="42" font-family="'Space Grotesk',sans-serif" font-size="17" font-weight="600" fill="#181520">Run command</text>
-      <g transform="translate(74 52)"><rect x="0" y="0" width="86" height="22" rx="11" fill="none" stroke="#d7a23f"/><text x="43" y="15" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="10.5" fill="#d7a23f">EXECUTE</text></g>
-      <rect x="28" y="96" width="284" height="42" rx="10" fill="#faf7f3" stroke="#efe9e1"/>
-      <text x="44" y="122" font-family="'JetBrains Mono',monospace" font-size="14" fill="#5b5560">$ rm -rf ./build</text>
-      <text x="28" y="168" font-family="'Space Grotesk',sans-serif" font-size="12.5" fill="#8b8590">Edit &amp; allow</text>
-      <path d="M124 164 h10" stroke="#e6ded4"/>
-      <g transform="translate(28 196)"><rect x="0" y="0" width="134" height="44" rx="11" fill="none" stroke="#e6ded4"/><text x="67" y="28" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="15" font-weight="500" fill="#181520">Deny</text></g>
-      <g transform="translate(178 196)"><rect x="0" y="0" width="134" height="44" rx="11" fill="#181520"/><text x="67" y="28" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="15" font-weight="500" fill="#fff">Allow</text></g>
-    </g>
-    <g transform="translate(470 250)" opacity="0.9"><rect x="0" y="0" width="120" height="96" rx="18" fill="#fffdfb" stroke="#e6ded4"/><rect x="46" y="82" width="28" height="5" rx="2.5" fill="#e6ded4"/><rect x="14" y="16" width="92" height="18" rx="6" fill="#faf7f3" stroke="#efe9e1"/><text x="60" y="29" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="8.5" fill="#8b8590">on iPhone</text><rect x="14" y="44" width="92" height="26" rx="8" fill="#181520"/><text x="60" y="61" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="11" fill="#fff">Allow</text></g>
-  </svg></div><div class="fcap">risk-classified · allow / deny / edit & allow</div></div>
+<section class="beat tint">
+  <div class="wrap split rise">
+    <div class="txt"><div class="eyebrow">What it does</div><h2 class="bh">A disposable machine,<br/>sized to the task.</h2><p class="bl">Agents shouldn’t run loose on your Mac — or all pile into one place. Nucleic gives each piece of work its own machine and reaches for the lightest that can do the job: a <strong>container</strong> for a quick command, a real <strong>Linux VM</strong> when it needs a kernel or a desktop, a whole <strong>Mac</strong> for building an app.</p></div>
+    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="Three machine tiers: a container, a Linux VM, and a whole Mac">
+    <g transform="translate(40 180)"><rect x="0" y="0" width="150" height="120" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="120" rx="3" fill="#5fa775"/><rect x="52" y="34" width="56" height="42" rx="6" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M80 34v42M52 55h56" stroke="#5fa775" stroke-width="1.4" opacity="0.5"/><text x="75" y="144" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">container</text></g>
+    <g transform="translate(232 125)"><rect x="0" y="0" width="164" height="175" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="175" rx="3" fill="#c264ad"/><rect x="46" y="40" width="72" height="48" rx="5" fill="none" stroke="#c264ad" stroke-width="1.8"/><path d="M70 88h24M82 82v6" stroke="#c264ad" stroke-width="1.8"/><path d="M60 55l8 8-8 8" fill="none" stroke="#c264ad" stroke-width="1.6"/><path d="M84 71h16" stroke="#c264ad" stroke-width="1.6"/><text x="82" y="199" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">Linux VM</text></g>
+    <g transform="translate(436 75)"><rect x="0" y="0" width="176" height="225" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="225" rx="3" fill="#c47e69"/><rect x="44" y="40" width="86" height="58" rx="6" fill="none" stroke="#c47e69" stroke-width="1.8"/><path d="M44 52h86" stroke="#c47e69" stroke-width="1.4"/><circle cx="52" cy="46" r="2" fill="#c47e69"/><circle cx="60" cy="46" r="2" fill="#c47e69"/><path d="M72 110h30M87 98v12" stroke="#c47e69" stroke-width="1.8"/><text x="88" y="249" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">macOS VM</text></g>
+    <text x="320" y="352" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">lightest that fits the job → disposable, isolated</text>
+  </svg></div><div class="fcap">container → Linux VM → macOS</div></div>
   </div>
 </section>
 
-<section class="beat center tint">
+<section class="beat center">
   <div class="wrap rise">
-    <div class="eyebrow">Why it’s useful</div>
-    <h2 class="bh">A gate you actually read —<br/><span class="em">that stays fast.</span></h2>
-    <p class="bl">Most tools force a bad choice: fully autonomous and hope, or a wall of yes/no you rubber-stamp. Risk-aware approvals put your attention where it counts, and “always allow” quiets the routine without giving up the gate.</p>
+    <div class="eyebrow">Computer use</div>
+    <h2 class="bh">Agents that can<br/><span class="em">see and click.</span></h2>
+    <p class="bl">A machine of its own also means an agent can see and drive a screen — launching an app, clicking through it, checking how something actually renders. That’s how an agent can build your app and then confirm it works, end to end, without borrowing your desktop.</p>
     
   </div>
 </section>
@@ -200,13 +180,13 @@
   <div class="wrap">
     <div class="head rise">
       <div class="kicker">Why it matters</div>
-      <h2 class="bh" style="margin-top:10px">Safety, without the babysitting.</h2>
+      <h2 class="bh" style="margin-top:10px">Free to install, run, and break anything inside.</h2>
     </div>
     <div class="pgrid rise">
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg></div><h3>Danger stands out</h3><p>The risky asks are flagged as risky — so your attention lands where it matters.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l6-6M14 4l6 6M13 5l6 6-3 3-8 2-3 3-2-2 3-3 2-8z"/></svg></div><h3>Less noise over time</h3><p>Always-allow the routine, keep the gate on the rest.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></svg></div><h3>Answer from anywhere</h3><p>Prompts reach your iPhone too — unblock an agent from the couch.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.3l2.4 2.4 4.6-4.9"/></svg></div><h3>No double-answers</h3><p>Whoever responds first wins; the prompt clears everywhere else, stamped with who decided.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg></div><h3>Safe by default</h3><p>Whatever an agent installs or runs stays inside its own machine.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg></div><h3>Parallel, no collisions</h3><p>Every session gets its own machine, so concurrent work never fights over one.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l6-6M14 4l6 6M13 5l6 6-3 3-8 2-3 3-2-2 3-3 2-8z"/></svg></div><h3>Nothing to clean up</h3><p>The machine appears for the work and disappears after.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg></div><h3>The right power</h3><p>Quick tasks stay light; heavy tasks get a real VM — Nucleic chooses.</p></div>
     </div>
   </div>
 </section>
@@ -215,8 +195,8 @@
   <div class="wrap rise">
     <div class="head">Keep exploring</div>
     <div class="morerow">
-    <a class="morecard" href="/iphone.html">Approve from your iPhone<span class="arw" aria-hidden="true">&rarr;</span></a>
-    <a class="morecard" href="/features/control.html">Control — repos Nucleic manages<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/support/virtual-machines.html">Guide: virtual machines overview<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/technologies/covalence.html">Covalence — your devices as one machine<span class="arw" aria-hidden="true">&rarr;</span></a>
     </div>
   </div>
 </section>
@@ -225,11 +205,11 @@
   <div class="wrap">
     <div class="panel rise">
       <div class="eyebrow">Open beta</div>
-      <h2>Stay in command of every move.</h2>
+      <h2>Summon a machine for every job.</h2>
       <p>Nucleic is in open beta. All it asks is macOS&nbsp;27 on Apple&nbsp;Silicon.</p>
       <div class="cta-row">
         <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
-        <a class="btn ghost" href="/features.html">All features</a>
+        <a class="btn ghost" href="/technologies.html">All technologies</a>
       </div>
       <div class="note">No account required · private by design · runs offline</div>
     </div>
@@ -241,7 +221,7 @@
     <div class="brand" style="font-size:15px"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span></div>
     <div class="foot-links">
       <a href="/">Home</a>
-      <a href="/features.html">Features</a>
+      <a href="/technologies.html">Technologies</a>
       <a href="/support.html">Support</a>
       <a href="/privacy.html">Privacy</a>
       <a href="/terms.html">Terms</a>
