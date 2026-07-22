@@ -40,7 +40,7 @@ struct BuildRunControls: View {
             commands = await Task.detached { BuildRunDetector.detect(in: path) }.value
         }
         .sheet(item: $running) { command in
-            BuildRunConsoleView(command: command, cwd: cwd)
+            BuildRunConsoleView(command: command, cwd: cwd, origin: "buildrun:\(project.id)")
         }
     }
 
@@ -87,6 +87,8 @@ struct BuildRunConsoleView: View {
 
     let command: BuildRunCommand
     let cwd: String
+    /// Synthetic origin id for app-scoped shell observation (docs/NASH.md §7.7.3).
+    let origin: String
 
     @State private var runner = BuildRunRunner()
 
@@ -99,7 +101,7 @@ struct BuildRunConsoleView: View {
             footer
         }
         .frame(width: 660, height: 460)
-        .task { runner.start(command: command.command, cwd: cwd) }
+        .task { runner.start(command: command.command, cwd: cwd, origin: origin) }
         .onDisappear { runner.stop() }
     }
 
@@ -213,11 +215,11 @@ final class BuildRunRunner {
     private var nextID = 0
     private let maxLines = 5_000
 
-    func start(command: String, cwd: String) {
+    func start(command: String, cwd: String, origin: String) {
         guard !started else { return }
         started = true
         phase = .running
-        task = Task { await run(command: command, cwd: cwd) }
+        task = Task { await run(command: command, cwd: cwd, origin: origin) }
     }
 
     /// Signal the running process to stop (SIGINT first; the process group winds down).
@@ -225,7 +227,7 @@ final class BuildRunRunner {
         handle?.sendSignal(SIGINT)
     }
 
-    private func run(command: String, cwd: String) async {
+    private func run(command: String, cwd: String, origin: String) async {
         // Pin this host build/run's git (every remote) to the Managed Git key (never the user's
         // ssh-agent/personal keys). GIT_SSH_COMMAND governs only git, so a standalone `ssh` the
         // build runs is unaffected. No-op when no Managed Git credential is configured. Mirrors
@@ -236,10 +238,26 @@ final class BuildRunRunner {
         env.removeValue(forKey: "GH_CONFIG_DIR")
         // Same shell pick as `runOnHost` (docs/NASH.md §7.7.1 — this site's comment above already
         // says it mirrors host_exec): bundled nash when the host shell setting says so, else
-        // `/bin/zsh -lc`. No observation env yet — Build/Run is app-scoped (no session approval
-        // server), so its events wait on the `HostShellEventListener` (§7.7.3); until then nash
-        // here runs silently as a plain shell.
+        // `/bin/zsh -lc`. Build/Run is app-scoped (no session approval server), so when nash runs
+        // its observation reports to the shared `HostShellEventListener` under a per-spawn bearer
+        // token and this build's synthetic origin id (§7.7.3). Registration failing (no sink, bind
+        // failure) just means the build runs unobserved — never blocked (§5.5).
         let argv = CommandInterceptor.hostShellArgv(command)
+        var observationToken: String?
+        if argv[0] != "/bin/zsh",
+            let observation = await HostShellEventListener.shared.register(origin: origin)
+        {
+            env["NUCLEIC_SHELL_HOOK_URL"] = observation.hookURL
+            env["NUCLEIC_HOOK_TOKEN"] = observation.token
+            env["NUCLEIC_SHELL_CAPTURE"] = HostShellSettings.shellCapture
+            observationToken = observation.token
+        }
+        defer {
+            // The spawn is over — retire its token so any late/forged post gets the 401.
+            if let observationToken {
+                Task { await HostShellEventListener.shared.unregister(token: observationToken) }
+            }
+        }
         let spec = ProcessSpec(
             executable: argv[0], args: Array(argv.dropFirst()),
             cwd: cwd, env: env, stdinMode: .closed)

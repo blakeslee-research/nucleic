@@ -101,13 +101,28 @@ for `runOnHost`/monitors; and the **`shell:"zsh"` per-call escape hatch** on `ho
 the tool description's "the host shell is bash-compatible" line. One beyond-plan addition: a
 *containerized* run's `host_exec` (exactly §1 goal 5's case) wires nash at the run's
 control-socket **host path** via `NUCLEIC_SHELL_SOCKET`, since such runs have no loopback TCP
-listener. Verified: `LoginShellEnvTests` + the host-shell `ContainerSandboxTests` + `MacVMTests`
-(158/158 across the three suites); full package builds. Still open for M5.5: the darwin
-universal binary actually shipping (shared with M5 — `nash.yml` must run and `package-app.sh`
-embed its output), the `HostShellEventListener` for app-scoped spawns (Build/Run events;
-Terminal stays §7.7.5-gated), the §10.6 **differential replay** harness (the M5.5 exit gate),
-and the `LoginShellEnv` + zero-fallback dogfood weeks before `nucleic.host.shell` flips to nash
-by default.
+listener. The **`HostShellEventListener`** (§7.7.3) is also in: an `AppStore`-owned shared
+listener wrapping a dedicated approval-server instance (the tested `/shell-event` route +
+bearer gate), lazily bound on the first registered spawn, per-spawn tokens retired after each
+run (late/forged posts 401; no spool by design), delivering into
+`AppStore.observeAppScopedShellEvent` under synthetic origin ids (`buildrun:<projectID>`) —
+Build/Run now wires nash observation through it (`HostShellEventListenerTests`, 2/2, real
+loopback HTTP incl. wrong-token refusal and origin attribution). And the §10.6 **differential
+replay harness** exists: `shell/corpus/host_differential.py` replays each corpus command under
+`zsh -lc` vs `nash -c` in identical disposable workspaces (or a `--worktree` clone), diffing
+exit/stdout/**filesystem** (stderr informational), with explicit `excluded:<reason>` reporting
+and built-in *self-test* entries (word splitting, no-match globbing, echo escapes) the diff
+engine must catch or the run fails; `extract_host_corpus.py` sweeps transcripts for real
+`host_exec` commands and auto-classifies them into `host-corpus.jsonl`. Validated end-to-end
+against **real nash** (Linux build, naros-agent) vs zsh 5.9: starter corpus 11/11 parity,
+self-tests 3/3 caught. Verified Swift-side: `LoginShellEnvTests` + the host-shell
+`ContainerSandboxTests` + `MacVMTests` (158/158 across the three suites); full package builds.
+Still open for M5.5: the darwin universal binary actually shipping (shared with M5 —
+`nash.yml` must run and `package-app.sh` embed its output), the **macOS** gate run of the
+differential harness (real corpus + darwin nash + BSD userland; the Linux validation proves
+the harness, not the platform), the Terminal pane (stays §7.7.5-gated), and the
+`LoginShellEnv` + zero-fallback dogfood weeks before `nucleic.host.shell` flips to nash by
+default.
 
 Prior milestone detail: M0: vendored brush
 (`brush-shell-v0.4.0`) at `third_party/brush/`; replay harness at
