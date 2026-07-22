@@ -63,6 +63,10 @@ public enum ConflictResolution: String, Sendable, Equatable {
     case cancelled
     /// User chose to override the conflict; the agent continues.
     case proceed
+    /// The bounded lock wait elapsed while another agent still held the files (LOCKING
+    /// invariant 7): the agent must not edit them now — it reports the contention and works
+    /// around the files (or stops) instead of sitting parked forever behind a stale lock.
+    case timedOut
 }
 
 /// What `arbitrate` returns: the conflict/lock `resolution`, plus an optional `refreshNotice`.

@@ -1062,6 +1062,18 @@ struct SessionDetailView: View {
                     if isBusy {
                         WorkingIndicator(text: progressText).id(Self.workingID)
                     }
+                    // A chat parked in the file-lock queue (or caught in a lock deadlock) must
+                    // explain itself HERE, where the user is watching it "hang" — the muted
+                    // header pill alone read as a silent stall. Local sessions only: lock state
+                    // isn't mirrored for a peer-owned chat.
+                    if let id = session?.id, store.openHostID == nil, let wait = store.lockWaits[id] {
+                        LockContentionBanner(
+                            wait: wait,
+                            deadlocked: store.deadlockedSessions.contains(id),
+                            onReleaseHolder: { holder in
+                                Task { await store.forceReleaseLocks(holder.sessionID) }
+                            })
+                    }
                     // The bottom padding is a real trailing element AND the scroll
                     // target, so scrolling to the end reveals the full gap above the
                     // composer — not just the last message's bottom edge (which left
@@ -1764,6 +1776,68 @@ private struct JumpToBottomButton: View {
 
 /// A live "the agent is working" row shown at the foot of the transcript while a
 /// turn is in flight, so a sent message visibly has somewhere to land.
+/// In-transcript banner for a chat parked in the file-lock queue (LOCKING §4): names the
+/// contended files and the chat(s) holding them, escalates to the attention style for a genuine
+/// deadlock, and offers the manual escape hatch — releasing a holder's locks — right where the
+/// user is watching the chat "hang". The queued wait resolves itself when the holder's work
+/// lands; this exists so that wait is never mistaken for a frozen app.
+struct LockContentionBanner: View {
+    @Environment(\.appPalette) private var palette
+    let wait: AppStore.LockWaitInfo
+    let deadlocked: Bool
+    let onReleaseHolder: (AppStore.LockWaitInfo.Holder) -> Void
+
+    private var fileList: String {
+        let shown = wait.files.prefix(3).joined(separator: ", ")
+        return wait.files.count > 3 ? "\(shown), +\(wait.files.count - 3) more" : shown
+    }
+
+    private var holderList: String {
+        wait.holders.isEmpty
+            ? "another active chat"
+            : wait.holders.map { "“\($0.title)”" }.joined(separator: ", ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(
+                deadlocked ? "Deadlocked on file locks" : "Waiting for file access",
+                systemImage: deadlocked ? "exclamationmark.triangle.fill" : "hourglass")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(deadlocked ? palette.attention : .secondary)
+            Text(
+                deadlocked
+                    ? "This chat and \(holderList) each hold a file the other needs "
+                        + "(\(fileList)) — neither can proceed until one releases."
+                    : "\(fileList) is held by \(holderList). This chat resumes automatically "
+                        + "when that work lands.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !wait.holders.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(wait.holders) { holder in
+                        Button("Release “\(holder.title)”’s locks") { onReleaseHolder(holder) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("Force-release every file lock that chat holds so this one can proceed. Its unmerged work stays intact; the lock re-arms if it keeps editing.")
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(deadlocked ? palette.attention.opacity(0.08) : Color.primary.opacity(0.04)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(
+                    deadlocked ? palette.attention.opacity(0.35) : Color.primary.opacity(0.08)))
+        .transition(.opacity)
+    }
+}
+
 struct WorkingIndicator: View {
     let text: String
 

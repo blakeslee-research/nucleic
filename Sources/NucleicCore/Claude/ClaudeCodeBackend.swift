@@ -1492,6 +1492,13 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return .deny(message:
                     "This edit conflicts with another active Nucleic agent and the user cancelled "
                         + "it. Stop now and do not edit.")
+            case .timedOut:
+                return .deny(message:
+                    "Nucleic waited for a file lock on \(editPaths.joined(separator: ", ")) — "
+                        + "held by another active agent — but the wait timed out and the files "
+                        + "are still held. Do NOT edit these files now. Tell the user about the "
+                        + "contention, then either continue with parts of the task that don't "
+                        + "touch these files or stop and wait for the user.")
             case .proceed, .noConflict:
                 // Lock granted (or nothing to lock). If update-on-grant pulled a parent change into a
                 // file this edit targets, block THIS edit once with the re-ground notice (the scoped

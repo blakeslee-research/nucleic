@@ -627,7 +627,7 @@ public actor CodexAppServerBackend: AgentBackend {
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: paths,
                 toolUseID: itemId)
             switch outcome.resolution {
-            case .deferred, .cancelled:
+            case .deferred, .cancelled, .timedOut:
                 try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: nil)))
                 return
             case .proceed, .noConflict:
