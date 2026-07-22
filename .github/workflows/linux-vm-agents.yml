@@ -1,4 +1,4 @@
-name: Publish Linux VM guest agents + kernel
+name: Publish Linux VM kernel (+ guest-agent compile check)
 
 # Builds and distributes the Nucleic **Linux VM** guest artifacts (docs/LINUX_VM.md,
 # docs/LINUX_VM_SEMANTIC_AGENT.md) — the pieces the macOS-host base build bakes into the guest image:
@@ -24,11 +24,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "GHCR tag for the agent artifacts"
+        description: "GHCR tag for the published kernel artifact (the agents are not published from here)"
         required: true
         default: "latest"
       publish:
-        description: "Push to GHCR (else just build + upload workflow artifacts)"
+        description: "Push the kernel to GHCR (else just build + upload workflow artifacts)"
         type: boolean
         default: true
   push:
@@ -41,6 +41,8 @@ on:
 
 jobs:
   agents:
+    # NOT a publish job — see the DISTRIBUTION NOTE above. The agents ship as debs from naros.yml.
+    name: Guest agents — native arm64 compile check (no publish)
     runs-on: ubuntu-24.04-arm # native arm64 — the guest binaries are arm64
     permissions:
       contents: read
@@ -65,7 +67,7 @@ jobs:
           file guest/nucleic-linux-agent/build/nucleic-linux-agent
           file guest/nucleic-a11y-agent/build/nucleic-a11y-agent
 
-      - name: Upload workflow artifacts
+      - name: Upload agent binaries (local debugging only — not a distribution channel)
         uses: actions/upload-artifact@v4
         with:
           name: nucleic-linux-vm-agents-arm64
@@ -74,10 +76,6 @@ jobs:
             guest/nucleic-a11y-agent/build/nucleic-a11y-agent
           if-no-files-found: error
 
-      - name: Resolve GHCR owner
-        id: ref
-        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
-
       # NOTE: the agents are no longer pushed to GHCR. They ship as debs from the narOS apt repo
       # (naros.yml → os/packages → os/repo/r2-sync.sh) and are baked into the rootfs from that pool.
       # This job is now a native-arm64 COMPILE CHECK only — publishing an `oras push …:latest`
@@ -85,6 +83,7 @@ jobs:
       # the drift this was collapsed to remove.
 
   kernel:
+    name: Pre-unwrapped Ubuntu arm64 kernel → GHCR
     # The kernel unwrap is arch-agnostic (it downloads the arm64 vmlinuz and decompresses it), so any
     # runner works; it needs zstd + ar + curl + python3.
     runs-on: ubuntu-latest

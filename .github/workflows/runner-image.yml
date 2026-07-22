@@ -1,4 +1,4 @@
-name: Build runner image
+name: Build runner image + roll out
 
 # Builds the Covalence runner image (docs/COVALENCE_RUNNER.md §2, §9; docs/NAROS.md N3 —
 # naros-agent + nucleicd) and pushes it to Cloudflare's OWN managed registry
@@ -66,6 +66,7 @@ env:
 
 jobs:
   build-push:
+    name: nucleicd cross-build + smoke → runner image → Cloudflare registry
     runs-on: ubuntu-latest  # amd64 — the static cross-build works from any arch, native here
     permissions:
       contents: read
@@ -131,7 +132,7 @@ jobs:
             scripts/build-nucleicd-linux.sh
           cp .build/x86_64-swift-linux-musl/release/nucleicd containers/nucleic-runner/nucleicd
 
-      - name: Boot smoke test
+      - name: Boot smoke test (relay egress probe + live enroll)
         # The §11.1 recipe: the static binary must boot, enroll with the deployed relay, listen,
         # and mint a pairing code before it ships. Native amd64 here — no qemu needed. (This
         # enrolls a throwaway room on the production relay; harmless per COVALENCE_RUNNER
@@ -258,6 +259,7 @@ jobs:
   # the reference changes whenever the image content does, which is what forces the rollout.
   # (Same concurrency group as runner-deploy.yml so the two deploys never interleave.)
   deploy-worker:
+    name: pin Worker to the pushed digest + deploy
     needs: build-push
     runs-on: ubuntu-latest
     permissions:

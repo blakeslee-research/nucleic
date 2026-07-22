@@ -37,6 +37,7 @@ env:
 
 jobs:
   build-push:
+    name: build multi-arch sandbox image → GHCR
     runs-on: ubuntu-latest
     permissions:
       contents: read

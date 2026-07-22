@@ -33,6 +33,7 @@ concurrency:
 
 jobs:
   deploy:
+    name: pin Worker to the registry's current digest + deploy
     runs-on: ubuntu-latest
     permissions:
       contents: read

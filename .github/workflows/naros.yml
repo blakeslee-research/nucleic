@@ -36,7 +36,7 @@ env:
 
 jobs:
   binaries:
-    name: nash + naros-init (${{ matrix.arch }})
+    name: binaries — nash, naros-init, guest agents, identity shim (${{ matrix.arch }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -59,7 +59,7 @@ jobs:
           tool: cargo-zigbuild
       - name: Install zig
         run: pip3 install ziglang
-      - name: Build (musl static)
+      - name: Build nash + naros-init (Rust musl static, ${{ matrix.arch }})
         working-directory: shell
         run: cargo zigbuild --release --target ${{ matrix.target }} -p nash -p naros-init
       - name: Build nucleic-a11y-agent (Rust musl static, ${{ matrix.arch }})
@@ -99,7 +99,7 @@ jobs:
         # shared object — it interposes uname(2) in glibc processes via /etc/ld.so.preload,
         # which a musl or static build could not do.
         run: os/src/naros-identity/build.sh ${{ matrix.arch }}
-      - name: Collect
+      - name: Stage binaries for packaging
         run: |
           mkdir -p os/dist/bin
           cp shell/target/${{ matrix.target }}/release/nash os/dist/bin/nash-${{ matrix.arch }}
@@ -112,7 +112,7 @@ jobs:
           path: os/dist/bin/*
 
   packages:
-    name: debs + apt repo
+    name: debs + signed apt repo → R2
     needs: binaries
     runs-on: ubuntu-latest
     env:
@@ -129,7 +129,7 @@ jobs:
           pattern: naros-bin-*
           merge-multiple: true
           path: os/dist/bin
-      - name: Tools
+      - name: Install packaging tools (dpkg-dev, apt-utils)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils unzip
       - name: Import signing key
         if: ${{ env.HAS_SIGNING_KEY == 'true' }}
@@ -184,7 +184,7 @@ jobs:
           path: os/dist/pool/
 
   rootfs:
-    name: naros rootfs + images (${{ matrix.arch }})
+    name: base rootfs + naros-agent image, gated (${{ matrix.arch }})
     needs: packages
     runs-on: ubuntu-latest
     permissions:
@@ -208,7 +208,7 @@ jobs:
         with:
           name: naros-pool
           path: os/dist/pool
-      - name: Tools
+      - name: Install mmdebstrap + qemu-user-static + Debian archive keyring
         env:
           NAROS_DEBIAN_KEYRING_VERSION: "2025.1"
           NAROS_DEBIAN_KEYRING_SHA256: 9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
@@ -226,7 +226,7 @@ jobs:
           keyring="$keyring_root/usr/share/keyrings/debian-archive-keyring.gpg"
           test -s "$keyring"
           sudo install -m 0644 "$keyring" /usr/share/keyrings/debian-archive-keyring.gpg
-      - name: Build rootfs
+      - name: Build base rootfs (mmdebstrap, ${{ matrix.arch }})
         # Strict only when the keyring can exist (signing key provisioned); until then a
         # keyring-less pool is expected and must not fail the build.
         run: |
@@ -327,7 +327,7 @@ jobs:
           docker push "$agent"
 
   index:
-    name: multi-arch index
+    name: publish multi-arch index (base + agent)
     needs: rootfs
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
@@ -370,7 +370,7 @@ jobs:
         with:
           name: naros-pool
           path: os/dist/pool
-      - name: Tools
+      - name: Install mmdebstrap + Debian archive keyring
         env:
           NAROS_DEBIAN_KEYRING_VERSION: "2025.1"
           NAROS_DEBIAN_KEYRING_SHA256: 9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
@@ -457,7 +457,7 @@ jobs:
         with:
           name: naros-pool
           path: os/dist/pool
-      - name: Tools
+      - name: Install mmdebstrap + Debian archive keyring
         env:
           NAROS_DEBIAN_KEYRING_VERSION: "2025.1"
           NAROS_DEBIAN_KEYRING_SHA256: 9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
