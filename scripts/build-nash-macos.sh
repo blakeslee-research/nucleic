@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build nash (shell/nash — docs/NASH.md) as a UNIVERSAL macOS binary: the one darwin artifact
+# Build nash (shell/nash — docs/NASH.md) as an arm64 macOS binary: the one darwin artifact
 # that M5 (macOS-VM provisioning stages it → guest /usr/local/bin/nash, NASH.md §7.5) and
 # M5.5 (the in-app-bundle host copy, §7.7/§8) both consume. Linux slices are built elsewhere
 # (naros.yml, static musl); this script is the darwin counterpart, run on the HOST or CI —
@@ -8,11 +8,10 @@
 #
 #   ./scripts/build-nash-macos.sh [output-dir]     # default output: shell/dist/macos
 #
-# Produces <output-dir>/nash (arm64 + x86_64, lipo'd). Needs cargo with both darwin std
-# targets; when rustup is present the targets are added automatically. Escape hatch:
-# NUCLEIC_NASH_SKIP_X86_64=1 emits an arm64-only binary for a quick local round-trip (the
-# VM guest is arm64) — fine for dev provisioning, but never ship it: packaging and NASH.md
-# §8 require the universal slice.
+# Produces <output-dir>/nash (arm64 only — no x86_64 slice, no lipo). Both consumers floor at
+# macOS 27 (Package.swift; the MACOS_VM_NATIVE_AGENT.md guest pin), and macOS 26 was Apple's last
+# Intel release, so no x86_64 host or guest can ever run this binary. Needs cargo with the
+# aarch64-apple-darwin std target; when rustup is present it is added automatically.
 
 set -euo pipefail
 
@@ -31,27 +30,16 @@ if [ -z "${CARGO_TARGET_DIR:-}" ]; then
 fi
 TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE/target}"
 
-TARGETS=(aarch64-apple-darwin)
-[ "${NUCLEIC_NASH_SKIP_X86_64:-0}" = "1" ] || TARGETS+=(x86_64-apple-darwin)
+TARGET=aarch64-apple-darwin
 
-SLICES=()
-for target in "${TARGETS[@]}"; do
-  if command -v rustup >/dev/null 2>&1; then
-    rustup target add "$target" >/dev/null 2>&1 || true
-  fi
-  echo "▸ Building nash ($target, release) …"
-  (cd "$WORKSPACE" && cargo build --release --target "$target" -p nash)
-  SLICES+=("$TARGET_DIR/$target/release/nash")
-done
+if command -v rustup >/dev/null 2>&1; then
+  rustup target add "$TARGET" >/dev/null 2>&1 || true
+fi
+echo "▸ Building nash ($TARGET, release) …"
+(cd "$WORKSPACE" && cargo build --release --target "$TARGET" -p nash)
 
 mkdir -p "$OUT_DIR"
-if [ "${#SLICES[@]}" -eq 1 ]; then
-  echo "⚠ arm64-only nash (NUCLEIC_NASH_SKIP_X86_64=1) — dev use only, do not ship (NASH.md §8)." >&2
-  cp "${SLICES[0]}" "$OUT_DIR/nash"
-else
-  echo "▸ lipo → universal …"
-  lipo -create -output "$OUT_DIR/nash" "${SLICES[@]}"
-fi
+cp "$TARGET_DIR/$TARGET/release/nash" "$OUT_DIR/nash"
 chmod 0755 "$OUT_DIR/nash"
 
 echo "  slices: $(lipo -archs "$OUT_DIR/nash")"

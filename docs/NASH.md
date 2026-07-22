@@ -57,9 +57,9 @@ the write-ends open and `mac_vm_exec` never got its exit frame. zsh mostly maske
 single commands in place; nash (brush) always forks, which is why the swap surfaced it. Regression
 suite: `ExecSessionTests` (background-child, group-kill, stdin, spawn-mechanics — serialized, 10/10
 repeat-run clean).
-The universal-binary pipeline now exists end to end:
-`.github/workflows/nash.yml` builds both darwin slices on a macOS runner (native `cargo test` as the
-gate), lipo's them, and publishes the GHCR OCI single-blob artifact `nucleic-nash-darwin`
+The darwin-binary pipeline now exists end to end:
+`.github/workflows/nash.yml` builds the arm64 darwin slice on a macOS runner (native `cargo test` as
+the gate) and publishes the GHCR OCI single-blob artifact `nucleic-nash-darwin`
 (crate-version + `latest` tags); `scripts/build-nash-macos.sh` is the same build for a dev host;
 `scripts/package-app.sh` embeds the binary at `Resources/macvm/nash` (signed in the inside-out pass);
 and `MacVMEngine+Provision.swift` (`resolveNashBinary`) stages it next to the provisioner in the
@@ -840,17 +840,17 @@ not scheduled work in this plan.
 
 - **Toolchain**: Rust stable, `cargo` workspace at `shell/`. Targets:
   `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` (static, no libc drift across
-  Debian/VM rootfs), `aarch64-apple-darwin` + `x86_64-apple-darwin` lipo'd universal.
+  Debian/VM rootfs), `aarch64-apple-darwin` (arm64 only — see §8's darwin note).
 - **CI**: new `.github/workflows/nash.yml` — build matrix, run brush's bash-compat suite
   against the fork, run nash-observe tests, then publish:
   - Linux binaries → GHCR **OCI artifact** `ghcr.io/abkslm/nucleic-nash:<ver>` (same
     single-blob pattern as `nucleic-linux-agent`, `docs/LINUX_VM.md:98-104`), consumed by
     the sandbox Dockerfile (build stage `nash-dist`) and the Linux VM provisioner.
-  - macOS universal binary → artifact consumed by `provision-macos-guest.sh` (§7.5, staging at
+  - macOS arm64 binary → artifact consumed by `provision-macos-guest.sh` (§7.5, staging at
     `scripts/provision-macos-guest.sh:292-329`) **and** embedded in the app bundle (below).
     This single artifact is the shared dependency of M5 and M5.5. It is built by
-    `.github/workflows/nash.yml` (macOS runner: native `cargo test` gate, both darwin targets,
-    lipo, smoke `--version`/`-lc`), published as the GHCR OCI single-blob artifact
+    `.github/workflows/nash.yml` (macOS runner: native `cargo test` gate, `aarch64-apple-darwin`,
+    smoke `--version`/`-lc`), published as the GHCR OCI single-blob artifact
     `ghcr.io/abkslm/nucleic-nash-darwin:<ver>` (+ `latest`) — the same pattern as
     `nucleic-linux-vm-kernel` — with `scripts/build-nash-macos.sh` as the shared local build
     path. `scripts/package-app.sh` embeds it at `Resources/macvm/nash` (best-effort: prebuilt
@@ -863,7 +863,8 @@ not scheduled work in this plan.
   update channel. Requirements this imposes: the binary is signed with the app's Team ID under
   the hardened runtime and notarized with the bundle (an unsigned Mach-O in the bundle fails
   Gatekeeper outright), it lives in `Contents/MacOS/` rather than `Resources/` per bundle
-  convention, and the universal slice is mandatory — the app runs on both architectures.
+  convention, and an arm64 slice suffices — the app floors at macOS 27 (`Package.swift`), and
+  macOS 26 was Apple's last Intel release, so there is no x86_64 host to run it on.
   Resolution is `Bundle.main.bundleURL/Contents/MacOS/nash` with an existence check; a missing
   or unexecutable binary degrades to `/bin/zsh -lc` (§7.7.6), so a stripped or repackaged build
   is never a hard failure.
@@ -991,7 +992,7 @@ coordinator → AppStore → feed):
      `shellObservability: degraded`; `nucleic.host.legacyShell` on → every site back on zsh;
      `shell: "zsh"` per call honored; listener down → command unaffected, events dropped.
    - **Bundle integrity** (CI, not unit): the built `.app` contains
-     `Contents/MacOS/nash`, it is universal (`lipo -archs`), and it is signed with the app's
+     `Contents/MacOS/nash`, it is arm64 (`lipo -archs`), and it is signed with the app's
      identity under the hardened runtime (`codesign -dv --verbose=4`).
 
 ---

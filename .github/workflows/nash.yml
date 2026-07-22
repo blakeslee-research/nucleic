@@ -1,13 +1,18 @@
-name: Build nash (darwin universal)
+name: Build nash (darwin arm64)
 
 # The darwin half of nash's build+publish (docs/NASH.md §8). Linux slices ship from
 # naros.yml (static musl → debs → naros images); nothing there can produce a Mach-O, so
-# this workflow builds the **universal macOS binary** — the single artifact both M5 (the
+# this workflow builds the **arm64 macOS binary** — the single artifact both M5 (the
 # macOS-VM guest: provisioning stages it → /usr/local/bin/nash, NASH.md §7.5) and M5.5
 # (the in-app-bundle host copy, §7.7) depend on.
 #
+# arm64 only, deliberately: both consumers floor at macOS 27 (Package.swift; the guest pin
+# in MACOS_VM_NATIVE_AGENT.md), and macOS 26 was Apple's last Intel release — so no x86_64
+# host or guest can ever run this binary. The old universal/lipo build burned a second
+# release cargo build per run for a slice with no reachable consumer.
+#
 # Gates before publishing: the nash + nash-observe test suites run natively (arm64), the
-# lipo output must carry both slices, and the binary must execute (`--version`, `-lc`).
+# binary must carry the arm64 slice and no other, and it must execute (`--version`, `-lc`).
 # Signing/notarization is NOT done here — the artifact is a bare Mach-O; it is signed by
 # whatever bundles it (scripts/package-app.sh signs the Resources/macvm copy with the
 # app's identity).
@@ -38,8 +43,8 @@ on:
 
 jobs:
   darwin:
-    name: nash universal (arm64 + x86_64) → GHCR
-    runs-on: macos-15 # arm64; the x86_64 slice cross-compiles (pure Rust, no C sysroot needed)
+    name: nash arm64 → GHCR
+    runs-on: macos-15 # arm64, matching the only architecture we build for
     permissions:
       contents: read
       packages: write
@@ -47,30 +52,29 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
 
       - name: Test (nash + nash-observe, native arm64)
         working-directory: shell
         run: cargo test --release -p nash -p nash-observe
 
-      - name: Build universal binary
+      - name: Build binary
         run: ./scripts/build-nash-macos.sh dist/nash-macos
 
-      - name: Sanity-check slices + execution
+      - name: Sanity-check slice + execution
         run: |
+          # `lipo -archs` reports the single arch for a thin Mach-O too. Assert *exactly*
+          # arm64 — a stray x86_64 slice means the build regressed back to a lipo.
           archs="$(lipo -archs dist/nash-macos/nash)"
           echo "slices: $archs"
-          case "$archs" in
-            *arm64*x86_64*|*x86_64*arm64*) ;;
-            *) echo "✗ not universal: $archs" >&2; exit 1 ;;
-          esac
+          test "$archs" = arm64 || { echo "✗ expected arm64 only, got: $archs" >&2; exit 1; }
           dist/nash-macos/nash --version
           test "$(dist/nash-macos/nash -lc 'echo ok')" = ok
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nucleic-nash-darwin-universal
+          name: nucleic-nash-darwin-arm64
           path: dist/nash-macos/nash
           if-no-files-found: error
 
