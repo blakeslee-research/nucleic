@@ -95,7 +95,7 @@ struct NewChatComposer: View {
                 composerCore
             }
             .padding(20)
-            .frame(width: 640)
+            .frame(width: 720)
             // The destination selector replaced the Cancel button on the project row, so carry
             // Cancel's Escape-to-dismiss here (clicking outside the panel also dismisses — see
             // NewChatComposerSheet).
