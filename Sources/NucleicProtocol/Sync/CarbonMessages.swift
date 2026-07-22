@@ -208,17 +208,24 @@ public struct CarbonLockRequest: Sendable, Codable, Equatable {
     public let domainRef: String
     public let sessionID: String
     public let paths: [String]?
+    /// Release only — the §17.4 fence heads the *landing host* produced (its Carbon producer
+    /// sharded the landed content before sending this). The authority publishes
+    /// `released(paths, requiredHeads)` with them. nil/absent = unfenced (lifecycle/manual);
+    /// decode-defaults nil for pre-lock peers' frames.
+    public let requiredHeads: [CarbonHead]?
     public let formatVersion: Int
 
     public init(
         requestID: String, projectUUID: UUID, domainRef: String, sessionID: String,
-        paths: [String]?, formatVersion: Int = CarbonFormat.version
+        paths: [String]?, requiredHeads: [CarbonHead]? = nil,
+        formatVersion: Int = CarbonFormat.version
     ) {
         self.requestID = requestID
         self.projectUUID = projectUUID
         self.domainRef = domainRef
         self.sessionID = sessionID
         self.paths = paths
+        self.requiredHeads = requiredHeads
         self.formatVersion = formatVersion
     }
 }

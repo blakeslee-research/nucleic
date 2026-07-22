@@ -63,7 +63,7 @@ struct CarbonWireTests {
                 sessionID: "sess-1", paths: ["src/a.swift", "src/b.swift"])),
             .carbonLockRelease(CarbonLockRequest(
                 requestID: "l2", projectUUID: projectUUID, domainRef: "dev",
-                sessionID: "sess-1", paths: nil)),
+                sessionID: "sess-1", paths: nil, requiredHeads: [head])),
         ]
         for original in clientCases {
             #expect(try roundTrip(original) == original)

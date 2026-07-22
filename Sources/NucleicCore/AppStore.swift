@@ -958,9 +958,15 @@ public final class AppStore: ConflictArbiter {
     /// session releases everything or is forgotten. Turn-end still reaps never-written declarations
     /// via `releaseCompletedSessionLocks`, which is a deliberate lifecycle sweep, not this poll.
     private var materializedLockWork: [SessionID: Set<String>] = [:]
-    /// Sessions arbitrated over the wire (CARBON_SHARDING §17.5) — they have no local
-    /// controller by design, so the waiter-reap check must not cull them as "gone".
-    private var remoteLockSessions: Set<SessionID> = []
+    /// A wire-arbitrated session's origin (CARBON_SHARDING §17.5): the device running it and
+    /// the project its request named. This is how the authority attributes ledger events for
+    /// a session it has no controller for — and why the waiter-reap check must not cull such
+    /// sessions as "gone" (their liveness is their own host's concern).
+    struct RemoteLockSession: Sendable, Equatable {
+        let deviceID: String
+        let projectUUID: UUID
+    }
+    private var remoteLockSessions: [SessionID: RemoteLockSession] = [:]
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -4056,9 +4062,10 @@ public final class AppStore: ConflictArbiter {
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
                 icon: "checkmark.seal", autoshipShipped: true)
             // Fenced release (§17.4): the base-history head covering the landed parent tip is
-            // produced synchronously here, before the release publishes.
-            await lockManager.releaseAll(
-                update.sessionID,
+            // produced synchronously here, before the release publishes — to the local
+            // manager, or over the wire when another host is the authority (§17.5).
+            await publishLockRelease(
+                update.sessionID, paths: nil,
                 requiredHeads: await landedRequiredHeads(for: update.sessionID))
             // This work is now shipped (by the queue). Mark it so a follow-up agent sync-merge
             // observed in-container doesn't re-post a duplicate "merged by the agent" note;
@@ -4154,19 +4161,26 @@ public final class AppStore: ConflictArbiter {
     private func appendLockLedgerRecord(_ record: CarbonLockLedgerRecord) async {
         guard carbonTicker != nil else { return }
         guard let project = await lockLedgerProject(for: record) else { return }
-        await carbonService.appendLockEvent(record, project: project)
+        // A wire-arbitrated session's events carry the device actually running it (§17.2
+        // `deviceID`); local sessions default to this host inside `appendLockEvent`.
+        let origin = record.session.flatMap { remoteLockSessions[$0]?.deviceID }
+        await carbonService.appendLockEvent(record, project: project, sessionDeviceID: origin)
     }
 
-    /// The control project owning a lock domain: resolved via the record's session (fast
-    /// path), else by scanning live sessions for one sharing the domain. (A record for a
-    /// purely remote session — no local controller — currently resolves only via the scan;
-    /// remote arbitration is proxied, not yet ledger-attributed per device.)
+    /// The control project owning a lock domain: resolved via the record's session — a local
+    /// controller, or a wire-arbitrated session's recorded origin (§17.5) — else by scanning
+    /// live sessions for one sharing the domain.
     private func lockLedgerProject(for record: CarbonLockLedgerRecord) async -> CarbonService.ProjectInput? {
-        if let sid = record.session, let controller = controllers[sid] {
-            let session = await controller.session
-            guard let project = projectsByID[session.projectID], project.isNucleicControlled
-            else { return nil }
-            return carbonProjectInput(for: project)
+        if let sid = record.session {
+            if let controller = controllers[sid] {
+                let session = await controller.session
+                guard let project = projectsByID[session.projectID], project.isNucleicControlled
+                else { return nil }
+                return carbonProjectInput(for: project)
+            }
+            if let remote = remoteLockSessions[sid] {
+                return projectInput(forCarbonUUID: remote.projectUUID)
+            }
         }
         for (_, controller) in controllers {
             let session = await controller.session
@@ -4176,6 +4190,69 @@ public final class AppStore: ConflictArbiter {
             return carbonProjectInput(for: project)
         }
         return nil
+    }
+
+    /// The local project whose Carbon identity is `uuid` (the reverse of
+    /// `carbonProjectInput`), restricted to control projects — the only ones with a ledger.
+    private func projectInput(forCarbonUUID uuid: UUID) -> CarbonService.ProjectInput? {
+        for project in projects where project.isNucleicControlled {
+            if let input = carbonProjectInput(for: project), input.uuid == uuid { return input }
+        }
+        return nil
+    }
+
+    /// The lock authority for a project's domains when it is ANOTHER mesh host (§17.3):
+    /// `Project` carries no owner field by design — the mesh-visible owner-of-record is the
+    /// device stamped on the project's replicated lock-ledger head (the highest-generation
+    /// writer). nil ⇒ this host arbitrates locally: it authored the ledger, or none exists
+    /// yet (bootstrap makes the first host to lock the authority, §17.3).
+    private func remoteLockAuthority(projectUUID: UUID) async -> String? {
+        let key = CarbonStreamKey(projectUUID: projectUUID, stream: .lock, sessionID: nil)
+        guard let head = await carbonService.store.heads(projectUUID: projectUUID)[key],
+            let manifest = try? await carbonService.store.manifest(
+                id: head.manifestID, projectUUID: projectUUID),
+            manifest.ownerDeviceID != syncHostID
+        else { return nil }
+        return manifest.ownerDeviceID
+    }
+
+    /// Route a lock release to wherever the session's locks actually live: the remote
+    /// authority (§17.5 — the acquires were proxied there too) or the local manager. The
+    /// landing-driven callers hand in the fence heads they produced (§17.4); lifecycle/manual
+    /// callers pass none. `paths == nil` = release everything.
+    ///
+    /// An unreachable authority leaves its lock held — correct (fail closed, §17.3); the next
+    /// landing-driven publish (turn-end, poll) retries, and the authority's manual
+    /// force-release remains the escape hatch.
+    private func publishLockRelease(
+        _ sessionID: SessionID, paths: [String]?, requiredHeads: [CarbonHead]
+    ) async {
+        if let controller = controllers[sessionID] {
+            let session = await controller.session
+            if let project = projectsByID[session.projectID],
+                let input = carbonProjectInput(for: project),
+                let domain = lockDomain(for: session),
+                let authority = await remoteLockAuthority(projectUUID: input.uuid)
+            {
+                if let peer = peerClient,
+                    await peer.carbonLockRelease(
+                        projectUUID: input.uuid, domainRef: domain.ref,
+                        sessionID: sessionID.rawValue, paths: paths,
+                        requiredHeads: requiredHeads, from: authority)
+                {
+                    return
+                }
+                lockLog.notice("LOCKTRACE proxy-release unreachable authority=\(authority, privacy: .public) session=\(sessionID.rawValue, privacy: .public)")
+                // Fall through: the local manager holds nothing for a proxied session, so
+                // the local release is a harmless no-op — but a session whose project only
+                // *became* remote-authored mid-flight still frees its local locks.
+            }
+        }
+        if let paths {
+            await lockManager.release(sessionID, paths: paths, requiredHeads: requiredHeads)
+        } else {
+            await lockManager.releaseAll(sessionID, requiredHeads: requiredHeads)
+        }
     }
 
     /// `CarbonLockManager.setFenceCheck` collaborator (§17.4 stage 2): does this device hold
@@ -4347,6 +4424,13 @@ public final class AppStore: ConflictArbiter {
             guard !session.status.isTerminal, !session.archived,
                   await controller.hasWorktree, let domain = lockDomain(for: session)
             else { continue }
+            // A remotely-authored domain's locks live at its authority (§17.3) — never seed
+            // them into the local manager; the session re-acquires through the wire proxy on
+            // its next edit (the LOCKING §6.2 restart argument, spanning hosts).
+            if let project = projectsByID[session.projectID],
+                let input = carbonProjectInput(for: project),
+                await remoteLockAuthority(projectUUID: input.uuid) != nil
+            { continue }
             let files = (try? await controller.unmergedFiles()) ?? []
             for file in files {
                 let path = ConflictDetector.normalize(file)
@@ -4388,6 +4472,19 @@ public final class AppStore: ConflictArbiter {
         // tool-use id; the pre-edit `check_conflict` probe passes nil and leaves the map untouched.
         if let toolUseID, !toolUseID.isEmpty {
             for path in candidateFiles { editToolUseByPath[sessionID, default: [:]][path] = toolUseID }
+        }
+
+        // Carbon Locks (§17.3/§17.5): when another host authored this project's lock ledger,
+        // it is the domain's authority — arbitration routes there over the wire and the local
+        // manager stays out of it. The common case (this host owns the project) falls through
+        // to the ordinary local path below.
+        if let project = projectsByID[session.projectID],
+            let input = carbonProjectInput(for: project),
+            let authority = await remoteLockAuthority(projectUUID: input.uuid)
+        {
+            return await proxyArbitrate(
+                sessionID: sessionID, controller: controller, projectUUID: input.uuid,
+                domain: domain, files: candidateFiles, authority: authority)
         }
 
         let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
@@ -4459,6 +4556,74 @@ public final class AppStore: ConflictArbiter {
                     + "resolve in the worktree and retry.",
                 icon: "exclamationmark.triangle")
             return ArbitrationOutcome(.cancelled)
+        }
+    }
+
+    /// The wire half of `arbitrate` (§17.5): acquire from the remote lock authority, retrying
+    /// through unreachability — never granting locally (§17.3: unreachable ≠ dead, fail
+    /// closed). On grant, update-on-grant/re-ground run HERE against the session's own
+    /// worktree (§17.4 soundness guarantees the merge source is present locally: this device
+    /// could not have been granted without holding the landed content).
+    private func proxyArbitrate(
+        sessionID: SessionID, controller: SessionController, projectUUID: UUID,
+        domain: LockDomain, files: [String], authority: String
+    ) async -> ArbitrationOutcome {
+        var notedUnreachable = false
+        defer {
+            sessionsWaitingForAccess.remove(sessionID)
+            lockWaits[sessionID] = nil
+        }
+        while true {
+            // A dead session stops asking; the authority's own reap/lifecycle paths clear its
+            // remote record (its wire waiter, if parked, resolves when this connection drops).
+            if await lockWaiterIsDead(sessionID) { return ArbitrationOutcome(.cancelled) }
+            let outcome = await peerClient?.carbonLockAcquire(
+                projectUUID: projectUUID, domainRef: domain.ref,
+                sessionID: sessionID.rawValue, paths: files, from: authority,
+                onQueued: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.sessionsWaitingForAccess.insert(sessionID)
+                        self.lockWaits[sessionID] = LockWaitInfo(
+                            files: files.sorted(), holders: [], since: self.now())
+                    }
+                })
+            switch outcome {
+            case .granted:
+                switch await runUpdateOnGrant(sessionID, files: files) {
+                case .clean:
+                    return ArbitrationOutcome(.proceed)
+                case .changed(let changed, let diff):
+                    await controller.note(
+                        "Re-grounding on \(Self.lockPathList(changed)): the parent advanced while "
+                            + "acquiring the lock; the worktree is updated — re-issue your edit.",
+                        icon: "arrow.triangle.2.circlepath", lockEvent: true)
+                    return ArbitrationOutcome(
+                        .proceed, refreshNotice: Self.regroundNotice(files: changed, diff: diff))
+                case .conflicted(let paths):
+                    let list = paths.prefix(3).joined(separator: ", ")
+                    await controller.note(
+                        "Lock granted, but updating from the parent conflicted in \(list) — "
+                            + "resolve in the worktree and retry.",
+                        icon: "exclamationmark.triangle")
+                    return ArbitrationOutcome(.cancelled)
+                }
+            case .cancelled:
+                return ArbitrationOutcome(.cancelled)
+            case .queued, nil:
+                // `queued` never arrives as the final answer; nil = the authority is
+                // unreachable / predates the verb / the wire dropped mid-wait. Never fail
+                // open: surface once, then keep retrying until connectivity returns or the
+                // session dies (§17.8 row 1's acquire-side analogue).
+                if !notedUnreachable {
+                    notedUnreachable = true
+                    await controller.note(
+                        "Waiting for the lock authority (\(authority)) — it is currently "
+                            + "unreachable. Edits to locked files resume when it reconnects.",
+                        icon: "hourglass")
+                }
+                try? await Task.sleep(for: .seconds(3))
+            }
         }
     }
 
@@ -4762,8 +4927,9 @@ public final class AppStore: ConflictArbiter {
             // Release every file the turn held warm (NVRSION §4). Fenced on the trunk history
             // head covering the turn's landed commits (§17.4 — emitted per land, so it always
             // exists before this release fires).
-            await lockManager.releaseAll(
-                sessionID, requiredHeads: await landedRequiredHeads(for: sessionID))
+            await publishLockRelease(
+                sessionID, paths: nil,
+                requiredHeads: await landedRequiredHeads(for: sessionID))
             await nvrsionGovernor.forget(sessionID)
         default:
             break
@@ -4792,7 +4958,7 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     func runNvrsionSweep() async -> Bool {
         for (session, paths) in await nvrsionGovernor.sweep() {
-            await lockManager.release(
+            await publishLockRelease(
                 session, paths: paths,
                 requiredHeads: await landedRequiredHeads(for: session))
         }
@@ -5067,6 +5233,10 @@ public final class AppStore: ConflictArbiter {
 
     private func reconcileLocks() async {
         for sid in await lockManager.sessionsHoldingLocks() {
+            // Wire-arbitrated sessions (§17.5) hold locks HERE (this host is their authority)
+            // but run — and land — on their own host, which detects the landing and proxies
+            // the release. Never treat "no local controller" as dead for them.
+            guard remoteLockSessions[sid] == nil else { continue }
             let heldPaths = await lockManager.heldPaths(sid)
             guard let controller = controllers[sid] else {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(no-controller) session=\(sid.rawValue, privacy: .public) held=\(heldPaths.joined(separator: ","), privacy: .public)")
@@ -5487,15 +5657,16 @@ public final class AppStore: ConflictArbiter {
                 return
             }
             lockLog.notice("LOCKTRACE completion release-landed session=\(sessionID.rawValue, privacy: .public) landed=\(landed.sorted().joined(separator: ","), privacy: .public)")
-            await lockManager.release(
+            await publishLockRelease(
                 sessionID, paths: Array(landed),
                 requiredHeads: await landedRequiredHeads(for: sessionID))
         } else {
             // Worktree-less: the branch IS the parent, so finishing the turn is the landing
             // (LOCKING §3.4) — fenced on the branch's own base-chain head.
             lockLog.notice("LOCKTRACE completion release-all(worktree-less) session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public)")
-            await lockManager.releaseAll(
-                sessionID, requiredHeads: await landedRequiredHeads(for: sessionID))
+            await publishLockRelease(
+                sessionID, paths: nil,
+                requiredHeads: await landedRequiredHeads(for: sessionID))
         }
     }
 
@@ -5513,7 +5684,9 @@ public final class AppStore: ConflictArbiter {
     /// queued waiters this was blocking are granted on the next poll cycle (≤ a couple seconds).
     public func forceReleaseLocks(_ sessionID: SessionID) async {
         lockLog.notice("LOCKTRACE manual releaseAll session=\(sessionID.rawValue, privacy: .public)")
-        await lockManager.releaseAll(sessionID)
+        // Unfenced by design (the manual escape hatch), routed to the authority when the
+        // session's locks live on another host (§17.5).
+        await publishLockRelease(sessionID, paths: nil, requiredHeads: [])
     }
 
     /// Whether `sessionID` is currently force-released (its footprint suppressed), so the UI
@@ -5534,7 +5707,7 @@ public final class AppStore: ConflictArbiter {
     private func lockWaiterIsDead(_ sessionID: SessionID) async -> Bool {
         // A remote session (CARBON_SHARDING §17.5) has no local controller by design — its
         // liveness is its own host's concern; never reap it for being unknown here.
-        if remoteLockSessions.contains(sessionID) { return false }
+        if remoteLockSessions[sessionID] != nil { return false }
         guard let controller = controllers[sessionID] else { return true }
         let session = await controller.snapshot.session
         return session.status.isTerminal || session.archived
@@ -7321,8 +7494,9 @@ public final class AppStore: ConflictArbiter {
         do {
             let result = try await controller.integrate(strategy: strategy)
             if case .clean = result {  // mediated release, fenced (§17.4)
-                await lockManager.releaseAll(
-                    sessionID, requiredHeads: await landedRequiredHeads(for: sessionID))
+                await publishLockRelease(
+                    sessionID, paths: nil,
+                    requiredHeads: await landedRequiredHeads(for: sessionID))
             }
             return result
         } catch { lastError = "Integrate failed: \(error)"; return nil }
@@ -7548,7 +7722,9 @@ public final class AppStore: ConflictArbiter {
         }
         for summary in stale {
             if summary.favorite {
-                await lockManager.releaseAll(summary.id)
+                // Lifecycle (unfenced) release, routed to the authority when the session's
+                // locks live on another host (§17.5).
+                await publishLockRelease(summary.id, paths: nil, requiredHeads: [])
             } else {
                 await setSessionArchived(summary.id, true)
             }
@@ -11686,28 +11862,36 @@ extension AppStore: SyncHostBridge {
     {
         guard let paths = request.paths, !paths.isEmpty else { return .cancelled }
         let sid = SessionID(rawValue: request.sessionID)
-        // A remote session has no local controller; exempt it from the local-liveness reap so
-        // its parked waiter isn't culled as "gone" (its own host re-acquires after a crash —
-        // the LOCKING §6.2 restart argument, mesh-wide per §17.3).
-        remoteLockSessions.insert(sid)
+        // Record the session's origin: it has no local controller, so this map is both the
+        // reap exemption (its parked waiter isn't culled as "gone" — its own host re-acquires
+        // after a crash, the LOCKING §6.2 restart argument mesh-wide) and the ledger
+        // attribution source (device + project) for its events.
+        remoteLockSessions[sid] = RemoteLockSession(
+            deviceID: deviceID, projectUUID: request.projectUUID)
         switch await lockManager.acquire(sid, domain: LockDomain(request.domainRef), files: paths) {
         case .granted, .grantedNeedsReground, .updateConflict:
             // Update-on-grant/re-ground run on the session's own host against its worktree;
             // the authority's answer is simply "you hold the locks".
             return .granted
         case .cancelled:
-            remoteLockSessions.remove(sid)
+            if await lockManager.heldPaths(sid).isEmpty { remoteLockSessions[sid] = nil }
             return .cancelled
         }
     }
 
     public func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async {
         let sid = SessionID(rawValue: request.sessionID)
+        // The landing host produced (and replicated) the fence heads before sending; the
+        // authority publishes `released(paths, requiredHeads)` with them (§17.4 stage 1).
+        let heads = request.requiredHeads ?? []
         if let paths = request.paths {
-            await lockManager.release(sid, paths: paths)
+            await lockManager.release(sid, paths: paths, requiredHeads: heads)
         } else {
-            remoteLockSessions.remove(sid)
-            await lockManager.releaseAll(sid)
+            await lockManager.releaseAll(sid, requiredHeads: heads)
+            // Drop the origin record only after the release published (the ledger append
+            // resolves attribution through it).
+            await lockManager.ledgerQuiesce()
+            remoteLockSessions[sid] = nil
         }
     }
 
@@ -11950,8 +12134,8 @@ extension AppStore: SyncHostBridge {
         do {
             let result = try await controller.integrate(strategy: strategy)
             if case .clean = result {  // mediated release, fenced (§17.4)
-                await lockManager.releaseAll(
-                    id, requiredHeads: await landedRequiredHeads(for: id))
+                await publishLockRelease(
+                    id, paths: nil, requiredHeads: await landedRequiredHeads(for: id))
             }
         } catch { throw WireError(code: .backpressure, message: "integrate failed: \(error)", sessionID: id) }
         await pushDashboard()

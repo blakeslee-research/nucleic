@@ -23,12 +23,12 @@ struct CarbonWireLoopbackTests {
     /// Pair a Carbon-serving host with a raw client (manual verbs — so ack behavior is ours
     /// to control in the window test).
     private func makePaired(
-        store: CarbonShardStore
+        store: CarbonShardStore, lockManager: CarbonLockManager? = nil
     ) async throws -> (client: SyncClient, recorder: EventRecorder) {
         let bridge = FakeSyncBridge(
             capabilities: WireCapabilities(
                 canModifyToolInput: true, allowAlwaysScopes: [], canServeCarbon: true),
-            carbonStore: store)
+            carbonStore: store, lockManager: lockManager)
         let hostIdentity = DeviceIdentity()
         let host = SyncHost(
             identity: hostIdentity, bridge: bridge, store: InMemoryPairedDeviceStore())
@@ -103,6 +103,57 @@ struct CarbonWireLoopbackTests {
         }
         guard case .carbonManifestUnavailable(let unavailable) = miss else { return }
         #expect(unavailable.reason == .notHeld)
+    }
+
+    /// CARBON_SHARDING §17.9 (authority half): a remote session's acquire round-trips over
+    /// the real wire — an interim `queued` decision when the waiter parks, the final
+    /// `granted` once the contending holder releases, and a wire release that frees the path
+    /// on the authority (carrying its fence heads).
+    @Test func lockAcquireQueueGrantReleaseRoundTrip() async throws {
+        let store = try makeStore()
+        let lm = CarbonLockManager()
+        let localA = SessionID(rawValue: "local-A")
+        let remoteB = SessionID(rawValue: "remote-B")
+        let dev = LockDomain("dev")
+        #expect(await lm.acquire(localA, domain: dev, files: ["x"]) == .granted)
+        let (client, recorder) = try await makePaired(store: store, lockManager: lm)
+
+        // Contended acquire from the remote session: the authority answers `queued` first.
+        await client.send(.carbonLockAcquire(CarbonLockRequest(
+            requestID: "lk-1", projectUUID: projectUUID, domainRef: "dev",
+            sessionID: remoteB.rawValue, paths: ["x"])))
+        _ = await recorder.waitFor {
+            if case .carbonLockDecision(let d) = $0 {
+                return d.requestID == "lk-1" && d.outcome == .queued
+            }
+            return false
+        }
+        #expect(await lm.isWaiting(remoteB))
+
+        // The holder's work lands → the parked wire waiter is granted (never both holders).
+        await lm.release(localA, paths: ["x"])
+        _ = await recorder.waitFor {
+            if case .carbonLockDecision(let d) = $0 {
+                return d.requestID == "lk-1" && d.outcome == .granted
+            }
+            return false
+        }
+        #expect(await lm.heldPaths(remoteB) == ["x"])
+        #expect(await lm.heldPaths(localA).isEmpty)
+
+        // Wire release (with the landing host's fence heads) frees the path.
+        let fence = CarbonHead(
+            key: CarbonStreamKey(projectUUID: projectUUID, stream: .history, sessionID: nil),
+            manifestID: String(repeating: "b", count: 64), ownerGeneration: 1, snapshotSeq: 1)
+        await client.send(.carbonLockRelease(CarbonLockRequest(
+            requestID: "lk-2", projectUUID: projectUUID, domainRef: "dev",
+            sessionID: remoteB.rawValue, paths: nil, requiredHeads: [fence])))
+        var waited = 0
+        while await !lm.heldPaths(remoteB).isEmpty, waited < 2000 {
+            try? await Task.sleep(for: .milliseconds(5))
+            waited += 5
+        }
+        #expect(await lm.heldPaths(remoteB).isEmpty)
     }
 
     /// The §8.3 discipline, observed from the wire: 10 shards requested, the server parks
