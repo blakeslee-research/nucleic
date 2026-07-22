@@ -1,4 +1,4 @@
-name: Publish sandbox kernel
+name: Publish sandbox VM kernel
 
 # Publishes the sandbox VM's Linux kernel as a GHCR *package* — an OCI artifact carrying the single
 # `vmlinux-arm64` blob — where the macOS app pulls it on first use (ContainerEngine.ensureKernel →
@@ -21,6 +21,7 @@ on:
 
 jobs:
   publish:
+    name: fetch vmlinux-arm64 → GHCR OCI artifact
     runs-on: ubuntu-latest
     permissions:
       contents: read

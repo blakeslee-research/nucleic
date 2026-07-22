@@ -40,9 +40,9 @@ enum CarbonStorageMode: String, CaseIterable, Identifiable {
 /// and the Carbon Viewer read the same values, and so the future data layer binds to the identical
 /// keys the user has already been setting.
 enum CarbonSettings {
-    static let enabledKey = "nucleic.carbon.enabled"
-    /// Default off until the data layer ships (spec says default on *once shipped*).
-    static let enabledDefault = false
+    // No enabled key: Carbon is mandatory, always-on (CARBON_SHARDING D17). The former
+    // `nucleic.carbon.enabled` default is simply ignored if present — locking and durability
+    // can't sit behind a feature flag, so there is nothing to read.
 
     static let storageModeKey = "nucleic.carbon.storageMode"
 
@@ -111,7 +111,6 @@ final class CarbonViewerWindowController: NSObject, NSWindowDelegate {
 
 struct CarbonViewerView: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(CarbonSettings.enabledKey) private var carbonEnabled = CarbonSettings.enabledDefault
     @AppStorage(CarbonSettings.storageModeKey) private var storageModeRaw = CarbonStorageMode.optimize.rawValue
     @AppStorage(CarbonSettings.diskCapGiBKey) private var diskCapGiB = CarbonSettings.diskCapGiBDefault
 
@@ -131,11 +130,7 @@ struct CarbonViewerView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 summaryRow
-                if !carbonEnabled {
-                    disabledBanner
-                } else {
-                    scaffoldBanner
-                }
+                activeBanner
                 thisDeviceSection
                 elsewhereSection
             }
@@ -148,10 +143,7 @@ struct CarbonViewerView: View {
 
     private var summaryRow: some View {
         HStack(spacing: 10) {
-            chip(
-                carbonEnabled ? "Carbon on" : "Carbon off",
-                systemImage: "atom",
-                tint: carbonEnabled ? .green : .secondary)
+            chip("Carbon on", systemImage: "atom", tint: .green)
             chip(
                 "This Mac: \(storageMode.label)",
                 systemImage: storageMode == .all ? "internaldrive" : "slider.horizontal.3",
@@ -178,23 +170,14 @@ struct CarbonViewerView: View {
 
     // MARK: Banners
 
-    private var disabledBanner: some View {
+    private var activeBanner: some View {
         banner(
             symbol: "atom",
-            tint: .secondary,
-            title: "Carbon is turned off",
-            message: "No Carbon Copies are being kept. Turn Carbon on in Settings ▸ Carbon to start "
-                + "protecting your uncommitted work across the mesh.")
-    }
-
-    private var scaffoldBanner: some View {
-        banner(
-            symbol: "wrench.and.screwdriver",
-            tint: .orange,
-            title: "Carbon data layer not active yet",
-            message: "Your storage preferences are saved and the mesh below shows where Copies will "
-                + "live, but Carbon Copies aren't being maintained yet — the data layer ships in a "
-                + "later update. Nothing here reflects real stored data.")
+            tint: .green,
+            title: "Carbon is active",
+            message: "Every enrolled project's uncommitted work is captured continuously and "
+                + "replicated to the mesh members below. Per-project protection status and the "
+                + "snapshot restore browser land in a later update.")
     }
 
     private func banner(symbol: String, tint: Color, title: String, message: String) -> some View {

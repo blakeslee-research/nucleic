@@ -89,6 +89,13 @@ actor FakeSyncBridge: SyncHostBridge {
     private(set) var peerSummariesCalls = 0
     private(set) var meshPeersChangedCount = 0
 
+    /// When set, this bridge serves Carbon replication from a real `CarbonShardStore`
+    /// (CARBON_SHARDING §8.1) — pair with a `capabilities` that advertises `canServeCarbon`.
+    private let carbonStore: CarbonShardStore?
+    /// When set, this bridge arbitrates the Carbon lock verbs (§17.5) as a lock authority —
+    /// the same thin mapping `AppStore`'s conformance performs.
+    private let lockManager: CarbonLockManager?
+
     init(
         hostInfo: HostInfo = HostInfo(hostID: "host", hostName: "Andrew's Mac"),
         capabilities: WireCapabilities = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName]),
@@ -97,7 +104,9 @@ actor FakeSyncBridge: SyncHostBridge {
         snapshots: [SessionID: SessionSnapshot] = [:],
         peers: [PeerSummary] = [],
         releaseChannel: ReleaseChannel? = nil,
-        localAddresses: PeerAddresses? = nil
+        localAddresses: PeerAddresses? = nil,
+        carbonStore: CarbonShardStore? = nil,
+        lockManager: CarbonLockManager? = nil
     ) {
         self.hostInfo = hostInfo
         self.capabilities = capabilities
@@ -107,6 +116,54 @@ actor FakeSyncBridge: SyncHostBridge {
         self.sessions = sessions
         self.snapshots = snapshots
         self.peers = peers
+        self.carbonStore = carbonStore
+        self.lockManager = lockManager
+    }
+
+    // Carbon replication serving (CARBON_SHARDING §8.1) — real store when provided, else the
+    // protocol defaults' empty answers.
+    func carbonHeads(projectUUID: UUID?) async -> [CarbonHead] {
+        guard let carbonStore, let projectUUID else { return [] }
+        return Array(await carbonStore.heads(projectUUID: projectUUID).values)
+    }
+    func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data? {
+        await carbonStore?.manifestBlob(id: id, projectUUID: projectUUID)
+    }
+    func carbonShardBlob(id: String, projectUUID: UUID) async -> Data? {
+        await carbonStore?.shard(id: id, projectUUID: projectUUID)
+    }
+
+    // Carbon lock arbitration (§17.5) — the AppStore-conformance mapping, against the
+    // injected manager. Absent manager ⇒ the protocol defaults (never-block / cancelled).
+    func carbonLockWouldBlock(_ request: CarbonLockRequest, from deviceID: String) async -> Bool {
+        guard let lockManager else { return false }
+        return await lockManager.wouldBlock(
+            SessionID(rawValue: request.sessionID), domain: LockDomain(request.domainRef),
+            files: request.paths ?? [])
+    }
+
+    func carbonLockAcquire(_ request: CarbonLockRequest, from deviceID: String) async
+        -> CarbonLockDecisionMsg.Outcome
+    {
+        guard let lockManager, let paths = request.paths, !paths.isEmpty else { return .cancelled }
+        switch await lockManager.acquire(
+            SessionID(rawValue: request.sessionID), domain: LockDomain(request.domainRef),
+            files: paths)
+        {
+        case .granted, .grantedNeedsReground, .updateConflict: return .granted
+        case .cancelled: return .cancelled
+        }
+    }
+
+    func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async {
+        guard let lockManager else { return }
+        let sid = SessionID(rawValue: request.sessionID)
+        let heads = request.requiredHeads ?? []
+        if let paths = request.paths {
+            await lockManager.release(sid, paths: paths, requiredHeads: heads)
+        } else {
+            await lockManager.releaseAll(sid, requiredHeads: heads)
+        }
     }
 
     func sessionSummaries() async -> [WireSessionSummary] { sessions }

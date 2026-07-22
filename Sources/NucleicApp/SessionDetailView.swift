@@ -1292,7 +1292,10 @@ struct SessionDetailView: View {
         case "Task":                                 return "Delegating…"
         case MCPApprovalServer.qualifiedHostExecToolName:
                                                      return "Running a command on host…"
-        default:                                     return "Running \(name)…"
+        // The VM/container tools name where the work is happening ("Running on a macOS VM…")
+        // rather than echoing their `mcp__nucleic__…` wire name.
+        default:                                     return SandboxToolDisplay.gerund(for: name)
+                                                         ?? "Running \(name)…"
         }
     }
 
@@ -2040,8 +2043,13 @@ struct ApprovalBar: View {
                     // the plan card likewise reads on its own without an "ExitPlanMode · readOnly" line.
                     if hostExecCommand == nil, hostCommandConflict == nil, !isOperatorAssist,
                        planToApprove == nil {
-                        Text("\(request.toolName) · \(request.risk.rawValue)")
+                        // The gate reads as what it grants — "macOS VM", "linux_container" —
+                        // rather than as the `mcp__nucleic__…` wire name. The fully-qualified
+                        // name stays one hover away, since this is the surface where knowing
+                        // exactly which tool is being allowed matters most.
+                        Text("\(SandboxToolDisplay.gateLabel(for: request.toolName)) · \(request.risk.rawValue)")
                             .font(.subheadline).foregroundStyle(.secondary)
+                            .help(request.toolName)
                     }
                 }
                 Spacer(minLength: 0)

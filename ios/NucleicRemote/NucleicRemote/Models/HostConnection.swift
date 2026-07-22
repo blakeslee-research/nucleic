@@ -797,6 +797,17 @@ final class HostConnection {
             // Collapsed Bash summary lines the owner pushes to peer *Macs* (mesh session sync).
             // The phone renders its own deterministic command summaries, so it ignores these.
             break
+        case .carbonHeads, .carbonHeadAdvanced, .carbonManifestData, .carbonManifestUnavailable,
+            .carbonShardData, .carbonShardUnavailable:
+            // Carbon shard replication (docs/CARBON_SHARDING.md §8.6, D13): phones hold no
+            // Carbon store, no key custody, and never mirror — every case is inert here. The
+            // phone never sends the fetch verbs (it doesn't advertise `canMirrorCarbon`), so
+            // these arrive only if a future host misroutes; ignoring them is the contract.
+            break
+        case .carbonLockDecision, .carbonLockLedgerAdvanced:
+            // Carbon lock verbs (CARBON_SHARDING §17.5): phones never acquire and hold no
+            // ledger fold — the lock viewer rides the sync-protocol snapshots. Inert (D13).
+            break
         case .transcriptReverted(let reverted):
             // The owner reverted/undid this chat — the transcript was truncated to `throughSeq`.
             // Tell RemoteStore first (it records the applied revert epoch so the summary-level

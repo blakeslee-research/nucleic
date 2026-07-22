@@ -171,6 +171,7 @@ let darwinOnlyTargets: [Target] = [
             "HostCommandSummary.swift",
             "HostExecCard.swift",
             "MarkdownText.swift",
+            "SandboxToolDisplay.swift",
             "ToolGroupRow.swift",
         ],
         sources: ["TranscriptProjection.swift", "IncrementalTranscriptProjection.swift"]),
@@ -372,6 +373,7 @@ let package = Package(
                     "MacVM/MacVMEngine+Provision.swift",
                     "MacVM/MacVMEngine+Provision27.swift",
                     "MacVM/MacVMEngine+Reprovision.swift",
+                    "MacVM/MacVMEngine+ShellDrain.swift",
                     "MacVM/MacVMExecChannel.swift",
                     "MacVM/MacVMManager.swift",
                     "Sync/LANTransport.swift", "Sync/LANBrowser.swift",
@@ -389,6 +391,13 @@ let package = Package(
         .testTarget(
             name: "NucleicProtocolTests",
             dependencies: ["NucleicProtocol"]
+        ),
+        // The Carbon data layer's suites (docs/CARBON_SHARDING.md §16), split out of the
+        // Darwin-only NucleicCoreTests because phase acceptance requires them green on macOS
+        // AND Linux (the frozen vectors pin CryptoKit and swift-crypto byte-for-byte).
+        .testTarget(
+            name: "NucleicCarbonTests",
+            dependencies: ["NucleicCore"]
         ),
     ] + (onLinux ? [] : darwinOnlyTargets)
       + (tailscaleKitAvailable

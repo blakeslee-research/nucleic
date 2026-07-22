@@ -90,6 +90,12 @@ public actor PeerClient {
         /// Whether relay sessions attempt the direct-path upgrade (Covalence direct, SYNC
         /// §3.3). Defaults to the platform + kill-switch truth; tests can force it off.
         public var directEnabled: Bool
+        /// Whether this device mirrors Carbon shards (CARBON_SHARDING §5.1) — true for Macs
+        /// and runners (mandatory, D17); the field exists so a test/minimal client can stand
+        /// down.
+        public var mirrorsCarbon: Bool
+        /// D4: pinned always-on member (runners default true; a user may pin a Mac).
+        public var alwaysOn: Bool
 
         public init(
             deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
@@ -97,7 +103,9 @@ public actor PeerClient {
             intelligenceProfile: IntelligenceWorkerProfile? = nil,
             maxReconnectDelay: Duration = .seconds(30),
             idleRecheckDelay: Duration = .seconds(30),
-            directEnabled: Bool = DirectPathSetting.platformSupported && DirectPathSetting.enabled()
+            directEnabled: Bool = DirectPathSetting.platformSupported && DirectPathSetting.enabled(),
+            mirrorsCarbon: Bool = true,
+            alwaysOn: Bool = false
         ) {
             self.deviceID = deviceID
             self.deviceLabel = deviceLabel
@@ -107,6 +115,8 @@ public actor PeerClient {
             self.maxReconnectDelay = maxReconnectDelay
             self.idleRecheckDelay = idleRecheckDelay
             self.directEnabled = directEnabled
+            self.mirrorsCarbon = mirrorsCarbon
+            self.alwaysOn = alwaysOn
         }
 
         /// The `WireClientCapabilities` every dial advertises (pair + reconnect share it).
@@ -116,7 +126,11 @@ public actor PeerClient {
                 canProvideIntelligence: intelligenceProfile != nil,
                 intelligenceProfile: intelligenceProfile,
                 canCast: true,
-                canDirectConnect: directEnabled)
+                canDirectConnect: directEnabled,
+                // Carbon replication (CARBON_SHARDING §5.1): Macs + runners mirror; alwaysOn
+                // marks pinned members (runners default true — D4).
+                canMirrorCarbon: mirrorsCarbon,
+                alwaysOn: alwaysOn)
         }
     }
 
@@ -255,6 +269,34 @@ public actor PeerClient {
     /// its open fetches at once.
     private var fetchSinks: [String: (deviceID: String,
                                       continuation: AsyncStream<TranscriptFetchUpdate>.Continuation)] = [:]
+    /// In-flight Carbon head fetches (CARBON_SHARDING §8.1-8.2), keyed by requestID — one
+    /// idempotent `carbonHeads` reply settles each.
+    private var carbonHeadSinks: [String: (deviceID: String,
+                                           continuation: CheckedContinuation<[CarbonHead]?, Never>)] = [:]
+    /// In-flight Carbon blob (manifest/shard) fetches, keyed by requestID. Every id answers
+    /// individually (data or notHeld), so a collector settles when its last id is accounted
+    /// for; shard collectors ack each received frame (the §8.3 window's client half).
+    private struct CarbonBlobCollector {
+        let deviceID: String
+        let acksShards: Bool
+        var remaining: Set<String>
+        var blobs: [String: Data] = [:]
+        let continuation: CheckedContinuation<[String: Data], Never>
+    }
+    private var carbonBlobSinks: [String: CarbonBlobCollector] = [:]
+    /// In-flight remote lock acquires (CARBON_SHARDING §17.5), keyed by requestID. The
+    /// authority may answer twice: an interim `queued` (fires `onQueued`, keeps the sink) and
+    /// a final `granted`/`cancelled` (resumes). Entries remember their deviceID so a peer's
+    /// disconnect fails its acquires (resume nil → the caller retries; never fail-open).
+    private struct CarbonLockSink {
+        let deviceID: String
+        let onQueued: @Sendable () -> Void
+        let continuation: CheckedContinuation<CarbonLockDecisionMsg.Outcome?, Never>
+    }
+    private var carbonLockSinks: [String: CarbonLockSink] = [:]
+    /// Where a peer's `carbonHeadAdvanced` push lands (CARBON_SHARDING §8.2 step 1) — set by
+    /// the app to route into its `CarbonSyncCoordinator`. Nil in tests/minimal hosts → dropped.
+    private var carbonHeadObserver: (@Sendable (CarbonHead, String) async -> Void)?
     /// Where a roster a peer Mac gossips is merged (mesh "join"). Set by the app to route into its
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
@@ -597,6 +639,161 @@ public actor PeerClient {
     private func finishFetch(_ requestID: String) {
         fetchSinks[requestID]?.continuation.finish()
         fetchSinks[requestID] = nil
+    }
+
+    // MARK: - Carbon replication fetches (CARBON_SHARDING §8.1)
+
+    /// Route a peer's `carbonHeadAdvanced` pushes into the app's sync coordinator.
+    public func setCarbonHeadObserver(
+        _ observer: @escaping @Sendable (CarbonHead, String) async -> Void
+    ) {
+        carbonHeadObserver = observer
+    }
+
+    /// A peer's full Carbon head state (`nil` project = all). nil when the peer is offline or
+    /// predates `canServeCarbon` — the coordinator treats it like any unreachable holder.
+    public func fetchCarbonHeads(projectUUID: UUID?, from deviceID: String) async -> [CarbonHead]? {
+        guard let client = liveClients[deviceID],
+              peerCapabilities[deviceID]?.canServeCarbon == true else { return nil }
+        let requestID = UUID().uuidString
+        return await withCheckedContinuation { continuation in
+            carbonHeadSinks[requestID] = (deviceID, continuation)
+            Task {
+                await client.send(.fetchCarbonHeads(
+                    CarbonHeadsFetch(requestID: requestID, projectUUID: projectUUID)))
+            }
+        }
+    }
+
+    /// Fetch manifest ciphertexts by id. Returns what the peer served (verified downstream by
+    /// the store's put); missing/refused ids are simply absent, so the coordinator can fall
+    /// through per id. Batches beyond the wire cap are requested sequentially.
+    public func fetchCarbonManifests(
+        ids: [String], projectUUID: UUID, from deviceID: String
+    ) async -> [String: Data] {
+        await fetchCarbonBlobs(
+            ids: ids, projectUUID: projectUUID, from: deviceID,
+            batchLimit: CarbonBlobsFetch.maxManifestIDs, asShards: false)
+    }
+
+    /// Fetch shard ciphertexts by id, acking each received frame (the §8.3 window's client
+    /// half — the server sends more only as acks arrive).
+    public func fetchCarbonShards(
+        ids: [String], projectUUID: UUID, from deviceID: String
+    ) async -> [String: Data] {
+        await fetchCarbonBlobs(
+            ids: ids, projectUUID: projectUUID, from: deviceID,
+            batchLimit: CarbonBlobsFetch.maxShardIDs, asShards: true)
+    }
+
+    private func fetchCarbonBlobs(
+        ids: [String], projectUUID: UUID, from deviceID: String, batchLimit: Int, asShards: Bool
+    ) async -> [String: Data] {
+        guard !ids.isEmpty, liveClients[deviceID] != nil,
+              peerCapabilities[deviceID]?.canServeCarbon == true else { return [:] }
+        var out: [String: Data] = [:]
+        var start = 0
+        while start < ids.count {
+            let batch = Array(ids[start..<min(start + batchLimit, ids.count)])
+            start += batch.count
+            guard let client = liveClients[deviceID] else { break }
+            let requestID = UUID().uuidString
+            let served = await withCheckedContinuation {
+                (continuation: CheckedContinuation<[String: Data], Never>) in
+                carbonBlobSinks[requestID] = CarbonBlobCollector(
+                    deviceID: deviceID, acksShards: asShards, remaining: Set(batch),
+                    continuation: continuation)
+                Task {
+                    await client.send(asShards
+                        ? .fetchCarbonShards(CarbonBlobsFetch(
+                            requestID: requestID, projectUUID: projectUUID, ids: batch))
+                        : .fetchCarbonManifests(CarbonBlobsFetch(
+                            requestID: requestID, projectUUID: projectUUID, ids: batch)))
+                }
+            }
+            out.merge(served) { _, new in new }
+        }
+        return out
+    }
+
+    /// Acquire `paths` in a lock domain on the authority host `deviceID` (CARBON_SHARDING
+    /// §17.5) — the client half of the remote-arbitration proxy. Suspends until the final
+    /// decision; `onQueued` fires if the authority parks the waiter first (drives the local
+    /// "waiting" surface). Returns nil when the peer is unreachable, predates the verb, or
+    /// disconnects mid-wait — the caller retries; it never treats nil as a grant (§17.3:
+    /// unreachable ≠ dead, never fail open).
+    public func carbonLockAcquire(
+        projectUUID: UUID, domainRef: String, sessionID: String, paths: [String],
+        from deviceID: String, onQueued: @escaping @Sendable () -> Void = {}
+    ) async -> CarbonLockDecisionMsg.Outcome? {
+        guard let client = liveClients[deviceID],
+              peerCapabilities[deviceID]?.canServeCarbon == true else { return nil }
+        let requestID = UUID().uuidString
+        return await withCheckedContinuation { continuation in
+            carbonLockSinks[requestID] = CarbonLockSink(
+                deviceID: deviceID, onQueued: onQueued, continuation: continuation)
+            Task {
+                await client.send(.carbonLockAcquire(CarbonLockRequest(
+                    requestID: requestID, projectUUID: projectUUID, domainRef: domainRef,
+                    sessionID: sessionID, paths: paths)))
+            }
+        }
+    }
+
+    /// Release a remote-arbitrated session's locks on the authority (`paths == nil` = all),
+    /// carrying the §17.4 fence heads this landing host produced (already replicated by its
+    /// own Carbon producer before this call). Returns whether the request was sent — a false
+    /// leaves the authority's lock held until a later publish or its manual escape hatch.
+    @discardableResult
+    public func carbonLockRelease(
+        projectUUID: UUID, domainRef: String, sessionID: String, paths: [String]?,
+        requiredHeads: [CarbonHead], from deviceID: String
+    ) async -> Bool {
+        guard let client = liveClients[deviceID],
+              peerCapabilities[deviceID]?.canServeCarbon == true else { return false }
+        await client.send(.carbonLockRelease(CarbonLockRequest(
+            requestID: UUID().uuidString, projectUUID: projectUUID, domainRef: domainRef,
+            sessionID: sessionID, paths: paths,
+            requiredHeads: requiredHeads.isEmpty ? nil : requiredHeads)))
+        return true
+    }
+
+    /// A lock decision arrived (§17.5): interim `queued` keeps the sink parked; the final
+    /// outcome settles it.
+    private func settleCarbonLockDecision(_ decision: CarbonLockDecisionMsg) {
+        guard let sink = carbonLockSinks[decision.requestID] else { return }
+        if decision.outcome == .queued {
+            sink.onQueued()
+            return
+        }
+        carbonLockSinks[decision.requestID] = nil
+        sink.continuation.resume(returning: decision.outcome)
+    }
+
+    /// One blob answered (data or unavailable) — settle the collector when its last id lands.
+    private func settleCarbonBlob(
+        requestID: String, id: String?, blob: Data?, on client: SyncClient?
+    ) {
+        guard var collector = carbonBlobSinks[requestID] else { return }
+        if let id {
+            collector.remaining.remove(id)
+            if let blob {
+                collector.blobs[id] = blob
+                if collector.acksShards, let client {
+                    Task { await client.send(.carbonShardAck(
+                        CarbonShardAck(requestID: requestID, ids: [id]))) }
+                }
+            }
+        } else {
+            // Whole request refused (unsupported format) — settle with whatever landed.
+            collector.remaining = []
+        }
+        if collector.remaining.isEmpty {
+            carbonBlobSinks[requestID] = nil
+            collector.continuation.resume(returning: collector.blobs)
+        } else {
+            carbonBlobSinks[requestID] = collector
+        }
     }
 
     /// Stop viewing the open remote session: unsubscribe on the peer + end the stream.
@@ -1127,6 +1324,33 @@ public actor PeerClient {
             case .transcriptUnavailable(let un):
                 fetchSinks[un.requestID]?.continuation.yield(.unavailable(un))
                 finishFetch(un.requestID)
+            case .carbonHeads(let reply):
+                if let sink = carbonHeadSinks.removeValue(forKey: reply.requestID) {
+                    sink.continuation.resume(returning: reply.heads)
+                }
+            case .carbonHeadAdvanced(let head):
+                if let observer = carbonHeadObserver {
+                    Task { await observer(head, deviceID) }
+                }
+            case .carbonLockLedgerAdvanced(let head):
+                // Lock-ledger push (CARBON_SHARDING §17.5): a `lock`-stream head is chain-
+                // synced exactly like any other Carbon head; the observer's sync completion
+                // also re-folds lock state and re-checks release fences.
+                if let observer = carbonHeadObserver {
+                    Task { await observer(head, deviceID) }
+                }
+            case .carbonLockDecision(let decision):
+                settleCarbonLockDecision(decision)
+            case .carbonManifestData(let data):
+                settleCarbonBlob(requestID: data.requestID, id: data.id, blob: data.blob, on: nil)
+            case .carbonManifestUnavailable(let un):
+                settleCarbonBlob(requestID: un.requestID, id: un.id, blob: nil, on: nil)
+            case .carbonShardData(let data):
+                settleCarbonBlob(
+                    requestID: data.requestID, id: data.id, blob: data.blob,
+                    on: liveClients[deviceID])
+            case .carbonShardUnavailable(let un):
+                settleCarbonBlob(requestID: un.requestID, id: un.id, blob: nil, on: nil)
             case .directAnswer(let hostOffer):
                 directBox?.deliver(.answer(hostOffer))
             case .directGo:
@@ -1171,6 +1395,22 @@ public actor PeerClient {
             sink.continuation.yield(.disconnected)
             sink.continuation.finish()
             fetchSinks[requestID] = nil
+        }
+        // In-flight Carbon fetches likewise settle now (with whatever landed) so the sync
+        // coordinator falls through to the next holder instead of hanging on a dead wire.
+        for (requestID, sink) in carbonHeadSinks where sink.deviceID == deviceID {
+            carbonHeadSinks[requestID] = nil
+            sink.continuation.resume(returning: nil)
+        }
+        for (requestID, collector) in carbonBlobSinks where collector.deviceID == deviceID {
+            carbonBlobSinks[requestID] = nil
+            collector.continuation.resume(returning: collector.blobs)
+        }
+        // Parked remote lock acquires die with the wire — resume nil so the proxy retries
+        // against the authority once reconnected (never granted locally; §17.3 fail-closed).
+        for (requestID, sink) in carbonLockSinks where sink.deviceID == deviceID {
+            carbonLockSinks[requestID] = nil
+            sink.continuation.resume(returning: nil)
         }
         // An open remote session on this peer likewise dies with the connection.
         if let sub = openSessionSub, sub.deviceID == deviceID {

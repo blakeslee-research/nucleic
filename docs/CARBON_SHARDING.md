@@ -483,14 +483,19 @@ Disk budget: per-project cap (default 2 GiB, Settings). At cap: stop accepting/p
 manifests for that project, surface `not protected: disk cap` — never silently drop old data
 first (rollback depth is the product promise; the user raises the cap or opts out).
 
-### 7.4 Store API (exact signatures for phase 1)
+### 7.4 Store API (as built, phase 1 — `Sources/NucleicCore/Carbon/CarbonShardStore.swift`)
 
 ```swift
 actor CarbonShardStore {
-  init(root: URL, crypto: CarbonCrypto)
-  func putShard(ciphertext: Data, expectedID: String) throws           // verifies, atomic, idempotent
-  func shard(id: String, projectUUID: UUID) throws -> Data?            // verifies before returning
+  // One store spans every project, so keys resolve per project (credential vault / escrow),
+  // not via a single injected CarbonCrypto. A nil key ⇒ blobs stay opaque: serving works,
+  // manifest decode throws .keyMissing, GC retains everything (safe).
+  init(root: URL, keyProvider: @Sendable (UUID) -> CarbonCrypto.ProjectKey?)
+  func putShard(ciphertext: Data, expectedID: String, projectUUID: UUID) throws  // verifies, atomic, idempotent
+  func shard(id: String, projectUUID: UUID) -> Data?                   // verifies; quarantines on rot
+  func hasShard(id: String, projectUUID: UUID) -> Bool
   func putManifest(ciphertext: Data, expectedID: String, projectUUID: UUID) throws
+  func manifestBlob(id: String, projectUUID: UUID) -> Data?            // what a mirror serves — no key needed
   func manifest(id: String, projectUUID: UUID) throws -> CarbonManifest?   // decrypts + decodes
   func heads(projectUUID: UUID) -> [CarbonStreamKey: CarbonHead]
   func advanceHead(_ head: CarbonHead) throws                          // enforces §10 fencing rules

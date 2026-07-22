@@ -40,6 +40,19 @@ public actor SyncClient {
         case transcriptChunk(TranscriptChunk)
         case transcriptFetchComplete(TranscriptFetchComplete)
         case transcriptUnavailable(TranscriptUnavailable)
+        // Carbon shard replication replies + push (docs/CARBON_SHARDING.md §8.1) — a mirror
+        // drives its fetches as a client of the holder and observes the answers here (keyed by
+        // requestID); `carbonHeadAdvanced` is the owner's unsolicited push.
+        case carbonHeads(CarbonHeadsReply)
+        case carbonHeadAdvanced(CarbonHead)
+        case carbonManifestData(CarbonBlobData)
+        case carbonManifestUnavailable(CarbonBlobUnavailable)
+        case carbonShardData(CarbonBlobData)
+        case carbonShardUnavailable(CarbonBlobUnavailable)
+        // Carbon lock verbs (CARBON_SHARDING §17.5): the authority's arbitration answer for a
+        // remote acquire, and its unsolicited push on every lock-ledger append.
+        case carbonLockDecision(CarbonLockDecisionMsg)
+        case carbonLockLedgerAdvanced(CarbonHead)
         /// The owner pushed the current collapsed Bash summaries for a subscribed session (mesh
         /// session sync) — a viewer drops each line onto its matching card.
         case toolSummaries(ToolSummaryBatch)
@@ -342,6 +355,14 @@ public actor SyncClient {
             case .transcriptChunk(let chunk): emit?.yield(.transcriptChunk(chunk))
             case .transcriptFetchComplete(let done): emit?.yield(.transcriptFetchComplete(done))
             case .transcriptUnavailable(let un): emit?.yield(.transcriptUnavailable(un))
+            case .carbonHeads(let reply): emit?.yield(.carbonHeads(reply))
+            case .carbonHeadAdvanced(let head): emit?.yield(.carbonHeadAdvanced(head))
+            case .carbonManifestData(let data): emit?.yield(.carbonManifestData(data))
+            case .carbonManifestUnavailable(let un): emit?.yield(.carbonManifestUnavailable(un))
+            case .carbonShardData(let data): emit?.yield(.carbonShardData(data))
+            case .carbonShardUnavailable(let un): emit?.yield(.carbonShardUnavailable(un))
+            case .carbonLockDecision(let d): emit?.yield(.carbonLockDecision(d))
+            case .carbonLockLedgerAdvanced(let head): emit?.yield(.carbonLockLedgerAdvanced(head))
             case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
             case .transcriptReverted(let r): emit?.yield(.transcriptReverted(r))
             case .relayMembership(let m): emit?.yield(.relayMembership(m))

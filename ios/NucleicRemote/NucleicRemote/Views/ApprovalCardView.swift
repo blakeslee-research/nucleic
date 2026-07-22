@@ -23,7 +23,10 @@ struct ApprovalCardView: View {
                 Text("Permission requested").font(.subheadline.weight(.semibold))
             }
             HStack(spacing: 6) {
-                Text(approval.toolName).font(.caption.weight(.bold))
+                // The gate reads as what it grants — "macOS VM", "linux_container" — rather than
+                // as the `mcp__nucleic__…` wire name, matching the Mac's approval header.
+                Text(SandboxToolDisplay.gateLabel(for: approval.toolName))
+                    .font(.caption.weight(.bold))
                 Text(approval.risk.label)
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 6).padding(.vertical, 2)
@@ -148,10 +151,13 @@ struct ApprovalCardView: View {
     }
 
     private func alwaysLabel(_ scope: AlwaysScope) -> String {
+        // Named the same way the header names it — the rule still matches on the exact tool name;
+        // only how it's spelled to the user changes.
+        let tool = SandboxToolDisplay.gateLabel(for: approval.toolName)
         switch scope {
-        case .session: "This command, this session"
-        case .toolName: "Any \(approval.toolName), this session"
-        case .toolNameWithPattern: "\(approval.toolName) matching this pattern"
+        case .session: return "This command, this session"
+        case .toolName: return "Any \(tool), this session"
+        case .toolNameWithPattern: return "\(tool) matching this pattern"
         }
     }
 }

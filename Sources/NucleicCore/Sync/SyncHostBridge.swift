@@ -88,6 +88,31 @@ public protocol SyncHostBridge: Sendable {
     func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])?
 
+    // Carbon shard replication serving (docs/CARBON_SHARDING.md §8.1) — this device's
+    // `CarbonShardStore`, read-only. Blobs are ciphertext, verified by the store before being
+    // served (§7.2: a rotted blob answers as absent, never poisons the mesh). All three
+    // defaulted so bridges without a Carbon store keep compiling — they just shouldn't
+    // advertise `canServeCarbon`.
+    /// This member's Carbon head state (`nil` project = all enrolled projects).
+    func carbonHeads(projectUUID: UUID?) async -> [CarbonHead]
+    /// A held manifest ciphertext, or nil (⇒ `carbonManifestUnavailable(notHeld)`).
+    func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data?
+    /// A held shard ciphertext, or nil (⇒ `carbonShardUnavailable(notHeld)`).
+    func carbonShardBlob(id: String, projectUUID: UUID) async -> Data?
+
+    // Carbon lock arbitration (CARBON_SHARDING §17.5) — served only by the domain's lock
+    // authority (the host running the project's control container, §17.3). Both defaulted so
+    // bridges without a lock authority keep compiling; a non-authority answers `cancelled`.
+    /// Whether a `carbonLockAcquire` would park (⇒ send an interim `queued` decision first).
+    func carbonLockWouldBlock(_ request: CarbonLockRequest, from deviceID: String) async -> Bool
+    /// Arbitrate a remote session's acquire. Suspends until granted/cancelled — the caller
+    /// runs it off the message loop. The agent-side contract (LOCKING §4.6) is unchanged;
+    /// the suspension just spans the wire.
+    func carbonLockAcquire(_ request: CarbonLockRequest, from deviceID: String) async
+        -> CarbonLockDecisionMsg.Outcome
+    /// Release a remote session's locks (`paths == nil` = all).
+    func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async
+
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
     func broadcasts() async -> AsyncStream<HostBroadcast>
@@ -303,6 +328,14 @@ extension SyncHostBridge {
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? { nil }
+    public func carbonHeads(projectUUID: UUID?) async -> [CarbonHead] { [] }
+    public func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    public func carbonShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    public func carbonLockWouldBlock(_ request: CarbonLockRequest, from deviceID: String) async -> Bool { false }
+    public func carbonLockAcquire(_ request: CarbonLockRequest, from deviceID: String) async
+        -> CarbonLockDecisionMsg.Outcome
+    { .cancelled }
+    public func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async {}
     public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }
@@ -428,4 +461,13 @@ public enum HostBroadcast: Sendable {
     /// connected device as `HostMsg.settings` so the mesh converges on one truth (the value
     /// also rides `Welcome.settings` at connect time).
     case settings(SyncedSettings)
+    /// This host produced a new Carbon manifest (CARBON_SHARDING §8.2 step 1) — fanned out as
+    /// `HostMsg.carbonHeadAdvanced` to clients that advertised `canMirrorCarbon` (Macs and
+    /// runners; never phones, D13). Mirrors pull-fetch what they lack; a missed push is healed
+    /// by the reconcile pass (heads are state).
+    case carbonHeadAdvanced(CarbonHead)
+    /// This host — as a lock authority — appended to a project's lock ledger (CARBON_SHARDING
+    /// §17.5): fanned out as `HostMsg.carbonLockLedgerAdvanced` to `canMirrorCarbon` clients,
+    /// which chain-sync the `lock` stream and re-fold. A missed push heals on reconcile.
+    case carbonLockLedgerAdvanced(CarbonHead)
 }

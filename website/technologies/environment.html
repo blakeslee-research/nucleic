@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>nash — Nucleic</title>
-<meta name="description" content="nash is the shell your agents work in — so you know exactly what they did. Every command, every file touched, every byte that crossed a pipe, on the record as it happens." />
-<meta property="og:title" content="nash — Nucleic" />
-<meta property="og:description" content="Know exactly what your agents did — not what a transcript says they did." />
+<title>The environment — Nucleic</title>
+<meta name="description" content="narOS and nash are one thing: an operating system built for agents and the shell it runs them in. Ready on arrival, watched from the first command, the same wherever the work lands." />
+<meta property="og:title" content="The environment — Nucleic" />
+<meta property="og:description" content="An OS built for agents, and the shell that sees everything they do. Designed as one system." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -87,6 +87,16 @@
   .fig{border:1px solid var(--line);border-radius:20px;background:radial-gradient(120% 130% at 100% 0%, color-mix(in srgb,var(--accent) 7%,transparent), transparent 48%),var(--panel);padding:clamp(20px,3vw,34px);box-shadow:0 30px 70px -46px rgba(40,30,50,.42)}
   .fig svg{display:block;width:100%;height:auto}
   .fcap{margin:14px 2px 0;font-family:var(--mono);font-size:11px;letter-spacing:.02em;color:var(--ink-faint);text-align:center}
+  .duo{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:clamp(30px,5vh,52px);text-align:left}
+  @media (max-width:720px){.duo{grid-template-columns:1fr}}
+  .dcard{border:1px solid var(--line);border-radius:18px;background:var(--panel);padding:24px 22px}
+  .dcard .tag{font-family:var(--mono);font-size:10.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--ac,var(--accent))}
+  .dcard h3{font-size:20px;font-weight:600;letter-spacing:-.02em;margin:10px 0 8px}
+  .dcard p{margin:0;color:var(--ink-soft);font-size:15px;line-height:1.6}
+  .dcard .lst{list-style:none;padding:0;margin:14px 0 0;color:var(--ink-soft);font-size:14px}
+  .dcard .lst li{padding-left:18px;position:relative;margin-top:7px}
+  .dcard code{font-family:var(--mono);font-size:.86em;background:var(--panel-2);border:1px solid var(--line-2);border-radius:5px;padding:1px 5px}
+  .dcard .lst li::before{content:"";position:absolute;left:0;top:8px;width:6px;height:6px;border-radius:50%;background:var(--ac,var(--accent))}
   .payoffs{padding:clamp(72px,12vh,140px) 0;border-top:1px solid var(--line-2)}
   .payoffs .head{text-align:center;max-width:40ch;margin:0 auto clamp(34px,5vh,56px)}
   .pgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
@@ -124,13 +134,13 @@
   @media (prefers-reduced-motion:reduce){.rise{opacity:1;transform:none;transition:none}}
 </style>
 </head>
-<body style="--accent:#5fa775">
+<body style="--accent:#c264ad">
 
 <header>
   <div class="wrap bar">
-    <a class="brand" href="/"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span><span class="fname">nash</span></a>
+    <a class="brand" href="/"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span><span class="fname">The environment</span></a>
     <nav class="nav">
-      <a class="lk" href="/features.html">Features</a>
+      <a class="lk" href="/technologies.html">Technologies</a>
       <a class="lk" href="/support.html">Support</a>
       <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download</a>
     </nav>
@@ -141,134 +151,128 @@
   <div class="wrap">
     <div class="rise">
       <div class="beta-tag">In development</div><br/>
-      <div class="eyebrow">nash</div>
-      <h1>Know exactly<br/><span class="em">what happened.</span></h1>
-      <p class="sub">nash is the shell your agents work in. Every command they run, every file they touch, every byte that crosses a pipe — on the record the moment it happens. So you never have to read a transcript and hope it's telling the truth.</p>
+      <div class="eyebrow">narOS + nash</div>
+      <h1>The whole world<br/><span class="em">your agents live in.</span></h1>
+      <p class="sub">An operating system built for agents, and the shell it runs them in. They aren't two products that happen to work together — narOS and nash are one environment, designed from the same starting question: what should a machine look like when the thing using it isn't a person?</p>
     </div>
-    <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="A shell pipeline whose data is observed on the way through and reported to the cockpit">
-      <text x="40" y="44" font-family="'JetBrains Mono',monospace" font-size="12.5" fill="#8b8590">$ curl -s api/token | jq -r .id &gt; out.json</text>
-      <g font-family="'JetBrains Mono',monospace" font-size="13">
-        <rect x="40" y="86" width="150" height="60" rx="14" fill="#fffdfb" stroke="#e6ded4"/>
-        <text x="115" y="122" text-anchor="middle" fill="#181520">curl</text>
-        <rect x="245" y="86" width="150" height="60" rx="14" fill="#fffdfb" stroke="#e6ded4"/>
-        <text x="320" y="122" text-anchor="middle" fill="#181520">jq</text>
-        <rect x="450" y="86" width="150" height="60" rx="14" fill="#fffdfb" stroke="#e6ded4"/>
-        <text x="525" y="122" text-anchor="middle" fill="#181520">out.json</text>
+    <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="An agent working inside narOS, with nash as the shell at its center reporting to your cockpit">
+      <rect x="34" y="46" width="440" height="266" rx="22" fill="#fffdfb" stroke="#c47e69" stroke-width="1.8"/>
+      <g font-family="'JetBrains Mono',monospace">
+        <text x="58" y="78" font-size="10.5" letter-spacing="1.6" fill="#c47e69">narOS</text>
+        <text x="58" y="100" font-size="10.5" fill="#8b8590">tools · caches · permissions · a screen to drive</text>
       </g>
-      <g stroke="#181520" stroke-width="1.6" fill="none">
-        <path d="M190 116 L239 116"/><path d="M233 111 L239 116 L233 121"/>
-        <path d="M395 116 L444 116"/><path d="M438 111 L444 116 L438 121"/>
+      <rect x="150" y="140" width="208" height="86" rx="18" fill="#fffdfb" stroke="#5fa775" stroke-width="1.8"/>
+      <g font-family="'JetBrains Mono',monospace" text-anchor="middle">
+        <text x="254" y="176" font-size="17" fill="#181520">nash</text>
+        <text x="254" y="198" font-size="10.5" fill="#8b8590">the shell, all the way down</text>
       </g>
-      <g stroke="#5fa775" stroke-width="1.5" stroke-dasharray="3 4" fill="none">
-        <path d="M215 116 L215 226"/>
-        <path d="M420 116 L420 226"/>
-      </g>
-      <circle cx="215" cy="116" r="3.2" fill="#5fa775"/>
-      <circle cx="420" cy="116" r="3.2" fill="#5fa775"/>
-      <rect x="40" y="230" width="560" height="118" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
       <g font-family="'JetBrains Mono',monospace" font-size="11.5" fill="#5b5560">
-        <circle cx="66" cy="260" r="3.2" fill="#5fa775"/><text x="82" y="264">command   curl -s api/token             recorded</text>
-        <circle cx="66" cy="292" r="3.2" fill="#5fa775"/><text x="82" y="296">data      curl → jq                    captured</text>
-        <circle cx="66" cy="324" r="3.2" fill="#5fa775"/><text x="82" y="328">file      out.json                     recorded</text>
+        <rect x="58" y="252" width="128" height="38" rx="11" fill="#f3ede6" stroke="#e6ded4"/><text x="122" y="276" text-anchor="middle">a build</text>
+        <rect x="196" y="252" width="128" height="38" rx="11" fill="#f3ede6" stroke="#e6ded4"/><text x="260" y="276" text-anchor="middle">a script</text>
+        <rect x="334" y="252" width="116" height="38" rx="11" fill="#f3ede6" stroke="#e6ded4"/><text x="392" y="276" text-anchor="middle">an install</text>
       </g>
-      <text x="320" y="378" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">what ran · what it carried · what came of it</text>
+      <g fill="none" stroke="#5fa775" stroke-width="1.5" opacity=".75">
+        <path d="M122 252 C 122 232 254 240 254 226"/>
+        <path d="M260 252 L 258 226"/>
+        <path d="M392 252 C 392 232 254 240 254 226"/>
+      </g>
+      <path d="M358 183 L 508 183" stroke="#5fa775" stroke-width="1.6" stroke-dasharray="3 4" fill="none"/>
+      <rect x="508" y="140" width="98" height="86" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
+      <g font-family="'JetBrains Mono',monospace" text-anchor="middle" font-size="11">
+        <text x="557" y="176" fill="#5b5560">your</text>
+        <text x="557" y="194" fill="#5b5560">cockpit</text>
+      </g>
+      <text x="320" y="356" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">one machine · one shell · one record</text>
     </svg></div></div>
     <div class="scrollcue rise"><span>Scroll</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg></div>
   </div>
 </section>
 
-<section class="beat tint">
-  <div class="wrap split rise">
-    <div class="txt"><div class="eyebrow">No blind spots</div><h2 class="bh">One door.<br/><span class="em">Nothing slips by.</span></h2><p class="bl">Keeping an eye on the few tools you're worried about works right up until an agent reaches for one nobody thought of. nash sits where everything already has to pass — inside a script, deep in a Makefile, in a package's install hook, three subshells down. There's no list to keep current and nothing to anticipate: <strong>if it ran, you saw it.</strong></p></div>
-    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 360" role="img" aria-label="Every tool an agent runs passes through one shell">
-      <g font-family="'JetBrains Mono',monospace" font-size="12.5">
-        <rect x="24" y="152" width="110" height="52" rx="13" fill="#fffdfb" stroke="#e6ded4"/>
-        <text x="79" y="183" text-anchor="middle" fill="#5b5560">agent</text>
-        <rect x="196" y="132" width="148" height="92" rx="18" fill="#fffdfb" stroke="#5fa775" stroke-width="1.8"/>
-        <text x="270" y="172" text-anchor="middle" fill="#181520" font-size="17">nash</text>
-        <text x="270" y="194" text-anchor="middle" fill="#8b8590" font-size="10.5">one door</text>
-      </g>
-      <g stroke="#181520" stroke-width="1.5" fill="none">
-        <path d="M134 178 L190 178"/><path d="M184 173 L190 178 L184 183"/>
-      </g>
-      <g fill="none" stroke="#e6ded4" stroke-width="1.5">
-        <path d="M344 178 C 390 178 396 45 440 45"/>
-        <path d="M344 178 C 390 178 396 100 440 100"/>
-        <path d="M344 178 C 390 178 396 155 440 155"/>
-        <path d="M344 178 C 390 178 396 210 440 210"/>
-        <path d="M344 178 C 390 178 396 265 440 265"/>
-        <path d="M344 178 C 390 178 396 320 440 320"/>
-      </g>
-      <g font-family="'JetBrains Mono',monospace" font-size="11.5" fill="#5b5560">
-        <rect x="440" y="26" width="176" height="38" rx="11" fill="#fffdfb" stroke="#e6ded4"/><text x="462" y="50">git</text>
-        <rect x="440" y="81" width="176" height="38" rx="11" fill="#fffdfb" stroke="#e6ded4"/><text x="462" y="105">npm · pip · cargo</text>
-        <rect x="440" y="136" width="176" height="38" rx="11" fill="#fffdfb" stroke="#e6ded4"/><text x="462" y="160">curl · ssh</text>
-        <rect x="440" y="191" width="176" height="38" rx="11" fill="#fffdfb" stroke="#e6ded4"/><text x="462" y="215">make · docker</text>
-        <rect x="440" y="246" width="176" height="38" rx="11" fill="#fffdfb" stroke="#e6ded4"/><text x="462" y="270">rm · mv · chmod</text>
-        <rect x="440" y="301" width="176" height="38" rx="11" fill="#fffdfb" stroke="#e6ded4"/><text x="462" y="325">…and everything else</text>
-      </g>
-    </svg></div><div class="fcap">no list to maintain, nothing to miss</div></div>
-  </div>
-</section>
-
-<section class="beat">
-  <div class="wrap split rev rise">
-    <div class="txt"><div class="eyebrow">The whole story</div><h2 class="bh">What ran, and<br/>what it carried.</h2><p class="bl">Knowing an agent ran <code>curl … | sh</code> tells you almost nothing. You want what came down that pipe, what landed in that file, what a command quietly handed back — and that's what you get. Anything credential-shaped is masked on the machine before it leaves, so the record is <strong>safe to keep and safe to share</strong>: your secrets stay secrets, even in your own audit trail.</p></div>
-    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 340" role="img" aria-label="Data crossing a pipe, with its secrets masked before it leaves the machine">
-      <rect x="34" y="34" width="572" height="120" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
-      <g font-family="'JetBrains Mono',monospace" font-size="11.5">
-        <text x="58" y="62" fill="#8b8590" font-size="10.5">WHAT CAME DOWN THE PIPE</text>
-        <text x="58" y="92" fill="#5b5560">#!/bin/sh</text>
-        <text x="58" y="114" fill="#5b5560">export TOKEN=<tspan fill="#c264ad">[redacted]</tspan></text>
-        <text x="58" y="136" fill="#5b5560">install -m 755 ./bin/agent /usr/local/bin</text>
-      </g>
-      <rect x="34" y="182" width="278" height="72" rx="14" fill="#fffdfb" stroke="#e6ded4"/>
-      <g font-family="'JetBrains Mono',monospace" font-size="11.5">
-        <text x="58" y="210" fill="#8b8590" font-size="10.5">MASKED AT THE SOURCE</text>
-        <text x="58" y="234" fill="#5b5560">before it leaves the machine</text>
-      </g>
-      <rect x="328" y="182" width="278" height="72" rx="14" fill="#fffdfb" stroke="#e6ded4"/>
-      <g font-family="'JetBrains Mono',monospace" font-size="11.5">
-        <text x="352" y="210" fill="#8b8590" font-size="10.5">SAFE TO KEEP</text>
-        <text x="352" y="234" fill="#5b5560">and safe to hand to anyone</text>
-      </g>
-      <text x="320" y="298" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">the whole story · none of your secrets</text>
-    </svg></div><div class="fcap">a record you can hand to anyone</div></div>
-  </div>
-</section>
-
 <section class="beat tint center">
   <div class="wrap rise">
-    <div class="eyebrow">Invisible to the work</div>
-    <h2 class="bh">You'll never notice<br/><span class="em">it's there.</span></h2>
-    <p class="bl">Nothing runs slower, nothing behaves differently, and nothing that worked before stops working. Output comes back byte for byte, and on the rare command that confuses it, the work carries on anyway. Seeing everything costs you nothing — which is exactly why it can stay on everywhere, all the time, instead of only when you remember to care.</p>
+    <div class="eyebrow">Two names, one system</div>
+    <h2 class="bh">Designed together,<br/><span class="em">because they had to be.</span></h2>
+    <p class="bl">You can't bolt a complete record onto an OS after the fact, and a shell can't promise the machine underneath it. So we built both.</p>
+    <div class="duo">
+      <div class="dcard" style="--ac:#c47e69">
+        <div class="tag">narOS</div>
+        <h3>The machine</h3>
+        <p>An operating system whose user is an agent. Everything it needs is already installed and already permitted, and it's the same machine in a thirty-second sandbox as in a week-old VM.</p>
+        <ul class="lst">
+          <li>Every major language, compiler, and tool, waiting on arrival</li>
+          <li>Caches warm, permissions sorted, <code>sudo</code> that just works</li>
+          <li>No interactive prompt left waiting for a human</li>
+        </ul>
+      </div>
+      <div class="dcard" style="--ac:#5fa775">
+        <div class="tag">nash</div>
+        <h3>The shell</h3>
+        <p>The Nucleic Agent Shell — not a wrapper around the shell, but the shell narOS runs everything with. Nothing to enable, because there's nothing else underneath.</p>
+        <ul class="lst">
+          <li>Every command, in every script, subshell, and pipeline</li>
+          <li>What crossed the pipe, not just what was typed</li>
+          <li>Secrets masked on the machine, before the record leaves</li>
+        </ul>
+      </div>
+    </div>
   </div>
 </section>
 
 <section class="beat">
   <div class="wrap split rise">
-    <div class="txt"><div class="eyebrow">On every screen</div><h2 class="bh">Certainty is what<br/>lets you walk away.</h2><p class="bl">A commit, a push, a file rewritten — it appears in your feed and on your iPhone the instant it happens, because Nucleic <em>watched</em> it, not because it guessed from a transcript afterward. That's the difference between reviewing every line by hand and letting good work merge itself while you're somewhere else entirely.</p><p class="bl"><a href="/features/autoship.html">See what that certainty unlocks &rarr;</a></p></div>
-    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 330" role="img" aria-label="Shell events arriving in the Nucleic activity feed on Mac and iPhone">
-      <rect x="34" y="40" width="330" height="210" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
-      <path d="M34 76 L364 76" stroke="#e6ded4"/>
-      <g font-family="'JetBrains Mono',monospace" font-size="10.5" fill="#8b8590"><text x="58" y="63">ACTIVITY</text></g>
-      <g font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">
-        <circle cx="60" cy="104" r="3.2" fill="#5fa775"/><text x="76" y="108">git commit -m "fix"</text>
-        <circle cx="60" cy="140" r="3.2" fill="#5e9bd8"/><text x="76" y="144">data captured</text>
-        <circle cx="60" cy="176" r="3.2" fill="#c47e69"/><text x="76" y="180">file written</text>
-        <circle cx="60" cy="212" r="3.2" fill="#d7a23f"/><text x="76" y="216">git push origin</text>
+    <div class="txt"><div class="eyebrow">Turn zero</div><h2 class="bh">The first turn is<br/>the actual work.</h2><p class="bl">Every turn an agent spends hunting a package name, waiting on a toolchain, or arguing with permissions is one you paid for and got nothing from. The environment has already answered all of it before the agent arrives — and answered it identically on every machine, so a green run means something instead of meaning the job got lucky about where it landed.</p><p class="bl"><a href="/technologies/naros.html">More on narOS &rarr;</a></p></div>
+    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 330" role="img" aria-label="A turn spent on setup versus a turn spent on the work">
+      <g font-family="'JetBrains Mono',monospace" font-size="11.5">
+        <text x="34" y="40" font-size="10.5" letter-spacing="1.6" fill="#8b8590">BEFORE</text>
+        <g fill="#8b8590">
+          <rect x="34" y="56" width="120" height="30" rx="9" fill="#f3ede6" stroke="#e6ded4"/><text x="52" y="76">which node?</text>
+          <rect x="166" y="56" width="132" height="30" rx="9" fill="#f3ede6" stroke="#e6ded4"/><text x="184" y="76">apt-get update</text>
+          <rect x="310" y="56" width="112" height="30" rx="9" fill="#f3ede6" stroke="#e6ded4"/><text x="328" y="76">permission?</text>
+          <rect x="434" y="56" width="94" height="30" rx="9" fill="#f3ede6" stroke="#e6ded4"/><text x="452" y="76">retry…</text>
+        </g>
+        <text x="34" y="160" font-size="10.5" letter-spacing="1.6" fill="#c264ad">WITH THE ENVIRONMENT</text>
+        <rect x="34" y="176" width="574" height="54" rx="14" fill="#fffdfb" stroke="#c264ad"/>
+        <text x="58" y="208" fill="#181520" font-size="12.5">$ the actual work</text>
+        <circle cx="588" cy="203" r="5" fill="#5fa775"/>
       </g>
-      <g fill="none" stroke="#5fa775" stroke-width="1.5" stroke-dasharray="3 4"><path d="M364 145 L446 145"/></g>
-      <rect x="452" y="52" width="118" height="186" rx="18" fill="#fffdfb" stroke="#181520" stroke-width="1.8"/>
-      <path d="M496 66h30" stroke="#181520" stroke-width="1.8" stroke-linecap="round"/>
-      <g font-family="'JetBrains Mono',monospace" font-size="9" fill="#5b5560">
-        <circle cx="474" cy="104" r="2.6" fill="#5fa775"/><text x="486" y="107">commit</text>
-        <circle cx="474" cy="136" r="2.6" fill="#5e9bd8"/><text x="486" y="139">data</text>
-        <circle cx="474" cy="168" r="2.6" fill="#c47e69"/><text x="486" y="171">file</text>
-        <circle cx="474" cy="200" r="2.6" fill="#d7a23f"/><text x="486" y="203">push</text>
+      <text x="321" y="284" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">setup is our problem, not your agent's</text>
+    </svg></div><div class="fcap">turns spent on setup → zero</div></div>
+  </div>
+</section>
+
+<section class="beat tint">
+  <div class="wrap split rev rise">
+    <div class="txt"><div class="eyebrow">Nothing to switch on</div><h2 class="bh">Watched from the<br/>very first command.</h2><p class="bl">Because the shell is part of the machine, every machine is already reporting — there's no watcher to install, no flag to set, and no forgotten box that turns out to be the one that mattered. A thirty-second sandbox and a runner that's been up all week give you the <strong>same complete record</strong>: what ran, what it carried, and what came of it.</p><p class="bl"><a href="/technologies/nash.html">More on nash &rarr;</a></p></div>
+    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 330" role="img" aria-label="Commands of every origin passing through nash and arriving in the cockpit">
+      <g font-family="'JetBrains Mono',monospace" font-size="12.5">
+        <rect x="60" y="52" width="180" height="46" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+        <text x="150" y="80" text-anchor="middle" fill="#5b5560">a command</text>
+        <rect x="60" y="122" width="180" height="46" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+        <text x="150" y="150" text-anchor="middle" fill="#5b5560">a script</text>
+        <rect x="60" y="192" width="180" height="46" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+        <text x="150" y="220" text-anchor="middle" fill="#5b5560">an install hook</text>
+        <rect x="384" y="112" width="180" height="66" rx="16" fill="#fffdfb" stroke="#5fa775" stroke-width="1.8"/>
+        <text x="474" y="140" text-anchor="middle" fill="#181520" font-size="15">nash</text>
+        <text x="474" y="160" text-anchor="middle" fill="#8b8590" font-size="10.5">already watching</text>
       </g>
-      <text x="320" y="292" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">the moment it happens · encrypted end to end</text>
-    </svg></div><div class="fcap">the same truth on every screen</div></div>
+      <g fill="none" stroke="#5fa775" stroke-width="1.6" opacity=".7">
+        <path d="M240 75 C 310 75 316 145 380 145"/>
+        <path d="M240 145 L380 145"/>
+        <path d="M240 215 C 310 215 316 145 380 145"/>
+      </g>
+      <path d="M474 178 L474 244" stroke="#5fa775" stroke-width="1.6" stroke-dasharray="3 4"/>
+      <rect x="384" y="244" width="180" height="42" rx="12" fill="#fffdfb" stroke="#e6ded4"/>
+      <text x="474" y="270" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11.5" fill="#5b5560">your cockpit</text>
+      <text x="150" y="292" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">however it starts</text>
+    </svg></div><div class="fcap">no setup step to forget</div></div>
+  </div>
+</section>
+
+<section class="beat center">
+  <div class="wrap rise">
+    <div class="eyebrow">Theirs to wreck</div>
+    <h2 class="bh">Let them do<br/><span class="em">whatever it takes.</span></h2>
+    <p class="bl">An agent that has to ask before it installs, edits, or breaks something is an agent you're still babysitting. Here it can install anything and change everything: the machine is disposable, nothing it touches is yours, and every move it made is already on the record. Freedom on one side, certainty on the other — which is what makes <strong>walking away</strong> a reasonable thing to do.</p>
   </div>
 </section>
 
@@ -276,13 +280,13 @@
   <div class="wrap">
     <div class="head rise">
       <div class="kicker">Why it matters</div>
-      <h2 class="bh" style="margin-top:10px">The confidence to stop watching.</h2>
+      <h2 class="bh" style="margin-top:10px">A place worth leaving your agents.</h2>
     </div>
     <div class="pgrid rise">
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg></div><h3>Nothing unseen</h3><p>Every command, in every script, subshell, and pipeline — not a sampled few.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h6M14 12h6M12 4v6M12 14v6"/></svg></div><h3>Free to run</h3><p>Same speed, same behavior, same output. Nothing to notice, nothing that breaks.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="9.5" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg></div><h3>Safe to keep</h3><p>Secrets are masked before they ever leave the machine, so the record is shareable.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg></div><h3>Everywhere they work</h3><p>Sandboxes, cloud runners, Linux VMs, Macs — one record, wherever the work ran.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg></div><h3>Straight to work</h3><p>Everything an agent needs is already waiting. No setup turns, no tokens burned on plumbing.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg></div><h3>One answer, everywhere</h3><p>Passing here means passing there. Where a job ran stops being a variable you chase.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg></div><h3>Nothing unseen</h3><p>Every command, in every script and pipeline, from the machine's first second.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="9.5" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg></div><h3>Safe to keep</h3><p>Secrets are masked before the record ever leaves the machine, so it's yours to share.</p></div>
     </div>
   </div>
 </section>
@@ -291,8 +295,8 @@
   <div class="wrap rise">
     <div class="head">Keep exploring</div>
     <div class="morerow">
-    <a class="morecard" href="/features/naros.html">narOS — where your agents work<span class="arw" aria-hidden="true">&rarr;</span></a>
-    <a class="morecard" href="/features/approvals.html">Interactive approvals<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/technologies/naros.html">narOS — an OS built for agents<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/technologies/nash.html">nash — the shell that sees everything<span class="arw" aria-hidden="true">&rarr;</span></a>
     </div>
   </div>
 </section>
@@ -301,11 +305,11 @@
   <div class="wrap">
     <div class="panel rise">
       <div class="eyebrow">Open beta</div>
-      <h2>Stop taking their word for it.</h2>
+      <h2>Give your agents somewhere worth working.</h2>
       <p>Nucleic is in open beta. All it asks is macOS&nbsp;27 on Apple&nbsp;Silicon.</p>
       <div class="cta-row">
         <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
-        <a class="btn ghost" href="/features.html">All features</a>
+        <a class="btn ghost" href="/technologies.html">All technologies</a>
       </div>
       <div class="note">No account required · private by design · runs offline</div>
     </div>
@@ -317,7 +321,7 @@
     <div class="brand" style="font-size:15px"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span></div>
     <div class="foot-links">
       <a href="/">Home</a>
-      <a href="/features.html">Features</a>
+      <a href="/technologies.html">Technologies</a>
       <a href="/support.html">Support</a>
       <a href="/privacy.html">Privacy</a>
       <a href="/terms.html">Terms</a>

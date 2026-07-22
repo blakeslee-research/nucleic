@@ -2834,12 +2834,24 @@ final class RemoteStore: ObservableObject {
         // Session-owning intents → the Mac that has this session.
         case .subscribe(let s):
             connection(owningSession: s.sessionID)?.send(msg)
+        case .fetchCarbonHeads, .fetchCarbonManifests, .fetchCarbonShards, .carbonShardAck:
+            // Carbon shard replication (docs/CARBON_SHARDING.md §8.6, D13): phones never
+            // mirror — no Carbon store, no key custody — so these verbs are never issued from
+            // iOS. Inert by contract.
+            break
+        case .carbonLockAcquire, .carbonLockRelease:
+            // Carbon lock verbs (CARBON_SHARDING §17.5): phones never acquire (D13) — the
+            // lock viewer stays a read-only sync-protocol surface. Inert by contract.
+            break
         case .unsubscribe(let id), .interrupt(let id), .deleteSession(let id), .discard(let id),
              .integrate(let id, _), .renameSession(let id, _), .setFavorite(let id, _),
              .setArchived(let id, _), .setSessionModel(let id, _), .setSessionEffort(let id, _),
              .setSessionAuto(let id, _), .setSessionAutoShip(let id, _), .setSessionShipBranch(let id, _),
              .sendInput(let id, _), .cancelQueuedMessage(let id, _), .fetchDiff(let id),
-             .resolveProcessStall(let id, _, _):
+             .resolveProcessStall(let id, _, _),
+             // "Transfer…" on a chat this device doesn't own (mesh P5): the owner runs its own
+             // `moveSession`, so the ask goes to the Mac holding the worktree.
+             .requestSessionTransfer(let id, _):
             connection(owningSession: id)?.send(msg)
 
         // Project-owning intents → the Mac that has this project.
@@ -3032,6 +3044,10 @@ final class RemoteStore: ObservableObject {
         switch msg {
         case .sendInput(let id, let input):
             demoRun(id, userText: input.plainText ?? "")
+        case .fetchCarbonHeads, .fetchCarbonManifests, .fetchCarbonShards, .carbonShardAck:
+            break  // Carbon replication: never issued from iOS (D13); inert in demo too.
+        case .carbonLockAcquire, .carbonLockRelease:
+            break  // Carbon locks (§17.5): phones never acquire (D13); inert in demo too.
         case .startChat(let req):
             demoStartChat(req)
         case .approvalRespond(let id, let decision):
@@ -3090,6 +3106,7 @@ final class RemoteStore: ObservableObject {
              // Session transfer (mesh P5) is a Mac↔Mac flow — the phone never originates these,
              // and demo has no peer Macs, so they're inert here.
              .transferOffer, .transferChunk, .transferCommit, .transferCancel,
+             .requestSessionTransfer,
              // "Add a device" mint is handled directly against a live host, not via demoHandle;
              // the demo path short-circuits in `requestPairingCode()` with a stand-in code.
              .requestPairingCode, .cancelPairingCode, .respondMacPair,

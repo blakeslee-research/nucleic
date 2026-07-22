@@ -2,10 +2,10 @@
 # Phase-1 bootstrap init for the Nucleic Linux base build (docs/LINUX_VM.md §base build).
 #
 # macOS has no Linux filesystem tooling, so the ext4 root disk is assembled *inside the guest*: this
-# runs as PID 1 from a tiny busybox initramfs, formats the raw block device, unpacks the Ubuntu rootfs
-# tarball handed in as a raw tar on a second virtio-blk disk, bakes in the Nucleic agent + first-boot
-# provisioning hooks, then powers off. The host then boots phase 2 (the installed rootfs) to provision
-# the desktop + toolchain.
+# runs as PID 1 from a tiny busybox initramfs, formats the raw block device, unpacks the narOS rootfs
+# tarball handed in as a raw tar on a second virtio-blk disk, bakes in the first-boot provisioning
+# hooks, then powers off. The host then boots phase 2 (the installed rootfs) to provision the desktop
+# + toolchain. The guest agents themselves come from the rootfs (their debs), never from here.
 #
 # Payload delivery is a block device, not virtiofs: modern Ubuntu arm64 kernels ship `virtiofs` as a
 # module (absent from this busybox initramfs), whereas `virtio_blk` is built-in.
@@ -74,50 +74,54 @@ else
     log "WARN: no kernel modules payload — vsock/gpu drivers may be missing"
 fi
 
-log "installing the Nucleic agent + provisioning hooks"
+# The guest agents are NOT installed here: they are baked into the rootfs by their debs from the
+# narOS apt pool (os/mkimage/profiles/vm*.naros-pkgs), which is the single source of truth. This
+# bootstrap used to overlay a separately-published GHCR build of nucleic-linux-agent (and the
+# optional a11y agent) on top, which meant a rootfs could ship one build and boot another. The deb
+# also ships the unit at /usr/lib/systemd/system + its own static multi-user.target.wants enable
+# symlink, so there is nothing to enable here either.
+log "installing the Nucleic provisioning hooks"
 mkdir -p /mnt/root/usr/local/bin /mnt/root/usr/local/sbin \
          /mnt/root/etc/systemd/system/multi-user.target.wants \
          /mnt/root/etc/systemd/system/sysinit.target.wants \
          /mnt/root/etc/systemd/network /mnt/root/var/lib/nucleic
+# The agent is the host's only way in — fail loudly here rather than 5 minutes later as an opaque
+# "guest unreachable" timeout if a rootfs is ever built without it.
+[ -x /mnt/root/usr/local/bin/nucleic-linux-agent ] \
+    || fail "the rootfs has no /usr/local/bin/nucleic-linux-agent — it must be baked in by the nucleic-linux-agent deb"
 # busybox has no `install` applet — use cp + chmod. (0755 for executables, 0644 for units.)
-cp /mnt/prov/nucleic-linux-agent          /mnt/root/usr/local/bin/nucleic-linux-agent
-chmod 0755                                /mnt/root/usr/local/bin/nucleic-linux-agent
-cp /mnt/prov/nucleic-linux-agent.service  /mnt/root/etc/systemd/system/nucleic-linux-agent.service
-chmod 0644                                /mnt/root/etc/systemd/system/nucleic-linux-agent.service
 cp /mnt/prov/provision-linux-guest.sh     /mnt/root/usr/local/sbin/provision-linux-guest.sh
 chmod 0755                                /mnt/root/usr/local/sbin/provision-linux-guest.sh
 cp /mnt/prov/nucleic-firstboot.service    /mnt/root/etc/systemd/system/nucleic-firstboot.service
 chmod 0644                                /mnt/root/etc/systemd/system/nucleic-firstboot.service
 cp /mnt/prov/nucleic-modsetup.service     /mnt/root/etc/systemd/system/nucleic-modsetup.service
 chmod 0644                                /mnt/root/etc/systemd/system/nucleic-modsetup.service
+cp /mnt/prov/nucleic-modsetup.sh          /mnt/root/usr/local/sbin/nucleic-modsetup.sh
+chmod 0755                                /mnt/root/usr/local/sbin/nucleic-modsetup.sh
+cp /mnt/prov/nucleic-bootdebug.service    /mnt/root/etc/systemd/system/nucleic-bootdebug.service
+chmod 0644                                /mnt/root/etc/systemd/system/nucleic-bootdebug.service
+cp /mnt/prov/nucleic-bootdebug.sh         /mnt/root/usr/local/sbin/nucleic-bootdebug.sh
+chmod 0755                                /mnt/root/usr/local/sbin/nucleic-bootdebug.sh
+# Host-requested verbose boot diagnostics (docs/LINUX_VM.md §Debugging a failed base build): the
+# marker makes nucleic-bootdebug emit its full snapshot (+ journal tail) even on healthy boots.
+if [ -f /mnt/prov/nucleic-debug ]; then
+    touch /mnt/root/etc/nucleic-debug
+fi
 if [ -f /mnt/prov/nucleic-provision.env ]; then
     cp /mnt/prov/nucleic-provision.env /mnt/root/etc/nucleic-provision.env
     chmod 0644 /mnt/root/etc/nucleic-provision.env
 fi
-# Optional AT-SPI semantic agent (Rust) + its systemd USER unit — present only when the artifact was
-# baked into the payload. It runs inside the graphical session (a11y bus) on vsock port 2036; the
-# provisioner enables the user service globally. Absent → the host falls back to screenshot + pixels.
-if [ -f /mnt/prov/nucleic-a11y-agent ]; then
-    cp /mnt/prov/nucleic-a11y-agent /mnt/root/usr/local/bin/nucleic-a11y-agent
-    chmod 0755 /mnt/root/usr/local/bin/nucleic-a11y-agent
-    mkdir -p /mnt/root/etc/systemd/user
-    cp /mnt/prov/nucleic-a11y-agent.service /mnt/root/etc/systemd/user/nucleic-a11y-agent.service
-    chmod 0644 /mnt/root/etc/systemd/user/nucleic-a11y-agent.service
-    # Phase 2: the Mutter geometry helper GNOME Shell extension (focused-window global origin).
-    if [ -f /mnt/prov/geometry-extension.js ]; then
-        EXTDIR="/mnt/root/usr/share/gnome-shell/extensions/nucleic-geometry@nucleic.xyz"
-        mkdir -p "$EXTDIR"
-        cp /mnt/prov/geometry-metadata.json "$EXTDIR/metadata.json"
-        cp /mnt/prov/geometry-extension.js  "$EXTDIR/extension.js"
-        chmod 0644 "$EXTDIR/metadata.json" "$EXTDIR/extension.js"
-    fi
-fi
+# The AT-SPI semantic agent (vsock 2036) and the Mutter geometry helper GNOME Shell extension are
+# likewise rootfs-baked, not overlaid: the desktop flavor pulls them in via nucleic-a11y-agent and
+# naros-desktop-config (os/mkimage/profiles/vm-desktop.naros-pkgs). The headless flavor has no
+# graphical session, so it ships without them and the host falls back to screenshot + pixels.
 
-# Enable: module setup EARLY (sysinit, before the agent), then the agent (always) + first-boot
-# provisioning (removes itself when done).
+# Enable: module setup EARLY (sysinit, before the agent), then first-boot provisioning (removes
+# itself when done) + the boot-health snapshot (serial-console diagnostics). The agent enables
+# itself — its deb ships a static multi-user.target.wants symlink.
 ln -sf ../nucleic-modsetup.service    /mnt/root/etc/systemd/system/sysinit.target.wants/nucleic-modsetup.service
-ln -sf ../nucleic-linux-agent.service /mnt/root/etc/systemd/system/multi-user.target.wants/nucleic-linux-agent.service
 ln -sf ../nucleic-firstboot.service   /mnt/root/etc/systemd/system/multi-user.target.wants/nucleic-firstboot.service
+ln -sf ../nucleic-bootdebug.service   /mnt/root/etc/systemd/system/multi-user.target.wants/nucleic-bootdebug.service
 
 # Root fstab (the ext4 driver mounts the ext2 image); the session workspace share is mounted lazily by
 # the provisioner/agent, not here.

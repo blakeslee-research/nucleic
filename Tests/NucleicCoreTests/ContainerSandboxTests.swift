@@ -659,6 +659,21 @@ struct ContainerSandboxTests {
         #expect(text.contains("Node/npm"))
     }
 
+    /// `sudo` in the main sandbox is classified `.destructive` (RiskClassifier), so it always stops
+    /// for user approval and an agent can't elevate on its own. The container guidance is the only
+    /// place that says so — and points at the escape hatch (`linux_container` exec runs as root and
+    /// needs no approval) — so an agent that needs root creates a container instead of stalling.
+    @Test func containerGuidanceRoutesRootWorkAwayFromSudoInTheSandbox() {
+        let on = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowAgentContainers: true)
+        #expect(on.contains("sudo"))
+        #expect(on.contains("approval"))
+        #expect(on.contains("root"))
+        // Without the container tool there is no unattended-root path to advertise.
+        let off = SessionController.sandboxBuildGuidance(allowHostExec: true)
+        #expect(!off.contains("sudo"))
+    }
+
     // MARK: - nvrsion version-control guidance (NVRSION)
 
     /// An nvrsion chat edits a *shared, live-committed* trunk, so the guidance must correct the

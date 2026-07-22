@@ -442,6 +442,17 @@ public final class AppStore: ConflictArbiter {
     private var familySummaryLines: [Int: [String]] = [:]
     /// Family signatures with a summary task in flight (summarize each settled family once).
     private var familyLinesInFlight: Set<Int> = []
+    /// Per-command gists read back from the metadata store for the open chat, keyed by the
+    /// command's own `toolCallID`. The in-memory `bashCallSummaries` is keyed by content
+    /// signature — a per-process `Hasher` value, meaningless across launches — so the durable
+    /// cache keys on the backend-assigned call id instead, and this map is folded into
+    /// `bashCallSummaries` as each block is scheduled.
+    private var persistedBashGists: [String: String] = [:]
+    /// The input cursor each persisted block line was merged from (block id → the newline-joined
+    /// ordered `toolCallID`s of its commands). A cached line is adopted only when the block's
+    /// current command list still matches, so a line merged from a shorter prefix — the run was
+    /// interrupted mid-block — is re-merged rather than shown as if it covered the whole block.
+    private var persistedBlockInputs: [String: String] = [:]
     /// Tool-group signatures already present when the open chat was loaded from a PRIOR
     /// app run — its pre-existing history. These are never AI-summarized: opening an old
     /// chat must not fire a burst of on-device model calls over its whole transcript.
@@ -759,7 +770,10 @@ public final class AppStore: ConflictArbiter {
     /// plainly, so the AFM summary work for tool-call groups is skipped entirely.
     /// Toggling it re-summarizes (or clears) the open transcript's groups right away.
     public var summarizeToolCalls: Bool = true {
-        didSet { if summarizeToolCalls != oldValue { regenerateToolGroupSummaries() } }
+        didSet {
+            guard summarizeToolCalls != oldValue else { return }
+            refreshToolGroupSummaries()
+        }
     }
 
     /// Which tool-call families the AI rewrites when `summarizeToolCalls` is on (Bash
@@ -770,7 +784,7 @@ public final class AppStore: ConflictArbiter {
         didSet {
             guard toolSummaryScope != oldValue else { return }
             clearToolGroupSummaries()
-            regenerateToolGroupSummaries()
+            refreshToolGroupSummaries()
         }
     }
 
@@ -857,6 +871,29 @@ public final class AppStore: ConflictArbiter {
     private var transcriptSyncCoordinator: TranscriptSyncCoordinator?
     private var transcriptSyncTicker: Task<Void, Never>?
 
+    /// The Carbon data layer (docs/CARBON_SHARDING.md) — mandatory, always-on (D17): shards
+    /// every enrolled project's session state into the local store on a cadence, and
+    /// replicates to the mesh when peers exist. A sibling of the transcript mirror root.
+    /// Keychain escrow is bound on Darwin only (Linux runners receive keys via the credential
+    /// mesh, phase 5); tests construct their own `CarbonService` with nil escrow.
+    @ObservationIgnored lazy var carbonService: CarbonService = {
+        let root = transcriptsDir.deletingLastPathComponent()
+            .appendingPathComponent("carbon", isDirectory: true)
+        #if canImport(Security)
+        return CarbonService(
+            root: root,
+            escrow: { key, uuid in try CarbonKeyEscrow.escrow(key, projectUUID: uuid) },
+            recover: { uuid in try CarbonKeyEscrow.recover(projectUUID: uuid) },
+            ownerDeviceID: { [weak self] in self?.syncHostID ?? "local" })
+        #else
+        return CarbonService(
+            root: root, ownerDeviceID: { [weak self] in self?.syncHostID ?? "local" })
+        #endif
+    }()
+    /// The producer's drive loop (§6.4) — started once on launch (`startCarbonProducer`),
+    /// independent of the mesh: a mesh of one still snapshots locally.
+    private var carbonTicker: Task<Void, Never>?
+
     /// Autoship merge queue: serializes per-target merges of finished autoship sessions.
     /// Created here; its integrator + status observer are wired in `activateConflictArbitration`.
     private let mergeQueue = MergeQueue()
@@ -921,6 +958,15 @@ public final class AppStore: ConflictArbiter {
     /// session releases everything or is forgotten. Turn-end still reaps never-written declarations
     /// via `releaseCompletedSessionLocks`, which is a deliberate lifecycle sweep, not this poll.
     private var materializedLockWork: [SessionID: Set<String>] = [:]
+    /// A wire-arbitrated session's origin (CARBON_SHARDING §17.5): the device running it and
+    /// the project its request named. This is how the authority attributes ledger events for
+    /// a session it has no controller for — and why the waiter-reap check must not cull such
+    /// sessions as "gone" (their liveness is their own host's concern).
+    struct RemoteLockSession: Sendable, Equatable {
+        let deviceID: String
+        let projectUUID: UUID
+    }
+    private var remoteLockSessions: [SessionID: RemoteLockSession] = [:]
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -3856,6 +3902,16 @@ public final class AppStore: ConflictArbiter {
             guard let self else { return true }
             return await self.lockWaiterIsDead(sid)
         }
+        // Carbon locks (CARBON_SHARDING §17): publish every lock-table mutation to the owning
+        // project's lock ledger, and fence landing-driven releases on this device holding the
+        // landed content (trivially satisfied on the landing host — §17.4).
+        await lockManager.setLedgerAppend { [weak self] record in
+            await self?.appendLockLedgerRecord(record)
+        }
+        await lockManager.setFenceCheck { [weak self] heads in
+            guard let self else { return true }
+            return await self.carbonLockFenceSatisfied(heads)
+        }
         guard mergeQueueObserver == nil else { return }
         let stream = await mergeQueue.updates()
         mergeQueueObserver = Task { [weak self] in
@@ -4005,7 +4061,12 @@ public final class AppStore: ConflictArbiter {
             await controller?.note(
                 "\(NoteEvent.autoshipPrefix) merged into \(target) · \(commit.prefix(7))",
                 icon: "checkmark.seal", autoshipShipped: true)
-            await lockManager.releaseAll(update.sessionID)
+            // Fenced release (§17.4): the base-history head covering the landed parent tip is
+            // produced synchronously here, before the release publishes — to the local
+            // manager, or over the wire when another host is the authority (§17.5).
+            await publishLockRelease(
+                update.sessionID, paths: nil,
+                requiredHeads: await landedRequiredHeads(for: update.sessionID))
             // This work is now shipped (by the queue). Mark it so a follow-up agent sync-merge
             // observed in-container doesn't re-post a duplicate "merged by the agent" note;
             // cleared when the session edits again (`arbitrate`).
@@ -4089,6 +4150,185 @@ public final class AppStore: ConflictArbiter {
     private func isNvrsionSession(_ session: Session, in project: Project) -> Bool {
         guard let wt = session.worktreePath else { return false }
         return wt == project.resolvedTrunkPath
+    }
+
+    // MARK: Carbon lock ledger + release fence (CARBON_SHARDING §17)
+
+    /// `CarbonLockManager.setLedgerAppend` collaborator: publish one lock-table mutation to
+    /// the owning project's lock ledger (§17.2). No-op until the Carbon producer runs (the
+    /// same `carbonTicker` gate as turn-boundary snapshots), and for domains that don't
+    /// resolve to an enrolled control project.
+    private func appendLockLedgerRecord(_ record: CarbonLockLedgerRecord) async {
+        guard carbonTicker != nil else { return }
+        guard let project = await lockLedgerProject(for: record) else { return }
+        // A wire-arbitrated session's events carry the device actually running it (§17.2
+        // `deviceID`); local sessions default to this host inside `appendLockEvent`.
+        let origin = record.session.flatMap { remoteLockSessions[$0]?.deviceID }
+        await carbonService.appendLockEvent(record, project: project, sessionDeviceID: origin)
+    }
+
+    /// The control project owning a lock domain: resolved via the record's session — a local
+    /// controller, or a wire-arbitrated session's recorded origin (§17.5) — else by scanning
+    /// live sessions for one sharing the domain.
+    private func lockLedgerProject(for record: CarbonLockLedgerRecord) async -> CarbonService.ProjectInput? {
+        if let sid = record.session {
+            if let controller = controllers[sid] {
+                let session = await controller.session
+                guard let project = projectsByID[session.projectID], project.isNucleicControlled
+                else { return nil }
+                return carbonProjectInput(for: project)
+            }
+            if let remote = remoteLockSessions[sid] {
+                return projectInput(forCarbonUUID: remote.projectUUID)
+            }
+        }
+        for (_, controller) in controllers {
+            let session = await controller.session
+            guard lockDomain(for: session)?.ref == record.domain.ref,
+                let project = projectsByID[session.projectID]
+            else { continue }
+            return carbonProjectInput(for: project)
+        }
+        return nil
+    }
+
+    /// The local project whose Carbon identity is `uuid` (the reverse of
+    /// `carbonProjectInput`), restricted to control projects — the only ones with a ledger.
+    private func projectInput(forCarbonUUID uuid: UUID) -> CarbonService.ProjectInput? {
+        for project in projects where project.isNucleicControlled {
+            if let input = carbonProjectInput(for: project), input.uuid == uuid { return input }
+        }
+        return nil
+    }
+
+    /// The lock authority for a project's domains when it is ANOTHER mesh host (§17.3):
+    /// `Project` carries no owner field by design — the mesh-visible owner-of-record is the
+    /// device stamped on the project's replicated lock-ledger head (the highest-generation
+    /// writer). nil ⇒ this host arbitrates locally: it authored the ledger, or none exists
+    /// yet (bootstrap makes the first host to lock the authority, §17.3).
+    private func remoteLockAuthority(projectUUID: UUID) async -> String? {
+        let key = CarbonStreamKey(projectUUID: projectUUID, stream: .lock, sessionID: nil)
+        guard let head = await carbonService.store.heads(projectUUID: projectUUID)[key],
+            let manifest = try? await carbonService.store.manifest(
+                id: head.manifestID, projectUUID: projectUUID),
+            manifest.ownerDeviceID != syncHostID
+        else { return nil }
+        return manifest.ownerDeviceID
+    }
+
+    /// Route a lock release to wherever the session's locks actually live: the remote
+    /// authority (§17.5 — the acquires were proxied there too) or the local manager. The
+    /// landing-driven callers hand in the fence heads they produced (§17.4); lifecycle/manual
+    /// callers pass none. `paths == nil` = release everything.
+    ///
+    /// An unreachable authority leaves its lock held — correct (fail closed, §17.3); the next
+    /// landing-driven publish (turn-end, poll) retries, and the authority's manual
+    /// force-release remains the escape hatch.
+    private func publishLockRelease(
+        _ sessionID: SessionID, paths: [String]?, requiredHeads: [CarbonHead]
+    ) async {
+        if let controller = controllers[sessionID] {
+            let session = await controller.session
+            if let project = projectsByID[session.projectID],
+                let input = carbonProjectInput(for: project),
+                let domain = lockDomain(for: session),
+                let authority = await remoteLockAuthority(projectUUID: input.uuid)
+            {
+                if let peer = peerClient,
+                    await peer.carbonLockRelease(
+                        projectUUID: input.uuid, domainRef: domain.ref,
+                        sessionID: sessionID.rawValue, paths: paths,
+                        requiredHeads: requiredHeads, from: authority)
+                {
+                    return
+                }
+                lockLog.notice("LOCKTRACE proxy-release unreachable authority=\(authority, privacy: .public) session=\(sessionID.rawValue, privacy: .public)")
+                // Fall through: the local manager holds nothing for a proxied session, so
+                // the local release is a harmless no-op — but a session whose project only
+                // *became* remote-authored mid-flight still frees its local locks.
+            }
+        }
+        if let paths {
+            await lockManager.release(sessionID, paths: paths, requiredHeads: requiredHeads)
+        } else {
+            await lockManager.releaseAll(sessionID, requiredHeads: requiredHeads)
+        }
+    }
+
+    /// `CarbonLockManager.setFenceCheck` collaborator (§17.4 stage 2): does this device hold
+    /// the landed content — chains persisted, packs applied, refs fast-forwarded? The repo
+    /// map is snapshotted here (main actor) so the fence itself runs unisolated.
+    private func carbonLockFenceSatisfied(_ heads: [CarbonHead]) async -> Bool {
+        var rootsByUUID: [UUID: String] = [:]
+        for project in projects {
+            guard let input = carbonProjectInput(for: project) else { continue }
+            rootsByUUID[input.uuid] = input.rootPath
+        }
+        let roots = rootsByUUID
+        let fence = carbonService.makeLockFence(repoPath: { roots[$0] })
+        return await fence.satisfied(heads)
+    }
+
+    /// §17.4 stage-1 publication input: produce — synchronously, at the landing site, before
+    /// the release publishes — the Carbon history head(s) carrying the content a
+    /// landing-driven release fences on. Empty (⇒ unfenced release, today's local behavior)
+    /// when the producer isn't running or the project doesn't enroll.
+    ///
+    /// The landed ref is the session's release target: the nvrsion trunk for a trunk
+    /// session, else its `parentRef` (a project branch — the per-project base chain — or
+    /// another live session's branch, whose own `history` chain then carries the content:
+    /// the nested-child row of the §17.4 table).
+    func landedRequiredHeads(for sessionID: SessionID) async -> [CarbonHead] {
+        guard carbonTicker != nil, let controller = controllers[sessionID] else { return [] }
+        let session = await controller.session
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled,
+            let input = carbonProjectInput(for: project)
+        else { return [] }
+        let landingRef: String
+        if isNvrsionSession(session, in: project) {
+            landingRef = project.nvrsion?.trunkBranch ?? ProjectNvrsion.defaultTrunkBranch
+        } else {
+            landingRef = session.parentRef ?? project.defaultBranch.value
+        }
+        if let parent = await liveWorktreeSessionInput(
+            branch: landingRef, project: input, excluding: sessionID),
+            let head = await carbonService.produceSessionHistoryNow(parent)
+        {
+            return [head]
+        }
+        if let head = await carbonService.produceBaseHistoryNow(input, branch: landingRef) {
+            return [head]
+        }
+        return []
+    }
+
+    /// A live, worktree-backed session of `project` whose branch is `branch` — the nested-
+    /// child parent lookup for `landedRequiredHeads`.
+    private func liveWorktreeSessionInput(
+        branch: String, project: CarbonService.ProjectInput, excluding: SessionID
+    ) async -> CarbonService.SessionInput? {
+        for (id, controller) in controllers
+        where id != excluding && !transferringSessions.contains(id) {
+            let s = await controller.session
+            guard s.branch == branch, !s.status.isTerminal, !s.archived,
+                let worktreePath = s.worktreePath, !worktreePath.isEmpty,
+                let p = projectsByID[s.projectID],
+                carbonProjectInput(for: p)?.uuid == project.uuid
+            else { continue }
+            return CarbonService.SessionInput(
+                sessionID: id.rawValue, worktreePath: worktreePath, branch: branch,
+                baseSHA: s.baseSHA, project: project)
+        }
+        return nil
+    }
+
+    /// The replicated lock-ledger fold for a project (§17.2) — the mesh-side lock view a
+    /// non-authority member (or a test) reads.
+    public func carbonLockFold(projectID: ProjectID) async -> CarbonLockFold? {
+        guard let project = projectsByID[projectID],
+            let input = carbonProjectInput(for: project)
+        else { return nil }
+        return await carbonService.lockFold(projectUUID: input.uuid)
     }
 
     /// Update-on-grant hook for the LockManager (LOCKING §4.5): bring a just-granted session's
@@ -4184,6 +4424,13 @@ public final class AppStore: ConflictArbiter {
             guard !session.status.isTerminal, !session.archived,
                   await controller.hasWorktree, let domain = lockDomain(for: session)
             else { continue }
+            // A remotely-authored domain's locks live at its authority (§17.3) — never seed
+            // them into the local manager; the session re-acquires through the wire proxy on
+            // its next edit (the LOCKING §6.2 restart argument, spanning hosts).
+            if let project = projectsByID[session.projectID],
+                let input = carbonProjectInput(for: project),
+                await remoteLockAuthority(projectUUID: input.uuid) != nil
+            { continue }
             let files = (try? await controller.unmergedFiles()) ?? []
             for file in files {
                 let path = ConflictDetector.normalize(file)
@@ -4225,6 +4472,19 @@ public final class AppStore: ConflictArbiter {
         // tool-use id; the pre-edit `check_conflict` probe passes nil and leaves the map untouched.
         if let toolUseID, !toolUseID.isEmpty {
             for path in candidateFiles { editToolUseByPath[sessionID, default: [:]][path] = toolUseID }
+        }
+
+        // Carbon Locks (§17.3/§17.5): when another host authored this project's lock ledger,
+        // it is the domain's authority — arbitration routes there over the wire and the local
+        // manager stays out of it. The common case (this host owns the project) falls through
+        // to the ordinary local path below.
+        if let project = projectsByID[session.projectID],
+            let input = carbonProjectInput(for: project),
+            let authority = await remoteLockAuthority(projectUUID: input.uuid)
+        {
+            return await proxyArbitrate(
+                sessionID: sessionID, controller: controller, projectUUID: input.uuid,
+                domain: domain, files: candidateFiles, authority: authority)
         }
 
         let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
@@ -4296,6 +4556,74 @@ public final class AppStore: ConflictArbiter {
                     + "resolve in the worktree and retry.",
                 icon: "exclamationmark.triangle")
             return ArbitrationOutcome(.cancelled)
+        }
+    }
+
+    /// The wire half of `arbitrate` (§17.5): acquire from the remote lock authority, retrying
+    /// through unreachability — never granting locally (§17.3: unreachable ≠ dead, fail
+    /// closed). On grant, update-on-grant/re-ground run HERE against the session's own
+    /// worktree (§17.4 soundness guarantees the merge source is present locally: this device
+    /// could not have been granted without holding the landed content).
+    private func proxyArbitrate(
+        sessionID: SessionID, controller: SessionController, projectUUID: UUID,
+        domain: LockDomain, files: [String], authority: String
+    ) async -> ArbitrationOutcome {
+        var notedUnreachable = false
+        defer {
+            sessionsWaitingForAccess.remove(sessionID)
+            lockWaits[sessionID] = nil
+        }
+        while true {
+            // A dead session stops asking; the authority's own reap/lifecycle paths clear its
+            // remote record (its wire waiter, if parked, resolves when this connection drops).
+            if await lockWaiterIsDead(sessionID) { return ArbitrationOutcome(.cancelled) }
+            let outcome = await peerClient?.carbonLockAcquire(
+                projectUUID: projectUUID, domainRef: domain.ref,
+                sessionID: sessionID.rawValue, paths: files, from: authority,
+                onQueued: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.sessionsWaitingForAccess.insert(sessionID)
+                        self.lockWaits[sessionID] = LockWaitInfo(
+                            files: files.sorted(), holders: [], since: self.now())
+                    }
+                })
+            switch outcome {
+            case .granted:
+                switch await runUpdateOnGrant(sessionID, files: files) {
+                case .clean:
+                    return ArbitrationOutcome(.proceed)
+                case .changed(let changed, let diff):
+                    await controller.note(
+                        "Re-grounding on \(Self.lockPathList(changed)): the parent advanced while "
+                            + "acquiring the lock; the worktree is updated — re-issue your edit.",
+                        icon: "arrow.triangle.2.circlepath", lockEvent: true)
+                    return ArbitrationOutcome(
+                        .proceed, refreshNotice: Self.regroundNotice(files: changed, diff: diff))
+                case .conflicted(let paths):
+                    let list = paths.prefix(3).joined(separator: ", ")
+                    await controller.note(
+                        "Lock granted, but updating from the parent conflicted in \(list) — "
+                            + "resolve in the worktree and retry.",
+                        icon: "exclamationmark.triangle")
+                    return ArbitrationOutcome(.cancelled)
+                }
+            case .cancelled:
+                return ArbitrationOutcome(.cancelled)
+            case .queued, nil:
+                // `queued` never arrives as the final answer; nil = the authority is
+                // unreachable / predates the verb / the wire dropped mid-wait. Never fail
+                // open: surface once, then keep retrying until connectivity returns or the
+                // session dies (§17.8 row 1's acquire-side analogue).
+                if !notedUnreachable {
+                    notedUnreachable = true
+                    await controller.note(
+                        "Waiting for the lock authority (\(authority)) — it is currently "
+                            + "unreachable. Edits to locked files resume when it reconnects.",
+                        icon: "hourglass")
+                }
+                try? await Task.sleep(for: .seconds(3))
+            }
         }
     }
 
@@ -4596,8 +4924,12 @@ public final class AppStore: ConflictArbiter {
                     files: landed.sorted())
                 foldNvrsionSummary(projectID: session.projectID, trunkPath: trunkPath, digest: digest)
             }
-            // Release every file the turn held warm (NVRSION §4).
-            await lockManager.releaseAll(sessionID)
+            // Release every file the turn held warm (NVRSION §4). Fenced on the trunk history
+            // head covering the turn's landed commits (§17.4 — emitted per land, so it always
+            // exists before this release fires).
+            await publishLockRelease(
+                sessionID, paths: nil,
+                requiredHeads: await landedRequiredHeads(for: sessionID))
             await nvrsionGovernor.forget(sessionID)
         default:
             break
@@ -4626,7 +4958,9 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     func runNvrsionSweep() async -> Bool {
         for (session, paths) in await nvrsionGovernor.sweep() {
-            await lockManager.release(session, paths: paths)
+            await publishLockRelease(
+                session, paths: paths,
+                requiredHeads: await landedRequiredHeads(for: session))
         }
         return await nvrsionGovernor.isEmpty
     }
@@ -4899,6 +5233,10 @@ public final class AppStore: ConflictArbiter {
 
     private func reconcileLocks() async {
         for sid in await lockManager.sessionsHoldingLocks() {
+            // Wire-arbitrated sessions (§17.5) hold locks HERE (this host is their authority)
+            // but run — and land — on their own host, which detects the landing and proxies
+            // the release. Never treat "no local controller" as dead for them.
+            guard remoteLockSessions[sid] == nil else { continue }
             let heldPaths = await lockManager.heldPaths(sid)
             guard let controller = controllers[sid] else {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(no-controller) session=\(sid.rawValue, privacy: .public) held=\(heldPaths.joined(separator: ","), privacy: .public)")
@@ -4961,7 +5299,9 @@ public final class AppStore: ConflictArbiter {
             materialized.formIntersection(held)    // prune to the live held set
             materializedLockWork[sid] = materialized.isEmpty ? nil : materialized
             if !landed.isEmpty {
-                await lockManager.release(sid, paths: Array(landed))
+                await lockManager.release(
+                    sid, paths: Array(landed),
+                    requiredHeads: await landedRequiredHeads(for: sid))
             } else {
                 // Still held: either its files still differ from the parent, or their edit hasn't
                 // materialized yet (held pre-write / mid-re-ground). This line reveals *why* a lock
@@ -5317,10 +5657,16 @@ public final class AppStore: ConflictArbiter {
                 return
             }
             lockLog.notice("LOCKTRACE completion release-landed session=\(sessionID.rawValue, privacy: .public) landed=\(landed.sorted().joined(separator: ","), privacy: .public)")
-            await lockManager.release(sessionID, paths: Array(landed))
+            await publishLockRelease(
+                sessionID, paths: Array(landed),
+                requiredHeads: await landedRequiredHeads(for: sessionID))
         } else {
+            // Worktree-less: the branch IS the parent, so finishing the turn is the landing
+            // (LOCKING §3.4) — fenced on the branch's own base-chain head.
             lockLog.notice("LOCKTRACE completion release-all(worktree-less) session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public)")
-            await lockManager.releaseAll(sessionID)
+            await publishLockRelease(
+                sessionID, paths: nil,
+                requiredHeads: await landedRequiredHeads(for: sessionID))
         }
     }
 
@@ -5338,7 +5684,9 @@ public final class AppStore: ConflictArbiter {
     /// queued waiters this was blocking are granted on the next poll cycle (≤ a couple seconds).
     public func forceReleaseLocks(_ sessionID: SessionID) async {
         lockLog.notice("LOCKTRACE manual releaseAll session=\(sessionID.rawValue, privacy: .public)")
-        await lockManager.releaseAll(sessionID)
+        // Unfenced by design (the manual escape hatch), routed to the authority when the
+        // session's locks live on another host (§17.5).
+        await publishLockRelease(sessionID, paths: nil, requiredHeads: [])
     }
 
     /// Whether `sessionID` is currently force-released (its footprint suppressed), so the UI
@@ -5357,6 +5705,9 @@ public final class AppStore: ConflictArbiter {
     /// archived — so the `LockManager` reaps it instead of granting a lock nobody will use
     /// (LOCKING invariant 7). Wired as the manager's `reapCheck`.
     private func lockWaiterIsDead(_ sessionID: SessionID) async -> Bool {
+        // A remote session (CARBON_SHARDING §17.5) has no local controller by design — its
+        // liveness is its own host's concern; never reap it for being unknown here.
+        if remoteLockSessions[sessionID] != nil { return false }
         guard let controller = controllers[sessionID] else { return true }
         let session = await controller.snapshot.session
         return session.status.isTerminal || session.archived
@@ -5581,7 +5932,9 @@ public final class AppStore: ConflictArbiter {
                 holders: dedupedParticipants(fileHolders[path] ?? []),
                 waiters: dedupedParticipants(fileWaiters[path] ?? []))
         }
-        return LockQueueSnapshot(files: files, waiters: waitingSessions)
+        return LockQueueSnapshot(
+            files: files, waiters: waitingSessions,
+            releasing: await lockManager.allReleasingPaths())
     }
 
     /// Drop repeat sessions (a session can hold/want a path via more than one entry),
@@ -7140,7 +7493,11 @@ public final class AppStore: ConflictArbiter {
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
         do {
             let result = try await controller.integrate(strategy: strategy)
-            if case .clean = result { await lockManager.releaseAll(sessionID) }  // mediated release
+            if case .clean = result {  // mediated release, fenced (§17.4)
+                await publishLockRelease(
+                    sessionID, paths: nil,
+                    requiredHeads: await landedRequiredHeads(for: sessionID))
+            }
             return result
         } catch { lastError = "Integrate failed: \(error)"; return nil }
     }
@@ -7365,7 +7722,9 @@ public final class AppStore: ConflictArbiter {
         }
         for summary in stale {
             if summary.favorite {
-                await lockManager.releaseAll(summary.id)
+                // Lifecycle (unfenced) release, routed to the authority when the session's
+                // locks live on another host (§17.5).
+                await publishLockRelease(summary.id, paths: nil, requiredHeads: [])
             } else {
                 await setSessionArchived(summary.id, true)
             }
@@ -7640,6 +7999,19 @@ public final class AppStore: ConflictArbiter {
             await loadDashboard()
             broadcast(.dashboard(await dashboardSnapshot()))
         }
+        // Carbon (CARBON_SHARDING §6.4, D8): a turn boundary ALWAYS snapshots — capture this
+        // session's fresh state now rather than waiting out the cadence, so the mesh-durable
+        // copy reflects the turn the user just watched finish. Off the ingest hot path.
+        if sawRunFinished, carbonTicker != nil {
+            Task { [weak self] in
+                guard let self else { return }
+                if let input = await self.carbonSessionInputs()
+                    .first(where: { $0.sessionID == sessionID.rawValue })
+                {
+                    await self.carbonService.tickSession(input)
+                }
+            }
+        }
 
         // A `toolCallInputDelta` streams a tool call's argument JSON one fragment at a time.
         // The transcript projection deliberately ignores these (the tool name shows on start,
@@ -7741,6 +8113,10 @@ public final class AppStore: ConflictArbiter {
         await reconcileUnseenCompletion(sessionID, snapshot)
         let events = await controller.transcriptSoFar()
         applyOpenTranscript(events, for: sessionID)
+        // Bring back the Bash headlines the model already wrote for this chat, before either
+        // the heuristic seed or the summary pass runs — so a reopened chat renders its real
+        // lines instead of re-summarizing (or degrading to the deterministic merge).
+        await hydrateToolSummaries(sessionID)
         if sessionID == openSessionID {
             // Baseline the tool groups present at open as "history" for a chat carried
             // over from a previous run, so opening it doesn't retroactively AI-summarize
@@ -8058,6 +8434,68 @@ public final class AppStore: ConflictArbiter {
         bashCallSummaries = [:]; bashCallSummariesInFlight = []
         bashBlockLines = [:]; bashBlockInputs = [:]; bashBlocksInFlight = []
         familySummaryLines = [:]; familyLinesInFlight = []
+        persistedBashGists = [:]; persistedBlockInputs = [:]
+    }
+
+    // MARK: Bash summary persistence (survive close/reopen)
+
+    /// Load the open chat's cached Bash summary lines from the metadata store into the
+    /// in-memory caches. Without this, closing and reopening a chat throws away every line
+    /// the on-device model wrote for it: a chat created this run re-summarizes its whole
+    /// transcript from scratch, and one carried over from a previous run falls back to the
+    /// deterministic heuristic forever. Idempotent; a no-op for remote (peer-owned) sessions,
+    /// whose lines arrive over the mesh instead.
+    private func hydrateToolSummaries(_ sessionID: SessionID) async {
+        guard summarizeToolCalls else { return }  // off → the view renders heuristics directly
+        let entries = (try? await database.loadToolSummaries(sessionID: sessionID)) ?? []
+        // The model may have finished a fresher line for this block while the read was in
+        // flight, so a cached row never overwrites one already in memory.
+        guard sessionID == openSessionID, openHostID == nil, summarizeToolCalls else { return }
+        for entry in entries {
+            switch entry.kind {
+            case .gist:
+                if persistedBashGists[entry.toolCallID] == nil {
+                    persistedBashGists[entry.toolCallID] = entry.line
+                }
+            case .block:
+                guard bashBlockLines[entry.toolCallID] == nil else { continue }
+                bashBlockLines[entry.toolCallID] = entry.line
+                persistedBlockInputs[entry.toolCallID] = entry.inputs
+            }
+        }
+    }
+
+    /// Re-read the persisted lines and then re-run the summary pass. Used when a settings
+    /// change invalidated the in-memory caches: they hold exactly what the store holds, so
+    /// rebuilding them from disk is what keeps a toggle from costing a fresh round of model
+    /// work over the whole transcript.
+    private func refreshToolGroupSummaries() {
+        guard summarizeToolCalls, openHostID == nil, let sessionID = openSessionID else {
+            regenerateToolGroupSummaries()
+            return
+        }
+        toolGroupTask = Task {
+            await self.hydrateToolSummaries(sessionID)
+            guard sessionID == self.openSessionID else { return }
+            self.regenerateToolGroupSummaries()
+        }
+    }
+
+    /// Write summary lines through to the metadata store so the next open reuses them.
+    /// Fire-and-forget: the cache is derived, so a failed write only costs a re-summarize.
+    private func persistToolSummaries(
+        _ entries: [ToolSummaryCacheEntry], sessionID: SessionID?
+    ) {
+        guard let sessionID, !entries.isEmpty else { return }
+        let database = self.database
+        Task.detached { try? await database.saveToolSummaries(entries, sessionID: sessionID) }
+    }
+
+    /// The freshness cursor for a block's merged line: its commands' ids, in run order. Stable
+    /// across launches and Macs (unlike the in-memory gist hash), so a persisted line can be
+    /// matched against the block it's reopened onto. See `persistedBlockInputs`.
+    private static func blockInputCursor(_ calls: [ToolCall]) -> String {
+        calls.map(\.toolCallID).joined(separator: "\n")
     }
 
     /// Seed the deterministic heuristic line for every tool group baselined as history at
@@ -8075,7 +8513,12 @@ public final class AppStore: ConflictArbiter {
             for family in HeuristicSummary.families(unit.calls) where family.aiEligible(scope: scope) {
                 let line = HeuristicSummary.line(for: family, relativeTo: root)
                 if family.isBash {
-                    if let first = family.calls.first { bashBlockLines[first.toolCallID] = line }
+                    // Never over-write a line hydrated from the store: a persisted AI headline
+                    // is strictly better than the heuristic, and it's the whole point of the
+                    // cache that a reopened chat shows it instead of falling back.
+                    if let first = family.calls.first, bashBlockLines[first.toolCallID] == nil {
+                        bashBlockLines[first.toolCallID] = line
+                    }
                 } else {
                     familySummaryLines[TranscriptProjection.toolGroupSignature(family.calls)] = [line]
                 }
@@ -8105,12 +8548,14 @@ public final class AppStore: ConflictArbiter {
 
         // Collect the live keys (per-command, per-block, per-family) to GC stale caches.
         var liveCallSigs = Set<Int>(), liveBlockIDs = Set<String>(), liveFamilySigs = Set<Int>()
+        var liveCallIDs = Set<String>()
         for group in groups {
             for family in HeuristicSummary.families(group.calls) where family.aiEligible(scope: scope) {
                 if family.isBash {
                     if let first = family.calls.first { liveBlockIDs.insert(first.toolCallID) }
                     for call in family.calls where Self.bashCommandReady(call) {
                         liveCallSigs.insert(TranscriptProjection.toolGroupSignature([call]))
+                        liveCallIDs.insert(call.toolCallID)
                     }
                 } else {
                     liveFamilySigs.insert(TranscriptProjection.toolGroupSignature(family.calls))
@@ -8122,6 +8567,8 @@ public final class AppStore: ConflictArbiter {
         bashBlockLines = bashBlockLines.filter { liveBlockIDs.contains($0.key) }
         bashBlockInputs = bashBlockInputs.filter { liveBlockIDs.contains($0.key) }
         bashBlocksInFlight = bashBlocksInFlight.intersection(liveBlockIDs)
+        persistedBlockInputs = persistedBlockInputs.filter { liveBlockIDs.contains($0.key) }
+        persistedBashGists = persistedBashGists.filter { liveCallIDs.contains($0.key) }
         familySummaryLines = familySummaryLines.filter { liveFamilySigs.contains($0.key) }
         familyLinesInFlight = familyLinesInFlight.intersection(liveFamilySigs)
 
@@ -8164,14 +8611,32 @@ public final class AppStore: ConflictArbiter {
         // re-summarizing the block. Wait for the text so each command is gisted exactly once.
         let readyCalls = family.calls.filter { Self.bashCommandReady($0) }
         guard !readyCalls.isEmpty else { return }
-        // The gists already cached for this block's commands; if every command is gisted and
-        // the line was built from this exact list, there's nothing to do.
         let callSigs = readyCalls.map { TranscriptProjection.toolGroupSignature([$0]) }
+        // Fold any gist persisted by a previous run into this run's signature-keyed cache. The
+        // durable cache keys on `toolCallID` because content signatures don't survive a launch;
+        // this is where the two keyings meet, so the loop below sees a reopened chat's gists as
+        // already-cached and skips the model entirely.
+        for (call, sig) in zip(readyCalls, callSigs) where bashCallSummaries[sig] == nil {
+            if let saved = persistedBashGists[call.toolCallID] { bashCallSummaries[sig] = saved }
+        }
+        // The gists now cached for this block's commands; if every command is gisted and
+        // the line was built from this exact list, there's nothing to do.
         let cachedGists = callSigs.compactMap { bashCallSummaries[$0] }
-        if cachedGists.count == readyCalls.count, bashBlockInputs[blockID] == hashStrings(cachedGists) {
-            return
+        if cachedGists.count == readyCalls.count {
+            if bashBlockInputs[blockID] == hashStrings(cachedGists) { return }
+            // Fully gisted, and the hydrated line was merged from exactly these commands (not
+            // from a shorter prefix of a block that kept growing after it was written) — adopt
+            // it as this run's line without a merge call.
+            if bashBlockLines[blockID] != nil,
+                persistedBlockInputs[blockID] == Self.blockInputCursor(readyCalls) {
+                bashBlockInputs[blockID] = hashStrings(cachedGists)
+                return
+            }
         }
         let calls = readyCalls
+        // Captured up front so a write lands on the chat that was summarized even if the user
+        // navigates away mid-merge. nil for a remote session — a viewer caches nothing.
+        let persistTarget = openHostID == nil ? openSessionID : nil
         intelligenceWorkSeq += 1
         bashBlocksInFlight.insert(blockID)
         // Tag the block's model work with the open session (the transcript it's summarizing)
@@ -8190,6 +8655,12 @@ public final class AppStore: ConflictArbiter {
                     self.bashBlocksInFlight.remove(blockID); return
                 }
                 self.bashCallSummaries[sig] = gist
+                self.persistedBashGists[call.toolCallID] = gist
+                // Persist per command, not per block: the gists are the expensive half of the
+                // map→reduce, and a run interrupted mid-block should not have to redo them.
+                self.persistToolSummaries(
+                    [ToolSummaryCacheEntry(toolCallID: call.toolCallID, kind: .gist, line: gist)],
+                    sessionID: persistTarget)
                 gists.append(gist)
             }
             // Reduce: condense the running gist list into the block's one live line.
@@ -8199,6 +8670,13 @@ public final class AppStore: ConflictArbiter {
             }
             self.bashBlockLines[blockID] = line
             self.bashBlockInputs[blockID] = self.hashStrings(gists)
+            // Cache the merged headline against the exact command list it covers, so reopening
+            // this chat shows it straight away instead of re-running the whole map→reduce.
+            let cursor = Self.blockInputCursor(calls)
+            self.persistedBlockInputs[blockID] = cursor
+            self.persistToolSummaries(
+                [ToolSummaryCacheEntry(toolCallID: blockID, kind: .block, line: line, inputs: cursor)],
+                sessionID: persistTarget)
             // The line just changed — push it to any peer viewing this session (mesh session sync).
             self.broadcastOpenToolSummaries()
             // Clear in-flight BEFORE re-checking so a command that landed while we were
@@ -8744,6 +9222,9 @@ public final class AppStore: ConflictArbiter {
     /// main startup path — the tailnet branch can block on a browser login for minutes, and
     /// `startSyncServer` is single-flight.
     public func resumeRemoteAccess() async {
+        // Carbon (D17, mandatory): the producer runs from launch, mesh or no mesh — local
+        // snapshots alone bound the crash-loss window and power the restore browser.
+        startCarbonProducer()
         await startSyncServer()
     }
 
@@ -9624,6 +10105,9 @@ public final class AppStore: ConflictArbiter {
         transcriptSyncTicker?.cancel()
         transcriptSyncTicker = nil
         transcriptSyncCoordinator = nil
+        // Carbon: replication dies with the mesh; the producer keeps running (mandatory, D17
+        // — a mesh of one still snapshots locally).
+        carbonService.deactivateReplication()
         await peerClient?.stop()
         peerClient = nil
         meshPeers = []
@@ -9685,7 +10169,11 @@ public final class AppStore: ConflictArbiter {
                 selfKind: meshSelfKind,
                 // Offer this device as an AFM executor to peers it dials (COVALENCE_RUNNER §5)
                 // — how a Mac serves a runner's mesh intelligence queue. Nil ⇒ never advertised.
-                intelligenceProfile: meshIntelligenceProfile),
+                intelligenceProfile: meshIntelligenceProfile,
+                // Carbon replication (CARBON_SHARDING §5.1): every Mac/runner mirrors
+                // (mandatory, D17); runners are always-on ⇒ pinned into replica sets (D4).
+                mirrorsCarbon: true,
+                alwaysOn: meshSelfKind == .cloud),
             discovery: discovery)
         // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
         await client.setMeshRosterHandler { [weak self] push, deviceID in
@@ -9772,6 +10260,25 @@ public final class AppStore: ConflictArbiter {
             return await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
         }
         transcriptSyncCoordinator = coordinator
+        // Carbon replication (CARBON_SHARDING §8.2): bind the sync coordinator's transport to
+        // this peer client, and route peers' head pushes into it. Relay peers are relay-class
+        // for the §8.4 payload policy; bulk reconcile candidates stay LAN/tailnet-only.
+        carbonService.activateReplication(transport: CarbonSyncCoordinator.PeerTransport(
+            fetchHeads: { [weak client] peer, project in
+                await client?.fetchCarbonHeads(projectUUID: project, from: peer)
+            },
+            fetchManifests: { [weak client] peer, project, ids in
+                await client?.fetchCarbonManifests(ids: ids, projectUUID: project, from: peer) ?? [:]
+            },
+            fetchShards: { [weak client] peer, project, ids in
+                await client?.fetchCarbonShards(ids: ids, projectUUID: project, from: peer) ?? [:]
+            },
+            transportClass: { [weak self] peer in
+                await self?.carbonTransportClass(of: peer) ?? .direct
+            }))
+        await client.setCarbonHeadObserver { [weak self] head, deviceID in
+            await self?.handleCarbonHeadPush(head, from: deviceID)
+        }
         peerPresenceTask = Task { [weak self] in
             for await peers in presenceStream {
                 guard let self, !Task.isCancelled else { break }
@@ -9785,6 +10292,7 @@ public final class AppStore: ConflictArbiter {
                 // otherwise the dialer's reconnect loop wake-nudges its dead room forever.
                 self.trackCloudRunnerDisconnects(peers)
                 await self.reconcileTranscriptSync()
+                await self.reconcileCarbonSync()
             }
         }
         // Periodic re-scan catches gaps missed between broadcasts / after a transient failure.
@@ -9793,6 +10301,7 @@ public final class AppStore: ConflictArbiter {
                 try? await Task.sleep(for: .seconds(90))
                 guard let self, !Task.isCancelled else { break }
                 await self.reconcileTranscriptSync()
+                await self.reconcileCarbonSync()
             }
         }
         // The LAN listener binds its port (`.any` → OS-assigned) asynchronously, so the address
@@ -9889,6 +10398,90 @@ public final class AppStore: ConflictArbiter {
         }
         guard !refs.isEmpty else { return }
         await coordinator.sync(sessions: refs, candidates: candidates)
+    }
+
+    // MARK: - Carbon (docs/CARBON_SHARDING.md §15 phase 3 — producer drive + replication glue)
+
+    /// Start the Carbon producer loop (idempotent). Carbon is mandatory (D17): this runs from
+    /// launch regardless of mesh state — local snapshots alone power the restore browser and
+    /// bound the crash-loss window; replication joins in when the peer client starts.
+    func startCarbonProducer() {
+        guard carbonTicker == nil else { return }
+        carbonService.onHeadAdvanced = { [weak self] head in
+            // §8.2 step 1: push every locally produced head to connected mirror-capable
+            // clients; mirrors pull-fetch what they lack.
+            self?.broadcast(.carbonHeadAdvanced(head))
+        }
+        carbonService.onLockLedgerAdvanced = { [weak self] head in
+            // §17.5: push every lock-ledger append; members chain-sync + re-fold.
+            self?.broadcast(.carbonLockLedgerAdvanced(head))
+        }
+        carbonTicker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                guard let self, !Task.isCancelled else { break }
+                await self.carbonService.tick(sessions: await self.carbonSessionInputs())
+            }
+        }
+    }
+
+    /// The live sessions the producer may capture this pass: worktree-backed, non-terminal,
+    /// non-archived, and quiesced — never mid-transfer (§6: the transfer owns the worktree).
+    private func carbonSessionInputs() async -> [CarbonService.SessionInput] {
+        var inputs: [CarbonService.SessionInput] = []
+        for (id, controller) in controllers {
+            guard !transferringSessions.contains(id) else { continue }
+            let session = await controller.session
+            guard !session.status.isTerminal, !session.archived,
+                let worktreePath = session.worktreePath, !worktreePath.isEmpty,
+                let branch = session.branch,
+                let project = projects.first(where: { $0.id == session.projectID }),
+                let input = carbonProjectInput(for: project)
+            else { continue }
+            inputs.append(CarbonService.SessionInput(
+                sessionID: id.rawValue, worktreePath: worktreePath, branch: branch,
+                baseSHA: session.baseSHA, project: input,
+                nativeTranscriptURL: await controller.nativeTranscriptURL(),
+                backendSessionID: session.backendSessionID))
+        }
+        return inputs
+    }
+
+    /// A project's Carbon identity: `ProjectID.rawValue` is a UUID string for every project
+    /// this app created; a legacy non-UUID id derives a stable UUID from its SHA-256 so the
+    /// project still enrolls under a consistent key.
+    private func carbonProjectInput(for project: Project) -> CarbonService.ProjectInput? {
+        let uuid = UUID(uuidString: project.id.rawValue)
+            ?? CarbonService.derivedUUID(fromLegacyID: project.id.rawValue)
+        return CarbonService.ProjectInput(
+            uuid: uuid, rootPath: project.rootPath, defaultBranch: project.defaultBranch.value)
+    }
+
+    /// Reconcile Carbon chains against reachable peers (heads are state — §8.2 step 4). Bulk
+    /// backfill stays off the metered relay, exactly like transcript sync.
+    private func reconcileCarbonSync() async {
+        let candidates = meshPeers
+            .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
+            .map(\.deviceID)
+        guard !candidates.isEmpty else { return }
+        await carbonService.reconcile(peers: candidates)
+    }
+
+    /// A peer pushed a Carbon head (§8.2 step 1) — chain-sync it, with the other connected
+    /// members as fallthrough holders.
+    private func handleCarbonHeadPush(_ head: CarbonHead, from deviceID: String) async {
+        let candidates = meshPeers
+            .filter { $0.connected && $0.deviceID != deviceID }
+            .map(\.deviceID)
+        await carbonService.observePeerHead(head, from: deviceID, candidates: candidates)
+        // Newly-synced content may satisfy a pending release fence (§17.4): a lock shown
+        // `releasing — syncing files` clears the moment its heads land here.
+        await lockManager.recheckFences()
+    }
+
+    /// The §8.4 transport class of a live peer connection (relay = metered, size-limited).
+    private func carbonTransportClass(of peer: String) -> CarbonSyncCoordinator.TransportClass {
+        meshPeers.first(where: { $0.deviceID == peer })?.transport == .relay ? .relay : .direct
     }
 
     /// Where this Mac can be dialed right now — the LAN listener's live endpoint plus the
@@ -10328,7 +10921,10 @@ extension AppStore: SyncHostBridge {
             canResolveProcessStall: true,
             // "Transfer…" from a Mac that doesn't own the chat: every AppStore-backed host can move
             // one of its own sessions on a peer's request — it's the local move, re-triggered.
-            canTransferOnRequest: true)
+            canTransferOnRequest: true,
+            // Carbon replication (CARBON_SHARDING §8.1): every AppStore-backed host holds a
+            // shard store and serves heads/manifests/shards — mandatory (D17).
+            canServeCarbon: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -11236,6 +11832,69 @@ extension AppStore: SyncHostBridge {
     /// `afterSeq == 0` returns everything plus the header (so the requester can build a mirror
     /// file); a positive cursor returns only `seq > afterSeq` and no header (a top-up). Returns
     /// nil when this device holds no transcript for `id` (⇒ `transcriptUnavailable(notHeld)`).
+    // Carbon replication serving (CARBON_SHARDING §8.1): the shard store, read-only. Blobs
+    // are ciphertext, verified by the store on every read (§7.2) — a rotted blob answers as
+    // absent, never poisons the mesh.
+    public func carbonHeads(projectUUID: UUID?) async -> [CarbonHead] {
+        await carbonService.headsSnapshot(projectUUID: projectUUID)
+    }
+
+    public func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data? {
+        await carbonService.store.manifestBlob(id: id, projectUUID: projectUUID)
+    }
+
+    public func carbonShardBlob(id: String, projectUUID: UUID) async -> Data? {
+        await carbonService.store.shard(id: id, projectUUID: projectUUID)
+    }
+
+    // Carbon lock arbitration (CARBON_SHARDING §17.5): this host is the lock authority for
+    // the projects it controls (§17.3); a remote session's acquire/release routes here and
+    // runs through the same `CarbonLockManager` as local sessions — single-actor semantics
+    // preserved, the suspension just spans the wire.
+    public func carbonLockWouldBlock(_ request: CarbonLockRequest, from deviceID: String) async -> Bool {
+        await lockManager.wouldBlock(
+            SessionID(rawValue: request.sessionID), domain: LockDomain(request.domainRef),
+            files: request.paths ?? [])
+    }
+
+    public func carbonLockAcquire(_ request: CarbonLockRequest, from deviceID: String) async
+        -> CarbonLockDecisionMsg.Outcome
+    {
+        guard let paths = request.paths, !paths.isEmpty else { return .cancelled }
+        let sid = SessionID(rawValue: request.sessionID)
+        // Record the session's origin: it has no local controller, so this map is both the
+        // reap exemption (its parked waiter isn't culled as "gone" — its own host re-acquires
+        // after a crash, the LOCKING §6.2 restart argument mesh-wide) and the ledger
+        // attribution source (device + project) for its events.
+        remoteLockSessions[sid] = RemoteLockSession(
+            deviceID: deviceID, projectUUID: request.projectUUID)
+        switch await lockManager.acquire(sid, domain: LockDomain(request.domainRef), files: paths) {
+        case .granted, .grantedNeedsReground, .updateConflict:
+            // Update-on-grant/re-ground run on the session's own host against its worktree;
+            // the authority's answer is simply "you hold the locks".
+            return .granted
+        case .cancelled:
+            if await lockManager.heldPaths(sid).isEmpty { remoteLockSessions[sid] = nil }
+            return .cancelled
+        }
+    }
+
+    public func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async {
+        let sid = SessionID(rawValue: request.sessionID)
+        // The landing host produced (and replicated) the fence heads before sending; the
+        // authority publishes `released(paths, requiredHeads)` with them (§17.4 stage 1).
+        let heads = request.requiredHeads ?? []
+        if let paths = request.paths {
+            await lockManager.release(sid, paths: paths, requiredHeads: heads)
+        } else {
+            await lockManager.releaseAll(sid, requiredHeads: heads)
+            // Drop the origin record only after the release published (the ledger append
+            // resolves attribution through it).
+            await lockManager.ledgerQuiesce()
+            remoteLockSessions[sid] = nil
+        }
+    }
+
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? {
         func slice(_ all: [AgentEvent]) -> [AgentEvent] {
@@ -11474,7 +12133,10 @@ extension AppStore: SyncHostBridge {
         }
         do {
             let result = try await controller.integrate(strategy: strategy)
-            if case .clean = result { await lockManager.releaseAll(id) }  // mediated release
+            if case .clean = result {  // mediated release, fenced (§17.4)
+                await publishLockRelease(
+                    id, paths: nil, requiredHeads: await landedRequiredHeads(for: id))
+            }
         } catch { throw WireError(code: .backpressure, message: "integrate failed: \(error)", sessionID: id) }
         await pushDashboard()
     }

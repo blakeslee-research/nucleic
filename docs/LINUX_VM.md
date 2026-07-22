@@ -94,16 +94,53 @@ storageRoot/
 
 - The **bootstrap initramfs** is built on-demand on the Mac (`scripts/build-linux-bootstrap.sh` needs
   only a busybox download + `ar`/`tar`/`gzip`/`python3`, all present with the Xcode command line tools).
-- The **agent binaries** can't be compiled on macOS (they're Linux arm64 binaries), so they're
-  build/CI artifacts: the static-C `nucleic-linux-agent` (`guest/nucleic-linux-agent/build.sh`) and the
-  Rust AT-SPI agent `nucleic-a11y-agent` (`guest/nucleic-a11y-agent/build.sh`, docs/LINUX_VM_SEMANTIC_AGENT.md).
-  The engine resolves each from `guest/<agent>/build/`, a bundled `LinuxAssets` resource, or
-  `NUCLEIC_LINUX_ASSETS`; the a11y agent is optional (absent → host falls back to pixels).
-- **CI:** `.github/workflows/linux-vm-agents.yml` builds both agents on an arm64 runner (+ unwraps the
-  pinned kernel via `scripts/publish-linux-vm-kernel.sh`), uploads them as workflow artifacts, and
-  publishes them to GHCR as single-blob OCI artifacts (`nucleic-linux-agent`, `nucleic-a11y-agent`,
-  `nucleic-linux-vm-kernel`) — the same distribution channel as `nucleic-kernel`/`nucleic-sandbox`.
-  Commit the built binaries into `guest/<agent>/build/` (the path the base build reads).
+- The **agent binaries** (static-C `nucleic-linux-agent`, Rust AT-SPI `nucleic-a11y-agent` — see
+  docs/LINUX_VM_SEMANTIC_AGENT.md) are **not** host-side artifacts at all: they arrive **inside the
+  rootfs**. `naros.yml` cross-builds both for arm64 + amd64 (zig/musl), packages them as debs, publishes
+  them to the hosted apt repo, and bakes them into the rootfs from that same pool
+  (`os/mkimage/profiles/vm.naros-pkgs`, `vm-desktop.naros-pkgs`). Pinning `linuxRootfsImage` therefore
+  pins the agents too, and the phase-1 bootstrap installs no agent of its own.
+
+  > Previously the Mac host *also* pulled `ghcr.io/abkslm/nucleic-{linux,a11y}-agent:latest` and had the
+  > bootstrap overlay them onto the unpacked rootfs. That gave one agent two independently-moving
+  > sources — a VM could ship the deb build and boot the GHCR build — so the overlay was collapsed and
+  > apt is now the single source of truth.
+
+- **CI:** `.github/workflows/linux-vm-agents.yml` no longer distributes the agents; it builds them on a
+  native arm64 runner purely as a **compile check** against a stock toolchain (naros.yml's build is
+  zig/musl cross), and still unwraps + publishes the pinned kernel
+  (`scripts/publish-linux-vm-kernel.sh` → `nucleic-linux-vm-kernel` on GHCR).
+
+### Debugging a failed base build
+
+The build's only always-available window into the guest is the **serial console log** — the host
+keeps `bootstrap.log` (phase 1) and `provision.log` (phase 2) in the bundle, and each session clone
+gets its own `console.log`. The debug system is built around pushing guest-side state out through
+that channel:
+
+- **`nucleic-modsetup.sh`** (every boot, sysinit) prepares the external kernel's modules and reports
+  loudly: `[nucleic-modsetup]` lines in the journal *and* on the serial console record the depmod
+  release, the naros identity-tag alias, and whether a vsock transport loaded. narOS tags
+  `utsname.release` (`uname -r` → `…-generic-naros26.07`), so the script aliases
+  `/lib/modules/<tagged>` onto the real module directory itself rather than depending on
+  `naros-identity-modules.service` ordering — losing that race once left depmod with no directory,
+  no `modules.dep`, an agent that couldn't bind AF_VSOCK, and a 5-minute opaque host timeout.
+- **`nucleic-bootdebug.service`** (every boot, ~15s after multi-user) writes a boot-health snapshot
+  to the console: one `OK` line when the agent is active and `/dev/vsock` exists; otherwise the
+  module dir listing, vsock/lsmod state, the nucleic units' states, and a journal tail. This is what
+  turns "the agent never became reachable" into a cause you can read in `provision.log`.
+- **`debug-report.txt`** — every provision-boot failure writes this into the bundle
+  (`writeLinuxDebugReport`): the failing phase, the full artifact recipe (kernel/initrd/rootfs/
+  modules-manifest/agent refs + the kernel release actually booted), and sanitized tails of both
+  boot logs. The thrown error quotes the guest's last console lines and the report path.
+- **Verbose mode** — `defaults write` the `nucleic.linuxvm.baseBuildDebug` key
+  (`MacVMSettings.linuxBaseBuildDebug`) to true and rebuild: the provision boot drops `quiet`
+  (`loglevel=7`, `systemd.show_status=1`, `systemd.journald.forward_to_console=1`) so
+  `provision.log` records the whole boot, and the payload bakes `/etc/nucleic-debug` so
+  `nucleic-bootdebug` emits its full snapshot even on healthy boots.
+
+The agent unit itself sets `StartLimitIntervalSec=0`: it restarts every second until vsock is up
+instead of tripping systemd's default 5-starts/10s limit and staying dead forever.
 
 ## File sharing + host-path re-creation
 
@@ -138,6 +175,7 @@ macOS tool — see [MACOS_VM.md §8.3](MACOS_VM.md) for the full op table and ra
 - `linuxExposeByDefault`, `linuxComputerUseByDefault` — per-session exposure.
 - `linuxKernelURL` / `linuxInitrdURL` / `linuxRootfsURL` — artifact sources (default: Ubuntu 26.04 LTS arm64).
 - `linuxBasePrebuiltPath` — clone a prebuilt base bundle instead of building.
+- `linuxBaseBuildDebug` — verbose base-build diagnostics (see §Debugging a failed base build).
 
 ## Try it (macvm-spike)
 

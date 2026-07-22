@@ -979,7 +979,7 @@ private struct MacVMSettingsTab: View {
                             detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                     }
                 }
-                Text("This can take a while — downloading and assembling the Linux base, then "
+                Text("This can take a while — downloading and assembling the narOS base, then "
                     + "installing the desktop and toolchain. It runs in the background; you can keep "
                     + "working.")
                     .settingsCaption()
@@ -2776,7 +2776,6 @@ private struct RemoteSettingsTab: View {
 /// Carbon Viewer for inspecting where Copies live.
 private struct CarbonSettingsTab: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(CarbonSettings.enabledKey) private var carbonEnabled = CarbonSettings.enabledDefault
     @AppStorage(CarbonSettings.storageModeKey) private var storageModeRaw = CarbonStorageMode.optimize.rawValue
     @AppStorage(CarbonSettings.diskCapGiBKey) private var diskCapGiB = CarbonSettings.diskCapGiBDefault
     @AppStorage(CarbonSettings.snapshotSecondsKey) private var snapshotSeconds = CarbonSettings.snapshotSecondsDefault
@@ -2790,7 +2789,11 @@ private struct CarbonSettingsTab: View {
     var body: some View {
         Form {
             Section {
-                Toggle("Carbon Copies", isOn: $carbonEnabled)
+                // Carbon is mandatory, always-on (CARBON_SHARDING D17): no enable toggle —
+                // locking and durability can't sit behind a feature flag. The knobs below tune
+                // storage, cadence, and transport; the only "off" states are honest
+                // inabilities (repo shape, disk cap), surfaced per project.
+                LabeledContent("Carbon Copies", value: "Always on")
                 Text("Keeps encrypted Carbon Copies of each project's uncommitted work — the "
                     + "live files and staged changes a session hasn't committed yet — replicated "
                     + "across your Covalence mesh. If a device dies or loses its disk, any of your "
@@ -2851,12 +2854,8 @@ private struct CarbonSettingsTab: View {
                         .settingsCaption()
                 }
             }
-            .disabled(!carbonEnabled)
-            .opacity(carbonEnabled ? 1 : 0.5)
-
-            // Outside the enable gate on purpose: the viewer is a read-only diagnostic, and you most
-            // want it exactly when deciding whether to turn Carbon on or figuring out why a project
-            // isn't protected.
+            // The viewer is a read-only diagnostic — you most want it when figuring out why a
+            // project isn't protected.
             Section {
                 Button {
                     CarbonViewerWindowController.shared.open(store: store)

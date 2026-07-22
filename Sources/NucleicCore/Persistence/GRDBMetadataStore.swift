@@ -330,6 +330,23 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(
                 sql: "ALTER TABLE session_activity ADD COLUMN revert_epoch INTEGER NOT NULL DEFAULT 0;")
         }
+        migrator.registerMigration("v34-tool-summary") { db in
+            // Cached AI tool-call summary lines (see `ToolSummaryCacheEntry`), so reopening a
+            // chat renders the headlines the on-device model already wrote instead of
+            // re-running the whole map→reduce over its transcript. Pure cache — rebuildable by
+            // re-summarizing; CASCADE so a deleted session drops its lines. Keyed by
+            // `tool_call_id` (backend-assigned, stable across runs), never by a per-process hash.
+            try db.execute(sql: """
+                CREATE TABLE tool_summary (
+                  session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                  tool_call_id TEXT NOT NULL,
+                  kind TEXT NOT NULL,
+                  line TEXT NOT NULL,
+                  inputs TEXT NOT NULL DEFAULT '',
+                  PRIMARY KEY (session_id, tool_call_id, kind)
+                );
+                """)
+        }
         return migrator
     }
 
@@ -401,6 +418,28 @@ public final class GRDBMetadataStore: SessionMetadataStore {
     public func saveActivityCache(_ sessionID: SessionID, _ entry: ActivityCacheEntry) async throws {
         let row = ActivityRow(sessionID: sessionID, entry: entry)
         try await writer.write { db in try row.upsert(db) }
+    }
+
+    // MARK: - Tool summary cache (derived AI headlines)
+
+    public func loadToolSummaries(sessionID: SessionID) async throws -> [ToolSummaryCacheEntry] {
+        let id = sessionID.rawValue
+        return try await writer.read { db in
+            try ToolSummaryRow
+                .filter(Column("session_id") == id)
+                .fetchAll(db)
+                .compactMap { $0.toEntry() }
+        }
+    }
+
+    public func saveToolSummaries(
+        _ entries: [ToolSummaryCacheEntry], sessionID: SessionID
+    ) async throws {
+        guard !entries.isEmpty else { return }
+        let rows = entries.map { ToolSummaryRow(sessionID: sessionID, entry: $0) }
+        try await writer.write { db in
+            for row in rows { try row.upsert(db) }
+        }
     }
 
     // MARK: - Approvals
@@ -869,6 +908,31 @@ private struct ActivityRow: Codable, FetchableRecord, PersistableRecord {
             guard let secs = TimeInterval(key) else { return nil }
             return (Date(timeIntervalSince1970: secs), value)
         })
+    }
+}
+
+private struct ToolSummaryRow: Codable, FetchableRecord, PersistableRecord {
+    static let databaseTableName = "tool_summary"
+    var session_id: String
+    var tool_call_id: String
+    var kind: String
+    var line: String
+    var inputs: String
+
+    init(sessionID: SessionID, entry: ToolSummaryCacheEntry) {
+        session_id = sessionID.rawValue
+        tool_call_id = entry.toolCallID
+        kind = entry.kind.rawValue
+        line = entry.line
+        inputs = entry.inputs
+    }
+
+    /// nil for a row whose `kind` this build doesn't know — a cache written by a newer
+    /// version. Dropping it just re-summarizes; it must never fail the whole load.
+    func toEntry() -> ToolSummaryCacheEntry? {
+        guard let kind = ToolSummaryKind(rawValue: kind) else { return nil }
+        return ToolSummaryCacheEntry(
+            toolCallID: tool_call_id, kind: kind, line: line, inputs: inputs)
     }
 }
 

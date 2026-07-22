@@ -309,7 +309,7 @@ import Testing
             #expect(!label.contains("macOS"))
             #expect(!label.contains("restore image"))
         }
-        #expect(MacVMBaseProgress(phase: .ready).label(for: .linux) == "Base Linux image ready")
+        #expect(MacVMBaseProgress(phase: .ready).label(for: .linux) == "Base narOS image ready")
         // The macOS phrasing stays macOS-worded.
         #expect(MacVMBaseProgress(phase: .ready).label(for: .macOS) == "Base macOS image ready")
     }
@@ -1049,15 +1049,19 @@ import Testing
         #expect(lin != mac)  // a session's Linux + macOS clones never collide
     }
 
-    @Test func linuxDesktopAccountHasPasswordlessSudo() throws {
+    /// The narOS-era first-boot provisioner: flavor-driven (desktop bakes everything at image build;
+    /// headless pulls `naros-tier-vm`, which owns the sudoers/agent setup the old script did by
+    /// hand), and it must seal the base with the readiness flag the host polls for.
+    @Test func linuxFirstBootProvisionerIsFlavorDrivenAndSealsTheBase() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let provisioner = repoRoot.appendingPathComponent(
             "guest/linux-base/provision/provision-linux-guest.sh")
         let script = try String(contentsOf: provisioner, encoding: .utf8)
-        #expect(script.contains("openssh-client sudo"))                   // sudo package is installed
-        #expect(script.contains("nucleic ALL=(ALL:ALL) NOPASSWD: ALL"))
-        #expect(script.contains("chmod 0440 /etc/sudoers.d/nucleic-agent"))
+        #expect(script.contains("/etc/naros/manifest.json"))              // flavor comes from the manifest
+        #expect(script.contains("apt-get install -y naros-tier-vm"))      // headless pulls the tier
+        #expect(script.contains("systemctl disable nucleic-firstboot"))   // runs once
+        #expect(script.contains("touch /var/lib/nucleic/provisioned"))    // the host's readiness gate
     }
 
     @Test func bundleCompletenessIsOSAware() throws {
@@ -1092,9 +1096,12 @@ import Testing
             #expect(MacVMSettings.linuxServiceEnabled == false)
             #expect(MacVMSettings.linuxExposeByDefault == false)  // false while service off
             #expect(MacVMSettings.linuxBasePrebuiltPath == nil)
-            // Pinned Ubuntu defaults when unset.
+            // Pinned defaults when unset: Ubuntu kernel/initrd, narOS OCI rootfs (the plain-URL
+            // rootfs override is an escape hatch and stays empty).
             #expect(MacVMSettings.linuxKernelURL == MacVMSettings.defaultLinuxKernelURL)
-            #expect(MacVMSettings.linuxRootfsURL.contains("ubuntu"))
+            #expect(MacVMSettings.linuxRootfsURL.isEmpty)
+            #expect(MacVMSettings.linuxRootfsImage.contains("naros-vm"))
+            #expect(MacVMSettings.linuxBaseBuildDebug == false)
 
             suite.set(true, forKey: MacVMSettings.linuxServiceEnabledKey)
             suite.set("https://example.test/vmlinux", forKey: MacVMSettings.linuxKernelURLKey)
@@ -1109,6 +1116,70 @@ import Testing
         let cmd = MacVMEngine.defaultLinuxCommandLine
         #expect(cmd.contains("console=hvc0"))
         #expect(cmd.contains("root=/dev/vda"))
+    }
+
+    /// The bootstrap-initramfs cache is keyed on the `/init` script's content: a name-keyed cache
+    /// once kept serving a stale init after the repo's changed, so payload files staged by the new
+    /// code were never installed into the rootfs (an unreachable-agent build that looked guest-side).
+    @Test func bootstrapCacheNameTracksInitScriptContent() {
+        let a = MacVMEngine.bootstrapCacheName(initScript: Data("init v1".utf8))
+        let b = MacVMEngine.bootstrapCacheName(initScript: Data("init v2".utf8))
+        #expect(a != b)
+        #expect(a == MacVMEngine.bootstrapCacheName(initScript: Data("init v1".utf8)))
+        #expect(a.hasPrefix("nucleic-bootstrap-") && a.hasSuffix(".cpio.gz"))
+        #expect(MacVMEngine.bootstrapCacheName(initScript: nil) == "nucleic-bootstrap-unhashed.cpio.gz")
+    }
+
+    @Test func provisionCommandLineIsQuietByDefaultAndVerboseInDebug() {
+        // Default: exactly the persisted clone cmdline, so a debug-less build changes nothing.
+        #expect(MacVMEngine.linuxProvisionCommandLine(debug: false) == MacVMEngine.defaultLinuxCommandLine)
+        // Debug: still boots the same console/root, but verbose — no `quiet`, journal on the console.
+        let dbg = MacVMEngine.linuxProvisionCommandLine(debug: true)
+        #expect(dbg.contains("console=hvc0"))
+        #expect(dbg.contains("root=/dev/vda"))
+        #expect(!dbg.contains("quiet"))
+        #expect(dbg.contains("systemd.journald.forward_to_console=1"))
+    }
+
+    /// The console-log sanitizer behind `debug-report.txt`: systemd probes its "terminal" with
+    /// CSI/OSC/DCS sequences, so a raw serial log buries the few real lines (this sample is lifted
+    /// from an actual failed provision.log).
+    @Test func consoleLogSanitizerStripsEscapesAndKeepsText() {
+        let raw = "\u{1B}P+q6E616D65\u{1B}\\\u{1B}[6n\u{1B}[32766;32766H\u{1B}[!p\u{1B}]104\u{1B}\\"
+            + "\u{1B}[0m\u{1B}[?7h[nucleic-modsetup] vsock transport loaded\n"
+            + "\u{1B}]3008;start=abc;user=root;type=boot\u{1B}\\\n"
+            + "\u{1B}7\u{1B}8Debian GNU/Linux forky/sid host hvc0\n\n"
+        let clean = MacVMEngine.sanitizeConsoleLog(raw)
+        #expect(clean == "[nucleic-modsetup] vsock transport loaded\nDebian GNU/Linux forky/sid host hvc0")
+    }
+
+    /// A provision failure must leave a self-contained debug report in the bundle: the recipe, the
+    /// error, and the sanitized log tails — not just an opaque "agent never answered".
+    @Test func provisionFailureWritesDebugReportIntoBundle() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("lindebug-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let bundle = MacVMBundle(root: root)
+        let console = "\u{1B}[6n[nucleic-bootdebug] /dev/vsock: MISSING\n"
+        try Data(console.utf8).write(to: root.appendingPathComponent("provision.log"))
+
+        let engine = MacVMEngine(storageRoot: root.appendingPathComponent("store"))
+        let error = await engine.linuxProvisionFailure(
+            bundle: bundle, phase: "the agent handshake",
+            underlying: MacVMError.agentUnavailable("the Linux guest agent never answered"))
+
+        let report = try String(
+            contentsOf: root.appendingPathComponent("debug-report.txt"), encoding: .utf8)
+        #expect(report.contains("failed phase: the agent handshake"))
+        #expect(report.contains("[provision.log tail]"))
+        #expect(report.contains("[nucleic-bootdebug] /dev/vsock: MISSING"))  // sanitized, kept
+        #expect(!report.contains("\u{1B}"))  // escapes stripped
+        #expect(report.contains("kernel:"))  // the recipe is recorded
+        // The thrown error itself quotes the guest console and points at the report.
+        let message = String(describing: error)
+        #expect(message.contains("/dev/vsock: MISSING"))
+        #expect(message.contains("debug-report.txt"))
     }
 
     @Test func linuxCacheNameTracksFilenameWithoutForcingIpsw() {

@@ -123,5 +123,16 @@ extension MacVMEngine {
     /// unit-testable and shared by the base build (which persists it into the bundle).
     public static let defaultLinuxCommandLine =
         "console=hvc0 root=/dev/vda rw quiet loglevel=3 systemd.show_status=0"
+
+    /// The command line for the base build's **provision boot**. Default: the quiet line above. With
+    /// the base-build debug switch on (``MacVMSettings/linuxBaseBuildDebug``): a verbose one — full
+    /// kernel log level, systemd unit status, and the journal forwarded to the serial console — so the
+    /// bundle's `provision.log` records the whole boot instead of six quiet lines. Pure and
+    /// unit-testable; only the base build uses it (clones keep the persisted quiet cmdline).
+    public static func linuxProvisionCommandLine(debug: Bool) -> String {
+        guard debug else { return defaultLinuxCommandLine }
+        return "console=hvc0 root=/dev/vda rw loglevel=7 systemd.show_status=1 "
+            + "systemd.journald.forward_to_console=1"
+    }
 }
 #endif

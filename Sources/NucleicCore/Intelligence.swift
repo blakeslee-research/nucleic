@@ -431,7 +431,16 @@ public enum HeuristicSummary {
         case "Task": return "ran a subagent"
         case MCPApprovalServer.qualifiedHostExecToolName:
             return path("command").map { "ran `\($0.prefix(80))` on the host" }
-        default: return call.name
+        default:
+            // "ran `swift build` on a macOS VM" — the sandbox tools say where they ran rather
+            // than surfacing their `mcp__nucleic__…` wire name into a prose summary.
+            if let family = SandboxToolDisplay.family(for: call.name) {
+                let verb = family.verb.prefix(1).lowercased() + family.verb.dropFirst()
+                guard let item = SandboxToolDisplay.summaryItem(for: call.name, input: call.input)
+                else { return verb }
+                return "\(verb) `\(item.prefix(80))`"
+            }
+            return call.name
         }
     }
 
@@ -512,7 +521,9 @@ public enum HeuristicSummary {
         case "WebSearch":         ("websearch", "Searched the web for")
         case "Task", "Agent":     ("task", subagentVerb)
         case MCPApprovalServer.qualifiedHostExecToolName: ("hostexec", "Ran on host")
-        default:                  (name, name)
+        // The VM/container tools read as where the work ran ("Ran on a macOS VM") rather than
+        // as their `mcp__nucleic__…` wire name.
+        default:                  SandboxToolDisplay.family(for: name) ?? (name, name)
         }
     }
 
@@ -546,7 +557,11 @@ public enum HeuristicSummary {
         case "WebFetch":                           return arg("url").map(clip)
         case "WebSearch":                          return arg("query").map(clip)
         case MCPApprovalServer.qualifiedHostExecToolName: return arg("command").map(clip)
-        default:                                   return nil
+        // The parsed one-liner — a command, a computer-use step, a container op — following the
+        // family's verb, which already says where it ran ("Ran on a macOS VM `swift build`").
+        default:                                   return SandboxToolDisplay
+                                                       .summaryItem(for: call.name, input: call.input)
+                                                       .map { clip($0) }
         }
     }
 

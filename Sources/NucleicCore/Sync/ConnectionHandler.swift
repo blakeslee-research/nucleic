@@ -31,6 +31,9 @@ actor ConnectionHandler {
     /// casting). An old client would `.unknown`-drop a cast anyway; the gate saves the metered
     /// relay bytes.
     private var clientCasts = false
+    /// Whether this client mirrors Carbon shards (`WireClientCapabilities.canMirrorCarbon`) —
+    /// gates the `carbonHeadAdvanced` push (CARBON_SHARDING §8.2; phones never set it, D13).
+    private var clientMirrorsCarbon = false
     /// Whether both ends of this connection can run the direct-path upgrade (Covalence direct,
     /// SYNC §3.3): the peer advertised `canDirectConnect`, we advertise it, and the connection
     /// arrived on the relay wrapped in a `MultipathFrameChannel`. Set (and the mux armed) at
@@ -262,6 +265,7 @@ actor ConnectionHandler {
         self.peerKind = peerKind
         self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
         self.clientCasts = hello.clientCaps?.canCast ?? false
+        self.clientMirrorsCarbon = hello.clientCaps?.canMirrorCarbon ?? false
         // Offered AFM execution (COVALENCE_RUNNER §5): remember the worker profile so
         // `SyncHost.register` can enroll this device in the mesh intelligence queue.
         if hello.clientCaps?.canProvideIntelligence == true {
@@ -497,6 +501,56 @@ actor ConnectionHandler {
             // from a live controller OR any on-disk transcript we hold (owned or mirrored), so a
             // non-host peer can answer too. Streamed as ordered batches then a terminal marker.
             await serveTranscriptFetch(req)
+        case .fetchCarbonHeads(let req):
+            // Carbon replication (CARBON_SHARDING §8.1-8.2). Read-only, scope ≥ view like
+            // `fetchTranscript`: heads are IDs/seqs, blobs below are ciphertext — nothing a
+            // viewer-scope peer couldn't already learn. Gated client-side on `canServeCarbon`.
+            guard req.formatVersion <= CarbonFormat.version else {
+                send(.carbonManifestUnavailable(CarbonBlobUnavailable(
+                    requestID: req.requestID, id: nil, reason: .unsupportedFormat)))
+                return
+            }
+            send(.carbonHeads(CarbonHeadsReply(
+                requestID: req.requestID,
+                heads: await bridge.carbonHeads(projectUUID: req.projectUUID))))
+        case .fetchCarbonManifests(let req):
+            await serveCarbonManifestFetch(req)
+        case .fetchCarbonShards(let req):
+            await serveCarbonShardFetch(req)
+        case .carbonShardAck(let ack):
+            // §8.3 window: acked frames free window slots; pump the request's queue.
+            if var state = carbonShardQueues[ack.requestID] {
+                state.unacked = max(0, state.unacked - ack.ids.count)
+                carbonShardQueues[ack.requestID] = state
+                await pumpCarbonShards(ack.requestID)
+            }
+        case .carbonLockAcquire(let req):
+            // Lock arbitration (CARBON_SHARDING §17.5). Mutating — control scope, like the
+            // other verbs that drive edits. The acquire legitimately parks for as long as
+            // contention lasts (LOCKING §4.2), so it runs off the message loop; an interim
+            // `queued` decision tells the requester its waiter is parked.
+            guard requireControl() else { return }
+            guard req.formatVersion <= CarbonFormat.version else {
+                send(.carbonLockDecision(CarbonLockDecisionMsg(
+                    requestID: req.requestID, projectUUID: req.projectUUID,
+                    domainRef: req.domainRef, sessionID: req.sessionID, outcome: .cancelled)))
+                return
+            }
+            let requesterID = deviceID
+            if await bridge.carbonLockWouldBlock(req, from: requesterID) {
+                send(.carbonLockDecision(CarbonLockDecisionMsg(
+                    requestID: req.requestID, projectUUID: req.projectUUID,
+                    domainRef: req.domainRef, sessionID: req.sessionID, outcome: .queued)))
+            }
+            Task { [weak self, bridge] in
+                let outcome = await bridge.carbonLockAcquire(req, from: requesterID)
+                await self?.send(.carbonLockDecision(CarbonLockDecisionMsg(
+                    requestID: req.requestID, projectUUID: req.projectUUID,
+                    domainRef: req.domainRef, sessionID: req.sessionID, outcome: outcome)))
+            }
+        case .carbonLockRelease(let req):
+            guard requireControl() else { return }
+            await bridge.carbonLockRelease(req, from: deviceID)
         case .startChat(let request):
             guard requireControl() else { return }
             if let requestID = request.requestID {
@@ -747,6 +801,73 @@ actor ConnectionHandler {
         catch { send(.error(WireError(code: .backpressure, message: "\(error)", sessionID: sessionID))) }
     }
 
+    // MARK: - Carbon shard replication serving (CARBON_SHARDING §8.1, §8.3)
+
+    /// Per-request shard-serve state for the §8.3 ack window: ids not yet sent + frames sent
+    /// but not yet acked. The message loop is serial, so pumps and acks never interleave.
+    private var carbonShardQueues: [String: (projectUUID: UUID, pending: [String], unacked: Int)] = [:]
+
+    /// Answer a `fetchCarbonManifests`: each id answers individually (data or notHeld), so a
+    /// partial holder still serves what it has and the requester can fall through per id.
+    /// Manifests are small and capped at 64/request — no window needed (unlike shards).
+    private func serveCarbonManifestFetch(_ req: CarbonBlobsFetch) async {
+        guard req.formatVersion <= CarbonFormat.version else {
+            send(.carbonManifestUnavailable(CarbonBlobUnavailable(
+                requestID: req.requestID, id: nil, reason: .unsupportedFormat)))
+            return
+        }
+        for id in req.ids.prefix(CarbonBlobsFetch.maxManifestIDs) {
+            if let blob = await bridge.carbonManifestBlob(id: id, projectUUID: req.projectUUID) {
+                send(.carbonManifestData(CarbonBlobData(
+                    requestID: req.requestID, projectUUID: req.projectUUID, id: id, blob: blob)))
+            } else {
+                send(.carbonManifestUnavailable(CarbonBlobUnavailable(
+                    requestID: req.requestID, id: id, reason: .notHeld)))
+            }
+            await Task.yield()  // don't starve other connections on a long batch
+        }
+    }
+
+    /// Answer a `fetchCarbonShards` under the ack window: enqueue, then pump. NOT the
+    /// transcript fire-and-stream — shard frames are ~2 MiB each, so the server keeps at most
+    /// `CarbonFormat.shardAckWindow` un-acked frames in flight (the transfer discipline).
+    private func serveCarbonShardFetch(_ req: CarbonBlobsFetch) async {
+        guard req.formatVersion <= CarbonFormat.version else {
+            send(.carbonShardUnavailable(CarbonBlobUnavailable(
+                requestID: req.requestID, id: nil, reason: .unsupportedFormat)))
+            return
+        }
+        carbonShardQueues[req.requestID] = (
+            req.projectUUID, Array(req.ids.prefix(CarbonBlobsFetch.maxShardIDs)), 0)
+        await pumpCarbonShards(req.requestID)
+    }
+
+    private func pumpCarbonShards(_ requestID: String) async {
+        guard var state = carbonShardQueues[requestID] else { return }
+        while state.unacked < CarbonFormat.shardAckWindow, !state.pending.isEmpty {
+            let id = state.pending.removeFirst()
+            if let blob = await bridge.carbonShardBlob(id: id, projectUUID: state.projectUUID) {
+                send(.carbonShardData(CarbonBlobData(
+                    requestID: requestID, projectUUID: state.projectUUID, id: id, blob: blob)))
+                state.unacked += 1
+            } else {
+                // A miss is a tiny frame — answer it outside the window so a mostly-absent
+                // batch settles fast.
+                send(.carbonShardUnavailable(CarbonBlobUnavailable(
+                    requestID: requestID, id: id, reason: .notHeld)))
+            }
+            await Task.yield()
+        }
+        // Done only when nothing is pending AND everything sent was acked; otherwise park the
+        // state for the next ack. (A requester that stops acking leaks only this small record,
+        // reaped with the connection.)
+        if state.pending.isEmpty && state.unacked == 0 {
+            carbonShardQueues[requestID] = nil
+        } else {
+            carbonShardQueues[requestID] = state
+        }
+    }
+
     /// Answer a `fetchTranscript`: stream the requested events as ordered `transcriptChunk`
     /// batches, then a terminal `transcriptFetchComplete` (or `transcriptUnavailable` when we
     /// hold nothing / can't handle the format). `throughSeq` is the tip shipped — equal to the
@@ -883,6 +1004,17 @@ actor ConnectionHandler {
             // Account-level; every device converges on the host's truth regardless of scope or
             // subscriptions. An older client ignores the unknown `settings` tag.
             send(.settings(settings))
+        case .carbonHeadAdvanced(let head):
+            // Carbon replication push (CARBON_SHARDING §8.2 step 1): only mirror-capable
+            // clients (Macs/runners that advertised `canMirrorCarbon`) — a phone holds no
+            // store and would drop it anyway; skipping saves the metered relay bytes.
+            guard clientMirrorsCarbon else { return }
+            send(.carbonHeadAdvanced(head))
+        case .carbonLockLedgerAdvanced(let head):
+            // Lock-ledger push (CARBON_SHARDING §17.5): same mirror gate — members chain-sync
+            // the `lock` stream and re-fold; phones hold no store (inert, D13).
+            guard clientMirrorsCarbon else { return }
+            send(.carbonLockLedgerAdvanced(head))
         }
     }
 

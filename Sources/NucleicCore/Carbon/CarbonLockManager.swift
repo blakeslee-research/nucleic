@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 
 // os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
 #if canImport(os)
@@ -70,6 +71,15 @@ public struct DomainLockState: Sendable, Equatable {
     }
     public let holders: [Holder]
     public let waiters: [Waiter]
+    /// Paths whose release is published but fenced on Carbon content this device doesn't hold
+    /// yet — rendered `releasing — syncing files` (CARBON_SHARDING §17.4); acquires queue.
+    public let releasing: [String]
+
+    init(holders: [Holder], waiters: [Waiter], releasing: [String] = []) {
+        self.holders = holders
+        self.waiters = waiters
+        self.releasing = releasing
+    }
 }
 
 /// A persisted lock record — domain + path + holder — used to rebuild held locks at launch
@@ -86,14 +96,27 @@ public struct PersistedLock: Sendable, Equatable {
     }
 }
 
-/// Authoritative, in-memory file-lock system (LOCKING §4). Replaces the emergent
-/// `unmergedFiles`-derived "lock": locks are explicit records keyed by `(domain, path)`, scoped
-/// to a session's root tree (`rootRef`), so every session in one tree contends on a file and at
+/// Authoritative file-lock system (LOCKING §4), relocated into Carbon per CARBON_SHARDING
+/// §17.7 — it runs on each lock domain's **authority** (the host running the project's control
+/// container, §17.3). Locks are explicit records keyed by `(domain, path)`, scoped to a
+/// session's root tree (`rootRef`), so every session in one tree contends on a file and at
 /// most one holds it at a time. Acquisition is **all-or-nothing** with a fair, demoting waiter
-/// queue. Release is driven by the host (a mediated merge, lifecycle, the manual button) and —
-/// once wired (Phase C) — a git-landed poll. An `actor`, so every mutation is serialized: no two
+/// queue. Release is driven by the host (a mediated merge, the interceptor, the landed poll,
+/// lifecycle, the manual button). An `actor`, so every mutation is serialized: no two
 /// `acquire`s can both observe a file as free and both take it.
-public actor LockManager {
+///
+/// Carbon additions (§17.2–17.4), all inert until the host wires them (the LOCKING §10
+/// matrix runs unchanged with no collaborators set):
+///
+/// - **Ledger publication**: every grant/queue/release is appended to the project's lock
+///   ledger via the `ledgerAppend` collaborator, in table-mutation order (a serial task
+///   chain), so any member can fold the authoritative record.
+/// - **Release fence**: a landing-driven release carries `requiredHeads` — the Carbon heads
+///   holding the landed files. Until this device's `fenceCheck` confirms it holds them, the
+///   released paths sit in `releasing` (blocking acquires exactly like held locks, surfaced
+///   as `releasing — syncing files`); the landing host satisfies the fence by construction
+///   and releases immediately (§17.4 — today's behavior is the degenerate case).
+public actor CarbonLockManager {
     // MARK: Injected collaborators (optional; tests/host supply fakes/real ones)
 
     /// Whether a queued session is gone/terminal and should be reaped (resumed `.cancelled`) so
@@ -106,12 +129,42 @@ public actor LockManager {
     /// Host hook to record lock-lifecycle events in a session's chat log. Unset ⇒ no logging
     /// (the default for unit tests). Fired fire-and-forget so it never blocks the lock table.
     private var onLockEvent: (@Sendable (SessionID, LockEvent) async -> Void)?
+    /// Ledger publication (CARBON_SHARDING §17.2): the host appends each record to the owning
+    /// project's lock ledger. Unset ⇒ no ledger (pure-mechanics unit tests; non-Carbon
+    /// domains). Records are delivered strictly in table-mutation order.
+    private var ledgerAppend: (@Sendable (CarbonLockLedgerRecord) async -> Void)?
+    /// The release fence (§17.4): does this device hold `requiredHeads` — manifests + shards,
+    /// packs applied, refs fast-forwarded? Unset ⇒ every fence is satisfied (single-host
+    /// degenerate case; unit tests).
+    private var fenceCheck: (@Sendable ([CarbonHead]) async -> Bool)?
+    /// Serializes `ledgerAppend` calls so the ledger records mutations in the order the
+    /// table applied them, without ever suspending the actor's critical sections.
+    private var ledgerTail: Task<Void, Never>?
 
     public init() {}
 
     public func setReapCheck(_ f: @escaping @Sendable (SessionID) async -> Bool) { reapCheck = f }
     public func setUpdateOnGrant(_ f: @escaping @Sendable (SessionID, [String]) async -> LockUpdateResult) { updateOnGrant = f }
     public func setLockEventHandler(_ f: @escaping @Sendable (SessionID, LockEvent) async -> Void) { onLockEvent = f }
+    public func setLedgerAppend(_ f: @escaping @Sendable (CarbonLockLedgerRecord) async -> Void) { ledgerAppend = f }
+    public func setFenceCheck(_ f: @escaping @Sendable ([CarbonHead]) async -> Bool) { fenceCheck = f }
+
+    /// Publish one ledger record, preserving mutation order via a serial task chain (never
+    /// suspends the actor — the table stays consistent while the append runs).
+    private func appendLedger(
+        _ kind: CarbonLockEvent.Kind, domain: LockDomain, session: SessionID?,
+        paths: [String], requiredHeads: [CarbonHead] = []
+    ) {
+        guard let ledgerAppend else { return }
+        let record = CarbonLockLedgerRecord(
+            kind: kind, domain: domain, session: session, paths: paths.sorted(),
+            requiredHeads: requiredHeads)
+        let prev = ledgerTail
+        ledgerTail = Task {
+            await prev?.value
+            await ledgerAppend(record)
+        }
+    }
 
     /// Surface a lock-lifecycle event to the host without suspending the actor: spawned as an
     /// actor-isolated task so it runs after the current mutation, never interleaving an `await`
@@ -139,6 +192,10 @@ public actor LockManager {
 
     /// `(domain, path) → holder`. The authoritative lock table.
     private var holderOf: [LockKey: SessionID] = [:]
+    /// Published-but-fenced releases (§17.4): the path's release is in the ledger, but this
+    /// device hasn't confirmed it holds the landed content yet. Blocks acquires exactly like
+    /// a held lock; cleared by `recheckFences()` once the fence is satisfied.
+    private var releasing: [LockKey: [CarbonHead]] = [:]
     /// Reverse index for O(1) release.
     private var heldBySession: [SessionID: Set<LockKey>] = [:]
     /// FIFO waiter queue per domain, maintained with one-place demotion (LOCKING §4.3).
@@ -171,6 +228,7 @@ public actor LockManager {
         }
         if isFree(needed, in: domain, for: session) {
             grant(needed, to: session, in: domain)
+            appendLedger(.acquired, domain: domain, session: session, paths: needed.sorted())
             // Grant is recorded (holderOf) synchronously BEFORE this await, so a concurrent acquire
             // for an overlapping file sees it held and queues — the merge can't cause a double-grant.
             // Immediate grants run update-on-grant too (LOCKING §4.5): the parent may have advanced
@@ -183,6 +241,7 @@ public actor LockManager {
         lockLog.info("LOCKTRACE acquire queued session=\(session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) delta=\(needed.sorted().joined(separator: ","), privacy: .public)")
         let waiterID = nextWaiterID
         nextWaiterID += 1
+        appendLedger(.queued, domain: domain, session: session, paths: needed.sorted())
         return await withCheckedContinuation { cont in
             queues[domain, default: []].append(
                 Waiter(id: waiterID, session: session, domain: domain, delta: needed, continuation: cont))
@@ -201,27 +260,61 @@ public actor LockManager {
     // MARK: Release (LOCKING §4.4)
 
     /// Release specific paths held by `session`, then re-poll so waiters advance.
-    public func release(_ session: SessionID, paths: [String]) async {
+    ///
+    /// `requiredHeads` is the §17.4 release fence: non-empty for a *landing-driven* release
+    /// (the Carbon heads carrying the landed files, produced at the landing site before this
+    /// call). The release is **published** to the ledger immediately; the paths become free
+    /// *here* only once this device's fence check passes — until then they sit in `releasing`
+    /// and keep blocking acquires. Empty = unfenced (lifecycle/manual — no landed content).
+    public func release(
+        _ session: SessionID, paths: [String], requiredHeads: [CarbonHead] = []
+    ) async {
         let norm = Set(Self.normalize(paths))
         guard let keys = heldBySession[session] else { return }
         let dropped = keys.filter { norm.contains($0.path) }
         guard !dropped.isEmpty else { return }
         var remaining = keys
-        for k in dropped { holderOf[k] = nil; remaining.remove(k) }
+        for k in dropped {
+            holderOf[k] = nil
+            remaining.remove(k)
+            // Pessimistic: block the path until the fence resolves (below). Cheap when the
+            // fence is trivially satisfied — the common, landing-host case.
+            if !requiredHeads.isEmpty { releasing[k] = requiredHeads }
+        }
         heldBySession[session] = remaining.isEmpty ? nil : remaining
-        lockLog.notice("LOCKTRACE release session=\(session.rawValue, privacy: .public) paths=\(dropped.map(\.path).sorted().joined(separator: ","), privacy: .public) remaining=\(remaining.count)")
+        lockLog.notice("LOCKTRACE release session=\(session.rawValue, privacy: .public) paths=\(dropped.map(\.path).sorted().joined(separator: ","), privacy: .public) remaining=\(remaining.count) fenced=\(requiredHeads.isEmpty ? 0 : 1)")
+        for d in Set(dropped.map(\.domain)) {
+            appendLedger(
+                .released, domain: d, session: session,
+                paths: dropped.filter { $0.domain == d }.map(\.path),
+                requiredHeads: requiredHeads)
+        }
         emitLockEvent(session, .released(dropped.map(\.path).sorted()))
+        if !requiredHeads.isEmpty { await resolveFences(for: Array(dropped)) }
         for d in Set(dropped.map(\.domain)) { await poll(d) }
     }
 
     /// Release everything `session` holds and drop it from any queue (resuming `.cancelled` if it
-    /// was waiting). The mediated-merge / lifecycle / manual-button path.
-    public func releaseAll(_ session: SessionID) async {
+    /// was waiting). The mediated-merge / lifecycle / manual-button path. `requiredHeads` as in
+    /// `release(_:paths:requiredHeads:)` — set for landing-driven callers, empty otherwise.
+    public func releaseAll(_ session: SessionID, requiredHeads: [CarbonHead] = []) async {
         var domains = Set<LockDomain>()
+        var droppedKeys: [LockKey] = []
         if let keys = heldBySession[session] {
             lockLog.notice("LOCKTRACE releaseAll session=\(session.rawValue, privacy: .public) paths=\(keys.map(\.path).sorted().joined(separator: ","), privacy: .public)")
-            for k in keys { holderOf[k] = nil; domains.insert(k.domain) }
+            for k in keys {
+                holderOf[k] = nil
+                domains.insert(k.domain)
+                if !requiredHeads.isEmpty { releasing[k] = requiredHeads }
+                droppedKeys.append(k)
+            }
             heldBySession[session] = nil
+            for d in domains {
+                appendLedger(
+                    .released, domain: d, session: session,
+                    paths: droppedKeys.filter { $0.domain == d }.map(\.path),
+                    requiredHeads: requiredHeads)
+            }
             emitLockEvent(session, .released(keys.map(\.path).sorted()))
         } else {
             lockLog.notice("LOCKTRACE releaseAll session=\(session.rawValue, privacy: .public) held-nothing")
@@ -232,18 +325,82 @@ public actor LockManager {
             for w in q where w.session != session { survivors.append(w) }
             for w in q where w.session == session { w.continuation.resume(returning: .cancelled) }
             queues[d] = survivors.isEmpty ? nil : survivors
+            // The ledger must not keep a dead wait on the books: publish an empty release so
+            // the fold drops the session's queued entry.
+            if !domains.contains(d) {
+                appendLedger(.released, domain: d, session: session, paths: [])
+            }
             domains.insert(d)
         }
+        if !requiredHeads.isEmpty { await resolveFences(for: droppedKeys) }
         for d in domains { await poll(d) }
+    }
+
+    // MARK: Release fence (CARBON_SHARDING §17.4)
+
+    /// Re-check a set of fenced keys and free the ones whose heads this device now holds.
+    /// One fence check per distinct head set (releases batch their paths).
+    private func resolveFences(for keys: [LockKey]) async {
+        guard let fenceCheck else {
+            for k in keys { releasing[k] = nil }  // no fence wired ⇒ satisfied (degenerate case)
+            return
+        }
+        var verdicts: [[CarbonHead]: Bool] = [:]
+        for k in keys {
+            guard let heads = releasing[k] else { continue }
+            let satisfied: Bool
+            if let known = verdicts[heads] {
+                satisfied = known
+            } else {
+                satisfied = await fenceCheck(heads)
+                verdicts[heads] = satisfied
+            }
+            // Re-read: the map may have changed across the await (re-acquire cleared it).
+            if satisfied, releasing[k] != nil { releasing[k] = nil }
+        }
+    }
+
+    /// Re-check every fenced release — the host calls this when Carbon heads advance locally
+    /// (a chain synced, a manifest produced), so `releasing — syncing files` clears the
+    /// moment the content lands. Polls any domain a path freed in.
+    public func recheckFences() async {
+        guard !releasing.isEmpty else { return }
+        let keys = Array(releasing.keys)
+        await resolveFences(for: keys)
+        let freedDomains = Set(keys.filter { releasing[$0] == nil }.map(\.domain))
+        for d in freedDomains { await poll(d) }
+    }
+
+    /// Paths currently fenced (`releasing — syncing files`) in `domain`, for the viewer.
+    public func releasingPaths(in domain: LockDomain) -> [String] {
+        releasing.keys.filter { $0.domain == domain }.map(\.path).sorted()
+    }
+
+    /// Every fenced path across all domains (deduped, sorted) — the lock viewer's
+    /// `releasing — syncing files` row source (§17.4).
+    public func allReleasingPaths() -> [String] {
+        Set(releasing.keys.map(\.path)).sorted()
     }
 
     /// Seed held locks at launch (LOCKING §6) from the host's reconstruction (each live session's
     /// not-yet-landed files in its domain). Ownership only; grants each path to the first claimant
     /// and skips a path already held, so a stale double-claim can't overwrite.
     public func restore(_ locks: [PersistedLock]) {
+        var seeded: [LockDomain: [SessionID: [String]]] = [:]
         for l in locks {
             let key = LockKey(domain: LockDomain(l.domain), path: l.path)
-            if holderOf[key] == nil { grant([l.path], to: l.holder, in: LockDomain(l.domain)) }
+            if holderOf[key] == nil {
+                grant([l.path], to: l.holder, in: LockDomain(l.domain))
+                seeded[LockDomain(l.domain), default: [:]][l.holder, default: []].append(l.path)
+            }
+        }
+        // Publish the reconstruction (§17.7: launch reconstruction is kept on the authority
+        // and cross-checked against the ledger — divergence is corrected with follow-up
+        // events; these are those events).
+        for (domain, byHolder) in seeded {
+            for (holder, paths) in byHolder {
+                appendLedger(.acquired, domain: domain, session: holder, paths: paths.sorted())
+            }
         }
     }
 
@@ -296,6 +453,8 @@ public actor LockManager {
         for w in live {
             if reaped.contains(w.id) {
                 w.continuation.resume(returning: .cancelled)
+                // An empty release drops the dead session's queued entry from the fold.
+                appendLedger(.released, domain: domain, session: w.session, paths: [])
             } else {
                 survivors.append(w)
             }
@@ -314,6 +473,7 @@ public actor LockManager {
         for w in q {
             if isFree(w.delta, in: domain, for: w.session, alsoBlockedBy: reserved) {
                 grant(w.delta, to: w.session, in: domain)
+                appendLedger(.acquired, domain: domain, session: w.session, paths: w.delta.sorted())
                 reserved.formUnion(w.delta)
                 granted.append(w)
             } else {
@@ -343,7 +503,8 @@ public actor LockManager {
             .sorted { $0.session.rawValue < $1.session.rawValue }
         let waiters = (queues[domain] ?? [])
             .map { DomainLockState.Waiter(session: $0.session, delta: $0.delta.sorted()) }
-        return DomainLockState(holders: holders, waiters: waiters)
+        return DomainLockState(
+            holders: holders, waiters: waiters, releasing: releasingPaths(in: domain))
     }
 
     /// Whether `session` is currently queued anywhere (drives the "waiting" UI indicator).
@@ -446,14 +607,19 @@ public actor LockManager {
     // MARK: Helpers
 
     /// True when every path in `paths` is free in `domain` for `session`: no *other* session
-    /// holds an overlapping lock, and nothing reserved earlier in this pass overlaps. Overlap is
-    /// directory-aware (`ConflictDetector.pathsOverlap`), so `src/` blocks `src/x.swift`.
+    /// holds an overlapping lock, no overlapping release is still fenced (`releasing` — the
+    /// content hasn't landed here yet, §17.4), and nothing reserved earlier in this pass
+    /// overlaps. Overlap is directory-aware (`ConflictDetector.pathsOverlap`), so `src/`
+    /// blocks `src/x.swift`.
     private func isFree(
         _ paths: Set<String>, in domain: LockDomain, for session: SessionID,
         alsoBlockedBy reserved: Set<String> = []
     ) -> Bool {
         for p in paths {
             for (key, holder) in holderOf where key.domain == domain && holder != session {
+                if ConflictDetector.pathsOverlap(key.path, p) { return false }
+            }
+            for key in releasing.keys where key.domain == domain {
                 if ConflictDetector.pathsOverlap(key.path, p) { return false }
             }
             for r in reserved where ConflictDetector.pathsOverlap(r, p) { return false }
@@ -473,4 +639,38 @@ public actor LockManager {
     private static func normalize(_ files: [String]) -> Set<String> {
         Set(files.map(ConflictDetector.normalize).filter { !$0.isEmpty })
     }
+
+    /// Await every ledger append published so far (ordering is already guaranteed; this is
+    /// for callers — tests, shutdown quiesce — that need the ledger *durably* caught up).
+    public func ledgerQuiesce() async {
+        await ledgerTail?.value
+    }
 }
+
+/// One lock-table mutation for the ledger-append collaborator to publish (CARBON_SHARDING
+/// §17.2). The host resolves the owning project from `domain` and appends a
+/// `CarbonLockEvent` via `CarbonLockLedger.append`; records arrive in table-mutation order.
+public struct CarbonLockLedgerRecord: Sendable, Equatable {
+    public let kind: CarbonLockEvent.Kind
+    public let domain: LockDomain
+    public let session: SessionID?
+    public let paths: [String]
+    /// `released` only — the §17.4 fence (empty = unfenced lifecycle/manual release).
+    public let requiredHeads: [CarbonHead]
+
+    public init(
+        kind: CarbonLockEvent.Kind, domain: LockDomain, session: SessionID?,
+        paths: [String], requiredHeads: [CarbonHead] = []
+    ) {
+        self.kind = kind
+        self.domain = domain
+        self.session = session
+        self.paths = paths
+        self.requiredHeads = requiredHeads
+    }
+}
+
+/// The pre-§17 name (LOCKING §4/§7). The actor relocated into Carbon (CARBON_SHARDING §17.7)
+/// with its contract intact; existing call sites and the LOCKING §10 test matrix compile
+/// unchanged against the new home.
+public typealias LockManager = CarbonLockManager

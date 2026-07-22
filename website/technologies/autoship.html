@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Control — Nucleic</title>
-<meta name="description" content="Control is where the work runs — repos Nucleic manages end to end, agents sandboxed and observed, and the right machine summoned for every job. It unlocks Autoship, Orchestra, and nvrsion." />
-<meta property="og:title" content="Control — Nucleic" />
-<meta property="og:description" content="Control is where the work runs — repos Nucleic manages end to end, agents sandboxed and observed, and the right machine summoned for every job. It unlocks Autoship, Orchestra, and nvrsion." />
+<title>Autoship — Nucleic</title>
+<meta name="description" content="Flip the Ship toggle and finished agents merge their own work — queued per branch, conflict-aware, and never mid-task. Hands-off when you want it, safe by construction." />
+<meta property="og:title" content="Autoship — Nucleic" />
+<meta property="og:description" content="Flip the Ship toggle and finished agents merge their own work — queued per branch, conflict-aware, and never mid-task. Hands-off when you want it, safe by construction." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -123,15 +123,14 @@
   .rise.in{opacity:1;transform:none}
   @media (prefers-reduced-motion:reduce){.rise{opacity:1;transform:none;transition:none}}
 </style>
-
 </head>
-<body style="--accent:#8f6ae4">
+<body style="--accent:#5fa775">
 
 <header>
   <div class="wrap bar">
-    <a class="brand" href="/"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span><span class="fname">Control</span></a>
+    <a class="brand" href="/"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span><span class="fname">Autoship</span></a>
     <nav class="nav">
-      <a class="lk" href="/features.html">Features</a>
+      <a class="lk" href="/technologies.html">Technologies</a>
       <a class="lk" href="/support.html">Support</a>
       <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download</a>
     </nav>
@@ -141,34 +140,53 @@
 <section class="mhero">
   <div class="wrap">
     <div class="rise">
-      <div class="eyebrow">Control · the system layer</div>
-      <h1>Where the work<br/><span class="em">actually runs.</span></h1>
-      <p class="sub">Control is the fleet’s brain — the sandboxes, the machines, and the ground Nucleic owns. Agents work sealed off from your Mac, every move they make is accounted for, and a whole Linux box or a whole Mac is on call when a job needs one.</p>
+      
+      <div class="eyebrow">Autoship</div>
+      <h1>Work that’s done<br/><span class="em">ships itself.</span></h1>
+      <p class="sub">Flip one toggle and a session merges its own branch the moment its work is truly finished — never mid-task, never on top of someone else’s changes. No more babysitting the merge.</p>
     </div>
-    <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="A managed project inside a protected shield, its git activity observed"><path d="M320 40 L500 92 V196 C500 292 430 340 320 372 C210 340 140 292 140 196 V92 Z" fill="#fffdfb" stroke="#8f6ae4" stroke-width="2"/><path d="M320 40 L500 92 V196 C500 292 430 340 320 372 C210 340 140 292 140 196 V92 Z" fill="#8f6ae4" opacity="0.05"/><g transform="translate(232 108)"><rect x="0" y="0" width="176" height="70" rx="14" fill="#faf7f3" stroke="#e6ded4"/><ellipse cx="88" cy="20" rx="34" ry="9" fill="none" stroke="#181520" stroke-width="1.8"/><path d="M54 20v30c0 5 15.2 9 34 9s34-4 34-9V20" fill="none" stroke="#181520" stroke-width="1.8"/><text x="88" y="66" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="10.5" fill="#5b5560">managed clone</text></g><g transform="translate(236 208)"><circle cx="10" cy="10" r="10" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M6 10.5l2.6 2.6 5-5" fill="none" stroke="#5fa775" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="30" y="15" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">commit observed</text></g><g transform="translate(236 242)"><circle cx="10" cy="10" r="10" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M6 10.5l2.6 2.6 5-5" fill="none" stroke="#5fa775" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="30" y="15" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">merge observed</text></g><g transform="translate(236 276)"><circle cx="10" cy="10" r="10" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M6 10.5l2.6 2.6 5-5" fill="none" stroke="#5fa775" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="30" y="15" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">pull request observed</text></g><g transform="translate(300 322)"><rect x="0" y="6" width="40" height="26" rx="6" fill="none" stroke="#5b5560" stroke-width="1.8"/><path d="M8 12V8a12 12 0 0 1 24 0v4" fill="none" stroke="#5b5560" stroke-width="1.8"/></g></svg></div></div>
+    <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="Finished branches merging into a trunk through a queue, then shipped">
+    <path d="M60 96 C 200 96 240 200 360 200" fill="none" stroke="#5e9bd8" stroke-width="2.4"/><circle cx="60" cy="96" r="7" fill="#5e9bd8"/><path d="M60 200 C 200 200 240 200 360 200" fill="none" stroke="#c264ad" stroke-width="2.4"/><circle cx="60" cy="200" r="7" fill="#c264ad"/><path d="M60 304 C 200 304 240 200 360 200" fill="none" stroke="#5fa775" stroke-width="2.4"/><circle cx="60" cy="304" r="7" fill="#5fa775"/>
+    <line x1="360" y1="200" x2="560" y2="200" stroke="#181520" stroke-width="2.6"/>
+    <text x="60" y="80" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">done</text>
+    <text x="60" y="184" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">done</text>
+    <text x="60" y="288" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">done</text>
+    <g transform="translate(330 172)"><rect x="0" y="0" width="60" height="56" rx="12" fill="#fffdfb" stroke="#e6ded4"/><rect x="12" y="14" width="36" height="7" rx="3.5" fill="#e6ded4"/><rect x="12" y="26" width="36" height="7" rx="3.5" fill="#e6ded4"/><rect x="12" y="38" width="24" height="7" rx="3.5" fill="#e6ded4"/></g>
+    <text x="360" y="250" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="10.5" fill="#5b5560">merge queue</text>
+    <circle cx="560" cy="200" r="9" fill="#5fa775"/>
+    <g transform="translate(500 120)"><rect x="0" y="0" width="120" height="40" rx="10" fill="#fffdfb" stroke="#5fa775"/><path d="M20 20l5 5 9-10" fill="none" stroke="#5fa775" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="76" y="25" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="13" font-weight="600" fill="#181520">Shipped</text></g>
+    <path d="M560 191 L556 150" stroke="#e6ded4" stroke-width="1.6"/>
+    <text x="500" y="200" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">trunk</text>
+  </svg></div></div>
     <div class="scrollcue rise"><span>Scroll</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg></div>
   </div>
 </section>
 
 <section class="beat tint">
-  <div class="wrap split rev rise">
-    <div class="txt"><div class="eyebrow">Control projects</div><h2 class="bh">Contained.<br/>And accounted for.</h2><p class="bl">Hand Nucleic a repo and it takes the whole thing off your hands. From then on you get two things you can’t get by pointing an agent at a folder: agents work <strong>sealed off from your Mac</strong>, so nothing they run can reach your machine — and you know <strong>exactly what they did</strong> to your code, commit by commit, as it happens rather than after the fact. No firewall prompts, no open ports, no trust required.</p></div>
-    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="A managed project inside a protected shield, its git activity observed"><path d="M320 40 L500 92 V196 C500 292 430 340 320 372 C210 340 140 292 140 196 V92 Z" fill="#fffdfb" stroke="#8f6ae4" stroke-width="2"/><path d="M320 40 L500 92 V196 C500 292 430 340 320 372 C210 340 140 292 140 196 V92 Z" fill="#8f6ae4" opacity="0.05"/><g transform="translate(232 108)"><rect x="0" y="0" width="176" height="70" rx="14" fill="#faf7f3" stroke="#e6ded4"/><ellipse cx="88" cy="20" rx="34" ry="9" fill="none" stroke="#181520" stroke-width="1.8"/><path d="M54 20v30c0 5 15.2 9 34 9s34-4 34-9V20" fill="none" stroke="#181520" stroke-width="1.8"/><text x="88" y="66" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="10.5" fill="#5b5560">managed clone</text></g><g transform="translate(236 208)"><circle cx="10" cy="10" r="10" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M6 10.5l2.6 2.6 5-5" fill="none" stroke="#5fa775" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="30" y="15" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">commit observed</text></g><g transform="translate(236 242)"><circle cx="10" cy="10" r="10" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M6 10.5l2.6 2.6 5-5" fill="none" stroke="#5fa775" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="30" y="15" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">merge observed</text></g><g transform="translate(236 276)"><circle cx="10" cy="10" r="10" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M6 10.5l2.6 2.6 5-5" fill="none" stroke="#5fa775" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="30" y="15" font-family="'Space Grotesk',sans-serif" font-size="14" fill="#181520">pull request observed</text></g><g transform="translate(300 322)"><rect x="0" y="6" width="40" height="26" rx="6" fill="none" stroke="#5b5560" stroke-width="1.8"/><path d="M8 12V8a12 12 0 0 1 24 0v4" fill="none" stroke="#5b5560" stroke-width="1.8"/></g></svg></div><div class="fcap">managed · sandboxed · observed</div></div>
+  <div class="wrap split rise">
+    <div class="txt"><div class="eyebrow">What it does</div><h2 class="bh">Finished work,<br/>merged for you.</h2><p class="bl">Turn on <span class="ui">Ship</span> and, when the agent is genuinely done, its branch merges into your target on its own. Several finishing at once are lined up and merged one at a time, each against the latest state — so parallel work lands cleanly instead of clobbering itself.</p></div>
+    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="Finished branches merging into a trunk through a queue, then shipped">
+    <path d="M60 96 C 200 96 240 200 360 200" fill="none" stroke="#5e9bd8" stroke-width="2.4"/><circle cx="60" cy="96" r="7" fill="#5e9bd8"/><path d="M60 200 C 200 200 240 200 360 200" fill="none" stroke="#c264ad" stroke-width="2.4"/><circle cx="60" cy="200" r="7" fill="#c264ad"/><path d="M60 304 C 200 304 240 200 360 200" fill="none" stroke="#5fa775" stroke-width="2.4"/><circle cx="60" cy="304" r="7" fill="#5fa775"/>
+    <line x1="360" y1="200" x2="560" y2="200" stroke="#181520" stroke-width="2.6"/>
+    <text x="60" y="80" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">done</text>
+    <text x="60" y="184" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">done</text>
+    <text x="60" y="288" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">done</text>
+    <g transform="translate(330 172)"><rect x="0" y="0" width="60" height="56" rx="12" fill="#fffdfb" stroke="#e6ded4"/><rect x="12" y="14" width="36" height="7" rx="3.5" fill="#e6ded4"/><rect x="12" y="26" width="36" height="7" rx="3.5" fill="#e6ded4"/><rect x="12" y="38" width="24" height="7" rx="3.5" fill="#e6ded4"/></g>
+    <text x="360" y="250" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="10.5" fill="#5b5560">merge queue</text>
+    <circle cx="560" cy="200" r="9" fill="#5fa775"/>
+    <g transform="translate(500 120)"><rect x="0" y="0" width="120" height="40" rx="10" fill="#fffdfb" stroke="#5fa775"/><path d="M20 20l5 5 9-10" fill="none" stroke="#5fa775" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="76" y="25" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="13" font-weight="600" fill="#181520">Shipped</text></g>
+    <path d="M560 191 L556 150" stroke="#e6ded4" stroke-width="1.6"/>
+    <text x="500" y="200" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">trunk</text>
+  </svg></div><div class="fcap">queued per branch · against the live tip</div></div>
   </div>
 </section>
 
 <section class="beat center">
   <div class="wrap rise">
-    <div class="eyebrow">The right machine</div>
-    <h2 class="bh">A machine per job,<br/><span class="em">summoned on demand.</span></h2>
-    <p class="bl">Most work belongs in a fast, disposable Linux sandbox that starts in seconds. Some needs more: a full Linux VM with its own kernel, or an entire Mac an agent can build on, look at, and click through. Control picks the lightest thing that can do the job — and throws it away when the job is done. <a href="/features/virtualization.html">See the machines →</a></p>
-  </div>
-</section>
-
-<section class="beat tint">
-  <div class="wrap split rise">
-    <div class="txt"><div class="eyebrow">What it unlocks</div><h2 class="bh">The launchpad for<br/>hands-off work.</h2><p class="bl">Because a Control project is contained and its work is observed for certain, Nucleic can safely automate what would otherwise be reckless — <a href="/features/autoship.html">Autoship</a> merging finished branches, <a href="/features/orchestra.html">Orchestra</a> fanning one request out into a fleet, and <a href="/features/nvrsion.html">nvrsion</a> putting many agents on one shared trunk. Point an agent at an ordinary folder and you get none of it.</p></div>
-    <div class="figwrap"><div class="fig"><svg viewBox="0 60 640 295" role="img" aria-label="Control as the foundation under Autoship, Orchestra, and nvrsion"><g transform="translate(56 78)"><rect x="0" y="0" width="160" height="64" rx="14" fill="#fffdfb" stroke="#e6ded4"/><path d="M34 18 24 40h7l-1.2 10L41 30h-7z" fill="#5fa775"/><text x="96" y="38" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="15" fill="#181520">Autoship</text></g><g transform="translate(240 78)"><rect x="0" y="0" width="160" height="64" rx="14" fill="#fffdfb" stroke="#e6ded4"/><path d="M32 16c.6 5.4 2.2 7 7.6 7.6-5.4.6-7 2.2-7.6 7.6-.6-5.4-2.2-7-7.6-7.6 5.4-.6 7-2.2 7.6-7.6z" transform="translate(0 8)" fill="#d7a23f"/><text x="96" y="38" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="15" fill="#181520">Orchestra</text></g><g transform="translate(424 78)"><rect x="0" y="0" width="160" height="64" rx="14" fill="#fffdfb" stroke="#e6ded4"/><path d="M20 32c0-5 3.5-8.5 8-8.5s8 3.5 8 8.5 3.5 8.5 8 8.5 8-3.5 8-8.5-3.5-8.5-8-8.5-8 3.5-8 8.5" fill="none" stroke="#c264ad" stroke-width="2" stroke-linecap="round"/><text x="104" y="38" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="15" fill="#181520">nvrsion</text></g><g fill="none" stroke="#8f6ae4" stroke-width="1.6" opacity=".5"><path d="M136,146 V 196"/><path d="M320,146 V 196"/><path d="M504,146 V 196"/></g><rect x="56" y="200" width="528" height="86" rx="18" fill="#8f6ae4" fill-opacity=".07" stroke="#8f6ae4"/><text x="320" y="238" text-anchor="middle" font-family="'Space Grotesk',sans-serif" font-size="20" font-weight="600" fill="#181520">Nucleic Control</text><text x="320" y="264" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">managed · sandboxed · observed</text><text x="320" y="330" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">an ordinary folder unlocks none of it</text></svg></div><div class="fcap">autoship · orchestra · nvrsion</div></div>
+    <div class="eyebrow">Safe by construction</div>
+    <h2 class="bh">Conflicts fail loud —<br/><span class="em">never silent.</span></h2>
+    <p class="bl">A merge only fires on genuinely completed work. If one would conflict, Nucleic stops, leaves the branch untouched, flags it, and asks a human — then re-ships automatically once the path is clear. Hands-off when you want it, never reckless.</p>
+    
   </div>
 </section>
 
@@ -176,13 +194,13 @@
   <div class="wrap">
     <div class="head rise">
       <div class="kicker">Why it matters</div>
-      <h2 class="bh" style="margin-top:10px">Why unattended work<br/>needs Control.</h2>
+      <h2 class="bh" style="margin-top:10px">Close the loop on every session.</h2>
     </div>
     <div class="pgrid rise">
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg></div><h3>Sandboxed</h3><p>Each session’s work happens inside an isolated machine, not loose on yours.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg></div><h3>Known, not guessed</h3><p>You get the real record of what an agent did — not an after-the-fact reading of its transcript.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div><h3>Nothing exposed</h3><p>Agents reach Nucleic without ever touching the network — nothing to firewall, nothing to leak.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg></div><h3>Automation-ready</h3><p>The one path where Autoship, Orchestra, and nvrsion can safely run.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div><h3>Hands-off completion</h3><p>Start work, walk away, come back to it already merged.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 8v8M8 6h4a4 4 0 0 1 4 4"/></svg></div><h3>Orderly at scale</h3><p>Ten agents can finish and land their work in order without you refereeing.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg></div><h3>Only when truly done</h3><p>Never mid-task, never while the agent is still asking a question.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.3l2.4 2.4 4.6-4.9"/></svg></div><h3>You’re still in charge</h3><p>Opt-in per session — leave it off and review every change yourself.</p></div>
     </div>
   </div>
 </section>
@@ -191,8 +209,8 @@
   <div class="wrap rise">
     <div class="head">Keep exploring</div>
     <div class="morerow">
-    <a class="morecard" href="/support/nucleic-control.html">Setup guide: What is Nucleic Control?<span class="arw" aria-hidden="true">&rarr;</span></a>
-    <a class="morecard" href="/features/covalence.html">Covalence — running it anywhere on your mesh<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/technologies/control.html">Control — the path Autoship rides on<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/technologies/orchestra.html">Orchestra — one conductor, a fleet of players<span class="arw" aria-hidden="true">&rarr;</span></a>
     </div>
   </div>
 </section>
@@ -201,11 +219,11 @@
   <div class="wrap">
     <div class="panel rise">
       <div class="eyebrow">Open beta</div>
-      <h2>Let Nucleic hold the repo.</h2>
+      <h2>Let finished work ship itself.</h2>
       <p>Nucleic is in open beta. All it asks is macOS&nbsp;27 on Apple&nbsp;Silicon.</p>
       <div class="cta-row">
         <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
-        <a class="btn ghost" href="/features.html">All features</a>
+        <a class="btn ghost" href="/technologies.html">All technologies</a>
       </div>
       <div class="note">No account required · private by design · runs offline</div>
     </div>
@@ -217,7 +235,7 @@
     <div class="brand" style="font-size:15px"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span></div>
     <div class="foot-links">
       <a href="/">Home</a>
-      <a href="/features.html">Features</a>
+      <a href="/technologies.html">Technologies</a>
       <a href="/support.html">Support</a>
       <a href="/privacy.html">Privacy</a>
       <a href="/terms.html">Terms</a>

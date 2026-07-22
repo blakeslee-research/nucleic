@@ -355,6 +355,46 @@ struct GRDBMetadataStoreTests {
         #expect(try await store.loadActivityCache().isEmpty)
     }
 
+    @Test func toolSummariesRoundTripAndUpsert() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        let session = makeSession(projectID: project.id)
+        let other = makeSession(projectID: project.id)
+        try await store.saveProject(project)
+        try await store.saveSession(session)  // cache rows reference a real session (FK)
+        try await store.saveSession(other)
+
+        let gist = ToolSummaryCacheEntry(toolCallID: "call-1", kind: .gist, line: "ran the tests")
+        let block = ToolSummaryCacheEntry(
+            toolCallID: "call-1", kind: .block, line: "Ran the test suite",
+            inputs: "call-1\ncall-2")
+        try await store.saveToolSummaries([gist, block], sessionID: session.id)
+
+        // A block line and a gist share a `toolCallID` (the block is keyed by its first call),
+        // so `kind` is part of the key — both rows survive.
+        let loaded = try await store.loadToolSummaries(sessionID: session.id)
+        #expect(Set(loaded.map(\.kind)) == [.gist, .block])
+        #expect(loaded.first { $0.kind == .block } == block)
+        #expect(loaded.first { $0.kind == .gist } == gist)
+
+        // Scoped per session: another chat's lines are never served here.
+        #expect(try await store.loadToolSummaries(sessionID: other.id).isEmpty)
+
+        // Re-merging a grown block replaces the line in place (upsert on the same key) and
+        // carries the wider input cursor, rather than duplicating the row.
+        let regrown = ToolSummaryCacheEntry(
+            toolCallID: "call-1", kind: .block, line: "Ran the tests, then linted",
+            inputs: "call-1\ncall-2\ncall-3")
+        try await store.saveToolSummaries([regrown], sessionID: session.id)
+        let after = try await store.loadToolSummaries(sessionID: session.id)
+        #expect(after.count == 2)
+        #expect(after.first { $0.kind == .block } == regrown)
+
+        // Pure cache — it cascades away with its session (ON DELETE CASCADE).
+        try await store.deleteSession(id: session.id)
+        #expect(try await store.loadToolSummaries(sessionID: session.id).isEmpty)
+    }
+
     // MARK: - Session transfer (v23)
 
     @Test func movedColumnsRoundTrip() async throws {

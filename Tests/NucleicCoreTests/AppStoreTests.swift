@@ -1384,10 +1384,75 @@ struct AppStoreTests {
         await waitFor { !store2.openTranscript.isEmpty }
         let group = try #require(TranscriptProjection.toolGroups(store2.openTranscript).first)
         #expect(group.calls.count == 2)
-        // History fires no AI work, but it IS seeded with its heuristic line up front, so the
-        // view shows a finished line immediately instead of a placeholder that would otherwise
-        // spin forever waiting on an AI summary that's never generated.
+        // History fires no AI work: the line comes back from the persisted cache (the first
+        // launch's heuristic-backed line), not from `MapReduceIntelligence` — which would have
+        // written "MERGED[…]" had the reopen re-summarized.
+        await waitFor { store2.bashBlockLine("t1") != nil }
         #expect(store2.bashBlockLine("t1") == "Ran swift build, swift test")
+    }
+
+    @Test func bashSummariesPersistAcrossLaunches() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: [])))
+                for (id, cmd) in [("t1", "swift build"), ("t2", "swift test")] {
+                    let call = ToolCall(toolCallID: id, name: "Bash", input: ["command": .string(cmd)])
+                    e.emit(.toolCallStarted(call))
+                    e.emit(.toolCallCompleted(call))
+                    e.emit(.toolResult(ToolResult(toolCallID: id, content: "ok", isError: false)))
+                }
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        // First launch: the block is summarized live, producing a distinctive AI line.
+        let sessionID: SessionID
+        do {
+            let db = try GRDBMetadataStore(path: dbPath)
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+            store.intelligence = MapReduceIntelligence()
+            let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+            sessionID = try await store.createSession(in: project, title: "builds", prompt: "go")
+            store.openSessionID = sessionID
+            await store.awaitOpenSessionSettled()
+            #expect(store.bashBlockLine("t1") == "MERGED[gist(swift build) | gist(swift test)]")
+
+            // Reopening within the same run also reuses the cache rather than re-summarizing:
+            // this chat was created this run, so it has no "history" baseline to skip on — the
+            // persisted lines are the only thing standing between a reopen and a fresh
+            // map→reduce over the whole transcript.
+            store.openSessionID = nil
+            store.openSessionID = sessionID
+            await store.awaitOpenSessionSettled()
+            #expect(store.bashBlockLine("t1") == "MERGED[gist(swift build) | gist(swift test)]")
+        }
+
+        // Second launch: a fresh store over the same DB + transcripts, with an intelligence
+        // that would produce a *different* line if anything re-summarized. The cached line
+        // comes back verbatim, and no model call is made.
+        let db2 = try GRDBMetadataStore(path: dbPath)
+        let store2 = AppStore(
+            database: db2, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
+        let intel = RecordingBashIntelligence()
+        store2.intelligence = intel
+        await store2.loadProjects()
+        await store2.loadSessions()
+        store2.openSessionID = sessionID
+        await waitFor { store2.bashBlockLine("t1") != nil }
+        #expect(store2.bashBlockLine("t1") == "MERGED[gist(swift build) | gist(swift test)]")
+        #expect(intel.gistedCommands.get().isEmpty)
     }
 
     @Test func todoDispatchSpawnsAndOpensSession() async throws {

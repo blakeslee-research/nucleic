@@ -246,16 +246,16 @@ public struct MacVMBaseProgress: Sendable, Equatable {
     public func label(for os: GuestOS) -> String {
         switch (phase, os) {
         case (.downloadingRestoreImage, .macOS): return "Downloading macOS restore image"
-        case (.downloadingRestoreImage, .linux): return "Downloading the Linux kernel + root filesystem"
+        case (.downloadingRestoreImage, .linux): return "Downloading the narOS kernel + root filesystem"
         case (.installing, .macOS): return "Installing macOS into the base VM"
         case (.installing, .linux): return "Assembling the root filesystem"
         case (.firstBootSetup, _): return "Setting up the guest account (first boot, unattended)"
         case (.provisioning, .macOS): return "Installing the dev toolchain (Xcode, simulators, node, python)"
-        case (.provisioning, .linux): return "Installing the Linux desktop + toolchain"
+        case (.provisioning, .linux): return "Installing the narOS desktop + toolchain"
         case (.installingAgent, _): return "Installing the in-guest agent + computer-use permissions"
         case (.finalizing, _): return "Finalizing the base image"
         case (.ready, .macOS): return "Base macOS image ready"
-        case (.ready, .linux): return "Base Linux image ready"
+        case (.ready, .linux): return "Base narOS image ready"
         }
     }
 }
