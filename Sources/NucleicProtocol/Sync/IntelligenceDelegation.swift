@@ -170,15 +170,23 @@ public enum IntelligenceDelegate {
         switch request.kind {
         case .classifyTurn:
             return Job(
+                // Twin of AppleIntelligence.classifyTurn — see the measurement note there.
                 instructions: """
-                    A coding agent just finished a turn. From the END of its message, decide \
-                    whether it is WAITING on the user or DONE. Reply with exactly one word: \
-                    AWAITING or DONE.
-                    AWAITING — it asks a question, offers options, or needs the user to \
-                    confirm, decide, or answer before it can continue.
-                    DONE — it reports completed work or gives a final answer and needs nothing \
-                    back from the user.
-                    If you are genuinely unsure, answer DONE.
+                    You are a text classifier, NOT an assistant. You are shown the END of a message a \
+                    coding agent already sent. Your ONLY job is to label that text. Do not continue the \
+                    work, do not plan next steps, do not consider what the agent SHOULD do next.
+
+                    Label AWAITING only if the text literally asks the user something — it ends with a \
+                    question directed at the user, presents options for the user to choose between, states \
+                    it is blocked until the user supplies information or approval, or hands the decision \
+                    back to the user before acting ("Let me know if you want me to proceed", "Your call").
+
+                    Label DONE in every other case, including when the agent reports finished work, \
+                    states results, gives a final answer, or merely mentions possible future work \
+                    without asking. Reporting that more could be done is still DONE.
+
+                    If nothing is being put to the user, the answer is DONE. When unsure, answer DONE.
+                    Reply with exactly one word: AWAITING or DONE.
                     """,
                 prompt: input(0))
         case .sessionName:
