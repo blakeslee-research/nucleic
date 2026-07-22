@@ -254,62 +254,17 @@ jobs:
   # way, 2026-07): `wrangler deploy` diffs the container application by its image REFERENCE
   # STRING — an unchanged mutable tag like `:v1` reports "no changes" and creates NO rollout,
   # even when the registry tag now points at a new digest. Production runners then boot stale
-  # images forever (the "Mac Runner"/clone-failed incident). So this job rewrites the
-  # wrangler.jsonc image reference to the exact digest build-push captured before deploying;
-  # the reference changes whenever the image content does, which is what forces the rollout.
-  # (Same concurrency group as runner-deploy.yml so the two deploys never interleave.)
+  # images forever (the "Mac Runner"/clone-failed incident). So the deploy pins wrangler.jsonc
+  # to the exact digest build-push captured; the reference changes whenever the image content
+  # does, which is what forces the rollout.
+  #
+  # The deploy itself is runner-deploy.yml, called as a reusable workflow: this used to be a
+  # verbatim second copy of that job, and the two had already drifted. runner-deploy.yml owns
+  # the shared `runner-worker-deploy` concurrency group, so a code deploy and this image
+  # rollout still cannot interleave.
   deploy-worker:
-    name: pin Worker to the pushed digest + deploy
     needs: build-push
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    concurrency:
-      group: runner-worker-deploy
-      cancel-in-progress: false
-    defaults:
-      run:
-        working-directory: cloud/nucleic-runner
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      # No lockfile in cloud/nucleic-runner (dev deps only, pinned exactly in package.json).
-      - run: npm install
-      - name: Pin the containers image to the pushed digest
-        # Rewrite `…/nucleic-runner:<tag>` → `…/nucleic-runner@sha256:<digest>` in
-        # wrangler.jsonc (not committed — the checked-in file keeps the human-readable tag).
-        # The grep both asserts the rewrite landed and guards against a future edit that
-        # reshapes the image line so the sed silently stops matching.
-        run: |
-          digest="${{ needs.build-push.outputs.image_digest }}"
-          test -n "$digest"
-          sed -i -E "s#(\"image\": \"registry\\.cloudflare\\.com/[^\"]+/nucleic-runner)[:@][^\"]+#\\1@${digest}#" wrangler.jsonc
-          grep -F "@${digest}" wrangler.jsonc
-      - name: Test + typecheck + dry-run
-        run: npm test && npm run typecheck && npm run check
-      - name: Deploy (rolls out the pushed digest)
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          set -o pipefail
-          npm run deploy 2>&1 | tee /tmp/deploy.log
-          # Staleness guard: the deploy must have considered the container application at all.
-          # With a digest-pinned reference, "no changes" is only possible when production
-          # already runs exactly this digest — so either outcome (rollout started, or
-          # already-current) is success; the failure mode is the app never being mentioned.
-          if ! grep -q "nucleic-runner-runnercontainer" /tmp/deploy.log; then
-            echo "::error::wrangler deploy never mentioned the container application — the containers block may have been dropped or renamed; the pushed image was NOT rolled out"
-            exit 1
-          fi
-          if grep -q "no changes" /tmp/deploy.log; then
-            echo "container application already runs the pushed digest (no rollout needed)"
-          else
-            echo "rollout created for the pushed digest"
-          fi
-      - name: Live health check
-        run: |
-          code=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' https://runner.nucleic.blakeslee.xyz/health)
-          echo "health: HTTP $code"
-          test "$code" = 200
+    uses: ./.github/workflows/runner-deploy.yml
+    with:
+      digest: ${{ needs.build-push.outputs.image_digest }}
+    secrets: inherit
