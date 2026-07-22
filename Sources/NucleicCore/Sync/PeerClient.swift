@@ -90,6 +90,12 @@ public actor PeerClient {
         /// Whether relay sessions attempt the direct-path upgrade (Covalence direct, SYNC
         /// §3.3). Defaults to the platform + kill-switch truth; tests can force it off.
         public var directEnabled: Bool
+        /// Whether this device mirrors Carbon shards (CARBON_SHARDING §5.1) — true for Macs
+        /// and runners (mandatory, D17); the field exists so a test/minimal client can stand
+        /// down.
+        public var mirrorsCarbon: Bool
+        /// D4: pinned always-on member (runners default true; a user may pin a Mac).
+        public var alwaysOn: Bool
 
         public init(
             deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
@@ -97,7 +103,9 @@ public actor PeerClient {
             intelligenceProfile: IntelligenceWorkerProfile? = nil,
             maxReconnectDelay: Duration = .seconds(30),
             idleRecheckDelay: Duration = .seconds(30),
-            directEnabled: Bool = DirectPathSetting.platformSupported && DirectPathSetting.enabled()
+            directEnabled: Bool = DirectPathSetting.platformSupported && DirectPathSetting.enabled(),
+            mirrorsCarbon: Bool = true,
+            alwaysOn: Bool = false
         ) {
             self.deviceID = deviceID
             self.deviceLabel = deviceLabel
@@ -107,6 +115,8 @@ public actor PeerClient {
             self.maxReconnectDelay = maxReconnectDelay
             self.idleRecheckDelay = idleRecheckDelay
             self.directEnabled = directEnabled
+            self.mirrorsCarbon = mirrorsCarbon
+            self.alwaysOn = alwaysOn
         }
 
         /// The `WireClientCapabilities` every dial advertises (pair + reconnect share it).
@@ -116,7 +126,11 @@ public actor PeerClient {
                 canProvideIntelligence: intelligenceProfile != nil,
                 intelligenceProfile: intelligenceProfile,
                 canCast: true,
-                canDirectConnect: directEnabled)
+                canDirectConnect: directEnabled,
+                // Carbon replication (CARBON_SHARDING §5.1): Macs + runners mirror; alwaysOn
+                // marks pinned members (runners default true — D4).
+                canMirrorCarbon: mirrorsCarbon,
+                alwaysOn: alwaysOn)
         }
     }
 

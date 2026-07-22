@@ -1,0 +1,333 @@
+import Foundation
+import NucleicProtocol
+
+/// The host-side Carbon orchestrator `AppStore` owns (docs/CARBON_SHARDING.md §15 phase 3):
+/// one store + key custody + producer + (when the mesh is up) a sync coordinator, behind a
+/// small surface so `AppStore`'s own footprint stays glue-sized. Carbon is **mandatory**
+/// (D17): the producer runs whenever the app runs — a mesh of one still snapshots locally
+/// (that alone powers the restore browser); replication activates when peers exist.
+///
+/// `AppStore` resolves *what* to snapshot (live sessions, their projects) each pass and hands
+/// it in as plain inputs; this service owns cadence, enrollment gating, key custody, and the
+/// produce → head-advance pipeline. Enrollment is per-repo-shape *inability*, never a
+/// preference (§17.6): shallow/partial/LFS repos surface `blocked(reason)` and are skipped.
+@MainActor
+public final class CarbonService {
+    // MARK: - Inputs (resolved by AppStore per pass)
+
+    public struct ProjectInput: Sendable {
+        public let uuid: UUID
+        public let rootPath: String
+        public let defaultBranch: String
+
+        public init(uuid: UUID, rootPath: String, defaultBranch: String) {
+            self.uuid = uuid
+            self.rootPath = rootPath
+            self.defaultBranch = defaultBranch
+        }
+    }
+
+    public struct SessionInput: Sendable {
+        public let sessionID: String
+        public let worktreePath: String
+        public let branch: String
+        public let baseSHA: String?
+        public let project: ProjectInput
+        /// The agent CLI's resume file + its backend session id, when the session has one —
+        /// the `nativeTranscript` stream's source (§6.5).
+        public let nativeTranscriptURL: URL?
+        public let backendSessionID: String?
+
+        public init(
+            sessionID: String, worktreePath: String, branch: String, baseSHA: String?,
+            project: ProjectInput, nativeTranscriptURL: URL? = nil,
+            backendSessionID: String? = nil
+        ) {
+            self.sessionID = sessionID
+            self.worktreePath = worktreePath
+            self.branch = branch
+            self.baseSHA = baseSHA
+            self.project = project
+            self.nativeTranscriptURL = nativeTranscriptURL
+            self.backendSessionID = backendSessionID
+        }
+    }
+
+    public enum Enrollment: Sendable, Equatable {
+        case enrolled
+        /// An honest inability (repo shape), not an opt-out — surfaced, never silent (§13).
+        case blocked(reason: String)
+    }
+
+    // MARK: - State
+
+    public let store: CarbonShardStore
+    public let custody: CarbonKeyCustody
+    private let snapshotter: CarbonSnapshotter
+    private let git: GitRunner
+    private let ownerDeviceID: @MainActor () -> String
+    /// The resuscitation-fence stamp (spec §10). Constant 1 until the fence ships (phase 4),
+    /// which will thread the real per-session generation through here.
+    private let ownerGeneration: UInt64 = 1
+
+    private var cadences: [String: CarbonCadence] = [:]
+    private var lastTicked: [String: Date] = [:]
+    private var enrollment: [UUID: Enrollment] = [:]
+    /// The project-identity triple per enrolled project (§6.3 `project`), probed once —
+    /// `normalizedRemote == nil` is what marks a project `localOnly` (D9).
+    private var projectRefs: [UUID: CarbonManifest.ProjectRef] = [:]
+    /// The mesh replication half — non-nil only while the peer client is up.
+    private(set) var coordinator: CarbonSyncCoordinator?
+    /// Fired on every locally produced manifest so `AppStore` can push `carbonHeadAdvanced`
+    /// to connected mirrors (§8.2 step 1).
+    public var onHeadAdvanced: (@MainActor (CarbonHead) -> Void)?
+
+    public init(
+        root: URL, git: GitRunner = GitRunner(),
+        escrow: (@Sendable (CarbonCrypto.ProjectKey, UUID) throws -> Void)? = nil,
+        recover: (@Sendable (UUID) throws -> CarbonCrypto.ProjectKey?)? = nil,
+        ownerDeviceID: @escaping @MainActor () -> String
+    ) {
+        let custody = CarbonKeyCustody(root: root, escrow: escrow, recover: recover)
+        self.custody = custody
+        self.git = git
+        self.ownerDeviceID = ownerDeviceID
+        self.store = CarbonShardStore(root: root, keyProvider: { custody.key(for: $0) })
+        self.snapshotter = CarbonSnapshotter(
+            git: git, store: store, keyProvider: { custody.key(for: $0) })
+    }
+
+    // MARK: - Enrollment (§3 gate; §17.6 honesty)
+
+    /// Cached per launch; the shape of a repo doesn't change under us in ways worth polling.
+    public func enrollmentState(for project: ProjectInput) async -> Enrollment {
+        if let cached = enrollment[project.uuid] { return cached }
+        let state: Enrollment
+        do {
+            let probe = TransferGitProbe(git: git)
+            let shape = try await probe.repoShape(rootPath: project.rootPath)
+            if shape.isShallow {
+                state = .blocked(reason: "shallow clone")
+            } else if shape.isPartialClone {
+                state = .blocked(reason: "partial clone")
+            } else if shape.usesLFS {
+                state = .blocked(reason: "Git LFS")
+            } else {
+                state = .enrolled
+            }
+        } catch {
+            state = .blocked(reason: "repo probe failed")
+        }
+        enrollment[project.uuid] = state
+        return state
+    }
+
+    /// The manifest `project` block (identity triple + localOnly), probed once per project.
+    private func projectRef(for project: ProjectInput) async -> CarbonManifest.ProjectRef {
+        if let cached = projectRefs[project.uuid] { return cached }
+        let identity = try? await TransferGitProbe(git: git).repoIdentity(
+            rootPath: project.rootPath)
+        let ref = CarbonManifest.ProjectRef(
+            uuid: project.uuid, rootCommitSHA: identity?.rootCommitSHA,
+            normalizedRemote: identity?.normalizedRemote,
+            localOnly: identity?.normalizedRemote == nil)
+        projectRefs[project.uuid] = ref
+        return ref
+    }
+
+    // MARK: - Producer driving (§6.4 cadence, owner-side only)
+
+    /// A turn boundary / user input / file event for `sessionID` — reset its cadence so the
+    /// next `tick` captures immediately (D8: turn boundaries always snapshot).
+    public func noteActivity(sessionID: String) {
+        cadences[sessionID, default: CarbonCadence()].recordActivity()
+        lastTicked[sessionID] = nil
+    }
+
+    /// One producer pass: snapshot every due session (worktree + history + native streams)
+    /// and extend each involved project's base-branch history chain. `AppStore` calls this on
+    /// its ticker and after turn boundaries; sessions mid-transfer/integrate are excluded by
+    /// the caller (§6 quiesce). Enrollment-blocked projects are skipped (honestly, cached).
+    public func tick(sessions: [SessionInput], now: Date = Date()) async {
+        var touchedProjects: [UUID: ProjectInput] = [:]
+        for session in sessions {
+            guard await enrollmentState(for: session.project) == .enrolled else { continue }
+            guard custodyKeyEnsured(for: session.project) else { continue }
+            touchedProjects[session.project.uuid] = session.project
+
+            let cadence = cadences[session.sessionID, default: CarbonCadence()]
+            if let last = lastTicked[session.sessionID],
+                now.timeIntervalSince(last) < cadence.interval
+            {
+                continue
+            }
+            lastTicked[session.sessionID] = now
+            await produce(for: session)
+        }
+        for project in touchedProjects.values {
+            await produceProjectBaseHistory(project)
+        }
+    }
+
+    /// Immediate single-session capture (turn boundary — always snapshots, D8).
+    public func tickSession(_ session: SessionInput) async {
+        guard await enrollmentState(for: session.project) == .enrolled,
+            custodyKeyEnsured(for: session.project)
+        else { return }
+        noteActivity(sessionID: session.sessionID)
+        lastTicked[session.sessionID] = Date()
+        await produce(for: session)
+        await produceProjectBaseHistory(session.project)
+    }
+
+    private func produce(for session: SessionInput) async {
+        let ref = await projectRef(for: session.project)
+        let context = CarbonSnapshotter.SessionContext(
+            sessionID: session.sessionID, worktreePath: session.worktreePath,
+            branch: session.branch, baseSHA: session.baseSHA, project: ref,
+            ownerDeviceID: ownerDeviceID(), ownerGeneration: ownerGeneration)
+
+        // Session-branch history first (the D1 coupling: snapshot packs assume the tip's
+        // objects are independently sharded).
+        let originSafe = await originSafeSHA(
+            project: session.project, ref: ref, baseSHA: session.baseSHA,
+            repoPath: session.worktreePath)
+        if let id = try? await snapshotter.snapshotHistory(
+            project: ref, sessionID: session.sessionID,
+            repoPath: session.worktreePath, ref: "refs/heads/\(session.branch)",
+            baseSHA: session.baseSHA, originSafeSHA: originSafe,
+            ownerDeviceID: ownerDeviceID(), ownerGeneration: ownerGeneration), id != nil
+        {
+            await announceHead(
+                stream: .history, sessionID: session.sessionID, project: session.project.uuid)
+        }
+
+        var cadence = cadences[session.sessionID, default: CarbonCadence()]
+        switch (try? await snapshotter.snapshotWorktree(context)) ?? .clean {
+        case .snapshotted:
+            cadence.recordSnapshot()
+            await announceHead(
+                stream: .worktreeSnapshot, sessionID: session.sessionID,
+                project: session.project.uuid)
+        case .clean, .identical:
+            cadence.recordNoOp()
+        case .abortedTipMoved:
+            cadence.recordActivity()  // a ship raced us — come back hot
+        }
+        cadences[session.sessionID] = cadence
+
+        if let fileURL = session.nativeTranscriptURL, let backendID = session.backendSessionID {
+            if let id = try? await snapshotter.snapshotNativeTranscript(
+                context: context, fileURL: fileURL, backendSessionID: backendID), id != nil
+            {
+                await announceHead(
+                    stream: .nativeTranscript, sessionID: session.sessionID,
+                    project: session.project.uuid)
+            }
+        }
+    }
+
+    /// The per-project base chain (§3.2 as amended): the local default branch's delta over
+    /// origin — what the §17.4 release fence will ride. localOnly projects shard everything.
+    private func produceProjectBaseHistory(_ project: ProjectInput) async {
+        let ref = await projectRef(for: project)
+        let originSafe = ref.localOnly ? nil : await lastKnownOriginDefault(project)
+        if let id = try? await snapshotter.snapshotHistory(
+            project: ref, sessionID: nil, repoPath: project.rootPath,
+            ref: "refs/heads/\(project.defaultBranch)", originSafeSHA: originSafe,
+            ownerDeviceID: ownerDeviceID(), ownerGeneration: ownerGeneration), id != nil
+        {
+            await announceHead(stream: .history, sessionID: nil, project: project.uuid)
+        }
+    }
+
+    /// §6.6 `originSafeSHA` for a session chain: the fork base when origin provably has it,
+    /// else origin's last-known default tip, else nothing (ship everything reachable).
+    private func originSafeSHA(
+        project: ProjectInput, ref: CarbonManifest.ProjectRef, baseSHA: String?, repoPath: String
+    ) async -> String? {
+        if ref.localOnly { return nil }
+        guard let originDefault = await lastKnownOriginDefault(project) else { return nil }
+        if let baseSHA {
+            let isAncestor = try? await git.run(
+                ["merge-base", "--is-ancestor", baseSHA, originDefault], in: repoPath)
+            if isAncestor?.status == 0 { return baseSHA }
+        }
+        return originDefault
+    }
+
+    /// The remote-tracking ref as of the last real fetch/clone/push — never fetched here
+    /// (§6.6: no new network ops on the producer path).
+    private func lastKnownOriginDefault(_ project: ProjectInput) async -> String? {
+        let result = try? await git.run(
+            ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/\(project.defaultBranch)"],
+            in: project.rootPath)
+        guard let result, result.ok else { return nil }
+        let sha = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sha.isEmpty ? nil : sha
+    }
+
+    private func custodyKeyEnsured(for project: ProjectInput) -> Bool {
+        _ = custody.ensureKey(for: project.uuid)
+        return custody.key(for: project.uuid) != nil
+    }
+
+    private func announceHead(stream: CarbonStreamKind, sessionID: String?, project: UUID) async {
+        let key = CarbonStreamKey(projectUUID: project, stream: stream, sessionID: sessionID)
+        guard let head = await store.heads(projectUUID: project)[key] else { return }
+        onHeadAdvanced?(head)
+    }
+
+    // MARK: - Replication (mesh-up wiring; §8.2)
+
+    /// Bind the sync coordinator to live peer transport (called when the peer client starts;
+    /// torn down with it). Idempotent per activation.
+    public func activateReplication(transport: CarbonSyncCoordinator.PeerTransport) {
+        coordinator = CarbonSyncCoordinator(
+            store: store, keyProvider: { [custody] in custody.key(for: $0) },
+            transport: transport)
+    }
+
+    public func deactivateReplication() {
+        coordinator = nil
+    }
+
+    /// A peer pushed a head (via `PeerClient`'s observer) — chain-sync it, falling through to
+    /// the other reachable members.
+    public func observePeerHead(_ head: CarbonHead, from deviceID: String, candidates: [String]) async {
+        await coordinator?.observeHeadAdvanced(head, from: deviceID, candidates: candidates)
+    }
+
+    /// Reconcile all chains against `peers` (connect/presence-change/ticker — §8.2 step 4).
+    public func reconcile(peers: [String]) async {
+        guard let coordinator else { return }
+        await coordinator.reconcile(projectUUID: nil, peers: peers)
+    }
+
+    // MARK: - Serving (the SyncHostBridge surface)
+
+    /// A stable UUID for a legacy non-UUID project id: the first 16 bytes of its SHA-256,
+    /// version/variant-stamped — every member derives the same key for the same project.
+    public nonisolated static func derivedUUID(fromLegacyID id: String) -> UUID {
+        let hex = Array(CarbonCrypto.blobID(Data(id.utf8)).utf8)  // 64 lowercase hex chars
+        func nibble(_ c: UInt8) -> UInt8 { c >= 0x61 ? c - 0x57 : c - 0x30 }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<16 { bytes[i] = nibble(hex[i * 2]) << 4 | nibble(hex[i * 2 + 1]) }
+        bytes[6] = (bytes[6] & 0x0F) | 0x40  // version 4
+        bytes[8] = (bytes[8] & 0x3F) | 0x80  // RFC 4122 variant
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
+    public func headsSnapshot(projectUUID: UUID?) async -> [CarbonHead] {
+        if let projectUUID {
+            return Array(await store.heads(projectUUID: projectUUID).values)
+        }
+        var all: [CarbonHead] = []
+        for uuid in await store.knownProjects() {
+            all.append(contentsOf: await store.heads(projectUUID: uuid).values)
+        }
+        return all
+    }
+}

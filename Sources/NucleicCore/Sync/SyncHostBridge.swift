@@ -443,4 +443,9 @@ public enum HostBroadcast: Sendable {
     /// connected device as `HostMsg.settings` so the mesh converges on one truth (the value
     /// also rides `Welcome.settings` at connect time).
     case settings(SyncedSettings)
+    /// This host produced a new Carbon manifest (CARBON_SHARDING §8.2 step 1) — fanned out as
+    /// `HostMsg.carbonHeadAdvanced` to clients that advertised `canMirrorCarbon` (Macs and
+    /// runners; never phones, D13). Mirrors pull-fetch what they lack; a missed push is healed
+    /// by the reconcile pass (heads are state).
+    case carbonHeadAdvanced(CarbonHead)
 }

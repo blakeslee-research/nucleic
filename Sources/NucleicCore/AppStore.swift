@@ -871,6 +871,29 @@ public final class AppStore: ConflictArbiter {
     private var transcriptSyncCoordinator: TranscriptSyncCoordinator?
     private var transcriptSyncTicker: Task<Void, Never>?
 
+    /// The Carbon data layer (docs/CARBON_SHARDING.md) — mandatory, always-on (D17): shards
+    /// every enrolled project's session state into the local store on a cadence, and
+    /// replicates to the mesh when peers exist. A sibling of the transcript mirror root.
+    /// Keychain escrow is bound on Darwin only (Linux runners receive keys via the credential
+    /// mesh, phase 5); tests construct their own `CarbonService` with nil escrow.
+    @ObservationIgnored lazy var carbonService: CarbonService = {
+        let root = transcriptsDir.deletingLastPathComponent()
+            .appendingPathComponent("carbon", isDirectory: true)
+        #if canImport(Security)
+        return CarbonService(
+            root: root,
+            escrow: { key, uuid in try CarbonKeyEscrow.escrow(key, projectUUID: uuid) },
+            recover: { uuid in try CarbonKeyEscrow.recover(projectUUID: uuid) },
+            ownerDeviceID: { [weak self] in self?.syncHostID ?? "local" })
+        #else
+        return CarbonService(
+            root: root, ownerDeviceID: { [weak self] in self?.syncHostID ?? "local" })
+        #endif
+    }()
+    /// The producer's drive loop (§6.4) — started once on launch (`startCarbonProducer`),
+    /// independent of the mesh: a mesh of one still snapshots locally.
+    private var carbonTicker: Task<Void, Never>?
+
     /// Autoship merge queue: serializes per-target merges of finished autoship sessions.
     /// Created here; its integrator + status observer are wired in `activateConflictArbitration`.
     private let mergeQueue = MergeQueue()
@@ -7654,6 +7677,19 @@ public final class AppStore: ConflictArbiter {
             await loadDashboard()
             broadcast(.dashboard(await dashboardSnapshot()))
         }
+        // Carbon (CARBON_SHARDING §6.4, D8): a turn boundary ALWAYS snapshots — capture this
+        // session's fresh state now rather than waiting out the cadence, so the mesh-durable
+        // copy reflects the turn the user just watched finish. Off the ingest hot path.
+        if sawRunFinished, carbonTicker != nil {
+            Task { [weak self] in
+                guard let self else { return }
+                if let input = await self.carbonSessionInputs()
+                    .first(where: { $0.sessionID == sessionID.rawValue })
+                {
+                    await self.carbonService.tickSession(input)
+                }
+            }
+        }
 
         // A `toolCallInputDelta` streams a tool call's argument JSON one fragment at a time.
         // The transcript projection deliberately ignores these (the tool name shows on start,
@@ -8864,6 +8900,9 @@ public final class AppStore: ConflictArbiter {
     /// main startup path — the tailnet branch can block on a browser login for minutes, and
     /// `startSyncServer` is single-flight.
     public func resumeRemoteAccess() async {
+        // Carbon (D17, mandatory): the producer runs from launch, mesh or no mesh — local
+        // snapshots alone bound the crash-loss window and power the restore browser.
+        startCarbonProducer()
         await startSyncServer()
     }
 
@@ -9744,6 +9783,9 @@ public final class AppStore: ConflictArbiter {
         transcriptSyncTicker?.cancel()
         transcriptSyncTicker = nil
         transcriptSyncCoordinator = nil
+        // Carbon: replication dies with the mesh; the producer keeps running (mandatory, D17
+        // — a mesh of one still snapshots locally).
+        carbonService.deactivateReplication()
         await peerClient?.stop()
         peerClient = nil
         meshPeers = []
@@ -9805,7 +9847,11 @@ public final class AppStore: ConflictArbiter {
                 selfKind: meshSelfKind,
                 // Offer this device as an AFM executor to peers it dials (COVALENCE_RUNNER §5)
                 // — how a Mac serves a runner's mesh intelligence queue. Nil ⇒ never advertised.
-                intelligenceProfile: meshIntelligenceProfile),
+                intelligenceProfile: meshIntelligenceProfile,
+                // Carbon replication (CARBON_SHARDING §5.1): every Mac/runner mirrors
+                // (mandatory, D17); runners are always-on ⇒ pinned into replica sets (D4).
+                mirrorsCarbon: true,
+                alwaysOn: meshSelfKind == .cloud),
             discovery: discovery)
         // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
         await client.setMeshRosterHandler { [weak self] push, deviceID in
@@ -9892,6 +9938,25 @@ public final class AppStore: ConflictArbiter {
             return await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
         }
         transcriptSyncCoordinator = coordinator
+        // Carbon replication (CARBON_SHARDING §8.2): bind the sync coordinator's transport to
+        // this peer client, and route peers' head pushes into it. Relay peers are relay-class
+        // for the §8.4 payload policy; bulk reconcile candidates stay LAN/tailnet-only.
+        carbonService.activateReplication(transport: CarbonSyncCoordinator.PeerTransport(
+            fetchHeads: { [weak client] peer, project in
+                await client?.fetchCarbonHeads(projectUUID: project, from: peer)
+            },
+            fetchManifests: { [weak client] peer, project, ids in
+                await client?.fetchCarbonManifests(ids: ids, projectUUID: project, from: peer) ?? [:]
+            },
+            fetchShards: { [weak client] peer, project, ids in
+                await client?.fetchCarbonShards(ids: ids, projectUUID: project, from: peer) ?? [:]
+            },
+            transportClass: { [weak self] peer in
+                await self?.carbonTransportClass(of: peer) ?? .direct
+            }))
+        await client.setCarbonHeadObserver { [weak self] head, deviceID in
+            await self?.handleCarbonHeadPush(head, from: deviceID)
+        }
         peerPresenceTask = Task { [weak self] in
             for await peers in presenceStream {
                 guard let self, !Task.isCancelled else { break }
@@ -9905,6 +9970,7 @@ public final class AppStore: ConflictArbiter {
                 // otherwise the dialer's reconnect loop wake-nudges its dead room forever.
                 self.trackCloudRunnerDisconnects(peers)
                 await self.reconcileTranscriptSync()
+                await self.reconcileCarbonSync()
             }
         }
         // Periodic re-scan catches gaps missed between broadcasts / after a transient failure.
@@ -9913,6 +9979,7 @@ public final class AppStore: ConflictArbiter {
                 try? await Task.sleep(for: .seconds(90))
                 guard let self, !Task.isCancelled else { break }
                 await self.reconcileTranscriptSync()
+                await self.reconcileCarbonSync()
             }
         }
         // The LAN listener binds its port (`.any` → OS-assigned) asynchronously, so the address
@@ -10009,6 +10076,83 @@ public final class AppStore: ConflictArbiter {
         }
         guard !refs.isEmpty else { return }
         await coordinator.sync(sessions: refs, candidates: candidates)
+    }
+
+    // MARK: - Carbon (docs/CARBON_SHARDING.md §15 phase 3 — producer drive + replication glue)
+
+    /// Start the Carbon producer loop (idempotent). Carbon is mandatory (D17): this runs from
+    /// launch regardless of mesh state — local snapshots alone power the restore browser and
+    /// bound the crash-loss window; replication joins in when the peer client starts.
+    func startCarbonProducer() {
+        guard carbonTicker == nil else { return }
+        carbonService.onHeadAdvanced = { [weak self] head in
+            // §8.2 step 1: push every locally produced head to connected mirror-capable
+            // clients; mirrors pull-fetch what they lack.
+            self?.broadcast(.carbonHeadAdvanced(head))
+        }
+        carbonTicker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                guard let self, !Task.isCancelled else { break }
+                await self.carbonService.tick(sessions: await self.carbonSessionInputs())
+            }
+        }
+    }
+
+    /// The live sessions the producer may capture this pass: worktree-backed, non-terminal,
+    /// non-archived, and quiesced — never mid-transfer (§6: the transfer owns the worktree).
+    private func carbonSessionInputs() async -> [CarbonService.SessionInput] {
+        var inputs: [CarbonService.SessionInput] = []
+        for (id, controller) in controllers {
+            guard !transferringSessions.contains(id) else { continue }
+            let session = await controller.session
+            guard !session.status.isTerminal, !session.archived,
+                let worktreePath = session.worktreePath, !worktreePath.isEmpty,
+                let branch = session.branch,
+                let project = projects.first(where: { $0.id == session.projectID }),
+                let input = carbonProjectInput(for: project)
+            else { continue }
+            inputs.append(CarbonService.SessionInput(
+                sessionID: id.rawValue, worktreePath: worktreePath, branch: branch,
+                baseSHA: session.baseSHA, project: input,
+                nativeTranscriptURL: await controller.nativeTranscriptURL(),
+                backendSessionID: session.backendSessionID))
+        }
+        return inputs
+    }
+
+    /// A project's Carbon identity: `ProjectID.rawValue` is a UUID string for every project
+    /// this app created; a legacy non-UUID id derives a stable UUID from its SHA-256 so the
+    /// project still enrolls under a consistent key.
+    private func carbonProjectInput(for project: Project) -> CarbonService.ProjectInput? {
+        let uuid = UUID(uuidString: project.id.rawValue)
+            ?? CarbonService.derivedUUID(fromLegacyID: project.id.rawValue)
+        return CarbonService.ProjectInput(
+            uuid: uuid, rootPath: project.rootPath, defaultBranch: project.defaultBranch.value)
+    }
+
+    /// Reconcile Carbon chains against reachable peers (heads are state — §8.2 step 4). Bulk
+    /// backfill stays off the metered relay, exactly like transcript sync.
+    private func reconcileCarbonSync() async {
+        let candidates = meshPeers
+            .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
+            .map(\.deviceID)
+        guard !candidates.isEmpty else { return }
+        await carbonService.reconcile(peers: candidates)
+    }
+
+    /// A peer pushed a Carbon head (§8.2 step 1) — chain-sync it, with the other connected
+    /// members as fallthrough holders.
+    private func handleCarbonHeadPush(_ head: CarbonHead, from deviceID: String) async {
+        let candidates = meshPeers
+            .filter { $0.connected && $0.deviceID != deviceID }
+            .map(\.deviceID)
+        await carbonService.observePeerHead(head, from: deviceID, candidates: candidates)
+    }
+
+    /// The §8.4 transport class of a live peer connection (relay = metered, size-limited).
+    private func carbonTransportClass(of peer: String) -> CarbonSyncCoordinator.TransportClass {
+        meshPeers.first(where: { $0.deviceID == peer })?.transport == .relay ? .relay : .direct
     }
 
     /// Where this Mac can be dialed right now — the LAN listener's live endpoint plus the
@@ -10448,7 +10592,10 @@ extension AppStore: SyncHostBridge {
             canResolveProcessStall: true,
             // "Transfer…" from a Mac that doesn't own the chat: every AppStore-backed host can move
             // one of its own sessions on a peer's request — it's the local move, re-triggered.
-            canTransferOnRequest: true)
+            canTransferOnRequest: true,
+            // Carbon replication (CARBON_SHARDING §8.1): every AppStore-backed host holds a
+            // shard store and serves heads/manifests/shards — mandatory (D17).
+            canServeCarbon: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -11356,6 +11503,21 @@ extension AppStore: SyncHostBridge {
     /// `afterSeq == 0` returns everything plus the header (so the requester can build a mirror
     /// file); a positive cursor returns only `seq > afterSeq` and no header (a top-up). Returns
     /// nil when this device holds no transcript for `id` (⇒ `transcriptUnavailable(notHeld)`).
+    // Carbon replication serving (CARBON_SHARDING §8.1): the shard store, read-only. Blobs
+    // are ciphertext, verified by the store on every read (§7.2) — a rotted blob answers as
+    // absent, never poisons the mesh.
+    public func carbonHeads(projectUUID: UUID?) async -> [CarbonHead] {
+        await carbonService.headsSnapshot(projectUUID: projectUUID)
+    }
+
+    public func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data? {
+        await carbonService.store.manifestBlob(id: id, projectUUID: projectUUID)
+    }
+
+    public func carbonShardBlob(id: String, projectUUID: UUID) async -> Data? {
+        await carbonService.store.shard(id: id, projectUUID: projectUUID)
+    }
+
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? {
         func slice(_ all: [AgentEvent]) -> [AgentEvent] {

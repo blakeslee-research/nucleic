@@ -202,6 +202,14 @@ public actor CarbonShardStore {
         return report
     }
 
+    /// Every project this store holds anything for (its top-level directories) — how a
+    /// serve-all-heads request enumerates without a separate registry.
+    public func knownProjects() -> [UUID] {
+        let dirs = (try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return dirs.compactMap { UUID(uuidString: $0.lastPathComponent) }
+    }
+
     /// Drop everything held for a project — a directory drop (spec §7.1).
     public func evict(project: UUID) throws {
         headsCache[project] = nil

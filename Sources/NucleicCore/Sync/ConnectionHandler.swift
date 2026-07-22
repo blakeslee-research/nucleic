@@ -31,6 +31,9 @@ actor ConnectionHandler {
     /// casting). An old client would `.unknown`-drop a cast anyway; the gate saves the metered
     /// relay bytes.
     private var clientCasts = false
+    /// Whether this client mirrors Carbon shards (`WireClientCapabilities.canMirrorCarbon`) —
+    /// gates the `carbonHeadAdvanced` push (CARBON_SHARDING §8.2; phones never set it, D13).
+    private var clientMirrorsCarbon = false
     /// Whether both ends of this connection can run the direct-path upgrade (Covalence direct,
     /// SYNC §3.3): the peer advertised `canDirectConnect`, we advertise it, and the connection
     /// arrived on the relay wrapped in a `MultipathFrameChannel`. Set (and the mux armed) at
@@ -262,6 +265,7 @@ actor ConnectionHandler {
         self.peerKind = peerKind
         self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
         self.clientCasts = hello.clientCaps?.canCast ?? false
+        self.clientMirrorsCarbon = hello.clientCaps?.canMirrorCarbon ?? false
         // Offered AFM execution (COVALENCE_RUNNER §5): remember the worker profile so
         // `SyncHost.register` can enroll this device in the mesh intelligence queue.
         if hello.clientCaps?.canProvideIntelligence == true {
@@ -973,6 +977,12 @@ actor ConnectionHandler {
             // Account-level; every device converges on the host's truth regardless of scope or
             // subscriptions. An older client ignores the unknown `settings` tag.
             send(.settings(settings))
+        case .carbonHeadAdvanced(let head):
+            // Carbon replication push (CARBON_SHARDING §8.2 step 1): only mirror-capable
+            // clients (Macs/runners that advertised `canMirrorCarbon`) — a phone holds no
+            // store and would drop it anyway; skipping saves the metered relay bytes.
+            guard clientMirrorsCarbon else { return }
+            send(.carbonHeadAdvanced(head))
         }
     }
 
