@@ -464,7 +464,13 @@ public actor SessionController {
             `name`, `op: "exec"` runs a `command` in that `name`, `op: "stop"`/`op: "remove"` tear it \
             down, and `op: "list"` shows the ones you created. Prefer a container over a Linux VM for \
             anything that doesn't need a real kernel, systemd, or a GUI — it covers almost all ordinary \
-            build/test/scripting work, and you should reach for it before escalating to a VM.
+            build/test/scripting work, and you should reach for it before escalating to a VM. This is \
+            also how you get root on your own: a `sudo` in your main sandbox is classified as \
+            destructive and stops for user approval, so you cannot elevate unattended there. A \
+            container you created is different — every `linux_container` op is scoped to this session \
+            and needs NO approval, and `exec` already runs as root, so you can install packages and \
+            change system files freely (you rarely even need to type `sudo`). When a step needs root, \
+            create a container and run it there instead of waiting on an approval prompt.
             """ : ""
         let linuxVM = allowLinuxVMExec ? "\n\n" + """
             You also have a `linux_vm_exec` tool: it runs a command inside THIS session's own isolated \
