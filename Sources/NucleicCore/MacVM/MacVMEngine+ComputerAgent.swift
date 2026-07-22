@@ -95,14 +95,14 @@ extension MacVMEngine {
         // The action ran natively; capture the post-action frame. Capture-only fallbacks from here
         // (the action itself must never re-run).
         if let shot = await agentScreenshot(name: name, client: client) {
-            return (shot, screenSummary(for: action))
+            return (shot, screenSummary(for: action, name: name))
         }
         if let shot = try? await captureScreenshotBase64(name: name) {
-            return (shot, screenSummary(for: action))
+            return (shot, screenSummary(for: action, name: name))
         }
         return (
             nil,
-            screenSummary(for: action) + " No screenshot came back — the guest may lack Screen "
+            screenSummary(for: action, name: name) + " No screenshot came back — the guest may lack Screen "
                 + "Recording permission, or the capture may be unavailable. Use `ax_dump` to inspect "
                 + "the UI semantically instead."
         )

@@ -22,6 +22,31 @@ import Testing
         #expect(name.contains(sid.short.lowercased()))
     }
 
+    // MARK: - Failed suspend-to-disk restore (the guest cold-boots; state is GONE)
+
+    /// A restore VZ refuses cold-boots the guest, so the caller that was promised its state back has to
+    /// be told it isn't coming. The reason string is what carries that news — keep it specific enough
+    /// to act on (which layer refused, and its code) and never empty.
+    @Test func restoreFailureReasonNamesTheFrameworkAndCode() {
+        // The observed shape: VZ rejects a saved state whose config it won't accept (code 12).
+        let vz = NSError(domain: "VZErrorDomain", code: 12, userInfo: [
+            NSLocalizedDescriptionKey: "The virtual machine failed to restore with error “invalid argument”."
+        ])
+        let reason = MacVMEngine.restoreFailureReason(vz)
+        #expect(reason.contains("12"))
+        #expect(reason.lowercased().contains("rejected"))
+
+        // A non-VZ failure (a corrupt/unreadable save file) falls back to the system message rather
+        // than inventing a framework attribution.
+        let io = NSError(domain: NSCocoaErrorDomain, code: 260, userInfo: [
+            NSLocalizedDescriptionKey: "The file couldn’t be opened because it doesn’t exist."
+        ])
+        let ioReason = MacVMEngine.restoreFailureReason(io)
+        #expect(ioReason.contains("couldn’t be opened"))
+        #expect(!ioReason.contains("VZErrorDomain"))
+        #expect(!ioReason.isEmpty)
+    }
+
     // MARK: - VM lifecycle tool (mac_vm_control / linux_vm_control) reply framing
 
     @Test func vmControlReplyWireJSONCarriesStateOrDenial() throws {

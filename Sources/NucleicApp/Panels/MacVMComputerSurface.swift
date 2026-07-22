@@ -421,11 +421,34 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s, view: view, name: name) }
 
         case let .text(text):
+            // PACED, deliberately. Each stroke lands as USB HID reports on the guest's virtual
+            // keyboard, whose interrupt endpoint has a finite queue. Synthesizing a whole payload in
+            // one tight loop overruns it: the guest silently coalesces away the reports it can't
+            // take, so the TAIL of the burst vanishes while the send still reports success. Observed
+            // on Linux guests as a chunk's tail dropping (`narOS VM input-in` + the next chunk), and
+            // as a shifted character surviving its dropped keyDown — a stray capital — when the
+            // overrun split a `flagsChanged` from the key it modified. The mouse path pays the same
+            // tax deliberately (see `postMouseSequence`); this one had no pacing at all.
+            //
+            // Linux guests feel it and macOS ones don't because `typeLongSurfaceText` routes macOS to
+            // the in-guest agent's `type` op (CGEvents synthesized guest-side); Linux has no such
+            // agent, so every Linux `type` arrives here.
+            var first = true
             for ch in text {
-                if let s = MacVMKeyMap.stroke(forCharacter: ch) { postStroke(s, view: view, name: name) }
+                guard let s = MacVMKeyMap.stroke(forCharacter: ch) else { continue }
+                if !first { try? await Task.sleep(for: .milliseconds(Self.interStrokeMillis)) }
+                first = false
+                postStroke(s, view: view, name: name)
             }
         }
     }
+
+    /// Gap between synthesized keystrokes in a `.text` payload, so the burst stays under the guest
+    /// virtual keyboard's HID report rate instead of overrunning its endpoint queue (see `.text`
+    /// above). Small enough that typing stays responsive (~200 ms for a 70-character string), large
+    /// enough to clear the endpoint between strokes. Each sleep also yields the main actor, so a long
+    /// payload interleaves with host work rather than monopolizing it.
+    static let interStrokeMillis = 3
 
     // MARK: - NSEvent synthesis (delivered to the view; no system event posting ⇒ no permissions)
 

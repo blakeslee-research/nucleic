@@ -122,6 +122,15 @@ public actor MacVMEngine {
     /// ``pauseFrames``. Empty at launch; the on-disk `savedStateURL` is the durable source of truth, so a
     /// clone whose save file survives an app restart is still restored on its next boot.
     private var diskSuspended: [String: DiskSuspendState] = [:]
+    /// Names whose saved state VZ **refused to restore**, so the guest cold-booted and everything it
+    /// held in RAM is gone. Set by ``performBoot``'s restore-failure fallback, consumed (once) by the
+    /// next `resume`/exec reply via ``takeRestoreFailure(name:)``.
+    ///
+    /// This exists because the fallback is otherwise invisible: suspend tells the agent its state is
+    /// saved and resume "picks up exactly where you left off", and if the restore then fails the agent
+    /// is handed a factory-fresh guest while still believing its work survived. An os_log line is not
+    /// a contract — whoever was promised the state has to be told it's gone.
+    private var restoreFailures: [String: String] = [:]
     /// In-flight boots keyed by name, so concurrent `ensureRunning` for the SAME name join the one
     /// boot instead of racing into a second `VZVirtualMachine` on the same writable disk. Also counted
     /// toward the concurrency ceiling so a burst of distinct-name boots can't overshoot it.
@@ -453,6 +462,9 @@ public actor MacVMEngine {
                     macvmLog.error(
                         "restore \(spec.name, privacy: .public) from saved state failed — discarding it and cold-booting: \(String(describing: error), privacy: .public)"
                     )
+                    // Tell the caller, not just the log. Suspend promised this state would come back;
+                    // it isn't coming back, and a silently-fresh guest reads as "my files vanished".
+                    restoreFailures[spec.name] = Self.restoreFailureReason(error)
                     try? FileManager.default.removeItem(at: bundle.savedStateURL)
                     try await instance.start()
                 }
@@ -855,6 +867,31 @@ public actor MacVMEngine {
         #else
         return false
         #endif
+    }
+
+    /// Take (and clear) the pending "your saved state could not be restored" notice for `name`, if the
+    /// last boot fell back to a cold start. Returns a caller-facing sentence, or `nil` when the guest's
+    /// state came back intact — which is the overwhelmingly common case, so callers can append this
+    /// unconditionally and say nothing when there's nothing to say.
+    ///
+    /// Consume-once: the loss is news exactly at the boundary where a caller was told to expect its
+    /// state back. Repeating it on every later call would re-report an already-delivered failure about
+    /// a guest that is, by then, perfectly healthy.
+    public func takeRestoreFailure(name: String) async -> String? {
+        guard let reason = restoreFailures.removeValue(forKey: name) else { return nil }
+        return "Its suspended state could not be restored (\(reason)), so it cold-booted instead — "
+            + "anything the guest held in memory or in unsaved files is gone. Work on its disk "
+            + "survived."
+    }
+
+    /// Condense a VZ restore error into something a caller can act on. The framework's own message is
+    /// generic ("invalid argument") — the useful part is that a restore was attempted and refused.
+    nonisolated static func restoreFailureReason(_ error: Error) -> String {
+        let ns = error as NSError
+        if ns.domain == "VZErrorDomain" {
+            return "the virtualization framework rejected the saved state, code \(ns.code)"
+        }
+        return ns.localizedDescription
     }
 
     /// Whether the named VM is currently suspended — either RAM-paused (still in ``live``) or
