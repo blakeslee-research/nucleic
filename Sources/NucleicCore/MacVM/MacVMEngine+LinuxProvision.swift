@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 #if arch(arm64)
 import Virtualization
@@ -67,9 +68,14 @@ extension MacVMEngine {
     /// **Phase 2** — boot the installed rootfs; its first-boot unit installs the desktop + toolchain. We
     /// wait for the agent (vsock), poll the `provisioned` flag it writes (streaming the guest's own
     /// progress line into the base progress), then power off cleanly to seal the base.
+    ///
+    /// Failures here write a `debug-report.txt` into the bundle (``writeLinuxDebugReport``) and carry
+    /// the guest's last console lines, because "the agent never answered" alone is undiagnosable —
+    /// the real cause lives guest-side (see docs/LINUX_VM.md §Debugging a failed base build).
     func runLinuxProvisionBoot(bundle: MacVMBundle) async throws {
         let config = try makeLinuxPhaseConfig(
-            kernel: bundle.kernelURL, initrd: bundle.initrdURL, cmdline: Self.defaultLinuxCommandLine,
+            kernel: bundle.kernelURL, initrd: bundle.initrdURL,
+            cmdline: Self.linuxProvisionCommandLine(debug: MacVMSettings.linuxBaseBuildDebug),
             rootDisk: bundle.diskImageURL, consoleLog: bundle.root.appendingPathComponent("provision.log"),
             withNetwork: true, withVsock: true, payloadDisk: nil)
 
@@ -78,7 +84,16 @@ extension MacVMEngine {
         defer { Task { await instance.stop() } }
 
         // Wait for the agent to answer (it starts at multi-user.target, well before apt finishes).
-        try await awaitAgentReadyOnInstance(instance, timeout: 300)
+        baseProgress = MacVMBaseProgress(
+            phase: .provisioning, fraction: nil, detail: "Waiting for the guest agent (vsock handshake)")
+        do {
+            try await awaitAgentReadyOnInstance(instance, timeout: 300)
+        } catch {
+            // Give the in-guest nucleic-bootdebug snapshot (multi-user + ~15s) a beat to reach the
+            // console log before it's tailed into the report.
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            throw linuxProvisionFailure(bundle: bundle, phase: "the agent handshake", underlying: error)
+        }
 
         // Poll the readiness flag the provisioner writes when the desktop + toolchain are in.
         let deadline = Date().addingTimeInterval(3600)  // apt of a desktop can take a while
@@ -95,8 +110,111 @@ extension MacVMEngine {
                 detail: detail.isEmpty ? "Installing the narOS desktop + toolchain" : detail)
             try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
-        throw MacVMError.provisionFailed(
-            "Linux base provisioning didn't finish within the deadline (see provision.log in the bundle)")
+        throw linuxProvisionFailure(
+            bundle: bundle, phase: "first-boot provisioning",
+            underlying: MacVMError.provisionFailed(
+                "the guest never wrote /var/lib/nucleic/provisioned within the deadline"))
+    }
+
+    // MARK: - Provision-failure debug reporting
+
+    /// Wrap a provision-boot failure: write ``writeLinuxDebugReport`` into the bundle and return an
+    /// error that leads with the guest's own last console lines and points at the report file.
+    func linuxProvisionFailure(bundle: MacVMBundle, phase: String, underlying: Error) -> MacVMError {
+        let report = writeLinuxDebugReport(bundle: bundle, phase: phase, underlying: underlying)
+        let tail = Self.consoleTail(
+            of: bundle.root.appendingPathComponent("provision.log"), lines: 8)
+        var message = "Linux base provisioning failed during \(phase): \(String(describing: underlying))"
+        if !tail.isEmpty { message += "\nGuest console (last lines):\n\(tail)" }
+        message += "\nDebug report: \((report ?? bundle.root.appendingPathComponent("provision.log")).path)"
+        if !MacVMSettings.linuxBaseBuildDebug {
+            message += "\nFor a verbose guest console, enable \(MacVMSettings.linuxBaseBuildDebugKey) "
+                + "and rebuild (docs/LINUX_VM.md §Debugging a failed base build)."
+        }
+        return .provisionFailed(message)
+    }
+
+    /// Write a self-contained `debug-report.txt` into the bundle: the failure, the artifact recipe
+    /// (URLs/refs + the kernel release actually booted), and sanitized tails of both boot logs.
+    /// Written on **every** provision failure, debug switch or not — it is the difference between
+    /// "rebuild and hope" and a diagnosable bug report. Best-effort: `nil` when it can't write.
+    func writeLinuxDebugReport(bundle: MacVMBundle, phase: String, underlying: Error) -> URL? {
+        var r = "Nucleic Linux base build — debug report\n"
+        r += "generated: \(ISO8601DateFormatter().string(from: Date()))\n"
+        r += "failed phase: \(phase)\n"
+        r += "error: \(String(describing: underlying))\n\n"
+        r += "[recipe]\n"
+        r += "kernel: \(MacVMSettings.linuxKernelURL)\n"
+        r += "initrd: \(MacVMSettings.linuxInitrdURL)\n"
+        let rootfs = MacVMSettings.linuxRootfsURL
+        r += "rootfs: \(rootfs.isEmpty ? MacVMSettings.linuxRootfsImage : rootfs)\n"
+        r += "modules manifest: \(MacVMSettings.linuxModulesManifestURL)\n"
+        r += "agent image: \(MacVMSettings.linuxAgentImage)\n"
+        r += "kernel release booted: \(Self.kernelRelease(of: bundle.kernelURL) ?? "unknown")\n"
+        r += "debug switch (\(MacVMSettings.linuxBaseBuildDebugKey)): \(MacVMSettings.linuxBaseBuildDebug)\n\n"
+        for log in ["bootstrap.log", "provision.log"] {
+            let tail = Self.consoleTail(of: bundle.root.appendingPathComponent(log), lines: 80)
+            r += "[\(log) tail]\n" + (tail.isEmpty ? "(missing or empty)" : tail) + "\n\n"
+        }
+        r += "Guest-side markers: '[nucleic-modsetup]' lines record kernel-module setup; the "
+        r += "'[nucleic-bootdebug]' snapshot (~15s after multi-user) records agent/vsock state.\n"
+        let url = bundle.root.appendingPathComponent("debug-report.txt")
+        do {
+            try r.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    /// The last `lines` printable lines of a serial console log (sanitized). Empty when unreadable.
+    static func consoleTail(of url: URL, lines: Int) -> String {
+        guard let data = try? Data(contentsOf: url) else { return "" }
+        return sanitizeConsoleLog(String(decoding: data, as: UTF8.self))
+            .split(separator: "\n").suffix(lines).joined(separator: "\n")
+    }
+
+    /// Strip terminal escape sequences (CSI/OSC/DCS/two-byte) and non-printing controls from raw
+    /// serial-console output, then drop the blank lines the stripping leaves. systemd probes its
+    /// "terminal" aggressively, so a raw provision.log buries the few real lines under DEC/OSC noise.
+    /// Pure and unit-testable.
+    static func sanitizeConsoleLog(_ raw: String) -> String {
+        let scalars = Array(raw.unicodeScalars)
+        var out = String.UnicodeScalarView()
+        var i = 0
+        while i < scalars.count {
+            let c = scalars[i]
+            if c == "\u{1B}" {
+                i += 1
+                guard i < scalars.count else { break }
+                switch scalars[i] {
+                case "[":  // CSI: skip params/intermediates through the final byte (0x40–0x7E)
+                    i += 1
+                    while i < scalars.count, !(0x40...0x7E).contains(scalars[i].value) { i += 1 }
+                    if i < scalars.count { i += 1 }
+                case "]", "P", "^", "_", "X":  // OSC/DCS/PM/APC/SOS: through BEL or ST (ESC \)
+                    i += 1
+                    while i < scalars.count {
+                        if scalars[i] == "\u{07}" { i += 1; break }
+                        if scalars[i] == "\u{1B}", i + 1 < scalars.count, scalars[i + 1] == "\\" {
+                            i += 2
+                            break
+                        }
+                        i += 1
+                    }
+                default:  // two-byte escape (ESC 7, ESC 8, ESC =, …)
+                    i += 1
+                }
+                continue
+            }
+            if c == "\n" || c == "\t" || (c.value >= 0x20 && c.value != 0x7F) { out.append(c) }
+            i += 1
+        }
+        return String(out)
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
     }
 
     /// Boot `config` on a background queue and resume once the guest powers itself off (its `/init`
@@ -195,6 +313,21 @@ extension MacVMEngine {
         try fm.copyItem(
             at: linuxAsset("guest/linux-base/provision/nucleic-modsetup.service"),
             to: dir.appendingPathComponent("nucleic-modsetup.service"))
+        try fm.copyItem(
+            at: linuxAsset("guest/linux-base/provision/nucleic-modsetup.sh"),
+            to: dir.appendingPathComponent("nucleic-modsetup.sh"))
+        // The boot-health snapshot unit (docs/LINUX_VM.md §Debugging a failed base build): the guest's
+        // own diagnosis pushed out through the serial console, for boots the host can't exec into.
+        try fm.copyItem(
+            at: linuxAsset("guest/linux-base/provision/nucleic-bootdebug.service"),
+            to: dir.appendingPathComponent("nucleic-bootdebug.service"))
+        try fm.copyItem(
+            at: linuxAsset("guest/linux-base/provision/nucleic-bootdebug.sh"),
+            to: dir.appendingPathComponent("nucleic-bootdebug.sh"))
+        // The debug switch rides in as a marker file the bootstrap bakes to /etc/nucleic-debug.
+        if MacVMSettings.linuxBaseBuildDebug {
+            fm.createFile(atPath: dir.appendingPathComponent("nucleic-debug").path, contents: Data())
+        }
         // The AT-SPI semantic agent (docs/LINUX_VM_SEMANTIC_AGENT.md Phase 1): a prebuilt Rust binary +
         // its systemd *user* unit. Optional — if the binary isn't built yet, the base still ships (the
         // host falls back to screenshot + pixel actions), so a missing artifact is a warning, not fatal.
@@ -265,13 +398,25 @@ extension MacVMEngine {
         }
     }
 
-    /// Build (once, cached) the bootstrap initramfs via `scripts/build-linux-bootstrap.sh` — portable
-    /// (busybox download + `ar`/`tar`/`gzip`/`python3`, all present on macOS). Returns its path.
+    /// Build (once per `/init` revision, cached) the bootstrap initramfs via
+    /// `scripts/build-linux-bootstrap.sh` — portable (busybox download + `ar`/`tar`/`gzip`/`python3`,
+    /// all present on macOS). The cache is **content-keyed on the `/init` script**
+    /// (``bootstrapCacheName(initScript:)``): a name-keyed cache once kept serving an old init after
+    /// the repo's changed, so freshly staged payload files were never installed into the rootfs and
+    /// the baked units pointed at missing scripts — surfacing minutes later as an unreachable-agent
+    /// timeout that looked like a guest bug. Superseded revisions are swept. Returns the path.
     func ensureBootstrapInitramfs() throws -> URL {
         let fm = FileManager.default
-        let out = linuxArtifactsDir.appendingPathComponent("nucleic-bootstrap.cpio.gz")
+        let initData = try? Data(contentsOf: linuxAsset("guest/linux-base/bootstrap/init"))
+        let out = linuxArtifactsDir.appendingPathComponent(Self.bootstrapCacheName(initScript: initData))
         if fm.fileExists(atPath: out.path) { return out }
         try fm.createDirectory(at: linuxArtifactsDir, withIntermediateDirectories: true)
+        // One initramfs in the cache: drop superseded revisions (and the legacy unkeyed name).
+        if let entries = try? fm.contentsOfDirectory(atPath: linuxArtifactsDir.path) {
+            for e in entries where e.hasPrefix("nucleic-bootstrap") && e.hasSuffix(".cpio.gz") {
+                try? fm.removeItem(at: linuxArtifactsDir.appendingPathComponent(e))
+            }
+        }
         let script = linuxAsset("scripts/build-linux-bootstrap.sh")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -286,6 +431,15 @@ extension MacVMEngine {
                 "could not build the Linux bootstrap initramfs (scripts/build-linux-bootstrap.sh exited \(proc.terminationStatus))")
         }
         return out
+    }
+
+    /// The content-keyed cache filename for the bootstrap initramfs: the first 12 hex chars of the
+    /// `/init` script's SHA-256, so editing the script invalidates the cache. Pure and unit-testable;
+    /// `nil` (unreadable init) gets a fixed non-hash tag rather than colliding with a real digest.
+    static func bootstrapCacheName(initScript: Data?) -> String {
+        guard let initScript else { return "nucleic-bootstrap-unhashed.cpio.gz" }
+        let digest = SHA256.hash(data: initScript).map { String(format: "%02x", $0) }.joined()
+        return "nucleic-bootstrap-\(digest.prefix(12)).cpio.gz"
     }
 
     /// Resolve the prebuilt Linux **agent binary** (static-C control agent), fetching it if needed. The

@@ -90,6 +90,17 @@ cp /mnt/prov/nucleic-firstboot.service    /mnt/root/etc/systemd/system/nucleic-f
 chmod 0644                                /mnt/root/etc/systemd/system/nucleic-firstboot.service
 cp /mnt/prov/nucleic-modsetup.service     /mnt/root/etc/systemd/system/nucleic-modsetup.service
 chmod 0644                                /mnt/root/etc/systemd/system/nucleic-modsetup.service
+cp /mnt/prov/nucleic-modsetup.sh          /mnt/root/usr/local/sbin/nucleic-modsetup.sh
+chmod 0755                                /mnt/root/usr/local/sbin/nucleic-modsetup.sh
+cp /mnt/prov/nucleic-bootdebug.service    /mnt/root/etc/systemd/system/nucleic-bootdebug.service
+chmod 0644                                /mnt/root/etc/systemd/system/nucleic-bootdebug.service
+cp /mnt/prov/nucleic-bootdebug.sh         /mnt/root/usr/local/sbin/nucleic-bootdebug.sh
+chmod 0755                                /mnt/root/usr/local/sbin/nucleic-bootdebug.sh
+# Host-requested verbose boot diagnostics (docs/LINUX_VM.md §Debugging a failed base build): the
+# marker makes nucleic-bootdebug emit its full snapshot (+ journal tail) even on healthy boots.
+if [ -f /mnt/prov/nucleic-debug ]; then
+    touch /mnt/root/etc/nucleic-debug
+fi
 if [ -f /mnt/prov/nucleic-provision.env ]; then
     cp /mnt/prov/nucleic-provision.env /mnt/root/etc/nucleic-provision.env
     chmod 0644 /mnt/root/etc/nucleic-provision.env
@@ -114,10 +125,11 @@ if [ -f /mnt/prov/nucleic-a11y-agent ]; then
 fi
 
 # Enable: module setup EARLY (sysinit, before the agent), then the agent (always) + first-boot
-# provisioning (removes itself when done).
+# provisioning (removes itself when done) + the boot-health snapshot (serial-console diagnostics).
 ln -sf ../nucleic-modsetup.service    /mnt/root/etc/systemd/system/sysinit.target.wants/nucleic-modsetup.service
 ln -sf ../nucleic-linux-agent.service /mnt/root/etc/systemd/system/multi-user.target.wants/nucleic-linux-agent.service
 ln -sf ../nucleic-firstboot.service   /mnt/root/etc/systemd/system/multi-user.target.wants/nucleic-firstboot.service
+ln -sf ../nucleic-bootdebug.service   /mnt/root/etc/systemd/system/multi-user.target.wants/nucleic-bootdebug.service
 
 # Root fstab (the ext4 driver mounts the ext2 image); the session workspace share is mounted lazily by
 # the provisioner/agent, not here.

@@ -105,6 +105,37 @@ storageRoot/
   `nucleic-linux-vm-kernel`) — the same distribution channel as `nucleic-kernel`/`nucleic-sandbox`.
   Commit the built binaries into `guest/<agent>/build/` (the path the base build reads).
 
+### Debugging a failed base build
+
+The build's only always-available window into the guest is the **serial console log** — the host
+keeps `bootstrap.log` (phase 1) and `provision.log` (phase 2) in the bundle, and each session clone
+gets its own `console.log`. The debug system is built around pushing guest-side state out through
+that channel:
+
+- **`nucleic-modsetup.sh`** (every boot, sysinit) prepares the external kernel's modules and reports
+  loudly: `[nucleic-modsetup]` lines in the journal *and* on the serial console record the depmod
+  release, the naros identity-tag alias, and whether a vsock transport loaded. narOS tags
+  `utsname.release` (`uname -r` → `…-generic-naros26.07`), so the script aliases
+  `/lib/modules/<tagged>` onto the real module directory itself rather than depending on
+  `naros-identity-modules.service` ordering — losing that race once left depmod with no directory,
+  no `modules.dep`, an agent that couldn't bind AF_VSOCK, and a 5-minute opaque host timeout.
+- **`nucleic-bootdebug.service`** (every boot, ~15s after multi-user) writes a boot-health snapshot
+  to the console: one `OK` line when the agent is active and `/dev/vsock` exists; otherwise the
+  module dir listing, vsock/lsmod state, the nucleic units' states, and a journal tail. This is what
+  turns "the agent never became reachable" into a cause you can read in `provision.log`.
+- **`debug-report.txt`** — every provision-boot failure writes this into the bundle
+  (`writeLinuxDebugReport`): the failing phase, the full artifact recipe (kernel/initrd/rootfs/
+  modules-manifest/agent refs + the kernel release actually booted), and sanitized tails of both
+  boot logs. The thrown error quotes the guest's last console lines and the report path.
+- **Verbose mode** — `defaults write` the `nucleic.linuxvm.baseBuildDebug` key
+  (`MacVMSettings.linuxBaseBuildDebug`) to true and rebuild: the provision boot drops `quiet`
+  (`loglevel=7`, `systemd.show_status=1`, `systemd.journald.forward_to_console=1`) so
+  `provision.log` records the whole boot, and the payload bakes `/etc/nucleic-debug` so
+  `nucleic-bootdebug` emits its full snapshot even on healthy boots.
+
+The agent unit itself sets `StartLimitIntervalSec=0`: it restarts every second until vsock is up
+instead of tripping systemd's default 5-starts/10s limit and staying dead forever.
+
 ## File sharing + host-path re-creation
 
 The session's repo is a **virtiofs** share (tag `nucleicshare`). Unlike macOS there is no automount:
@@ -138,6 +169,7 @@ macOS tool — see [MACOS_VM.md §8.3](MACOS_VM.md) for the full op table and ra
 - `linuxExposeByDefault`, `linuxComputerUseByDefault` — per-session exposure.
 - `linuxKernelURL` / `linuxInitrdURL` / `linuxRootfsURL` — artifact sources (default: Ubuntu 26.04 LTS arm64).
 - `linuxBasePrebuiltPath` — clone a prebuilt base bundle instead of building.
+- `linuxBaseBuildDebug` — verbose base-build diagnostics (see §Debugging a failed base build).
 
 ## Try it (macvm-spike)
 

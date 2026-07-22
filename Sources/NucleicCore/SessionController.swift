@@ -376,7 +376,8 @@ public actor SessionController {
             NOT hunt for the repo under `/Volumes/My Shared Files` (a legacy automount path; globbing it \
             in the VM's zsh aborts the whole command). Each command must be non-interactive and exit on \
             its own: a build/test is fine, but don't launch a server or foreground a `.app` that never \
-            returns (use `mac_vm_computer` to drive a GUI), and don't pipe a long, quiet build through \
+            returns\(allowMacVMComputer ? " (use `mac_vm_computer` to drive a GUI)" : ""), and don't \
+            pipe a long, quiet build through \
             `| tail` — a non-follow `tail` withholds all output until the command finishes. A command \
             that never exits is killed after a timeout and you get its partial output plus a note back \
             (rather than an infinite hang). Like host_exec, calling the tool \

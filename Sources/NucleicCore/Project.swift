@@ -1074,6 +1074,14 @@ public enum MacVMSettings {
         linuxComputerUseByDefault && defaults.bool(forKey: linuxAxAgentEnabledKey)
     }
 
+    /// Debug switch for **Linux base image builds** (docs/LINUX_VM.md §Debugging a failed base build).
+    /// When on: the provision boot drops `quiet` for a verbose console (journald forwarded to the
+    /// serial log), and the payload bakes `/etc/nucleic-debug` into the rootfs so the in-guest
+    /// `nucleic-bootdebug` unit emits its full snapshot even on healthy boots. A failed provision
+    /// always writes `debug-report.txt` into the bundle, debug switch or not.
+    public static let linuxBaseBuildDebugKey = "nucleic.linuxvm.baseBuildDebug"
+    public static var linuxBaseBuildDebug: Bool { defaults.bool(forKey: linuxBaseBuildDebugKey) }
+
     private static func linuxURL(_ key: String, default fallback: String) -> String {
         let v = (defaults.string(forKey: key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? fallback : v

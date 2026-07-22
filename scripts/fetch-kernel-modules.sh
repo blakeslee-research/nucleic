@@ -68,5 +68,13 @@ done
 
 echo "==> packing modules.tar.gz ($moddir)"
 # Pack with the merged-usr path preserved so it lands at /usr/lib/modules/<ver> in the rootfs.
-tar -C "$extract_root" -czf "$OUT_DIR/modules.tar.gz" "$moddir"
+# The tarball is unpacked as root over a live rootfs, so keep it clean: no macOS AppleDouble
+# (`._*`) sidecars or xattrs (COPYFILE_DISABLE + --no-xattrs on bsdtar), and root-owned entries
+# instead of the packing user's uid (bsdtar: --uid/--gid; GNU tar: --owner/--group).
+if tar --version 2>/dev/null | grep -q "GNU tar"; then
+    tar -C "$extract_root" --owner=0 --group=0 --no-xattrs -czf "$OUT_DIR/modules.tar.gz" "$moddir"
+else
+    COPYFILE_DISABLE=1 tar -C "$extract_root" --uid 0 --gid 0 --no-xattrs \
+        -czf "$OUT_DIR/modules.tar.gz" "$moddir"
+fi
 echo "    wrote $OUT_DIR/modules.tar.gz ($(wc -c < "$OUT_DIR/modules.tar.gz") bytes) for $kver"
