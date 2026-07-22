@@ -190,68 +190,6 @@ struct LockManagerTests {
         #expect(await recorder.snapshot() == ["a"])                 // hook ran once, not on the retry
     }
 
-    // MARK: Bounded waits (LOCKING invariant 7)
-
-    /// A contended acquire with a timeout resumes `.timedOut` once the deadline passes — the
-    /// bounded wait that keeps a stale/leaked holder from parking an agent forever — and leaves
-    /// the queue clean: the expired waiter is gone, nothing was granted to it.
-    @Test func contendedAcquireTimesOutAndLeavesTheQueueClean() async {
-        let lm = LockManager()
-        #expect(await lm.acquire(sid("holder"), domain: dev, files: ["x"]) == .granted)
-        let outcome = await lm.acquire(
-            sid("waiter"), domain: dev, files: ["x"], timeout: .milliseconds(50))
-        #expect(outcome == .timedOut)
-        #expect(await lm.isWaiting(sid("waiter")) == false)
-        #expect(await lm.heldPaths(sid("waiter")).isEmpty)
-        // The holder is untouched, and the queue accepts fresh business as usual.
-        #expect(await lm.heldPaths(sid("holder")) == ["x"])
-        await lm.releaseAll(sid("holder"))
-        #expect(await lm.acquire(sid("waiter"), domain: dev, files: ["x"]) == .granted)
-    }
-
-    /// A release *after* a waiter expired must not grant it (its continuation already resumed
-    /// `.timedOut`) — the freed file goes to a live waiter instead.
-    @Test func timedOutWaiterNeverReceivesALaterGrant() async {
-        let lm = LockManager()
-        #expect(await lm.acquire(sid("holder"), domain: dev, files: ["x"]) == .granted)
-        #expect(await lm.acquire(sid("late"), domain: dev, files: ["x"], timeout: .milliseconds(40)) == .timedOut)
-        let live = Task { await lm.acquire(sid("live"), domain: dev, files: ["x"]) }
-        await waitUntil { await lm.isWaiting(sid("live")) }
-        await lm.releaseAll(sid("holder"))
-        #expect(await live.value == .granted)
-        #expect(await lm.heldPaths(sid("late")).isEmpty)
-    }
-
-    /// A grant that beats the deadline retires it: the outcome is `.granted`, and the expiry
-    /// firing later must not double-resume the continuation (this test crashing = regression).
-    @Test func grantBeforeTheDeadlineCancelsTheExpiry() async {
-        let lm = LockManager()
-        #expect(await lm.acquire(sid("holder"), domain: dev, files: ["x"]) == .granted)
-        let asker = Task {
-            await lm.acquire(sid("waiter"), domain: dev, files: ["x"], timeout: .milliseconds(150))
-        }
-        await waitUntil { await lm.isWaiting(sid("waiter")) }
-        await lm.release(sid("holder"), paths: ["x"])          // grants well before the deadline
-        #expect(await asker.value == .granted)
-        try? await Task.sleep(for: .milliseconds(250))          // outlive the (cancelled) deadline
-        #expect(await lm.heldPaths(sid("waiter")) == ["x"])     // grant intact, no stray expiry
-    }
-
-    /// `releaseAll` of a queued session (lifecycle teardown) beats its deadline too: the waiter
-    /// resumes `.cancelled`, and the later expiry is a no-op rather than a double-resume.
-    @Test func releaseAllBeforeTheDeadlineResumesCancelled() async {
-        let lm = LockManager()
-        #expect(await lm.acquire(sid("holder"), domain: dev, files: ["x"]) == .granted)
-        let asker = Task {
-            await lm.acquire(sid("waiter"), domain: dev, files: ["x"], timeout: .milliseconds(150))
-        }
-        await waitUntil { await lm.isWaiting(sid("waiter")) }
-        await lm.releaseAll(sid("waiter"))
-        #expect(await asker.value == .cancelled)
-        try? await Task.sleep(for: .milliseconds(250))
-        #expect(await lm.heldPaths(sid("holder")) == ["x"])
-    }
-
     /// No cycle ⇒ no deadlock: one holder, one ordinary waiter behind it is not a deadlock (the
     /// holder isn't itself waiting, so it will eventually release).
     @Test func ordinaryQueueingIsNotADeadlock() async {

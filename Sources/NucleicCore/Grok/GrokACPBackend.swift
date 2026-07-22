@@ -658,7 +658,7 @@ public actor ACPBackend: AgentBackend {
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
                 toolUseID: toolCallID)
             switch outcome.resolution {
-            case .deferred, .cancelled, .timedOut:
+            case .deferred, .cancelled:
                 await reply(.deny(reason: nil))  // blocked: another active Nucleic agent owns these files
                 return
             case .proceed, .noConflict:

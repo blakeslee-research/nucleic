@@ -116,13 +116,6 @@ public actor MCPApprovalServer {
                     "proceed",
                     "This task conflicts with another active agent, but the user chose to "
                         + "proceed. You may continue.")
-            case .timedOut:
-                return conflictJSON(
-                    "timedOut",
-                    "Nucleic waited for a file lock held by another active agent, but the wait "
-                        + "timed out and the files are still held. Do NOT edit these files now. "
-                        + "Tell the user about the contention, then either work on parts of the "
-                        + "task that don't touch these files or stop and wait.")
             }
         }
 

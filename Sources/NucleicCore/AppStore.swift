@@ -1386,11 +1386,6 @@ public final class AppStore: ConflictArbiter {
     /// against the same holders (the agent retrying a denied edit) doesn't spam the transcript.
     /// Cleared when the wait resolves in a grant, so a *later* identical contention notes again.
     private var contentionNoteSignatures: [SessionID: String] = [:]
-    /// How long an edit-gate `arbitrate` waits in the lock queue before giving up with a
-    /// `.timedOut` deny instead of parking forever behind a stale/leaked holder (LOCKING
-    /// invariant 7). Generous on purpose — ordinary contention (a sibling's turn finishing, an
-    /// autoship merge) resolves well inside it. Internal so tests can shrink it.
-    var lockAcquireTimeout: Duration = .seconds(300)
 
     /// Host commands currently running on the shared macOS host, keyed by the session running each
     /// (HOST_EXEC §concurrency). Every `host_exec` command claims an entry here for its duration via
@@ -4255,10 +4250,10 @@ public final class AppStore: ConflictArbiter {
             }
         }
         startLockReconcileIfNeeded()
-        // Bounded: a stale/leaked holder (LOCKING §0.1) must stall an agent for minutes, not
-        // until app relaunch. The timeout is armed only if the acquire actually queues.
-        let outcome = await lockManager.acquire(
-            sessionID, domain: domain, files: candidateFiles, timeout: lockAcquireTimeout)
+        // The wait is unbounded by design — contention lasts as long as the holder's work takes
+        // to land, which can be an hour. Liveness comes from the visible note + banner above
+        // (the user can force-release the holder) and the dead-waiter reap, not from a clock.
+        let outcome = await lockManager.acquire(sessionID, domain: domain, files: candidateFiles)
         sessionsWaitingForAccess.remove(sessionID)
         lockWaits[sessionID] = nil
         deadlockedSessions = await lockManager.deadlockedSessions()
@@ -4273,10 +4268,7 @@ public final class AppStore: ConflictArbiter {
         // at acquire, arms materialization for work that's already on disk so that later landing is
         // detectable on the very next pass. A genuine pre-write acquisition (the file doesn't yet
         // differ) seeds nothing and is still held until it's written, exactly as before.
-        switch outcome {
-        case .cancelled, .timedOut:
-            break  // nothing was granted — there is no held work to arm
-        default:
+        if case .cancelled = outcome {} else {
             await seedMaterializedLockWork(sessionID, controller: controller, candidates: candidateFiles)
         }
         switch outcome {
@@ -4304,19 +4296,6 @@ public final class AppStore: ConflictArbiter {
                     + "resolve in the worktree and retry.",
                 icon: "exclamationmark.triangle")
             return ArbitrationOutcome(.cancelled)
-        case .timedOut:
-            // The bounded wait elapsed with the files still held. Say so VISIBLY (this is the
-            // moment the user must learn why the chat isn't editing), tell the agent to route
-            // around it (the backend's deny message), and leave the queue clean behind us.
-            let holders = await contendedHolders(domain: domain, files: candidateFiles, excluding: sessionID)
-            await controller.note(
-                "Gave up waiting for \(Self.lockPathList(candidateFiles)) after "
-                    + "\(Self.durationLabel(lockAcquireTimeout)) — still held by "
-                    + "\(Self.holderList(holders)). The agent was told to continue without these "
-                    + "files. To free them, let the other chat's work land or release its locks "
-                    + "from the Control panel's File Locks section.",
-                icon: "exclamationmark.triangle")
-            return ArbitrationOutcome(.timedOut)
         }
     }
 
@@ -4343,14 +4322,6 @@ public final class AppStore: ConflictArbiter {
     private static func holderList(_ holders: [LockWaitInfo.Holder]) -> String {
         guard !holders.isEmpty else { return "another active chat" }
         return holders.map { "“\($0.title)”" }.joined(separator: ", ")
-    }
-
-    /// "5 minutes" / "90 seconds" for the give-up note, derived from the actual timeout so the
-    /// message can't drift from the configured bound.
-    private static func durationLabel(_ duration: Duration) -> String {
-        let seconds = Int(duration.components.seconds)
-        guard seconds >= 120 else { return "\(seconds) seconds" }
-        return "\(seconds / 60) minutes"
     }
 
     /// Arm `materializedLockWork` (LOCKING §4.4) for the just-acquired `candidates` that already

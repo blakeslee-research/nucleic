@@ -33,10 +33,6 @@ public enum AcquireOutcome: Sendable, Equatable {
     /// Granted, but updating the worktree to the parent (update-on-grant) hit a conflict; the
     /// session keeps its locks and is paused for resolution (LOCKING §4.5).
     case updateConflict([String])
-    /// The `acquire` deadline elapsed while still queued — the waiter was removed from the queue
-    /// and resumes with nothing granted, so a leaked/stale holder can only stall an agent for the
-    /// bounded window, never indefinitely (invariant 7: fail toward progress).
-    case timedOut
 }
 
 /// Result of update-on-grant — bring the granted session's worktree up to `<parentRef>`
@@ -130,8 +126,8 @@ public actor LockManager {
     struct LockKey: Hashable { let domain: LockDomain; let path: String }
 
     private struct Waiter {
-        /// Unique per enqueue, so a deadline task can find and expire exactly this wait — a
-        /// session id alone is ambiguous once the same session re-queues.
+        /// Unique per enqueue, so `reapDeadWaiters` can re-identify exactly this wait across its
+        /// suspension points — a session id alone is ambiguous once the same session re-queues.
         let id: UInt64
         let session: SessionID
         let domain: LockDomain
@@ -149,9 +145,6 @@ public actor LockManager {
     private var queues: [LockDomain: [Waiter]] = [:]
     /// Monotonic ticket for `Waiter.id`.
     private var nextWaiterID: UInt64 = 0
-    /// The live deadline task per queued waiter, cancelled the moment the waiter resumes by any
-    /// other path (grant, reap, releaseAll) so an expiry can never chase a resolved wait.
-    private var expiryTasks: [UInt64: Task<Void, Never>] = [:]
     /// Producer side of the activity stream the host's release-reconcile loop parks on. Yields
     /// on every grant/enqueue so the loop wakes the instant there's something to watch, and stays
     /// parked (no polling) while nothing is held (LOCKING §4.4). nil until the host subscribes.
@@ -160,16 +153,15 @@ public actor LockManager {
     // MARK: Acquisition (LOCKING §4.2)
 
     /// Acquire `files` for `session` in `domain` (= its `rootRef`). Returns `.granted` once the
-    /// session holds them all, `.cancelled` if it was reaped while queued, or `.timedOut` when a
-    /// `timeout` was given and elapsed first (the waiter is removed; nothing is granted).
+    /// session holds them all, or `.cancelled` if it was reaped while queued. The wait itself is
+    /// unbounded by design — contention legitimately lasts as long as the holder's work takes to
+    /// land (an hour is normal) — so liveness comes from release/reap/manual-release, not a clock.
     ///
     /// All-or-nothing: a session with no locks yet takes its whole requested set or nothing — it
     /// never holds a subset while blocked. A session that already holds locks keeps them and
     /// queues for the full new set, so it never holds a *new* file while blocked on another
     /// ("hold edited, queue for delta").
-    public func acquire(
-        _ session: SessionID, domain: LockDomain, files: [String], timeout: Duration? = nil
-    ) async -> AcquireOutcome {
+    public func acquire(_ session: SessionID, domain: LockDomain, files: [String]) async -> AcquireOutcome {
         let paths = Self.normalize(files)
         let mine = Set((heldBySession[session] ?? []).map(\.path))
         let needed = paths.subtracting(mine)
@@ -196,34 +188,7 @@ public actor LockManager {
                 Waiter(id: waiterID, session: session, domain: domain, delta: needed, continuation: cont))
             signalActivity()  // a waiter now exists — keep the reconcile loop alive to grant it
             emitLockEvent(session, .waiting(needed.sorted()))  // logged after enqueue, never before
-            if let timeout {
-                // The deadline runs as an actor-isolated task, so expiry serializes with every
-                // other queue mutation: it either finds the waiter still queued (and resumes it
-                // `.timedOut`) or finds it gone (already granted/reaped/cancelled) and no-ops.
-                expiryTasks[waiterID] = Task { [weak self] in
-                    try? await Task.sleep(for: timeout)
-                    guard !Task.isCancelled else { return }
-                    await self?.expireWaiter(waiterID, in: domain)
-                }
-            }
         }
-    }
-
-    /// Resume a still-queued waiter `.timedOut` and drop it from its queue. A no-op when the
-    /// waiter has already been resumed by another path (grant, reap, releaseAll) — its queue
-    /// entry is gone, so the deadline can never double-resume a continuation.
-    private func expireWaiter(_ id: UInt64, in domain: LockDomain) {
-        expiryTasks[id] = nil
-        guard var q = queues[domain], let index = q.firstIndex(where: { $0.id == id }) else { return }
-        let waiter = q.remove(at: index)
-        queues[domain] = q.isEmpty ? nil : q
-        lockLog.notice("LOCKTRACE acquire timed-out session=\(waiter.session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) delta=\(waiter.delta.sorted().joined(separator: ","), privacy: .public)")
-        waiter.continuation.resume(returning: .timedOut)
-    }
-
-    /// Retire a resumed waiter's deadline so a stale expiry never fires after the fact.
-    private func cancelExpiry(_ waiter: Waiter) {
-        expiryTasks.removeValue(forKey: waiter.id)?.cancel()
     }
 
     /// Whether `acquire(session, domain, files)` would block right now (a needed file is held by
@@ -265,10 +230,7 @@ public actor LockManager {
             guard q.contains(where: { $0.session == session }) else { continue }
             var survivors: [Waiter] = []
             for w in q where w.session != session { survivors.append(w) }
-            for w in q where w.session == session {
-                cancelExpiry(w)
-                w.continuation.resume(returning: .cancelled)
-            }
+            for w in q where w.session == session { w.continuation.resume(returning: .cancelled) }
             queues[d] = survivors.isEmpty ? nil : survivors
             domains.insert(d)
         }
@@ -296,9 +258,6 @@ public actor LockManager {
         await reapDeadWaiters(in: domain)
         let granted = grantReadyWaiters(in: domain)
         for w in granted {
-            // The lock is recorded (it left the queue in `grantReadyWaiters`), so its deadline is
-            // moot — retire it before the (possibly slow) update-on-grant git below.
-            cancelExpiry(w)
             let outcome = await completeGrant(w.session, files: w.delta)
             // It now holds its delta — `.granted`, `.grantedNeedsReground`, or kept-on-update-
             // conflict (LOCKING §4.5).
@@ -336,7 +295,6 @@ public actor LockManager {
         var survivors: [Waiter] = []
         for w in live {
             if reaped.contains(w.id) {
-                cancelExpiry(w)
                 w.continuation.resume(returning: .cancelled)
             } else {
                 survivors.append(w)

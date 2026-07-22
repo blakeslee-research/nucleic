@@ -428,15 +428,15 @@ struct AppStoreTests {
         #expect(await arbitration.value.resolution == .proceed)
     }
 
-    /// The bounded lock wait (LOCKING invariant 7): a contended edit gives up with `.timedOut`
-    /// once `lockAcquireTimeout` elapses instead of parking forever behind a stale holder — and
-    /// both the park and the give-up are told in the blocked chat as VISIBLE notes (not the
-    /// default-hidden `lockEvent` class), so the wait never reads as a silent stall.
-    @Test func contendedEditGivesUpVisiblyAfterTheBoundedWait() async throws {
+    /// A contended edit parks LOUDLY: the blocked chat gets a VISIBLE transcript note (not the
+    /// default-hidden `lockEvent` class) naming the contended file and the holding chat, plus
+    /// banner state (`lockWaits`) carrying files + holders for the in-chat contention banner.
+    /// The wait itself is unbounded — an hour-long hold is legitimate — so the escape hatch is
+    /// the manual release the note/banner point at, exercised here to end the wait.
+    @Test func contendedEditParksWithAVisibleWaitingNote() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        store.lockAcquireTimeout = .milliseconds(150)
         let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
         let project = await enableNvrsion(store, created)
 
@@ -445,29 +445,31 @@ struct AppStoreTests {
         let b = try await store.createSession(in: project, title: "bravo", prompt: "")
 
         #expect(await store.arbitrate(sessionID: a, task: "edit", files: ["shared.txt"]).resolution == .proceed)
-        let outcome = await store.arbitrate(sessionID: b, task: "edit", files: ["shared.txt"])
-        #expect(outcome.resolution == .timedOut)
+        let arbitration = Task { await store.arbitrate(sessionID: b, task: "edit", files: ["shared.txt"]) }
+        await waitFor { store.sessionsWaitingForAccess.contains(b) }
 
-        // The wait resolved cleanly: no waiting flag, no banner info, and the holder untouched.
-        #expect(!store.sessionsWaitingForAccess.contains(b))
-        #expect(store.lockWaits[b] == nil)
-        let held = await store.lockQueueSnapshot()
-        #expect(held.files.contains { $0.path == "shared.txt" && $0.holders.contains { $0.sessionID == a } })
+        // The banner state names what b waits on and who holds it.
+        let wait = try #require(store.lockWaits[b])
+        #expect(wait.files == ["shared.txt"])
+        #expect(wait.holders.map(\.sessionID) == [a])
+        #expect(wait.holders.map(\.title) == ["alpha"])
 
-        // Both contention moments are visible lines in b's transcript, naming the file and the
-        // holding chat, and neither is tagged into the hidden-by-default lock-event class.
+        // And the park is a visible line in b's transcript — not hidden behind the lock-events
+        // filter — naming the file and the holding chat.
         store.openSessionID = b
         await store.awaitOpenSessionSettled()
-        func visibleNote(_ containing: String) -> Bool {
-            store.openTranscript.contains {
-                if case .note(let n) = $0.kind {
-                    return !n.lockEvent && n.text.contains(containing) && n.text.contains("alpha")
-                }
-                return false
+        #expect(store.openTranscript.contains {
+            if case .note(let n) = $0.kind {
+                return !n.lockEvent && n.text.contains("Waiting for access to shared.txt")
+                    && n.text.contains("alpha")
             }
-        }
-        #expect(visibleNote("Waiting for access to shared.txt"))
-        #expect(visibleNote("Gave up waiting for shared.txt"))
+            return false
+        })
+
+        // The escape hatch the note/banner point at: releasing the holder grants b.
+        await store.forceReleaseLocks(a)
+        #expect(await arbitration.value.resolution == .proceed)
+        #expect(store.lockWaits[b] == nil)
     }
 
     // MARK: - Host-command concurrency (HOST_EXEC §concurrency) — own-worktree exemption
