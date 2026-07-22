@@ -372,6 +372,7 @@ let package = Package(
                     "MacVM/MacVMEngine+Provision.swift",
                     "MacVM/MacVMEngine+Provision27.swift",
                     "MacVM/MacVMEngine+Reprovision.swift",
+                    "MacVM/MacVMEngine+ShellDrain.swift",
                     "MacVM/MacVMExecChannel.swift",
                     "MacVM/MacVMManager.swift",
                     "Sync/LANTransport.swift", "Sync/LANBrowser.swift",

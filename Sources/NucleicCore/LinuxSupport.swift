@@ -353,10 +353,15 @@ public actor MacVMManager {
     }
 
     public func run(
-        name: String, command: String, workdir: String?, env: [String: String] = [:]
+        name: String, command: String, workdir: String?, env: [String: String] = [:],
+        timeoutNanos: UInt64? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         throw LinuxUnsupported()
     }
+
+    /// Mirrors ``MacVMEngine/drainShellEvents(name:)``: best-effort and non-throwing on Darwin, so the
+    /// stub returns an empty drain rather than throwing (no VM ever runs here to spool events).
+    public func drainShellEvents(name: String) async -> [JSONValue] { [] }
 
     public func performComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
