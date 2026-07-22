@@ -419,8 +419,17 @@ struct TranscriptRow: View, Equatable {
         // A host_exec run on the macOS host, outside the sandbox — the desktop glyph the
         // approval card and the in-chat `HostExecToolCard` use, so it reads alike everywhere.
         case MCPApprovalServer.qualifiedHostExecToolName: "desktopcomputer"
-        default: "wrench.and.screwdriver"
+        // The VM/container tools each get their own glyph — a screen for computer-use, a box
+        // for a container — so they don't all collapse into the generic wrench.
+        default: SandboxToolDisplay.icon(for: name) ?? "wrench.and.screwdriver"
         }
+    }
+
+    /// The tool name as it should read in a card headline: the pretty label for Nucleic's own
+    /// VM/container tools ("macOS VM" rather than `mcp__nucleic__mac_vm_exec`), and the tool
+    /// name unchanged for everything else.
+    static func toolLabel(_ name: String) -> String {
+        SandboxToolDisplay.label(for: name) ?? name
     }
 
     /// The single most informative argument of a tool call, for the compact row. File
@@ -441,7 +450,9 @@ struct TranscriptRow: View, Equatable {
         // The host command itself, so a per-call host_exec row (e.g. inside an expanded group)
         // shows "$ command" rather than the raw `{"command": …}` JSON the fallback would print.
         case MCPApprovalServer.qualifiedHostExecToolName: arg("command")
-        default: nil
+        // The VM/container tools parse their own arguments — a shell line as `$ command`, a
+        // computer-use step as "left click (120, 400)" — instead of the raw JSON fallback.
+        default: SandboxToolDisplay.detail(for: call.name, input: call.input)
         }
         // Trim any worktree path mentioned anywhere in the detail (commands, patterns,
         // the JSON fallback), not just the dedicated file-path argument.
@@ -1310,7 +1321,8 @@ private struct ToolCallRow: View {
                     .foregroundStyle(AppTheme.primaryText)
                     .lineLimit(1).truncationMode(.middle)
             } else {
-                Text(call.name).font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                Text(TranscriptRow.toolLabel(call.name))
+                    .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
                 if let detail = TranscriptRow.toolDetail(call, relativeTo: worktreeRoot) {
                     Text(detail)
                         .font(.system(.caption, design: .monospaced))

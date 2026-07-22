@@ -44,7 +44,7 @@ struct ToolCallCard: View {
             Image(systemName: ToolGlyph.icon(group.name))
                 .font(.caption).foregroundStyle(group.isError ? Palette.danger : .secondary)
             Text(group.displayName).font(.caption.weight(.semibold))
-            Text(group.input.compactSummary)
+            Text(group.displayDetail)
                 .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
             Spacer(minLength: 4)
             if !group.finished { ProgressView().controlSize(.mini) }
@@ -133,7 +133,7 @@ struct ToolBlockCard: View {
                         .font(.caption).foregroundStyle(group.isError ? Palette.danger : .secondary)
                         .frame(width: 16)
                     Text(group.displayName).font(.caption.weight(.semibold))
-                    Text(group.input.compactSummary)
+                    Text(group.displayDetail)
                         .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 4)
                     if index == 0 { trailingControls }
@@ -584,7 +584,9 @@ enum ToolGlyph {
         case "AskUserQuestion": return "questionmark.bubble"
         case ExitPlanMode.toolName: return "list.bullet.clipboard"
         case HostCommandSummary.hostExecToolName: return "desktopcomputer"
-        default: return "wrench.and.screwdriver"
+        // The VM/container tools each get their own glyph — a screen for computer-use, a box for
+        // a container — so they don't all collapse into the generic wrench.
+        default: return SandboxToolDisplay.icon(for: name) ?? "wrench.and.screwdriver"
         }
     }
     static func fileChange(_ kind: FileChange.ChangeKind) -> String {

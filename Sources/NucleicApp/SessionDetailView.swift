@@ -1292,7 +1292,10 @@ struct SessionDetailView: View {
         case "Task":                                 return "Delegating…"
         case MCPApprovalServer.qualifiedHostExecToolName:
                                                      return "Running a command on host…"
-        default:                                     return "Running \(name)…"
+        // The VM/container tools name where the work is happening ("Running on a macOS VM…")
+        // rather than echoing their `mcp__nucleic__…` wire name.
+        default:                                     return SandboxToolDisplay.gerund(for: name)
+                                                         ?? "Running \(name)…"
         }
     }
 

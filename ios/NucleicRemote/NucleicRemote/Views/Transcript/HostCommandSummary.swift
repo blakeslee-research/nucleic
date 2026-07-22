@@ -810,7 +810,18 @@ extension ToolGroup {
     var isHostExec: Bool { name == HostCommandSummary.hostExecToolName }
     /// The host command this call runs, when it's a host-exec call.
     var hostCommand: String? { input["command"]?.stringValue }
-    /// The tool name as shown to the user — the host-exec gate reads as a clean "Host" tag rather
-    /// than the raw `mcp__nucleic__host_exec` wire name.
-    var displayName: String { isHostExec ? "Host" : name }
+    /// The tool name as shown to the user — the host-exec gate reads as a clean "Host" tag, and
+    /// the VM/container tools as where they run ("macOS VM"), rather than their raw
+    /// `mcp__nucleic__…` wire names.
+    var displayName: String {
+        if isHostExec { return "Host" }
+        return SandboxToolDisplay.label(for: name) ?? name
+    }
+
+    /// The one-line body beside the name: the sandbox tools parse their own arguments (a shell
+    /// line as `$ command`, a computer-use step as "left click (120, 400)"); everything else keeps
+    /// the generic JSON gist.
+    var displayDetail: String {
+        SandboxToolDisplay.detail(for: name, input: input) ?? input.compactSummary
+    }
 }
