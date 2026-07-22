@@ -391,6 +391,13 @@ let package = Package(
             name: "NucleicProtocolTests",
             dependencies: ["NucleicProtocol"]
         ),
+        // The Carbon data layer's suites (docs/CARBON_SHARDING.md §16), split out of the
+        // Darwin-only NucleicCoreTests because phase acceptance requires them green on macOS
+        // AND Linux (the frozen vectors pin CryptoKit and swift-crypto byte-for-byte).
+        .testTarget(
+            name: "NucleicCarbonTests",
+            dependencies: ["NucleicCore"]
+        ),
     ] + (onLinux ? [] : darwinOnlyTargets)
       + (tailscaleKitAvailable
         ? [.binaryTarget(name: "TailscaleKit", path: "third_party/TailscaleKit/TailscaleKit.xcframework")]

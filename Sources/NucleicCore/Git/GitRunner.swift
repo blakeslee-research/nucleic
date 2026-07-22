@@ -164,6 +164,119 @@ public struct GitRunner: Sendable {
         for p in tree where p > 0 { kill(p, sig) }
     }
 
+    /// Runs a command with stdin and/or stdout redirected to **files** — for git's binary
+    /// plumbing (`pack-objects --stdout`, `index-pack --fix-thin --stdin`), whose byte streams
+    /// must not round-trip through the String-decoding pipe path above (Carbon, spec §6.1/§9.1).
+    /// File redirection also sidesteps pipe-buffer deadlocks for multi-hundred-MB packs.
+    /// stderr still rides the drained pipe for diagnostics; `result.stdout` is empty when
+    /// `stdoutFile` is set.
+    @discardableResult
+    public func runRedirected(
+        _ args: [String], in cwd: String, env: [String: String] = [:],
+        stdinFile: URL? = nil, stdoutFile: URL? = nil,
+        timeout: TimeInterval = GitRunner.defaultTimeout
+    ) async throws -> GitCommandResult {
+        let process = Process()
+        if executable.contains("/") {
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = args
+        } else {
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = [executable] + args
+        }
+        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+
+        var environment = ProcessInfo.processInfo.environment
+        environment["GIT_TERMINAL_PROMPT"] = "0"
+        environment["GIT_OPTIONAL_LOCKS"] = "0"
+        for (key, value) in env { environment[key] = value }
+        process.environment = environment
+
+        let termination = TerminationSignal()
+        process.terminationHandler = { _ in termination.fire() }
+
+        var inHandle: FileHandle?
+        var outHandle: FileHandle?
+        let errPipe: Pipe
+        do {
+            if let stdinFile {
+                let h = try FileHandle(forReadingFrom: stdinFile)
+                inHandle = h
+                process.standardInput = h
+            } else {
+                process.standardInput = FileHandle.nullDevice
+            }
+            if let stdoutFile {
+                FileManager.default.createFile(atPath: stdoutFile.path, contents: nil)
+                let h = try FileHandle(forWritingTo: stdoutFile)
+                outHandle = h
+                process.standardOutput = h
+            }
+            errPipe = try Self.spawnRedirected(process)
+        } catch {
+            process.terminationHandler = nil
+            try? inHandle?.close()
+            try? outHandle?.close()
+            throw GitError.spawnFailed("\(executable): \(error.localizedDescription)")
+        }
+        defer {
+            try? inHandle?.close()
+            try? outHandle?.close()
+        }
+
+        let errTask = Task { await Self.readToEnd(errPipe.fileHandleForReading) }
+
+        let command = "\(executable) \(args.joined(separator: " "))"
+        let killed = KilledFlag()
+        let pid = process.processIdentifier
+        let deadline: Task<Void, Never>? = timeout > 0
+            ? Task {
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                killed.set()
+                let tree = Self.captureTree(pid)
+                Self.signalTree(tree, SIGTERM)
+                try? await Task.sleep(nanoseconds: Self.killGraceNanos)
+                Self.signalTree(tree, SIGKILL)
+            }
+            : nil
+        await withTaskCancellationHandler {
+            await termination.wait()
+        } onCancel: {
+            killed.set()
+            let tree = Self.captureTree(pid)
+            Self.signalTree(tree, SIGTERM)
+            Task.detached {
+                try? await Task.sleep(nanoseconds: Self.killGraceNanos)
+                Self.signalTree(tree, SIGKILL)
+            }
+        }
+        deadline?.cancel()
+
+        if killed.isSet {
+            _ = await withTimeout(2.0) { await errTask.value as Data? }
+            if Task.isCancelled { throw CancellationError() }
+            throw GitError.timedOut(command: command, seconds: timeout)
+        }
+
+        let err = await errTask.value
+        return GitCommandResult(
+            status: process.terminationStatus,
+            stdout: "",
+            stderr: String(decoding: err, as: UTF8.self))
+    }
+
+    /// `spawn(_:)`'s sibling for file-redirected IO: only stderr gets a pipe, created inside
+    /// the same process-wide lock so no concurrent spawn inherits its write end.
+    private static func spawnRedirected(_ process: Process) throws -> Pipe {
+        spawnLock.lock()
+        defer { spawnLock.unlock() }
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        try process.run()
+        return errPipe
+    }
+
     /// Runs a command and returns trimmed stdout, throwing `GitError.commandFailed`
     /// on a non-zero exit. `acceptStatuses` lets callers treat expected non-zero exits
     /// (e.g. `git diff --no-index` returning 1 for "files differ") as success.
