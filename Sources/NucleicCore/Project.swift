@@ -1041,18 +1041,14 @@ public enum MacVMSettings {
     /// with `os/VERSION`.
     public static let defaultLinuxOSVersion = "26.07"
 
-    /// GHCR image references for the prebuilt **Linux guest agents** — the arm64 Linux binaries the
-    /// Mac host can't compile itself, published by `.github/workflows/linux-vm-agents.yml` as
-    /// single-blob OCI artifacts. The base build auto-downloads these (cached like the kernel/rootfs)
-    /// when a locally built/bundled copy is absent, so no manual `build.sh` step is ever required.
-    /// Override the ref (e.g. to pin a tag) via the keys below; empty → the pinned defaults.
-    ///   • `nucleic-linux-agent` — the static-C control agent (vsock ping/exec).
-    ///   • `nucleic-a11y-agent`  — the Rust AT-SPI semantic agent (optional; base ships without it).
-    /// (TODO: the CI default push is `:latest`; pin a versioned tag once the agents are released.)
-    public static let linuxAgentImageKey = "nucleic.linuxvm.agentImage"
-    public static let linuxA11yAgentImageKey = "nucleic.linuxvm.a11yAgentImage"
-    public static let defaultLinuxAgentImage = "ghcr.io/abkslm/nucleic-linux-agent:latest"
-    public static let defaultLinuxA11yAgentImage = "ghcr.io/abkslm/nucleic-a11y-agent:latest"
+    // The **Linux guest agents** (`nucleic-linux-agent`, the static-C vsock control agent; and
+    // `nucleic-a11y-agent`, the Rust AT-SPI semantic agent) have no settings here on purpose. They are
+    // versioned with the rootfs and baked into it from the narOS apt pool
+    // (os/mkimage/profiles/vm*.naros-pkgs) — the same debs published to the hosted repo. The host once
+    // also pulled them from `ghcr.io/abkslm/nucleic-{linux,a11y}-agent:latest` and had the phase-1
+    // bootstrap overlay them onto the unpacked rootfs, so a VM could ship one build of the agent and
+    // run another (`:latest` moved independently of the rootfs tag). Pinning `linuxRootfsImage` now
+    // pins the agents too.
 
     /// Whether the Linux-VM service is enabled app-wide.
     public static var linuxServiceEnabled: Bool { defaults.bool(forKey: linuxServiceEnabledKey) }
@@ -1093,10 +1089,6 @@ public enum MacVMSettings {
     public static var linuxRootfsImage: String { linuxURL(linuxRootfsImageKey, default: defaultLinuxRootfsImage) }
     public static var linuxModulesManifestURL: String {
         linuxURL(linuxModulesManifestURLKey, default: defaultLinuxModulesManifestURL)
-    }
-    public static var linuxAgentImage: String { linuxURL(linuxAgentImageKey, default: defaultLinuxAgentImage) }
-    public static var linuxA11yAgentImage: String {
-        linuxURL(linuxA11yAgentImageKey, default: defaultLinuxA11yAgentImage)
     }
 
     /// Configured prebuilt Linux base path, or `nil`/empty when unset.

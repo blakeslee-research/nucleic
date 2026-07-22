@@ -4,8 +4,8 @@ import Foundation
 /// from a registry to a local path, speaking the distribution API directly: exchange credentials for
 /// a pull-scoped bearer token, fetch the manifest, then download its single layer blob. Used for the
 /// prebuilt guest artifacts the Mac host can't build itself — the sandbox kernel
-/// (`ContainerEngine.downloadKernel`) and the Linux VM guest agents
-/// (`MacVMEngine.ensureLinuxAgentBinary`). A token is **optional**: a public package pulls
+/// (`ContainerEngine.downloadKernel`) and the Linux VM kernel/rootfs
+/// (`MacVMEngine.resolveLinuxArtifacts`). A token is **optional**: a public package pulls
 /// anonymously (GHCR hands back an anonymous read token), which is the point of publishing these as
 /// public packages while the repo stays private.
 enum OCIArtifact {

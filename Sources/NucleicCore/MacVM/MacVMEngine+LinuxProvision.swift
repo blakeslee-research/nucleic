@@ -149,7 +149,6 @@ extension MacVMEngine {
         let rootfs = MacVMSettings.linuxRootfsURL
         r += "rootfs: \(rootfs.isEmpty ? MacVMSettings.linuxRootfsImage : rootfs)\n"
         r += "modules manifest: \(MacVMSettings.linuxModulesManifestURL)\n"
-        r += "agent image: \(MacVMSettings.linuxAgentImage)\n"
         r += "kernel release booted: \(Self.kernelRelease(of: bundle.kernelURL) ?? "unknown")\n"
         r += "debug switch (\(MacVMSettings.linuxBaseBuildDebugKey)): \(MacVMSettings.linuxBaseBuildDebug)\n\n"
         for log in ["bootstrap.log", "provision.log"] {
@@ -286,9 +285,10 @@ extension MacVMEngine {
     // MARK: - Provisioning payload + bootstrap initramfs
 
     /// Stage the phase-1 provisioning payload into a temp directory (packed into the payload disk by
-    /// ``makePayloadDiskImage``): the narOS-vm rootfs tarball, the vsock agent binary, the provisioning
-    /// script + systemd units, and the **kernel modules** matching the external kernel (baked into the
-    /// rootfs by the bootstrap — the minimal rootfs ships none, and modern kernels modularize vsock/gpu).
+    /// ``makePayloadDiskImage``): the narOS-vm rootfs tarball, the provisioning script + systemd units,
+    /// and the **kernel modules** matching the external kernel (baked into the rootfs by the bootstrap —
+    /// the minimal rootfs ships none, and modern kernels modularize vsock/gpu). The guest *agents* are
+    /// not here: they come baked into the rootfs from the narOS apt pool.
     func stageProvisioningPayload(rootfsTarball: URL, kernel: URL) async throws -> URL {
         let fm = FileManager.default
         let dir = storageRoot.appendingPathComponent("linux-prov-payload", isDirectory: true)
@@ -299,11 +299,6 @@ extension MacVMEngine {
         let rootfsName = rootfsTarball.pathExtension == "gz" ? "rootfs.tar.gz" : "rootfs.tar.xz"
         try fm.copyItem(at: rootfsTarball, to: dir.appendingPathComponent(rootfsName))
 
-        try fm.copyItem(
-            at: try await ensureLinuxAgentBinary(), to: dir.appendingPathComponent("nucleic-linux-agent"))
-        try fm.copyItem(
-            at: linuxAsset("guest/nucleic-linux-agent/systemd/nucleic-linux-agent.service"),
-            to: dir.appendingPathComponent("nucleic-linux-agent.service"))
         try fm.copyItem(
             at: linuxAsset("guest/linux-base/provision/provision-linux-guest.sh"),
             to: dir.appendingPathComponent("provision-linux-guest.sh"))
@@ -328,23 +323,11 @@ extension MacVMEngine {
         if MacVMSettings.linuxBaseBuildDebug {
             fm.createFile(atPath: dir.appendingPathComponent("nucleic-debug").path, contents: Data())
         }
-        // The AT-SPI semantic agent (docs/LINUX_VM_SEMANTIC_AGENT.md Phase 1): a prebuilt Rust binary +
-        // its systemd *user* unit. Optional — if the binary isn't built yet, the base still ships (the
-        // host falls back to screenshot + pixel actions), so a missing artifact is a warning, not fatal.
-        if let a11y = await ensureLinuxA11yAgentBinary() {
-            try fm.copyItem(at: a11y, to: dir.appendingPathComponent("nucleic-a11y-agent"))
-            try fm.copyItem(
-                at: linuxAsset("guest/nucleic-a11y-agent/systemd/nucleic-a11y-agent.service"),
-                to: dir.appendingPathComponent("nucleic-a11y-agent.service"))
-            // Phase 2: the Mutter geometry helper (GNOME Shell extension) that gives the agent the
-            // focused window's true global origin. Shipped alongside the a11y agent.
-            try fm.copyItem(
-                at: linuxAsset("guest/mutter-geometry-helper/metadata.json"),
-                to: dir.appendingPathComponent("geometry-metadata.json"))
-            try fm.copyItem(
-                at: linuxAsset("guest/mutter-geometry-helper/extension.js"),
-                to: dir.appendingPathComponent("geometry-extension.js"))
-        }
+        // NOTE: no guest-agent binaries ride in this payload. The vsock control agent, the AT-SPI
+        // semantic agent (docs/LINUX_VM_SEMANTIC_AGENT.md) and the Mutter geometry helper are all baked
+        // into the rootfs from the narOS apt pool (os/mkimage/profiles/vm*.naros-pkgs). The host used to
+        // additionally download them from GHCR and have the bootstrap overlay them, which gave the same
+        // agent two independent sources that could silently diverge; apt is now the only one.
         try stageKernelModules(into: dir, kernel: kernel)
         return dir
     }
@@ -440,53 +423,6 @@ extension MacVMEngine {
         guard let initScript else { return "nucleic-bootstrap-unhashed.cpio.gz" }
         let digest = SHA256.hash(data: initScript).map { String(format: "%02x", $0) }.joined()
         return "nucleic-bootstrap-\(digest.prefix(12)).cpio.gz"
-    }
-
-    /// Resolve the prebuilt Linux **agent binary** (static-C control agent), fetching it if needed. The
-    /// Mac host can't compile a Linux binary, so it's a CI-published artifact: prefer a locally
-    /// built/bundled copy (dev / `LinuxAssets`), else the cached download, else pull it from its GHCR
-    /// image (`MacVMSettings.linuxAgentImage`) and cache it — no manual `build.sh` step required. Throws
-    /// a concise, self-contained error only when the download itself fails (offline / private package).
-    func ensureLinuxAgentBinary() async throws -> URL {
-        let fm = FileManager.default
-        // 1. A locally built/bundled binary wins (a fresh dev build, or a shipped resource).
-        let local = linuxAsset("guest/nucleic-linux-agent/build/nucleic-linux-agent")
-        if fm.fileExists(atPath: local.path) { return local }
-        // 2. Else the cached download — but only while it still matches the layer the tag resolves to.
-        //    This image is published as `:latest`, so the *name* never changes when CI republishes it;
-        //    pinning the digest is the only thing that makes a republish reach an existing install
-        //    (MacVMEngine+LinuxArtifactCache).
-        let cached = linuxArtifactsDir.appendingPathComponent("nucleic-linux-agent")
-        do {
-            let url = try await cachedOCIArtifact(
-                ref: MacVMSettings.linuxAgentImage, cache: cached, label: "the narOS guest agent")
-            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
-            return url
-        } catch {
-            throw MacVMError.provisionFailed(
-                "couldn't download the Linux guest agent from \(MacVMSettings.linuxAgentImage): "
-                    + "\(error). Check your network connection and try again.")
-        }
-    }
-
-    /// Resolve the prebuilt Linux **a11y (AT-SPI) agent binary** (Rust), fetching it if needed. Like
-    /// ``ensureLinuxAgentBinary`` but **best-effort**: its absence is non-fatal (the base ships without
-    /// semantic ax_* and the host falls back to pixels), so a missing local copy *and* a failed
-    /// download both yield `nil` rather than throwing.
-    func ensureLinuxA11yAgentBinary() async -> URL? {
-        let fm = FileManager.default
-        let local = linuxAsset("guest/nucleic-a11y-agent/build/nucleic-a11y-agent")
-        if fm.fileExists(atPath: local.path) { return local }
-        // Digest-pinned like the control-plane agent: `:latest` is republished in place, so a
-        // name-keyed cache would freeze whatever build happened to land here first.
-        let cached = linuxArtifactsDir.appendingPathComponent("nucleic-a11y-agent")
-        guard let url = try? await cachedOCIArtifact(
-            ref: MacVMSettings.linuxA11yAgentImage, cache: cached, label: "the narOS a11y agent")
-        else {
-            return nil  // best-effort: ship the base without the semantic agent
-        }
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
-        return url
     }
 
     /// Resolve a repo-relative Linux asset. Order: `NUCLEIC_LINUX_ASSETS` override, a bundled

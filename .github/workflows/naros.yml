@@ -62,6 +62,14 @@ jobs:
       - name: Build (musl static)
         working-directory: shell
         run: cargo zigbuild --release --target ${{ matrix.target }} -p nash -p naros-init
+      - name: Build nucleic-a11y-agent (Rust musl static, ${{ matrix.arch }})
+        # The AT-SPI semantic agent (guest/nucleic-a11y-agent), packaged as a deb for the desktop VM
+        # tier. Built for BOTH arches through the same cargo-zigbuild/musl path as nash above: it used
+        # to be built only natively on arm64 (linux-vm-agents.yml), so the amd64 deb silently skipped
+        # staging and x86_64 guests shipped with no ax_* agent at all. Its deps (tokio, tokio-vsock,
+        # zbus with default-features off) are pure Rust, so there is no C sysroot to cross-provide.
+        working-directory: guest/nucleic-a11y-agent
+        run: cargo zigbuild --release --target ${{ matrix.target }}
       - name: Build nucleic-linux-agent (static C, ${{ matrix.arch }})
         # The Linux-VM guest vsock control-plane agent (guest/nucleic-linux-agent), packaged as a deb
         # for the naros-vm tier (NAROS.md §3.1, §7.4). Cross-compiled with the same zig toolchain
@@ -96,6 +104,8 @@ jobs:
           mkdir -p os/dist/bin
           cp shell/target/${{ matrix.target }}/release/nash os/dist/bin/nash-${{ matrix.arch }}
           cp shell/target/${{ matrix.target }}/release/naros-init os/dist/bin/naros-init-${{ matrix.arch }}
+          cp guest/nucleic-a11y-agent/target/${{ matrix.target }}/release/nucleic-a11y-agent \
+             os/dist/bin/nucleic-a11y-agent-${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
           name: naros-bin-${{ matrix.arch }}
@@ -134,7 +144,10 @@ jobs:
       - name: Build packages
         run: |
           chmod +x os/dist/bin/* || true
-          os/packages/build-all.sh --arch arm64,amd64 --channel "$CHANNEL"
+          # --require: the guest agents must exist for EVERY arch. A missing prebuilt binary otherwise
+          # only warns, which is how nucleic-a11y-agent/amd64 went missing from the repo unnoticed.
+          os/packages/build-all.sh --arch arm64,amd64 --channel "$CHANNEL" \
+            --require nucleic-linux-agent,nucleic-a11y-agent
       - name: Publish apt tree
         run: os/repo/publish.sh --channel "$CHANNEL" ${NAROS_APT_KEYID:+--sign "$NAROS_APT_KEYID"}
       # Ubuntu's rclone package trails upstream substantially. Pin the official binary so
@@ -394,8 +407,11 @@ jobs:
             test -x /usr/lib/systemd/systemd || test -x /lib/systemd/systemd
             command -v systemctl > /dev/null
             naros version
-            # The VM tier is apt-installed at firstboot, so it is deliberately NOT baked here.
-            command -v nucleic-linux-agent > /dev/null && { echo "agent unexpectedly baked" >&2; exit 1; } || true
+            # The control-plane agent IS baked (from the local pool): it is the only way the host can
+            # reach the guest, and the phase-1 bootstrap no longer overlays a GHCR copy on top. The
+            # rest of the tier still arrives at firstboot via `apt install naros-tier-vm`.
+            test -x /usr/local/bin/nucleic-linux-agent
+            test -L /etc/systemd/system/multi-user.target.wants/nucleic-linux-agent.service
             apt-get update -q -o Dir::Etc::SourceParts=-'
       - name: Compress the rootfs tarball
         run: |

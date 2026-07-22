@@ -94,16 +94,22 @@ storageRoot/
 
 - The **bootstrap initramfs** is built on-demand on the Mac (`scripts/build-linux-bootstrap.sh` needs
   only a busybox download + `ar`/`tar`/`gzip`/`python3`, all present with the Xcode command line tools).
-- The **agent binaries** can't be compiled on macOS (they're Linux arm64 binaries), so they're
-  build/CI artifacts: the static-C `nucleic-linux-agent` (`guest/nucleic-linux-agent/build.sh`) and the
-  Rust AT-SPI agent `nucleic-a11y-agent` (`guest/nucleic-a11y-agent/build.sh`, docs/LINUX_VM_SEMANTIC_AGENT.md).
-  The engine resolves each from `guest/<agent>/build/`, a bundled `LinuxAssets` resource, or
-  `NUCLEIC_LINUX_ASSETS`; the a11y agent is optional (absent → host falls back to pixels).
-- **CI:** `.github/workflows/linux-vm-agents.yml` builds both agents on an arm64 runner (+ unwraps the
-  pinned kernel via `scripts/publish-linux-vm-kernel.sh`), uploads them as workflow artifacts, and
-  publishes them to GHCR as single-blob OCI artifacts (`nucleic-linux-agent`, `nucleic-a11y-agent`,
-  `nucleic-linux-vm-kernel`) — the same distribution channel as `nucleic-kernel`/`nucleic-sandbox`.
-  Commit the built binaries into `guest/<agent>/build/` (the path the base build reads).
+- The **agent binaries** (static-C `nucleic-linux-agent`, Rust AT-SPI `nucleic-a11y-agent` — see
+  docs/LINUX_VM_SEMANTIC_AGENT.md) are **not** host-side artifacts at all: they arrive **inside the
+  rootfs**. `naros.yml` cross-builds both for arm64 + amd64 (zig/musl), packages them as debs, publishes
+  them to the hosted apt repo, and bakes them into the rootfs from that same pool
+  (`os/mkimage/profiles/vm.naros-pkgs`, `vm-desktop.naros-pkgs`). Pinning `linuxRootfsImage` therefore
+  pins the agents too, and the phase-1 bootstrap installs no agent of its own.
+
+  > Previously the Mac host *also* pulled `ghcr.io/abkslm/nucleic-{linux,a11y}-agent:latest` and had the
+  > bootstrap overlay them onto the unpacked rootfs. That gave one agent two independently-moving
+  > sources — a VM could ship the deb build and boot the GHCR build — so the overlay was collapsed and
+  > apt is now the single source of truth.
+
+- **CI:** `.github/workflows/linux-vm-agents.yml` no longer distributes the agents; it builds them on a
+  native arm64 runner purely as a **compile check** against a stock toolchain (naros.yml's build is
+  zig/musl cross), and still unwraps + publishes the pinned kernel
+  (`scripts/publish-linux-vm-kernel.sh` → `nucleic-linux-vm-kernel` on GHCR).
 
 ### Debugging a failed base build
 

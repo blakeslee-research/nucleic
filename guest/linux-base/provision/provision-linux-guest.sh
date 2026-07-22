@@ -3,12 +3,13 @@
 #
 # Runs ONCE, as root, from `nucleic-firstboot.service` the first time the installed naros rootfs
 # boots. Behavior is FLAVOR-driven (from /etc/naros/manifest.json):
-#   • headless (N4): the rootfs is naros base + systemd; firstboot `apt install`s the naros-tier-vm
-#     meta from the hosted repo (vsock agent, sudoers, tier), then writes readiness.
+#   • headless (N4): the rootfs is naros base + the vsock agent + systemd; firstboot `apt install`s
+#     the naros-tier-vm meta from the hosted repo (sudoers, dbus, tier), then writes readiness.
 #   • desktop  (N5): GNOME 50 + the tier are BAKED into the forky rootfs at build time (the
 #     naros-desktop-config postinst already ran), so firstboot only writes readiness.
 # nash is ALREADY the forced shell either way (the divert is baked), and the vsock control-plane
-# agent is already up (the bootstrap bakes + enables it), so the host can poll the readiness flag.
+# agent is already up (its deb is baked into BOTH rootfs flavors and ships its own enable symlink —
+# nothing here installs it), so the host can poll the readiness flag.
 #
 # The guest is a disposable, NAT-isolated VM; provisioning is unattended.
 set -x

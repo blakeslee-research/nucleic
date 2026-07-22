@@ -8,10 +8,12 @@ name: Publish Linux VM guest agents + kernel
 #   • pre-unwrapped kernel  — the Ubuntu arm64 kernel unwrapped from EFI-zboot to a raw Image, so the
 #                             base build needs no host-side zstd (see scripts/publish-linux-vm-kernel.sh)
 #
-# The agents are arm64 Linux binaries, built natively on an arm64 runner. Each artifact is (a) uploaded
-# as a workflow artifact (download + commit into guest/<agent>/build/, the path the base build reads —
-# same committed-binary model the C agent already uses) and (b) pushed to GHCR as a single-blob OCI
-# artifact (the project's distribution channel, mirroring kernel-image.yml / ProjectSandbox.kernelImage).
+# DISTRIBUTION NOTE: the two agents are no longer distributed from here. They are built for both
+# arches, packaged as debs and published to the hosted apt repo by naros.yml, and baked into the VM
+# rootfs from that same pool (os/mkimage/profiles/vm*.naros-pkgs) — apt is the single source of truth.
+# What remains below for the agents is a NATIVE arm64 compile check (the cross build in naros.yml uses
+# zig/musl; this catches breakage under a stock native toolchain) plus a workflow artifact for local
+# debugging. Only the kernel job still publishes to GHCR.
 #
 # Auto-publishes on push to main/dev/canary (tagged "latest"), same as nucleic-sandbox. Can also be
 # run manually from the Actions tab with a custom tag. After the FIRST publish, set each GHCR package
@@ -76,23 +78,11 @@ jobs:
         id: ref
         run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
-      - uses: oras-project/setup-oras@v1
-        if: ${{ github.event_name == 'push' || inputs.publish }}
-      - name: Log in to GHCR
-        if: ${{ github.event_name == 'push' || inputs.publish }}
-        run: oras login ghcr.io -u '${{ github.actor }}' -p '${{ secrets.GITHUB_TOKEN }}'
-      - name: Push agents as OCI artifacts
-        if: ${{ github.event_name == 'push' || inputs.publish }}
-        working-directory: guest
-        run: |
-          T='${{ inputs.tag || 'latest' }}'
-          O='${{ steps.ref.outputs.owner }}'
-          oras push "ghcr.io/$O/nucleic-linux-agent:$T" \
-            --artifact-type application/vnd.nucleic.agent \
-            nucleic-linux-agent/build/nucleic-linux-agent:application/octet-stream
-          oras push "ghcr.io/$O/nucleic-a11y-agent:$T" \
-            --artifact-type application/vnd.nucleic.agent \
-            nucleic-a11y-agent/build/nucleic-a11y-agent:application/octet-stream
+      # NOTE: the agents are no longer pushed to GHCR. They ship as debs from the narOS apt repo
+      # (naros.yml → os/packages → os/repo/r2-sync.sh) and are baked into the rootfs from that pool.
+      # This job is now a native-arm64 COMPILE CHECK only — publishing an `oras push …:latest`
+      # alongside the deb gave the same agent two independently-moving sources, which is precisely
+      # the drift this was collapsed to remove.
 
   kernel:
     # The kernel unwrap is arch-agnostic (it downloads the arm64 vmlinuz and decompresses it), so any
