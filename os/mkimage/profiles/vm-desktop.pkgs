@@ -16,6 +16,11 @@ systemd
 systemd-sysv
 systemd-resolved
 udev
+# kmod (depmod/modprobe) is required even though no linux-image is — see vm.pkgs for the full
+# reasoning. Short version: --variant=apt skips priority:important, udev pulls only libkmod2, and the
+# external kernel's modules arrive with no modules.dep, so nucleic-modsetup needs depmod/modprobe to
+# load vsock (a MODULE on modern Ubuntu kernels). Without it the guest agent can never bind AF_VSOCK.
+kmod
 dbus
 dbus-user-session
 sudo

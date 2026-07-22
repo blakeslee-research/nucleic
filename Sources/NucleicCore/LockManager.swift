@@ -126,6 +126,9 @@ public actor LockManager {
     struct LockKey: Hashable { let domain: LockDomain; let path: String }
 
     private struct Waiter {
+        /// Unique per enqueue, so `reapDeadWaiters` can re-identify exactly this wait across its
+        /// suspension points — a session id alone is ambiguous once the same session re-queues.
+        let id: UInt64
         let session: SessionID
         let domain: LockDomain
         /// The full new set it needs, granted atomically (all-or-nothing). While queued the
@@ -140,6 +143,8 @@ public actor LockManager {
     private var heldBySession: [SessionID: Set<LockKey>] = [:]
     /// FIFO waiter queue per domain, maintained with one-place demotion (LOCKING §4.3).
     private var queues: [LockDomain: [Waiter]] = [:]
+    /// Monotonic ticket for `Waiter.id`.
+    private var nextWaiterID: UInt64 = 0
     /// Producer side of the activity stream the host's release-reconcile loop parks on. Yields
     /// on every grant/enqueue so the loop wakes the instant there's something to watch, and stays
     /// parked (no polling) while nothing is held (LOCKING §4.4). nil until the host subscribes.
@@ -148,7 +153,9 @@ public actor LockManager {
     // MARK: Acquisition (LOCKING §4.2)
 
     /// Acquire `files` for `session` in `domain` (= its `rootRef`). Returns `.granted` once the
-    /// session holds them all, or `.cancelled` if it was reaped while queued.
+    /// session holds them all, or `.cancelled` if it was reaped while queued. The wait itself is
+    /// unbounded by design — contention legitimately lasts as long as the holder's work takes to
+    /// land (an hour is normal) — so liveness comes from release/reap/manual-release, not a clock.
     ///
     /// All-or-nothing: a session with no locks yet takes its whole requested set or nothing — it
     /// never holds a subset while blocked. A session that already holds locks keeps them and
@@ -174,9 +181,11 @@ public actor LockManager {
             return outcome
         }
         lockLog.info("LOCKTRACE acquire queued session=\(session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) delta=\(needed.sorted().joined(separator: ","), privacy: .public)")
+        let waiterID = nextWaiterID
+        nextWaiterID += 1
         return await withCheckedContinuation { cont in
             queues[domain, default: []].append(
-                Waiter(session: session, domain: domain, delta: needed, continuation: cont))
+                Waiter(id: waiterID, session: session, domain: domain, delta: needed, continuation: cont))
             signalActivity()  // a waiter now exists — keep the reconcile loop alive to grant it
             emitLockEvent(session, .waiting(needed.sorted()))  // logged after enqueue, never before
         }
@@ -273,10 +282,19 @@ public actor LockManager {
     }
 
     private func reapDeadWaiters(in domain: LockDomain) async {
-        guard let reapCheck, let q = queues[domain] else { return }
+        guard let reapCheck, let snapshot = queues[domain] else { return }
+        // Decide from a snapshot (the reap checks suspend the actor), then re-read the live queue
+        // and resume by id: a waiter that expired or was cancelled during an `await` here is gone
+        // from the live queue, so it can neither be double-resumed nor resurrected by a stale
+        // survivors write.
+        var reaped: Set<UInt64> = []
+        for w in snapshot {
+            if await reapCheck(w.session) { reaped.insert(w.id) }
+        }
+        guard !reaped.isEmpty, let live = queues[domain] else { return }
         var survivors: [Waiter] = []
-        for w in q {
-            if await reapCheck(w.session) {
+        for w in live {
+            if reaped.contains(w.id) {
                 w.continuation.resume(returning: .cancelled)
             } else {
                 survivors.append(w)

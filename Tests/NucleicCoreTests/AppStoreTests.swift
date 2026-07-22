@@ -428,6 +428,50 @@ struct AppStoreTests {
         #expect(await arbitration.value.resolution == .proceed)
     }
 
+    /// A contended edit parks LOUDLY: the blocked chat gets a VISIBLE transcript note (not the
+    /// default-hidden `lockEvent` class) naming the contended file and the holding chat, plus
+    /// banner state (`lockWaits`) carrying files + holders for the in-chat contention banner.
+    /// The wait itself is unbounded — an hour-long hold is legitimate — so the escape hatch is
+    /// the manual release the note/banner point at, exercised here to end the wait.
+    @Test func contendedEditParksWithAVisibleWaitingNote() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+
+        // Empty prompts → controllers exist without racing an agent turn.
+        let a = try await store.createSession(in: project, title: "alpha", prompt: "")
+        let b = try await store.createSession(in: project, title: "bravo", prompt: "")
+
+        #expect(await store.arbitrate(sessionID: a, task: "edit", files: ["shared.txt"]).resolution == .proceed)
+        let arbitration = Task { await store.arbitrate(sessionID: b, task: "edit", files: ["shared.txt"]) }
+        await waitFor { store.sessionsWaitingForAccess.contains(b) }
+
+        // The banner state names what b waits on and who holds it.
+        let wait = try #require(store.lockWaits[b])
+        #expect(wait.files == ["shared.txt"])
+        #expect(wait.holders.map(\.sessionID) == [a])
+        #expect(wait.holders.map(\.title) == ["alpha"])
+
+        // And the park is a visible line in b's transcript — not hidden behind the lock-events
+        // filter — naming the file and the holding chat.
+        store.openSessionID = b
+        await store.awaitOpenSessionSettled()
+        #expect(store.openTranscript.contains {
+            if case .note(let n) = $0.kind {
+                return !n.lockEvent && n.text.contains("Waiting for access to shared.txt")
+                    && n.text.contains("alpha")
+            }
+            return false
+        })
+
+        // The escape hatch the note/banner point at: releasing the holder grants b.
+        await store.forceReleaseLocks(a)
+        #expect(await arbitration.value.resolution == .proceed)
+        #expect(store.lockWaits[b] == nil)
+    }
+
     // MARK: - Host-command concurrency (HOST_EXEC §concurrency) — own-worktree exemption
 
     @Test func hostCommandGateExemptsSessionsInTheirOwnWorktree() async throws {

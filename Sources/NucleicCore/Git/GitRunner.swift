@@ -12,6 +12,11 @@ public enum GitError: Error, Sendable, Equatable {
     case spawnFailed(String)
     /// A `git` command exited non-zero. `command` is redaction-safe (argv only, no env/content).
     case commandFailed(command: String, status: Int32, stderr: String)
+    /// The command outlived its wall-clock bound (or its awaiting task was cancelled) and was
+    /// killed — SIGTERM then SIGKILL across its whole captured process tree. Without this bound a
+    /// git that hangs (a blocking hook, a wedged credential helper, a stuck filter/fsmonitor
+    /// process) parked its caller forever and the child survived until app quit.
+    case timedOut(command: String, seconds: Double)
     case notAGitRepo(String)
     case baseResolutionFailed(ref: String, stderr: String)
     case dirtyTree(path: String)
@@ -36,9 +41,16 @@ public struct GitRunner: Sendable {
         self.executable = executable
     }
 
+    /// Wall-clock bound for one invocation. Generous — every local git op finishes orders of
+    /// magnitude faster — because it exists to catch the *pathological* hang (a blocking hook, a
+    /// wedged credential helper), not to police slow-but-honest work. Network ops (clone/fetch/
+    /// push) pass a larger explicit `timeout` at their call sites.
+    public static let defaultTimeout: TimeInterval = 120
+
     @discardableResult
     public func run(
-        _ args: [String], in cwd: String, env: [String: String] = [:]
+        _ args: [String], in cwd: String, env: [String: String] = [:],
+        timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
         let process = Process()
         if executable.contains("/") {
@@ -83,18 +95,73 @@ public struct GitRunner: Sendable {
 
         // Drain both pipes concurrently *before* awaiting exit: a command that fills
         // a 64KB pipe buffer would otherwise block on write and never terminate.
-        async let outData = Self.readToEnd(outPipe.fileHandleForReading)
-        async let errData = Self.readToEnd(errPipe.fileHandleForReading)
+        let outTask = Task { await Self.readToEnd(outPipe.fileHandleForReading) }
+        let errTask = Task { await Self.readToEnd(errPipe.fileHandleForReading) }
 
-        await termination.wait()
+        // Bounded, cancellation-aware wait. On deadline or caller cancellation the whole
+        // captured process tree is signalled (SIGTERM, grace, SIGKILL) — the tree, not just the
+        // child, because the hang is usually a *descendant* (a hook, a helper) that would also
+        // hold the pipe write-ends open and wedge the drains above. The snapshot is taken
+        // before any signal, while the ancestry links still exist.
+        let command = "\(executable) \(args.joined(separator: " "))"
+        let killed = KilledFlag()
+        let pid = process.processIdentifier
+        let deadline: Task<Void, Never>? = timeout > 0
+            ? Task {
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                killed.set()
+                let tree = Self.captureTree(pid)
+                Self.signalTree(tree, SIGTERM)
+                try? await Task.sleep(nanoseconds: Self.killGraceNanos)
+                Self.signalTree(tree, SIGKILL)
+            }
+            : nil
+        await withTaskCancellationHandler {
+            await termination.wait()
+        } onCancel: {
+            killed.set()
+            let tree = Self.captureTree(pid)
+            Self.signalTree(tree, SIGTERM)
+            Task.detached {
+                try? await Task.sleep(nanoseconds: Self.killGraceNanos)
+                Self.signalTree(tree, SIGKILL)
+            }
+        }
+        deadline?.cancel()
 
-        let out = await outData
-        let err = await errData
+        if killed.isSet {
+            // A killed tree normally closes the pipes, but a survivor (an unkillable or
+            // reparented straggler) could hold a write-end open forever — bound the drains and
+            // abandon them rather than trading one hang for another.
+            _ = await withTimeout(2.0) { await outTask.value as Data? }
+            _ = await withTimeout(2.0) { await errTask.value as Data? }
+            if Task.isCancelled { throw CancellationError() }
+            throw GitError.timedOut(command: command, seconds: timeout)
+        }
+
+        let out = await outTask.value
+        let err = await errTask.value
 
         return GitCommandResult(
             status: process.terminationStatus,
             stdout: String(decoding: out, as: UTF8.self),
             stderr: String(decoding: err, as: UTF8.self))
+    }
+
+    /// How long a SIGTERMed tree gets to exit cleanly before the SIGKILL sweep.
+    private static let killGraceNanos: UInt64 = 3_000_000_000
+
+    /// The child plus every transitive descendant, snapshotted in one pass — pids stay valid
+    /// across reparenting, so the set is still killable after the root dies (ProcessHost's
+    /// `terminateTree` rationale; `Process` children share our group, so `killpg` is not an option).
+    private static func captureTree(_ pid: pid_t) -> [pid_t] {
+        guard pid > 0 else { return [] }
+        return [pid] + hostDescendantPIDs(of: pid)
+    }
+
+    private static func signalTree(_ tree: [pid_t], _ sig: Int32) {
+        for p in tree where p > 0 { kill(p, sig) }
     }
 
     /// Runs a command and returns trimmed stdout, throwing `GitError.commandFailed`
@@ -103,9 +170,9 @@ public struct GitRunner: Sendable {
     @discardableResult
     public func checked(
         _ args: [String], in cwd: String, env: [String: String] = [:],
-        acceptStatuses: Set<Int32> = [0]
+        acceptStatuses: Set<Int32> = [0], timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> String {
-        let result = try await run(args, in: cwd, env: env)
+        let result = try await run(args, in: cwd, env: env, timeout: timeout)
         guard acceptStatuses.contains(result.status) else {
             throw GitError.commandFailed(
                 command: "git " + args.joined(separator: " "),
@@ -138,6 +205,24 @@ public struct GitRunner: Sendable {
                 continuation.resume(returning: data)
             }
         }
+    }
+}
+
+/// Lock-guarded one-way flag: set once (by the deadline task or the cancellation handler, both
+/// off-actor) and read after the wait to tell "exited on its own" from "was killed" — the
+/// termination handler fires either way, so the exit alone can't distinguish them.
+private final class KilledFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }
 

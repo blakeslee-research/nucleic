@@ -4,9 +4,9 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>nash — Nucleic</title>
-<meta name="description" content="nash is the shell Nucleic's agents run in — a Bourne-compatible shell in Rust that makes every command, pipe, and redirect visible the moment it happens, without changing what any of them do." />
+<meta name="description" content="nash is the shell your agents work in — so you know exactly what they did. Every command, every file touched, every byte that crossed a pipe, on the record as it happens." />
 <meta property="og:title" content="nash — Nucleic" />
-<meta property="og:description" content="The shell your agents run in, watching every command and every byte — and never getting in the way." />
+<meta property="og:description" content="Know exactly what your agents did — not what a transcript says they did." />
 <meta name="theme-color" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
@@ -142,8 +142,8 @@
     <div class="rise">
       <div class="beta-tag">In development</div><br/>
       <div class="eyebrow">nash</div>
-      <h1>Every command,<br/><span class="em">in the open.</span></h1>
-      <p class="sub">nash is the shell your agents run in — and it reports everything. Every command, every pipe, every byte written to a file, visible the moment it happens. Without changing what a single one of them does.</p>
+      <h1>Know exactly<br/><span class="em">what happened.</span></h1>
+      <p class="sub">nash is the shell your agents work in. Every command they run, every file they touch, every byte that crosses a pipe — on the record the moment it happens. So you never have to read a transcript and hope it's telling the truth.</p>
     </div>
     <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="A shell pipeline whose data is observed on the way through and reported to the cockpit">
       <text x="40" y="44" font-family="'JetBrains Mono',monospace" font-size="12.5" fill="#8b8590">$ curl -s api/token | jq -r .id &gt; out.json</text>
@@ -167,11 +167,11 @@
       <circle cx="420" cy="116" r="3.2" fill="#5fa775"/>
       <rect x="40" y="230" width="560" height="118" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
       <g font-family="'JetBrains Mono',monospace" font-size="11.5" fill="#5b5560">
-        <circle cx="66" cy="260" r="3.2" fill="#5fa775"/><text x="82" y="264">exec      curl -s api/token          0.21 s   exit 0</text>
-        <circle cx="66" cy="292" r="3.2" fill="#5fa775"/><text x="82" y="296">pipe      curl → jq                  1.2 kB</text>
-        <circle cx="66" cy="324" r="3.2" fill="#5fa775"/><text x="82" y="328">redirect  &gt; out.json                 41 B</text>
+        <circle cx="66" cy="260" r="3.2" fill="#5fa775"/><text x="82" y="264">command   curl -s api/token             recorded</text>
+        <circle cx="66" cy="292" r="3.2" fill="#5fa775"/><text x="82" y="296">data      curl → jq                    captured</text>
+        <circle cx="66" cy="324" r="3.2" fill="#5fa775"/><text x="82" y="328">file      out.json                     recorded</text>
       </g>
-      <text x="320" y="378" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">passed through byte for byte · seen on the way</text>
+      <text x="320" y="378" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">what ran · what it carried · what came of it</text>
     </svg></div></div>
     <div class="scrollcue rise"><span>Scroll</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg></div>
   </div>
@@ -179,7 +179,7 @@
 
 <section class="beat tint">
   <div class="wrap split rise">
-    <div class="txt"><div class="eyebrow">What it does</div><h2 class="bh">Watch the shell,<br/>not the tools.</h2><p class="bl">The usual way to keep an eye on an agent is to wrap the tools you're worried about, one at a time — and hope it doesn't reach for one you forgot. nash takes the other end of the problem: it <strong>is</strong> the shell, the single door every command walks through. Nothing has to be anticipated, because nothing gets launched any other way.</p></div>
+    <div class="txt"><div class="eyebrow">No blind spots</div><h2 class="bh">One door.<br/><span class="em">Nothing slips by.</span></h2><p class="bl">Keeping an eye on the few tools you're worried about works right up until an agent reaches for one nobody thought of. nash sits where everything already has to pass — inside a script, deep in a Makefile, in a package's install hook, three subshells down. There's no list to keep current and nothing to anticipate: <strong>if it ran, you saw it.</strong></p></div>
     <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 360" role="img" aria-label="Every tool an agent runs passes through one shell">
       <g font-family="'JetBrains Mono',monospace" font-size="12.5">
         <rect x="24" y="152" width="110" height="52" rx="13" fill="#fffdfb" stroke="#e6ded4"/>
@@ -207,55 +207,55 @@
         <rect x="440" y="246" width="176" height="38" rx="11" fill="#fffdfb" stroke="#e6ded4"/><text x="462" y="270">rm · mv · chmod</text>
         <rect x="440" y="301" width="176" height="38" rx="11" fill="#fffdfb" stroke="#e6ded4"/><text x="462" y="325">…and everything else</text>
       </g>
-    </svg></div><div class="fcap">nothing to anticipate, nothing to wrap</div></div>
+    </svg></div><div class="fcap">no list to maintain, nothing to miss</div></div>
   </div>
 </section>
 
 <section class="beat">
   <div class="wrap split rev rise">
-    <div class="txt"><div class="eyebrow">Data flow</div><h2 class="bh">See the bytes,<br/>not just the line.</h2><p class="bl">Knowing an agent ran <code>curl … | sh</code> is not the same as knowing what came down that pipe. nash taps the data itself — what crosses a pipe between two commands, what gets written into a file, what a command substitution quietly returned — and keeps a bounded, redacted preview of each. Credential-shaped text is masked on the machine, before anything leaves it, and environment changes are recorded by name only, never by value.</p></div>
-    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 340" role="img" aria-label="A captured preview of data crossing a pipe, with secrets redacted">
+    <div class="txt"><div class="eyebrow">The whole story</div><h2 class="bh">What ran, and<br/>what it carried.</h2><p class="bl">Knowing an agent ran <code>curl … | sh</code> tells you almost nothing. You want what came down that pipe, what landed in that file, what a command quietly handed back — and that's what you get. Anything credential-shaped is masked on the machine before it leaves, so the record is <strong>safe to keep and safe to share</strong>: your secrets stay secrets, even in your own audit trail.</p></div>
+    <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 340" role="img" aria-label="Data crossing a pipe, with its secrets masked before it leaves the machine">
       <rect x="34" y="34" width="572" height="120" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
       <g font-family="'JetBrains Mono',monospace" font-size="11.5">
-        <text x="58" y="62" fill="#8b8590" font-size="10.5">PIPE · curl → sh · 1.2 kB · sha256 9f2a…</text>
+        <text x="58" y="62" fill="#8b8590" font-size="10.5">WHAT CAME DOWN THE PIPE</text>
         <text x="58" y="92" fill="#5b5560">#!/bin/sh</text>
         <text x="58" y="114" fill="#5b5560">export TOKEN=<tspan fill="#c264ad">[redacted]</tspan></text>
         <text x="58" y="136" fill="#5b5560">install -m 755 ./bin/agent /usr/local/bin</text>
       </g>
       <rect x="34" y="182" width="278" height="72" rx="14" fill="#fffdfb" stroke="#e6ded4"/>
       <g font-family="'JetBrains Mono',monospace" font-size="11.5">
-        <text x="58" y="210" fill="#8b8590" font-size="10.5">EXPORT</text>
-        <text x="58" y="234" fill="#5b5560">AWS_SECRET_ACCESS_KEY</text>
+        <text x="58" y="210" fill="#8b8590" font-size="10.5">MASKED AT THE SOURCE</text>
+        <text x="58" y="234" fill="#5b5560">before it leaves the machine</text>
       </g>
       <rect x="328" y="182" width="278" height="72" rx="14" fill="#fffdfb" stroke="#e6ded4"/>
       <g font-family="'JetBrains Mono',monospace" font-size="11.5">
-        <text x="352" y="210" fill="#8b8590" font-size="10.5">CAPPED</text>
-        <text x="352" y="234" fill="#5b5560">64 kB preview · full size kept</text>
+        <text x="352" y="210" fill="#8b8590" font-size="10.5">SAFE TO KEEP</text>
+        <text x="352" y="234" fill="#5b5560">and safe to hand to anyone</text>
       </g>
-      <text x="320" y="298" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">names, never values · previews, never payloads · redacted at the source</text>
-    </svg></div><div class="fcap">bounded, redacted, on the record</div></div>
+      <text x="320" y="298" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">the whole story · none of your secrets</text>
+    </svg></div><div class="fcap">a record you can hand to anyone</div></div>
   </div>
 </section>
 
 <section class="beat tint center">
   <div class="wrap rise">
-    <div class="eyebrow">Transparency</div>
-    <h2 class="bh">It watches.<br/><span class="em">It never interferes.</span></h2>
-    <p class="bl">A shell that quietly changed how commands behave would be worse than no shell at all. nash is built so it can't: files get the real file descriptor, so a program that seeks in its own output writes exactly the bytes it would have. Binary data crosses a tapped pipe untouched. And if nash ever meets something it can't parse, it hands the command straight to a real bash and the work carries on — the gap becomes a bug report instead of a broken turn.</p>
+    <div class="eyebrow">Invisible to the work</div>
+    <h2 class="bh">You'll never notice<br/><span class="em">it's there.</span></h2>
+    <p class="bl">Nothing runs slower, nothing behaves differently, and nothing that worked before stops working. Output comes back byte for byte, and on the rare command that confuses it, the work carries on anyway. Seeing everything costs you nothing — which is exactly why it can stay on everywhere, all the time, instead of only when you remember to care.</p>
   </div>
 </section>
 
 <section class="beat">
   <div class="wrap split rise">
-    <div class="txt"><div class="eyebrow">In the cockpit</div><h2 class="bh">Facts, not<br/>inferences.</h2><p class="bl">What nash sees flows straight into your activity feed — and onto your iPhone — as it happens. A commit, a push, a file rewritten: Nucleic knows because it <em>watched</em>, not because it guessed from a transcript afterward. That certainty is what lets merges land automatically and unattended work earn its clearance.</p><p class="bl"><a href="/features/autoship.html">See what that certainty enables &rarr;</a></p></div>
+    <div class="txt"><div class="eyebrow">On every screen</div><h2 class="bh">Certainty is what<br/>lets you walk away.</h2><p class="bl">A commit, a push, a file rewritten — it appears in your feed and on your iPhone the instant it happens, because Nucleic <em>watched</em> it, not because it guessed from a transcript afterward. That's the difference between reviewing every line by hand and letting good work merge itself while you're somewhere else entirely.</p><p class="bl"><a href="/features/autoship.html">See what that certainty unlocks &rarr;</a></p></div>
     <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 330" role="img" aria-label="Shell events arriving in the Nucleic activity feed on Mac and iPhone">
       <rect x="34" y="40" width="330" height="210" rx="16" fill="#fffdfb" stroke="#e6ded4"/>
       <path d="M34 76 L364 76" stroke="#e6ded4"/>
       <g font-family="'JetBrains Mono',monospace" font-size="10.5" fill="#8b8590"><text x="58" y="63">ACTIVITY</text></g>
       <g font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">
         <circle cx="60" cy="104" r="3.2" fill="#5fa775"/><text x="76" y="108">git commit -m "fix"</text>
-        <circle cx="60" cy="140" r="3.2" fill="#5e9bd8"/><text x="76" y="144">pipe · 1.2 kB</text>
-        <circle cx="60" cy="176" r="3.2" fill="#c47e69"/><text x="76" y="180">redirect · out.json</text>
+        <circle cx="60" cy="140" r="3.2" fill="#5e9bd8"/><text x="76" y="144">data captured</text>
+        <circle cx="60" cy="176" r="3.2" fill="#c47e69"/><text x="76" y="180">file written</text>
         <circle cx="60" cy="212" r="3.2" fill="#d7a23f"/><text x="76" y="216">git push origin</text>
       </g>
       <g fill="none" stroke="#5fa775" stroke-width="1.5" stroke-dasharray="3 4"><path d="M364 145 L446 145"/></g>
@@ -263,11 +263,11 @@
       <path d="M496 66h30" stroke="#181520" stroke-width="1.8" stroke-linecap="round"/>
       <g font-family="'JetBrains Mono',monospace" font-size="9" fill="#5b5560">
         <circle cx="474" cy="104" r="2.6" fill="#5fa775"/><text x="486" y="107">commit</text>
-        <circle cx="474" cy="136" r="2.6" fill="#5e9bd8"/><text x="486" y="139">pipe</text>
-        <circle cx="474" cy="168" r="2.6" fill="#c47e69"/><text x="486" y="171">redirect</text>
+        <circle cx="474" cy="136" r="2.6" fill="#5e9bd8"/><text x="486" y="139">data</text>
+        <circle cx="474" cy="168" r="2.6" fill="#c47e69"/><text x="486" y="171">file</text>
         <circle cx="474" cy="200" r="2.6" fill="#d7a23f"/><text x="486" y="203">push</text>
       </g>
-      <text x="320" y="292" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">observed the moment it happens · end-to-end encrypted to your phone</text>
+      <text x="320" y="292" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">the moment it happens · encrypted end to end</text>
     </svg></div><div class="fcap">the same truth on every screen</div></div>
   </div>
 </section>
@@ -276,13 +276,13 @@
   <div class="wrap">
     <div class="head rise">
       <div class="kicker">Why it matters</div>
-      <h2 class="bh" style="margin-top:10px">Unattended work you can actually leave unattended.</h2>
+      <h2 class="bh" style="margin-top:10px">The confidence to stop watching.</h2>
     </div>
     <div class="pgrid rise">
       <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg></div><h3>Nothing unseen</h3><p>Every command, in every script, subshell, and pipeline — not a sampled few.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h6M14 12h6M12 4v6M12 14v6"/></svg></div><h3>Never in the way</h3><p>Byte-for-byte passthrough, and a real bash to fall back on if anything ever trips.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="9.5" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg></div><h3>Redacted at the source</h3><p>Secrets are masked on the machine before anything is sent, and values never travel.</p></div>
-      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg></div><h3>Everywhere agents work</h3><p>Sandboxes, cloud runners, Linux VMs, and Macs — the same shell, the same record.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h6M14 12h6M12 4v6M12 14v6"/></svg></div><h3>Free to run</h3><p>Same speed, same behavior, same output. Nothing to notice, nothing that breaks.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="9.5" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg></div><h3>Safe to keep</h3><p>Secrets are masked before they ever leave the machine, so the record is shareable.</p></div>
+      <div class="ptile"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg></div><h3>Everywhere they work</h3><p>Sandboxes, cloud runners, Linux VMs, Macs — one record, wherever the work ran.</p></div>
     </div>
   </div>
 </section>
@@ -291,7 +291,7 @@
   <div class="wrap rise">
     <div class="head">Keep exploring</div>
     <div class="morerow">
-    <a class="morecard" href="/features/naros.html">narOS — the OS that ships nash<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/features/naros.html">narOS — where your agents work<span class="arw" aria-hidden="true">&rarr;</span></a>
     <a class="morecard" href="/features/approvals.html">Interactive approvals<span class="arw" aria-hidden="true">&rarr;</span></a>
     </div>
   </div>
@@ -301,7 +301,7 @@
   <div class="wrap">
     <div class="panel rise">
       <div class="eyebrow">Open beta</div>
-      <h2>Nothing happens unseen.</h2>
+      <h2>Stop taking their word for it.</h2>
       <p>Nucleic is in open beta. All it asks is macOS&nbsp;27 on Apple&nbsp;Silicon.</p>
       <div class="cta-row">
         <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>

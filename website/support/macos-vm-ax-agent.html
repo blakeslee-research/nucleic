@@ -183,7 +183,7 @@
     <ol>
       <li><a href="#two-paths">Two ways to drive a VM</a></li>
       <li><a href="#when">When to use it</a></li>
-      <li><a href="#what">What gets installed</a></li>
+      <li><a href="#what">What it adds</a></li>
       <li><a href="#before">Before you start</a></li>
       <li><a href="#enable">Turn it on and build the base</a></li>
       <li><a href="#verify">Verify it's working</a></li>
@@ -203,11 +203,11 @@
       <tbody>
         <tr>
           <td>Host-side<br>(default)</td>
-          <td>Screenshots come from the VM's virtual display, and input is injected into its virtual keyboard and mouse — all <strong>host-side</strong>, in the Virtualization framework. Nothing runs inside the guest, and the guest grants no permissions. This is <a href="/support/macos-vm-computer-use.html">computer use for macOS VMs</a>, and it works with no setup.</td>
+          <td>Screenshots and input both happen <strong>host-side</strong>, from outside the guest. Nothing runs inside the guest, and the guest grants no permissions. This is <a href="/support/macos-vm-computer-use.html">computer use for macOS VMs</a>, and it works with no setup.</td>
         </tr>
         <tr>
           <td>Semantic AX<br>(this guide)</td>
-          <td>An in-guest agent (<code>NucleicVMAgent</code>) exposes the guest's <strong>accessibility tree</strong> — every control's role, title, value, and frame — so an agent can act on an element <em>by identity</em>. It also captures screenshots from inside the guest. This is the only path where the guest grants permissions, and on macOS&nbsp;27, provisioning handles that for you.</td>
+          <td>An in-guest agent exposes the guest's <strong>accessibility tree</strong> — every control's role, title, and value — so an agent can act on an element <em>by identity</em>. It also captures screenshots from inside the guest. This is the only path where the guest grants permissions, and on macOS&nbsp;27, provisioning handles that for you.</td>
         </tr>
       </tbody>
     </table>
@@ -225,14 +225,14 @@
   </section>
 
   <section id="what">
-    <h2><span class="n">03</span>What gets installed</h2>
-    <p>Enabling the semantic agent adds one component to the golden base image: a small, signed app bundle called <strong><code>NucleicVMAgent</code></strong>. In each VM, it runs as a per-user login agent in the guest's desktop session, listening on a private <code>vsock</code> channel for commands from your Mac. It drives the guest through three native macOS APIs:</p>
+    <h2><span class="n">03</span>What it adds</h2>
+    <p>Enabling the semantic agent adds a small in-guest agent to the golden base image. Inside the VM it can:</p>
     <ul>
-      <li><strong>Accessibility API</strong> — reads the accessibility tree and performs actions on elements (press a button, set a field's value, move focus).</li>
-      <li><strong>ScreenCaptureKit</strong> — captures screenshots from inside the guest.</li>
-      <li><strong>CGEvent</strong> — synthesizes raw mouse, keyboard, and scroll input.</li>
+      <li><strong>Read the accessibility tree</strong> and act on elements — press a button, set a field's value, move focus.</li>
+      <li><strong>Capture screenshots</strong> from inside the guest.</li>
+      <li><strong>Send mouse, keyboard, and scroll input.</strong></li>
     </ul>
-    <p>Because those APIs are privacy-sensitive, the guest account must grant the agent three permissions — <strong>Accessibility</strong>, <strong>Screen&nbsp;Recording</strong>, and input (post-event) rights. On macOS&nbsp;27, Nucleic writes these grants automatically during the one-click base build. There's nothing to do by hand.</p>
+    <p>Because that work is privacy-sensitive, the guest account must grant the agent three permissions — <strong>Accessibility</strong>, <strong>Screen&nbsp;Recording</strong>, and input (post-event) rights. On macOS&nbsp;27, Nucleic writes these grants automatically during the one-click base build. There's nothing to do by hand.</p>
   </section>
 
   <section id="before">
@@ -255,7 +255,7 @@
       </li>
       <li>
         <h3>Build (or rebuild) the base image</h3>
-        <p>Click <span class="ui">Build base image</span> — or <span class="ui">Rebuild / re-provision base image</span> if you already have one. This installs macOS into the golden base, provisions the dev toolchain, and — now that the agent is enabled — installs <code>NucleicVMAgent</code> and attempts to write its permission grants. See <a href="/support/macos-vm-base-image.html">Building the base image</a> for the full walkthrough.</p>
+        <p>Click <span class="ui">Build base image</span> — or <span class="ui">Rebuild / re-provision base image</span> if you already have one. This installs macOS into the golden base, provisions the dev toolchain, and — now that the agent is enabled — adds the in-guest agent and writes its permission grants. See <a href="/support/macos-vm-base-image.html">Building the base image</a> for the full walkthrough.</p>
       </li>
       <li>
         <h3>Check readiness</h3>

@@ -45,7 +45,8 @@ extension MacVMEngine {
     /// console (the console log lands next to the bundle for diagnosis).
     func runLinuxBootstrapBoot(bundle: MacVMBundle, artifacts: LinuxArtifacts) async throws {
         let initramfs = try ensureBootstrapInitramfs()
-        let payloadDir = try await stageProvisioningPayload(rootfsTarball: artifacts.rootfsTarball)
+        let payloadDir = try await stageProvisioningPayload(
+            rootfsTarball: artifacts.rootfsTarball, kernel: artifacts.kernel)
         defer { try? FileManager.default.removeItem(at: payloadDir) }
         // The payload rides in as a raw tar on a second virtio-blk disk (not virtiofs): modern Ubuntu
         // arm64 kernels ship virtiofs as a module absent from the busybox initramfs, but virtio_blk is
@@ -170,7 +171,7 @@ extension MacVMEngine {
     /// ``makePayloadDiskImage``): the narOS-vm rootfs tarball, the vsock agent binary, the provisioning
     /// script + systemd units, and the **kernel modules** matching the external kernel (baked into the
     /// rootfs by the bootstrap — the minimal rootfs ships none, and modern kernels modularize vsock/gpu).
-    func stageProvisioningPayload(rootfsTarball: URL) async throws -> URL {
+    func stageProvisioningPayload(rootfsTarball: URL, kernel: URL) async throws -> URL {
         let fm = FileManager.default
         let dir = storageRoot.appendingPathComponent("linux-prov-payload", isDirectory: true)
         try? fm.removeItem(at: dir)
@@ -211,7 +212,7 @@ extension MacVMEngine {
                 at: linuxAsset("guest/mutter-geometry-helper/extension.js"),
                 to: dir.appendingPathComponent("geometry-extension.js"))
         }
-        try stageKernelModules(into: dir)
+        try stageKernelModules(into: dir, kernel: kernel)
         return dir
     }
 
@@ -219,7 +220,7 @@ extension MacVMEngine {
     /// the cloud image manifest) into `dir/modules.tar.gz` via `scripts/fetch-kernel-modules.sh`. The
     /// base boots an external kernel against a modules-less cloud rootfs; without these the in-guest
     /// agent can't bind AF_VSOCK (module) and the desktop has no virtio_gpu.
-    private func stageKernelModules(into dir: URL) throws {
+    private func stageKernelModules(into dir: URL, kernel: URL) throws {
         // The modules must match the EXTERNAL kernel (Ubuntu), NOT the narOS rootfs userland — so the
         // manifest is its own pinned URL (NAROS.md §7.4), decoupled from the rootfs source (which is now
         // a narOS OCI artifact, not the Ubuntu cloud tarball this used to derive the manifest from).
@@ -242,6 +243,25 @@ extension MacVMEngine {
                     + "(scripts/fetch-kernel-modules.sh exited \(proc.terminationStatus)). The base boots an "
                     + "external kernel against a modules-less cloud rootfs; without vsock/gpu modules the "
                     + "in-guest agent can't come up. Needs curl + a zstd decoder on PATH (brew install zstd).")
+        }
+
+        // The modules must be the ones for the kernel we actually boot. The script reads the live cloud-
+        // image manifest while the kernel comes from the cache, so a respin upstream (7.0.0-27 → -28)
+        // can hand back modules for a kernel we don't have — and then `/lib/modules/$(uname -r)` is
+        // missing in the guest, `modprobe vmw_vsock_virtio_transport` fails, and the agent can never
+        // bind AF_VSOCK. The artifact cache keeps them in step; this asserts it rather than trusting it,
+        // because the failure it prevents surfaces 5+ minutes later as an opaque agent timeout.
+        let modulesRelease = (try? String(
+            contentsOf: dir.appendingPathComponent("kernel-release"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let modulesRelease, !modulesRelease.isEmpty,
+            let kernelRelease = Self.kernelRelease(of: kernel), kernelRelease != modulesRelease
+        {
+            throw MacVMError.provisionFailed(
+                "the downloaded kernel modules (\(modulesRelease)) don't match the kernel the base "
+                    + "boots (\(kernelRelease)). Upstream respun the rolling cloud image; delete the "
+                    + "Linux base image (which now also clears the artifact cache) and rebuild so both "
+                    + "are fetched fresh.")
         }
     }
 
@@ -278,22 +298,21 @@ extension MacVMEngine {
         // 1. A locally built/bundled binary wins (a fresh dev build, or a shipped resource).
         let local = linuxAsset("guest/nucleic-linux-agent/build/nucleic-linux-agent")
         if fm.fileExists(atPath: local.path) { return local }
-        // 2. A previously cached download.
+        // 2. Else the cached download — but only while it still matches the layer the tag resolves to.
+        //    This image is published as `:latest`, so the *name* never changes when CI republishes it;
+        //    pinning the digest is the only thing that makes a republish reach an existing install
+        //    (MacVMEngine+LinuxArtifactCache).
         let cached = linuxArtifactsDir.appendingPathComponent("nucleic-linux-agent")
-        if fm.fileExists(atPath: cached.path) { return cached }
-        // 3. Fetch from GHCR and cache.
-        baseProgress = MacVMBaseProgress(
-            phase: .installing, fraction: nil, detail: "Downloading the Linux guest agent")
-        try fm.createDirectory(at: linuxArtifactsDir, withIntermediateDirectories: true)
         do {
-            try await OCIArtifact.fetchSingleBlob(imageRef: MacVMSettings.linuxAgentImage, to: cached)
+            let url = try await cachedOCIArtifact(
+                ref: MacVMSettings.linuxAgentImage, cache: cached, label: "the Linux guest agent")
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return url
         } catch {
             throw MacVMError.provisionFailed(
                 "couldn't download the Linux guest agent from \(MacVMSettings.linuxAgentImage): "
                     + "\(error). Check your network connection and try again.")
         }
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cached.path)
-        return cached
     }
 
     /// Resolve the prebuilt Linux **a11y (AT-SPI) agent binary** (Rust), fetching it if needed. Like
@@ -304,16 +323,16 @@ extension MacVMEngine {
         let fm = FileManager.default
         let local = linuxAsset("guest/nucleic-a11y-agent/build/nucleic-a11y-agent")
         if fm.fileExists(atPath: local.path) { return local }
+        // Digest-pinned like the control-plane agent: `:latest` is republished in place, so a
+        // name-keyed cache would freeze whatever build happened to land here first.
         let cached = linuxArtifactsDir.appendingPathComponent("nucleic-a11y-agent")
-        if fm.fileExists(atPath: cached.path) { return cached }
-        try? fm.createDirectory(at: linuxArtifactsDir, withIntermediateDirectories: true)
-        do {
-            try await OCIArtifact.fetchSingleBlob(imageRef: MacVMSettings.linuxA11yAgentImage, to: cached)
-        } catch {
+        guard let url = try? await cachedOCIArtifact(
+            ref: MacVMSettings.linuxA11yAgentImage, cache: cached, label: "the Linux a11y agent")
+        else {
             return nil  // best-effort: ship the base without the semantic agent
         }
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cached.path)
-        return cached
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
     }
 
     /// Resolve a repo-relative Linux asset. Order: `NUCLEIC_LINUX_ASSETS` override, a bundled

@@ -101,7 +101,8 @@ public struct ProjectCloner: Sendable {
         defer { cleanup() }
         var args = ["clone"]
         if let branch { args += ["--branch", branch.value] }
-        try await git.checked(args + [url, destination], in: parent, env: env)
+        // A real network clone of a large repo can honestly outlive the default local-op bound.
+        try await git.checked(args + [url, destination], in: parent, env: env, timeout: 900)
     }
 
     /// Initialize a brand-new git repo at `destination` (which must already exist) on `branch`

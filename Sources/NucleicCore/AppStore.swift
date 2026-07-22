@@ -1367,6 +1367,25 @@ public final class AppStore: ConflictArbiter {
     /// (LOCKING §8). Non-empty drives the toolbar's File Locks button to its orange alarm state.
     /// Recomputed alongside `sessionsWaitingForAccess`.
     public private(set) var deadlockedSessions: Set<SessionID> = []
+    /// What a session parked in the lock queue is waiting for — the contended files plus who holds
+    /// them — captured when `arbitrate` parks and cleared when the wait resolves. Drives the open
+    /// chat's in-transcript contention banner (files, holder, a release affordance), so a blocked
+    /// chat explains itself instead of silently freezing at its last status line.
+    public struct LockWaitInfo: Sendable, Equatable {
+        public struct Holder: Sendable, Equatable, Identifiable {
+            public let sessionID: SessionID
+            public let title: String
+            public var id: String { sessionID.rawValue }
+        }
+        public let files: [String]
+        public let holders: [Holder]
+        public let since: Date
+    }
+    public private(set) var lockWaits: [SessionID: LockWaitInfo] = [:]
+    /// Signature of the last visible contention note per session, so a re-park on the same files
+    /// against the same holders (the agent retrying a denied edit) doesn't spam the transcript.
+    /// Cleared when the wait resolves in a grant, so a *later* identical contention notes again.
+    private var contentionNoteSignatures: [SessionID: String] = [:]
 
     /// Host commands currently running on the shared macOS host, keyed by the session running each
     /// (HOST_EXEC §concurrency). Every `host_exec` command claims an entry here for its duration via
@@ -3830,6 +3849,13 @@ public final class AppStore: ConflictArbiter {
         await lockManager.setLockEventHandler { [weak self] sid, event in
             await self?.recordLockEvent(sid, event)
         }
+        // Reap dead waiters (LOCKING invariant 7): a queued session whose chat has been deleted,
+        // gone terminal, or been archived can never consume a grant — granting it would strand
+        // the lock on a continuation nobody resumes reading. Checked on every queue poll.
+        await lockManager.setReapCheck { [weak self] sid in
+            guard let self else { return true }
+            return await self.lockWaiterIsDead(sid)
+        }
         guard mergeQueueObserver == nil else { return }
         let stream = await mergeQueue.updates()
         mergeQueueObserver = Task { [weak self] in
@@ -4205,10 +4231,31 @@ public final class AppStore: ConflictArbiter {
         if willWait {
             sessionsWaitingForAccess.insert(sessionID)
             deadlockedSessions = await lockManager.deadlockedSessions()
+            // Record what this chat is now blocked on (files + holders) for the in-chat
+            // contention banner, and say so in the transcript as a VISIBLE line — deliberately
+            // not a `lockEvent` note, which the transcript filters out by default. A silent park
+            // here is exactly the "chat froze on its last status message with no error" stall.
+            let holders = await contendedHolders(domain: domain, files: candidateFiles, excluding: sessionID)
+            lockWaits[sessionID] = LockWaitInfo(
+                files: candidateFiles.sorted(), holders: holders, since: now())
+            let signature = (candidateFiles.sorted() + holders.map(\.sessionID.rawValue))
+                .joined(separator: "|")
+            if contentionNoteSignatures[sessionID] != signature {
+                contentionNoteSignatures[sessionID] = signature
+                await controller.note(
+                    "Waiting for access to \(Self.lockPathList(candidateFiles)) — held by "
+                        + "\(Self.holderList(holders)). Resumes automatically when that work lands; "
+                        + "the Control panel's File Locks section can release it manually.",
+                    icon: "hourglass")
+            }
         }
         startLockReconcileIfNeeded()
+        // The wait is unbounded by design — contention lasts as long as the holder's work takes
+        // to land, which can be an hour. Liveness comes from the visible note + banner above
+        // (the user can force-release the holder) and the dead-waiter reap, not from a clock.
         let outcome = await lockManager.acquire(sessionID, domain: domain, files: candidateFiles)
         sessionsWaitingForAccess.remove(sessionID)
+        lockWaits[sessionID] = nil
         deadlockedSessions = await lockManager.deadlockedSessions()
         // Seed the materialized-work set (LOCKING §4.4) for any just-acquired path that ALREADY
         // differs from the parent at grant time. The reconcile poll only releases a held path it has
@@ -4225,8 +4272,11 @@ public final class AppStore: ConflictArbiter {
             await seedMaterializedLockWork(sessionID, controller: controller, candidates: candidateFiles)
         }
         switch outcome {
-        case .granted: return ArbitrationOutcome(.proceed)
+        case .granted:
+            contentionNoteSignatures[sessionID] = nil  // resolved — a later contention notes anew
+            return ArbitrationOutcome(.proceed)
         case .grantedNeedsReground(let files, let diff):
+            contentionNoteSignatures[sessionID] = nil
             // The lock was granted and the worktree refreshed, but the parent moved a file this edit
             // targets — the agent's in-context view is stale (LOCKING §4.5). Block this one edit and
             // hand the agent the diff so it re-grounds; the lock is held, so its retry proceeds.
@@ -4239,6 +4289,7 @@ public final class AppStore: ConflictArbiter {
         case .updateConflict(let paths):
             // The lock was granted but bringing the worktree up to the parent conflicted; the
             // session keeps its lock and pauses for resolution (LOCKING §4.5). Stop this edit.
+            contentionNoteSignatures[sessionID] = nil
             let list = paths.prefix(3).joined(separator: ", ")
             await controller.note(
                 "Lock granted, but updating from the parent conflicted in \(list) — "
@@ -4246,6 +4297,31 @@ public final class AppStore: ConflictArbiter {
                 icon: "exclamationmark.triangle")
             return ArbitrationOutcome(.cancelled)
         }
+    }
+
+    /// The sessions holding locks that overlap `files` in `domain`, with their sidebar titles —
+    /// what a parked chat's contention note and banner name as the blockers.
+    private func contendedHolders(
+        domain: LockDomain, files: [String], excluding: SessionID
+    ) async -> [LockWaitInfo.Holder] {
+        let state = await lockManager.state(in: domain)
+        return state.holders.compactMap { holder in
+            guard holder.session != excluding,
+                holder.paths.contains(where: { held in
+                    files.contains { ConflictDetector.pathsOverlap(held, $0) }
+                })
+            else { return nil }
+            let title = summaries.first { $0.id == holder.session }?.title ?? ""
+            return LockWaitInfo.Holder(
+                sessionID: holder.session, title: title.isEmpty ? "another chat" : title)
+        }
+    }
+
+    /// Human phrasing for the holders of a contended lock: `“Fix login”, “Refactor sync”`, or a
+    /// generic fallback when the holder can't be named (already gone, or a stale record).
+    private static func holderList(_ holders: [LockWaitInfo.Holder]) -> String {
+        guard !holders.isEmpty else { return "another active chat" }
+        return holders.map { "“\($0.title)”" }.joined(separator: ", ")
     }
 
     /// Arm `materializedLockWork` (LOCKING §4.4) for the just-acquired `candidates` that already
@@ -4909,6 +4985,9 @@ public final class AppStore: ConflictArbiter {
         }
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
         deadlockedSessions = await lockManager.deadlockedSessions()
+        // Keep the banner truthful: drop wait-info for anything no longer actually queued (its
+        // arbitrate resolved on another path), so a stale banner can't outlive its wait.
+        lockWaits = lockWaits.filter { sessionsWaitingForAccess.contains($0.key) }
     }
 
     /// `ConflictArbiter` (LOCKING §4.4): a git op the in-container interceptor shim observed for
@@ -5194,13 +5273,13 @@ public final class AppStore: ConflictArbiter {
             icon: "checkmark.seal", autoshipShipped: true)
     }
 
-    /// Event-driven release when a chat finishes its turn (LOCKING §4.4), so a *completed* chat
-    /// doesn't keep a lock until the background poll or an archive sweep clears it. A completed
-    /// chat is `awaitingInput` + disposition `.completed` — **not** terminal/archived — so the
-    /// reconcile loop's lifecycle branch never releases it, and `shipIfCompleted` releases nothing
-    /// when there's nothing to ship (the agent declared files via `check_conflict`, acquiring
-    /// locks, but the work already landed or never changed). Those locks then lingered, blocking
-    /// other agents, until a manual release. Releasing them at the completion event closes that:
+    /// Event-driven release when a chat finishes its turn (LOCKING §4.4), so a finished turn
+    /// doesn't keep a lock until the background poll or an archive sweep clears it. Runs on
+    /// EVERY classified turn end — completed, interrupted, or errored — because it frees only
+    /// paths with no unmerged divergence: work already landed, or files the edit gate locked
+    /// that were never actually written (an interrupted turn's pre-write locks otherwise leak,
+    /// blocking sibling chats until relaunch). An idle chat's declared-but-unwritten locks and
+    /// already-landed work otherwise lingered, blocking other agents, until a manual release:
     ///
     /// - **Worktree-backed:** release the held files that have **landed** (match the parent — the
     ///   same content check the poll uses). In-flight work pending an autoship merge still differs
@@ -5272,6 +5351,15 @@ public final class AppStore: ConflictArbiter {
     public func releaseOpenSessionLocks() async {
         guard let sessionID = openSessionID else { return }
         await forceReleaseLocks(sessionID)
+    }
+
+    /// Whether a queued lock waiter can never consume a grant — its chat is gone, terminal, or
+    /// archived — so the `LockManager` reaps it instead of granting a lock nobody will use
+    /// (LOCKING invariant 7). Wired as the manager's `reapCheck`.
+    private func lockWaiterIsDead(_ sessionID: SessionID) async -> Bool {
+        guard let controller = controllers[sessionID] else { return true }
+        let session = await controller.snapshot.session
+        return session.status.isTerminal || session.archived
     }
 
     /// Everything the sidebar "Control" panel renders, gathered in one MainActor call: the shared
@@ -7693,7 +7781,23 @@ public final class AppStore: ConflictArbiter {
         if let wire = meshPeers.first(where: { $0.deviceID == hostID })?
             .sessions.first(where: { $0.sessionID == summary.id }) {
             openRemoteSession(wire, on: hostID)
+            return
         }
+        // The owning device isn't in the live roster. That's the *normal* state for the seconds
+        // between launch and the mesh reconnecting — Covalence rows render from the persisted
+        // mirror first (`foldedCloudSessions`), so they're on screen and clickable before any peer
+        // presence lands — and the permanent state for a runner that never came back. Opening must
+        // never be a silent no-op here: selection is origin-qualified on `openHostID`, so returning
+        // without touching state leaves the row un-highlighted and the pane unchanged, which reads
+        // as a dead app. Open it anyway from whatever summary we hold; `streamRemoteSession` renders
+        // the on-disk transcript mirror read-only and heals live if the owner reconnects.
+        if let cached = covalenceMirrors[summary.id]?.summary {
+            openRemoteSession(cached, on: hostID)
+        } else {
+            openRemoteSession(Self.remoteSession(from: summary), on: hostID)
+        }
+        lastError = "\(summary.title) is on a device that's offline — showing the last synced copy."
+        lastErrorIsBenign = true
     }
 
     /// Open a session that lives on a peer Mac: stream its transcript + approvals here so the
@@ -7705,20 +7809,26 @@ public final class AppStore: ConflictArbiter {
     /// same-session re-click after the owning Mac dropped and came back (the didSet no-ops on
     /// a same-value assignment, so the re-click is the user's re-subscribe action).
     public func openRemoteSession(_ summary: WireSessionSummary, on deviceID: String) {
-        let sameSelection = openSessionID == summary.sessionID
-        openSessionID = summary.sessionID       // didSet resets state + routes if resolvable
+        openRemoteSession(Self.remoteSession(from: summary), on: deviceID)
+    }
+
+    /// The shared wiring behind both remote-open entries: the live-roster one above, and
+    /// `openSession`'s cached-row fallback, which has no wire summary to hand (its row was
+    /// restored from the Covalence mirror before the mesh reconnected).
+    private func openRemoteSession(_ session: Session, on deviceID: String) {
+        let sameSelection = openSessionID == session.id
+        openSessionID = session.id              // didSet resets state + routes if resolvable
         // A changed selection the didSet already routed to this same host must not
         // double-subscribe; everything else re-wires to the caller's host.
         if !sameSelection, openHostID == deviceID { return }
         openHostID = deviceID
-        openSession = Self.remoteSession(from: summary)
-        let sessionID = summary.sessionID
+        openSession = session
+        let sessionID = session.id
         remoteSessionTask?.cancel()
         remoteSessionTask = Task { [weak self] in await self?.streamRemoteSession(sessionID, on: deviceID) }
     }
 
     private func streamRemoteSession(_ sessionID: SessionID, on deviceID: String) async {
-        guard let pc = peerClient else { return }
         // Cancelled before ever running (openRemoteSession re-wired to a different host in
         // the same main-actor turn the didSet spawned this) — don't subscribe at all.
         guard !Task.isCancelled else { return }
@@ -7750,6 +7860,10 @@ public final class AppStore: ConflictArbiter {
             applyOpenTranscript(mirrored, for: sessionID)
             seededSeq = mirrored.last?.seq ?? 0
         }
+        // Seeding happens above this guard on purpose: with no sync server running (or none yet
+        // at launch) the mirror is all we have, and returning before the seed left the pane blank
+        // for a session whose full history is sitting on disk.
+        guard let pc = peerClient else { return }
         let stream = await pc.openRemoteSession(sessionID, on: deviceID, sinceSeq: seededSeq)
         for await update in stream {
             guard openSessionID == sessionID, openHostID == deviceID else { break }
@@ -7838,6 +7952,20 @@ public final class AppStore: ConflictArbiter {
             favorite: s.favorite, archived: s.archived,
             queuedMessage: s.queuedMessage, queuedMessages: s.queuedMessages,
             createdAt: s.updatedAt, updatedAt: s.updatedAt)
+    }
+
+    /// The same remote `Session`, built from a *sidebar row* instead of a wire summary — for
+    /// opening a remote chat whose owner isn't in the live roster and whose wire summary we never
+    /// cached. The fields the row doesn't carry (backend, branch, model, `lastSeq`) don't affect
+    /// the read-only mirror render, and the live subscription replaces this wholesale with the
+    /// owner's own summary the moment it reconnects (`streamRemoteSession`'s `.snapshot` branch).
+    static func remoteSession(from s: SessionSummary) -> Session {
+        Session(
+            id: s.id, projectID: s.projectID, backend: .claudeCode,
+            title: s.title, status: s.status, worktreePath: nil, branch: nil,
+            effort: s.effort, transcriptPath: "", diffStat: s.diffStat,
+            auto: s.auto, favorite: s.favorite, archived: s.archived,
+            createdAt: s.createdAt, updatedAt: s.updatedAt)
     }
 
     // MARK: - Intelligence: summary + auto-naming
@@ -8363,20 +8491,21 @@ public final class AppStore: ConflictArbiter {
             if disposition == .completed {
                 await self.suspendVMIfCompleted(sessionID)
             }
-            // Finalize the chat (autoship + free its sandbox/locks) only when the agent both
+            // Finalize the chat (autoship + free its sandbox) only when the agent both
             // classified the turn done *and* the run actually completed cleanly. A run that
             // errored, was interrupted, or hit the turn cap can still leave done-looking prose
             // the classifier reads as `.completed`; shipping that half-finished work — or
-            // tearing down its sandbox/locks — is exactly the bug this guards against.
+            // tearing down its sandbox — is exactly the bug this guards against.
             if disposition == .completed, outcome == .completed {
                 await self.releaseSandboxIfCompleted(sessionID)
                 await self.shipIfCompleted(sessionID)
-                // Release any locks whose work has already landed now that the chat is done, so a
-                // completed chat never sits on a stale lock waiting for the background poll or an
-                // archive sweep (LOCKING §4.4). Unmerged work pending the autoship enqueued just
-                // above stays locked and releases via its merge.
-                await self.releaseCompletedSessionLocks(sessionID)
             }
+            // Turn-end lock sweep — every ending, not just a clean completion. The sweep frees
+            // only paths with no unmerged divergence (already landed, or acquired by the edit
+            // gate and never actually written), so an interrupted/errored turn can't leak a
+            // pre-write lock that blocks sibling chats until relaunch, while genuinely dirty
+            // work stays locked exactly as before (LOCKING invariant 4).
+            await self.releaseCompletedSessionLocks(sessionID)
         }
     }
 

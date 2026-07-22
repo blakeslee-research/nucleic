@@ -690,7 +690,9 @@ public actor GitWorktreeManager: WorktreeManaging {
         // is the one git identity. A no-op when no Managed Git credential is configured.
         let (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
-        try await git.checked(["push", "-u", "origin", worktree.branch], in: worktree.path, env: pushEnv)
+        // Network push: allow honest slowness (large pack, slow link) beyond the local-op bound.
+        try await git.checked(
+            ["push", "-u", "origin", worktree.branch], in: worktree.path, env: pushEnv, timeout: 600)
         let gh = GitRunner(executable: "gh")
         // `gh pr create` runs its own git/SSH against the remote (it can re-push the head, and queries
         // the remote), so it must inherit the same managed-credential env as the push above. Without

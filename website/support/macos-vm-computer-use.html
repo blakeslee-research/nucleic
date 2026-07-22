@@ -206,14 +206,14 @@
 
   <section id="no-setup">
     <h2><span class="n">02</span>Why it needs no setup</h2>
-    <p>In the default path, screen capture and input both happen <strong>host-side</strong>, inside Apple's Virtualization framework. Screenshots come from the VM's virtual display. Clicks and keystrokes are injected into its virtual keyboard and mouse. The agent never reaches into the guest — it works the display and input devices from the outside.</p>
-    <p>That design means there's nothing to install and nothing to configure inside the VM:</p>
+    <p>In the default path, screen capture and input both happen <strong>host-side</strong>. Screenshots come from the VM's display, and clicks and keystrokes are delivered to it from the outside. The agent never reaches into the guest.</p>
+    <p>That means there's nothing to install and nothing to configure inside the VM:</p>
     <ul>
-      <li><strong>Nothing runs inside the guest.</strong> No helper app, no login agent — capture and input live in the framework on your Mac.</li>
+      <li><strong>Nothing runs inside the guest.</strong> No helper app, no login agent — capture and input happen on your Mac.</li>
       <li><strong>The guest grants no permissions.</strong> No <span class="ui">Accessibility</span>, no <span class="ui">Screen Recording</span> — because no in-guest software is asking for them.</li>
       <li><strong>The guest's security posture stays untouched.</strong> Nothing inside the guest changes to capture the screen or inject input.</li>
     </ul>
-    <p>Because it relies only on the virtual display and input devices, the default path works with <strong>any installed base image</strong> — there's no special build variant to create first.</p>
+    <p>Because nothing is needed inside the guest, the default path works with <strong>any installed base image</strong> — there's no special build variant to create first.</p>
   </section>
 
   <section id="enable">
@@ -253,7 +253,7 @@
       <tbody>
         <tr>
           <td>Host-side pixel<br>(default)</td>
-          <td><strong>Zero setup.</strong> Screenshot-and-click through the virtual display and input devices — no in-guest software, no permissions.</td>
+          <td><strong>Zero setup.</strong> Screenshot-and-click from outside the guest — no in-guest software, no permissions.</td>
         </tr>
         <tr>
           <td>Semantic AX<br>(optional)</td>
@@ -261,7 +261,7 @@
         </tr>
       </tbody>
     </table>
-    <div class="callout tip"><span class="lbl">If you want by-identity control</span>The semantic path adds to the default — it doesn't replace it. The ordinary screenshot-and-click actions still work. See <a href="/support/macos-vm-ax-agent.html">Setting up AX-based computer use</a> for what gets installed.</div>
+    <div class="callout tip"><span class="lbl">If you want by-identity control</span>The semantic path adds to the default — it doesn't replace it. The ordinary screenshot-and-click actions still work. See <a href="/support/macos-vm-ax-agent.html">Setting up AX-based computer use</a> for how to turn it on.</div>
   </section>
 
 </div>
