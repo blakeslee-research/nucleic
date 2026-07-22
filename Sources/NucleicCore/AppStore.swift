@@ -1530,6 +1530,14 @@ public final class AppStore: ConflictArbiter {
         self.now = now
         self.nvrsionGovernor = NvrsionReleaseGovernor(now: now)
         self.backendFactory = backendFactory
+        // App-scoped host-shell observation (docs/NASH.md §7.7.3): install the one sink on the
+        // shared listener so Build/Run spawns under nash can report. Everything stays lazy — the
+        // listener binds no port until a spawn actually registers.
+        Task {
+            await HostShellEventListener.shared.install { [weak self] origin, call in
+                await self?.observeAppScopedShellEvent(origin: origin, call: call)
+            }
+        }
     }
 
     // MARK: - Claude authentication
@@ -5510,6 +5518,24 @@ public final class AppStore: ConflictArbiter {
         case .dropped(let count):
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=dropped count=\(count, privacy: .public)")
+        }
+    }
+
+    /// The app-scoped twin of ``observeShellEvent(sessionID:call:)`` (docs/NASH.md §7.7.3): shell
+    /// events from host spawns with no session — Build/Run today — delivered through
+    /// ``HostShellEventListener`` and attributed by a **synthetic origin id**
+    /// (`buildrun:<projectID>`) rather than a fake session. They join the Nash Viewer's feed under
+    /// that id; none of the session-only semantics apply (git/gh convergence feeds a session's
+    /// locks/autoship, residue capture targets a session's worktree — neither exists here), so the
+    /// rest is the CMDTRACE log, same as the session path's non-exec kinds.
+    public func observeAppScopedShellEvent(
+        origin: String, call: MCPApprovalServer.ShellReportCall
+    ) async {
+        nashEvents.record(sessionID: SessionID(rawValue: origin), call: call, at: now())
+        if case .exec(let argv, let cwd, let exitCode, _) = call.kind {
+            commandLog.notice(
+                "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
+            )
         }
     }
 
@@ -13546,16 +13572,21 @@ extension AppStore: SyncHostBridge {
     }
 
     /// The `nucleic_monitor` event sink for a session: deliver a fired monitor's output back into
-    /// the session as a fresh user turn (the cross-turn re-invocation the native `Monitor` can't do
+    /// the session as a fresh turn (the cross-turn re-invocation the native `Monitor` can't do
     /// under Nucleic's single-shot turn model). Injection is an ordinary `sendInput` — it starts a
-    /// turn when the session is idle, queues (and coalesces) when one is in flight — and is
-    /// transcript-visible, so every wake-up is auditable. Supplied unconditionally; the backend only
-    /// calls it for a monitor the agent itself armed.
+    /// turn when the session is idle, queues (and coalesces) when one is in flight. The agent sees
+    /// the wake-up as user-role text, but it is *not* echoed to the transcript as a user message:
+    /// nobody typed it, and a wall of monitored command output masquerading as the user's own bubble
+    /// misreads the conversation badly. A muted note carries the same payload instead, so every
+    /// wake-up stays auditable while reading as what it is — machine output. Supplied
+    /// unconditionally; the backend only calls it for a monitor the agent itself armed.
     func monitorEventSink(for sessionID: SessionID) -> MonitorEventSink {
         { [weak self] description, event in
             guard let self, let controller = self.controllers[sessionID] else { return }
             let header = "[Monitor: \(description)]"
-            try? await controller.sendInput(AgentInput(text: "\(header)\n\(event)"))
+            await controller.note("\(header)\n\(event)", icon: "binoculars")
+            try? await controller.sendInput(
+                AgentInput(text: "\(header)\n\(event)"), echoToTranscript: false)
         }
     }
 

@@ -46,11 +46,26 @@ nash at the spool via env. Host side: the M4 drain helper generalized to `drainV
 polled after `mac_vm_exec` too (the drain wire is guest-OS-agnostic, so it needed no new host protocol
 code). Provisioning (`provision-macos-guest.sh`) installs a staged nash, mirrors the toolchain PATH into
 `/etc/profile.d` for `nash -l`, and sets the agent login shell — all guarded to a clean skip when no
-nash binary is staged. Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` **11/11**
+nash binary is staged. Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` **19/19**
 incl. the drain (concatenate + non-`.jsonl` skip, missing-dir → empty, oversize-file-left-for-next-poll).
-Because the swap is gated on the binary's presence and no `nash.yml` darwin universal artifact exists
-yet, the macOS VM stays on zsh until that binary ships and provisioning stages it — matching M5's
-"gated, last" posture (activation waits on the dogfood zsh-ism metric). M2: the `Gate`
+The exec op's streaming engine was subsequently rebuilt as `ExecSession` (VMAgentCore, one poll loop,
+testable over a socketpair): the shell now spawns as its **own process-group leader** (`signal` frames
+and host-hangup kills reach the whole command tree, `kill(-pid)`), and once the shell exits the exit
+frame waits at most a short pipe-drain grace instead of blocking on pipe EOF forever — the wedge where
+a forking shell's surviving descendants (any backgrounded child, or orphans after a pid-only kill) held
+the write-ends open and `mac_vm_exec` never got its exit frame. zsh mostly masked this by `exec`ing
+single commands in place; nash (brush) always forks, which is why the swap surfaced it. Regression
+suite: `ExecSessionTests` (background-child, group-kill, stdin, spawn-mechanics — serialized, 10/10
+repeat-run clean).
+The darwin-binary pipeline now exists end to end:
+`.github/workflows/nash.yml` builds the arm64 darwin slice on a macOS runner (native `cargo test` as
+the gate) and publishes the GHCR OCI single-blob artifact `nucleic-nash-darwin`
+(crate-version + `latest` tags); `scripts/build-nash-macos.sh` is the same build for a dev host;
+`scripts/package-app.sh` embeds the binary at `Resources/macvm/nash` (signed in the inside-out pass);
+and `MacVMEngine+Provision.swift` (`resolveNashBinary`) stages it next to the provisioner in the
+share, so the next base rebuild installs it. Until an artifact is published and a base is rebuilt
+with it, the macOS VM stays on zsh — and *activation* still waits on the dogfood zsh-ism metric,
+matching M5's "gated, last" posture. M2: the `Gate`
 gained redirect/cmdsub/pipe hooks. nash reads back the affected byte range of
 every regular-file redirection (`>` head, `>>` delta, `<`/`2>`/`&>` head),
 captures heredoc/here-string inline, captures `$(…)` output, and **tees every
@@ -65,14 +80,49 @@ Verified: **16/16 Rust integration tests**, corpus **100% with all taps active**
 (redirect + cmdsub + 32 pipe events captured, output byte-identical to bash),
 brush compat suite unchanged (1684/6). Swift: `redirect`/`cmdsub`/`pipe` decode
 into `ShellReportCall` (**48/48 tests**), logged via `CMDTRACE` pending the §9.5
-feed rows. **The macOS host surface (§7.7, milestone M5.5) is newly planned and
-entirely unimplemented** — it reverses this doc's original "user's real Mac excluded"
-non-goal, narrowed to *Nucleic-spawned* host shells (`host_exec`, host monitors,
-Build/Run, and — last and separately gated — the Terminal panel) with no divert, no
-install outside the app bundle, and no change to the user's own shells. It shares M5's
-blocking dependency (the darwin universal nash binary, which nothing builds yet) and
-carries one prerequisite of its own: the `LoginShellEnv` snapshot (§7.7.2), without which
-flipping the argv would strip Homebrew/toolchain env from every host command.
+feed rows. **The macOS host surface (§7.7, milestone M5.5) is implemented behind its settings,
+which default to the status quo** — it reverses this doc's original "user's real Mac excluded"
+non-goal, narrowed to *Nucleic-spawned* host shells with no divert, no install outside the app
+bundle, and no change to the user's own shells. Landed: **`LoginShellEnv`** (§7.7.2) — the
+memoized, sentinel-fenced `$SHELL -ilc 'env -0'` snapshot, diffed against the app env, filtered
+(PATH / shell noise / credential-shaped keys), and injected as an *underlay* at the
+`ChildProcess` chokepoint (explicit spec values, app env, and the Managed Git pins always win;
+`removeFromEnvironment` runs after injection) behind `nucleic.host.loginEnvSnapshot`;
+**`CommandInterceptor.hostShellArgv`** (§7.7.6) — bundled-nash `-c` when `nucleic.host.shell` =
+nash and `Nucleic.app/Contents/MacOS/nash` exists (embedded + hardened-runtime-signed by
+`package-app.sh`; dev fallback to `shell/dist/macos/nash`), silent total degradation to
+`/bin/zsh -lc` otherwise; the **`nucleic.host.*` settings** (§9.6: `shell` default `zsh` until
+the gates pass, `shellCapture` default `meta` per §7.7.4, `loginEnvSnapshot`, `legacyShell` as
+the revert-everything lever); the **three spawn sites flipped** through the helper — `runOnHost`,
+the host monitor branch, and `BuildRunPanel.run` (the latter observation-silent until the §7.7.3
+`HostShellEventListener` exists); the **widened `/shell-event` route gate** (third disjunct: a
+Mac host run with the host shell enabled), with the control triple parked on the backend actor
+for `runOnHost`/monitors; and the **`shell:"zsh"` per-call escape hatch** on `host_exec` plus
+the tool description's "the host shell is bash-compatible" line. One beyond-plan addition: a
+*containerized* run's `host_exec` (exactly §1 goal 5's case) wires nash at the run's
+control-socket **host path** via `NUCLEIC_SHELL_SOCKET`, since such runs have no loopback TCP
+listener. The **`HostShellEventListener`** (§7.7.3) is also in: an `AppStore`-owned shared
+listener wrapping a dedicated approval-server instance (the tested `/shell-event` route +
+bearer gate), lazily bound on the first registered spawn, per-spawn tokens retired after each
+run (late/forged posts 401; no spool by design), delivering into
+`AppStore.observeAppScopedShellEvent` under synthetic origin ids (`buildrun:<projectID>`) —
+Build/Run now wires nash observation through it (`HostShellEventListenerTests`, 2/2, real
+loopback HTTP incl. wrong-token refusal and origin attribution). And the §10.6 **differential
+replay harness** exists: `shell/corpus/host_differential.py` replays each corpus command under
+`zsh -lc` vs `nash -c` in identical disposable workspaces (or a `--worktree` clone), diffing
+exit/stdout/**filesystem** (stderr informational), with explicit `excluded:<reason>` reporting
+and built-in *self-test* entries (word splitting, no-match globbing, echo escapes) the diff
+engine must catch or the run fails; `extract_host_corpus.py` sweeps transcripts for real
+`host_exec` commands and auto-classifies them into `host-corpus.jsonl`. Validated end-to-end
+against **real nash** (Linux build, naros-agent) vs zsh 5.9: starter corpus 11/11 parity,
+self-tests 3/3 caught. Verified Swift-side: `LoginShellEnvTests` + the host-shell
+`ContainerSandboxTests` + `MacVMTests` (158/158 across the three suites); full package builds.
+Still open for M5.5: the darwin universal binary actually shipping (shared with M5 —
+`nash.yml` must run and `package-app.sh` embed its output), the **macOS** gate run of the
+differential harness (real corpus + darwin nash + BSD userland; the Linux validation proves
+the harness, not the platform), the Terminal pane (stays §7.7.5-gated), and the
+`LoginShellEnv` + zero-fallback dogfood weeks before `nucleic.host.shell` flips to nash by
+default.
 
 Prior milestone detail: M0: vendored brush
 (`brush-shell-v0.4.0`) at `third_party/brush/`; replay harness at
@@ -790,16 +840,22 @@ not scheduled work in this plan.
 
 - **Toolchain**: Rust stable, `cargo` workspace at `shell/`. Targets:
   `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` (static, no libc drift across
-  Debian/VM rootfs), `aarch64-apple-darwin` + `x86_64-apple-darwin` lipo'd universal.
+  Debian/VM rootfs), `aarch64-apple-darwin` (arm64 only — see §8's darwin note).
 - **CI**: new `.github/workflows/nash.yml` — build matrix, run brush's bash-compat suite
   against the fork, run nash-observe tests, then publish:
   - Linux binaries → GHCR **OCI artifact** `ghcr.io/abkslm/nucleic-nash:<ver>` (same
     single-blob pattern as `nucleic-linux-agent`, `docs/LINUX_VM.md:98-104`), consumed by
     the sandbox Dockerfile (build stage `nash-dist`) and the Linux VM provisioner.
-  - macOS universal binary → artifact consumed by `provision-macos-guest.sh` (§7.5, staging at
+  - macOS arm64 binary → artifact consumed by `provision-macos-guest.sh` (§7.5, staging at
     `scripts/provision-macos-guest.sh:292-329`) **and** embedded in the app bundle (below).
-    This single artifact is the shared dependency of M5 and M5.5; neither can start without it,
-    and today nothing builds it — `naros.yml` produces musl Linux binaries only (`:64`, `:105`).
+    This single artifact is the shared dependency of M5 and M5.5. It is built by
+    `.github/workflows/nash.yml` (macOS runner: native `cargo test` gate, `aarch64-apple-darwin`,
+    smoke `--version`/`-lc`), published as the GHCR OCI single-blob artifact
+    `ghcr.io/abkslm/nucleic-nash-darwin:<ver>` (+ `latest`) — the same pattern as
+    `nucleic-linux-vm-kernel` — with `scripts/build-nash-macos.sh` as the shared local build
+    path. `scripts/package-app.sh` embeds it at `Resources/macvm/nash` (best-effort: prebuilt
+    `shell/dist/macos/nash`, else built when cargo exists) and `MacVMEngine+Provision.swift`
+    stages it into the provisioning share beside `provision-macos-guest.sh`.
 - **Host distribution (locked decision: in-bundle)**: the host copy ships as
   `Nucleic.app/Contents/MacOS/nash`, not an install to `/usr/local/bin`. It needs no installer,
   no admin rights, and no PATH change on the user's machine; its version is the app's version,
@@ -807,7 +863,8 @@ not scheduled work in this plan.
   update channel. Requirements this imposes: the binary is signed with the app's Team ID under
   the hardened runtime and notarized with the bundle (an unsigned Mach-O in the bundle fails
   Gatekeeper outright), it lives in `Contents/MacOS/` rather than `Resources/` per bundle
-  convention, and the universal slice is mandatory — the app runs on both architectures.
+  convention, and an arm64 slice suffices — the app floors at macOS 27 (`Package.swift`), and
+  macOS 26 was Apple's last Intel release, so there is no x86_64 host to run it on.
   Resolution is `Bundle.main.bundleURL/Contents/MacOS/nash` with an existence check; a missing
   or unexecutable binary degrades to `/bin/zsh -lc` (§7.7.6), so a stripped or repackaged build
   is never a hard failure.
@@ -935,7 +992,7 @@ coordinator → AppStore → feed):
      `shellObservability: degraded`; `nucleic.host.legacyShell` on → every site back on zsh;
      `shell: "zsh"` per call honored; listener down → command unaffected, events dropped.
    - **Bundle integrity** (CI, not unit): the built `.app` contains
-     `Contents/MacOS/nash`, it is universal (`lipo -archs`), and it is signed with the app's
+     `Contents/MacOS/nash`, it is arm64 (`lipo -archs`), and it is signed with the app's
      identity under the hardened runtime (`codesign -dv --verbose=4`).
 
 ---

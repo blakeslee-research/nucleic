@@ -579,6 +579,40 @@ struct ContainerSandboxTests {
         #expect(legacy.last == "echo hi")
     }
 
+    /// The HOST shell argv (docs/NASH.md §7.7.6): `/bin/zsh -lc` by default (the shell setting
+    /// defaults to zsh until M5.5's gates pass), zsh under the per-call escape hatch and under the
+    /// `nucleic.host.legacyShell` lever even when the setting says nash, and nash only when the
+    /// bundled binary actually exists (silent, total degradation otherwise — §7.7.6).
+    @Test func hostShellArgvDefaultsToZshAndHonorsEscapeHatches() {
+        #expect(CommandInterceptor.hostShellArgv("echo hi") == ["/bin/zsh", "-lc", "echo hi"])
+
+        ContainerServiceSettings.defaults.set("nash", forKey: HostShellSettings.shellKey)
+        #expect(CommandInterceptor.hostShellArgv("x", forceZsh: true) == ["/bin/zsh", "-lc", "x"])
+
+        ContainerServiceSettings.defaults.set(true, forKey: HostShellSettings.legacyShellKey)
+        #expect(!HostShellSettings.nashEnabled)
+        #expect(CommandInterceptor.hostShellArgv("x") == ["/bin/zsh", "-lc", "x"])
+
+        ContainerServiceSettings.defaults.set(false, forKey: HostShellSettings.legacyShellKey)
+        #expect(HostShellSettings.nashEnabled)
+        let argv = CommandInterceptor.hostShellArgv("x")
+        if let nash = CommandInterceptor.bundledNashPath() {
+            #expect(argv == [nash, "-c", "x"])
+        } else {
+            #expect(argv == ["/bin/zsh", "-lc", "x"])  // no binary → degrade, never refuse
+        }
+    }
+
+    /// Host capture depth defaults to `meta` and rejects junk (docs/NASH.md §7.7.4): the host
+    /// filesystem is the user's own machine, so data-flow previews are strictly opt-in there.
+    @Test func hostShellCaptureDefaultsToMeta() {
+        #expect(HostShellSettings.shellCapture == "meta")
+        ContainerServiceSettings.defaults.set("tap", forKey: HostShellSettings.shellCaptureKey)
+        #expect(HostShellSettings.shellCapture == "tap")
+        ContainerServiceSettings.defaults.set("bogus", forKey: HostShellSettings.shellCaptureKey)
+        #expect(HostShellSettings.shellCapture == "meta")
+    }
+
     /// The narOS `agent` user's uid is a three-way lockstep: this constant (what host seeding
     /// assumes is baked), `os/images/agent/Dockerfile`'s `useradd --uid` (what IS baked — CI
     /// smoke asserts it), and the default single-user macOS uid SessionController passes as

@@ -260,6 +260,41 @@ public enum CommandInterceptor {
         ]
     }
 
+    /// The **host** twin of ``agentShellArgv(_:)`` (docs/NASH.md §7.7.6), and simpler — no `/bin/sh`
+    /// shim layer to route through: `[bundled nash, "-c", command]` when the host shell is set to
+    /// nash (``HostShellSettings/nashEnabled``) and the app bundle carries the binary, else the
+    /// historical `["/bin/zsh", "-lc", command]`. Degradation is silent and total (§7.6 doctrine —
+    /// never refuse to run). `-c`, not `-lc`: with the ``LoginShellEnv`` snapshot injected there is
+    /// nothing left for login sourcing to contribute, and skipping it is strictly faster than
+    /// re-sourcing the user's rc files per command (§7.7.2). A per-call zsh escape hatch
+    /// (`shell:"zsh"` on `host_exec`) rides `forceZsh`.
+    public static func hostShellArgv(_ command: String, forceZsh: Bool = false) -> [String] {
+        if !forceZsh, HostShellSettings.nashEnabled, let nash = bundledNashPath() {
+            return [nash, "-c", command]
+        }
+        return ["/bin/zsh", "-lc", command]
+    }
+
+    /// The in-app-bundle host nash (docs/NASH.md §8: `Nucleic.app/Contents/MacOS/nash`, signed with
+    /// the app; no installer, no `/usr/local/bin` write on the user's Mac). Dev/SwiftPM runs have no
+    /// app bundle, so they fall back to the `scripts/build-nash-macos.sh` output in the source tree —
+    /// same convention as `MacVMEngine.resolveNashBinary`. `nil` (→ zsh) when neither exists.
+    public static func bundledNashPath(bundle: Bundle = .main) -> String? {
+        let bundled = bundle.bundleURL.appendingPathComponent("Contents/MacOS/nash").path
+        if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
+        var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        for _ in 0..<6 {
+            if FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent("scripts/build-nash-macos.sh").path)
+            {
+                let dist = dir.appendingPathComponent("shell/dist/macos/nash").path
+                return FileManager.default.isExecutableFile(atPath: dist) ? dist : nil
+            }
+            dir = dir.deletingLastPathComponent()
+        }
+        return nil
+    }
+
     /// Whether THIS process is itself running inside a narOS rootfs — `/etc/os-release` says
     /// `ID=naros` (docs/NAROS.md §2.3). True for `nucleicd` on the `naros-runner` image
     /// (NAROS.md N3), where the host-of-record container IS the agent sandbox

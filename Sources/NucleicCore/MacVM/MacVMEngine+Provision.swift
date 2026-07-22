@@ -98,6 +98,24 @@ extension MacVMEngine {
         return FileManager.default.fileExists(atPath: dist.path) ? dist : nil
     }
 
+    /// The universal `nash` binary to bake into the guest (docs/NASH.md §7.5) — bundled under
+    /// `Resources/macvm/` (`scripts/package-app.sh`), or, for a dev run, the
+    /// `scripts/build-nash-macos.sh` output. `nil` when neither exists: provisioning then stages
+    /// nothing, the provisioner's nash phase cleanly skips, and the guest's exec path stays on
+    /// zsh — M5's "no binary, no swap" gate. Unlike the VM agent there is no build-on-demand
+    /// fallback: a silent multi-minute cargo build inside provisioning (on hosts that mostly have
+    /// no Rust toolchain) is worse than the honest zsh degradation.
+    func resolveNashBinary() -> URL? {
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("macvm/nash"),
+            FileManager.default.isExecutableFile(atPath: bundled.path)
+        {
+            return bundled
+        }
+        guard let root = Self.devRepoRoot() else { return nil }
+        let dist = root.appendingPathComponent("shell/dist/macos/nash")
+        return FileManager.default.isExecutableFile(atPath: dist.path) ? dist : nil
+    }
+
     /// The LaunchAgent plist that rides alongside the agent app (same directory as `resolveVMAgentApp`).
     func resolveVMAgentPlist(near app: URL) -> URL? {
         let plist = app.deletingLastPathComponent()
@@ -242,6 +260,13 @@ extension MacVMEngine {
             }
             agentStaged = fm.fileExists(
                 atPath: stageDir.appendingPathComponent("NucleicVMAgent.app").path)
+        }
+
+        // Stage nash next to the provisioner (docs/NASH.md §7.5): Phase 5⅓ installs a `nash`
+        // found beside itself to /usr/local/bin, flipping the in-guest agent's exec shell from
+        // zsh to `nash -lc`; with nothing staged that phase skips and the guest keeps zsh.
+        if let nash = resolveNashBinary() {
+            try? fm.copyItem(at: nash, to: stageDir.appendingPathComponent("nash"))
         }
 
         // Stage any user-picked `.app` bundles (Settings → "Included apps") into a `user-apps/`

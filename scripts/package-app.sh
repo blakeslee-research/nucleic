@@ -201,6 +201,30 @@ else
   echo "  • NucleicVMAgent.app not built (no Swift toolchain?) — computer use unavailable; provisioner still embedded"
 fi
 
+# nash — the Nucleic agent shell (docs/NASH.md §7.5, §8). Bake the universal darwin binary into
+# Resources/macvm so base provisioning can stage it next to provision-macos-guest.sh
+# (MacVMEngine+Provision.swift), where the guest installs it to /usr/local/bin and the in-guest
+# agent's exec path switches from zsh to `nash -lc`. Best-effort like the VM agent above: a
+# prebuilt shell/dist/macos/nash is reused, else built here when a Rust toolchain exists; a build
+# host without one ships without nash and the macOS VM simply stays on zsh (the §7.5 gate).
+# Signed with the app identity in the inside-out pass below (a bare Mach-O in Resources must be
+# signed for notarization).
+NASH_DIST="$ROOT/shell/dist/macos/nash"
+if [ ! -x "$NASH_DIST" ] && command -v cargo >/dev/null 2>&1; then
+  "$ROOT/scripts/build-nash-macos.sh" >/dev/null 2>&1 || true
+fi
+if [ -x "$NASH_DIST" ]; then
+  cp "$NASH_DIST" "$MACVM_RES/nash"
+  # The HOST copy (NASH.md §7.7/§8, M5.5): Contents/MacOS/nash is what Nucleic's own host spawns
+  # (`host_exec`, host monitors, Build/Run) run under when `nucleic.host.shell` = nash — in-bundle
+  # distribution, no installer and no /usr/local/bin write on the user's Mac. Same binary as the
+  # VM copy; it lives in Contents/MacOS per bundle convention for executables.
+  cp "$NASH_DIST" "$CONTENTS/MacOS/nash"
+  echo "  • embedded nash ($(lipo -archs "$MACVM_RES/nash" 2>/dev/null || echo 'archs unknown')) — macOS-VM (Resources/macvm) + host (Contents/MacOS) shell observation"
+else
+  echo "  • nash not built (no Rust toolchain?) — macOS-VM guests and host spawns keep zsh (NASH.md §7.5/§7.7 fallback)"
+fi
+
 # Sparkle.framework — the in-app auto-updater (direct/non-App-Store distribution). SwiftPM
 # emits it into the build products dir; it must live in Contents/Frameworks and be reachable
 # from the executable via @executable_path/../Frameworks. It is deep-signed inside-out below.
@@ -476,6 +500,14 @@ sign_one "$POWER_HELPER"
 # builds (the guest's pre-granted TCC rows key on it; an ad-hoc DR changes every build — see
 # scripts/build-vm-agent.sh). sign_one is a no-op when the agent wasn't built into the bundle.
 sign_one "$CONTENTS/Resources/macvm/NucleicVMAgent.app"
+
+# The embedded nash binaries (NASH.md §7.5/§7.7/§8) are bare Mach-Os — notarization rejects
+# unsigned nested code, so sign both explicitly: the Resources/macvm copy (staged into the guest and
+# re-installed to /usr/local/bin verbatim) and the Contents/MacOS host copy (runs on the user's Mac,
+# so it must carry the app identity under the hardened runtime — sign_one applies RT_FLAG).
+# No-ops when packaging skipped them (no Rust toolchain on the build host).
+sign_one "$CONTENTS/Resources/macvm/nash"
+sign_one "$CONTENTS/MacOS/nash"
 
 # Finally the app bundle itself — signs the main executable with the virtualization
 # entitlement and seals the bundle.

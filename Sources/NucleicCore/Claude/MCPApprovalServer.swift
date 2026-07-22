@@ -138,9 +138,14 @@ public actor MCPApprovalServer {
         /// the tool schema and enforced (non-empty, non-boilerplate) at the choke point; surfaced
         /// on the approval card as an *unverified claim* beside the command-derived summary.
         public let reason: String
-        public init(command: String, reason: String = "") {
+        /// Optional shell override: `"zsh"` forces `/bin/zsh -lc` for this one call even when the
+        /// host shell is nash — the per-call escape hatch for a zsh-ism nash can't parse
+        /// (docs/NASH.md §7.7.6), mirroring the macOS-VM wire op's `shell` field.
+        public let shell: String?
+        public init(command: String, reason: String = "", shell: String? = nil) {
             self.command = command
             self.reason = reason
+            self.shell = shell
         }
     }
 
@@ -1968,7 +1973,10 @@ public actor MCPApprovalServer {
                                 + "version control — run git inside the container). Pass a single shell "
                                 + "`command`; it runs in this session's worktree on the host (combine "
                                 + "build + run into one command, e.g. \"swift build && swift run "
-                                + "MyTool\"). Also pass `reason`: a specific justification for why "
+                                + "MyTool\"). The host shell is bash-compatible — write the command "
+                                + "as bash, not zsh (no setopt/zsh-only globs); pass shell:\"zsh\" "
+                                + "only if a command genuinely needs zsh. Also pass `reason`: a "
+                                + "specific justification for why "
                                 + "this cannot run in the container (a container-runnable command is "
                                 + "rejected, and an empty/vague reason is rejected). Returns "
                                 + "{exit_code, stdout, stderr}. Every call needs explicit user "
@@ -1989,6 +1997,13 @@ public actor MCPApprovalServer {
                                             + "cannot do it (e.g. it links an Xcode-only framework, or "
                                             + "it is a codesign/notarization step). Required; empty or "
                                             + "vague reasons are rejected."),
+                                ]),
+                                "shell": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Optional: \"zsh\" runs this one command under /bin/zsh "
+                                            + "instead of the default bash-compatible host shell — "
+                                            + "only for a command that genuinely needs zsh syntax."),
                                 ]),
                             ]),
                             "required": .array([.string("command"), .string("reason")]),
@@ -2772,7 +2787,8 @@ public actor MCPApprovalServer {
             case Self.hostExecToolName:
                 let call = HostExecCall(
                     command: arguments?["command"]?.stringValue ?? "",
-                    reason: arguments?["reason"]?.stringValue ?? "")
+                    reason: arguments?["reason"]?.stringValue ?? "",
+                    shell: arguments?["shell"]?.stringValue)
                 // No handler (tool shouldn't be visible) → refuse rather than run anything.
                 guard let hostExecHandler = hostExecHandlers[token] else {
                     return toolResult(

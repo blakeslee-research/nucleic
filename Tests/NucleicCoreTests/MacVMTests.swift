@@ -1002,6 +1002,21 @@ import Testing
         #expect(script.contains("chmod 0440 /private/etc/sudoers.d/nucleic-agent"))
     }
 
+    @Test func macOSGuestProvisionerInstallsStagedNashGuarded() throws {
+        // NASH.md §7.5 (M5): the provisioner installs a STAGED nash to /usr/local/bin — flipping
+        // the in-guest agent's exec shell — and must cleanly skip when none is staged, leaving
+        // the guest on zsh ("no binary, no swap"). The staging side is
+        // MacVMEngine.resolveNashBinary() → the provisioning share, next to this script.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let provisioner = repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh")
+        let script = try String(contentsOf: provisioner, encoding: .utf8)
+        #expect(script.contains(#"sudo cp "$NASH_SRC" /usr/local/bin/nash"#))
+        #expect(script.contains("UserShell /usr/local/bin/nash"))  // agent account login shell
+        #expect(script.contains("no nash binary staged — SKIPPING"))  // guarded, not fatal
+        #expect(script.contains("/etc/profile.d/nucleic-nash-path.sh"))  // PATH for `nash -l`
+    }
+
     @Test func macOSGuestProvisionerDownloadsMetalAfterImportedApplications() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

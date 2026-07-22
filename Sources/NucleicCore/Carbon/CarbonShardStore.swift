@@ -2,6 +2,8 @@ import Foundation
 import NucleicProtocol
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import Musl
 #else
 import Glibc
 #endif

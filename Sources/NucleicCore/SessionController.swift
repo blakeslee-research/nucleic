@@ -812,6 +812,22 @@ public actor SessionController {
         // the writable claude-home, not `/root`. If the app itself runs as root (uid 0) this is a
         // no-op (can't drop below root, and the mounts are root-owned anyway).
         env["HOME"] = writablePath
+        // The agent process is exec'd with a raw argv (`ContainerEngine.exec` sets
+        // `environmentVariables` outright, and ContainerEngine ignores OCI image env), so unlike
+        // Nucleic's own container commands — which go through `CommandInterceptor.agentShellArgv`
+        // and pick this up from `/etc/profile.d/naros-env.sh` under `nash -l` — it never sources a
+        // login shell. With no PATH set it fell back to the libc default, leaving the image's baked
+        // toolchains (cargo/rustup, Go, the mise shims) invisible to every Bash tool call. Pin the
+        // narOS agent-tier PATH here so all four containerized backends get it; host runs have no
+        // ContainerSpec and keep `LoginShellPATH`'s host-derived value.
+        //
+        // `/usr/local/bin` leads — ahead of the mise shims, unlike naros-env.sh — so the
+        // root-installed git/gh interceptor shims can never be shadowed by a managed toolchain of
+        // the same name; that interception feeds the conflict coordinator and isn't optional.
+        // Keep in sync with os/images/agent/files/etc/profile.d/naros-env.sh.
+        env["PATH"] =
+            "/usr/local/bin:/opt/mise/shims:/opt/cache/cargo/bin:/usr/local/go/bin"
+            + ":/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
         let hostUID = Int(getuid())
         let hostGID = Int(getgid())
 

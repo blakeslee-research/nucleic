@@ -410,7 +410,9 @@ public typealias OrchestraAskSupervisorHandler =
 /// single-shot turn model (each turn is one foreground `claude -p` process that exits at end of
 /// turn, with no harness loop to wake the agent later). The monitor's watch is owned by the
 /// backend across turns; when its command emits output, the backend calls this sink and the host
-/// injects the event via `SessionController.sendInput`, starting (or queuing) a new turn.
+/// injects the event via `SessionController.sendInput`, starting (or queuing) a new turn. The
+/// injection is silent (`echoToTranscript: false`) and paired with a muted note, so the wake-up
+/// stays auditable without impersonating a message the user typed.
 /// `(description, event)` — `description` labels the watch; `event` is the coalesced output lines.
 public typealias MonitorEventSink =
     @MainActor @Sendable (_ description: String, _ event: String) async -> Void
