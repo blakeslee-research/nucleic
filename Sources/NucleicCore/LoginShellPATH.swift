@@ -120,6 +120,13 @@ enum LoginShellPATH {
 
     /// Default ``ShellRunner``: spawn the shell directly (absolute path → no PATH recursion), capture
     /// stdout, discard stderr/rc-noise, and bound the wait so a misbehaving rc file can't hang launch.
+    /// Internal (not private): ``LoginShellEnv`` runs its one-shot `env -0` probe through the same
+    /// mechanics rather than duplicating them. A function (not a stored closure) so strict
+    /// concurrency has no shared-mutable-state complaint.
+    static func defaultRunner(_ shellPath: String, _ args: [String]) -> ShellResult? {
+        runLoginShell(shellPath, args)
+    }
+
     private static func runLoginShell(_ shellPath: String, _ args: [String]) -> ShellResult? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shellPath)

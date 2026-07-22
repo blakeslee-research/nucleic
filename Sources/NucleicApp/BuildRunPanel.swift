@@ -234,8 +234,14 @@ final class BuildRunRunner {
         defer { gitCleanup() }
         var env = gitEnv
         env.removeValue(forKey: "GH_CONFIG_DIR")
+        // Same shell pick as `runOnHost` (docs/NASH.md §7.7.1 — this site's comment above already
+        // says it mirrors host_exec): bundled nash when the host shell setting says so, else
+        // `/bin/zsh -lc`. No observation env yet — Build/Run is app-scoped (no session approval
+        // server), so its events wait on the `HostShellEventListener` (§7.7.3); until then nash
+        // here runs silently as a plain shell.
+        let argv = CommandInterceptor.hostShellArgv(command)
         let spec = ProcessSpec(
-            executable: "/bin/zsh", args: ["-lc", command],
+            executable: argv[0], args: Array(argv.dropFirst()),
             cwd: cwd, env: env, stdinMode: .closed)
         do {
             let handle = try await host.launch(spec)

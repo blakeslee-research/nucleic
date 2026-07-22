@@ -46,8 +46,17 @@ nash at the spool via env. Host side: the M4 drain helper generalized to `drainV
 polled after `mac_vm_exec` too (the drain wire is guest-OS-agnostic, so it needed no new host protocol
 code). Provisioning (`provision-macos-guest.sh`) installs a staged nash, mirrors the toolchain PATH into
 `/etc/profile.d` for `nash -l`, and sets the agent login shell — all guarded to a clean skip when no
-nash binary is staged. Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` **11/11**
+nash binary is staged. Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` **19/19**
 incl. the drain (concatenate + non-`.jsonl` skip, missing-dir → empty, oversize-file-left-for-next-poll).
+The exec op's streaming engine was subsequently rebuilt as `ExecSession` (VMAgentCore, one poll loop,
+testable over a socketpair): the shell now spawns as its **own process-group leader** (`signal` frames
+and host-hangup kills reach the whole command tree, `kill(-pid)`), and once the shell exits the exit
+frame waits at most a short pipe-drain grace instead of blocking on pipe EOF forever — the wedge where
+a forking shell's surviving descendants (any backgrounded child, or orphans after a pid-only kill) held
+the write-ends open and `mac_vm_exec` never got its exit frame. zsh mostly masked this by `exec`ing
+single commands in place; nash (brush) always forks, which is why the swap surfaced it. Regression
+suite: `ExecSessionTests` (background-child, group-kill, stdin, spawn-mechanics — serialized, 10/10
+repeat-run clean).
 The universal-binary pipeline now exists end to end:
 `.github/workflows/nash.yml` builds both darwin slices on a macOS runner (native `cargo test` as the
 gate), lipo's them, and publishes the GHCR OCI single-blob artifact `nucleic-nash-darwin`
@@ -71,14 +80,34 @@ Verified: **16/16 Rust integration tests**, corpus **100% with all taps active**
 (redirect + cmdsub + 32 pipe events captured, output byte-identical to bash),
 brush compat suite unchanged (1684/6). Swift: `redirect`/`cmdsub`/`pipe` decode
 into `ShellReportCall` (**48/48 tests**), logged via `CMDTRACE` pending the §9.5
-feed rows. **The macOS host surface (§7.7, milestone M5.5) is newly planned and
-entirely unimplemented** — it reverses this doc's original "user's real Mac excluded"
-non-goal, narrowed to *Nucleic-spawned* host shells (`host_exec`, host monitors,
-Build/Run, and — last and separately gated — the Terminal panel) with no divert, no
-install outside the app bundle, and no change to the user's own shells. It shares M5's
-blocking dependency (the darwin universal nash binary, which nothing builds yet) and
-carries one prerequisite of its own: the `LoginShellEnv` snapshot (§7.7.2), without which
-flipping the argv would strip Homebrew/toolchain env from every host command.
+feed rows. **The macOS host surface (§7.7, milestone M5.5) is implemented behind its settings,
+which default to the status quo** — it reverses this doc's original "user's real Mac excluded"
+non-goal, narrowed to *Nucleic-spawned* host shells with no divert, no install outside the app
+bundle, and no change to the user's own shells. Landed: **`LoginShellEnv`** (§7.7.2) — the
+memoized, sentinel-fenced `$SHELL -ilc 'env -0'` snapshot, diffed against the app env, filtered
+(PATH / shell noise / credential-shaped keys), and injected as an *underlay* at the
+`ChildProcess` chokepoint (explicit spec values, app env, and the Managed Git pins always win;
+`removeFromEnvironment` runs after injection) behind `nucleic.host.loginEnvSnapshot`;
+**`CommandInterceptor.hostShellArgv`** (§7.7.6) — bundled-nash `-c` when `nucleic.host.shell` =
+nash and `Nucleic.app/Contents/MacOS/nash` exists (embedded + hardened-runtime-signed by
+`package-app.sh`; dev fallback to `shell/dist/macos/nash`), silent total degradation to
+`/bin/zsh -lc` otherwise; the **`nucleic.host.*` settings** (§9.6: `shell` default `zsh` until
+the gates pass, `shellCapture` default `meta` per §7.7.4, `loginEnvSnapshot`, `legacyShell` as
+the revert-everything lever); the **three spawn sites flipped** through the helper — `runOnHost`,
+the host monitor branch, and `BuildRunPanel.run` (the latter observation-silent until the §7.7.3
+`HostShellEventListener` exists); the **widened `/shell-event` route gate** (third disjunct: a
+Mac host run with the host shell enabled), with the control triple parked on the backend actor
+for `runOnHost`/monitors; and the **`shell:"zsh"` per-call escape hatch** on `host_exec` plus
+the tool description's "the host shell is bash-compatible" line. One beyond-plan addition: a
+*containerized* run's `host_exec` (exactly §1 goal 5's case) wires nash at the run's
+control-socket **host path** via `NUCLEIC_SHELL_SOCKET`, since such runs have no loopback TCP
+listener. Verified: `LoginShellEnvTests` + the host-shell `ContainerSandboxTests` + `MacVMTests`
+(158/158 across the three suites); full package builds. Still open for M5.5: the darwin
+universal binary actually shipping (shared with M5 — `nash.yml` must run and `package-app.sh`
+embed its output), the `HostShellEventListener` for app-scoped spawns (Build/Run events;
+Terminal stays §7.7.5-gated), the §10.6 **differential replay** harness (the M5.5 exit gate),
+and the `LoginShellEnv` + zero-fallback dogfood weeks before `nucleic.host.shell` flips to nash
+by default.
 
 Prior milestone detail: M0: vendored brush
 (`brush-shell-v0.4.0`) at `third_party/brush/`; replay harness at

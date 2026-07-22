@@ -696,6 +696,43 @@ public enum ComputerUseVMType: String, CaseIterable, Sendable, Codable {
     }
 }
 
+/// Settings for the **macOS host shell surface** (docs/NASH.md §7.7, §9.6): nash for the shells
+/// *Nucleic itself spawns on the user's Mac* (`host_exec`, host monitors, Build/Run) — never a
+/// divert, never the user's own shells. Deliberately its OWN namespace, not the
+/// `nucleic.container.*` keys: a container rollback and a host rollback are different decisions.
+///
+/// Reads through ``ContainerServiceSettings/defaults`` for the same task-local test isolation.
+public enum HostShellSettings {
+    private static var defaults: UserDefaults { ContainerServiceSettings.defaults }
+
+    /// `nash | zsh` — the shell for Nucleic's own non-interactive host spawns. **Default `zsh`
+    /// until M5.5's gates pass** (differential replay green + a clean `LoginShellEnv` dogfood
+    /// week, NASH.md §11): flipping is an explicit opt-in even after the code ships.
+    public static let shellKey = "nucleic.host.shell"
+
+    /// Whether host spawns should prefer the bundled nash: the shell setting says `nash` AND the
+    /// revert-everything lever is off. The binary's presence is a separate, per-call check
+    /// (`CommandInterceptor.hostShellArgv`) so a stripped bundle degrades silently to zsh.
+    public static var nashEnabled: Bool {
+        defaults.string(forKey: shellKey) == "nash" && !legacyShell
+    }
+
+    /// Host capture depth: `off | meta | tap`, default **`meta`** — the host filesystem is the
+    /// user's own machine, so data-flow previews (redirect/pipe/cmdsub) are opt-in here, inverting
+    /// the container default of `tap` (NASH.md §7.7.4).
+    public static let shellCaptureKey = "nucleic.host.shellCapture"
+    public static var shellCapture: String {
+        let raw = defaults.string(forKey: shellCaptureKey) ?? ""
+        return ["off", "meta", "tap"].contains(raw) ? raw : "meta"
+    }
+
+    /// The single revert-everything lever (NASH.md §9.6), mirroring the container's
+    /// `nucleic.container.legacyShell`: every host site back on `/bin/zsh -lc`, and host hook env
+    /// carries `NUCLEIC_NASH_DISABLE=1` so even a stray nash re-execs the fallback shell.
+    public static let legacyShellKey = "nucleic.host.legacyShell"
+    public static var legacyShell: Bool { defaults.bool(forKey: legacyShellKey) }
+}
+
 /// App-wide settings for the **macOS-guest VM** service (Apple `Virtualization` framework) — the
 /// Mac-native sibling of ``ContainerServiceSettings``. Where the Linux container gives agents the
 /// cross-platform toolchain, a macOS VM gives them a real, isolated Mac (Xcode, the simulators,

@@ -215,9 +215,14 @@ if [ ! -x "$NASH_DIST" ] && command -v cargo >/dev/null 2>&1; then
 fi
 if [ -x "$NASH_DIST" ]; then
   cp "$NASH_DIST" "$MACVM_RES/nash"
-  echo "  • embedded nash ($(lipo -archs "$MACVM_RES/nash" 2>/dev/null || echo 'archs unknown')) — macOS-VM shell observation (NASH.md §7.5)"
+  # The HOST copy (NASH.md §7.7/§8, M5.5): Contents/MacOS/nash is what Nucleic's own host spawns
+  # (`host_exec`, host monitors, Build/Run) run under when `nucleic.host.shell` = nash — in-bundle
+  # distribution, no installer and no /usr/local/bin write on the user's Mac. Same binary as the
+  # VM copy; it lives in Contents/MacOS per bundle convention for executables.
+  cp "$NASH_DIST" "$CONTENTS/MacOS/nash"
+  echo "  • embedded nash ($(lipo -archs "$MACVM_RES/nash" 2>/dev/null || echo 'archs unknown')) — macOS-VM (Resources/macvm) + host (Contents/MacOS) shell observation"
 else
-  echo "  • nash not built (no Rust toolchain?) — macOS-VM guests keep zsh (NASH.md §7.5 fallback)"
+  echo "  • nash not built (no Rust toolchain?) — macOS-VM guests and host spawns keep zsh (NASH.md §7.5/§7.7 fallback)"
 fi
 
 # Sparkle.framework — the in-app auto-updater (direct/non-App-Store distribution). SwiftPM
@@ -496,10 +501,13 @@ sign_one "$POWER_HELPER"
 # scripts/build-vm-agent.sh). sign_one is a no-op when the agent wasn't built into the bundle.
 sign_one "$CONTENTS/Resources/macvm/NucleicVMAgent.app"
 
-# The embedded nash binary (NASH.md §7.5/§8) is a bare Mach-O in Resources — notarization rejects
-# unsigned nested code, so sign it explicitly; the guest re-installs it to /usr/local/bin verbatim.
-# No-op when packaging skipped it (no Rust toolchain on the build host).
+# The embedded nash binaries (NASH.md §7.5/§7.7/§8) are bare Mach-Os — notarization rejects
+# unsigned nested code, so sign both explicitly: the Resources/macvm copy (staged into the guest and
+# re-installed to /usr/local/bin verbatim) and the Contents/MacOS host copy (runs on the user's Mac,
+# so it must carry the app identity under the hardened runtime — sign_one applies RT_FLAG).
+# No-ops when packaging skipped them (no Rust toolchain on the build host).
 sign_one "$CONTENTS/Resources/macvm/nash"
+sign_one "$CONTENTS/MacOS/nash"
 
 # Finally the app bundle itself — signs the main executable with the virtualization
 # entitlement and seals the bundle.

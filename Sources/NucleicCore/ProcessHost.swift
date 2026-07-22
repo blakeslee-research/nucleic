@@ -259,6 +259,13 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
         // `grok` install — so resolving a bare name via `/usr/bin/env` would fail with
         // `env: <name>: No such file or directory` (exit 127). See ``LoginShellPATH``.
         var childEnv = ProcessInfo.processInfo.environment.merging(spec.env) { _, new in new }
+        // Underlay the user's login-shell env delta (Homebrew/version-manager/toolchain exports)
+        // beneath the composed env — the non-PATH half of what `zsh -lc` used to re-source per
+        // command. Additive only (explicit spec/app values and the Managed Git pins always win),
+        // gated by `nucleic.host.loginEnvSnapshot`. See ``LoginShellEnv`` (docs/NASH.md §7.7.2).
+        // The spec's removals run AFTER the underlay so the snapshot can never re-introduce a key
+        // the spawn site asked to drop (its own credential filter already ran at snapshot time).
+        childEnv = LoginShellEnv.inject(into: childEnv)
         for key in spec.removeFromEnvironment { childEnv.removeValue(forKey: key) }
         process.environment = LoginShellPATH.augment(childEnv)
 

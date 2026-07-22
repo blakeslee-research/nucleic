@@ -229,6 +229,17 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
     private var sessionID: SessionID?
     private var serverToken: String?
+    /// The live run's loopback control endpoint (host, port, bearer token), captured when the
+    /// approval server starts. `runOnHost`/`spawnMonitorProcess` read it to wire nash's host
+    /// observation env (docs/NASH.md §7.7.3) — those sites can't see the spawn block's locals, and
+    /// the triple is stable for the run's lifetime. Loopback-TCP (host) runs only; containerized
+    /// runs leave it `nil` and use ``hostShellSocketPath`` instead.
+    private var hostControlEndpoint: (host: String, port: UInt16, token: String)?
+    /// A containerized run's control socket **host path** — the same relayed unix socket the guest
+    /// bridge forwards to, but reachable directly from the host filesystem. A host spawn under nash
+    /// (`host_exec` escaping the sandbox — exactly NASH.md §1 goal 5's case) posts its shell events
+    /// here via `NUCLEIC_SHELL_SOCKET`, since a containerized run has no loopback TCP listener.
+    private var hostShellSocketPath: String?
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
     private var terminating = false
@@ -806,6 +817,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                         "approval control socket \(controlSock) is not listening "
                             + "(control endpoint unreachable)")
                 }
+                // Host spawns (host_exec) under nash post shell events to this same socket, straight
+                // from the host filesystem (NASH.md §7.7.3) — no TCP listener exists on this run.
+                hostShellSocketPath = controlSock
             } else if run.container != nil {
                 // Every containerized spec carries a control socket (SessionController sets it
                 // unconditionally). A spec without one would silently fall back to a TCP endpoint
@@ -822,6 +836,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                     throw BackendError.spawnFailed(
                         "approval server did not bind a port (control endpoint unreachable)")
                 }
+                // Host runs post shell events straight to this loopback listener (NASH.md §6.2's
+                // "simplest surface"); park the triple where `runOnHost`/monitors can reach it.
+                hostControlEndpoint = (controlHost, port, token)
             }
             await server.register(token: token) { [weak self] call in
                 guard let self else { return .deny(message: "Session terminated") }
@@ -840,8 +857,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             // `observeGitOp`/`observeGhOp`, docs/NASH.md §9.4) restores git/gh observation the
             // shims provide elsewhere. The git/gh/command routes are registered alongside for
             // uniformity; without shims they simply stay idle.
+            // Third disjunct (docs/NASH.md §7.7.3): a host run on a *Mac* with the host shell set
+            // to nash — `hostIsNarOS` is false on macOS by construction, so without it a Mac host
+            // run would register no `/shell-event` route and nash's posts would 401.
             if run.container?.installGitInterceptor == true
                 || (run.container == nil && CommandInterceptor.hostIsNarOS)
+                || (run.container == nil && HostShellSettings.nashEnabled)
             {
                 await server.registerGitReport(token: token) { [weak self] call in
                     Task { await self?.handleGitReport(call) }
@@ -1676,11 +1697,31 @@ public actor ClaudeCodeBackend: AgentBackend {
                 name: name, workdir: ctx.workdir, env: ctx.env,
                 argv: CommandInterceptor.agentShellArgv(command), uid: ctx.uid, gid: ctx.gid)
         }
+        // The host twin of the container branch's `agentShellArgv` (docs/NASH.md §7.7.1): same
+        // helper as `runOnHost`, so the two monitor arms stay symmetric. Observation env rides
+        // along only when nash is actually picked (zsh would ignore it).
+        let argv = CommandInterceptor.hostShellArgv(command)
+        var env = ctx.env
+        if argv[0] != "/bin/zsh", let sid = sessionID {
+            if let endpoint = hostControlEndpoint {
+                env.merge(
+                    CommandInterceptor.hookEnv(
+                        host: endpoint.host, port: endpoint.port, token: endpoint.token,
+                        sessionID: sid, commandTracing: false,
+                        shellCapture: HostShellSettings.shellCapture)
+                ) { _, new in new }
+            } else if let socket = hostShellSocketPath, let token = serverToken {
+                env["NUCLEIC_SHELL_SOCKET"] = socket
+                env["NUCLEIC_HOOK_TOKEN"] = token
+                env["NUCLEIC_SESSION_ID"] = sid.rawValue
+                env["NUCLEIC_SHELL_CAPTURE"] = HostShellSettings.shellCapture
+            }
+        }
         let spec = ProcessSpec(
-            executable: "/bin/zsh",
-            args: ["-lc", command],
+            executable: argv[0],
+            args: Array(argv.dropFirst()),
             cwd: ctx.workdir,
-            env: ctx.env,
+            env: env,
             stdinMode: .closed,
             removeFromEnvironment: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"])
         return try await processHost.launch(spec)
@@ -1958,7 +1999,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         // only for the command's duration. Fail-open: with no coordinator (host-only/test setups),
         // just run, exactly as before.
         guard let coordinator = conflictCoordinator, let sid = sessionID else {
-            return await runOnHost(command: call.command, workdir: workdir)
+            return await runOnHost(command: call.command, workdir: workdir, shell: call.shell)
         }
         var override = false
         while true {
@@ -1966,7 +2007,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 sessionID: sid, command: call.command, override: override)
             {
             case .clear:
-                let reply = await runOnHost(command: call.command, workdir: workdir)
+                let reply = await runOnHost(
+                    command: call.command, workdir: workdir, shell: call.shell)
                 await coordinator.endHostCommand(sessionID: sid)
                 return reply
             case .conflict(let conflicts):
@@ -1979,7 +2021,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     // A nil reply means the run was interrupted (Stop) before the slot freed.
                     if let reply = await waitForHostCommandSlot(
                         sessionID: sid, command: call.command, workdir: workdir,
-                        conflicts: conflicts, coordinator: coordinator)
+                        shell: call.shell, conflicts: conflicts, coordinator: coordinator)
                     {
                         return reply
                     }
@@ -2963,7 +3005,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// when we start waiting (naming the conflicting session), and another when the slot frees and the
     /// command actually starts. Mirrors the lock-event notes.
     private func waitForHostCommandSlot(
-        sessionID sid: SessionID, command: String, workdir: String,
+        sessionID sid: SessionID, command: String, workdir: String, shell: String? = nil,
         conflicts: [HostCommandConflict], coordinator: ConflictCoordinator
     ) async -> MCPApprovalServer.HostExecReply? {
         await coordinator.enqueueHostCommandWait(sessionID: sid, command: command)
@@ -2986,7 +3028,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                         text: "The host is free — now running: \(Self.oneLine(command))",
                         icon: "play.fill")),
                     nativeType: nil)
-                let reply = await runOnHost(command: command, workdir: workdir)
+                let reply = await runOnHost(command: command, workdir: workdir, shell: shell)
                 await coordinator.endHostCommand(sessionID: sid)
                 return reply
             case .conflict:
@@ -3082,10 +3124,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             + "non-overlapping command."
     }
 
-    /// Run `command` on the host via the login shell in the session's worktree, capturing
-    /// stdout/stderr (each capped) and the exit code. Runs OUTSIDE the container — this is
-    /// the deliberate sandbox escape, reached only after explicit approval.
-    private func runOnHost(command: String, workdir: String) async
+    /// Run `command` on the host shell in the session's worktree, capturing stdout/stderr (each
+    /// capped) and the exit code. Runs OUTSIDE the container — this is the deliberate sandbox
+    /// escape, reached only after explicit approval. The shell is `hostShellArgv`'s pick
+    /// (docs/NASH.md §7.7.6): bundled nash `-c` when `nucleic.host.shell` = nash, else the
+    /// historical `/bin/zsh -lc`; `shell: "zsh"` is the per-call escape hatch.
+    private func runOnHost(command: String, workdir: String, shell: String? = nil) async
         -> MCPApprovalServer.HostExecReply
     {
         // Pin the git/gh the agent runs on the host (`git push`, `gh pr create`, a signed `git
@@ -3103,9 +3147,30 @@ public actor ClaudeCodeBackend: AgentBackend {
         defer { gitCleanup() }
         var env = gitEnv
         env.removeValue(forKey: "GH_CONFIG_DIR")
+        let argv = CommandInterceptor.hostShellArgv(command, forceZsh: shell == "zsh")
+        // nash on the host (docs/NASH.md §7.7): wire its observation at this run's own control
+        // endpoint so host_exec exec events reach the feed — direct loopback POST on a host run
+        // (§6.2's simplest surface), or the run's control socket host path on a containerized run.
+        // Capture defaults to `meta` (§7.7.4: the host filesystem is the user's). Skipped entirely
+        // on the zsh path, where the env would be inert anyway.
+        if argv[0] != "/bin/zsh", let sid = sessionID {
+            if let endpoint = hostControlEndpoint {
+                env.merge(
+                    CommandInterceptor.hookEnv(
+                        host: endpoint.host, port: endpoint.port, token: endpoint.token,
+                        sessionID: sid, commandTracing: false,
+                        shellCapture: HostShellSettings.shellCapture)
+                ) { _, new in new }
+            } else if let socket = hostShellSocketPath, let token = serverToken {
+                env["NUCLEIC_SHELL_SOCKET"] = socket
+                env["NUCLEIC_HOOK_TOKEN"] = token
+                env["NUCLEIC_SESSION_ID"] = sid.rawValue
+                env["NUCLEIC_SHELL_CAPTURE"] = HostShellSettings.shellCapture
+            }
+        }
         let spec = ProcessSpec(
-            executable: "/bin/zsh",
-            args: ["-lc", command],
+            executable: argv[0],
+            args: Array(argv.dropFirst()),
             cwd: workdir,
             env: env,
             stdinMode: .closed,
