@@ -92,7 +92,9 @@ extension MacVMEngine {
         if existing.isComplete(for: .linux), readBaseStatus(existing).provisioned,
             MacVMSettings.linuxBasePrebuiltPath == nil
         {
-            baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
+            // No build runs, so publish no progress: a lingering `.ready` reads as "a build is in
+            // flight" to the settings panel and hides the settled row's rebuild/delete menu.
+            baseProgress = nil
             return
         }
         baseBuilding = true
@@ -104,6 +106,7 @@ extension MacVMEngine {
         defer {
             baseBuilding = false
             baseBuildGuest = nil
+            clearTerminalBaseProgress()
             syncBackgroundActivity()
         }
         let fm = FileManager.default
