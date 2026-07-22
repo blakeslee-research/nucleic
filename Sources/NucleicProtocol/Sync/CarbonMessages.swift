@@ -1,15 +1,20 @@
 import Foundation
 
 /// Carbon — the data storage/integrity layer's shard replication vocabulary
-/// (docs/CARBON_SHARDING.md). Phase 1 defines only the **shared value types** (stream keys and
-/// heads) that the store and, later, the wire verbs both speak; the `ClientMsg`/`HostMsg`
-/// cases and capability bits land with phase 3 (spec §8.1) so no envelope tag exists before a
-/// peer can be gated on advertising support for it.
+/// (docs/CARBON_SHARDING.md §8.1). Value types (stream keys, heads) plus the fetch/reply
+/// payloads behind the envelope verbs. Every client verb is sent only to peers advertising
+/// `WireCapabilities.canServeCarbon` (an older peer throws on the unknown `ClientMsg` tag);
+/// the host pushes ride the `.unknown` fallback but still need `SyncClient.Event` cases or a
+/// requester silently drops them.
 ///
 /// Like the transcript-sync fetch protocol, Carbon has its own format version, independent of
 /// `SyncProtocol.version` (which stays 1).
 public enum CarbonFormat {
     public static let version = 1
+    /// §8.3 flow control: a server keeps at most this many un-acked `carbonShardData` frames
+    /// in flight per request, then waits for `carbonShardAck` (the transfer window, NOT the
+    /// transcript fire-and-stream).
+    public static let shardAckWindow = 4
 }
 
 /// The stream kinds a project's Carbon data is decomposed into (spec §3). Raw values are the
@@ -85,5 +90,107 @@ public struct CarbonHead: Sendable, Codable, Equatable {
         ownerGeneration = try c.decode(UInt64.self, forKey: .ownerGeneration)
         snapshotSeq = try c.decode(UInt64.self, forKey: .snapshotSeq)
         keyMissing = try c.decodeIfPresent(Bool.self, forKey: .keyMissing) ?? false
+    }
+}
+
+// MARK: - Fetch/reply payloads (§8.1)
+
+/// Requester→holder: "send me your Carbon heads" (`nil` project = all enrolled). Heads are
+/// *state*, not events — the reply is one idempotent `carbonHeads` snapshot, and a missed
+/// `carbonHeadAdvanced` push is irrelevant once these are exchanged (§8.2 step 4).
+public struct CarbonHeadsFetch: Sendable, Codable, Equatable {
+    public let requestID: String
+    public let projectUUID: UUID?
+    public let formatVersion: Int
+
+    public init(requestID: String, projectUUID: UUID?, formatVersion: Int = CarbonFormat.version) {
+        self.requestID = requestID
+        self.projectUUID = projectUUID
+        self.formatVersion = formatVersion
+    }
+}
+
+/// Holder→requester: the full head state answering one `fetchCarbonHeads`.
+public struct CarbonHeadsReply: Sendable, Codable, Equatable {
+    public let requestID: String
+    public let heads: [CarbonHead]
+
+    public init(requestID: String, heads: [CarbonHead]) {
+        self.requestID = requestID
+        self.heads = heads
+    }
+}
+
+/// Requester→holder: fetch manifest or shard ciphertexts by content address (the verb carries
+/// which). Each id is answered individually — `carbon{Manifest,Shard}Data` or
+/// `carbon{Manifest,Shard}Unavailable` — so the requester knows the request is settled when
+/// every id has an answer, and a partial holder still serves what it has.
+public struct CarbonBlobsFetch: Sendable, Codable, Equatable {
+    /// §8.1 batching caps: a requester splits larger wants across requests.
+    public static let maxManifestIDs = 64
+    public static let maxShardIDs = 256
+
+    public let requestID: String
+    public let projectUUID: UUID
+    public let ids: [String]
+    public let formatVersion: Int
+
+    public init(
+        requestID: String, projectUUID: UUID, ids: [String],
+        formatVersion: Int = CarbonFormat.version
+    ) {
+        self.requestID = requestID
+        self.projectUUID = projectUUID
+        self.ids = ids
+        self.formatVersion = formatVersion
+    }
+}
+
+/// Holder→requester: one verified ciphertext blob (a manifest or a shard — the tag says
+/// which). A shard blob is ≤ 2 MiB + AEAD overhead, one frame, far under the 16 MiB cap.
+public struct CarbonBlobData: Sendable, Codable, Equatable {
+    public let requestID: String
+    public let projectUUID: UUID
+    public let id: String
+    public let blob: Data
+
+    public init(requestID: String, projectUUID: UUID, id: String, blob: Data) {
+        self.requestID = requestID
+        self.projectUUID = projectUUID
+        self.id = id
+        self.blob = blob
+    }
+}
+
+/// Holder→requester: one id this holder can't serve. `notHeld` is the ordinary probing miss
+/// (fall through to another holder); a quarantined-on-read blob also answers `notHeld` (§7.2).
+public struct CarbonBlobUnavailable: Sendable, Codable, Equatable {
+    public enum Reason: String, Sendable, Codable {
+        case notHeld
+        case internalError
+        case unsupportedFormat
+    }
+
+    public let requestID: String
+    /// nil ⇒ the whole request was refused (e.g. `unsupportedFormat`), not one id.
+    public let id: String?
+    public let reason: Reason
+
+    public init(requestID: String, id: String?, reason: Reason) {
+        self.requestID = requestID
+        self.id = id
+        self.reason = reason
+    }
+}
+
+/// Requester→holder: window ack for received `carbonShardData` frames (§8.3). The client acks
+/// every frame (batched ids allowed); the server sends more only as acks arrive.
+public struct CarbonShardAck: Sendable, Codable, Equatable {
+    public let requestID: String
+    public let ids: [String]
+
+    public init(requestID: String, ids: [String]) {
+        self.requestID = requestID
+        self.ids = ids
     }
 }

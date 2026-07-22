@@ -252,6 +252,11 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// throws on the unknown tag (same gating contract as `canResolveProcessStall`). Omitted ⇒
     /// `false`.
     public let canTransferOnRequest: Bool
+    /// Whether this peer serves Carbon shard replication (docs/CARBON_SHARDING.md §8.1) — it
+    /// answers `fetchCarbonHeads`/`fetchCarbonManifests`/`fetchCarbonShards` (+ the ack-window
+    /// verbs). A mirror must not send any of the four unless this is set; an older peer throws
+    /// on the unknown tag (same gating contract as `canTransferOnRequest`). Omitted ⇒ `false`.
+    public let canServeCarbon: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -269,7 +274,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canBrokerAgentLogin: Bool = false,
         canRevokeCredentials: Bool = false,
         canResolveProcessStall: Bool = false,
-        canTransferOnRequest: Bool = false
+        canTransferOnRequest: Bool = false,
+        canServeCarbon: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -295,6 +301,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canRevokeCredentials = canRevokeCredentials
         self.canResolveProcessStall = canResolveProcessStall
         self.canTransferOnRequest = canTransferOnRequest
+        self.canServeCarbon = canServeCarbon
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -310,6 +317,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canRevokeCredentials
         case canResolveProcessStall
         case canTransferOnRequest
+        case canServeCarbon
     }
 
     public init(from decoder: Decoder) throws {
@@ -357,6 +365,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canResolveProcessStall) ?? false
         self.canTransferOnRequest =
             try c.decodeIfPresent(Bool.self, forKey: .canTransferOnRequest) ?? false
+        self.canServeCarbon =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeCarbon) ?? false
     }
 }
 

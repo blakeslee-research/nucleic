@@ -85,6 +85,20 @@ public enum ClientMsg: Sendable, Equatable {
     /// older peer throws on the unknown tag.
     case fetchTranscript(TranscriptFetch)
 
+    // Carbon shard replication (docs/CARBON_SHARDING.md §8.1) — a mirror acts as a client of a
+    // holder. All four gated on `WireCapabilities.canServeCarbon`; an older peer throws on the
+    // unknown tag. Read-only (scope ≥ view): blobs are ciphertext, verifiable without the key.
+    /// Ask a peer for its Carbon head state (`nil` project = all). Answered by `carbonHeads`.
+    case fetchCarbonHeads(CarbonHeadsFetch)
+    /// Fetch manifest ciphertexts by id (≤ 64). Each id answers as `carbonManifestData` or
+    /// `carbonManifestUnavailable`.
+    case fetchCarbonManifests(CarbonBlobsFetch)
+    /// Fetch shard ciphertexts by id (≤ 256). Served under the §8.3 ack window: at most
+    /// `CarbonFormat.shardAckWindow` un-acked `carbonShardData` frames in flight.
+    case fetchCarbonShards(CarbonBlobsFetch)
+    /// Window ack for received `carbonShardData` frames — the server sends more as these arrive.
+    case carbonShardAck(CarbonShardAck)
+
     /// Register (or refresh) this device's Live Activity push token so the host can keep the
     /// lock-screen glance fresh over APNs while the phone is backgrounded and its socket is
     /// suspended (UX_IOS §5.3). Carries the per-activity update token (hex) and the activity's id.
@@ -255,6 +269,20 @@ public enum HostMsg: Sendable, Equatable {
     /// Terminal failure: this holder can't serve the fetch (e.g. `notHeld` while probing peers).
     case transcriptUnavailable(TranscriptUnavailable)
 
+    // Carbon shard replication replies + push (holder→mirror, docs/CARBON_SHARDING.md §8.1).
+    // Safe as new tags (`.unknown` fallback), but each ALSO needs a `SyncClient.Event` case +
+    // `messageLoop` branch, or a mirror — which receives these as a client — silently drops them.
+    /// Full head state answering `fetchCarbonHeads` (idempotent).
+    case carbonHeads(CarbonHeadsReply)
+    /// Owner push on every new manifest (§8.2 step 1) — mirrors pull-fetch what they lack.
+    case carbonHeadAdvanced(CarbonHead)
+    /// One manifest ciphertext answering `fetchCarbonManifests`.
+    case carbonManifestData(CarbonBlobData)
+    case carbonManifestUnavailable(CarbonBlobUnavailable)
+    /// One shard ciphertext answering `fetchCarbonShards` (§8.3 window applies).
+    case carbonShardData(CarbonBlobData)
+    case carbonShardUnavailable(CarbonBlobUnavailable)
+
     /// The current collapsed Bash summary lines for a subscribed session (mesh session sync),
     /// pushed to peers viewing it as the owner (re)computes them. Safe as a new tag (`.unknown`
     /// fallback), but a client that acts on it ALSO needs a `SyncClient.Event.toolSummaries`
@@ -394,6 +422,8 @@ private enum EnvelopeKey: String, CodingKey {
     case transferID, offer, chunk, accept, reject, ack
     // Full-transcript mesh sync.
     case fetch, transcriptChunk, transcriptComplete, transcriptUnavailable
+    // Carbon shard replication (docs/CARBON_SHARDING.md §8.1).
+    case carbonFetch, carbonHeads, carbonHead, carbonBlob, carbonUnavailable, carbonAck
     // Collapsed tool-call summaries (mesh session sync).
     case toolSummaries
     // Transcript revert/undo fan-out (a truncate-to-tip across the mesh).
@@ -528,6 +558,14 @@ extension ClientMsg: Codable {
                 try c.decode(String.self, forKey: .deviceID))
         case "fetchTranscript":
             self = .fetchTranscript(try c.decode(TranscriptFetch.self, forKey: .fetch))
+        case "fetchCarbonHeads":
+            self = .fetchCarbonHeads(try c.decode(CarbonHeadsFetch.self, forKey: .carbonFetch))
+        case "fetchCarbonManifests":
+            self = .fetchCarbonManifests(try c.decode(CarbonBlobsFetch.self, forKey: .carbonFetch))
+        case "fetchCarbonShards":
+            self = .fetchCarbonShards(try c.decode(CarbonBlobsFetch.self, forKey: .carbonFetch))
+        case "carbonShardAck":
+            self = .carbonShardAck(try c.decode(CarbonShardAck.self, forKey: .carbonAck))
         case "registerLiveActivity":
             self = .registerLiveActivity(
                 try c.decode(String.self, forKey: .pushToken),
@@ -689,6 +727,18 @@ extension ClientMsg: Codable {
             try c.encode("requestSessionTransfer", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encode(deviceID, forKey: .deviceID)
+        case .fetchCarbonHeads(let f):
+            try c.encode("fetchCarbonHeads", forKey: .t)
+            try c.encode(f, forKey: .carbonFetch)
+        case .fetchCarbonManifests(let f):
+            try c.encode("fetchCarbonManifests", forKey: .t)
+            try c.encode(f, forKey: .carbonFetch)
+        case .fetchCarbonShards(let f):
+            try c.encode("fetchCarbonShards", forKey: .t)
+            try c.encode(f, forKey: .carbonFetch)
+        case .carbonShardAck(let ack):
+            try c.encode("carbonShardAck", forKey: .t)
+            try c.encode(ack, forKey: .carbonAck)
         case .fetchTranscript(let f):
             try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
         case .registerLiveActivity(let token, let activityID):
@@ -784,6 +834,20 @@ extension HostMsg: Codable {
         case "transcriptUnavailable":
             self = .transcriptUnavailable(
                 try c.decode(TranscriptUnavailable.self, forKey: .transcriptUnavailable))
+        case "carbonHeads":
+            self = .carbonHeads(try c.decode(CarbonHeadsReply.self, forKey: .carbonHeads))
+        case "carbonHeadAdvanced":
+            self = .carbonHeadAdvanced(try c.decode(CarbonHead.self, forKey: .carbonHead))
+        case "carbonManifestData":
+            self = .carbonManifestData(try c.decode(CarbonBlobData.self, forKey: .carbonBlob))
+        case "carbonManifestUnavailable":
+            self = .carbonManifestUnavailable(
+                try c.decode(CarbonBlobUnavailable.self, forKey: .carbonUnavailable))
+        case "carbonShardData":
+            self = .carbonShardData(try c.decode(CarbonBlobData.self, forKey: .carbonBlob))
+        case "carbonShardUnavailable":
+            self = .carbonShardUnavailable(
+                try c.decode(CarbonBlobUnavailable.self, forKey: .carbonUnavailable))
         case "toolSummaries":
             self = .toolSummaries(try c.decode(ToolSummaryBatch.self, forKey: .toolSummaries))
         case "transcriptReverted":
@@ -875,6 +939,24 @@ extension HostMsg: Codable {
             try c.encode("transferCommitted", forKey: .t); try c.encode(id, forKey: .transferID)
         case .transferChunkAck(let ack):
             try c.encode("transferChunkAck", forKey: .t); try c.encode(ack, forKey: .ack)
+        case .carbonHeads(let reply):
+            try c.encode("carbonHeads", forKey: .t)
+            try c.encode(reply, forKey: .carbonHeads)
+        case .carbonHeadAdvanced(let head):
+            try c.encode("carbonHeadAdvanced", forKey: .t)
+            try c.encode(head, forKey: .carbonHead)
+        case .carbonManifestData(let data):
+            try c.encode("carbonManifestData", forKey: .t)
+            try c.encode(data, forKey: .carbonBlob)
+        case .carbonManifestUnavailable(let un):
+            try c.encode("carbonManifestUnavailable", forKey: .t)
+            try c.encode(un, forKey: .carbonUnavailable)
+        case .carbonShardData(let data):
+            try c.encode("carbonShardData", forKey: .t)
+            try c.encode(data, forKey: .carbonBlob)
+        case .carbonShardUnavailable(let un):
+            try c.encode("carbonShardUnavailable", forKey: .t)
+            try c.encode(un, forKey: .carbonUnavailable)
         case .transcriptChunk(let chunk):
             try c.encode("transcriptChunk", forKey: .t)
             try c.encode(chunk, forKey: .transcriptChunk)

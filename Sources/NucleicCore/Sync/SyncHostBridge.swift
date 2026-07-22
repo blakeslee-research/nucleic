@@ -88,6 +88,18 @@ public protocol SyncHostBridge: Sendable {
     func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])?
 
+    // Carbon shard replication serving (docs/CARBON_SHARDING.md §8.1) — this device's
+    // `CarbonShardStore`, read-only. Blobs are ciphertext, verified by the store before being
+    // served (§7.2: a rotted blob answers as absent, never poisons the mesh). All three
+    // defaulted so bridges without a Carbon store keep compiling — they just shouldn't
+    // advertise `canServeCarbon`.
+    /// This member's Carbon head state (`nil` project = all enrolled projects).
+    func carbonHeads(projectUUID: UUID?) async -> [CarbonHead]
+    /// A held manifest ciphertext, or nil (⇒ `carbonManifestUnavailable(notHeld)`).
+    func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data?
+    /// A held shard ciphertext, or nil (⇒ `carbonShardUnavailable(notHeld)`).
+    func carbonShardBlob(id: String, projectUUID: UUID) async -> Data?
+
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
     func broadcasts() async -> AsyncStream<HostBroadcast>
@@ -303,6 +315,9 @@ extension SyncHostBridge {
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? { nil }
+    public func carbonHeads(projectUUID: UUID?) async -> [CarbonHead] { [] }
+    public func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    public func carbonShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
     public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }

@@ -89,6 +89,10 @@ actor FakeSyncBridge: SyncHostBridge {
     private(set) var peerSummariesCalls = 0
     private(set) var meshPeersChangedCount = 0
 
+    /// When set, this bridge serves Carbon replication from a real `CarbonShardStore`
+    /// (CARBON_SHARDING §8.1) — pair with a `capabilities` that advertises `canServeCarbon`.
+    private let carbonStore: CarbonShardStore?
+
     init(
         hostInfo: HostInfo = HostInfo(hostID: "host", hostName: "Andrew's Mac"),
         capabilities: WireCapabilities = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName]),
@@ -97,7 +101,8 @@ actor FakeSyncBridge: SyncHostBridge {
         snapshots: [SessionID: SessionSnapshot] = [:],
         peers: [PeerSummary] = [],
         releaseChannel: ReleaseChannel? = nil,
-        localAddresses: PeerAddresses? = nil
+        localAddresses: PeerAddresses? = nil,
+        carbonStore: CarbonShardStore? = nil
     ) {
         self.hostInfo = hostInfo
         self.capabilities = capabilities
@@ -107,6 +112,20 @@ actor FakeSyncBridge: SyncHostBridge {
         self.sessions = sessions
         self.snapshots = snapshots
         self.peers = peers
+        self.carbonStore = carbonStore
+    }
+
+    // Carbon replication serving (CARBON_SHARDING §8.1) — real store when provided, else the
+    // protocol defaults' empty answers.
+    func carbonHeads(projectUUID: UUID?) async -> [CarbonHead] {
+        guard let carbonStore, let projectUUID else { return [] }
+        return Array(await carbonStore.heads(projectUUID: projectUUID).values)
+    }
+    func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data? {
+        await carbonStore?.manifestBlob(id: id, projectUUID: projectUUID)
+    }
+    func carbonShardBlob(id: String, projectUUID: UUID) async -> Data? {
+        await carbonStore?.shard(id: id, projectUUID: projectUUID)
     }
 
     func sessionSummaries() async -> [WireSessionSummary] { sessions }

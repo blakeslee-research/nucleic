@@ -141,13 +141,23 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// `HostMsg.directAnswer`/`directGo`. A host only answers offers from devices that set this
     /// (and only sends `directAnswer` to them). Omitted ⇒ `false`.
     public let canDirectConnect: Bool
+    /// Whether this device mirrors Carbon shards (docs/CARBON_SHARDING.md §5.1) — Macs and
+    /// runners only, never phones. A placement input (a member must set this to be counted in
+    /// a replica set) and the gate for `HostMsg.carbonHeadAdvanced` pushes: a host only pushes
+    /// heads to clients that set it. Omitted ⇒ `false`.
+    public let canMirrorCarbon: Bool
+    /// Whether this member is always-on (D4: a runner, or a user-pinned Mac) — pinned into
+    /// every replica set it's eligible for (spec §5.2). Omitted ⇒ `false`.
+    public let alwaysOn: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
         canSyncRoster: Bool = false, canProvideIntelligence: Bool = false,
         intelligenceProfile: IntelligenceWorkerProfile? = nil,
         canCast: Bool = false,
-        canDirectConnect: Bool = false
+        canDirectConnect: Bool = false,
+        canMirrorCarbon: Bool = false,
+        alwaysOn: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -157,6 +167,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.intelligenceProfile = intelligenceProfile
         self.canCast = canCast
         self.canDirectConnect = canDirectConnect
+        self.canMirrorCarbon = canMirrorCarbon
+        self.alwaysOn = alwaysOn
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -164,6 +176,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case intelligenceProfile
         case canCast
         case canDirectConnect
+        case canMirrorCarbon, alwaysOn
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -177,6 +190,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(IntelligenceWorkerProfile.self, forKey: .intelligenceProfile)
         self.canCast = try c.decodeIfPresent(Bool.self, forKey: .canCast) ?? false
         self.canDirectConnect = try c.decodeIfPresent(Bool.self, forKey: .canDirectConnect) ?? false
+        self.canMirrorCarbon = try c.decodeIfPresent(Bool.self, forKey: .canMirrorCarbon) ?? false
+        self.alwaysOn = try c.decodeIfPresent(Bool.self, forKey: .alwaysOn) ?? false
     }
 }
 
