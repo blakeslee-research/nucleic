@@ -48,9 +48,15 @@ code). Provisioning (`provision-macos-guest.sh`) installs a staged nash, mirrors
 `/etc/profile.d` for `nash -l`, and sets the agent login shell — all guarded to a clean skip when no
 nash binary is staged. Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` **11/11**
 incl. the drain (concatenate + non-`.jsonl` skip, missing-dir → empty, oversize-file-left-for-next-poll).
-Because the swap is gated on the binary's presence and no `nash.yml` darwin universal artifact exists
-yet, the macOS VM stays on zsh until that binary ships and provisioning stages it — matching M5's
-"gated, last" posture (activation waits on the dogfood zsh-ism metric). M2: the `Gate`
+The universal-binary pipeline now exists end to end:
+`.github/workflows/nash.yml` builds both darwin slices on a macOS runner (native `cargo test` as the
+gate), lipo's them, and publishes the GHCR OCI single-blob artifact `nucleic-nash-darwin`
+(crate-version + `latest` tags); `scripts/build-nash-macos.sh` is the same build for a dev host;
+`scripts/package-app.sh` embeds the binary at `Resources/macvm/nash` (signed in the inside-out pass);
+and `MacVMEngine+Provision.swift` (`resolveNashBinary`) stages it next to the provisioner in the
+share, so the next base rebuild installs it. Until an artifact is published and a base is rebuilt
+with it, the macOS VM stays on zsh — and *activation* still waits on the dogfood zsh-ism metric,
+matching M5's "gated, last" posture. M2: the `Gate`
 gained redirect/cmdsub/pipe hooks. nash reads back the affected byte range of
 every regular-file redirection (`>` head, `>>` delta, `<`/`2>`/`&>` head),
 captures heredoc/here-string inline, captures `$(…)` output, and **tees every
@@ -798,8 +804,14 @@ not scheduled work in this plan.
     the sandbox Dockerfile (build stage `nash-dist`) and the Linux VM provisioner.
   - macOS universal binary → artifact consumed by `provision-macos-guest.sh` (§7.5, staging at
     `scripts/provision-macos-guest.sh:292-329`) **and** embedded in the app bundle (below).
-    This single artifact is the shared dependency of M5 and M5.5; neither can start without it,
-    and today nothing builds it — `naros.yml` produces musl Linux binaries only (`:64`, `:105`).
+    This single artifact is the shared dependency of M5 and M5.5. It is built by
+    `.github/workflows/nash.yml` (macOS runner: native `cargo test` gate, both darwin targets,
+    lipo, smoke `--version`/`-lc`), published as the GHCR OCI single-blob artifact
+    `ghcr.io/abkslm/nucleic-nash-darwin:<ver>` (+ `latest`) — the same pattern as
+    `nucleic-linux-vm-kernel` — with `scripts/build-nash-macos.sh` as the shared local build
+    path. `scripts/package-app.sh` embeds it at `Resources/macvm/nash` (best-effort: prebuilt
+    `shell/dist/macos/nash`, else built when cargo exists) and `MacVMEngine+Provision.swift`
+    stages it into the provisioning share beside `provision-macos-guest.sh`.
 - **Host distribution (locked decision: in-bundle)**: the host copy ships as
   `Nucleic.app/Contents/MacOS/nash`, not an install to `/usr/local/bin`. It needs no installer,
   no admin rights, and no PATH change on the user's machine; its version is the app's version,
