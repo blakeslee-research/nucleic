@@ -40,6 +40,16 @@ struct SandboxToolDisplayTests {
         #expect(SandboxToolDisplay.gerund(for: "mac_vm_computer") == "Operating a macOS VM…")
     }
 
+    /// An approval names the tool it gates, so `gateLabel` must never go nil and never invent a
+    /// friendly name: a tool we know reads as its label, and one we don't keeps its own identifier
+    /// with only the `mcp__nucleic__` transport prefix dropped.
+    @Test func gateLabelNamesEveryToolWithoutInventing() {
+        #expect(SandboxToolDisplay.gateLabel(for: "mcp__nucleic__mac_vm_exec") == "macOS VM")
+        #expect(SandboxToolDisplay.gateLabel(for: "mcp__nucleic__host_exec") == "host_exec")
+        #expect(SandboxToolDisplay.gateLabel(for: "mcp__nucleic__check_conflict") == "check_conflict")
+        #expect(SandboxToolDisplay.gateLabel(for: "Bash") == "Bash")
+    }
+
     // MARK: - Bodies
 
     /// An exec call reads as a shell line; the summary form drops the `$` because the family

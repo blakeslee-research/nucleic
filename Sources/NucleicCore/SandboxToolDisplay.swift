@@ -54,6 +54,16 @@ public enum SandboxToolDisplay {
         }
     }
 
+    /// The tool name for an *approval* surface, where identity is what the user is deciding on:
+    /// the pretty label when we have one, and otherwise the tool name with the `mcp__nucleic__`
+    /// plumbing prefix dropped. Unlike ``label(for:)`` this never returns nil — every gated tool
+    /// gets a name — and it never invents one, so a tool this file doesn't know still reads as
+    /// its own identifier rather than as something friendlier than it is. Callers should keep
+    /// the fully-qualified name reachable (a tooltip) so the exact tool is never in doubt.
+    public static func gateLabel(for toolName: String) -> String {
+        label(for: toolName) ?? bareName(toolName)
+    }
+
     /// The present-progressive working-row line — "Running on a macOS VM…". Nil for tools this
     /// file doesn't speak for, so the caller keeps its own "Running <name>…" fallback.
     public static func gerund(for toolName: String) -> String? {

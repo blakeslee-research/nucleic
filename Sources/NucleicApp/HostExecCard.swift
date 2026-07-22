@@ -21,7 +21,7 @@ extension HostCommandSummary {
 /// `{"command": …}` JSON blob the generic detail box would show.
 ///
 /// Two things matter when granting this gate, so the card surfaces both: the header names the
-/// tool being called (a monospaced badge of the fully-qualified tool name) and flags that it
+/// tool being called (a monospaced badge, full name on hover) and flags that it
 /// escapes the sandbox, and the command itself is shown in a pretty, bounded monospaced block —
 /// wrapping to fit and scrolling only once it's genuinely tall — so the user can read exactly
 /// what will run on their machine before allowing it.
@@ -29,8 +29,9 @@ struct HostExecCard: View {
     @Environment(\.appPalette) private var palette
     /// The shell command the agent wants to run on the host.
     let command: String
-    /// The fully-qualified tool being invoked (e.g. `mcp__nucleic__host_exec`), shown verbatim
-    /// so it's unambiguous which tool the approval gates.
+    /// The fully-qualified tool being invoked (e.g. `mcp__nucleic__host_exec`). The badge shows it
+    /// without the `mcp__nucleic__` transport prefix — the tool's own identity, minus the plumbing
+    /// — and carries the full name as its tooltip, so which tool is gated stays unambiguous.
     var toolName: String
     /// The agent's stated justification for escaping the sandbox, when present. Shown as a
     /// *claim* — the command breakdown and the trust badge are what the user checks it against.
@@ -93,12 +94,13 @@ struct HostExecCard: View {
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(AppTheme.primaryText)
                 HStack(spacing: 6) {
-                    Text(toolName)
+                    Text(SandboxToolDisplay.gateLabel(for: toolName))
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(accent.opacity(0.12), in: Capsule())
                         .textSelection(.enabled)
+                        .help(toolName)
                     Text("outside the sandbox")
                         .font(.caption).foregroundStyle(.secondary)
                 }

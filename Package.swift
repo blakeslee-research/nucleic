@@ -171,6 +171,7 @@ let darwinOnlyTargets: [Target] = [
             "HostCommandSummary.swift",
             "HostExecCard.swift",
             "MarkdownText.swift",
+            "SandboxToolDisplay.swift",
             "ToolGroupRow.swift",
         ],
         sources: ["TranscriptProjection.swift", "IncrementalTranscriptProjection.swift"]),

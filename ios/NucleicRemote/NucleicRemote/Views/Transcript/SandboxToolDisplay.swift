@@ -38,6 +38,14 @@ enum SandboxToolDisplay {
         }
     }
 
+    /// The tool name for an *approval* surface, where identity is what the user is deciding on:
+    /// the pretty label when we have one, and otherwise the tool name with the `mcp__nucleic__`
+    /// plumbing prefix dropped. Never nil and never invented — a tool this file doesn't know
+    /// still reads as its own identifier rather than as something friendlier than it is.
+    static func gateLabel(for toolName: String) -> String {
+        label(for: toolName) ?? bareName(toolName)
+    }
+
     /// SF Symbol for the tool — a screen for computer-use, a box for a container, a power switch
     /// for a lifecycle op — so the glyph carries the same distinction the label does.
     static func icon(for toolName: String) -> String? {
