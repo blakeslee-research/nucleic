@@ -92,7 +92,7 @@ extension MacVMEngine {
             let detail = step.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             baseProgress = MacVMBaseProgress(
                 phase: .provisioning, fraction: nil,
-                detail: detail.isEmpty ? "Installing the Linux desktop + toolchain" : detail)
+                detail: detail.isEmpty ? "Installing the narOS desktop + toolchain" : detail)
             try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
         throw MacVMError.provisionFailed(
@@ -305,7 +305,7 @@ extension MacVMEngine {
         let cached = linuxArtifactsDir.appendingPathComponent("nucleic-linux-agent")
         do {
             let url = try await cachedOCIArtifact(
-                ref: MacVMSettings.linuxAgentImage, cache: cached, label: "the Linux guest agent")
+                ref: MacVMSettings.linuxAgentImage, cache: cached, label: "the narOS guest agent")
             try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
             return url
         } catch {
@@ -327,7 +327,7 @@ extension MacVMEngine {
         // name-keyed cache would freeze whatever build happened to land here first.
         let cached = linuxArtifactsDir.appendingPathComponent("nucleic-a11y-agent")
         guard let url = try? await cachedOCIArtifact(
-            ref: MacVMSettings.linuxA11yAgentImage, cache: cached, label: "the Linux a11y agent")
+            ref: MacVMSettings.linuxA11yAgentImage, cache: cached, label: "the narOS a11y agent")
         else {
             return nil  // best-effort: ship the base without the semantic agent
         }

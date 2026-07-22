@@ -309,7 +309,7 @@ import Testing
             #expect(!label.contains("macOS"))
             #expect(!label.contains("restore image"))
         }
-        #expect(MacVMBaseProgress(phase: .ready).label(for: .linux) == "Base Linux image ready")
+        #expect(MacVMBaseProgress(phase: .ready).label(for: .linux) == "Base narOS image ready")
         // The macOS phrasing stays macOS-worded.
         #expect(MacVMBaseProgress(phase: .ready).label(for: .macOS) == "Base macOS image ready")
     }

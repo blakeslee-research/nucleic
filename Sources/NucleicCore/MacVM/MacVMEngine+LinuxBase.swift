@@ -111,7 +111,7 @@ extension MacVMEngine {
 
         // 1. Resolve (download + cache) the boot artifacts and the guest payload.
         baseProgress = MacVMBaseProgress(
-            phase: .downloadingRestoreImage, fraction: 0, detail: "Downloading the Linux kernel, initrd, and root filesystem")
+            phase: .downloadingRestoreImage, fraction: 0, detail: "Downloading the narOS kernel, initrd, and root filesystem")
         let artifacts = try await resolveLinuxArtifacts()
 
         // Build into a temp bundle, publish atomically so an interrupted build never looks complete.
@@ -145,7 +145,7 @@ extension MacVMEngine {
             // 3. Provision boot — install the desktop + toolchain; wait for the readiness flag.
             let base = MacVMBundle(root: builtLinuxBaseDir)
             baseProgress = MacVMBaseProgress(
-                phase: .provisioning, fraction: nil, detail: "Installing the Linux desktop + toolchain")
+                phase: .provisioning, fraction: nil, detail: "Installing the narOS desktop + toolchain")
             try await runLinuxProvisionBoot(bundle: base)
 
             status.provisioned = true
@@ -184,9 +184,9 @@ extension MacVMEngine {
         // kernel against the new kernel's modules (MacVMEngine+LinuxArtifactCache).
         let vmlinux = linuxArtifactsDir.appendingPathComponent("vmlinux")
         let kernelDL = try await downloadLinuxArtifact(
-            from: kernelSrc, label: "the Linux kernel", derived: [vmlinux])
+            from: kernelSrc, label: "the narOS kernel", derived: [vmlinux])
         let kernel = try prepareBootableKernel(kernelDL, to: vmlinux)
-        let initrd = try await downloadLinuxArtifact(from: initrdSrc, label: "the Linux initrd")
+        let initrd = try await downloadLinuxArtifact(from: initrdSrc, label: "the narOS initrd")
         let rootfs = try await resolveLinuxRootfs()
         return LinuxArtifacts(kernel: kernel, initrd: initrd, rootfsTarball: rootfs)
     }

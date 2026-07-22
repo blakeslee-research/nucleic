@@ -979,7 +979,7 @@ private struct MacVMSettingsTab: View {
                             detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                     }
                 }
-                Text("This can take a while — downloading and assembling the Linux base, then "
+                Text("This can take a while — downloading and assembling the narOS base, then "
                     + "installing the desktop and toolchain. It runs in the background; you can keep "
                     + "working.")
                     .settingsCaption()
