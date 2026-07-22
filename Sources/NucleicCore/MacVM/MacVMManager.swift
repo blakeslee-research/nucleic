@@ -403,6 +403,13 @@ public actor MacVMManager {
         await engine.resume(name: name)
     }
 
+    /// Take (and clear) the notice that this VM's suspended state could not be restored, so its last
+    /// boot was a cold start. `nil` when nothing was lost. Forwards to the engine; see
+    /// ``MacVMEngine/takeRestoreFailure(name:)`` for why this is consume-once.
+    public func takeRestoreFailure(name: String) async -> String? {
+        await engine.takeRestoreFailure(name: name)
+    }
+
     /// Restart the named VM in place (stop → reboot; reclaims held RAM). Disarms the idle timer. No-op
     /// if the engine has no spec to re-boot it from (e.g. it was never booted this process).
     public func restart(name: String) async {

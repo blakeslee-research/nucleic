@@ -1999,15 +1999,36 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Both flags are the VM's state *before* the boot, since a suspended VM still reads as running
     /// (it stays in the live registry, just paused) and would otherwise slip past. A plain reuse of an
     /// already-running, unpaused VM adds nothing. `label` names the guest OS in the copy.
-    private func announceVMOpened(wasRunning: Bool, wasPaused: Bool, label: String) {
-        guard !wasRunning || wasPaused else { return }
-        let verb = wasPaused ? "Resumed" : "Opened"
+    /// Returns the "state could not be restored" notice when this boot was a failed-restore cold start,
+    /// so a caller building a tool reply can repeat it there (the transcript note this emits is for the
+    /// human; the agent needs it in the reply it actually reads). `nil` on a healthy boot/resume.
+    @discardableResult
+    private func announceVMOpened(
+        wasRunning: Bool, wasPaused: Bool, label: String,
+        manager: MacVMManager? = nil, name: String? = nil
+    ) async -> String? {
+        // A resume whose saved state VZ refused cold-boots the guest instead (see
+        // `MacVMEngine.performBoot`). Every boot/reuse path funnels through here, so this is the one
+        // place that catches it for exec, computer-use, AND the explicit control op — and it must be
+        // read even when the note below is skipped, so the loss can't be swallowed by an early return.
+        var lost: String?
+        if let manager, let name { lost = await manager.takeRestoreFailure(name: name) }
+        if let lost {
+            emit(
+                .note(NoteEvent(
+                    text: "The \(label) VM cold-booted. \(lost)", icon: "exclamationmark.triangle")),
+                nativeType: nil)
+        }
+        guard !wasRunning || wasPaused else { return lost }
+        // "Resumed" would be a lie when the restore failed — the guest came back empty.
+        let verb = lost != nil ? "Rebooted" : (wasPaused ? "Resumed" : "Opened")
         emit(
             .note(NoteEvent(
                 text: "\(verb) the \(label) VM. Open the VM Monitor to watch its screen.",
                 icon: "display",
                 vmMonitor: true)),
             nativeType: nil)
+        return lost
     }
 
     /// Narrate a `mac_vm_control` / `linux_vm_control` / `linux_container` lifecycle transition into the
@@ -2122,7 +2143,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }  // re-arm the idle timer after the turn
-            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
+            await announceVMOpened(
+                wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS",
+                manager: manager, name: name)
             emit(
                 .note(NoteEvent(
                     text: "Running in the macOS VM: \(Self.oneLine(call.command))",
@@ -2175,7 +2198,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }
-            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
+            await announceVMOpened(
+                wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS",
+                manager: manager, name: name)
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
                 ref: call.ref, value: call.value,
@@ -2229,7 +2254,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             if isLinux { activeLinuxVMName = name } else { activeMacVMName = name }
             defer { Task { await manager.finished(name: name) } }
-            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: kind)
+            await announceVMOpened(
+                wasRunning: alreadyRunning, wasPaused: wasPaused, label: kind,
+                manager: manager, name: name)
 
             // Capture the screenshot each step returns; post-filter below keeps only what was asked for.
             typealias Raw = (index: Int, action: String, summary: String, image: String?, failed: Bool)
@@ -2302,7 +2329,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeMacVMName = name
             defer { Task { await manager.finished(name: name) } }
-            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
+            await announceVMOpened(
+                wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS",
+                manager: manager, name: name)
             emit(
                 .note(NoteEvent(
                     text: "Clearing notifications in the macOS VM…", icon: "bell.slash")),
@@ -2367,7 +2396,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             runningName = name
             activeMacVMName = name
-            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS")
+            await announceVMOpened(
+                wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS",
+                manager: manager, name: name)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
         }
@@ -2494,7 +2525,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeLinuxVMName = name
             defer { Task { await manager.finished(name: name) } }
-            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux")
+            await announceVMOpened(
+                wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux",
+                manager: manager, name: name)
             emit(
                 .note(NoteEvent(
                     text: "Running in the Linux VM: \(Self.oneLine(call.command))",
@@ -2564,7 +2597,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             let (name, _) = try await manager.ensureRunning(spec)
             activeLinuxVMName = name
             defer { Task { await manager.finished(name: name) } }
-            announceVMOpened(wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux")
+            await announceVMOpened(
+                wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux",
+                manager: manager, name: name)
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
                 ref: call.ref, value: call.value,
@@ -2679,8 +2714,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 ? .ok(
                     state: "suspended",
                     message: "Suspended the \(label) VM (state saved to disk, its RAM and VM slot "
-                        + "freed; `resume` — or the next command — restores it exactly where it "
-                        + "left off).")
+                        + "freed; `resume` — or the next command — restores it where it left off, "
+                        + "and tells you if the state could not be restored).")
                 : .denied(message: "The \(label) VM isn't running, so there's nothing to suspend.")
 
         case "resume":
@@ -2689,12 +2724,18 @@ public actor ClaudeCodeBackend: AgentBackend {
                 announceLifecycleTransition("Resuming the \(label) VM…", icon: "play.circle")
             }
             let resumed = await manager.resume(name: vmName)
+            guard resumed else { return .denied(message: "The \(label) VM isn't suspended.") }
             // An explicit thaw re-opens the guest's live screen — surface the monitor link, same as the
-            // transparent resume a reusing exec/computer call triggers.
-            if resumed { announceVMOpened(wasRunning: true, wasPaused: true, label: label) }
-            return resumed
-                ? .ok(state: "running", message: "Resumed the \(label) VM.")
-                : .denied(message: "The \(label) VM isn't suspended.")
+            // transparent resume a reusing exec/computer call triggers. This also consumes (once) any
+            // failed-restore notice, which we repeat in the reply: a disk-restore VZ refused silently
+            // cold-boots the guest, and saying only "Resumed" would confirm a state promise we just
+            // failed to keep. Still `.ok` — the VM *is* running, just empty.
+            let lost = await announceVMOpened(
+                wasRunning: true, wasPaused: true, label: label, manager: manager, name: vmName)
+            if let lost {
+                return .ok(state: "running", message: "Rebooted the \(label) VM. \(lost)")
+            }
+            return .ok(state: "running", message: "Resumed the \(label) VM.")
 
         case "restart":
             guard await manager.exists(name: vmName) else {

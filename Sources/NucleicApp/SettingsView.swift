@@ -702,7 +702,12 @@ private struct MacVMSettingsTab: View {
                     ProgressView().controlSize(.small)
                     Text("Starting base image build…").settingsCaption()
                 }
-            } else if let baseProgress, !linuxBuilding {
+            } else if let baseProgress, building, !linuxBuilding {
+                // Gated on `building` (the engine's own in-flight flag), not just on progress being
+                // non-nil: a finished build leaves a terminal `.ready` progress behind, and keying the
+                // checklist off that alone pinned the panel to "Base macOS image ready" forever —
+                // hiding the settled row's "…" menu, so the base couldn't be rebuilt or deleted until
+                // the app relaunched. The engine now clears the terminal phase too (belt and braces).
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(seenBuildPhases, id: \.self) { phase in
                         buildStageRow(

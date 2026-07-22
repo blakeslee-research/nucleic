@@ -103,9 +103,10 @@ RUN mkdir -p /var/lib/nucleic-runner
 # (its only Depends). Switch to `apt-get install naros-tier-runner` once the repo is live.
 RUN set -eu; \
     sed -i -e 's/^VARIANT=.*/VARIANT="runner"/' -e 's/^VARIANT_ID=.*/VARIANT_ID=runner/' /etc/os-release; \
-    jq '.tier = "runner"' /etc/naros/manifest.json > /etc/naros/manifest.json.new; \
+    jq '.tier = "runner" | .variant = "runner"' \
+      /etc/naros/manifest.json > /etc/naros/manifest.json.new; \
     mv /etc/naros/manifest.json.new /etc/naros/manifest.json; \
-    naros info --json | jq -e '.tier == "runner"' > /dev/null
+    naros info --json | jq -e '.tier == "runner" and .variant == "runner"' > /dev/null
 
 # The pool injects the rest of the contract at start (container.ts buildContainerEnv):
 #   NUCLEIC_RUNNER_POOL_ID, NUCLEIC_RUNNER_INSTANCE_ID, NUCLEIC_RUNNER_EPOCH,

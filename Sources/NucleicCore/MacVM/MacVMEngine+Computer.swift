@@ -35,11 +35,16 @@ extension MacVMEngine {
     static let directTypeMaxCharacters = 64
     /// Characters per synthesized chunk for a long payload. Each character is at most four
     /// synchronous `NSEvent` deliveries to the VM view, so a 32-character slice stays far inside one
-    /// 120 Hz frame budget on the main actor.
+    /// 120 Hz frame budget on the main actor — and well inside
+    /// ``surfaceComputerActionTimeoutSeconds`` now that the surface paces each stroke
+    /// (`MacVMComputerSurface.interStrokeMillis`) to stay under the guest keyboard's HID report rate.
     static let typeChunkCharacters = 32
     /// Suspension between chunks. A real sleep (not just `Task.yield`) guarantees the main actor
-    /// drains pending host UI work — scrolling, keystrokes — between slices; at 10 ms per 32-character
-    /// slice a 10,000-character payload still lands in a few seconds.
+    /// drains pending host UI work — scrolling, keystrokes — between slices. Largely subsumed by the
+    /// surface's per-stroke pacing (every stroke now yields the main actor too), but kept as the
+    /// chunk-boundary breather: it is what let the guest's HID endpoint recover between bursts back
+    /// when a chunk was synthesized as one unpaced run. Typing throughput is now set by the
+    /// per-stroke gap, so a 10,000-character payload takes tens of seconds, not a few.
     static let typeChunkYieldNanos: UInt64 = 10_000_000  // 10 ms
     /// Assumed worst-case in-guest agent typing throughput (characters/second), used only to scale
     /// the vsock request deadline for a long `type` op so a big payload isn't misread as a hung agent.
@@ -261,7 +266,7 @@ extension MacVMEngine {
                 : await captureSurfaceBase64(name: name)
         }
         if let shot {
-            return (shot, screenSummary(for: action))
+            return (shot, screenSummary(for: action, name: name))
         }
         return (
             nil,
@@ -459,7 +464,7 @@ extension MacVMEngine {
         }
         // Every screen-affecting action returns a fresh screenshot so the agent can see the result.
         if let shot = try await captureScreenshotBase64(name: name) {
-            return (shot, screenSummary(for: action))
+            return (shot, screenSummary(for: action, name: name))
         }
         return (
             nil,
@@ -470,8 +475,12 @@ extension MacVMEngine {
                 + "docs/MACOS_VM_NATIVE_AGENT.md).")
     }
 
-    func screenSummary(for action: String) -> String {
-        action == "screenshot" ? "Screenshot of the macOS VM screen." : "Did '\(action)'; here's the screen now."
+    /// One-line summary accompanying a computer-use screenshot. Names the guest OS from the live
+    /// registry rather than hardcoding "macOS" — the same computer-use surface drives Linux guests, and
+    /// calling a Linux desktop a Mac is a small lie that makes an agent doubt what it's looking at.
+    func screenSummary(for action: String, name: String) -> String {
+        guard action == "screenshot" else { return "Did '\(action)'; here's the screen now." }
+        return "Screenshot of the \(live[name]?.os == .linux ? "Linux" : "macOS") VM screen."
     }
 
     /// Capture the guest screen and return a pure (whitespace-stripped) base64 JPEG, or `nil` if the

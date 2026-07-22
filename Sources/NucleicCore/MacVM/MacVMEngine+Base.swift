@@ -183,6 +183,17 @@ extension MacVMEngine {
         baseProgress = nil
     }
 
+    /// Drop a terminal `.ready` progress once the build that published it has finished.
+    ///
+    /// ``baseProgress`` doubles as the settings panel's "a build is in flight" signal, but a *successful*
+    /// build's last act is to publish `.ready` — which then stuck around for the life of the process.
+    /// The panel kept rendering the build checklist ("Base macOS image ready") instead of the settled
+    /// row, so the trailing "…" menu — the only way to rebuild or delete the base — never appeared.
+    /// Called from each build's `defer`, so the flag and the progress clear together.
+    func clearTerminalBaseProgress() {
+        if baseProgress?.phase == .ready { baseProgress = nil }
+    }
+
     /// Read the base's provisioning status from `bundle.json` (all-false when absent/unreadable).
     func readBaseStatus(_ bundle: MacVMBundle) -> MacVMBaseStatus {
         guard let data = try? Data(contentsOf: bundle.metadataURL),
@@ -424,6 +435,7 @@ extension MacVMEngine {
         defer {
             baseBuilding = false
             baseBuildGuest = nil
+            clearTerminalBaseProgress()
             syncBackgroundActivity()
         }
         let fm = FileManager.default

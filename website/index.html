@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Nucleic — Meet the fleet computer</title>
-<meta name="description" content="Nucleic fuses your Macs, iPhone, and cloud runners into one machine — and puts a fleet of coding agents to work across it. Sandboxed, encrypted, free to follow you anywhere. You stay in command." />
-<meta property="og:title" content="Nucleic — Meet the fleet computer" />
-<meta property="og:description" content="One machine, made of every machine you own. A fleet of coding agents across it." />
+<title>Nucleic — Where agents live</title>
+<meta name="description" content="Nucleic is the home layer for coding agents — where their work is backed up as it happens, their sessions outlive any one machine, and nothing they do goes unseen. Fused from your Macs, iPhone, and cloud runners. Always answering to you." />
+<meta property="og:title" content="Nucleic — Where agents live" />
+<meta property="og:description" content="The home layer for coding agents — persisted, backed up, orchestrated, and observed, on one machine made of every machine you own." />
 <meta name="theme-color" content="#faf7f3" />
 
 <!-- atom mark, reused as favicon -->
@@ -223,6 +223,23 @@
   .band p{margin:0;color:var(--ink-soft);font-size:15.5px;max-width:46ch}
   .band .lede{color:var(--ink)}
 
+  /* ---------- the home layer — thesis pillars ---------- */
+  .pillars{padding:64px 0 0}
+  .pillars .phead{text-align:center;max-width:660px;margin:0 auto 30px}
+  .pillars .phead h2{font-size:clamp(24px,3.6vw,36px);font-weight:600;letter-spacing:-.025em;margin:10px 0 12px}
+  .pillars .phead p{margin:0;color:var(--ink-soft);font-size:15.5px}
+  .pillar-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:760px){.pillar-grid{grid-template-columns:1fr}}
+  .pillar{border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:24px 22px 26px}
+  .pillar .pk{
+    display:flex;align-items:center;justify-content:space-between;
+    font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-faint);
+    -webkit-user-select:none;user-select:none;
+  }
+  .pillar .pk svg{width:22px;height:22px;color:var(--pc)}
+  .pillar h3{font-size:18px;font-weight:600;letter-spacing:-.015em;margin:14px 0 8px}
+  .pillar p{margin:0;font-size:14px;color:var(--ink-soft);line-height:1.6}
+
   /* ---------- supported agents ---------- */
   .agents{padding:6px 0 48px}
   .agents .ak{text-align:center}
@@ -369,6 +386,33 @@
   .layer-dark .lcard p{color:#b6b0c4}
   .layer-dark .lfoot{color:#7d7690}
 
+  /* 2×2 variant of the layer cards (Control carries four) */
+  .lcards.two{grid-template-columns:1fr 1fr}
+  @media (max-width:760px){.lcards.two{grid-template-columns:1fr}}
+
+  /* ---------- narOS + nash — the ground Control stands on, given its own beat ---------- */
+  .ground{margin-top:76px}
+  .ground .ghead{text-align:center;max-width:640px;margin:0 auto 30px}
+  .ground .ghead .gk,.gcard .gk{
+    font-family:var(--mono);font-size:11px;letter-spacing:.15em;text-transform:uppercase;
+    color:var(--acc);-webkit-user-select:none;user-select:none;
+  }
+  .ground .ghead h3{font-size:clamp(22px,3.2vw,32px);font-weight:600;letter-spacing:-.025em;margin:14px 0 0;color:#f0edf6}
+  .ground .ghead p{margin:12px auto 0;font-size:15px;color:#b6b0c4;max-width:52ch}
+  .gcards{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:760px){.gcards{grid-template-columns:1fr}}
+  .gcard{border:1px solid #2c2738;border-radius:18px;background:rgba(255,255,255,.035);padding:26px 24px}
+  .gcard .gk{color:#7d7690}
+  .gcard .gname{font-size:27px;font-weight:600;letter-spacing:-.02em;margin:12px 0 0;color:#f0edf6}
+  .gcard>p{margin:10px 0 0;font-size:14px;color:#b6b0c4;line-height:1.6}
+  .gcard>p b{color:#f0edf6;font-weight:500}
+  .gcard ul{list-style:none;margin:18px 0 0;padding:0;display:grid;gap:10px}
+  .gcard li{position:relative;padding-left:20px;font-size:13.5px;line-height:1.55;color:#b6b0c4}
+  .gcard li::before{content:"";position:absolute;left:2px;top:.5em;width:6px;height:6px;border-radius:2px;background:var(--acc);opacity:.85}
+  .gcard li b{color:#f0edf6;font-weight:500}
+  .gcard .gmore{display:inline-block;margin-top:20px;font-size:13.5px;font-weight:500;color:#f0edf6;text-decoration:none;border-bottom:1px solid #3a3448}
+  .gcard .gmore:hover{border-bottom-color:var(--acc)}
+
   /* ---------- "one stack" band (the investor beat) ---------- */
   .stack{padding:92px 0 12px;text-align:center}
   .stack h2{font-size:clamp(26px,4vw,42px);font-weight:600;letter-spacing:-.03em;margin:12px 0 0}
@@ -472,8 +516,8 @@
   <div class="wrap hero-grid">
     <div>
       <span class="hero-badge">Built for macOS&nbsp;27</span>
-      <h1>Meet the<br/><span class="em">fleet computer</span>.</h1>
-      <p class="sub">Nucleic fuses your Macs, iPhone, and cloud runners into one machine — and puts a fleet of coding agents to work across it. Sandboxed, encrypted, free to follow you anywhere. You stay in command.</p>
+      <h1>Nucleic is where<br/><span class="em">agents live</span>.</h1>
+      <p class="sub">The home layer for coding agents — one place, fused from your Macs, iPhone, and cloud runners, where their work is backed up as it happens, their sessions outlive any one machine, and nothing they do goes unseen. Always answering to you.</p>
       <div class="cta-row">
         <div class="dl">
           <a id="hero-dl" class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
@@ -563,9 +607,42 @@
 <!-- ===== premise ===== -->
 <section class="band" id="how">
   <div class="wrap">
-    <h2 class="lede">The agents aren't the bottleneck anymore. <em>You</em> are.</h2>
-    <p>One agent per terminal means babysitting one task at a time. Run several by hand and they collide — same files, same branch, same working directory.</p>
-    <p>Nucleic gives every session its own real git worktree and branch. <strong>As many agents as you want, zero collisions</strong> — each one reviewed, merged, and shipped automatically.</p>
+    <h2 class="lede">The agents grew up. Where they live <em>didn't</em>.</h2>
+    <p>Today an agent's whole life is one process in one terminal on one machine. Close the laptop and it stops. Lose the disk and its work is gone. Run several at once and they collide — and you see almost none of what they did.</p>
+    <p>Nucleic is the missing home layer: agents persisted beyond any one machine, backed up as they work, orchestrated to the best host on your mesh, and observed down to the kernel. <strong>You stay in command.</strong></p>
+  </div>
+</section>
+
+<!-- ===== the home layer — what a home gives an agent ===== -->
+<section class="pillars" id="home-layer">
+  <div class="wrap">
+    <div class="phead">
+      <div class="kicker">The home layer</div>
+      <h2>What a home gives an agent.</h2>
+      <p>Four things a process in a terminal never had — and the reason a fleet you can trust becomes possible at all.</p>
+    </div>
+    <div class="pillar-grid">
+      <div class="pillar" style="--pc:var(--pink)">
+        <div class="pk"><span>01 · persisted</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 15.5-6.2M21 12a9 9 0 0 1-15.5 6.2"/><path d="M18.5 2.5v3.5H15M5.5 21.5V18H9"/></svg></div>
+        <h3>A life beyond one machine</h3>
+        <p>A session isn't a process squatting in a terminal — it's a durable thing the home keeps. Close the lid mid-turn and the work carries on. Hand a live session to the Mac that stays home. And if a machine dies outright, the mesh already holds what it takes to bring the agent back.</p>
+      </div>
+      <div class="pillar" style="--pc:var(--rust)">
+        <div class="pk"><span>02 · backed up</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/></svg></div>
+        <h3>Backed up as it happens</h3>
+        <p>Every word of every session and every change to every file is mirrored across your devices the moment it's made — byte-faithful, encrypted the whole way, on disks you own. And Carbon is engineered to keep even uncommitted work recoverable to within seconds.</p>
+      </div>
+      <div class="pillar" style="--pc:var(--blue)">
+        <div class="pk"><span>03 · orchestrated</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="6" r="1.8"/><circle cx="19" cy="6" r="1.8"/><circle cx="5" cy="18" r="1.8"/><circle cx="19" cy="18" r="1.8"/><path d="M6.6 7.1 10.3 10.7M17.4 7.1 13.7 10.7M6.6 16.9 10.3 13.3M17.4 16.9 13.7 13.3"/></svg></div>
+        <h3>Orchestrated, intelligently</h3>
+        <p>Work goes to the machine that suits it best, not the one it happened to start on. Jobs park durably when no host is free, sessions rebalance between turns when a stronger machine opens up, and cloud runners boot on demand — then scale back to zero.</p>
+      </div>
+      <div class="pillar" style="--pc:#8f6ae4">
+        <div class="pk"><span>04 · observed</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg></div>
+        <h3>Observed, down to the kernel</h3>
+        <p>On its own ground, Nucleic sees by construction: nash, its shell, witnesses every command and every byte through a pipe — and narOS is reaching further down, to kernel-level observation of every file an agent touches. Facts, not inference.</p>
+      </div>
+    </div>
   </div>
 </section>
 
@@ -574,8 +651,8 @@
   <div class="wrap">
     <div class="head">
       <div class="kicker">The Core&nbsp;3</div>
-      <h2>Three layers. One machine.</h2>
-      <p>Under the cockpit, Nucleic is built from three elements — a data layer, a network layer, and a system layer — each owned end to end, each named for what it does.</p>
+      <h2>Three layers. One home.</h2>
+      <p>Under the cockpit, the home is built from three elements — a memory, a nervous system, and a brain — each owned end to end, each named for what it does.</p>
       <div class="mnemo">carbon is what you have&nbsp;&nbsp;·&nbsp;&nbsp;covalence is how it travels&nbsp;&nbsp;·&nbsp;&nbsp;control is where it runs</div>
     </div>
     <div class="elements">
@@ -610,7 +687,7 @@
     <div class="lhead">
       <span class="lkick"><span class="lsym">C</span>Carbon · the data layer</span>
       <h2>Everything your fleet does,<br/><span class="em">on the record</span>.</h2>
-      <p class="lsub">Carbon is the layer that remembers. Every session's full story — the conversation, the changes, even work in progress — becomes a byte-faithful Carbon&nbsp;Copy, kept on your devices, mirrored between them, and ready to pick up anywhere. Local-first. Always yours.</p>
+      <p class="lsub">Carbon is the home's memory. Every session's full story — the conversation, the changes, even work in progress — becomes a byte-faithful Carbon&nbsp;Copy, kept on your devices, mirrored between them, and ready to pick up anywhere. Local-first. Always yours.</p>
     </div>
 
     <div class="lgfx">
@@ -701,7 +778,7 @@
     <div class="lhead">
       <span class="lkick"><span class="lsym">Cv</span>Covalence · the network layer</span>
       <h2>Your devices, <span class="em">bonded</span>.</h2>
-      <p class="lsub">Covalence is the mesh that makes your Macs, your iPhone, and your cloud runners one machine. Every path end-to-end encrypted; every job free to run anywhere on the mesh.</p>
+      <p class="lsub">Covalence is the home's nervous system — the mesh that bonds your Macs, your iPhone, and your cloud runners into one machine. Every path end-to-end encrypted; every job free to run anywhere; every session free to move.</p>
     </div>
 
     <div class="lgfx">
@@ -768,12 +845,12 @@
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="6" r="1.8"/><circle cx="19" cy="6" r="1.8"/><circle cx="5" cy="18" r="1.8"/><circle cx="19" cy="18" r="1.8"/><path d="M6.6 7.1 10.3 10.7M17.4 7.1 13.7 10.7M6.6 16.9 10.3 13.3M17.4 16.9 13.7 13.3"/></svg>
         <h3>Dispatch to the mesh</h3>
-        <p>Point a job at Covalence and it lands on the best host available — no picking a machine, no babysitting. The mesh carries a session's full story, byte for byte, wherever the work should run.</p>
+        <p>Point a job at Covalence and it lands on the best host available — no picking a machine, no babysitting. Nothing free? It parks durably and dispatches the moment a machine appears. And when a stronger host opens up between turns, the session quietly moves there.</p>
       </div>
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4 4 0 0 1-.4-8A5 5 0 0 1 16.5 8.6 3.7 3.7 0 0 1 18 18z"/></svg>
         <h3>Covalence Cloud</h3>
-        <p>A headless Nucleic host is just another peer on your mesh — it keeps working while your Mac sleeps. Credentials arrive sealed, encrypted from your device to the runner, so the edge never sees a key.</p>
+        <p>A headless Nucleic host is just another peer on your mesh — it keeps working while your Mac sleeps. Runners boot themselves when the fleet needs one and scale back to zero when it doesn't. Credentials arrive sealed, encrypted from your device to the runner, so the edge never sees a key.</p>
       </div>
     </div>
     <div class="llinks" style="grid-template-columns:1fr">
@@ -796,7 +873,7 @@
     <div class="lhead">
       <span class="lkick"><span class="lsym">Ct</span>Control · the system layer</span>
       <h2>Virtualization, orchestrated <span class="em">across your whole mesh</span>.</h2>
-      <p class="lsub">Control is the fleet's brain. Agents work sealed off from your Mac in fast, disposable sandboxes — with a full Linux machine or a whole Mac on call when a job needs one — and every session runs wherever on your mesh it runs best. Close the laptop mid-turn; the work picks itself up elsewhere. And on ground Nucleic owns, nothing happens unseen.</p>
+      <p class="lsub">Control is the home's brain. Agents work sealed off from your Mac in fast, disposable sandboxes — and when a job needs more, Control summons more: a full Linux machine, an entire Mac, even eyes and hands on a real screen. Every session runs wherever on your mesh it runs best; close the laptop mid-turn and the work picks itself up elsewhere. And it all stands on ground Nucleic built itself — its own operating system, its own shell — where nothing happens unseen.</p>
     </div>
 
     <div class="lgfx">
@@ -860,11 +937,16 @@
       </svg>
     </div>
 
-    <div class="lcards">
+    <div class="lcards two">
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg>
-        <h3>From sandbox to whole Mac</h3>
-        <p>Agents work in fast, disposable sandboxes, walled off from your machine and free to install, run, and break anything. When a job needs more, Control scales the isolation up — a real Linux desktop, or an entire Mac to build and click through apps in.</p>
+        <h3>The lightest machine that works</h3>
+        <p>Every job gets the smallest world that fits it — a fast, disposable sandbox by default, a real Linux machine when it needs a kernel of its own, an entire Mac when it needs Xcode and the Simulator. Summoned on demand, thrown away when the job is done.</p>
+      </div>
+      <div class="lcard">
+        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 9 11 4.4-4.9 1.7L13.4 20 9 9z"/><path d="M4 4l2 2M10 2.5V5M2.5 10H5"/></svg>
+        <h3>Eyes and hands</h3>
+        <p>Agents don't just run code — they can see a screen and work it. On a Mac or Linux desktop of their own, they launch the app they just built, click through it, and check that it actually looks right before they call it done.</p>
       </div>
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16.5V21h4.5M20 7.5V3h-4.5M4 21l6-6M20 3l-6 6"/></svg>
@@ -874,11 +956,45 @@
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>
         <h3>Seen, not guessed</h3>
-        <p>On ground Nucleic owns, every command an agent runs and every git operation it makes is observed the moment it happens — by the shell itself. Merges and conflicts land as facts, not inferences. That certainty is what earns unattended work its clearance.</p>
+        <p>On ground Nucleic owns, every command an agent runs and every git operation it makes is witnessed the moment it happens — by nash, the shell itself. Merges and conflicts land as facts, not inferences. That certainty is what earns unattended work its clearance.</p>
       </div>
     </div>
 
-    <div class="llinks" style="grid-template-columns:1fr">
+    <!-- the ground Control itself stands on: Nucleic's own OS and shell -->
+    <div class="ground">
+      <div class="ghead">
+        <div class="gk">Built for agents, all the way down</div>
+        <h3>Their own OS. Their own shell.</h3>
+        <p>Most tools hand agents a borrowed Linux and watch from the outside. Nucleic kept going down the stack and built the ground itself — the operating system agents wake up in, and the shell every one of their commands runs through.</p>
+      </div>
+      <div class="gcards">
+        <div class="gcard">
+          <div class="gk">The operating system</div>
+          <div class="gname">narOS</div>
+          <p>The <b>n</b>ucleic <b>a</b>gent <b>r</b>untime <b>OS</b> — one purpose-built Linux that is the same machine everywhere agents work: every sandbox, every cloud runner, every Linux VM on your mesh.</p>
+          <ul>
+            <li><b>Ready at turn zero.</b> Toolchains, runtimes, and a modern CLI kit come preinstalled, with package caches already warm — no setup turn, nothing to install first.</li>
+            <li><b>The same ground everywhere.</b> Built reproducibly from pinned sources, so an agent wakes up on identical footing in your Mac's sandbox and on a cloud runner an ocean away.</li>
+            <li><b>Agent-first by construction.</b> Its own init, a first-class agent user with room to work, and nash behind every shell an agent can reach.</li>
+            <li><b>Reaching below.</b> The narOS kernel is being built to watch — and gate — file I/O beneath every process, so nothing an agent touches can slip past the record.</li>
+          </ul>
+          <a class="gmore" href="/technologies/naros.html">narOS in depth →</a>
+        </div>
+        <div class="gcard">
+          <div class="gk">The shell</div>
+          <div class="gname">nash</div>
+          <p>The <b>N</b>ucleic <b>a</b>gent <b>sh</b>ell. Nucleic doesn't watch a shell from the outside — it <b>is</b> the shell, so everything an agent does at the command line is on the record by construction.</p>
+          <ul>
+            <li><b>Every command, witnessed.</b> Each one lands with its full arguments, working directory, exit code, and timing — the instant it runs.</li>
+            <li><b>Nowhere to hide.</b> Pipes and redirects are tapped too, so even a <span class="mono">curl&nbsp;|&nbsp;sh</span> is seen for exactly what it carries.</li>
+            <li><b>Never in the way.</b> Byte-identical to bash, secrets masked before they ever leave the sandbox — and observing never slows a command down.</li>
+          </ul>
+          <a class="gmore" href="/technologies/nash.html">nash in depth →</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="llinks" style="grid-template-columns:1fr;margin-top:44px">
       <a class="llink" href="/technologies/control.html">
         <span>
           <span class="lt">Control in depth</span>
@@ -888,25 +1004,7 @@
       </a>
     </div>
 
-    <!-- the ground Control itself stands on: Nucleic's own OS and shell -->
-    <div class="llinks">
-      <a class="llink" href="/technologies/naros.html">
-        <span>
-          <span class="lt">narOS</span>
-          <span class="ld">Agents arrive ready to work — tools waiting, nothing to install, the same machine everywhere.</span>
-        </span>
-        <span class="arw" aria-hidden="true">&rarr;</span>
-      </a>
-      <a class="llink" href="/technologies/nash.html">
-        <span>
-          <span class="lt">nash</span>
-          <span class="ld">Know exactly what they did — every command and every byte, on the record as it happens, and never in the way.</span>
-        </span>
-        <span class="arw" aria-hidden="true">&rarr;</span>
-      </a>
-    </div>
-
-    <p class="lfoot">one brain · every machine you own · isolation on demand · work that never gets stranded</p>
+    <p class="lfoot">one brain · every machine you own · its own OS, its own shell · work that never gets stranded</p>
   </div>
 </section>
 
@@ -914,11 +1012,11 @@
 <section class="stack" id="stack">
   <div class="wrap">
     <div class="kicker">Why it matters</div>
-    <h2>One stack, owned <span class="em">end to end</span>.</h2>
-    <p>Most tools rent their foundations. Nucleic owns all three layers in a single native codebase — the record, the fabric, and the machines — and, all the way down, the operating system and shell its agents work in. Each one strengthens the others: the mesh moves Carbon&nbsp;Copies, the VMs report to the cockpit, and the whole path from keystroke to merged branch runs on ground Nucleic commands.</p>
+    <h2>One home, owned <span class="em">end to end</span>.</h2>
+    <p>Most tools rent their foundations. Nucleic owns every layer of the home in a single native codebase — the memory, the mesh, and the machines — and, all the way down, the operating system, the shell, and the version control its agents work in. Each one strengthens the others: the mesh moves Carbon&nbsp;Copies, the VMs report to the cockpit, and the whole path from keystroke to merged branch runs on ground Nucleic commands.</p>
     <div class="proof">
       <span class="pchip">3 layers · 1 codebase</span>
-      <span class="pchip">own OS · own shell</span>
+      <span class="pchip">own OS · own shell · own VCS</span>
       <span class="pchip">100% Swift &amp; SwiftUI</span>
       <span class="pchip">end-to-end encrypted</span>
       <span class="pchip">local-first · no cloud required</span>
@@ -947,8 +1045,8 @@
       <div class="card">
         <span class="no">02</span>
         <svg class="accent" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>
-        <h3>Autoship</h3>
-        <p>Work that's done ships itself. Finished sessions merge automatically — queued per branch, conflict-aware, never mid-task. On Nucleic&nbsp;Control projects.</p>
+        <h3>Work that ships itself</h3>
+        <p>Every session gets its own worktree and branch, and finished work merges automatically — queued, conflict-aware, never mid-task. In nvrsion mode, agents even share one live trunk, edits serialized per file, so merge conflicts are structurally impossible.</p>
       </div>
       <div class="card">
         <span class="no">03</span>
@@ -1013,7 +1111,7 @@
   <div class="wrap">
     <div class="panel">
       <div class="kicker">Open beta</div>
-      <h2>Be first in the cockpit.</h2>
+      <h2>Give your agents a home.</h2>
       <p>Nucleic is in open beta. All it asks is macOS&nbsp;27 on Apple&nbsp;Silicon.</p>
       <div class="cta-row">
         <div class="dl">

@@ -23,6 +23,8 @@ struct NashViewerPanel: View {
         return store.nashEvents.events(for: session.id)
     }
 
+    /// Newest first — the log reads top-down, so the emission you just triggered is where your eyes
+    /// already are.
     private var events: [NashEvent] {
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
         return allEvents.filter { event in
@@ -32,6 +34,7 @@ struct NashViewerPanel: View {
                 || event.detail?.lowercased().contains(needle) == true
                 || event.preview?.lowercased().contains(needle) == true
         }
+        .reversed()
     }
 
     var body: some View {
@@ -107,9 +110,9 @@ struct NashViewerPanel: View {
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: events.last?.id) {
-                guard follow, let last = events.last?.id else { return }
-                proxy.scrollTo(last, anchor: .bottom)
+            .onChange(of: events.first?.id) {
+                guard follow, let newest = events.first?.id else { return }
+                proxy.scrollTo(newest, anchor: .top)
             }
         }
     }
