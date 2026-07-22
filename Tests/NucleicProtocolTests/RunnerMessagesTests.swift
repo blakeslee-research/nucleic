@@ -171,6 +171,21 @@ import Crypto
         #expect(IntelligenceDelegate.job(for: future) == nil)
     }
 
+    @Test func classifyTurnTemplateKeepsItsAntiAgenticFraming() throws {
+        // The macOS 27 beta 4 model answers AWAITING for plainly finished turns unless the
+        // template forbids it from reasoning about what the agent should do NEXT — measured at
+        // 12/17 without this framing versus 17/17 with it. A false AWAITING silently stops
+        // autoship, so pin the clauses that earned the difference; they are easy to "tidy" away.
+        let job = try #require(IntelligenceDelegate.job(
+            for: WireIntelligenceRequest(id: "r", kind: .classifyTurn, inputs: ["all tests pass"])))
+        #expect(job.instructions.contains("NOT an assistant"))
+        #expect(job.instructions.contains("SHOULD do next"))
+        #expect(job.instructions.contains("When unsure, answer DONE"))
+        // The reply is matched by substring on AWAITING/DONE, so both tokens must be named.
+        #expect(job.instructions.contains("AWAITING"))
+        #expect(job.instructions.contains("DONE"))
+    }
+
     @Test func sessionNameTemplateRoutesOnContext() throws {
         // Without a digest: the few-shot first-message template; with one: the rename template
         // grounded in what the agent actually did.

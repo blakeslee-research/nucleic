@@ -1,6 +1,7 @@
 import Foundation
 import IOKit.ps
 import NucleicCore
+import NucleicProtocol
 
 #if canImport(FoundationModels)
 import FoundationModels
@@ -226,15 +227,28 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         // The ask, if any, lands at the end — show the model just the tail, both to
         // focus it and to keep the prompt small for the on-device model.
         let tail = String(trimmed.suffix(600))
+        // Framed as "you are a classifier, NOT an assistant" on purpose. The macOS 27 beta 4
+        // model is tuned to act agentically, and the older phrasing let it reason about what the
+        // agent should do NEXT — so it answered AWAITING for plainly finished turns ("all tests
+        // pass", "committed and pushed"). Measured over a 17-case labeled set, 3 samples each,
+        // majority vote: the old wording scored 12/17 with 4 false AWAITING; this scores 17/17
+        // with none. A false AWAITING is the costly direction — it silently stops autoship.
         let instructions = """
-            A coding agent just finished a turn. From the END of its message, decide \
-            whether it is WAITING on the user or DONE. Reply with exactly one word: \
-            AWAITING or DONE.
-            AWAITING — it asks a question, offers options, or needs the user to \
-            confirm, decide, or answer before it can continue.
-            DONE — it reports completed work or gives a final answer and needs nothing \
-            back from the user.
-            If you are genuinely unsure, answer DONE.
+            You are a text classifier, NOT an assistant. You are shown the END of a message a \
+            coding agent already sent. Your ONLY job is to label that text. Do not continue the \
+            work, do not plan next steps, do not consider what the agent SHOULD do next.
+
+            Label AWAITING only if the text literally asks the user something — it ends with a \
+            question directed at the user, presents options for the user to choose between, states \
+            it is blocked until the user supplies information or approval, or hands the decision \
+            back to the user before acting ("Let me know if you want me to proceed", "Your call").
+
+            Label DONE in every other case, including when the agent reports finished work, \
+            states results, gives a final answer, or merely mentions possible future work \
+            without asking. Reporting that more could be done is still DONE.
+
+            If nothing is being put to the user, the answer is DONE. When unsure, answer DONE.
+            Reply with exactly one word: AWAITING or DONE.
             """
         // Turn classification (awaiting vs. done) — its own tier above Bash-summary folds:
         // it gates the sidebar's Done/Awaiting state and whether an autoship turn ships, so a
@@ -501,8 +515,11 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
                 guard model.isAvailable else { return nil }
                 return await runQueued(.shared, priority: priority, coalesceKey: coalesceKey,
                                        label: label, prompt: prompt, resultText: resultText) {
-                    try? await LanguageModelSession(model: model, instructions: instructions)
-                        .respond(to: prompt).content
+                    // Unwrap inside the closure so the queue records — and the inspector shows —
+                    // the same text the caller parses, not the harness envelope around it.
+                    ModelOutput.usableText(
+                        try? await LanguageModelSession(model: model, instructions: instructions)
+                            .respond(to: prompt).content)
                 }
             }
         case .privateCloudCompute:
@@ -513,9 +530,10 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
                 guard PrivateCloudComputeLanguageModel().isAvailable else { return nil }
                 return await runQueued(.sharedCloud, priority: priority, coalesceKey: coalesceKey,
                                        label: label, prompt: prompt, resultText: resultText) {
-                    try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
-                                                    instructions: instructions)
-                        .respond(to: prompt).content
+                    ModelOutput.usableText(
+                        try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
+                                                        instructions: instructions)
+                            .respond(to: prompt).content)
                 }
             }
         case .energyAware, .off:
@@ -648,13 +666,22 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
     func sessionKeywords(title: String, digest: String) async -> [String] {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let heuristic = HeuristicSummary.keywords(title: title, digest: digest)
+        // "You are an extractor, NOT an assistant", plus an explicit never-refuse clause and a
+        // floor to fall back on (the title alone). Under macOS 27 beta 4 the older wording read
+        // as a research task: 9 of 9 sampled runs answered with a JSON/tool-call envelope rather
+        // than a list, and one invented a whole fake Package.swift to "search". Anchoring the job
+        // to terms already present in the input made all 9 come back as clean comma lists.
         let instructions = """
-            You extract search keywords for a coding chat, for a sidebar search index. Given \
-            the chat's TITLE and a digest of what the agent did, reply with 4–8 lowercase \
-            keywords separated by commas — the CONCRETE things the work is about: file and \
-            component names, features, technologies, and distinctive error terms. Prefer \
-            specific nouns over generic verbs. No sentences, no explanation, no numbering, \
-            no quotes — just the comma-separated list.
+            You are a keyword extractor for a search index, NOT an assistant. You are given a \
+            chat TITLE and a digest of what a coding agent did. Extract terms that already \
+            appear in that text — file and component names, features, technologies, and \
+            distinctive error terms. Never ask the user anything, never explain, never refuse: \
+            the title and digest are always sufficient, and if the digest is thin, take terms \
+            from the title alone.
+
+            Reply with 4–8 lowercase keywords separated by commas. Prefer specific nouns over \
+            generic verbs. No sentences, no numbering, no quotes — output only the \
+            comma-separated list.
             """
         let prompt = """
             Title: \(cleanTitle)

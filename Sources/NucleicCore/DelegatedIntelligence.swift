@@ -179,9 +179,11 @@ public struct DelegatedIntelligenceProvider: IntelligenceProviding {
             id: UUID().uuidString, kind: kind, inputs: inputs, context: context,
             deadlineSeconds: Self.deadline(for: priority), priority: priority)
         guard let result = await backend.run(request), result.error == nil else { return nil }
-        let text = result.outputs.joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
+        // Unwrap again on receipt even though a current phone worker already did: the mesh is
+        // mixed-version (a peer on an older build still sends the raw tool-calling envelope), and
+        // the agent-CLI backend never unwraps at all. `unwrap` leaves plain text alone, so running
+        // it twice costs nothing and closes both gaps.
+        return ModelOutput.usableText(result.outputs.joined(separator: "\n"))
     }
 
     /// The first non-empty line of a reply, stripped of leading list/bullet markers — the
