@@ -135,7 +135,8 @@ extension MacVMEngine {
             name: Self.baseConsentSurfaceName,
             virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
         do {
-            try await awaitAgentReady(onInstance: instance)
+            try await awaitAgentReady(
+                onInstance: instance, label: Self.baseConsentSurfaceName)
             baseMaintenance = MacVMMaintenanceInfo(
                 name: Self.baseConsentSurfaceName, os: .macOS,
                 activity: "Verifying VM file access…", booting: false)

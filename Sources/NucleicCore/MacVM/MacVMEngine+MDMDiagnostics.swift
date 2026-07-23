@@ -1,0 +1,169 @@
+import CoreGraphics
+import Foundation
+
+// Host-side evidence for one Mode A attempt (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md, Workstream 0).
+//
+// A live macOS 27 base build is a ~40-minute experiment, and until now a failed enrollment pass
+// yielded one JPEG and one error string — not enough to tell "the guest never reached the server"
+// apart from "the guest reached the server and we answered it wrongly", which are opposite fixes.
+// This recorder collects, under ONE directory per attempt:
+//
+//   • `transcript.log` — every MDM protocol exchange from `NucleicMDMServer`'s log sink, plus the
+//     orchestration's own step notes, timestamped. This is the file that settles the question above.
+//   • `frame-NNN.jpg` / the recognized text of every approval-loop iteration — so a blank framebuffer
+//     is visually obvious and a changed macOS wording is readable rather than inferred.
+//   • `approval.json` — the last screen's recognized text, frontmost UI, and TCC log tail.
+//
+// Nothing here is load-bearing for provisioning: every method is best-effort and silent on failure,
+// because losing evidence must never be the reason a base build fails.
+extension MacVMEngine {
+    /// Collects one attempt's evidence under `<base>/Diagnostics/MDM/run-<token>/`.
+    ///
+    /// Thread-safe by construction: the protocol log sink is invoked off-actor by the server's
+    /// connection handlers while the engine actor is concurrently recording approval frames.
+    final class MDMDiagnosticsRecorder: @unchecked Sendable {
+        /// Keep the JPEG budget bounded — a 300 s approval loop at ~1.25 s/frame is ~240 captures, and
+        /// writing them all would put tens of megabytes beside every base. Text is always recorded;
+        /// images are written only when they carry new information (see ``recordFrame``).
+        static let maxFrameImages = 40
+        /// How many previous attempt directories to retain. Enough to compare a failure against the
+        /// runs around it without the base bundle growing without bound.
+        static let retainedRuns = 5
+
+        let directory: URL
+        private let lock = NSLock()
+        private var handle: FileHandle?
+        private var frameCount = 0
+        private var blankFrames = 0
+        private var imagesWritten = 0
+        private var lastState: String?
+
+        /// Create the run directory, or `nil` when it can't be made (evidence is best-effort).
+        init?(bundle: MacVMBundle, label: String) {
+            let fm = FileManager.default
+            let root = bundle.mdmDiagnosticsURL
+            let token = UUID().uuidString.lowercased().prefix(8)
+            let run = root.appendingPathComponent("run-\(label)-\(token)", isDirectory: true)
+            do {
+                try fm.createDirectory(at: run, withIntermediateDirectories: true)
+                try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: run.path)
+            } catch {
+                return nil
+            }
+            self.directory = run
+            Self.pruneOldRuns(in: root, keeping: Self.retainedRuns, excluding: run)
+            let transcript = run.appendingPathComponent("transcript.log")
+            if fm.createFile(
+                atPath: transcript.path, contents: nil,
+                attributes: [.posixPermissions: 0o600])
+            {
+                handle = try? FileHandle(forWritingTo: transcript)
+            }
+            note("recording MDM attempt \"\(label)\"")
+        }
+
+        deinit { try? handle?.close() }
+
+        // MARK: - Transcript
+
+        /// The `NucleicMDMServer` log sink: mirrors every protocol exchange into the transcript while
+        /// preserving the existing unified-log line. Safe to call from any thread.
+        var protocolLogSink: @Sendable (String) -> Void {
+            { [weak self] line in
+                NSLog("[mdm] %@", line)
+                self?.append("mdm  " + line)
+            }
+        }
+
+        /// Record one orchestration step (the host's own view, interleaved with protocol lines).
+        func note(_ line: String) { append("step " + line) }
+
+        private func append(_ line: String) {
+            let stamp = Self.stamp()
+            lock.lock()
+            defer { lock.unlock() }
+            guard let handle else { return }
+            try? handle.write(contentsOf: Data("[\(stamp)] \(line)\n".utf8))
+        }
+
+        // MARK: - Approval frames
+
+        /// Record one approval-loop iteration. The recognized text always goes to the transcript; the
+        /// JPEG is written only when it can carry information the previous frames didn't — the first
+        /// frame, any frame whose classified state changed, any frame we acted on, and any frame that
+        /// recognized nothing (the blank-framebuffer signature) — and always within the image budget.
+        ///
+        /// Returns the frame index, so the caller can reference it in an error message.
+        @discardableResult
+        func recordFrame(
+            jpeg: Data?, lines: [String], state: String, acted: Bool
+        ) -> Int {
+            lock.lock()
+            frameCount += 1
+            if lines.isEmpty { blankFrames += 1 }
+            let index = frameCount
+            let changed = state != lastState
+            lastState = state
+            let budgetLeft = imagesWritten < Self.maxFrameImages
+            let interesting = index == 1 || changed || acted || lines.isEmpty
+            let write = budgetLeft && interesting
+            if write { imagesWritten += 1 }
+            lock.unlock()
+
+            let recognized = lines.isEmpty
+                ? "<nothing recognized>"
+                : lines.joined(separator: " ⏐ ")
+            append(
+                "frame \(String(format: "%03d", index)) state=\(state)"
+                    + (acted ? " acted" : "")
+                    + (jpeg == nil ? " capture=nil" : " capture=\(jpeg!.count)B")
+                    + " text: \(recognized)")
+
+            if write, let jpeg {
+                let url = directory.appendingPathComponent(
+                    "frame-\(String(format: "%03d", index)).jpg")
+                try? jpeg.write(to: url, options: .atomic)
+                try? FileManager.default.setAttributes(
+                    [.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
+            return index
+        }
+
+        /// Whether at least `count` frames have been recorded and every one of them recognized no text
+        /// — the signature of a framebuffer that is captured but never rendered, which is a different
+        /// failure (and a different fix) from a changed macOS wording.
+        func onlyBlankFrames(atLeast count: Int) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return frameCount >= count && blankFrames == frameCount
+        }
+
+        // MARK: - Retention
+
+        /// Delete all but the newest `keeping` run directories. Best-effort and never fatal.
+        static func pruneOldRuns(in root: URL, keeping: Int, excluding: URL) {
+            let fm = FileManager.default
+            guard let entries = try? fm.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles])
+            else { return }
+            let runs = entries
+                .filter { $0.lastPathComponent.hasPrefix("run-") && $0 != excluding }
+                .sorted { a, b in
+                    let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate ?? .distantPast
+                    let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate ?? .distantPast
+                    return da > db
+                }
+            guard runs.count > max(0, keeping) else { return }
+            for stale in runs.dropFirst(max(0, keeping)) { try? fm.removeItem(at: stale) }
+        }
+
+        private static func stamp() -> String {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter.string(from: Date())
+        }
+    }
+}

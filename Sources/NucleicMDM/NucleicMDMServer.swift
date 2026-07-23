@@ -123,6 +123,10 @@ public actor NucleicMDMServer {
 
     private func route(_ request: HTTPRequest) async -> HTTPResponse {
         let path = request.path.split(separator: "?").first.map(String.init) ?? request.path
+        // Every request is logged before it is interpreted. Whether the guest reached the listener at
+        // all is the first thing a failed enrollment needs to establish, and it is not recoverable
+        // from a per-message log that only fires once parsing succeeds.
+        log("\(request.method) \(path) (\(request.body.count) byte body)")
         // Verify the device signature (best-effort unless strict). PUT/POST bodies only.
         if !request.body.isEmpty {
             let verified = await verifySignature(request)
@@ -141,7 +145,11 @@ public actor NucleicMDMServer {
     }
 
     private func handleCheckIn(_ request: HTTPRequest) async -> HTTPResponse {
-        guard let message = try? MDMCheckInMessage.parse(request.body) else {
+        let message: MDMCheckInMessage
+        do { message = try MDMCheckInMessage.parse(request.body) } catch {
+            // A 400 here is fatal to enrollment, so the body that caused it must be recoverable —
+            // an unsupported MessageType and a malformed plist need opposite fixes.
+            log("400 /checkin: \(error); body: \(Self.bodyPreview(request.body))")
             return .status(400, "Bad Request")
         }
         switch message {
@@ -159,7 +167,9 @@ public actor NucleicMDMServer {
     }
 
     private func handleCommand(_ request: HTTPRequest) async -> HTTPResponse {
-        guard let report = try? MDMCommandStatusReport.parse(request.body) else {
+        let report: MDMCommandStatusReport
+        do { report = try MDMCommandStatusReport.parse(request.body) } catch {
+            log("400 /server: \(error); body: \(Self.bodyPreview(request.body))")
             return .status(400, "Bad Request")
         }
         if let summary = report.errorSummary {
@@ -265,6 +275,25 @@ public actor NucleicMDMServer {
     }
 
     private func shortID(_ udid: String) -> String { String(udid.prefix(8)) }
+
+    /// A single-line, bounded rendering of a request body for the failure log. XML plists (what
+    /// `mdmclient` sends) read directly; anything else is hex so a wrong content type is still legible.
+    /// Bounded because a body can be megabytes and this lands in a transcript kept beside the base.
+    static func bodyPreview(_ body: Data, limit: Int = 400) -> String {
+        guard !body.isEmpty else { return "<empty>" }
+        let head = body.prefix(limit)
+        if let text = String(data: head, encoding: .utf8) {
+            let flattened = text.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if !flattened.isEmpty {
+                return flattened + (body.count > limit ? "… (\(body.count) bytes)" : "")
+            }
+        }
+        return head.map { String(format: "%02x", $0) }.joined()
+            + (body.count > limit ? "… (\(body.count) bytes)" : "")
+    }
 }
 
 /// Resume-once guard for the listener state callback.

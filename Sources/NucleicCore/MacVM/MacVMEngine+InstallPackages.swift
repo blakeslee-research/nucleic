@@ -89,7 +89,7 @@ extension MacVMEngine {
             throw MacVMError.appInstallFailed("could not boot the base image: \(error)")
         }
         do {
-            try await awaitAgentReady(onInstance: instance)
+            try await awaitAgentReady(onInstance: instance, label: "base-package-install")
             baseMaintenance = MacVMMaintenanceInfo(
                 name: "base-pkg-install", os: .macOS, activity: "Installing packages…", booting: false)
             // Bound the install so a wedged guest can't hang the operation — and leave the base booted —

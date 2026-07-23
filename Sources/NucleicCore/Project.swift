@@ -923,6 +923,20 @@ public enum MacVMSettings {
         return v.isEmpty ? nil : v
     }
 
+    /// Developer aid for the mandatory MDM enrollment pass
+    /// (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md, Workstream 0): when set, a failed pass leaves its
+    /// guest **running** with the diagnostic monitor visible instead of powering it off, so the screen
+    /// that defeated the bounded approval flow can be inspected and clicked live rather than only
+    /// reconstructed from captures. Deliberately opt-in and undocumented in Settings: it holds a
+    /// concurrent-VM slot and keeps the base disk busy (so no clone can be cut) until the app quits.
+    /// Set with `defaults write <app-domain> nucleic.macvm.holdBaseOnMDMFailure -bool YES`.
+    public static let holdBaseOnMDMFailureKey = "nucleic.macvm.holdBaseOnMDMFailure"
+
+    /// Whether a failed MDM policy pass should leave its guest running for live inspection.
+    public static var holdBaseOnMDMFailure: Bool {
+        defaults.bool(forKey: holdBaseOnMDMFailureKey)
+    }
+
     /// Absolute host paths to user-provided `.app` bundles to bake into the base image's
     /// `/Applications`. Chosen in Settings ("Base image" → "Included apps", drag-drop or browse) and
     /// applied during the base build/re-provision: the engine stages each into the provisioning share
