@@ -60,7 +60,7 @@ public enum CommandInterceptor {
     /// whether the tracer script is present in the container's rootfs.
     public static func hookEnv(
         host: String, port: UInt16, token: String, sessionID: SessionID, commandTracing: Bool,
-        shellCapture: String = "tap"
+        shellCapture: String = "tap", environment: NashEnvironment = .agent
     ) -> [String: String] {
         var env = [
             "NUCLEIC_GIT_HOOK_URL": "http://\(host):\(port)\(MCPApprovalServer.gitEventPath)",
@@ -68,6 +68,9 @@ public enum CommandInterceptor {
             "NUCLEIC_GH_HOOK_URL": "http://\(host):\(port)\(MCPApprovalServer.ghEventPath)",
             "NUCLEIC_GH_HOOK_TOKEN": token,
             "NUCLEIC_SESSION_ID": sessionID.rawValue,
+            "NUCLEIC_SHELL_ENVIRONMENT_KIND": environment.kind.rawValue,
+            "NUCLEIC_SHELL_ENVIRONMENT_ID": environment.id,
+            "NUCLEIC_SHELL_ENVIRONMENT_LABEL": environment.label,
         ]
         // nash agent-shell observation (docs/NASH.md §6.2). Always wired: nash reads these to
         // report its exec gate to `POST /shell-event`. Emitting them is inert until nash is the

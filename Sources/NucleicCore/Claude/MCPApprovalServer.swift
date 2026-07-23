@@ -649,9 +649,19 @@ public actor MCPApprovalServer {
         }
         public let kind: Kind
         public let sessionID: String?
-        public init(kind: Kind, sessionID: String?) {
+        /// Emitter attribution from the batch envelope. Nil is backward-compatible and means the
+        /// session's own agent unless the ingestion site (for example a VM spool drain) overrides it.
+        public let environment: NashEnvironment?
+        public init(
+            kind: Kind, sessionID: String?, environment: NashEnvironment? = nil
+        ) {
             self.kind = kind
             self.sessionID = sessionID
+            self.environment = environment
+        }
+
+        public func attributed(to environment: NashEnvironment) -> ShellReportCall {
+            ShellReportCall(kind: kind, sessionID: sessionID, environment: environment)
         }
     }
 
@@ -3209,6 +3219,10 @@ public actor MCPApprovalServer {
     static func parseShellBatch(_ message: JSONValue) -> [ShellReportCall] {
         guard message["type"]?.stringValue == "shell-batch" else { return [] }
         let sessionID = message["sessionId"]?.stringValue
+        let environment = NashEnvironment.fromWire(
+            kind: message["environmentKind"]?.stringValue,
+            id: message["environmentId"]?.stringValue,
+            label: message["environmentLabel"]?.stringValue)
         return (message["events"]?.arrayValue ?? []).compactMap { event in
             let kind: ShellReportCall.Kind
             switch event["kind"]?.stringValue {
@@ -3259,7 +3273,7 @@ public actor MCPApprovalServer {
             default:
                 return nil
             }
-            return ShellReportCall(kind: kind, sessionID: sessionID)
+            return ShellReportCall(kind: kind, sessionID: sessionID, environment: environment)
         }
     }
 

@@ -86,4 +86,28 @@ import Testing
         log.forget(sessionID: session)
         #expect(log.total(for: session) == 0)
     }
+
+    @MainActor
+    @Test func retainsAndIndexesEmitterEnvironment() {
+        let log = NashEventLog()
+        let vm = NashEnvironment.linuxVM(name: "nucleic-lin-s1")
+        let container = NashEnvironment.container(name: "scratch-build")
+        log.record(
+            sessionID: session,
+            call: .init(
+                kind: .exec(argv: ["swift", "test"], cwd: "/w", exitCode: 0, durationMs: 1),
+                sessionID: session.rawValue, environment: vm))
+        log.record(
+            sessionID: session,
+            call: .init(
+                kind: .cd(from: "/w", to: "/tmp"), sessionID: session.rawValue),
+            environment: container)
+
+        #expect(log.events(for: session).map(\.environment) == [vm, container])
+        #expect(log.environments(for: session) == [vm, container])
+        log.clear(sessionID: session)
+        #expect(log.environments(for: session) == [vm, container])
+        log.forget(sessionID: session)
+        #expect(log.environments(for: session).isEmpty)
+    }
 }

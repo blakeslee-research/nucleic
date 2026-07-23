@@ -1417,6 +1417,9 @@ import Testing
         .object([
             "type": .string("shell-batch"), "source": .string("nash"),
             "sessionId": .string("sess-1"), "shellId": .string("ab-12"),
+            "environmentKind": .string("container"),
+            "environmentId": .string("container:scratch-build"),
+            "environmentLabel": .string("scratch-build"),
             "events": .array(events),
         ])
     }
@@ -1433,9 +1436,21 @@ import Testing
             ]))
         #expect(calls.count == 1)
         #expect(calls[0].sessionID == "sess-1")
+        #expect(calls[0].environment == NashEnvironment.container(name: "scratch-build"))
         #expect(
             calls[0].kind
                 == .exec(argv: ["grep", "-n", "todo"], cwd: "/workspace", exitCode: 1, durationMs: 12))
+    }
+
+    @Test func acceptsLegacyBatchWithoutEmitterAttribution() {
+        let calls = MCPApprovalServer.parseShellBatch(.object([
+            "type": .string("shell-batch"),
+            "events": .array([.object([
+                "kind": .string("dropped"), "count": .number(1),
+            ])]),
+        ]))
+        #expect(calls.count == 1)
+        #expect(calls[0].environment == nil)
     }
 
     @Test func decodesStateAndCompatEvents() throws {

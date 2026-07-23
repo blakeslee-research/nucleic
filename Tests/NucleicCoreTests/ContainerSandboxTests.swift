@@ -530,6 +530,9 @@ struct ContainerSandboxTests {
         #expect(off["NUCLEIC_GIT_HOOK_URL"]?.contains("10.0.0.1:9099") == true)
         #expect(off["NUCLEIC_GH_HOOK_URL"]?.contains("10.0.0.1:9099") == true)
         #expect(off["NUCLEIC_SESSION_ID"] == id.rawValue)
+        #expect(off["NUCLEIC_SHELL_ENVIRONMENT_KIND"] == "agent")
+        #expect(off["NUCLEIC_SHELL_ENVIRONMENT_ID"] == "agent")
+        #expect(off["NUCLEIC_SHELL_ENVIRONMENT_LABEL"] == "Agent")
         // Command tracer is NOT activated — no BASH_ENV, no command hook. The shared hook token
         // stays: nash's always-on shell observation (M2, `/shell-event`) authenticates with it.
         #expect(off["BASH_ENV"] == nil)
@@ -556,6 +559,13 @@ struct ContainerSandboxTests {
         #expect(env["NUCLEIC_SHELL_HOOK_URL"]?.contains(MCPApprovalServer.shellEventPath) == true)
         #expect(env["NUCLEIC_SHELL_CAPTURE"] == "tap")
         #expect(env["NUCLEIC_NASH_DISABLE"] == nil)  // lever off → nash runs
+
+        let scratch = CommandInterceptor.hookEnv(
+            host: "10.0.0.1", port: 9099, token: "tok", sessionID: id,
+            commandTracing: false, environment: .container(name: "scratch-build"))
+        #expect(scratch["NUCLEIC_SHELL_ENVIRONMENT_KIND"] == "container")
+        #expect(scratch["NUCLEIC_SHELL_ENVIRONMENT_ID"] == "container:scratch-build")
+        #expect(scratch["NUCLEIC_SHELL_ENVIRONMENT_LABEL"] == "scratch-build")
 
         ContainerServiceSettings.defaults.set(true, forKey: ContainerServiceSettings.legacyShellKey)
         let legacy = CommandInterceptor.hookEnv(

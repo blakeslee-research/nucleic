@@ -5531,7 +5531,11 @@ public final class AppStore: ConflictArbiter {
     public func observeAppScopedShellEvent(
         origin: String, call: MCPApprovalServer.ShellReportCall
     ) async {
-        nashEvents.record(sessionID: SessionID(rawValue: origin), call: call, at: now())
+        nashEvents.record(
+            sessionID: SessionID(rawValue: origin), call: call,
+            environment: .app(
+                origin: origin, label: origin.hasPrefix("buildrun:") ? "Build & Run" : "App"),
+            at: now())
         if case .exec(let argv, let cwd, let exitCode, _) = call.kind {
             commandLog.notice(
                 "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"

@@ -6,13 +6,15 @@ import NucleicCore
 /// nash is the agent's own shell, so its gates see every command it runs *and* the data crossing
 /// every redirect, pipe, and `$(…)`. Only the exec events survive into the Control panel's command
 /// feed; the rest are reduced to a log line. This panel is the unreduced view — one row per
-/// emission, filterable by kind, with the (already in-guest-redacted) payload preview expandable
-/// inline. Reads straight off `AppStore.nashEvents`, so it fills in as the agent works.
+/// emission, filterable by emitting environment and kind, with the (already in-guest-redacted)
+/// payload preview expandable inline. Reads straight off `AppStore.nashEvents`, so it fills in as
+/// the agent, its VMs, host commands, and managed containers work.
 struct NashViewerPanel: View {
     let session: Session?
     @Environment(AppStore.self) private var store
 
     @State private var kindFilter: NashEvent.Kind?
+    @State private var environmentFilter: NashEnvironment?
     @State private var query = ""
     /// Auto-scroll to the newest row. Pausing lets you read while the agent keeps working.
     @State private var follow = true
@@ -23,11 +25,24 @@ struct NashViewerPanel: View {
         return store.nashEvents.events(for: session.id)
     }
 
+    private var environments: [NashEnvironment] {
+        guard let session else { return [] }
+        var available = Set(store.nashEvents.environments(for: session.id))
+        // Keep the session's primary environment available before its first emission and after a
+        // clear. Also retain the current choice if clearing removed its last retained event.
+        available.insert(.agent)
+        if let environmentFilter { available.insert(environmentFilter) }
+        return available.sorted { $0.sortKey < $1.sortKey }
+    }
+
     /// Newest first — the log reads top-down, so the emission you just triggered is where your eyes
     /// already are.
     private var events: [NashEvent] {
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
         return allEvents.filter { event in
+            guard environmentFilter == nil || event.environment == environmentFilter else {
+                return false
+            }
             guard kindFilter == nil || event.kind == kindFilter else { return false }
             guard !needle.isEmpty else { return true }
             return event.summary.lowercased().contains(needle)
@@ -38,21 +53,39 @@ struct NashViewerPanel: View {
     }
 
     var body: some View {
-        if session == nil {
-            placeholder("No chat open")
-        } else {
-            VStack(spacing: 0) {
-                controls
-                Divider()
-                list
+        Group {
+            if session == nil {
+                placeholder("No chat open")
+            } else {
+                VStack(spacing: 0) {
+                    controls
+                    Divider()
+                    list
+                }
             }
+        }
+        .onChange(of: session?.id) {
+            environmentFilter = nil
+            expanded.removeAll()
         }
     }
 
     private var controls: some View {
         HStack(spacing: 8) {
+            Picker("Environment", selection: $environmentFilter) {
+                Text("All environments").tag(NashEnvironment?.none)
+                ForEach(environments, id: \.self) { environment in
+                    Label(environment.label, systemImage: environment.systemImage)
+                        .tag(Optional(environment))
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .frame(maxWidth: 140)
+            .help("Filter by the environment that emitted the event")
+
             Picker("Kind", selection: $kindFilter) {
-                Text("All").tag(NashEvent.Kind?.none)
+                Text("All kinds").tag(NashEvent.Kind?.none)
                 ForEach(NashEvent.Kind.allCases, id: \.self) { kind in
                     Text(kind.label).tag(Optional(kind))
                 }
@@ -160,6 +193,12 @@ private struct NashEventRow: View {
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(kindColor)
                     .frame(width: 58, alignment: .leading)
+                Label(event.environment.label, systemImage: event.environment.systemImage)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 92, alignment: .leading)
+                    .help("Emitted by \(event.environment.label)")
                 VStack(alignment: .leading, spacing: 0) {
                     Text(event.summary)
                         .font(.caption.monospaced())
@@ -198,5 +237,18 @@ private struct NashEventRow: View {
             }
         }
         .textSelection(.enabled)
+    }
+}
+
+private extension NashEnvironment {
+    var systemImage: String {
+        switch kind {
+        case .agent: "sparkles"
+        case .host: "desktopcomputer"
+        case .macVM: "macwindow"
+        case .linuxVM: "display"
+        case .container: "shippingbox"
+        case .app: "hammer"
+        }
     }
 }
