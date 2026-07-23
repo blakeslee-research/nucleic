@@ -54,19 +54,24 @@ public final class ExecSession {
 
     // MARK: - Shell selection (docs/NASH.md §7.5)
 
-    /// Pick the shell for one exec: nash (`-lc`) when it's installed and not opted out, else the login
-    /// `/bin/zsh` (`-c`) — the historical default. Opt-outs (any → zsh): the request's `shell:"zsh"`
-    /// escape hatch, or the `NUCLEIC_NASH_DISABLE=1` kill switch in `environment`. When nash runs, the
-    /// returned env adds the spool config (NASH.md §6.2) so the command's events land where the
-    /// `shell-events` drain looks. Pure given its inputs; the file-system probe is injectable for tests.
+    /// Pick the shell for one exec: the login `/bin/zsh` (`-c`) — the historical default — unless the
+    /// host **explicitly** asked for nash (`shell:"nash"`) and it's installed. Host-opt-in, not
+    /// presence-opt-in: nash's macOS activation is gated (NASH.md §7.5 — corpus parity on darwin +
+    /// dogfood), and the gate lives host-side, so a staged nash binary alone must never flip the shell.
+    /// (Presence-opt-in is how an unvalidated darwin nash went live by accident and wedged
+    /// `mac_vm_exec` — the shell itself hung, which no exit-frame grace can cover.) The
+    /// `NUCLEIC_NASH_DISABLE=1` kill switch in `environment` still forces zsh even when asked. When
+    /// nash runs, the returned env adds the spool config (NASH.md §6.2) so the command's events land
+    /// where the `shell-events` drain looks. Pure given its inputs; the file-system probe is
+    /// injectable for tests.
     public static func shellInvocation(
         request: [String: Any], command: String, nashPath: String,
         environment: [String: String],
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
     ) -> (path: String, args: [String], environment: [String: String]) {
-        let wantsZsh = (request[AgentWire.Exec.shellKey] as? String) == "zsh"
+        let wantsNash = (request[AgentWire.Exec.shellKey] as? String) == "nash"
         let disabled = environment["NUCLEIC_NASH_DISABLE"] == "1"
-        if !wantsZsh, !disabled, isExecutable(nashPath) {
+        if wantsNash, !disabled, isExecutable(nashPath) {
             var env = environment
             env[ShellSpool.spoolEnvKey] = ShellSpool.defaultDir
             if env[ShellSpool.captureEnvKey] == nil { env[ShellSpool.captureEnvKey] = "tap" }

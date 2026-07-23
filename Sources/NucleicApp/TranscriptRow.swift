@@ -280,7 +280,10 @@ struct TranscriptRow: View, Equatable {
         guard call.name == MCPApprovalServer.qualifiedHostExecToolName,
               let command = call.input["command"]?.stringValue, !command.isEmpty
         else { return nil }
-        let output = result.map { Self.resultText($0.content) }.flatMap { $0.isEmpty ? nil : $0 }
+        // An interrupt-cancelled call shows the factual note, not the CLI's rejection boilerplate.
+        let raw = result.map { Self.resultText($0.content) }.flatMap { $0.isEmpty ? nil : $0 }
+        let canceled = raw.flatMap { Self.canceledResultNote($0) }
+        let output = canceled ?? raw
         // Match the approval card: show what the command actually resolves to on the host — `$PWD`
         // and other substitutions expanded — rather than the literal `$PWD`. `PWD` resolves to the
         // exact directory the command ran in, which the backend records on the call as `cwd`; older
@@ -290,7 +293,8 @@ struct TranscriptRow: View, Equatable {
             command,
             environment: HostCommandSummary.hostDisplayEnvironment(workingDirectory: cwd))
         return HostExecToolCard(
-            command: resolved, output: output, finished: finished, isError: result?.isError == true,
+            command: resolved, output: output, finished: finished,
+            isError: result?.isError == true && canceled == nil,
             onSkip: onSkip,
             projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
             worktreeRoot: store.openSession?.worktreePath)
@@ -361,15 +365,35 @@ struct TranscriptRow: View, Equatable {
 
     // MARK: - Tool call / result
 
+    /// The Claude CLI closes a still-pending `tool_use` with one canonical boilerplate result when a
+    /// call is cancelled out from under the model — chiefly when the user interrupts the turn while
+    /// the call is in flight. Shown verbatim it reads as a permission denial that never happened
+    /// ("The user doesn't want to proceed with this tool use…") — misleading for a call the user
+    /// approved (or that was pre-allowed and never prompted) and then stopped. Map it to a short
+    /// factual note; nil for every real result. (Genuine Nucleic denials carry Nucleic's own
+    /// messages — "The user denied…", "The user cancelled the run." — and pass through untouched.)
+    nonisolated static func canceledResultNote(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("The user doesn't want to proceed with this tool use")
+            || trimmed.hasPrefix("[Request interrupted by user")
+        else { return nil }
+        return "Interrupted — the run was stopped while this call was in flight."
+    }
+
     private func toolResultRow(_ result: ToolResult) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: result.isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
+        let raw = Self.resultText(result.content)
+        let canceled = Self.canceledResultNote(raw)
+        let isError = result.isError && canceled == nil
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: canceled != nil
+                ? "stop.circle"
+                : isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
                 .font(.caption2)
-                .foregroundStyle(result.isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.tertiary))
+                .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.tertiary))
                 .frame(width: 15)
-            Text(Self.resultText(result.content))
+            Text(canceled ?? raw)
                 .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(result.isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+                .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
                 .lineLimit(4)
                 .textSelection(.enabled)
             Spacer(minLength: 0)
@@ -1374,13 +1398,18 @@ private struct ToolCallRow: View {
 
     @ViewBuilder
     private func resultBody(_ output: String) -> some View {
-        let isError = result?.isError == true
+        // An interrupt-cancelled call's boilerplate result renders as a calm factual note, not as
+        // the error-red "user doesn't want to proceed" scolding (see `canceledResultNote`).
+        let canceled = TranscriptRow.canceledResultNote(output)
+        let isError = result?.isError == true && canceled == nil
         // A huge output is laid out bounded (`outputDisplayCap`) — the eager transcript
         // stack lays this Text out synchronously, so an uncapped multi-MB result freezes
         // the app. The Markdown sniff also runs on the capped text, not the whole string.
-        let (shown, elided) = TranscriptRow.cappedOutput(output)
+        let (shown, elided) = TranscriptRow.cappedOutput(canceled ?? output)
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
+            Image(systemName: canceled != nil
+                ? "stop.circle"
+                : isError ? "exclamationmark.triangle.fill" : "arrow.turn.down.right")
                 .font(.caption2)
                 .foregroundStyle(isError ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.tertiary))
                 .frame(width: 15)

@@ -7,11 +7,11 @@ extension ConnectionHandler {
     /// host→guest `stdin`/`signal`/`eof` frames to the child. Owns ``fd`` for the whole run; the caller
     /// closes the connection afterwards (exec connections are single-use).
     ///
-    /// The command runs under **nash** (`/usr/local/bin/nash -lc`) when it's installed — the forced
-    /// default shell, so its observation covers macOS-VM commands too (docs/NASH.md §7.5) — and falls
-    /// back to the guest account's login **`/bin/zsh -c`** when nash is absent, when the kill switch
-    /// `NUCLEIC_NASH_DISABLE=1` is set, or when the host asks for `shell:"zsh"` (the escape hatch for a
-    /// zsh-ism nash can't parse). Either way the toolchain PATH is sourced — `/etc/zshenv` for zsh
+    /// The command runs under the guest account's login **`/bin/zsh -c`** — the historical default —
+    /// unless the host explicitly asks for **nash** (`shell:"nash"`, docs/NASH.md §7.5) and
+    /// `/usr/local/bin/nash` is installed. nash's macOS activation is host-gated (corpus parity on
+    /// darwin + dogfood), so a staged binary alone never flips the shell; `NUCLEIC_NASH_DISABLE=1`
+    /// forces zsh even when asked. Either way the toolchain PATH is sourced — `/etc/zshenv` for zsh
     /// (all invocations), `/etc/profile.d` for nash's `-l` (provisioning mirrors the PATH into both) —
     /// so `xcodebuild`/`brew`/`node` resolve. The host has already composed any working directory + env
     /// exports into the script.

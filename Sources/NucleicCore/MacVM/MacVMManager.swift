@@ -169,10 +169,24 @@ public actor MacVMManager {
     /// One-shot: run a shell `command` in the named VM and capture exit code + stdout/stderr (the
     /// `mac_vm_exec` tool path). No lifecycle effect. `timeoutNanos` bounds the wait so a command that
     /// never exits can't hang the tool call forever (see ``MacVMEngine/run``); `nil` waits unbounded.
+    ///
+    /// `asBackgroundWork` controls how the run reads on the live monitor. `true` (the tool path): the
+    /// command is headless work — it drives the "Working in the background…" overlay and echoes into
+    /// the background-output console. `false` (e.g. `mac_vm_clear_notifications`'s in-guest `killall`):
+    /// the command is part of the *screen-driving* flow, so it must not flip the monitor into
+    /// background mode mid-computer-use — it skips the exec bookkeeping and the console tap, and
+    /// stamps computer-use activity instead (its effect is on the screen the user is watching).
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:],
-        timeoutNanos: UInt64? = nil
+        timeoutNanos: UInt64? = nil, asBackgroundWork: Bool = true
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        guard asBackgroundWork else {
+            lastComputerActiveAt[name] = Date()
+            defer { lastComputerActiveAt[name] = Date() }
+            return try await engine.run(
+                name: name, command: command, workdir: workdir, env: env, tap: false,
+                timeoutNanos: timeoutNanos)
+        }
         // Track this as headless (screen-idle) work for the monitor's background overlay: mark it busy
         // for the whole command and stamp the end time so the overlay lingers briefly after it returns.
         // On the idle→busy edge (no exec was in flight), reset the guest's background-output ring so this
@@ -480,8 +494,13 @@ public actor MacVMManager {
     public func isWorkingInBackground(name: String) -> Bool {
         guard (computerInFlight[name] ?? 0) == 0 else { return false }
         if (execInFlight[name] ?? 0) > 0 { return true }
-        guard let last = lastExecActiveAt[name] else { return false }
-        return Date().timeIntervalSince(last) < Self.backgroundExecLinger
+        guard let last = lastExecActiveAt[name],
+            Date().timeIntervalSince(last) < Self.backgroundExecLinger else { return false }
+        // The linger only exists to bridge back-to-back exec commands. If the agent has driven the
+        // screen since the last exec ended, the flow is interactive again — don't let the tail of a
+        // finished command lay the background overlay over a screen the user is watching change.
+        if let computer = lastComputerActiveAt[name], computer > last { return false }
+        return true
     }
 
     /// A rolling tail of the named VM's recent `mac_vm_exec` output (stdout, stderr, and `$ command`

@@ -823,6 +823,13 @@ public enum MacVMSettings {
     public static let vmQueueTimeoutSecondsKey = "nucleic.macvm.queueTimeoutSeconds"
     /// The in-guest account Nucleic SSHes in as (baked into the base by provisioning).
     public static let sshUserKey = "nucleic.macvm.sshUser"
+    /// When on, guest execs run under **nash** (the Nucleic agent shell) instead of `/bin/zsh`
+    /// (docs/NASH.md §7.5). OFF by default — this is nash's macOS **activation gate**, and it stays
+    /// off until the M5 gates pass (darwin corpus parity + dogfood). The host sends the choice
+    /// explicitly on every exec request, so it also governs bases whose staged agent still prefers
+    /// nash on binary presence alone (an unvalidated darwin nash going live that way is what wedged
+    /// `mac_vm_exec`: the shell itself hung mid-command, which no exit-frame grace can cover).
+    public static let nashShellKey = "nucleic.macvm.nashShell"
 
     public static let defaultVMCPUs = 4
     /// macOS guests want more than a Linux container: 8 GiB keeps Xcode/simulator responsive.
@@ -859,6 +866,15 @@ public enum MacVMSettings {
     public static var axAgentEnabled: Bool {
         computerUseByDefault && defaults.bool(forKey: axAgentEnabledKey)
     }
+
+    /// Whether guest execs run under nash (see ``nashShellKey``). Off by default — flipping this is
+    /// nash's macOS activation, gated on the NASH.md §7.5 validation, not on a binary being present.
+    public static var nashShell: Bool { defaults.bool(forKey: nashShellKey) }
+
+    /// The `shell` value stamped on every guest exec request (`MacVMAgentWire.Exec.shellKey`):
+    /// `"nash"` only when ``nashShell`` is on, else the explicit `"zsh"` — explicit so an
+    /// older presence-opt-in agent in an existing base is forced back to zsh as well.
+    public static var guestExecShell: String { nashShell ? "nash" : "zsh" }
 
     /// Whether the in-chat VM Monitor should follow the open chat — auto-opening in the right column
     /// while that chat has a VM up and closing when it doesn't (see ``autoOpenVMMonitorsKey``). Only

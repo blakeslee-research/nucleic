@@ -1069,6 +1069,19 @@ import Testing
         }
     }
 
+    /// nash's macOS activation is this host-side lever, not nash-binary presence in the guest
+    /// (docs/NASH.md §7.5): every exec request carries an explicit shell, and it stays the
+    /// historical zsh until the lever is deliberately flipped.
+    @Test func guestExecShellDefaultsToZshUntilNashLeverFlips() async throws {
+        let suite = UserDefaults(suiteName: "macvm-shell-\(UUID().uuidString)")!
+        await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.nashShell == false)
+            #expect(MacVMSettings.guestExecShell == "zsh")
+            suite.set(true, forKey: MacVMSettings.nashShellKey)
+            #expect(MacVMSettings.guestExecShell == "nash")
+        }
+    }
+
     // MARK: - Linux guests
 
     @Test func specDefaultsToMacOSAndRenamePreservesOS() {

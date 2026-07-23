@@ -44,6 +44,12 @@ enum MacVMAgentWire {
         static let codeKey = "code"
         static let messageKey = "m"
         static let signalKey = "n"
+        /// Optional request field: the shell the guest runs the command under. `"nash"` opts the exec
+        /// into the Nucleic agent shell (docs/NASH.md §7.5); absent or `"zsh"` keeps the historical
+        /// `/bin/zsh -c`. The host sends it explicitly on every exec — the activation gate is
+        /// ``MacVMSettings/nashShell``, host-side, so a nash binary staged into a base never flips the
+        /// shell on its own (and an already-deployed presence-opt-in agent is forced back to zsh too).
+        static let shellKey = "shell"
     }
     /// The **`shell-events`** drain op (docs/NASH.md §6.2, §7.4), mirror of the guest agent's op.
     /// Inside a VM nash can't POST to the host socket, so it spools each `shell-batch` as a line of

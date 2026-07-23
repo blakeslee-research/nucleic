@@ -28,7 +28,11 @@ extension MacVMEngine {
     // v4: if a FULL Xcode (Xcode.app OR Xcode-beta.app) is baked into the base, finish its one-time
     //     setup during provisioning — xcode-select it, accept the license, run `-runFirstLaunch`, and
     //     pre-download the Metal toolchain — so clones don't pay first-launch + Metal on every run.
-    public static let macOSProvisioningRecipe = 4
+    // v5: NucleicVMAgent exec rebuild — the `ExecSession` engine (exit frame never blocks on pipe
+    //     EOF; process-group signalling) plus host-opt-in shell selection (`shell:"nash"` request
+    //     field; a staged nash binary alone no longer flips the exec shell, NASH.md §7.5). Bases
+    //     provisioned with the presence-opt-in agent must re-stage the current one.
+    public static let macOSProvisioningRecipe = 5
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in

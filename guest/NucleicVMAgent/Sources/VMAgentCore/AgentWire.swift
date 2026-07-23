@@ -50,9 +50,11 @@ public enum AgentWire {
         public static let messageKey = "m"   // human message (spawnError frame)
         public static let signalKey = "n"    // signal number (signal frame)
 
-        /// Optional request field: the login shell to force. `"zsh"` is the escape hatch that runs the
-        /// command under `/bin/zsh` even when nash is installed (docs/NASH.md §7.5) — for the rare
-        /// zsh-ism nash can't parse. Absent → nash when present, else zsh.
+        /// Optional request field: the shell to run the command under. `"nash"` opts this exec into
+        /// the Nucleic agent shell when it's installed — the host holds nash's macOS activation gate
+        /// (docs/NASH.md §7.5), so nash runs only when the host asks. Absent, `"zsh"`, or any other
+        /// value → the historical `/bin/zsh -c` default (also the fallback when nash isn't installed
+        /// or `NUCLEIC_NASH_DISABLE=1` is set).
         public static let shellKey = "shell"
     }
 

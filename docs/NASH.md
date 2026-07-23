@@ -34,19 +34,28 @@ container surface, with the backend's session id authoritative (as in `handleShe
 guest loopback tests (ping/exec unchanged, plus drain of two spool files, truncate-on-drain,
 non-`.jsonl` skip, and missing-dir → empty), and Swift `ShellReportParsingTests` **7/7** incl.
 base64-NDJSON split with a partial-trailing-line skip. Live `linux_vm_exec` feed events await narOS
-N4 baking nash into the guest rootfs. **M5's macOS-VM path (§7.5) is implemented behind the
-nash-binary gate; the universal nash build (§8) is the remaining dependency.** The macOS guest agent
+N4 baking nash into the guest rootfs. **M5's macOS-VM path (§7.5) is implemented behind an explicit
+host-side activation lever (`MacVMSettings.nashShell`, default off); the darwin validation gates are
+the remaining dependency.** The macOS guest agent
 (`NucleicVMAgent`) gained the same `shell-events` drain op — `VMAgentCore.ShellSpool` reads
 `~/Library/Caches/nucleic-nash/*.jsonl` (per-user, since the agent runs as `agent`, not root), the
 `Ops+ShellDrain` handler returns them base64/NDJSON and truncates after a successful send
-(at-least-once), and `AgentListener` routes it alongside `exec`. `Ops+Exec` now runs commands under
-**`/usr/local/bin/nash -lc`** when nash is installed — falling back to `/bin/zsh -c` when it's absent,
-when `NUCLEIC_NASH_DISABLE=1`, or when the host asks `shell:"zsh"` (the §7.5 escape hatch) — and points
-nash at the spool via env. Host side: the M4 drain helper generalized to `drainVMShellEvents` and is now
+(at-least-once), and `AgentListener` routes it alongside `exec`. `Ops+Exec` runs commands under
+**`/usr/local/bin/nash -lc`** only when the host's exec request carries `shell:"nash"` — the default
+(absent or `shell:"zsh"`) is the historical `/bin/zsh -c`, and `NUCLEIC_NASH_DISABLE=1` forces zsh
+even when asked; nash gets the spool config via env. *This inverts the original presence-opt-in
+("nash when installed"): an unvalidated darwin nash went live the moment a binary was staged into a
+base build (2026-07-22) and wedged `mac_vm_exec` mid-command — the shell itself hung, which no
+exit-frame grace covers — so the activation gate moved host-side, where the §11 gates live. The host
+stamps `shell` explicitly on every exec (`MacVMExecChannel`, from `MacVMSettings.guestExecShell`),
+which also forces an already-deployed presence-opt-in agent back to zsh; `macOSProvisioningRecipe`
+v5 re-stages the corrected agent into existing bases.* Host side: the M4 drain helper generalized to
+`drainVMShellEvents` and is now
 polled after `mac_vm_exec` too (the drain wire is guest-OS-agnostic, so it needed no new host protocol
 code). Provisioning (`provision-macos-guest.sh`) installs a staged nash, mirrors the toolchain PATH into
 `/etc/profile.d` for `nash -l`, and sets the agent login shell — all guarded to a clean skip when no
-nash binary is staged. Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` **19/19**
+nash binary is staged (installation ≠ activation: the staged binary stays dormant until the lever flips).
+Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` **19/19**
 incl. the drain (concatenate + non-`.jsonl` skip, missing-dir → empty, oversize-file-left-for-next-poll).
 The exec op's streaming engine was subsequently rebuilt as `ExecSession` (VMAgentCore, one poll loop,
 testable over a socketpair): the shell now spawns as its **own process-group leader** (`signal` frames
@@ -63,9 +72,11 @@ the gate) and publishes the GHCR OCI single-blob artifact `nucleic-nash-darwin`
 (crate-version + `latest` tags); `scripts/build-nash-macos.sh` is the same build for a dev host;
 `scripts/package-app.sh` embeds the binary at `Resources/macvm/nash` (signed in the inside-out pass);
 and `MacVMEngine+Provision.swift` (`resolveNashBinary`) stages it next to the provisioner in the
-share, so the next base rebuild installs it. Until an artifact is published and a base is rebuilt
-with it, the macOS VM stays on zsh — and *activation* still waits on the dogfood zsh-ism metric,
-matching M5's "gated, last" posture. M2: the `Gate`
+share, so the next base rebuild installs it. Regardless of what a base has installed, the macOS VM
+stays on zsh until `MacVMSettings.nashShell` is deliberately flipped — and that flip waits on the
+darwin gate runs (§10.6 differential harness on macOS + the dogfood zsh-ism metric) plus a fix for
+the darwin wedge that forced this gate (nash hanging mid-command under `-lc` on macOS, observed
+2026-07-23; repro/minimization still owed), matching M5's "gated, last" posture. M2: the `Gate`
 gained redirect/cmdsub/pipe hooks. nash reads back the affected byte range of
 every regular-file redirection (`>` head, `>>` delta, `<`/`2>`/`&>` head),
 captures heredoc/here-string inline, captures `$(…)` output, and **tees every

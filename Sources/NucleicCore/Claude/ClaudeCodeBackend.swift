@@ -2380,8 +2380,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                 nativeType: nil)
             // `killall` exits non-zero when NotificationCenter isn't running (nothing to clear) — that's
             // a success for our purposes, so swallow it and report exit 0 with an empty banner list.
+            // Not background work: this rides the computer-use flow (its effect is on the watched
+            // screen), so it must not flip the monitor's "Working in the background…" overlay on.
             let result = try await manager.run(
-                name: name, command: "killall NotificationCenter", workdir: nil)
+                name: name, command: "killall NotificationCenter", workdir: nil,
+                asBackgroundWork: false)
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))

@@ -194,38 +194,48 @@ import Testing
 
     // MARK: - Shell selection (docs/NASH.md §7.5)
 
-    @Test func shellInvocationPrefersNashAndHonorsEscapeHatches() {
+    @Test func shellInvocationDefaultsToZshAndRunsNashOnlyWhenAsked() {
         let nash = "/usr/local/bin/nash"
-        // nash present → nash -lc with the spool env wired in.
-        let picked = ExecSession.shellInvocation(
+        // A bare request stays on zsh even with nash installed — the activation gate is host-side
+        // (docs/NASH.md §7.5), so binary presence alone must never flip the shell.
+        let bare = ExecSession.shellInvocation(
             request: [:], command: "echo hi", nashPath: nash, environment: ["A": "1"],
             isExecutable: { $0 == nash })
+        #expect(bare.path == "/bin/zsh")
+        #expect(bare.args == ["-c", "echo hi"])
+        #expect(bare.environment[ShellSpool.spoolEnvKey] == nil)
+
+        // The host's explicit shell:"nash" opts in → nash -lc with the spool env wired in.
+        let picked = ExecSession.shellInvocation(
+            request: [AgentWire.Exec.shellKey: "nash"], command: "echo hi", nashPath: nash,
+            environment: ["A": "1"], isExecutable: { $0 == nash })
         #expect(picked.path == nash)
         #expect(picked.args == ["-lc", "echo hi"])
         #expect(picked.environment[ShellSpool.spoolEnvKey] == ShellSpool.defaultDir)
         #expect(picked.environment[ShellSpool.captureEnvKey] == "tap")
 
-        // Absent binary → zsh, untouched env.
+        // shell:"nash" with no binary installed degrades to zsh, untouched env.
         let absent = ExecSession.shellInvocation(
-            request: [:], command: "echo hi", nashPath: nash, environment: ["A": "1"],
-            isExecutable: { _ in false })
+            request: [AgentWire.Exec.shellKey: "nash"], command: "echo hi", nashPath: nash,
+            environment: ["A": "1"], isExecutable: { _ in false })
         #expect(absent.path == "/bin/zsh")
         #expect(absent.args == ["-c", "echo hi"])
         #expect(absent.environment[ShellSpool.spoolEnvKey] == nil)
 
-        // The per-request zsh escape hatch and the kill switch both force zsh even with nash present.
+        // The explicit zsh value and the kill switch both mean zsh — the kill switch even when the
+        // host asked for nash.
         let escaped = ExecSession.shellInvocation(
             request: [AgentWire.Exec.shellKey: "zsh"], command: "x", nashPath: nash,
             environment: [:], isExecutable: { _ in true })
         #expect(escaped.path == "/bin/zsh")
         let disabled = ExecSession.shellInvocation(
-            request: [:], command: "x", nashPath: nash,
+            request: [AgentWire.Exec.shellKey: "nash"], command: "x", nashPath: nash,
             environment: ["NUCLEIC_NASH_DISABLE": "1"], isExecutable: { _ in true })
         #expect(disabled.path == "/bin/zsh")
 
         // An existing capture preference is preserved, not clobbered to tap.
         let meta = ExecSession.shellInvocation(
-            request: [:], command: "x", nashPath: nash,
+            request: [AgentWire.Exec.shellKey: "nash"], command: "x", nashPath: nash,
             environment: [ShellSpool.captureEnvKey: "meta"], isExecutable: { _ in true })
         #expect(meta.environment[ShellSpool.captureEnvKey] == "meta")
     }
