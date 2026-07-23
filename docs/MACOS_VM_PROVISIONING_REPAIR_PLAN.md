@@ -1,6 +1,7 @@
 # macOS VM base-image provisioning repair
 
-**Status:** implementation complete; live macOS 27 validation pending
+**Status:** the three-pass sequence is wired, but the mandatory MDM pass does not complete on a live
+guest — see "Enrollment-pass repair" below, which is the active workstream.
 **Opened:** 2026-07-23
 
 ## Objective
@@ -219,3 +220,237 @@ A base is releasable only when a clean macOS 27 build proves:
   UAMDM classifier, persisted-status/recipe gate, clone admission, and production-shaped mount probe.
 - The Swift suites still require an approved macOS toolchain run. The MDM protocol's synthetic TLS
   drain does not substitute for the P2 real macOS guest/`mdmclient` release gate.
+
+---
+
+# Enrollment-pass repair
+
+**Opened:** 2026-07-23 (second investigation)
+**Symptom:** OS setup completes and the base is left account-provisioned with a reachable agent, but
+the toolchain pass never starts. Phase 2 (`mdmPolicyPass`) throws, and its `catch` in
+`provisionAndFinalize` is fail-closed, so phase 3 is never reached.
+
+## Findings
+
+Grouped by whether they are unambiguous from the source alone or depend on live macOS behavior that
+has not yet been reproduced here.
+
+### Blockers in the enrollment pass
+
+1. **`mdm-enroll.sh` runs `open` as root.** `MacVMEngine+MDM.swift` invokes the whole script with
+   `sudo /bin/bash`, and `MDMServerController.enrollScript()` ends with `open "$PROFILE"` under
+   `set -euo pipefail`. Either `open` returns non-zero and `set -e` aborts before
+   `MDM_ENROLL_STAGED` is echoed, or it succeeds and registers the downloaded profile for **root**,
+   so System Settings running as the agent account has nothing to approve. Only the `/etc/hosts`
+   write and `security add-trusted-cert` need root.
+2. **The Device Management pane is opened with a pre-Ventura identifier.**
+   `x-apple.systempreferences:com.apple.preferences.configurationprofiles` is the legacy `.prefPane`
+   id; System Settings on macOS 13+ uses `com.apple.Profiles-Settings.extension`. An unrecognized
+   anchor leaves Settings on its default pane, so the classifier never sees the enrollment row.
+3. **The approval loop's budget is ~20 seconds.** `for _ in 0..<16` with a 1.25 s sleep has to cover
+   System Settings cold launch, locating the row, the Install sheet, the authentication sheet, and
+   the profile actually installing plus `mdmclient`'s `Authenticate`/`TokenUpdate`. `approvalTimeout`
+   (120 s) is not applied to this loop at all — only to `waitForDrain`.
+4. **The MDM pass never brings the surface on-screen.** `MacVMSurfaceHost` documents that on-screen
+   rendering stays live "even when programmatic framebuffer captures come back blank (a known recent-
+   guest quirk)". The minimal and full passes both honor `baseObserverRequested`; `mdmPolicyPass`
+   only calls `attach`. Blank captures burn the entire (already too short) budget and surface as
+   "stopped on an unrecognized screen" with an empty `recognizedText` list.
+5. **The authentication classifier requires text the sheet does not render.**
+   `uamdmApprovalAction` requires `contains(expectedUser)` — the account *short* name — in addition
+   to both SecurityAgent phrases. The modern sheet for an admin console user shows the icon, the
+   phrases, and a Password field, with no account name. `.authenticate` is therefore never returned
+   and the password is never typed.
+6. **`.installed` can fire as a false positive.** A stray "Installed" anywhere in the capture, next
+   to the enrollment profile's display name, terminates the approval loop as successful. The drain
+   then times out at 120 s with no indication that the GUI step silently no-op'd.
+
+### Protocol bugs that would break enrollment even with a working GUI
+
+7. **The profile advertises a capability the server does not implement.**
+   `MDMEnrollmentProfile` sets `ServerCapabilities: ["com.apple.mdm.per-user-connections"]`, which
+   tells macOS to open the per-user channel and send user-scoped check-ins.
+8. **Any check-in message type outside the hardcoded three returns HTTP 400.**
+   `MDMCheckInMessage.parse` throws `unsupported` for anything but `Authenticate`/`TokenUpdate`/
+   `CheckOut`, and `handleCheckIn` maps that to `400`. Real enrollment also sends
+   `SetBootstrapToken`/`GetBootstrapToken` and — because of (7) — `UserAuthenticate`. A 400 on the
+   check-in channel is a hard enrollment failure.
+9. **Every certificate the CA issues carries serial 2.** `MDMCertificateAuthority.nextSerial` is a
+   `let` on a struct and never advances. The device identity and the TLS server leaf share
+   issuer+serial, and `issueServerCertificate` runs on *every* `NucleicMDMServer.start()` with a
+   fresh key but the same serial, each pushed through `SecPKCS12Import`. Keychain certificate
+   uniqueness is (type, issuer, serial), so a repeat run can fail the import and throw before the
+   pass ever touches the guest. The existing `testUniqueSerials` documents the collision rather than
+   catching it.
+
+### Correctness and gating
+
+10. **`mdmPolicyPass` has no login recovery and misattributes its failure.** The agent's LaunchAgent
+    is `LimitLoadToSessionType: Aqua`, so a guest that did not auto-login never loads it; the minimal
+    pass deliberately treats `sysadminctl -autologin set` as best-effort. The resulting error is
+    `MacVMError.appInstallFailed("the base image's in-guest agent never answered…")`, which reads as
+    an app-install failure inside "mandatory MDM enrollment/policy verification failed".
+11. **The profile inventory check can produce a false negative.**
+    `missingInstalledProfileIdentifiers` drains `profiles show -output stdout-xml` through
+    `drainLines`, whose 64 KB cap silently drops later lines with no truncation marker.
+12. **`mdm-state.json` is written before enrollment is proven.** `loadOrCreateMDMController` persists
+    a fresh CA immediately, so every failed attempt leaves a file that satisfies the stamp gate's
+    `fileExists` check.
+13. **Enroll-step stdout is discarded from the failure message** — the enroll script writes all of its
+    progress there, and only `stderr.suffix(400)` is surfaced.
+14. **`defer { Task { await server.stop() } }`** detaches listener teardown from the function's
+    lifetime, so the port can still be bound when a retry starts.
+15. **`exact("Install…")`** expects U+2026; Vision commonly returns three periods.
+
+Not a defect: `lowest(_:)` is correct. Vision's `boundingBox` is bottom-left origin, so the visually
+lowest box has the smallest `midY`, which is what `min { $0.midY < $1.midY }` returns.
+
+### Confidence
+
+(3), (4), (6), (9), (11), (12), (13), (14) are unambiguous from the source. (1), (2), (5), (8) are
+read off the code plus documented macOS behavior and have not been reproduced against a live guest —
+Workstream 0 exists to make the next run settle them with evidence.
+
+## Sequencing rationale
+
+Live macOS 27 runs are the scarce resource: a full rebuild is ~40 minutes and currently yields one
+bit of information. Observability therefore lands first, so one run tells us everything. The GUI and
+protocol fixes then land together rather than serially — a working GUI flow still ends in a 400
+mid-handshake without Workstream 2, and the protocol is unreachable without Workstream 1.
+
+## Workstream 0 — make the next run diagnosable
+
+- [x] 0.1 Persist the MDM protocol transcript beside the base (`Diagnostics/MDM/`): method, path,
+      `MessageType`/`Status`, `CommandUUID`, response code, and the leading bytes of any body that
+      fails to parse. Distinguishes "device never connected" from "device connected and we 400'd it".
+- [x] 0.2 Capture every approval-loop iteration (screenshot + recognized text), not only the last
+      frame, so a blank framebuffer is visually obvious and a wording mismatch is readable.
+- [x] 0.3 Include the guest enroll step's stdout in its failure message.
+- [x] 0.4 Make `awaitAgentReady(onInstance:)` throw `.agentUnavailable` with a caller-supplied label
+      instead of `.appInstallFailed`.
+- [x] 0.5 Behind a debug default, keep the guest running with the observer visible when the MDM pass
+      fails, so it can be inspected live instead of only post-mortem.
+- [x] 0.6 A fast re-run entry point for the MDM pass alone — no restore, no phases 1/3. Turns a
+      40-minute cycle into roughly three minutes; the highest-leverage item in the plan.
+
+### Implementation checkpoint — Workstream 0
+
+- `MacVMEngine.MDMDiagnosticsRecorder` (`MacVMEngine+MDMDiagnostics.swift`) collects one attempt under
+  `<base>/Diagnostics/MDM/run-<label>-<token>/`: a `transcript.log` interleaving the server's protocol
+  lines with the orchestration's own step notes, per-iteration approval frames, and `approval.json`.
+  It replaces the previous single-JPEG record, retains the newest five runs, and is best-effort
+  throughout — losing evidence must never be why a base build fails.
+- Frame images are budgeted (40 per run) and written only when they can carry new information: the
+  first frame, a changed classified state, a frame we acted on, and any frame that recognized nothing.
+  Recognized text is always recorded. A capture the surface cannot produce at all is now its own
+  frame rather than a silent `continue`.
+- The approval failure distinguishes "every capture recognized nothing" (the guest framebuffer is
+  blank to the host surface) from "the screen rendered and we did not recognize it". Those have
+  opposite fixes and previously produced the same sentence.
+- `NucleicMDMServer` logs every request before interpreting it, and logs a bounded, single-line
+  preview of any body that fails to parse. Whether the guest reached the listener at all was not
+  recoverable from the old per-message logging, which only fired after a successful parse.
+- The MDM pass now honors `baseObserverRequested` like the other two provisioning boots; it was the
+  only invisible one, and the one most likely to need watching.
+- `MacVMSettings.holdBaseOnMDMFailure` (`defaults write … -bool YES`) keeps a failed pass's guest
+  running, on-screen, and still attached to its staged share. `MacVMEngine.heldDiagnosticInstances`
+  retains the instance (its only owner) and pins `baseIsBusy`, so nothing clones a live-mutating disk.
+- **Deviation from the plan as written:** 0.6 landed as
+  `MacVMEngine.revalidateBaseMDMPolicy()` / `MacVMManager.revalidateBaseMDMPolicy()` rather than as an
+  extension to `Sources/mdm-spike`. The spike is a headless CLI with no AppKit `MacVMSurfaceHost`, so
+  it cannot drive the UAMDM approval at all — the very step under repair. Running the loop inside the
+  app exercises the identical Mode A path (same surface, same direct-instance exec channel, same
+  verification). It deliberately does not stamp the provisioning recipe: the toolchain and readiness
+  passes have not run, so success means "enrollment works", not "this base is publishable".
+- Unrelated pre-existing failure fixed while verifying: `baseBundleKeepsMDMCredentialsHostSideBesideMetadata`
+  compared `mdmStateURL.deletingLastPathComponent()` (a directory URL) against a non-directory `root`
+  URL. The product code was correct; the assertion now compares paths.
+- Verification: `swift build` clean across all targets; `MacVM` suites 139/139 and `NucleicMDMTests`
+  34/34 pass, including new coverage for the body preview, the guest-output formatters, and the
+  approval state labels.
+
+## Workstream 1 — enrollment-pass blockers
+
+- [ ] 1.1 Run the enroll script unprivileged and `sudo` only the hosts pin and the CA trust step, so
+      `open` registers the profile for the console user. Assert the console user is the agent account
+      (which doubles as the auto-login canary) and report a non-zero `open` rather than swallowing it.
+- [ ] 1.2 Try an ordered list of System Settings pane identifiers (`com.apple.Profiles-Settings.extension`,
+      `com.apple.settings.PrivacySecurity.extension`, then the legacy id), advancing when nothing is
+      recognized, and record which worked. Mirrors the existing `nudgeMDMCheckIn` candidate pattern.
+- [ ] 1.3 Bound the approval loop by `approvalTimeout` (raised to 300 s) rather than 16 iterations,
+      republish per-state progress, and treat an unchanged fingerprint for ~60 s as its own failure.
+- [ ] 1.4 Force the surface on-screen for the duration of the approval loop and restore the prior
+      state afterward; honor `baseObserverRequested` like the other passes; fail fast on N consecutive
+      captures with zero recognized lines.
+- [ ] 1.5 Drop `contains(expectedUser)` from the authentication classifier and accept the known
+      phrasings. The safety property stays what it already is: credentials submitted at most once,
+      with both a Password label and a submit control required in the same capture. Accept `Install...`
+      alongside `Install…`.
+- [ ] 1.6 Make guest state the success signal: OCR drives actions only, and the loop terminates on
+      `verifyEnrolled`. Tighten `verifyEnrolled` so Mode A requires *User Approved* rather than also
+      accepting a bare `MDM enrollment: Yes`.
+
+## Workstream 2 — MDM protocol conformance
+
+- [ ] 2.1 Remove `ServerCapabilities` from the enrollment profile.
+- [ ] 2.2 Never 400 the check-in channel: add an `other(type:udid:)` case, ack unknown types with an
+      empty 200, and reserve 400 for a body that is not a property list (logging its prefix).
+- [ ] 2.3 Regression-test both; they are Linux-runnable in `NucleicMDMTests`.
+
+## Workstream 3 — CA and TLS identity correctness
+
+- [ ] 3.1 Issue leaves with a fresh 16-byte random serial (RFC 5280 §4.1.2.2 permits 20 octets).
+      Guarantees uniqueness across issuance and reloads without making the struct mutable or changing
+      the persisted shape; `Persisted.nextSerial` stays for compatibility and becomes vestigial.
+      Replace `testUniqueSerials` with one that asserts distinctness.
+- [ ] 3.2 Import the TLS identity into a temporary per-start keychain and delete it in `stop()`,
+      instead of accumulating identities in the default keychain.
+- [ ] 3.3 Await `server.stop()` on both the success and throw paths.
+
+## Workstream 4 — verification and gating
+
+- [ ] 4.1 Check the profile inventory in the guest (one `PRESENT:<identifier>` line per hit) instead
+      of draining a large XML document through a silently truncating cap.
+- [ ] 4.2 Persist MDM state only after verification, and strengthen the stamp gate from `fileExists`
+      to "state parses and its `profileIdentifiers` match the required set".
+- [ ] 4.3 Recover from a missing auto-login: have the minimal pass read back the effective auto-login
+      user and fail there, and let the MDM pass answer a *recognized* login window once. Same
+      fail-closed discipline — an unrecognized screen receives no input.
+
+## Workstream 5 — escape hatch
+
+`MacVMSurfaceHost.presentOperatorAssist(name:visible:)` already exists and is unused here. If the
+UAMDM flow still cannot be driven unattended after Workstreams 1–4, the approval loop's terminal
+state becomes "present the assist window and wait, bounded, for a human to click Install" rather than
+failing the build. Base builds are rare and already operator-initiated, so a one-click hand-off is a
+better outcome than a failed build, and it decouples shipping a working base from winning the OCR
+fight. Wire it opt-in first (`nucleic.macvm.mdmOperatorAssist`), then decide from live evidence
+whether it becomes the default. The SIP-off lane (provisioner Phase 7c/d) remains the deeper
+fallback, but it flips the base's security posture and is a last resort.
+
+## Test plan
+
+Linux-runnable (`NucleicMDMTests`), no toolchain gate:
+
+- unknown check-in `MessageType` → 200 empty (2.2)
+- the enrollment profile carries no `ServerCapabilities` (2.1)
+- two leaves from one CA have distinct serials; the root is serial 1 (3.1)
+- `enrollScript()` invokes `open` unprivileged and `sudo`s only the hosts pin and CA trust (1.1)
+- the classifier accepts an auth sheet lacking the account name, and a bare "Installed" does not
+  terminate the loop (1.5, 1.6)
+- `verifyEnrolled` rejects `MDM enrollment: Yes` without *User Approved* (1.6)
+- the inventory command emits one `PRESENT:` line per installed profile (4.1)
+
+Host-side (`NucleicCoreTests`, needs an approved macOS run):
+
+- back-to-back `MDMTLSIdentity.serverIdentity` calls both succeed (3.2)
+- pane-candidate ordering and the guest inventory command shape (1.2, 4.1)
+
+Live macOS 27: the P2 checklist above, run through the `mdm-spike` loop (0.6) until it passes twice
+consecutively, then once end to end through `buildBaseImage`.
+
+## Rollout
+
+No on-disk format changes, so the provisioning recipe stays at **v8** and existing bases need no
+forced rebuild beyond what v8 already triggers. On landing, close the relevant
+`docs/MACOS_VM_MDM.md` §8 spikes with facts from the transcript rather than assumptions.

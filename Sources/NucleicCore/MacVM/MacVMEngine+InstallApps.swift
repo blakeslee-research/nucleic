@@ -143,7 +143,7 @@ extension MacVMEngine {
             throw MacVMError.appInstallFailed("could not boot the base image: \(error)")
         }
         do {
-            try await awaitAgentReady(onInstance: instance)
+            try await awaitAgentReady(onInstance: instance, label: "base-app-install")
             baseMaintenance = MacVMMaintenanceInfo(
                 name: "base-app-install", os: .macOS, activity: "Installing apps…", booting: false)
             // Bound the vsock copy so a wedged guest can't hang the whole operation — and leave the
@@ -270,9 +270,17 @@ extension MacVMEngine {
     /// Wait (bounded) until the agent in `instance` answers a vsock `ping` — the instance-based twin of
     /// ``awaitAgentReady(name:)`` for a VM booted outside the `live` registry (the base injection).
     /// Shared by the app and common-package base injectors (`MacVMEngine+InstallPackages.swift`).
-    func awaitAgentReady(onInstance instance: MacVMInstance, timeout: TimeInterval = 300)
-        async throws
-    {
+    ///
+    /// `label` names the pass that is waiting. The failure is `agentUnavailable`, not
+    /// `appInstallFailed`: every caller but the app injector is doing something else entirely, and an
+    /// MDM pass reporting "the base image's in-guest agent never answered" as an *app install* failure
+    /// sent the last investigation looking in the wrong file. The overwhelmingly common cause is that
+    /// the guest did not auto-login — the agent's LaunchAgent is `LimitLoadToSessionType: Aqua`, so it
+    /// does not exist at the login window — and the message now says so.
+    func awaitAgentReady(
+        onInstance instance: MacVMInstance, label: String = "base",
+        timeout: TimeInterval = 300
+    ) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if let box = try? await withAgentTimeout(seconds: 5, {
@@ -289,8 +297,10 @@ extension MacVMEngine {
             }
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
-        throw MacVMError.appInstallFailed(
-            "the base image's in-guest agent never answered within the boot deadline")
+        throw MacVMError.agentUnavailable(
+            "the in-guest agent never answered a vsock ping during \"\(label)\" within "
+                + "\(Int(timeout))s. The agent runs as an Aqua LaunchAgent, so the usual cause is a "
+                + "guest that did not auto-login into the agent account.")
     }
 
     /// Cleanly power the injection guest off (so the base disk quiesces before it's cloned again):

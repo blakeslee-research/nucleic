@@ -229,11 +229,26 @@ public actor MacVMEngine {
     /// ``baseMaintenanceVM()``.
     var baseMaintenance: MacVMMaintenanceInfo?
 
+    /// Guests deliberately kept alive past a failed maintenance pass so a developer can look at the
+    /// screen that defeated it (``MacVMSettings/holdBaseOnMDMFailure``). Retained here because the
+    /// pass's local `MacVMInstance` is the VM's only owner — letting it go would power the guest off,
+    /// which is exactly what the hold exists to prevent. Empty in every ordinary run, and never
+    /// populated unless the developer default is set.
+    #if arch(arm64)
+    var heldDiagnosticInstances: [MacVMInstance] = []
+    #endif
+
     /// The base disk is being written (a build/provisioning pass, a Recovery session, or an app
     /// injection), so it must not be read for a copy-on-write clone right now (a torn read would
     /// corrupt the clone).
     var baseIsBusy: Bool {
-        baseBuilding || baseRecoveryActive || baseAppInstalling
+        #if arch(arm64)
+        // A held diagnostic guest still has the base disk open read-write, so it counts as busy for
+        // exactly the same reason a build does — otherwise a clone cut during the hold reads a
+        // live-mutating disk.
+        if !heldDiagnosticInstances.isEmpty { return true }
+        #endif
+        return baseBuilding || baseRecoveryActive || baseAppInstalling
     }
 
     /// Host-side computer-use surface (VZVirtualMachineView framebuffer capture + HID injection),

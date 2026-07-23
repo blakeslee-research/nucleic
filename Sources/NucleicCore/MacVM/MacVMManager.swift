@@ -622,6 +622,20 @@ public actor MacVMManager {
         try await engine.deleteBaseImage(includingRestoreImages: includingRestoreImages)
     }
 
+    /// Re-run only the mandatory MDM enrollment/policy pass against the already-built base — the fast
+    /// iteration loop for the enrollment repair (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md). Minutes
+    /// rather than the ~40 a full rebuild costs, and it exercises the identical Mode A code path.
+    /// Does **not** stamp the provisioning recipe: the toolchain and readiness passes have not run, so
+    /// a success means "enrollment works", not "this base is publishable".
+    @discardableResult
+    public func revalidateBaseMDMPolicy() async throws -> MacVMEngine.MDMOutcome {
+        #if arch(arm64)
+        return try await engine.revalidateBaseMDMPolicy()
+        #else
+        throw MacVMError.unavailable(MacVMEngine.unsupportedReason ?? "requires Apple silicon")
+        #endif
+    }
+
     // MARK: - Linux base image
 
     /// Kick off (or no-op if already built) the golden **Linux** base image build (download kernel +

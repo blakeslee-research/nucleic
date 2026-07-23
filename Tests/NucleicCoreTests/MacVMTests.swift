@@ -350,7 +350,9 @@ import Testing
     @Test func baseBundleKeepsMDMCredentialsHostSideBesideMetadata() {
         let bundle = MacVMBundle(root: URL(fileURLWithPath: "/tmp/example.bundle"))
         #expect(bundle.mdmStateURL.lastPathComponent == "mdm-state.json")
-        #expect(bundle.mdmStateURL.deletingLastPathComponent() == bundle.root)
+        // Compare paths, not URLs: `deletingLastPathComponent()` returns a directory URL (trailing
+        // slash) while `root` here does not, and URL equality is literal about that distinction.
+        #expect(bundle.mdmStateURL.deletingLastPathComponent().path == bundle.root.path)
         #expect(bundle.mdmStateURL != bundle.metadataURL)
         #expect(bundle.mdmDiagnosticsURL.path.hasSuffix("/Diagnostics/MDM"))
     }
@@ -1661,6 +1663,49 @@ import Testing
             #expect(entries.count == 1)
             #expect(entries[0]["CodeRequirement"] as? String == requirement)
         }
+    }
+
+    // MARK: - MDM failure diagnostics (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md, Workstream 0)
+
+    @Test func guestOutputSummaryKeepsBothStreams() {
+        // The enroll script narrates on stdout and fails on stderr, so a message built from either
+        // alone loses half the story — which is how the "exit 0 but no marker" case went unexplained.
+        let summary = MacVMEngine.boundedGuestOutput(
+            stdout: "[mdm-enroll] pinned nucleic-mdm.host -> 192.168.64.1\n",
+            stderr: "LSOpenURLsWithRole() failed\n")
+        #expect(summary.contains("stdout: [mdm-enroll] pinned"))
+        #expect(summary.contains("stderr: LSOpenURLsWithRole"))
+    }
+
+    @Test func guestOutputSummaryIsBoundedAndNamesAnEmptyResult() {
+        let long = String(repeating: "x", count: 5_000)
+        let summary = MacVMEngine.boundedGuestOutput(stdout: long, stderr: "", limit: 100)
+        #expect(summary.count < 200)
+        #expect(MacVMEngine.boundedGuestOutput(stdout: "  \n", stderr: "") == "no output")
+    }
+
+    @Test func indentedGuestOutputLabelsOnlyTheStreamsThatProducedText() {
+        let both = MacVMEngine.indentedGuestOutput(stdout: "one\ntwo", stderr: "bad")
+        #expect(both.contains("  stdout:\n    one\n    two"))
+        #expect(both.contains("  stderr:\n    bad"))
+        let outOnly = MacVMEngine.indentedGuestOutput(stdout: "one", stderr: "   ")
+        #expect(!outOnly.contains("stderr"))
+        #expect(MacVMEngine.indentedGuestOutput(stdout: "", stderr: "") == "  (no output)")
+    }
+
+    @Test func approvalStateLabelsAreDistinctAndStable() {
+        // These strings are the transcript's state column; a collision would make two different
+        // screens indistinguishable in the one artifact a failed live run leaves behind.
+        let labels = [
+            MacVMEngine.stateLabel(.openEnrollmentProfile(.zero)),
+            MacVMEngine.stateLabel(.install(.zero)),
+            MacVMEngine.stateLabel(.authenticate(passwordLabel: .zero, submit: .zero)),
+            MacVMEngine.stateLabel(.installed),
+            MacVMEngine.stateLabel(.unknown),
+        ]
+        #expect(Set(labels).count == labels.count)
+        #expect(labels.allSatisfy { !$0.isEmpty && !$0.contains(" ") })
+        #expect(MacVMEngine.stateLabel(.unknown) == "unknown")
     }
 
     @Test func configurationProfileIdentifierRejectsNestedOrMalformedPayloads() throws {
