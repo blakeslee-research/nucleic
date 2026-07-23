@@ -505,6 +505,9 @@ Extends the existing `/command-event` family with a new endpoint `POST /shell-ev
   "type": "shell-batch",
   "source": "nash",
   "sessionId": "…",            // NUCLEIC_SESSION_ID
+  "environmentKind": "agent",  // agent | host | mac-vm | linux-vm | container | app
+  "environmentId": "agent",    // stable picker identity within the session
+  "environmentLabel": "Agent", // operator-facing Nash Viewer label
   "shellId": "…",              // random per nash process; correlates events
   "parentShell": "…|null",     // shellId inherited via env → process tree of shells
   "events": [

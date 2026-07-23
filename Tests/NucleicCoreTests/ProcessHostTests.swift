@@ -171,6 +171,40 @@ import Testing
         #expect(!ClaudeCodeBackend.isBackgroundWaitCutoff("npm warn deprecated foo@1.0.0"))
     }
 
+    /// A provider-native background completion is injected back into Claude as a synthetic message.
+    /// If it arrives after the apparent final answer, Claude runs again and the chat looks like it
+    /// restarted itself. Block every native scheduling entry point while leaving ordinary foreground
+    /// Bash and non-creating cron operations alone.
+    @Test func rejectsNativeBackgroundCallbacksThatCanRestartAnAnsweredSession() {
+        let backgroundBash: JSONValue = [
+            "command": "sleep 60; echo done",
+            "run_in_background": true,
+        ]
+        #expect(
+            ClaudeCodeBackend.nativeBackgroundToolDenial(
+                toolName: "Bash", input: backgroundBash) != nil)
+        #expect(
+            ClaudeCodeBackend.nativeBackgroundToolDenial(
+                toolName: "ScheduleWakeup", input: [:]) != nil)
+        #expect(
+            ClaudeCodeBackend.nativeBackgroundToolDenial(
+                toolName: "CronCreate", input: [:]) != nil)
+
+        #expect(
+            ClaudeCodeBackend.nativeBackgroundToolDenial(
+                toolName: "Bash", input: ["command": "swift test"]) == nil)
+        #expect(
+            ClaudeCodeBackend.nativeBackgroundToolDenial(
+                toolName: "Bash",
+                input: ["command": "swift test", "run_in_background": false]) == nil)
+        #expect(
+            ClaudeCodeBackend.nativeBackgroundToolDenial(
+                toolName: "CronList", input: [:]) == nil)
+        #expect(
+            ClaudeCodeBackend.nativeBackgroundToolDenial(
+                toolName: "CronDelete", input: [:]) == nil)
+    }
+
     /// A pipeline ending in a non-follow `tail` withholds output until EOF, so the stall monitor must
     /// discount output-idle for it. A following `tail -f`, a non-terminal `tail`, `head`, and plain
     /// commands do not qualify.

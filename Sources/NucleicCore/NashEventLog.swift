@@ -2,6 +2,72 @@ import Foundation
 import Observation
 import NucleicProtocol
 
+/// The execution environment whose nash process emitted an event.
+///
+/// `id` is stable within a session and backs the Nash Viewer's picker. `label` is deliberately
+/// operator-facing: the session's primary process is always "Agent" even when that process itself
+/// happens to be sandboxed in Nucleic's managed container.
+public struct NashEnvironment: Sendable, Hashable {
+    public enum Kind: String, Sendable, Hashable, CaseIterable {
+        case agent
+        case host
+        case macVM = "mac-vm"
+        case linuxVM = "linux-vm"
+        case container
+        case app
+    }
+
+    public let kind: Kind
+    public let id: String
+    public let label: String
+
+    public init(kind: Kind, id: String, label: String) {
+        self.kind = kind
+        self.id = id
+        self.label = label
+    }
+
+    public static let agent = NashEnvironment(kind: .agent, id: "agent", label: "Agent")
+    public static let host = NashEnvironment(kind: .host, id: "host", label: "Host")
+
+    public static func macVM(name: String) -> NashEnvironment {
+        NashEnvironment(kind: .macVM, id: "mac-vm:\(name)", label: "macOS VM")
+    }
+
+    public static func linuxVM(name: String) -> NashEnvironment {
+        NashEnvironment(kind: .linuxVM, id: "linux-vm:\(name)", label: "Linux VM")
+    }
+
+    public static func container(name: String) -> NashEnvironment {
+        NashEnvironment(kind: .container, id: "container:\(name)", label: name)
+    }
+
+    public static func app(origin: String, label: String = "App") -> NashEnvironment {
+        NashEnvironment(kind: .app, id: "app:\(origin)", label: label)
+    }
+
+    /// Rebuild attribution supplied by nash's batch envelope. Unknown future kinds are ignored so
+    /// an updated guest cannot make an older host reject otherwise-valid shell events.
+    static func fromWire(kind: String?, id: String?, label: String?) -> NashEnvironment? {
+        guard let rawKind = kind, let kind = Kind(rawValue: rawKind),
+            let id, !id.isEmpty, let label, !label.isEmpty
+        else { return nil }
+        return NashEnvironment(kind: kind, id: id, label: label)
+    }
+
+    public var sortKey: String {
+        let rank: Int = switch kind {
+        case .agent: 0
+        case .host: 1
+        case .macVM: 2
+        case .linuxVM: 3
+        case .container: 4
+        case .app: 5
+        }
+        return "\(rank)-\(label.lowercased())-\(id)"
+    }
+}
+
 /// One emission from the nash agent shell, flattened for display (docs/NASH.md §5).
 ///
 /// `MCPApprovalServer.ShellReportCall.Kind` is the wire shape — an associated-value enum, one
@@ -44,6 +110,7 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
     public let seq: UInt64
     public let at: Date
     public let sessionID: SessionID
+    public let environment: NashEnvironment
     public let kind: Kind
     /// The one-line statement of what nash observed (`git status` / `> out.txt (1.2 KB)`).
     public let summary: String
@@ -61,12 +128,14 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
     public var id: UInt64 { seq }
 
     public init(
-        seq: UInt64, at: Date, sessionID: SessionID, kind: Kind, summary: String,
+        seq: UInt64, at: Date, sessionID: SessionID, environment: NashEnvironment = .agent,
+        kind: Kind, summary: String,
         detail: String? = nil, preview: String? = nil, bytes: Int? = nil, truncated: Bool = false
     ) {
         self.seq = seq
         self.at = at
         self.sessionID = sessionID
+        self.environment = environment
         self.kind = kind
         self.summary = summary
         self.detail = detail
@@ -95,6 +164,9 @@ public final class NashEventLog {
     public private(set) var eventsBySession: [SessionID: [NashEvent]] = [:]
     /// Lifetime counts per session per kind, unaffected by trimming or `clear`.
     public private(set) var totalsBySession: [SessionID: [NashEvent.Kind: Int]] = [:]
+    /// Emitters seen during this session, unaffected by ring trimming or `clear`, so an otherwise
+    /// quiet VM/container remains selectable after a burst of agent events rolls its rows away.
+    public private(set) var environmentsBySession: [SessionID: Set<NashEnvironment>] = [:]
     /// Max retained events per session.
     public let capacity: Int
 
@@ -107,6 +179,11 @@ public final class NashEventLog {
     /// This session's retained emissions, oldest first.
     public func events(for sessionID: SessionID) -> [NashEvent] {
         eventsBySession[sessionID] ?? []
+    }
+
+    /// Environments that have emitted during this session, in picker order.
+    public func environments(for sessionID: SessionID) -> [NashEnvironment] {
+        Array(environmentsBySession[sessionID] ?? []).sorted { $0.sortKey < $1.sortKey }
     }
 
     /// How many emissions of `kind` this session has produced since launch, including trimmed ones.
@@ -122,9 +199,12 @@ public final class NashEventLog {
     /// Record one emission, projecting the wire `Kind` onto the flat row shape.
     @discardableResult
     public func record(
-        sessionID: SessionID, call: MCPApprovalServer.ShellReportCall, at: Date = Date()
+        sessionID: SessionID, call: MCPApprovalServer.ShellReportCall,
+        environment: NashEnvironment? = nil, at: Date = Date()
     ) -> NashEvent {
-        let event = Self.project(seq: nextSeq, at: at, sessionID: sessionID, kind: call.kind)
+        let event = Self.project(
+            seq: nextSeq, at: at, sessionID: sessionID,
+            environment: environment ?? call.environment ?? .agent, kind: call.kind)
         nextSeq += 1
         var bucket = eventsBySession[sessionID] ?? []
         bucket.append(event)
@@ -133,6 +213,7 @@ public final class NashEventLog {
         }
         eventsBySession[sessionID] = bucket
         totalsBySession[sessionID, default: [:]][event.kind, default: 0] += 1
+        environmentsBySession[sessionID, default: []].insert(event.environment)
         return event
     }
 
@@ -145,6 +226,7 @@ public final class NashEventLog {
     public func forget(sessionID: SessionID) {
         eventsBySession.removeValue(forKey: sessionID)
         totalsBySession.removeValue(forKey: sessionID)
+        environmentsBySession.removeValue(forKey: sessionID)
     }
 
     // MARK: - Projection
@@ -153,15 +235,17 @@ public final class NashEventLog {
     // (and callable) without hopping to the main actor.
 
     nonisolated static func project(
-        seq: UInt64, at: Date, sessionID: SessionID, kind: MCPApprovalServer.ShellReportCall.Kind
+        seq: UInt64, at: Date, sessionID: SessionID, environment: NashEnvironment = .agent,
+        kind: MCPApprovalServer.ShellReportCall.Kind
     ) -> NashEvent {
         func event(
             _ k: NashEvent.Kind, _ summary: String, detail: String? = nil, preview: String? = nil,
             bytes: Int? = nil, truncated: Bool = false
         ) -> NashEvent {
             NashEvent(
-                seq: seq, at: at, sessionID: sessionID, kind: k, summary: summary, detail: detail,
-                preview: preview, bytes: bytes, truncated: truncated)
+                seq: seq, at: at, sessionID: sessionID, environment: environment, kind: k,
+                summary: summary, detail: detail, preview: preview, bytes: bytes,
+                truncated: truncated)
         }
 
         switch kind {

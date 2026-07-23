@@ -979,7 +979,7 @@ import Testing
     @Test func provisionBootstrapScriptIsNetworkFreeAndReportsStatus() {
         // The host-composed bootstrap the guest runs via HID: reads the password from the share,
         // runs the provisioner, and writes a CODE/SIP/APP/LA/TCC readback + powers off. No network.
-        let script = MacVMEngine.provisionBootstrapScript(user: "agent")
+        let script = MacVMEngine.provisionBootstrapScript(user: "agent", mountTag: nil)
         #expect(script.contains("touch \"$SHARE/STARTED\""))              // "running" sentinel
         #expect(script.contains("cat \"$SHARE/password\""))               // no typed password
         #expect(script.contains("provision-macos-guest.sh"))              // runs the provisioner
@@ -989,6 +989,55 @@ import Testing
         #expect(script.contains("> \"$SHARE/STATUS\""))                   // writes the readback
         #expect(script.contains("shutdown -h now"))                       // powers off when done
         #expect(!script.contains("ssh"))                                  // never touches SSH
+        // With no custom-mountpoint device attached the whole run stays on Apple's automount.
+        #expect(script.contains("SHARE=\"/Volumes/My Shared Files/nucleic-provision\""))
+        #expect(!script.contains("mount_virtiofs"))
+    }
+
+    @Test func provisionBootstrapMovesOffTheAutomountToASpaceFreeMountpoint() {
+        // The HID launch can only reach Apple's automount, so the bootstrap must still ENTER there…
+        let script = MacVMEngine.provisionBootstrapScript(user: "agent", mountTag: "nucleic-mount-1")
+        #expect(script.contains("SHARE=\"/Volumes/My Shared Files/nucleic-provision\""))
+        // …and then re-mount the same share at a mountpoint with no spaces to quote, adopting it only
+        // after the mount is proven to carry the staged provisioner.
+        #expect(script.contains(
+            "sudo /sbin/mount_virtiofs 'nucleic-mount-1' '/Volumes/nucleic-provision'"))
+        #expect(script.contains("[ -f '/Volumes/nucleic-provision/provision-macos-guest.sh' ]"))
+        #expect(script.contains("SHARE='/Volumes/nucleic-provision'"))
+        #expect(!MacVMEngine.provisionMountPoint.contains(" "))
+        // The provisioner runs FROM that path (so its own $0-derived lookups are space-free too) and
+        // is told which share to signal the host through.
+        #expect(script.contains("NUCLEIC_PROVISION_SHARE=\"$SHARE\""))
+        #expect(script.contains("\"$SHARE/provision-macos-guest.sh\""))
+        #expect(script.contains("> \"$SHARE/provision.log\""))
+        // Ordering: passwordless sudo is primed BEFORE the mount (mount_virtiofs needs root), and the
+        // readback is written and synced BEFORE the mount is torn down.
+        let sudoAt = try! #require(script.range(of: "NOPASSWD: ALL")).lowerBound
+        let mountAt = try! #require(script.range(of: "mount_virtiofs")).lowerBound
+        let statusAt = try! #require(script.range(of: "$SHARE/STATUS")).lowerBound
+        let umountAt = try! #require(script.range(of: "/sbin/umount")).lowerBound
+        #expect(sudoAt < mountAt)
+        #expect(statusAt < umountAt)
+        // The ephemeral mountpoint doesn't survive into the sealed base.
+        #expect(script.contains("sudo /bin/rmdir '/Volumes/nucleic-provision'"))
+    }
+
+    @Test func customGuestMountPointOverridesBothHostPathAndAutomount() {
+        let mount = MacVMSpec.Mount(
+            host: "/var/folders/tmp/nucleic-provision-abc", name: "nucleic-provision",
+            readOnly: false, recreateHostPath: false, guestPath: "/Volumes/nucleic-provision")
+        // An explicit mountpoint implies a direct (custom-tagged) device even though the share opted
+        // out of host-path re-creation…
+        #expect(MacVMEngine.directMacOSMount(mount))
+        #expect(MacVMEngine.macOSMountPoint(mount) == "/Volumes/nucleic-provision")
+        // …and the guest mounts it THERE, not at the host path and not under the automount root.
+        let script = try! #require(MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: [mount]))
+        #expect(script.contains(
+            "sudo /sbin/mount_virtiofs 'nucleic-mount-0' '/Volumes/nucleic-provision'"))
+        #expect(!script.contains("/var/folders/tmp/nucleic-provision-abc"))
+        // Without one, nothing changes: the host path stays the mountpoint.
+        let plain = MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)
+        #expect(MacVMEngine.macOSMountPoint(plain) == "/Users/me/proj")
     }
 
     @Test func macOSGuestProvisionerKeepsPasswordlessSudo() throws {
@@ -1057,6 +1106,51 @@ import Testing
         let point = MacVMEngine.clickPoint(forNormalizedBox: box)
         #expect(point.x == 960)   // 0.5 × 1920
         #expect(point.y == 900)   // (1 − 0.25) × 1200
+    }
+
+    /// The readiness gate's probe must exercise the PRODUCTION path: the real host-path mount script
+    /// (`mount_virtiofs` at the mount's own guest mountpoint) plus a read of it, the nash the exec
+    /// surface requires, and an exec round-trip. Probing anything easier — an automount, a path the
+    /// engine doesn't actually use — is what let a broken base be stamped as good.
+    @Test func baseReadinessScriptExercisesTheProductionPath() throws {
+        // The probe share is built by ONE helper, shared with the VM configuration, so the script and
+        // the attached device can't drift (the virtiofs tag is the mount's index in that array).
+        let mount = MacVMEngine.consentProbeMount(hostDirectory: "/var/folders/zz/T/nucleic-consent-1")
+        let mountPoint = MacVMEngine.macOSMountPoint(mount)
+        let mountScript = try #require(
+            MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: [mount]))
+        let script = MacVMEngine.baseReadinessScript(
+            mountPoint: mountPoint, mountScript: mountScript)
+
+        // The production MECHANISM, verbatim: mount_virtiofs of the custom-tagged device…
+        #expect(script.contains("sudo /sbin/mount_virtiofs 'nucleic-mount-0' '\(mountPoint)'"))
+        // …at an explicit guest mountpoint, NOT the host's per-run temp path (which would mount a
+        // device inside the guest's own /var/folders TMPDIR tree — the reason `guestPath` exists).
+        #expect(mountPoint == MacVMEngine.consentProbeGuestPath)
+        #expect(!script.contains("/var/folders"))
+        // …and the readiness READ must target that same mountpoint. Reading the automount instead
+        // (which doesn't trip the network-volume consent gate) is precisely the vacuous probe that
+        // certified a base whose clones still hung. The mount script's own legacy-symlink migration
+        // legitimately *mentions* the automount root, so assert on the read, not on absence.
+        #expect(script.contains("/bin/ls '\(mountPoint)' >/dev/null 2>&1"))
+        #expect(!script.contains("/bin/ls '\(MacVMEngine.macOSShareRoot)"))
+        // Each leg reports its own marker, so a partial failure names what broke.
+        #expect(script.contains(MacVMEngine.ReadinessMarker.mounted))
+        #expect(script.contains(MacVMEngine.ReadinessMarker.nash))
+        #expect(script.contains(MacVMEngine.ReadinessMarker.exec))
+        #expect(script.contains(MacVMEngine.guestNashPath))
+    }
+
+    /// A report is ready only when every leg passed; failures carry actionable text.
+    @Test func baseReadinessReportIsReadyOnlyWithNoFailures() {
+        var report = MacVMEngine.BaseReadinessReport()
+        report.workspaceMounted = true
+        report.nashInstalled = true
+        report.execWorks = true
+        #expect(report.isReady)
+        report.failures.append("nash is missing")
+        #expect(!report.isReady)
+        #expect(report.summary.contains("nash=true"))
     }
 
     @Test func macOSGuestProvisionerDownloadsMetalAfterImportedApplications() throws {

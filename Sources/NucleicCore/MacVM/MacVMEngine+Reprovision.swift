@@ -39,7 +39,14 @@ extension MacVMEngine {
     //     clicks the real consent's Allow via the host-side surface (MacVMEngine+ConsentGrant).
     //     v5-stamped bases take a LIGHT pass (one boot + click, no full re-provision) — see
     //     ``reprovisionStaleBaseIfNeeded(for:)``.
-    public static let macOSProvisioningRecipe = 6
+    // v7: v6's consent pass VERIFIED THE WRONG THING and stamped bases that still prompt. It probed
+    //     the `/Volumes/My Shared Files` automount, which doesn't trip the network-volume gate, so
+    //     the touch passed instantly, the click loop never ran, and no consent was ever answered.
+    //     The probe now replicates a session clone exactly — `mount_virtiofs` of the custom-tagged
+    //     share at its original absolute host path (the real `hostPathRecreationScript`), then a read
+    //     of that path — so the pass can only succeed if real work would. The bump also invalidates
+    //     every falsely-stamped v6 base.
+    public static let macOSProvisioningRecipe = 7
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
@@ -119,12 +126,13 @@ extension MacVMEngine {
         }
         if recorded == current, usable { return .upToDate }
 
-        // Recipe 5 → 6 is ONLY the network-volumes consent (v6 above): grant it with one boot +
-        // click instead of re-running the whole multi-hour provisioning pass. Falls back to nothing
-        // on failure — the stamp stays at 5, so the next launch retries the light pass (never the
-        // heavy one, which would re-do hours of work for a permission click).
+        // Recipes 5→7 and 6→7 differ ONLY by the network-volumes consent (v6/v7 above): grant it
+        // with one boot + click instead of re-running the whole multi-hour provisioning pass. A v6
+        // stamp is treated as ungranted, because v6's probe could pass without ever answering the
+        // prompt. Failure leaves the stamp alone, so the next launch retries the light pass (never
+        // the heavy one, which would re-do hours of work for a permission click).
         #if arch(arm64)
-        if os == .macOS, usable, recorded == 5, current == 6 {
+        if os == .macOS, usable, recorded >= 5, recorded < current, current == 7 {
             guard !baseIsBusy else { return .busy }
             do {
                 try await grantNetworkVolumesInBase(bundle: bundle)

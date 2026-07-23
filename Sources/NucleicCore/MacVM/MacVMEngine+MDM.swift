@@ -67,10 +67,13 @@ extension MacVMEngine {
         defer { Task { await server.stop() } }
         log.append("MDM server listening on \(hostBindAddress):\(controller.config.port)")
 
-        // Run the guest enroll step (root; trusts the CA, pins /etc/hosts, opens the profile). The
-        // provision share surfaces at this fixed guest path (mount name "nucleic-provision").
+        // Run the guest enroll step (root; trusts the CA, pins /etc/hosts, opens the profile). This
+        // runs through the agent on a normally-booted guest, where the provision share is reachable at
+        // its automount path (the base build's space-free `provisionMountPoint` is specific to the
+        // HID-driven bootstrap and is unmounted before the base is sealed).
         let scriptGuestPath =
-            "/Volumes/My Shared Files/nucleic-provision/\(MDMServerController.Artifact.enrollScript)"
+            Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
+            + "/\(MDMServerController.Artifact.enrollScript)"
         let enroll = try await run(
             name: name, command: "sudo /bin/bash \(Self.shQuote(scriptGuestPath))",
             workdir: nil)

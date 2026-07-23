@@ -884,6 +884,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerShellReport(token: token) { [weak self] call in
                     Task { await self?.handleShellReport(call) }
                 }
+            } else if run.container != nil {
+                // Non-Control sandbox runs do not install the git/gh/command shims, but their
+                // default `linux_container` children can still reuse this control socket for nash.
+                await server.registerShellReport(token: token) { [weak self] call in
+                    Task { await self?.handleShellReport(call) }
+                }
             }
             let mcpConfig = server.mcpConfigJSON(host: controlHost, port: port, token: token)
 
@@ -1441,6 +1447,19 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleApprovalCall(_ call: MCPApprovalServer.ApprovalCall) async
         -> MCPApprovalServer.Reply
     {
+        // Provider-native asynchronous tools feed a synthetic task notification back into the
+        // still-open `claude -p` process. If the model has already delivered what reads as its final
+        // answer, that late notification starts another model pass and makes the session appear to
+        // restart by itself. Nucleic has an explicit, lifecycle-aware cross-turn mechanism
+        // (`nucleic_monitor`) for work that genuinely needs to wake a later turn; keep the provider's
+        // implicit callbacks out of the single-shot turn altogether. This must run before cached
+        // always-rules / Auto, so neither can re-enable the incompatible path.
+        if let denial = Self.nativeBackgroundToolDenial(
+            toolName: call.toolName, input: call.input)
+        {
+            return .deny(message: denial)
+        }
+
         // Block the provider-native `Monitor` tool. It can't work under Nucleic's single-shot turn
         // model: each turn is one foreground `claude -p` process that exits at end of turn, so there
         // is no harness loop to re-invoke the agent when a monitor fires — and because Nucleic pins
@@ -1463,10 +1482,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 "The native Monitor tool doesn't work here: this environment runs each turn as a "
                     + "single foreground process, so nothing re-invokes you when a monitor fires. If "
                     + "you need to wait for an external event, wait for it *within this turn* — e.g. a "
-                    + "foreground shell loop that sleeps and re-checks, or run the watch command with "
-                    + "`Bash` using `run_in_background` and an `until` loop that exits when the "
-                    + "condition is met (you get one completion notification). Don't end your turn "
-                    + "expecting to be resumed automatically.")
+                    + "foreground shell loop that sleeps and re-checks. Don't use background Bash "
+                    + "or end your turn expecting to be resumed automatically.")
         }
 
         if blockNativeSubagentSpawns, call.toolName == "Task" || call.toolName == "Agent" {
@@ -1567,6 +1584,24 @@ public actor ClaudeCodeBackend: AgentBackend {
             handle?.sendSignal(SIGINT)
         }
         return ClaudeDecisionMapping.reply(for: resolved.decision, originalInput: call.input)
+    }
+
+    /// Reject provider-native tools whose completion is delivered as an unsolicited message to the
+    /// model. Claude keeps `-p` alive for those tasks after an apparent final answer; a late callback
+    /// then triggers another inference pass, which users experience as a session spontaneously
+    /// restarting. Foreground Bash remains available, as does Nucleic's explicit `nucleic_monitor`
+    /// bridge for a deliberate cross-turn wake.
+    static func nativeBackgroundToolDenial(toolName: String, input: JSONValue) -> String? {
+        let isBackgroundBash =
+            toolName == "Bash" && input["run_in_background"]?.boolValue == true
+        let isScheduledCallback = toolName == "ScheduleWakeup" || toolName == "CronCreate"
+        guard isBackgroundBash || isScheduledCallback else { return nil }
+
+        return "This provider-native background callback is disabled in Nucleic because its late "
+            + "completion message can re-invoke the model after it has already answered, making the "
+            + "session appear to restart itself. Keep the work in the foreground if this turn must "
+            + "wait for it. If the work should outlive this turn, use `nucleic_monitor`; it is "
+            + "Nucleic's lifecycle-aware cross-turn wake mechanism."
     }
 
     // MARK: - Monitor bridge (nucleic_monitor)
@@ -1708,13 +1743,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                     CommandInterceptor.hookEnv(
                         host: endpoint.host, port: endpoint.port, token: endpoint.token,
                         sessionID: sid, commandTracing: false,
-                        shellCapture: HostShellSettings.shellCapture)
+                        shellCapture: HostShellSettings.shellCapture, environment: .host)
                 ) { _, new in new }
             } else if let socket = hostShellSocketPath, let token = serverToken {
                 env["NUCLEIC_SHELL_SOCKET"] = socket
                 env["NUCLEIC_HOOK_TOKEN"] = token
                 env["NUCLEIC_SESSION_ID"] = sid.rawValue
                 env["NUCLEIC_SHELL_CAPTURE"] = HostShellSettings.shellCapture
+                env["NUCLEIC_SHELL_ENVIRONMENT_KIND"] = NashEnvironment.host.kind.rawValue
+                env["NUCLEIC_SHELL_ENVIRONMENT_ID"] = NashEnvironment.host.id
+                env["NUCLEIC_SHELL_ENVIRONMENT_LABEL"] = NashEnvironment.host.label
             }
         }
         let spec = ProcessSpec(
@@ -2201,7 +2239,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 name: name, command: call.command, workdir: guestWorkdir,
                 timeoutNanos: configuration.hostCommandTimeoutNanos)
             // Pull nash's spooled shell-event batches out of the guest and into the feed (NASH.md M5).
-            await drainVMShellEvents(vmName: name)
+            await drainVMShellEvents(vmName: name, environment: .macVM(name: name))
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
@@ -2586,7 +2624,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 + call.command
             let result = try await manager.run(name: name, command: wrapped, workdir: nil)
             // Pull nash's spooled shell-event batches out of the guest and into the feed (NASH.md M4).
-            await drainVMShellEvents(vmName: name)
+            await drainVMShellEvents(vmName: name, environment: .linuxVM(name: name))
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "Linux"))
@@ -2601,12 +2639,13 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// no-ops without a manager/coordinator/session, and each drained batch reuses `parseShellBatch`
     /// unchanged (the batch's own `sessionId` may be absent, so the backend's session id is
     /// authoritative — as in `handleShellReport`).
-    private func drainVMShellEvents(vmName: String) async {
+    private func drainVMShellEvents(vmName: String, environment: NashEnvironment) async {
         guard let manager = macVMManager, let sessionID, let conflictCoordinator else { return }
         let batches = await manager.drainShellEvents(name: vmName)
         for batch in batches {
             for call in MCPApprovalServer.parseShellBatch(batch) {
-                await conflictCoordinator.observeShellEvent(sessionID: sessionID, call: call)
+                await conflictCoordinator.observeShellEvent(
+                    sessionID: sessionID, call: call.attributed(to: environment))
             }
         }
     }
@@ -2868,6 +2907,19 @@ public actor ClaudeCodeBackend: AgentBackend {
             if let gitMount = GitDirResolver.commonDirMount(forWorktree: hostWorktree) {
                 mounts.append(gitMount)
             }
+            // A host-run session normally serves MCP over loopback TCP, which an isolated scratch
+            // container cannot reach. Lazily add a sibling unix listener and relay that into the
+            // default narOS image, just as a containerized parent session does. Observation stays
+            // best-effort: failure to add this auxiliary listener must never prevent container use.
+            if image == ProjectSandbox.defaultImage, hostShellSocketPath == nil,
+                let server = runServer
+            {
+                let path = ApprovalServerRegistry.controlSocketPath(
+                    for: "scratch-\(sid.short.lowercased())\(ContainerManager.channelSuffix)")
+                if (try? await server.start(unixSocketPath: path)) != nil {
+                    hostShellSocketPath = path
+                }
+            }
             let spec = ContainerSpec(
                 name: logical,
                 image: image,
@@ -2876,7 +2928,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                 env: [:],
                 idleTimeout: TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds),
                 claudeHomeStaging: "",
-                claudeHomeWritable: "")
+                claudeHomeWritable: "",
+                // Default narOS scratch containers can reuse the session's live control socket.
+                // Custom images keep their existing no-control-plane degradation behavior.
+                controlSocketHostPath: image == ProjectSandbox.defaultImage
+                    ? hostShellSocketPath : nil)
             do {
                 _ = try await manager.ensureRunning(spec)
                 await manager.finished(name: logical)  // arm the idle timer; the agent execs later
@@ -2912,8 +2968,20 @@ public actor ClaudeCodeBackend: AgentBackend {
                 }
                 _ = try await manager.ensureRunning(spec)  // restart it if it idle-stopped
                 defer { Task { await manager.finished(name: logical) } }
+                var env: [String: String] = [:]
+                if spec.controlSocketHostPath != nil, let server = runServer,
+                    let token = serverToken
+                {
+                    await server.registerShellReport(token: token) { [weak self] call in
+                        Task { await self?.handleShellReport(call) }
+                    }
+                    env = CommandInterceptor.hookEnv(
+                        host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
+                        token: token, sessionID: sid, commandTracing: false,
+                        environment: .container(name: logical))
+                }
                 let handle = try await manager.exec(
-                    name: logical, workdir: call.workdir ?? spec.workdir, env: [:],
+                    name: logical, workdir: call.workdir ?? spec.workdir, env: env,
                     argv: CommandInterceptor.agentShellArgv(command))
                 let (code, out, err) = await drainContainerExec(handle)
                 return .ran(exitCode: code, stdout: out, stderr: err)
@@ -3162,13 +3230,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                     CommandInterceptor.hookEnv(
                         host: endpoint.host, port: endpoint.port, token: endpoint.token,
                         sessionID: sid, commandTracing: false,
-                        shellCapture: HostShellSettings.shellCapture)
+                        shellCapture: HostShellSettings.shellCapture, environment: .host)
                 ) { _, new in new }
             } else if let socket = hostShellSocketPath, let token = serverToken {
                 env["NUCLEIC_SHELL_SOCKET"] = socket
                 env["NUCLEIC_HOOK_TOKEN"] = token
                 env["NUCLEIC_SESSION_ID"] = sid.rawValue
                 env["NUCLEIC_SHELL_CAPTURE"] = HostShellSettings.shellCapture
+                env["NUCLEIC_SHELL_ENVIRONMENT_KIND"] = NashEnvironment.host.kind.rawValue
+                env["NUCLEIC_SHELL_ENVIRONMENT_ID"] = NashEnvironment.host.id
+                env["NUCLEIC_SHELL_ENVIRONMENT_LABEL"] = NashEnvironment.host.label
             }
         }
         let spec = ProcessSpec(

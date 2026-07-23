@@ -204,26 +204,37 @@ fi
 # nash — the Nucleic agent shell (docs/NASH.md §7.5, §8). Bake the universal darwin binary into
 # Resources/macvm so base provisioning can stage it next to provision-macos-guest.sh
 # (MacVMEngine+Provision.swift), where the guest installs it to /usr/local/bin and the in-guest
-# agent's exec path switches from zsh to `nash -lc`. Best-effort like the VM agent above: a
-# prebuilt shell/dist/macos/nash is reused, else built here when a Rust toolchain exists; a build
-# host without one ships without nash and the macOS VM simply stays on zsh (the §7.5 gate).
+# agent runs every command under `nash -lc`.
+#
+# REQUIRED, not best-effort: nash is the ONLY shell the guest exec surface runs (NASH.md §7.5 —
+# locked), so an app shipped without it cannot build a macOS VM base at all
+# (`resolveNashBinary` → `provisionBase` throws; the provisioner's Phase 5⅓ aborts). That used to
+# fail silently here — a `|| true` build plus a cheerful "keeps zsh" message — and the breakage
+# only surfaced hours later, inside someone's base build. So: fail the packaging run instead.
 # Signed with the app identity in the inside-out pass below (a bare Mach-O in Resources must be
 # signed for notarization).
 NASH_DIST="$ROOT/shell/dist/macos/nash"
-if [ ! -x "$NASH_DIST" ] && command -v cargo >/dev/null 2>&1; then
-  "$ROOT/scripts/build-nash-macos.sh" >/dev/null 2>&1 || true
+if [ ! -x "$NASH_DIST" ]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "  ✗ nash is missing and there is no Rust toolchain to build it." >&2
+    echo "    nash is REQUIRED: the macOS VM's exec surface runs nash and nothing else" >&2
+    echo "    (docs/NASH.md §7.5), so an app packaged without it cannot build a VM base." >&2
+    echo "    Install Rust (or prebuild shell/dist/macos/nash) and re-run." >&2
+    exit 1
+  fi
+  "$ROOT/scripts/build-nash-macos.sh"   # not silenced, not `|| true`: its failure fails packaging
 fi
-if [ -x "$NASH_DIST" ]; then
-  cp "$NASH_DIST" "$MACVM_RES/nash"
-  # The HOST copy (NASH.md §7.7/§8, M5.5): Contents/MacOS/nash is what Nucleic's own host spawns
-  # (`host_exec`, host monitors, Build/Run) run under when `nucleic.host.shell` = nash — in-bundle
-  # distribution, no installer and no /usr/local/bin write on the user's Mac. Same binary as the
-  # VM copy; it lives in Contents/MacOS per bundle convention for executables.
-  cp "$NASH_DIST" "$CONTENTS/MacOS/nash"
-  echo "  • embedded nash ($(lipo -archs "$MACVM_RES/nash" 2>/dev/null || echo 'archs unknown')) — macOS-VM (Resources/macvm) + host (Contents/MacOS) shell observation"
-else
-  echo "  • nash not built (no Rust toolchain?) — macOS-VM guests and host spawns keep zsh (NASH.md §7.5/§7.7 fallback)"
+if [ ! -x "$NASH_DIST" ]; then
+  echo "  ✗ scripts/build-nash-macos.sh completed but produced no binary at $NASH_DIST." >&2
+  exit 1
 fi
+cp "$NASH_DIST" "$MACVM_RES/nash"
+# The HOST copy (NASH.md §7.7/§8, M5.5): Contents/MacOS/nash is what Nucleic's own host spawns
+# (`host_exec`, host monitors, Build/Run) run under when `nucleic.host.shell` = nash — in-bundle
+# distribution, no installer and no /usr/local/bin write on the user's Mac. Same binary as the
+# VM copy; it lives in Contents/MacOS per bundle convention for executables.
+cp "$NASH_DIST" "$CONTENTS/MacOS/nash"
+echo "  • embedded nash ($(lipo -archs "$MACVM_RES/nash" 2>/dev/null || echo 'archs unknown')) — macOS-VM (Resources/macvm) + host (Contents/MacOS) shell observation"
 
 # Sparkle.framework — the in-app auto-updater (direct/non-App-Store distribution). SwiftPM
 # emits it into the build products dir; it must live in Contents/Frameworks and be reachable

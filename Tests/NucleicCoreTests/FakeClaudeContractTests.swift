@@ -122,4 +122,41 @@ import Testing
         #expect(sawResolution)
         #expect(outcome == .completed)
     }
+
+    /// Background Bash completion arrives as an unsolicited provider message. The policy denial must
+    /// happen before the approval coordinator, including under Auto, so no approval card or cached
+    /// always-rule can accidentally arm the callback that makes an answered session run again.
+    @Test(.timeLimit(.minutes(1))) func backgroundBashIsDeniedBeforeApproval() async throws {
+        let fakeClaude = productsDirectory.appendingPathComponent("fake-claude").path
+        let fixtureDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-background-deny-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: fixtureDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fixtureDirectory) }
+
+        let fixture = fixtureDirectory.appendingPathComponent("background-deny.ndjson")
+        try """
+            {"type":"system","subtype":"init","cwd":"/tmp","session_id":"sess-background-deny","tools":["Bash"],"model":"m"}
+            {"__fake__":"approval","tool_name":"Bash","input":{"command":"sleep 60; echo done","run_in_background":true},"expect":"deny"}
+            {"type":"result","subtype":"success","is_error":false,"duration_ms":5,"result":"blocked","session_id":"sess-background-deny","usage":{"input_tokens":1,"output_tokens":1}}
+            """.write(to: fixture, atomically: true, encoding: .utf8)
+
+        let backend = ClaudeCodeBackend(
+            configuration: ClaudeCodeBackend.Configuration(executable: fakeClaude))
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "background-deny-test"),
+            worktree: FileManager.default.temporaryDirectory.path,
+            prompt: AgentInput(text: "run this in the background"),
+            autoApprove: true,
+            extraEnv: ["FAKE_CLAUDE_FIXTURE": fixture.path])
+
+        var sawApproval = false
+        var outcome: RunFinished.Outcome?
+        for try await event in backend.start(run) {
+            if case .approvalRequested = event.kind { sawApproval = true }
+            if case .runFinished(let finished) = event.kind { outcome = finished.outcome }
+        }
+        #expect(!sawApproval)
+        #expect(outcome == .completed)
+    }
 }

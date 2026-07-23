@@ -129,6 +129,15 @@ impl Sink {
         }
         events
     }
+
+    fn next_batch(&self) -> serde_json::Value {
+        let (auth, batch) = self
+            .rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shell batch");
+        assert_eq!(auth.as_deref(), Some("Bearer test-token"));
+        batch
+    }
 }
 
 impl Drop for Sink {
@@ -162,6 +171,9 @@ fn run_nash(sink: &Sink, script: &str) -> std::process::ExitStatus {
         .env("NUCLEIC_SHELL_SOCKET", sink.socket())
         .env("NUCLEIC_HOOK_TOKEN", "test-token")
         .env("NUCLEIC_SESSION_ID", "sess-1")
+        .env("NUCLEIC_SHELL_ENVIRONMENT_KIND", "agent")
+        .env("NUCLEIC_SHELL_ENVIRONMENT_ID", "agent")
+        .env("NUCLEIC_SHELL_ENVIRONMENT_LABEL", "Agent")
         .env_remove("NUCLEIC_SHELL_PARENT")
         .status()
         .unwrap()
@@ -196,6 +208,18 @@ fn exec_events_flow() {
 
     let false_ev = find(&events, "exec", |e| e["argv"][0] == "false").expect("false exec event");
     assert_eq!(false_ev["exitCode"], 1);
+}
+
+#[test]
+fn emitter_environment_flows_on_batch_envelope() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "true");
+    assert_eq!(status.code(), Some(0));
+
+    let batch = sink.next_batch();
+    assert_eq!(batch["environmentKind"], "agent");
+    assert_eq!(batch["environmentId"], "agent");
+    assert_eq!(batch["environmentLabel"], "Agent");
 }
 
 #[test]
@@ -509,6 +533,7 @@ fn spool_fallback_when_socket_absent() {
         .env("NUCLEIC_SHELL_SOCKET", "/nonexistent/control.sock")
         .env("NUCLEIC_SHELL_SPOOL", &dir)
         .env("NUCLEIC_SESSION_ID", "sess-1")
+        .env_remove("NUCLEIC_SHELL_HOOK_URL")
         .env_remove("NUCLEIC_SHELL_PARENT")
         .status()
         .unwrap();
