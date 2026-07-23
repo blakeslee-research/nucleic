@@ -7,14 +7,14 @@ extension ConnectionHandler {
     /// host→guest `stdin`/`signal`/`eof` frames to the child. Owns ``fd`` for the whole run; the caller
     /// closes the connection afterwards (exec connections are single-use).
     ///
-    /// The command runs under **nash** (`/usr/local/bin/nash -lc`) when it's installed — the forced
-    /// default shell, so its observation covers macOS-VM commands too (docs/NASH.md §7.5) — and falls
-    /// back to the guest account's login **`/bin/zsh -c`** when nash is absent, when the kill switch
-    /// `NUCLEIC_NASH_DISABLE=1` is set, or when the host asks for `shell:"zsh"` (the escape hatch for a
-    /// zsh-ism nash can't parse). Either way the toolchain PATH is sourced — `/etc/zshenv` for zsh
-    /// (all invocations), `/etc/profile.d` for nash's `-l` (provisioning mirrors the PATH into both) —
-    /// so `xcodebuild`/`brew`/`node` resolve. The host has already composed any working directory + env
-    /// exports into the script.
+    /// The command runs under **nash** (`/usr/local/bin/nash -lc`) — the ONLY shell the exec surface
+    /// offers (docs/NASH.md §7.5, locked): a guest without nash replies with an actionable
+    /// `spawnError` instead of degrading to another shell (provisioning hard-requires nash, so that
+    /// only happens on a stale base). The lone exception is the in-guest operator break-glass
+    /// `NUCLEIC_NASH_DISABLE=1` (§4.1). The toolchain PATH resolves via `/etc/profile.d`, which
+    /// provisioning mirrors from `/etc/zshenv` for nash's `-l` sourcing — so
+    /// `xcodebuild`/`brew`/`node` resolve as before. The host has already composed any working
+    /// directory + env exports into the script.
     ///
     /// All streaming/spawn/signal mechanics live in ``ExecSession`` (VMAgentCore) so the tests can
     /// drive a real session over a socketpair. The session spawns the shell as its own process-group

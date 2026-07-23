@@ -28,7 +28,15 @@ extension MacVMEngine {
     // v4: if a FULL Xcode (Xcode.app OR Xcode-beta.app) is baked into the base, finish its one-time
     //     setup during provisioning — xcode-select it, accept the license, run `-runFirstLaunch`, and
     //     pre-download the Metal toolchain — so clones don't pay first-launch + Metal on every run.
-    public static let macOSProvisioningRecipe = 4
+    // v5: the mac_vm_exec hang fix + nash-only exec. Provisioning now pre-grants
+    //     kTCCServiceSystemPolicyNetworkVolumes to the agent bundle in the agent USER's TCC.db —
+    //     the virtiofs share counts as a network volume, and the first share-touching child raised
+    //     an INVISIBLE per-user consent prompt that blocked every repo-touching exec until the
+    //     30-minute cap (the real "exec never returns" cause; nash was not implicated). Also
+    //     re-stages the rebuilt NucleicVMAgent (`ExecSession`: exit frame never blocks on pipe EOF,
+    //     process-group signalling, and the exec surface is nash-ONLY — a nash-less guest refuses
+    //     with an actionable spawnError instead of falling back to zsh, NASH.md §7.5).
+    public static let macOSProvisioningRecipe = 5
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in

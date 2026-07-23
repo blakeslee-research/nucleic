@@ -54,26 +54,37 @@ public final class ExecSession {
 
     // MARK: - Shell selection (docs/NASH.md §7.5)
 
-    /// Pick the shell for one exec: nash (`-lc`) when it's installed and not opted out, else the login
-    /// `/bin/zsh` (`-c`) — the historical default. Opt-outs (any → zsh): the request's `shell:"zsh"`
-    /// escape hatch, or the `NUCLEIC_NASH_DISABLE=1` kill switch in `environment`. When nash runs, the
-    /// returned env adds the spool config (NASH.md §6.2) so the command's events land where the
-    /// `shell-events` drain looks. Pure given its inputs; the file-system probe is injectable for tests.
+    /// Pick the shell for one exec: **nash, and only nash** (locked decision — nash is the sole
+    /// agent-accessible shell on every virtualized surface, so its observation has no gaps). There
+    /// is no zsh fallback and no per-request override: a guest without nash installed refuses the
+    /// exec (`nil` — the caller replies with an actionable `spawnError`) rather than silently
+    /// degrading the observability boundary to zsh; provisioning hard-requires nash for exactly
+    /// that reason. The one exception is `NUCLEIC_NASH_DISABLE=1` in the agent's own environment —
+    /// the §4.1 operator break-glass for a compat emergency, set inside the guest, never reachable
+    /// from the host request. When nash runs, the returned env adds the spool config (NASH.md §6.2)
+    /// so the command's events land where the `shell-events` drain looks. Pure given its inputs;
+    /// the file-system probe is injectable for tests.
     public static func shellInvocation(
-        request: [String: Any], command: String, nashPath: String,
+        command: String, nashPath: String,
         environment: [String: String],
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
-    ) -> (path: String, args: [String], environment: [String: String]) {
-        let wantsZsh = (request[AgentWire.Exec.shellKey] as? String) == "zsh"
-        let disabled = environment["NUCLEIC_NASH_DISABLE"] == "1"
-        if !wantsZsh, !disabled, isExecutable(nashPath) {
-            var env = environment
-            env[ShellSpool.spoolEnvKey] = ShellSpool.defaultDir
-            if env[ShellSpool.captureEnvKey] == nil { env[ShellSpool.captureEnvKey] = "tap" }
-            return (nashPath, ["-lc", command], env)
+    ) -> (path: String, args: [String], environment: [String: String])? {
+        if environment["NUCLEIC_NASH_DISABLE"] == "1" {
+            return ("/bin/zsh", ["-c", command], environment)
         }
-        return ("/bin/zsh", ["-c", command], environment)
+        guard isExecutable(nashPath) else { return nil }
+        var env = environment
+        env[ShellSpool.spoolEnvKey] = ShellSpool.defaultDir
+        if env[ShellSpool.captureEnvKey] == nil { env[ShellSpool.captureEnvKey] = "tap" }
+        return (nashPath, ["-lc", command], env)
     }
+
+    /// The `spawnError` message a nash-less guest replies with instead of running the command under
+    /// another shell. Names the fix (rebuild the base) so the failure is actionable, not mysterious.
+    public static let nashMissingMessage =
+        "nash is not installed in this guest (\(ExecSession.defaultNashPath)) — nash is the required "
+        + "agent shell in every virtualized environment (docs/NASH.md §7.5), so the exec surface "
+        + "refuses to run without it. Rebuild the macOS VM base image so provisioning installs it."
 
     // MARK: - The session
 
@@ -87,9 +98,19 @@ public final class ExecSession {
             ])
             return
         }
-        let shell = Self.shellInvocation(
-            request: request, command: command, nashPath: nashPath,
-            environment: ProcessInfo.processInfo.environment)
+        guard
+            let shell = Self.shellInvocation(
+                command: command, nashPath: nashPath,
+                environment: ProcessInfo.processInfo.environment)
+        else {
+            // nash-only surface: a guest without nash refuses the exec with an actionable error
+            // instead of silently running another shell (docs/NASH.md §7.5).
+            sendFrame([
+                AgentWire.Exec.tagKey: AgentWire.Exec.spawnError,
+                AgentWire.Exec.messageKey: Self.nashMissingMessage,
+            ])
+            return
+        }
 
         var stdinFDs: [Int32] = [-1, -1], stdoutFDs: [Int32] = [-1, -1], stderrFDs: [Int32] = [-1, -1]
         guard pipe(&stdinFDs) == 0, pipe(&stdoutFDs) == 0, pipe(&stderrFDs) == 0 else {

@@ -40,9 +40,11 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
     private var exitCode: Int32?
     private var exitWaiters: [CheckedContinuation<Int32, Never>] = []
 
-    /// Open an exec channel over `connection`, immediately dispatching `command` (a `/bin/zsh -c`
-    /// script the engine has already composed with env exports + working directory). The reader task
-    /// starts pumping frames right away.
+    /// Open an exec channel over `connection`, immediately dispatching `command` (a shell script the
+    /// engine has already composed with env exports + working directory). The request carries no
+    /// shell choice: the guest runs **nash, and only nash** (docs/NASH.md §7.5 — locked; a nash-less
+    /// guest refuses with a `spawnError` naming the fix). The reader task starts pumping frames
+    /// right away.
     init(connection: UncheckedSendableBox<VZVirtioSocketConnection>, command: String) {
         self.connection = connection
         self.fd = connection.value.fileDescriptor

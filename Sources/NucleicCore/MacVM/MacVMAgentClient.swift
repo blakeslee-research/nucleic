@@ -44,6 +44,8 @@ enum MacVMAgentWire {
         static let codeKey = "code"
         static let messageKey = "m"
         static let signalKey = "n"
+        // No shell-selection field, deliberately: nash is the only shell the guest exec surface
+        // runs (docs/NASH.md §7.5 — locked), so the wire offers nothing to override it with.
     }
     /// The **`shell-events`** drain op (docs/NASH.md §6.2, §7.4), mirror of the guest agent's op.
     /// Inside a VM nash can't POST to the host socket, so it spools each `shell-batch` as a line of

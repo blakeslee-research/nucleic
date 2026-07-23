@@ -34,20 +34,32 @@ container surface, with the backend's session id authoritative (as in `handleShe
 guest loopback tests (ping/exec unchanged, plus drain of two spool files, truncate-on-drain,
 non-`.jsonl` skip, and missing-dir → empty), and Swift `ShellReportParsingTests` **7/7** incl.
 base64-NDJSON split with a partial-trailing-line skip. Live `linux_vm_exec` feed events await narOS
-N4 baking nash into the guest rootfs. **M5's macOS-VM path (§7.5) is implemented behind the
-nash-binary gate; the universal nash build (§8) is the remaining dependency.** The macOS guest agent
+N4 baking nash into the guest rootfs. **M5's macOS-VM path (§7.5) is implemented and FORCED: nash is
+the only shell the exec surface runs (locked, 2026-07-23) — no zsh fallback, no per-request
+override.** The macOS guest agent
 (`NucleicVMAgent`) gained the same `shell-events` drain op — `VMAgentCore.ShellSpool` reads
 `~/Library/Caches/nucleic-nash/*.jsonl` (per-user, since the agent runs as `agent`, not root), the
 `Ops+ShellDrain` handler returns them base64/NDJSON and truncates after a successful send
-(at-least-once), and `AgentListener` routes it alongside `exec`. `Ops+Exec` now runs commands under
-**`/usr/local/bin/nash -lc`** when nash is installed — falling back to `/bin/zsh -c` when it's absent,
-when `NUCLEIC_NASH_DISABLE=1`, or when the host asks `shell:"zsh"` (the §7.5 escape hatch) — and points
-nash at the spool via env. Host side: the M4 drain helper generalized to `drainVMShellEvents` and is now
+(at-least-once), and `AgentListener` routes it alongside `exec`. `Ops+Exec` runs every command under
+**`/usr/local/bin/nash -lc`**; a guest without nash **refuses the exec** with an actionable
+`spawnError` (rebuild the base) rather than degrading to zsh, and provisioning correspondingly
+hard-fails when no nash binary is staged. The only exception is the in-guest operator break-glass
+`NUCLEIC_NASH_DISABLE=1` (§4.1) — environment, not wire; the wire's former `shell:"zsh"` escape
+hatch is removed. *Incident note (2026-07-22/23): a `mac_vm_exec` "never returns" hang was briefly
+mis-attributed to darwin nash. The real cause was an invisible per-user
+`kTCCServiceSystemPolicyNetworkVolumes` consent prompt against the agent bundle — the virtiofs
+workspace share counts as a network volume, so the first share-touching child blocked until the
+30-minute cap (proven via tccd logs; clicking Allow un-wedged a live clone instantly). nash was not
+implicated. Fixed by a fourth TCC pre-grant row (agent user's TCC.db) in `provision-macos-guest.sh`
+Phase 7d, carried to existing bases by `macOSProvisioningRecipe` v5 — which also re-stages the
+rebuilt `ExecSession` agent.* Host side: the M4 drain helper generalized to
+`drainVMShellEvents` and is now
 polled after `mac_vm_exec` too (the drain wire is guest-OS-agnostic, so it needed no new host protocol
-code). Provisioning (`provision-macos-guest.sh`) installs a staged nash, mirrors the toolchain PATH into
-`/etc/profile.d` for `nash -l`, and sets the agent login shell — all guarded to a clean skip when no
-nash binary is staged. Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` **19/19**
-incl. the drain (concatenate + non-`.jsonl` skip, missing-dir → empty, oversize-file-left-for-next-poll).
+code). Provisioning (`provision-macos-guest.sh`) installs the staged nash (required), mirrors the
+toolchain PATH into `/etc/profile.d` for `nash -l`, and sets the agent login shell.
+Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` pass
+incl. the drain (concatenate + non-`.jsonl` skip, missing-dir → empty, oversize-file-left-for-next-poll)
+and the nash-only refusal.
 The exec op's streaming engine was subsequently rebuilt as `ExecSession` (VMAgentCore, one poll loop,
 testable over a socketpair): the shell now spawns as its **own process-group leader** (`signal` frames
 and host-hangup kills reach the whole command tree, `kill(-pid)`), and once the shell exits the exit
@@ -63,9 +75,12 @@ the gate) and publishes the GHCR OCI single-blob artifact `nucleic-nash-darwin`
 (crate-version + `latest` tags); `scripts/build-nash-macos.sh` is the same build for a dev host;
 `scripts/package-app.sh` embeds the binary at `Resources/macvm/nash` (signed in the inside-out pass);
 and `MacVMEngine+Provision.swift` (`resolveNashBinary`) stages it next to the provisioner in the
-share, so the next base rebuild installs it. Until an artifact is published and a base is rebuilt
-with it, the macOS VM stays on zsh — and *activation* still waits on the dogfood zsh-ism metric,
-matching M5's "gated, last" posture. M2: the `Gate`
+share, so the next base rebuild installs it — and staging is now REQUIRED (host `resolveNashBinary`
+guard + Phase 5⅓ hard-fail): a base without nash would have a dead exec surface, since the guest
+refuses to run commands under anything else. The §10.6 darwin gate runs (differential harness on
+macOS + the dogfood metric) remain owed, but as validation debt against the live surface — they are
+no longer an activation gate, because nash on the macOS VM is forced by decision (2026-07-23), and
+the one darwin hang once pinned on nash proved to be the TCC network-volumes prompt. M2: the `Gate`
 gained redirect/cmdsub/pipe hooks. nash reads back the affected byte range of
 every regular-file redirection (`>` head, `>>` delta, `<`/`2>`/`&>` head),
 captures heredoc/here-string inline, captures `$(…)` output, and **tees every
@@ -185,7 +200,7 @@ structure; §7.7 feeds it), [VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md) (tr
 | Data-flow retention | **Persist to transcript** — redirect/pipe events (incl. redacted previews) join the session transcript/GRDB as durable audit history, with retention caps (§9.4) |
 | Compat posture | **Auto-fallback + telemetry** — on parse failure, re-exec preserved real bash and emit a `fallback` event; agents never break (§4.1) |
 | Event delivery | **Near-live batching** — ~500 ms / 200-event / on-exit flushes over the existing POST pipeline; no persistent streaming channel in v1 (§6.1) |
-| Forced surfaces | Sandbox, runner, `linux_container`, Linux VM; macOS VM last and gated (§7.5); the user's real Mac **in scope but argv-only** — every *Nucleic-spawned* host shell (`host_exec`, host monitors, Build/Run, and — last, separately gated — the Terminal panel), never a divert, never the user's own shells (§7.7) |
+| Forced surfaces | Sandbox, runner, `linux_container`, Linux VM, **macOS VM (nash-only exec surface — no zsh fallback, no wire override; a nash-less guest refuses, §7.5)**; the user's real Mac **in scope but argv-only** — every *Nucleic-spawned* host shell (`host_exec`, host monitors, Build/Run, and — last, separately gated — the Terminal panel), never a divert, never the user's own shells (§7.7) |
 | Host forcing mechanism | **Spawn-site argv only.** macOS system shells are SIP-protected and belong to the user; nash replaces `/bin/zsh -lc` at Nucleic's own `ProcessSpec` sites and nowhere else. `LoginShellPATH`'s probe stays on the user's real `$SHELL` by definition (§7.7) |
 | Host login-shell env | **Snapshot-and-inject** — `nash -c` under an inherited env, with the user's login-shell exported env captured once via `$SHELL -ilc` and merged in (`LoginShellEnv`, generalizing `LoginShellPATH`), rather than asking nash to emulate zsh's rc chain (§7.7.2) |
 | Host capture default | **`meta`, not `tap`** — the host filesystem is the user's, so data-flow previews are opt-in there; the container default stays `tap` (§7.7.4) |
@@ -631,14 +646,17 @@ sourced. nash is bash-compatible, not zsh-compatible; user commands occasionally
 zsh-isms, and macOS system shell cannot be diverted (SIP). Plan:
 
 - Build nash as a universal macOS binary; install to `/usr/local/bin/nash` in
-  `scripts/provision-macos-guest.sh`; mirror `/etc/zshenv`'s PATH into
-  `/etc/profile.d`-equivalent sourcing that nash `-l` reads.
-- Switch `Ops+Exec.swift` to `/usr/local/bin/nash -lc`, keeping a zsh escape hatch in the
-  wire op (`shell: "zsh"`) for compat, and set the agent account's login shell via
-  `sysadminctl`/`dscl` during provisioning.
-- This is the **last** phase (M5) and gated on M1–M4 compat data; if zsh-isms show up
-  meaningfully in VM transcripts, the fallback posture is nash-by-default +
-  auto-fallback-to-zsh on parse failure (same doctrine as §4.1).
+  `scripts/provision-macos-guest.sh` (**required** — the provision hard-fails without a staged
+  nash); mirror `/etc/zshenv`'s PATH into `/etc/profile.d`-equivalent sourcing that nash `-l` reads.
+- `Ops+Exec.swift` runs **`/usr/local/bin/nash -lc` exclusively** (locked 2026-07-23: nash is the
+  only agent-accessible shell on every virtualized surface). There is no wire-level shell override —
+  the former `shell:"zsh"` escape hatch is removed — and a nash-less guest refuses the exec with an
+  actionable `spawnError` rather than degrading. The agent account's login shell is also set to nash
+  via `dscl` during provisioning. In-shell zsh-ism compat rides §4.1's own doctrine
+  (`NUCLEIC_FALLBACK_SHELL` defaults to `/bin/zsh` on macOS for the parse-failure re-exec), and
+  `NUCLEIC_NASH_DISABLE=1` remains the in-guest operator break-glass.
+- The §10.6 darwin gate runs (differential harness + dogfood metric) remain owed as validation debt
+  against this now-live surface.
 
 ### 7.6 Custom images and degradation
 
