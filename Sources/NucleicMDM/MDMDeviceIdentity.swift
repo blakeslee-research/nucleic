@@ -1,5 +1,6 @@
 import Crypto
 import Foundation
+import SwiftASN1
 import X509
 import _CryptoExtras
 
@@ -33,6 +34,36 @@ public struct MDMDeviceIdentity: Sendable {
         let cert = try ca.issueDeviceCertificate(fromCSR: csr, now: now)
         return MDMDeviceIdentity(
             certificate: cert, privateKey: key, password: randomPassword())
+    }
+
+    // MARK: - Persistence (host-side only)
+
+    /// Codable representation retained beside the golden base. The private key and PKCS#12 password
+    /// are secrets and must never be copied into a session clone or logged.
+    public struct Persisted: Codable, Sendable {
+        public var certificatePEM: String
+        public var privateKeyPEM: String
+        public var password: String
+
+        public init(certificatePEM: String, privateKeyPEM: String, password: String) {
+            self.certificatePEM = certificatePEM
+            self.privateKeyPEM = privateKeyPEM
+            self.password = password
+        }
+    }
+
+    public func persisted() throws -> Persisted {
+        Persisted(
+            certificatePEM: try certificate.serializeAsPEM().pemString,
+            privateKeyPEM: try Certificate.PrivateKey(privateKey).serializeAsPEM().pemString,
+            password: password)
+    }
+
+    public init(persisted p: Persisted) throws {
+        let certificate = try Certificate(pemEncoded: p.certificatePEM)
+        let document = try PEMDocument(pemString: p.privateKeyPEM)
+        let privateKey = try _RSA.Signing.PrivateKey(derRepresentation: document.derBytes)
+        self.init(certificate: certificate, privateKey: privateKey, password: p.password)
     }
 
     /// The identity as a PKCS#12 blob for the profile payload.

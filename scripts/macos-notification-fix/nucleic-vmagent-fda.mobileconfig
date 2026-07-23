@@ -3,9 +3,10 @@
 <!--
   Nucleic VM agent — Privacy Preferences Policy Control (PPPC) profile.
 
-  Grants Full Disk Access (SystemPolicyAllFiles) to the in-guest agent
+  Grants Full Disk Access (SystemPolicyAllFiles) and Network Volumes access to the in-guest agent
   (xyz.blakeslee.nucleic.vmagent), which supersedes the per-folder "Files &
-  Folders" data-access checks. This removes the recurring boot-time banner:
+  Folders" data-access checks and lets agent execs touch custom-mounted VirtioFS workspaces without
+  a GUI consent sheet. This removes the recurring boot-time banner:
 
       "Data Access Blocked — NucleicVMAgent tried to access your data from
        other apps and was blocked."
@@ -13,11 +14,8 @@
   IMPORTANT — PPPC payloads are ONLY honored when the profile is delivered
   through an approved MDM (user-approved MDM or Automated Device Enrollment).
   A manually-installed PPPC .mobileconfig is IGNORED by TCC on macOS 10.15+.
-  This base image runs with SIP disabled and already writes the agent's other
-  TCC grants directly into the system TCC.db (provision-macos-guest.sh, Phase
-  7d) — for that environment prefer the direct-write path documented in
-  README.md (one extra service in the existing grant loop), which needs no MDM.
-  Ship THIS profile only if the base is enrolled in an MDM.
+  The golden-base provisioning flow must therefore install this profile through
+  Nucleic's integrated MDM before it treats either permission as ready.
 -->
 <plist version="1.0">
 <dict>
@@ -30,9 +28,9 @@
     <key>PayloadUUID</key>
     <string>e5bc298e-77a8-473a-a84e-8faee7297561</string>
     <key>PayloadDisplayName</key>
-    <string>Nucleic VM Agent — Full Disk Access</string>
+    <string>Nucleic VM Agent — File Access</string>
     <key>PayloadDescription</key>
-    <string>Grants Full Disk Access to the Nucleic in-guest agent so it is not blocked from reading app data (removes the "Data Access Blocked" notification).</string>
+    <string>Grants Full Disk Access and Network Volumes access to the Nucleic in-guest agent so app data and VirtioFS workspaces do not raise permission prompts.</string>
     <key>PayloadOrganization</key>
     <string>Nucleic</string>
     <key>PayloadScope</key>
@@ -71,6 +69,23 @@
                         <false/>
                         <key>Comment</key>
                         <string>Nucleic in-guest computer-use agent</string>
+                    </dict>
+                </array>
+                <key>SystemPolicyNetworkVolumes</key>
+                <array>
+                    <dict>
+                        <key>Identifier</key>
+                        <string>xyz.blakeslee.nucleic.vmagent</string>
+                        <key>IdentifierType</key>
+                        <string>bundleID</string>
+                        <key>CodeRequirement</key>
+                        <string>identifier "xyz.blakeslee.nucleic.vmagent" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = L7UDTQ6F5W</string>
+                        <key>Authorization</key>
+                        <string>Allow</string>
+                        <key>StaticCode</key>
+                        <false/>
+                        <key>Comment</key>
+                        <string>Nucleic in-guest agent access to VirtioFS workspace mounts</string>
                     </dict>
                 </array>
             </dict>

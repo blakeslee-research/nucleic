@@ -1,11 +1,30 @@
+import CoreGraphics
 import Foundation
 import NucleicMDM
+
+/// Guest execution target for MDM orchestration. Base-maintenance VMs are intentionally absent from
+/// the ordinary `live` registry, so Mode A must be able to address their instance directly.
+private enum MDMGuestTarget: Sendable {
+    case registered(name: String)
+    #if arch(arm64)
+    case instance(MacVMInstance, name: String)
+    #endif
+
+    var name: String {
+        switch self {
+        case .registered(let name): return name
+        #if arch(arm64)
+        case .instance(_, let name): return name
+        #endif
+        }
+    }
+}
 
 // Host-side orchestration for the Nucleic MDM plane (docs/MACOS_VM_MDM.md §4). These are the reusable
 // building blocks the provisioning flow (Mode A) and the live-clone push path (Mode B) call. The MDM
 // *protocol* server, CA, and artifact generation live in the `NucleicMDM` module; this file wires them
-// to a running guest via the existing transports — `run(name:command:…)` (vsock exec) for in-guest
-// shell, and the `MacVMSurfaceHost` for the one GUI approval click. Everything here is Darwin-only in
+// to a running guest via the existing vsock exec transport (registered clone or direct maintenance
+// instance), and the `MacVMSurfaceHost` for GUI approval. Everything here is Darwin-only in
 // effect (it drives `NucleicMDMServer`, which is `#if canImport(Network)`).
 //
 // NOT unit-testable without a live guest — the guest-side enroll, the UAMDM GUI approval, and the
@@ -20,17 +39,259 @@ extension MacVMEngine {
         public var log: [String]
     }
 
+    enum BaseMDMPolicyAction: Equatable {
+        case enroll
+        case update
+        case orphanedEnrollment
+    }
+
+    /// Decide without mutating host state. In particular, an enrolled guest with no persisted identity
+    /// must be rejected before `loadOrCreateMDMController` could write an unrelated replacement CA.
+    static func baseMDMPolicyAction(
+        guestEnrolled: Bool, persistedStateExists: Bool
+    ) -> BaseMDMPolicyAction {
+        if guestEnrolled { return persistedStateExists ? .update : .orphanedEnrollment }
+        return .enroll
+    }
+
+    /// The only UI states Mode A is allowed to act on. Every actionable case carries a bounding box
+    /// produced from the current framebuffer; `unknown` means no input may be sent.
+    enum UAMDMApprovalAction: Equatable {
+        case openEnrollmentProfile(CGRect)
+        case install(CGRect)
+        case authenticate(passwordLabel: CGRect, submit: CGRect)
+        case installed
+        case unknown
+    }
+
+    /// Classify OCR lines from System Settings. The authentication case is deliberately strict: the
+    /// expected account and both full SecurityAgent phrases must be visible before a password may be
+    /// typed. English-only recognition is a known validation item; another locale safely yields
+    /// `unknown` instead of receiving speculative input.
+    static func uamdmApprovalAction(
+        in lines: [(text: String, box: CGRect)], expectedUser: String
+    ) -> UAMDMApprovalAction {
+        let normalized = lines.map {
+            (text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines), box: $0.box)
+        }
+        func exact(_ text: String) -> [CGRect] {
+            normalized.filter { $0.text == text }.map(\.box)
+        }
+        func contains(_ fragment: String) -> Bool {
+            normalized.contains { $0.text.localizedCaseInsensitiveContains(fragment) }
+        }
+        func lowest(_ boxes: [CGRect]) -> CGRect? {
+            boxes.min { $0.midY < $1.midY }
+        }
+
+        if contains("Nucleic MDM Enrollment"),
+           !exact("Installed").isEmpty || contains("This profile is installed")
+        {
+            return .installed
+        }
+
+        let authContext = contains("is trying to modify your system settings")
+            && contains("Enter your password to allow this")
+            && contains(expectedUser)
+        if authContext,
+           let password = lowest(exact("Password")),
+           let submit = lowest(exact("Modify Settings") + exact("OK"))
+        {
+            return .authenticate(passwordLabel: password, submit: submit)
+        }
+
+        let enrollmentContext = contains("Nucleic MDM Enrollment")
+            || contains("Nucleic Device Management")
+            || (contains("Device Management") && contains("Nucleic"))
+        if enrollmentContext, let install = lowest(exact("Install") + exact("Install…")) {
+            return .install(install)
+        }
+        if let profile = lowest(exact("Nucleic MDM Enrollment")) {
+            return .openEnrollmentProfile(profile)
+        }
+        return .unknown
+    }
+
+    /// The password field sits immediately to the right of its label in the standard SecurityAgent
+    /// sheet. Keep the point within the framebuffer and on the same row; this is used only after the
+    /// strict authentication classifier above has accepted the screen.
+    static func uamdmPasswordFieldPoint(
+        forNormalizedLabelBox box: CGRect, width: Int = 1920, height: Int = 1200
+    ) -> Point {
+        let x = min(0.90, box.maxX + 0.18)
+        return Point(
+            x: Int((x * CGFloat(width)).rounded()),
+            y: Int(((1 - box.midY) * CGFloat(height)).rounded()))
+    }
+
     public enum MDMOrchestrationError: Error, CustomStringConvertible {
         case guestCommandFailed(String)
         case enrollmentNotApproved(String)
+        case missingPolicyAssets([String])
+        case invalidPolicyProfile(String)
+        case orphanedEnrollment(String)
+        case policyCommandsFailed([String: String])
+        case profilesMissing([String])
         case drainTimedOut(pending: Int)
         public var description: String {
             switch self {
             case .guestCommandFailed(let s): return "MDM guest step failed: \(s)"
             case .enrollmentNotApproved(let s): return "MDM enrollment not approved: \(s)"
+            case .missingPolicyAssets(let names):
+                return "required MDM policy assets are missing: \(names.joined(separator: ", "))"
+            case .invalidPolicyProfile(let detail):
+                return "invalid MDM policy profile: \(detail)"
+            case .orphanedEnrollment(let detail):
+                return "the guest MDM enrollment has no matching host identity: \(detail)"
+            case .policyCommandsFailed(let statuses):
+                let summary = statuses.keys.sorted().map { "\($0)=\(statuses[$0]!)" }
+                    .joined(separator: ", ")
+                return "MDM policy commands did not all acknowledge: \(summary)"
+            case .profilesMissing(let identifiers):
+                return "MDM reported success but required profiles are missing: "
+                    + identifiers.joined(separator: ", ")
             case .drainTimedOut(let p): return "MDM command drain timed out with \(p) still queued"
             }
         }
+    }
+
+    /// Profiles that make the ordinary VM-agent path non-interactive. Keep this list small: these
+    /// policies are installed into every golden base, unlike optional semantic-AX declarations.
+    static let builtInMDMPolicyProfileNames = [
+        "nucleic-vmagent-fda.mobileconfig",
+        "nucleic-suppress-notifications.mobileconfig",
+    ]
+
+    /// Resolve the complete built-in policy set from a packaged app first, then the source tree for
+    /// SwiftPM/development runs. A partial set is never accepted: silently omitting one policy would
+    /// turn a deterministic build failure back into a GUI prompt later in provisioning.
+    static func builtInMDMPolicyProfileURLs(
+        bundleResourceURL: URL?, devRepoRoot: URL?
+    ) -> [URL]? {
+        let fm = FileManager.default
+        let candidateDirectories = [
+            bundleResourceURL?.appendingPathComponent("macvm", isDirectory: true),
+            devRepoRoot?.appendingPathComponent("scripts/macos-notification-fix", isDirectory: true),
+        ]
+        for directory in candidateDirectories.compactMap({ $0 }) {
+            let urls = builtInMDMPolicyProfileNames.map { directory.appendingPathComponent($0) }
+            if urls.allSatisfy({ fm.isReadableFile(atPath: $0.path) }) { return urls }
+        }
+        return nil
+    }
+
+    /// Extract the top-level identifiers that must appear in the guest's configuration inventory.
+    /// Payload UUIDs and nested payload identifiers are intentionally not accepted as substitutes.
+    static func configurationProfileIdentifiers(in profiles: [Data]) throws -> [String] {
+        try profiles.enumerated().map { index, data in
+            let dictionary: [String: Any]
+            do { dictionary = try MDMPlist.parse(data) }
+            catch {
+                throw MDMOrchestrationError.invalidPolicyProfile(
+                    "profile \(index + 1) is not a property-list dictionary: \(error)")
+            }
+            guard dictionary["PayloadType"] as? String == "Configuration",
+                  let identifier = dictionary["PayloadIdentifier"] as? String,
+                  !identifier.isEmpty
+            else {
+                throw MDMOrchestrationError.invalidPolicyProfile(
+                    "profile \(index + 1) has no top-level Configuration PayloadIdentifier")
+            }
+            return identifier
+        }
+    }
+
+    /// Rewrite PPPC entries to the designated requirement of the exact agent bundle this build will
+    /// install. Release agents retain their stable Developer ID chain; ad-hoc development agents get
+    /// their actual requirement instead of silently receiving a profile for an unrelated Team ID.
+    static func policyProfiles(
+        _ profiles: [Data], agentCodeRequirement: String
+    ) throws -> [Data] {
+        var replacements = 0
+        let rewritten = try profiles.map { data -> Data in
+            var root = try MDMPlist.parse(data)
+            guard var content = root["PayloadContent"] as? [[String: Any]] else { return data }
+            var changed = false
+            for payloadIndex in content.indices {
+                guard content[payloadIndex]["PayloadType"] as? String
+                        == "com.apple.TCC.configuration-profile-policy",
+                      var services = content[payloadIndex]["Services"] as? [String: Any]
+                else { continue }
+                for service in ["SystemPolicyAllFiles", "SystemPolicyNetworkVolumes"] {
+                    guard var entries = services[service] as? [[String: Any]] else { continue }
+                    for entryIndex in entries.indices
+                    where entries[entryIndex]["Identifier"] as? String
+                        == "xyz.blakeslee.nucleic.vmagent"
+                    {
+                        entries[entryIndex]["CodeRequirement"] = agentCodeRequirement
+                        replacements += 1
+                        changed = true
+                    }
+                    services[service] = entries
+                }
+                content[payloadIndex]["Services"] = services
+            }
+            guard changed else { return data }
+            root["PayloadContent"] = content
+            return try PropertyListSerialization.data(
+                fromPropertyList: root, format: .xml, options: 0)
+        }
+        guard replacements == 2 else {
+            throw MDMOrchestrationError.invalidPolicyProfile(
+                "expected exactly two VM-agent PPPC entries, rewrote \(replacements)")
+        }
+        return rewritten
+    }
+
+    /// Ask codesign for the same designated requirement TCC will evaluate inside the guest.
+    static func designatedRequirement(forAgentAt app: URL) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = ["-d", "-r-", "--", app.path]
+        let stderr = Pipe()
+        process.standardOutput = Pipe()
+        process.standardError = stderr
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch { return nil }
+        guard process.terminationStatus == 0 else { return nil }
+        let text = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        return text.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let value = line.trimmingCharacters(in: .whitespaces)
+            let prefix = "designated => "
+            return value.hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : nil
+        }.first
+    }
+
+    /// Load the exact policy payloads to queue during Mode A enrollment, bound to the actual agent.
+    func resolveBuiltInMDMPolicyProfiles() throws -> [Data] {
+        guard let urls = Self.builtInMDMPolicyProfileURLs(
+            bundleResourceURL: Bundle.main.resourceURL,
+            devRepoRoot: Self.devRepoRoot())
+        else {
+            throw MDMOrchestrationError.missingPolicyAssets(Self.builtInMDMPolicyProfileNames)
+        }
+        guard let agent = resolveVMAgentApp(),
+              let requirement = Self.designatedRequirement(forAgentAt: agent),
+              !requirement.isEmpty
+        else {
+            throw MDMOrchestrationError.invalidPolicyProfile(
+                "could not derive the staged VM agent's designated code requirement")
+        }
+        return try Self.policyProfiles(
+            urls.map { try Data(contentsOf: $0) }, agentCodeRequirement: requirement)
+    }
+
+    /// Load the identity already associated with this base, or create it exactly once. A corrupt or
+    /// unsupported state file is fatal: replacing it would orphan the enrollment baked into the VM.
+    func loadOrCreateMDMController(for bundle: MacVMBundle) throws -> MDMServerController {
+        if FileManager.default.fileExists(atPath: bundle.mdmStateURL.path) {
+            return try MDMServerController.loadPersistedState(from: bundle.mdmStateURL)
+        }
+        let controller = try MDMServerController.makeFresh()
+        try controller.writePersistedState(to: bundle.mdmStateURL)
+        return controller
     }
 
     // MARK: - Mode A — enroll the base at build time
@@ -45,6 +306,7 @@ extension MacVMEngine {
     /// `profiles`. `hostBindAddress` is the host's vmnet-facing address the guest reaches (the gateway).
     public func enrollBaseInMDM(
         name: String,
+        bundle: MacVMBundle,
         shareDir: URL,
         hostBindAddress: String,
         profiles: [Data],
@@ -52,12 +314,92 @@ extension MacVMEngine {
         controller: MDMServerController? = nil,
         approvalTimeout: TimeInterval = 120
     ) async throws -> MDMOutcome {
+        try await enrollBaseInMDM(
+            target: .registered(name: name), bundle: bundle, shareDir: shareDir,
+            hostBindAddress: hostBindAddress, profiles: profiles, surface: surface,
+            controller: controller, approvalTimeout: approvalTimeout)
+    }
+
+    #if arch(arm64)
+    /// Mode A entry point for the base-maintenance VM, which is not present in the session registry.
+    func enrollBaseInMDM(
+        instance: MacVMInstance,
+        name: String,
+        bundle: MacVMBundle,
+        shareDir: URL,
+        hostBindAddress: String,
+        profiles: [Data],
+        surface: any MacVMSurfaceHost,
+        controller: MDMServerController? = nil,
+        approvalTimeout: TimeInterval = 120
+    ) async throws -> MDMOutcome {
+        try await enrollBaseInMDM(
+            target: .instance(instance, name: name), bundle: bundle, shareDir: shareDir,
+            hostBindAddress: hostBindAddress, profiles: profiles, surface: surface,
+            controller: controller, approvalTimeout: approvalTimeout)
+    }
+    #endif
+
+    #if arch(arm64)
+    /// Install or update the base policy without ever enrolling twice. Guest enrollment status is the
+    /// source of truth; persisted host state is mandatory before updating an existing enrollment.
+    func applyBaseMDMPolicies(
+        instance: MacVMInstance,
+        name: String,
+        bundle: MacVMBundle,
+        shareDir: URL,
+        hostBindAddress: String? = nil,
+        profiles: [Data],
+        surface: any MacVMSurfaceHost,
+        approvalTimeout: TimeInterval = 120
+    ) async throws -> MDMOutcome {
+        let target = MDMGuestTarget.instance(instance, name: name)
+        let bindAddress: String
+        if let hostBindAddress {
+            bindAddress = hostBindAddress
+        } else {
+            bindAddress = try await discoverMDMHostBindAddress(target: target)
+        }
+        let stateExists = FileManager.default.fileExists(atPath: bundle.mdmStateURL.path)
+        let enrolled = await verifyEnrolled(target: target)
+        switch Self.baseMDMPolicyAction(
+            guestEnrolled: enrolled, persistedStateExists: stateExists)
+        {
+        case .orphanedEnrollment:
+            throw MDMOrchestrationError.orphanedEnrollment(
+                "the guest reports User Approved, but \(bundle.mdmStateURL.path) is absent; "
+                    + "refusing to replace its CA or attempt a second enrollment")
+        case .update:
+            let controller = try loadOrCreateMDMController(for: bundle)
+            return try await pushProfiles(
+                target: target, profiles: profiles, controller: controller,
+                hostBindAddress: bindAddress, timeout: approvalTimeout, baseBundle: bundle)
+        case .enroll:
+            let controller = try loadOrCreateMDMController(for: bundle)
+            return try await enrollBaseInMDM(
+                target: target, bundle: bundle, shareDir: shareDir,
+                hostBindAddress: bindAddress, profiles: profiles, surface: surface,
+                controller: controller, approvalTimeout: approvalTimeout)
+        }
+    }
+    #endif
+
+    private func enrollBaseInMDM(
+        target: MDMGuestTarget,
+        bundle: MacVMBundle,
+        shareDir: URL,
+        hostBindAddress: String,
+        profiles: [Data],
+        surface: any MacVMSurfaceHost,
+        controller: MDMServerController?,
+        approvalTimeout: TimeInterval
+    ) async throws -> MDMOutcome {
         var log: [String] = []
-        let controller = try controller ?? MDMServerController.makeFresh()
+        let controller = try controller ?? loadOrCreateMDMController(for: bundle)
 
         // Stage artifacts into the share and pre-queue the profiles.
         try controller.stageArtifacts(into: shareDir)
-        await controller.queueInstallProfiles(profiles)
+        let commandUUIDs = await controller.queueInstallProfiles(profiles)
         log.append("staged MDM artifacts into \(shareDir.lastPathComponent); queued \(profiles.count) profile(s)")
 
         // Start the server on the vmnet-facing address (+ IP SAN so the cert also matches the raw IP).
@@ -69,14 +411,13 @@ extension MacVMEngine {
 
         // Run the guest enroll step (root; trusts the CA, pins /etc/hosts, opens the profile). This
         // runs through the agent on a normally-booted guest, where the provision share is reachable at
-        // its automount path (the base build's space-free `provisionMountPoint` is specific to the
-        // HID-driven bootstrap and is unmounted before the base is sealed).
+        // its automount path. Mode A addresses the maintenance instance directly because base VMs
+        // deliberately never enter the ordinary session registry.
         let scriptGuestPath =
             Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
             + "/\(MDMServerController.Artifact.enrollScript)"
-        let enroll = try await run(
-            name: name, command: "sudo /bin/bash \(Self.shQuote(scriptGuestPath))",
-            workdir: nil)
+        let enroll = try await runMDMGuest(
+            target, command: "sudo /bin/bash \(Self.shQuote(scriptGuestPath))")
         guard enroll.exitCode == 0, enroll.stdout.contains("MDM_ENROLL_STAGED") else {
             throw MDMOrchestrationError.guestCommandFailed(
                 "mdm-enroll.sh exit \(enroll.exitCode): \(enroll.stderr.suffix(400))")
@@ -84,7 +425,8 @@ extension MacVMEngine {
         log.append("guest enroll staged (CA trusted, /etc/hosts pinned, profile opened)")
 
         // Drive the UAMDM approval through System Settings ▸ Device Management (spike §8.3).
-        try await approveEnrollmentViaComputerUse(name: name, surface: surface)
+        try await approveEnrollmentViaComputerUse(
+            target: target, bundle: bundle, surface: surface)
         log.append("drove System Settings enrollment approval")
 
         // Wait for the device's post-TokenUpdate poll to drain the queue (no APNs).
@@ -93,13 +435,28 @@ extension MacVMEngine {
             let pending = await controller.queue.pendingCount
             throw MDMOrchestrationError.drainTimedOut(pending: pending)
         }
-        let installed = await controller.queue.acknowledgedCount
-        log.append("drained \(installed) InstallProfile command(s)")
+        let installed = try await acknowledgedProfileCount(
+            commandUUIDs: commandUUIDs, controller: controller)
+        log.append("acknowledged \(installed) InstallProfile command(s)")
 
-        // Verify enrollment + installed profiles from the guest's own view.
-        let enrolled = await verifyEnrolled(name: name)
-        log.append(enrolled ? "profiles status: User Approved" : "WARNING: enrollment not User-Approved")
-        return MDMOutcome(enrolled: enrolled, profilesInstalled: installed, log: log)
+        // Verify enrollment + exact installed profile identifiers from the guest's own view.
+        let enrolled = await verifyEnrolled(target: target)
+        guard enrolled else {
+            throw MDMOrchestrationError.enrollmentNotApproved(
+                "`profiles status -type enrollment` did not report User Approved")
+        }
+        log.append("profiles status: User Approved")
+        let requiredIdentifiers = try Self.configurationProfileIdentifiers(in: profiles)
+        let missingIdentifiers = try await missingInstalledProfileIdentifiers(
+            target: target, requiredIdentifiers: requiredIdentifiers)
+        guard missingIdentifiers.isEmpty else {
+            throw MDMOrchestrationError.profilesMissing(missingIdentifiers)
+        }
+        log.append("verified installed profiles: \(requiredIdentifiers.joined(separator: ", "))")
+        // Persist identifiers only after both MDM acknowledgements and the guest inventory agree.
+        try controller.withProfileIdentifiers(requiredIdentifiers)
+            .writePersistedState(to: bundle.mdmStateURL)
+        return MDMOutcome(enrolled: true, profilesInstalled: installed, log: log)
     }
 
     // MARK: - Mode B — push to a live clone
@@ -115,42 +472,122 @@ extension MacVMEngine {
         hostBindAddress: String,
         timeout: TimeInterval = 90
     ) async throws -> MDMOutcome {
+        try await pushProfiles(
+            target: .registered(name: name), profiles: profiles, controller: controller,
+            hostBindAddress: hostBindAddress, timeout: timeout, baseBundle: nil)
+    }
+
+    private func pushProfiles(
+        target: MDMGuestTarget,
+        profiles: [Data],
+        controller: MDMServerController,
+        hostBindAddress: String,
+        timeout: TimeInterval,
+        baseBundle: MacVMBundle?
+    ) async throws -> MDMOutcome {
         var log: [String] = []
-        await controller.queue.enqueue(profiles.map { MDMCommand.installProfile($0) })
+        let commandUUIDs = await controller.queueInstallProfiles(profiles)
 
         let server = controller.makeServer(log: { line in NSLog("[mdm] %@", line) })
         let ipSANs = hostBindAddress == "127.0.0.1" ? [] : [hostBindAddress]
         _ = try await server.start(host: hostBindAddress, ipSANs: ipSANs)
         defer { Task { await server.stop() } }
 
-        // Re-pin the server DNS name to the current gateway (the clone's vmnet subnet may differ).
+        // Re-pin the stable server name to this boot's gateway before nudging mdmclient.
         let pin = """
             GW=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}'); \
             sudo sed -i '' "/[[:space:]]\(controller.config.serverDNSName)$/d" /etc/hosts 2>/dev/null; \
             printf '%s %s\\n' "$GW" "\(controller.config.serverDNSName)" | sudo tee -a /etc/hosts >/dev/null
             """
-        _ = try await run(name: name, command: pin, workdir: nil)
-        log.append("re-pinned \(controller.config.serverDNSName) to the clone's gateway")
+        let pinResult = try await runMDMGuest(target, command: pin)
+        guard pinResult.exitCode == 0 else {
+            throw MDMOrchestrationError.guestCommandFailed(
+                "could not re-pin the MDM server: \(pinResult.stderr.suffix(400))")
+        }
+        log.append("re-pinned \(controller.config.serverDNSName) to the guest gateway")
 
-        // Nudge mdmclient to check in (the APNs replacement).
-        let nudge = await nudgeMDMCheckIn(name: name)
+        let nudge = await nudgeMDMCheckIn(target: target)
+        guard nudge.hasPrefix("ok via") else {
+            throw MDMOrchestrationError.guestCommandFailed(nudge)
+        }
         log.append("mdmclient nudge: \(nudge)")
 
         let drained = await waitForDrain(controller: controller, timeout: timeout)
         guard drained else {
             throw MDMOrchestrationError.drainTimedOut(pending: await controller.queue.pendingCount)
         }
-        let installed = await controller.queue.acknowledgedCount
-        log.append("drained \(installed) InstallProfile command(s)")
+        let installed = try await acknowledgedProfileCount(
+            commandUUIDs: commandUUIDs, controller: controller)
+        log.append("acknowledged \(installed) InstallProfile command(s)")
+
+        let requiredIdentifiers = try Self.configurationProfileIdentifiers(in: profiles)
+        let missingIdentifiers = try await missingInstalledProfileIdentifiers(
+            target: target, requiredIdentifiers: requiredIdentifiers)
+        guard missingIdentifiers.isEmpty else {
+            throw MDMOrchestrationError.profilesMissing(missingIdentifiers)
+        }
+        log.append("verified installed profiles: \(requiredIdentifiers.joined(separator: ", "))")
+        if let baseBundle {
+            try controller.withProfileIdentifiers(requiredIdentifiers)
+                .writePersistedState(to: baseBundle.mdmStateURL)
+        }
         return MDMOutcome(enrolled: true, profilesInstalled: installed, log: log)
     }
 
     // MARK: - Guest-side helpers
 
+    /// Accept exactly one ordinary IPv4 address reported as the guest's default gateway. The MDM
+    /// listener must bind the host-side NAT address the guest can reach; accepting shell fragments,
+    /// loopback, an unspecified address, or multicast here would make the enrollment path either
+    /// unreachable or unsafe to interpolate into diagnostics and policy state.
+    static func validatedMDMGateway(_ output: String) -> String? {
+        let candidate = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty,
+              candidate.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+        else { return nil }
+        let components = candidate.split(separator: ".", omittingEmptySubsequences: false)
+        guard components.count == 4 else { return nil }
+        var octets: [Int] = []
+        for component in components {
+            guard !component.isEmpty, component.allSatisfy(\.isNumber),
+                  let octet = Int(component), (0...255).contains(octet)
+            else { return nil }
+            octets.append(octet)
+        }
+        guard octets[0] != 0, octets[0] != 127, octets[0] < 224,
+              octets != [255, 255, 255, 255]
+        else { return nil }
+        return octets.map(String.init).joined(separator: ".")
+    }
+
+    /// Ask the running guest which NAT gateway it actually received instead of assuming bridge100's
+    /// usual 192.168.64.1. Virtualization.framework may select a different private subnet when the
+    /// default one conflicts, and the HTTPS listener has to bind that exact host-facing address.
+    private func discoverMDMHostBindAddress(target: MDMGuestTarget) async throws -> String {
+        let result = try await runMDMGuest(
+            target,
+            command: "/sbin/route -n get default 2>/dev/null "
+                + "| /usr/bin/awk '/gateway:/{print $2; exit}'")
+        guard result.exitCode == 0,
+              let address = Self.validatedMDMGateway(result.stdout)
+        else {
+            let detail = (result.stdout + result.stderr).trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            throw MDMOrchestrationError.guestCommandFailed(
+                "could not discover a usable IPv4 NAT gateway"
+                    + (detail.isEmpty ? "" : ": \(detail.prefix(400))"))
+        }
+        return address
+    }
+
     /// Nudge `mdmclient` to poll for commands. There is no single documented trigger, so try a small
     /// candidate list and report which (if any) returned cleanly — the §8.2 spike narrows this to the
     /// one stable trigger on macOS 27.
     func nudgeMDMCheckIn(name: String) async -> String {
+        await nudgeMDMCheckIn(target: .registered(name: name))
+    }
+
+    private func nudgeMDMCheckIn(target: MDMGuestTarget) async -> String {
         let candidates = [
             // Documented-ish: renew the enrollment (forces a check-in on modern macOS).
             "sudo profiles renew -type enrollment",
@@ -158,22 +595,80 @@ extension MacVMEngine {
             "sudo launchctl kickstart -k system/com.apple.mdmclient.daemon",
         ]
         for cmd in candidates {
-            if let result = try? await run(name: name, command: cmd, workdir: nil),
-               result.exitCode == 0
-            {
+            if let result = try? await runMDMGuest(target, command: cmd), result.exitCode == 0 {
                 return "ok via `\(cmd)`"
             }
         }
-        return "no candidate trigger succeeded (spike §8.2)"
+        return "no candidate mdmclient trigger succeeded (spike §8.2)"
     }
 
-    /// Whether the guest reports User-Approved MDM enrollment.
+    /// Return required top-level profile identifiers absent from the guest's machine-level profile
+    /// inventory. The XML form is requested so matching stable identifiers is locale-independent.
+    private func missingInstalledProfileIdentifiers(
+        target: MDMGuestTarget, requiredIdentifiers: [String]
+    ) async throws -> [String] {
+        let result = try await runMDMGuest(
+            target, command: "sudo profiles show -type configuration -output stdout-xml")
+        guard result.exitCode == 0 else {
+            throw MDMOrchestrationError.guestCommandFailed(
+                "profiles inventory exit \(result.exitCode): \(result.stderr.suffix(400))")
+        }
+        let inventory = result.stdout + result.stderr
+        return requiredIdentifiers.filter { !inventory.contains($0) }
+    }
+
+    /// Whether a registered session guest reports User-Approved MDM enrollment.
     func verifyEnrolled(name: String) async -> Bool {
-        guard let result = try? await run(
-            name: name, command: "profiles status -type enrollment", workdir: nil)
+        await verifyEnrolled(target: .registered(name: name))
+    }
+
+    private func verifyEnrolled(target: MDMGuestTarget) async -> Bool {
+        guard let result = try? await runMDMGuest(
+            target, command: "profiles status -type enrollment")
         else { return false }
         let text = (result.stdout + result.stderr).lowercased()
         return text.contains("user approved") || text.contains("mdm enrollment: yes")
+    }
+
+    /// Execute one bounded housekeeping command through either the ordinary registry path or the
+    /// direct base-maintenance instance. Direct execution reuses the same vsock/nash transport.
+    private func runMDMGuest(
+        _ target: MDMGuestTarget, command: String
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        switch target {
+        case .registered(let name):
+            return try await run(
+                name: name, command: command, workdir: nil,
+                timeoutNanos: 60 * 1_000_000_000)
+        #if arch(arm64)
+        case .instance(let instance, let name):
+            let channel = try await openExecChannel(
+                instance: instance, label: name, workdir: nil, env: [:], remoteBody: command)
+            async let stdout = Self.drainLines(channel.stdoutLines)
+            async let stderr = Self.drainLines(channel.stderrLines)
+            let outcome = await Self.awaitExit(channel, timeoutNanos: 60 * 1_000_000_000)
+            let output = await stdout
+            let errors = await stderr
+            return Self.finalize(
+                outcome, stdout: output, stderr: errors,
+                timeoutNanos: 60 * 1_000_000_000)
+        #endif
+        }
+    }
+
+    /// Require every command in this exact enqueue batch to finish as `Acknowledged`. A queue can be
+    /// drained after an `Error`, so drain alone is not a policy-installation success signal.
+    private func acknowledgedProfileCount(
+        commandUUIDs: [String], controller: MDMServerController
+    ) async throws -> Int {
+        let completed = await controller.queue.completionStatuses(for: commandUUIDs)
+        let statuses = Dictionary(uniqueKeysWithValues: commandUUIDs.map { uuid in
+            (uuid, completed[uuid] ?? "Missing")
+        })
+        guard statuses.values.allSatisfy({ $0 == "Acknowledged" }) else {
+            throw MDMOrchestrationError.policyCommandsFailed(statuses)
+        }
+        return statuses.count
     }
 
     /// Poll the queue until it drains or the deadline passes.
@@ -186,22 +681,121 @@ extension MacVMEngine {
         return await controller.queue.isDrained
     }
 
-    /// Drive System Settings ▸ General ▸ Device Management to Install the pending profile and confirm
-    /// (UAMDM). This is deliberately minimal + version-sensitive — the exact click/keyboard sequence on
-    /// macOS 27 is the §8.3 hardware spike. Uses the same synthesized-HID surface the provisioning
-    /// bootstrap already uses to launch Terminal.
+    /// Drive System Settings ▸ General ▸ Device Management with a bounded OCR state machine. It
+    /// never sends a generic Return and never types the password unless the expected SecurityAgent
+    /// wording, account, password label, and submit control are all visible in the same capture.
     private func approveEnrollmentViaComputerUse(
-        name: String, surface: any MacVMSurfaceHost
+        target: MDMGuestTarget, bundle: MacVMBundle, surface: any MacVMSurfaceHost
     ) async throws {
-        // Open the Profiles/Device Management pane directly, then let the operator-recorded sequence
-        // (filled in during the spike) click Install ▸ enter the admin password ▸ confirm.
-        _ = try? await run(
-            name: name,
-            command: "open 'x-apple.systempreferences:com.apple.preferences.configurationprofiles'",
-            workdir: nil)
+        let password = try resolveAgentPassword()
+        _ = try await runMDMGuest(
+            target,
+            command: "open 'x-apple.systempreferences:com.apple.preferences.configurationprofiles'")
         try? await Task.sleep(nanoseconds: 2_000_000_000)
-        // Placeholder approval sequence — REPLACE with the spike-verified coordinates/keys (§8.3).
-        // The pending profile appears in the pane; double-clicking it opens the Install sheet.
-        await surface.send(name: name, .key(chord: "return"))
+
+        var lastJPEG: Data?
+        var lastLines: [(text: String, box: CGRect)] = []
+        var actedFingerprints = Set<String>()
+        var submittedCredentials = false
+        for _ in 0..<16 {
+            guard let jpeg = await surface.capture(name: target.name) else {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+            lastJPEG = jpeg
+            let lines = await Self.recognizeTextLines(inJPEG: jpeg)
+            lastLines = lines
+            let fingerprint = lines.map(\.text).sorted().joined(separator: "|")
+            switch Self.uamdmApprovalAction(in: lines, expectedUser: MacVMSettings.sshUser) {
+            case .openEnrollmentProfile(let box):
+                guard actedFingerprints.insert("open:" + fingerprint).inserted else { break }
+                let point = Self.clickPoint(forNormalizedBox: box)
+                await surface.send(
+                    name: target.name,
+                    .click(x: point.x, y: point.y, button: .left, count: 2))
+            case .install(let box):
+                guard actedFingerprints.insert("install:" + fingerprint).inserted else { break }
+                let point = Self.clickPoint(forNormalizedBox: box)
+                await surface.send(
+                    name: target.name,
+                    .click(x: point.x, y: point.y, button: .left, count: 1))
+            case .authenticate(let passwordLabel, let submit):
+                guard !submittedCredentials else { break }
+                submittedCredentials = true
+                let field = Self.uamdmPasswordFieldPoint(forNormalizedLabelBox: passwordLabel)
+                await surface.send(
+                    name: target.name,
+                    .click(x: field.x, y: field.y, button: .left, count: 1))
+                await surface.send(name: target.name, .key(chord: "cmd+a"))
+                await surface.send(name: target.name, .text(password))
+                let button = Self.clickPoint(forNormalizedBox: submit)
+                await surface.send(
+                    name: target.name,
+                    .click(x: button.x, y: button.y, button: .left, count: 1))
+            case .installed:
+                return
+            case .unknown:
+                if await verifyEnrolled(target: target) { return }
+            }
+            try? await Task.sleep(nanoseconds: 1_250_000_000)
+        }
+
+        let diagnostic = await recordMDMApprovalDiagnostic(
+            bundle: bundle, target: target, jpeg: lastJPEG, lines: lastLines,
+            reason: "expected Device Management approval state was not reached")
+        throw MDMOrchestrationError.enrollmentNotApproved(
+            "the bounded Device Management flow stopped on an unrecognized screen"
+                + (diagnostic.map { "; diagnostic: \($0.path)" }
+                    ?? "; diagnostic capture also failed"))
+    }
+
+    private struct MDMApprovalDiagnostic: Codable {
+        var capturedAt: String
+        var reason: String
+        var recognizedText: [String]
+        var frontmostUI: String
+        var tccAttribution: String
+        var screenshotFile: String?
+    }
+
+    /// Preserve enough evidence to diagnose a changed/foreign modal without recording credentials.
+    /// The guest queries use non-interactive command-line tools; failures are themselves recorded.
+    private func recordMDMApprovalDiagnostic(
+        bundle: MacVMBundle, target: MDMGuestTarget, jpeg: Data?,
+        lines: [(text: String, box: CGRect)], reason: String
+    ) async -> URL? {
+        let fm = FileManager.default
+        let directory = bundle.mdmDiagnosticsURL
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            let token = UUID().uuidString.lowercased()
+            let screenshotURL = directory.appendingPathComponent("uamdm-\(token).jpg")
+            if let jpeg {
+                try jpeg.write(to: screenshotURL, options: .atomic)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: screenshotURL.path)
+            }
+            let frontmost = (try? await runMDMGuest(
+                target, command: "/usr/bin/lsappinfo front"))
+            let tcc = (try? await runMDMGuest(
+                target,
+                command: "sudo /usr/bin/log show --last 2m --style compact --predicate "
+                    + Self.shQuote("subsystem == \"com.apple.TCC\"")))
+            let record = MDMApprovalDiagnostic(
+                capturedAt: ISO8601DateFormatter().string(from: Date()), reason: reason,
+                recognizedText: lines.map(\.text),
+                frontmostUI: frontmost.map { $0.stdout + $0.stderr } ?? "unavailable",
+                tccAttribution: tcc.map { String(($0.stdout + $0.stderr).suffix(16_000)) }
+                    ?? "unavailable",
+                screenshotFile: jpeg == nil ? nil : screenshotURL.lastPathComponent)
+            let metadataURL = directory.appendingPathComponent("uamdm-\(token).json")
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(record).write(to: metadataURL, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: metadataURL.path)
+            return metadataURL
+        } catch {
+            return nil
+        }
     }
 }
