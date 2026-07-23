@@ -172,31 +172,33 @@ else
     echo "  (softwareupdate hasn't listed the CLT package yet — attempt $attempt) …"
   done
 
-  if [ -n "$CLT_LABEL" ]; then
-    echo "  installing via softwareupdate: $CLT_LABEL"
-    run_timeout 1800 sudo softwareupdate -i "$CLT_LABEL" --verbose || true
-  else
-    # softwareupdate can't enumerate the CLT (the norm on betas — it's not in the SU catalog), so the
-    # on-demand dialog is the only installer. Signal the host to auto-confirm that dialog via HID
-    # (it presses Return → the default "Install"), then trigger it. The host stops when we clear the
-    # sentinel below (once the CLT are present).
-    echo "  ⚠ softwareupdate couldn't enumerate the CLT; using the on-demand installer (host confirms"
-    echo "    its dialog automatically) …" >&2
-    : > "$PROVISION_SHARE/CLT_PROMPT" 2>/dev/null || true
-    sudo xcode-select --install >/dev/null 2>&1 || xcode-select --install >/dev/null 2>&1 || true
+  if [ -z "$CLT_LABEL" ]; then
+    sudo rm -f "$TRIGGER" 2>/dev/null || rm -f "$TRIGGER" 2>/dev/null || true
+    echo "  ✗ Command Line Tools are unavailable through the headless Software Update catalog." >&2
+    echo "    Refusing to open the graphical xcode-select installer during unattended provisioning." >&2
+    echo "    Seed a base with CLT or make the CLT product visible to softwareupdate, then retry." >&2
+    exit 1
+  fi
+
+  echo "  installing via softwareupdate: $CLT_LABEL"
+  if ! run_timeout 1800 sudo softwareupdate -i "$CLT_LABEL" --verbose; then
+    sudo rm -f "$TRIGGER" 2>/dev/null || rm -f "$TRIGGER" 2>/dev/null || true
+    echo "  ✗ Headless Command Line Tools installation failed." >&2
+    exit 1
   fi
   sudo rm -f "$TRIGGER" 2>/dev/null || rm -f "$TRIGGER" 2>/dev/null || true
 
   # Block (bounded, ≤20 min) until the tools actually land, BEFORE anything invokes xcodebuild/xcrun —
-  # calling those while the CLT are absent is what pops the "command line developer tools" GUI prompt.
+  # calling those while the CLT are absent is what pops the interactive installer.
   for i in $(seq 1 80); do
     clt_present && { echo "  ✓ CLT installed at $(xcode-select -p)."; break; }
     sleep 15
   done
-  # Tell the host to stop confirming the (now-handled) CLT dialog.
-  rm -f "$PROVISION_SHARE/CLT_PROMPT" 2>/dev/null || true
 fi
-clt_present || echo "  ⚠ CLT still absent after Phase 3 — downstream steps that need them are guarded/skipped." >&2
+if ! clt_present; then
+  echo "  ✗ Command Line Tools did not become usable after the headless installation." >&2
+  exit 1
+fi
 
 # Accept license + run first-launch ONLY once the CLT are present — invoking `xcodebuild` without them
 # triggers the interactive "install the command line developer tools" dialog that stalls the build.
