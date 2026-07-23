@@ -23,14 +23,53 @@ extension MacVMEngine {
     public enum MDMOrchestrationError: Error, CustomStringConvertible {
         case guestCommandFailed(String)
         case enrollmentNotApproved(String)
+        case missingPolicyAssets([String])
         case drainTimedOut(pending: Int)
         public var description: String {
             switch self {
             case .guestCommandFailed(let s): return "MDM guest step failed: \(s)"
             case .enrollmentNotApproved(let s): return "MDM enrollment not approved: \(s)"
+            case .missingPolicyAssets(let names):
+                return "required MDM policy assets are missing: \(names.joined(separator: ", "))"
             case .drainTimedOut(let p): return "MDM command drain timed out with \(p) still queued"
             }
         }
+    }
+
+    /// Profiles that make the ordinary VM-agent path non-interactive. Keep this list small: these
+    /// policies are installed into every golden base, unlike optional semantic-AX declarations.
+    static let builtInMDMPolicyProfileNames = [
+        "nucleic-vmagent-fda.mobileconfig",
+        "nucleic-suppress-notifications.mobileconfig",
+    ]
+
+    /// Resolve the complete built-in policy set from a packaged app first, then the source tree for
+    /// SwiftPM/development runs. A partial set is never accepted: silently omitting one policy would
+    /// turn a deterministic build failure back into a GUI prompt later in provisioning.
+    static func builtInMDMPolicyProfileURLs(
+        bundleResourceURL: URL?, devRepoRoot: URL?
+    ) -> [URL]? {
+        let fm = FileManager.default
+        let candidateDirectories = [
+            bundleResourceURL?.appendingPathComponent("macvm", isDirectory: true),
+            devRepoRoot?.appendingPathComponent("scripts/macos-notification-fix", isDirectory: true),
+        ]
+        for directory in candidateDirectories.compactMap({ $0 }) {
+            let urls = builtInMDMPolicyProfileNames.map { directory.appendingPathComponent($0) }
+            if urls.allSatisfy({ fm.isReadableFile(atPath: $0.path) }) { return urls }
+        }
+        return nil
+    }
+
+    /// Load the exact policy payloads to queue during Mode A enrollment.
+    func resolveBuiltInMDMPolicyProfiles() throws -> [Data] {
+        guard let urls = Self.builtInMDMPolicyProfileURLs(
+            bundleResourceURL: Bundle.main.resourceURL,
+            devRepoRoot: Self.devRepoRoot())
+        else {
+            throw MDMOrchestrationError.missingPolicyAssets(Self.builtInMDMPolicyProfileNames)
+        }
+        return try urls.map { try Data(contentsOf: $0) }
     }
 
     // MARK: - Mode A — enroll the base at build time

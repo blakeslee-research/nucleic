@@ -181,17 +181,19 @@ for b in "$BIN_DIR"/*.bundle; do
 done
 shopt -u nullglob
 
-# ── macOS-VM service: in-guest agent + provisioner ───────────────────────────────────────
+# ── macOS-VM service: in-guest agent + provisioner + base policy ─────────────────────────
 # The one-click "Build base image" (Settings ▸ Virtual Machines) provisions the golden base fully:
 # it stages the native NucleicVMAgent.app (computer use over vsock) and scripts/provision-macos-guest.sh
-# into the guest over SSH. Bake both into Resources/macvm so the shipped app needs no Swift toolchain
-# at runtime — MacVMEngine+Provision.swift resolves them from there. Best-effort: a build host without
-# the Swift toolchain (or a non-arm64 build) ships without the agent, so computer use is unavailable
-# but the exec-only base still works. The .app is signed inside-out below (nested code).
+# into the guest. Bake them and the required MDM policy profiles into Resources/macvm so the shipped
+# app needs neither a source checkout nor a Swift toolchain at runtime. Best-effort: a build host
+# without the Swift toolchain (or a non-arm64 build) ships without the agent, so computer use is
+# unavailable but the exec-only base still works. The .app is signed inside-out below (nested code).
 MACVM_RES="$CONTENTS/Resources/macvm"
 VMAGENT_OUT="$ROOT/dist/.vmagent"
 mkdir -p "$MACVM_RES"
 cp "$ROOT/scripts/provision-macos-guest.sh" "$MACVM_RES/"
+cp "$ROOT/scripts/macos-notification-fix/nucleic-vmagent-fda.mobileconfig" "$MACVM_RES/"
+cp "$ROOT/scripts/macos-notification-fix/nucleic-suppress-notifications.mobileconfig" "$MACVM_RES/"
 if NUCLEIC_VMAGENT_SIGN_IDENTITY="$SIGN_ID" "$ROOT/scripts/build-vm-agent.sh" "$VMAGENT_OUT" >/dev/null 2>&1 \
    && [ -d "$VMAGENT_OUT/NucleicVMAgent.app" ]; then
   cp -R "$VMAGENT_OUT/NucleicVMAgent.app" "$MACVM_RES/"
@@ -200,6 +202,7 @@ if NUCLEIC_VMAGENT_SIGN_IDENTITY="$SIGN_ID" "$ROOT/scripts/build-vm-agent.sh" "$
 else
   echo "  • NucleicVMAgent.app not built (no Swift toolchain?) — computer use unavailable; provisioner still embedded"
 fi
+echo "  • embedded macOS VM policy (FDA + Network Volumes; targeted notification suppression)"
 
 # nash — the Nucleic agent shell (docs/NASH.md §7.5, §8). Bake the universal darwin binary into
 # Resources/macvm so base provisioning can stage it next to provision-macos-guest.sh

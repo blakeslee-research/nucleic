@@ -1,11 +1,7 @@
 import Foundation
-import os
 #if arch(arm64)
 import Virtualization
 #endif
-
-/// Diagnostics for the host-driven base-image provisioning pass.
-private let provisionLog = Logger(subsystem: "com.nucleic", category: "macvm.provision")
 
 /// **Toolchain + native-agent provisioning of the golden base, driven over SSH** — the second half of
 /// the one-click "Build base image" flow (docs/MACOS_VM.md §4). After the install +
@@ -339,52 +335,20 @@ extension MacVMEngine {
         //       provisioning surface binds its `VZVirtualMachineView` on the main thread, but the VM
         //       itself runs off-main like every other VM.
         let mac = Self.randomMAC()
-        // The staged directory is attached TWICE, because the build needs two different things from it:
-        //
-        //  • an ENTRY point reachable cold. This share MUST opt out of host-path recreation
-        //    (`recreateHostPath: false`) so it retains Apple's automount at
-        //    `/Volumes/My Shared Files/nucleic-provision`. Unlike a session repo — which the in-guest
-        //    agent mounts at its original host path with `mount_virtiofs` once it's ready — this base
-        //    build is driven entirely by HID *before any agent exists* and before sudo is passwordless,
-        //    so nothing in the guest can run `mount_virtiofs` yet. Automount is the only way the staged
-        //    bootstrap becomes reachable at the fixed guest path the HID launch types. (Leaving this a
-        //    default direct mount is what silently broke provisioning when the mounting system moved
-        //    repo shares off `/Volumes/My Shared Files`.)
-        //  • a WORKING path without spaces. `/Volumes/My Shared Files/…` has to be quoted correctly by
-        //    every one of the provisioner's shell steps, and by the tools they invoke; one lost quote
-        //    fails a 30-minute build. So the same directory also gets a custom-tagged single-directory
-        //    device, which the bootstrap mounts at `provisionMountPoint` the moment it has passwordless
-        //    sudo — then runs the provisioner from THERE, so `$0`-derived lookups, the log redirection,
-        //    and the STATUS readback are all space-free. The bootstrap falls back to the automount if
-        //    that mount doesn't take, so this is an improvement, never a new dependency.
+        // The cold bootstrap must enter through Apple's automount: no agent or MDM policy exists yet.
+        // Do not attach and mount a second, custom-tagged copy of this directory here — macOS treats
+        // that direct mount as a protected network volume and can display a permission sheet before
+        // the policy plane is available. A space-free direct mount may return only after Mode A has
+        // installed and verified the Network Volumes profile.
         let entryMount = MacVMSpec.Mount(
             host: stageDir.path, name: Self.provisionShareName, readOnly: false,
             recreateHostPath: false)
-        let workMount = MacVMSpec.Mount(
-            host: stageDir.path, name: Self.provisionShareName, readOnly: false,
-            recreateHostPath: false, guestPath: Self.provisionMountPoint)
-        // `workMount` last: its virtiofs tag is derived from its index in this array.
-        let mounts = [entryMount, workMount]
-        var mountTag: String? = Self.macOSShareTag(index: mounts.count - 1)
-        let config: VZVirtualMachineConfiguration
-        do {
-            config = try Self.makeConfiguration(
-                bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
-                mac: mac, mounts: mounts)
-        } catch {
-            // Sharing one host directory over two devices is the only novel thing here; if a future
-            // OS rejects it, provision from the automount alone rather than failing the build.
-            provisionLog.error(
-                "custom provisioning mountpoint unavailable, using the automount: \(error, privacy: .public)")
-            mountTag = nil
-            config = try Self.makeConfiguration(
-                bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
-                mac: mac, mounts: [entryMount])
-        }
+        let config = try Self.makeConfiguration(
+            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+            mac: mac, mounts: [entryMount])
 
-        // Composed last: the bootstrap has to know whether the custom mountpoint is actually attached.
         let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
-        try Self.provisionBootstrapScript(user: user, mountTag: mountTag).write(
+        try Self.provisionBootstrapScript(user: user, mountTag: nil).write(
             to: bootstrapURL, atomically: true, encoding: .utf8)
         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
 
@@ -419,10 +383,9 @@ extension MacVMEngine {
         let statusURL = stageDir.appendingPathComponent("STATUS")
         let startedURL = stageDir.appendingPathComponent("STARTED")
         let logURL = stageDir.appendingPathComponent("provision.log")
-        let cltPromptURL = stageDir.appendingPathComponent("CLT_PROMPT")
         let flags = await driveHIDBootstrap(
             surface: surface, name: surfaceName, phase: activePhase,
-            startedURL: startedURL, statusURL: statusURL, logURL: logURL, cltPromptURL: cltPromptURL)
+            startedURL: startedURL, statusURL: statusURL, logURL: logURL)
 
         baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
         await surface.detach(name: surfaceName)
@@ -479,7 +442,7 @@ extension MacVMEngine {
     /// image" row, by contrast, holds a single steady "Provisioning…" for the whole build.
     private func driveHIDBootstrap(
         surface: any MacVMSurfaceHost, name: String, phase: MacVMBaseProgress.Phase,
-        startedURL: URL, statusURL: URL, logURL: URL, cltPromptURL: URL
+        startedURL: URL, statusURL: URL, logURL: URL
     ) async -> ProvisionStatusFlags? {
         let fm = FileManager.default
         let deadline = Date().addingTimeInterval(1800)  // ≤30 min: first login + toolchain install
@@ -497,14 +460,6 @@ extension MacVMEngine {
                 // stealing), so we can just type whenever we retry the launch.
                 await Self.typeBootstrapLaunch(surface: surface, name: name)
                 nextLaunch = Date().addingTimeInterval(40)  // retry login-timing until STARTED appears
-            }
-            // On betas the CLT aren't in the SU catalog, so the provisioner falls back to the
-            // `xcode-select --install` on-demand DIALOG and drops this sentinel. Confirm it via HID —
-            // Return activates the default "Install" (and any follow-on "Agree"). The guest removes the
-            // sentinel once the tools are present, so we stop. (A stray Return into Terminal is a
-            // harmless newline.)
-            if fm.fileExists(atPath: cltPromptURL.path) {
-                await surface.send(name: name, .key(chord: "return"))
             }
             let detail = running
                 ? (Self.lastProvisionLogLine(at: logURL) ?? "Running the provisioner in the guest…")
@@ -554,8 +509,8 @@ extension MacVMEngine {
         // that harmless space rather than the slash (bash ignores leading whitespace before a command).
         await surface.send(name: name, .text(" "))
         await pause(0.5)
-        // Run the staged bootstrap from the automount — the only share path that exists this early.
-        // (The bootstrap itself then moves to the space-free `provisionMountPoint`.)
+        // Run the staged bootstrap from the automount — the only share path allowed before the MDM
+        // Network Volumes policy has been installed and verified.
         let entry = guestSharePath(os: .macOS, name: provisionShareName)
         let command = " /bin/bash '\(entry)/\(bootstrapScriptName)'"
         await surface.send(name: name, .text(command))

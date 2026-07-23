@@ -1466,21 +1466,61 @@ import Testing
         }
     }
 
+    // MARK: - Built-in MDM policy assets
+
+    @Test func builtInMDMPolicyResolutionRequiresACompleteSet() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mdm-policy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundled = root.appendingPathComponent("bundle", isDirectory: true)
+        let bundledMacVM = bundled.appendingPathComponent("macvm", isDirectory: true)
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        let sourcePolicies = repo.appendingPathComponent(
+            "scripts/macos-notification-fix", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: bundledMacVM, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: sourcePolicies, withIntermediateDirectories: true)
+
+        let names = MacVMEngine.builtInMDMPolicyProfileNames
+        #expect(names == [
+            "nucleic-vmagent-fda.mobileconfig",
+            "nucleic-suppress-notifications.mobileconfig",
+        ])
+        // A partial packaged set is skipped in favor of a complete source-tree set.
+        try Data("partial".utf8).write(to: bundledMacVM.appendingPathComponent(names[0]))
+        for name in names {
+            try Data(name.utf8).write(to: sourcePolicies.appendingPathComponent(name))
+        }
+        let fallback = try #require(MacVMEngine.builtInMDMPolicyProfileURLs(
+            bundleResourceURL: bundled, devRepoRoot: repo))
+        #expect(fallback.map(\.lastPathComponent) == names)
+        #expect(fallback.allSatisfy { $0.path.contains("macos-notification-fix") })
+
+        // Once packaged assets are complete they take precedence.
+        try Data("complete".utf8).write(to: bundledMacVM.appendingPathComponent(names[1]))
+        let packaged = try #require(MacVMEngine.builtInMDMPolicyProfileURLs(
+            bundleResourceURL: bundled, devRepoRoot: repo))
+        #expect(packaged.map(\.lastPathComponent) == names)
+        #expect(packaged.allSatisfy { $0.path.contains("/bundle/macvm/") })
+    }
+
     // MARK: - Failed-provisioning wedge (base without the in-guest agent)
 
-    /// Regression: on a macOS beta guest `softwareupdate -l` lists no Command Line Tools, so the CLT
-    /// label lookup's `grep` matches nothing. Under the script's `set -euo pipefail` an unguarded
-    /// pipeline there aborts the ENTIRE provision run — before the on-demand-installer fallback —
-    /// which is exactly how the 2026-07-14 base ended up published with no in-guest agent (every
-    /// clone then sat at "Booting…" until the vsock deadline). The `|| true` guards are load-bearing.
-    @Test func macOSGuestProvisionerSurvivesEmptyCLTCatalog() throws {
+    /// Regression: an empty CLT catalog used to launch a graphical installer and ask the host to
+    /// press Return repeatedly. The unattended path must retain the pipefail guard, then stop with an
+    /// actionable error without creating a sentinel or launching any graphical installer.
+    @Test func macOSGuestProvisionerFailsClosedForEmptyCLTCatalog() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let provisioner = repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh")
         let script = try String(contentsOf: provisioner, encoding: .utf8)
         #expect(script.contains("set -euo pipefail"))  // the hazard the guards exist for
-        // CLT label lookup: no match must yield an empty label, not a dead script.
+        // CLT label lookup: no match must reach our explicit diagnostic, not die in the pipeline.
         #expect(script.contains("sort -V | tail -1 || true"))
+        #expect(script.contains("Refusing to open the graphical xcode-select installer"))
+        #expect(!script.contains("sudo xcode-select --install"))
+        #expect(!script.contains("CLT_PROMPT"))
         // codesign → designated-requirement extraction: an unsigned bundle degrades to csreq NULL.
         #expect(script.contains("sed -n 's/^designated => //p' || true"))
     }
