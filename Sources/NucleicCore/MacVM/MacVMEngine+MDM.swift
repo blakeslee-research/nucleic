@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import NucleicMDM
 
@@ -38,11 +39,97 @@ extension MacVMEngine {
         public var log: [String]
     }
 
+    enum BaseMDMPolicyAction: Equatable {
+        case enroll
+        case update
+        case orphanedEnrollment
+    }
+
+    /// Decide without mutating host state. In particular, an enrolled guest with no persisted identity
+    /// must be rejected before `loadOrCreateMDMController` could write an unrelated replacement CA.
+    static func baseMDMPolicyAction(
+        guestEnrolled: Bool, persistedStateExists: Bool
+    ) -> BaseMDMPolicyAction {
+        if guestEnrolled { return persistedStateExists ? .update : .orphanedEnrollment }
+        return .enroll
+    }
+
+    /// The only UI states Mode A is allowed to act on. Every actionable case carries a bounding box
+    /// produced from the current framebuffer; `unknown` means no input may be sent.
+    enum UAMDMApprovalAction: Equatable {
+        case openEnrollmentProfile(CGRect)
+        case install(CGRect)
+        case authenticate(passwordLabel: CGRect, submit: CGRect)
+        case installed
+        case unknown
+    }
+
+    /// Classify OCR lines from System Settings. The authentication case is deliberately strict: the
+    /// expected account and both full SecurityAgent phrases must be visible before a password may be
+    /// typed. English-only recognition is a known validation item; another locale safely yields
+    /// `unknown` instead of receiving speculative input.
+    static func uamdmApprovalAction(
+        in lines: [(text: String, box: CGRect)], expectedUser: String
+    ) -> UAMDMApprovalAction {
+        let normalized = lines.map {
+            (text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines), box: $0.box)
+        }
+        func exact(_ text: String) -> [CGRect] {
+            normalized.filter { $0.text == text }.map(\.box)
+        }
+        func contains(_ fragment: String) -> Bool {
+            normalized.contains { $0.text.localizedCaseInsensitiveContains(fragment) }
+        }
+        func lowest(_ boxes: [CGRect]) -> CGRect? {
+            boxes.min { $0.midY < $1.midY }
+        }
+
+        if contains("Nucleic MDM Enrollment"),
+           !exact("Installed").isEmpty || contains("This profile is installed")
+        {
+            return .installed
+        }
+
+        let authContext = contains("is trying to modify your system settings")
+            && contains("Enter your password to allow this")
+            && contains(expectedUser)
+        if authContext,
+           let password = lowest(exact("Password")),
+           let submit = lowest(exact("Modify Settings") + exact("OK"))
+        {
+            return .authenticate(passwordLabel: password, submit: submit)
+        }
+
+        let enrollmentContext = contains("Nucleic MDM Enrollment")
+            || contains("Nucleic Device Management")
+            || (contains("Device Management") && contains("Nucleic"))
+        if enrollmentContext, let install = lowest(exact("Install") + exact("Install…")) {
+            return .install(install)
+        }
+        if let profile = lowest(exact("Nucleic MDM Enrollment")) {
+            return .openEnrollmentProfile(profile)
+        }
+        return .unknown
+    }
+
+    /// The password field sits immediately to the right of its label in the standard SecurityAgent
+    /// sheet. Keep the point within the framebuffer and on the same row; this is used only after the
+    /// strict authentication classifier above has accepted the screen.
+    static func uamdmPasswordFieldPoint(
+        forNormalizedLabelBox box: CGRect, width: Int = 1920, height: Int = 1200
+    ) -> Point {
+        let x = min(0.90, box.maxX + 0.18)
+        return Point(
+            x: Int((x * CGFloat(width)).rounded()),
+            y: Int(((1 - box.midY) * CGFloat(height)).rounded()))
+    }
+
     public enum MDMOrchestrationError: Error, CustomStringConvertible {
         case guestCommandFailed(String)
         case enrollmentNotApproved(String)
         case missingPolicyAssets([String])
         case invalidPolicyProfile(String)
+        case orphanedEnrollment(String)
         case policyCommandsFailed([String: String])
         case profilesMissing([String])
         case drainTimedOut(pending: Int)
@@ -54,6 +141,8 @@ extension MacVMEngine {
                 return "required MDM policy assets are missing: \(names.joined(separator: ", "))"
             case .invalidPolicyProfile(let detail):
                 return "invalid MDM policy profile: \(detail)"
+            case .orphanedEnrollment(let detail):
+                return "the guest MDM enrollment has no matching host identity: \(detail)"
             case .policyCommandsFailed(let statuses):
                 let summary = statuses.keys.sorted().map { "\($0)=\(statuses[$0]!)" }
                     .joined(separator: ", ")
@@ -180,6 +269,44 @@ extension MacVMEngine {
     }
     #endif
 
+    #if arch(arm64)
+    /// Install or update the base policy without ever enrolling twice. Guest enrollment status is the
+    /// source of truth; persisted host state is mandatory before updating an existing enrollment.
+    func applyBaseMDMPolicies(
+        instance: MacVMInstance,
+        name: String,
+        bundle: MacVMBundle,
+        shareDir: URL,
+        hostBindAddress: String,
+        profiles: [Data],
+        surface: any MacVMSurfaceHost,
+        approvalTimeout: TimeInterval = 120
+    ) async throws -> MDMOutcome {
+        let target = MDMGuestTarget.instance(instance, name: name)
+        let stateExists = FileManager.default.fileExists(atPath: bundle.mdmStateURL.path)
+        let enrolled = await verifyEnrolled(target: target)
+        switch Self.baseMDMPolicyAction(
+            guestEnrolled: enrolled, persistedStateExists: stateExists)
+        {
+        case .orphanedEnrollment:
+            throw MDMOrchestrationError.orphanedEnrollment(
+                "the guest reports User Approved, but \(bundle.mdmStateURL.path) is absent; "
+                    + "refusing to replace its CA or attempt a second enrollment")
+        case .update:
+            let controller = try loadOrCreateMDMController(for: bundle)
+            return try await pushProfiles(
+                target: target, profiles: profiles, controller: controller,
+                hostBindAddress: hostBindAddress, timeout: approvalTimeout, baseBundle: bundle)
+        case .enroll:
+            let controller = try loadOrCreateMDMController(for: bundle)
+            return try await enrollBaseInMDM(
+                target: target, bundle: bundle, shareDir: shareDir,
+                hostBindAddress: hostBindAddress, profiles: profiles, surface: surface,
+                controller: controller, approvalTimeout: approvalTimeout)
+        }
+    }
+    #endif
+
     private func enrollBaseInMDM(
         target: MDMGuestTarget,
         bundle: MacVMBundle,
@@ -221,7 +348,8 @@ extension MacVMEngine {
         log.append("guest enroll staged (CA trusted, /etc/hosts pinned, profile opened)")
 
         // Drive the UAMDM approval through System Settings ▸ Device Management (spike §8.3).
-        try await approveEnrollmentViaComputerUse(target: target, surface: surface)
+        try await approveEnrollmentViaComputerUse(
+            target: target, bundle: bundle, surface: surface)
         log.append("drove System Settings enrollment approval")
 
         // Wait for the device's post-TokenUpdate poll to drain the queue (no APNs).
@@ -267,6 +395,19 @@ extension MacVMEngine {
         hostBindAddress: String,
         timeout: TimeInterval = 90
     ) async throws -> MDMOutcome {
+        try await pushProfiles(
+            target: .registered(name: name), profiles: profiles, controller: controller,
+            hostBindAddress: hostBindAddress, timeout: timeout, baseBundle: nil)
+    }
+
+    private func pushProfiles(
+        target: MDMGuestTarget,
+        profiles: [Data],
+        controller: MDMServerController,
+        hostBindAddress: String,
+        timeout: TimeInterval,
+        baseBundle: MacVMBundle?
+    ) async throws -> MDMOutcome {
         var log: [String] = []
         let commandUUIDs = await controller.queueInstallProfiles(profiles)
 
@@ -275,17 +416,23 @@ extension MacVMEngine {
         _ = try await server.start(host: hostBindAddress, ipSANs: ipSANs)
         defer { Task { await server.stop() } }
 
-        // Re-pin the server DNS name to the current gateway (the clone's vmnet subnet may differ).
+        // Re-pin the stable server name to this boot's gateway before nudging mdmclient.
         let pin = """
             GW=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}'); \
             sudo sed -i '' "/[[:space:]]\(controller.config.serverDNSName)$/d" /etc/hosts 2>/dev/null; \
             printf '%s %s\\n' "$GW" "\(controller.config.serverDNSName)" | sudo tee -a /etc/hosts >/dev/null
             """
-        _ = try await run(name: name, command: pin, workdir: nil)
-        log.append("re-pinned \(controller.config.serverDNSName) to the clone's gateway")
+        let pinResult = try await runMDMGuest(target, command: pin)
+        guard pinResult.exitCode == 0 else {
+            throw MDMOrchestrationError.guestCommandFailed(
+                "could not re-pin the MDM server: \(pinResult.stderr.suffix(400))")
+        }
+        log.append("re-pinned \(controller.config.serverDNSName) to the guest gateway")
 
-        // Nudge mdmclient to check in (the APNs replacement).
-        let nudge = await nudgeMDMCheckIn(name: name)
+        let nudge = await nudgeMDMCheckIn(target: target)
+        guard nudge.hasPrefix("ok via") else {
+            throw MDMOrchestrationError.guestCommandFailed(nudge)
+        }
         log.append("mdmclient nudge: \(nudge)")
 
         let drained = await waitForDrain(controller: controller, timeout: timeout)
@@ -295,6 +442,18 @@ extension MacVMEngine {
         let installed = try await acknowledgedProfileCount(
             commandUUIDs: commandUUIDs, controller: controller)
         log.append("acknowledged \(installed) InstallProfile command(s)")
+
+        let requiredIdentifiers = try Self.configurationProfileIdentifiers(in: profiles)
+        let missingIdentifiers = try await missingInstalledProfileIdentifiers(
+            target: target, requiredIdentifiers: requiredIdentifiers)
+        guard missingIdentifiers.isEmpty else {
+            throw MDMOrchestrationError.profilesMissing(missingIdentifiers)
+        }
+        log.append("verified installed profiles: \(requiredIdentifiers.joined(separator: ", "))")
+        if let baseBundle {
+            try controller.withProfileIdentifiers(requiredIdentifiers)
+                .writePersistedState(to: baseBundle.mdmStateURL)
+        }
         return MDMOutcome(enrolled: true, profilesInstalled: installed, log: log)
     }
 
@@ -304,6 +463,10 @@ extension MacVMEngine {
     /// candidate list and report which (if any) returned cleanly — the §8.2 spike narrows this to the
     /// one stable trigger on macOS 27.
     func nudgeMDMCheckIn(name: String) async -> String {
+        await nudgeMDMCheckIn(target: .registered(name: name))
+    }
+
+    private func nudgeMDMCheckIn(target: MDMGuestTarget) async -> String {
         let candidates = [
             // Documented-ish: renew the enrollment (forces a check-in on modern macOS).
             "sudo profiles renew -type enrollment",
@@ -311,13 +474,11 @@ extension MacVMEngine {
             "sudo launchctl kickstart -k system/com.apple.mdmclient.daemon",
         ]
         for cmd in candidates {
-            if let result = try? await run(name: name, command: cmd, workdir: nil),
-               result.exitCode == 0
-            {
+            if let result = try? await runMDMGuest(target, command: cmd), result.exitCode == 0 {
                 return "ok via `\(cmd)`"
             }
         }
-        return "no candidate trigger succeeded (spike §8.2)"
+        return "no candidate mdmclient trigger succeeded (spike §8.2)"
     }
 
     /// Return required top-level profile identifiers absent from the guest's machine-level profile
@@ -399,21 +560,121 @@ extension MacVMEngine {
         return await controller.queue.isDrained
     }
 
-    /// Drive System Settings ▸ General ▸ Device Management to Install the pending profile and confirm
-    /// (UAMDM). This is deliberately minimal + version-sensitive — the exact click/keyboard sequence on
-    /// macOS 27 is the §8.3 hardware spike. Uses the same synthesized-HID surface the provisioning
-    /// bootstrap already uses to launch Terminal.
+    /// Drive System Settings ▸ General ▸ Device Management with a bounded OCR state machine. It
+    /// never sends a generic Return and never types the password unless the expected SecurityAgent
+    /// wording, account, password label, and submit control are all visible in the same capture.
     private func approveEnrollmentViaComputerUse(
-        target: MDMGuestTarget, surface: any MacVMSurfaceHost
+        target: MDMGuestTarget, bundle: MacVMBundle, surface: any MacVMSurfaceHost
     ) async throws {
-        // Open the Profiles/Device Management pane directly, then let the operator-recorded sequence
-        // (filled in during the spike) click Install ▸ enter the admin password ▸ confirm.
-        _ = try? await runMDMGuest(
+        let password = try resolveAgentPassword()
+        _ = try await runMDMGuest(
             target,
             command: "open 'x-apple.systempreferences:com.apple.preferences.configurationprofiles'")
         try? await Task.sleep(nanoseconds: 2_000_000_000)
-        // Placeholder approval sequence — REPLACE with the spike-verified coordinates/keys (§8.3).
-        // The pending profile appears in the pane; double-clicking it opens the Install sheet.
-        await surface.send(name: target.name, .key(chord: "return"))
+
+        var lastJPEG: Data?
+        var lastLines: [(text: String, box: CGRect)] = []
+        var actedFingerprints = Set<String>()
+        var submittedCredentials = false
+        for _ in 0..<16 {
+            guard let jpeg = await surface.capture(name: target.name) else {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+            lastJPEG = jpeg
+            let lines = await Self.recognizeTextLines(inJPEG: jpeg)
+            lastLines = lines
+            let fingerprint = lines.map(\.text).sorted().joined(separator: "|")
+            switch Self.uamdmApprovalAction(in: lines, expectedUser: MacVMSettings.sshUser) {
+            case .openEnrollmentProfile(let box):
+                guard actedFingerprints.insert("open:" + fingerprint).inserted else { break }
+                let point = Self.clickPoint(forNormalizedBox: box)
+                await surface.send(
+                    name: target.name,
+                    .click(x: point.x, y: point.y, button: .left, count: 2))
+            case .install(let box):
+                guard actedFingerprints.insert("install:" + fingerprint).inserted else { break }
+                let point = Self.clickPoint(forNormalizedBox: box)
+                await surface.send(
+                    name: target.name,
+                    .click(x: point.x, y: point.y, button: .left, count: 1))
+            case .authenticate(let passwordLabel, let submit):
+                guard !submittedCredentials else { break }
+                submittedCredentials = true
+                let field = Self.uamdmPasswordFieldPoint(forNormalizedLabelBox: passwordLabel)
+                await surface.send(
+                    name: target.name,
+                    .click(x: field.x, y: field.y, button: .left, count: 1))
+                await surface.send(name: target.name, .key(chord: "cmd+a"))
+                await surface.send(name: target.name, .text(password))
+                let button = Self.clickPoint(forNormalizedBox: submit)
+                await surface.send(
+                    name: target.name,
+                    .click(x: button.x, y: button.y, button: .left, count: 1))
+            case .installed:
+                return
+            case .unknown:
+                if await verifyEnrolled(target: target) { return }
+            }
+            try? await Task.sleep(nanoseconds: 1_250_000_000)
+        }
+
+        let diagnostic = await recordMDMApprovalDiagnostic(
+            bundle: bundle, target: target, jpeg: lastJPEG, lines: lastLines,
+            reason: "expected Device Management approval state was not reached")
+        throw MDMOrchestrationError.enrollmentNotApproved(
+            "the bounded Device Management flow stopped on an unrecognized screen"
+                + (diagnostic.map { "; diagnostic: \($0.path)" }
+                    ?? "; diagnostic capture also failed"))
+    }
+
+    private struct MDMApprovalDiagnostic: Codable {
+        var capturedAt: String
+        var reason: String
+        var recognizedText: [String]
+        var frontmostUI: String
+        var tccAttribution: String
+        var screenshotFile: String?
+    }
+
+    /// Preserve enough evidence to diagnose a changed/foreign modal without recording credentials.
+    /// The guest queries use non-interactive command-line tools; failures are themselves recorded.
+    private func recordMDMApprovalDiagnostic(
+        bundle: MacVMBundle, target: MDMGuestTarget, jpeg: Data?,
+        lines: [(text: String, box: CGRect)], reason: String
+    ) async -> URL? {
+        let fm = FileManager.default
+        let directory = bundle.mdmDiagnosticsURL
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            let token = UUID().uuidString.lowercased()
+            let screenshotURL = directory.appendingPathComponent("uamdm-\(token).jpg")
+            if let jpeg {
+                try jpeg.write(to: screenshotURL, options: .atomic)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: screenshotURL.path)
+            }
+            let frontmost = (try? await runMDMGuest(
+                target, command: "/usr/bin/lsappinfo front"))
+            let tcc = (try? await runMDMGuest(
+                target,
+                command: "sudo /usr/bin/log show --last 2m --style compact --predicate "
+                    + Self.shQuote("subsystem == \"com.apple.TCC\"")))
+            let record = MDMApprovalDiagnostic(
+                capturedAt: ISO8601DateFormatter().string(from: Date()), reason: reason,
+                recognizedText: lines.map(\.text),
+                frontmostUI: frontmost.map { $0.stdout + $0.stderr } ?? "unavailable",
+                tccAttribution: tcc.map { String(($0.stdout + $0.stderr).suffix(16_000)) }
+                    ?? "unavailable",
+                screenshotFile: jpeg == nil ? nil : screenshotURL.lastPathComponent)
+            let metadataURL = directory.appendingPathComponent("uamdm-\(token).json")
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(record).write(to: metadataURL, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: metadataURL.path)
+            return metadataURL
+        } catch {
+            return nil
+        }
     }
 }

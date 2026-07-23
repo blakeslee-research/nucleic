@@ -13,7 +13,9 @@ The existing lightweight MDM is the policy plane for permissions macOS allows de
 grant. Host-side display capture and virtual HID remain the default computer-use path, so guest
 Screen Recording and Accessibility are not prerequisites for an ordinary usable base.
 
-## Findings
+## Findings at investigation start
+
+The implementation checkpoints below record which of these findings have since been resolved.
 
 ### 1. MDM is implemented but disconnected
 
@@ -77,7 +79,7 @@ remains optional until the lightweight MDM supports Declarative Device Managemen
 - [x] Keep the unattended path headless; if CLT cannot be installed headlessly, fail with an
       actionable diagnostic rather than wait behind an unknown sheet.
 - [x] Do not execute the full provisioner from a custom network-volume mount before policy exists.
-- [ ] Record screenshots, recognized text, frontmost UI state, and TCC attribution when an unexpected
+- [x] Record screenshots, recognized text, frontmost UI state, and TCC attribution when an unexpected
       modal blocks progress.
 
 ### P1 — production Mode A enrollment
@@ -89,11 +91,11 @@ remains optional until the lightweight MDM supports Declarative Device Managemen
 - [x] Refactor enrollment to operate on a direct `MacVMInstance`.
 - [x] Persist the MDM CA, configuration, device identity, and profile identifiers beside the base
       metadata with credential-appropriate permissions.
-- [ ] Replace the UAMDM placeholder with a bounded, state-aware Device Management flow that enters
+- [x] Replace the UAMDM placeholder with a bounded, state-aware Device Management flow that enters
       the generated guest password only in the expected authentication sheet.
 - [x] Treat enrollment false, command errors, missing profile identifiers, or failed functional
       probes as fatal.
-- [ ] Make re-provisioning update policy without attempting a second enrollment.
+- [x] Make re-provisioning update policy without attempting a second enrollment.
 - [ ] Require `mdmEnrolled`, required profiles, agent readiness, and a production-shaped workspace
       mount before stamping the provisioning recipe.
 - [ ] Remove `MacVMEngine+ConsentGrant.swift`'s Network Volumes click path once the MDM path is proven.
@@ -127,6 +129,23 @@ A base is releasable only when a clean macOS 27 build proves:
 - re-provisioning performs no duplicate enrollment;
 - a fresh clone boots, mounts, executes, and shuts down unattended.
 
+## Implementation checkpoint — bounded UAMDM approval
+
+- The single blind Return has been replaced with an OCR-driven state machine. It acts only on the
+  exact Nucleic enrollment row, an exact Install control in Nucleic/Device Management context, or a
+  SecurityAgent sheet containing both expected system-modification phrases, the expected account,
+  an exact Password label, and an exact submit control.
+- Credentials are submitted at most once. Repeated, foreign, incomplete, or non-English screens
+  receive no speculative input and eventually fail the bounded operation.
+- Failure writes a private `Diagnostics/MDM` bundle beside the base: the last JPEG, recognized text,
+  `lsappinfo front` state, and the recent `com.apple.TCC` log tail. Password contents are never
+  included.
+- Re-provisioning now branches on the guest's actual enrollment status: enrolled bases use the
+  direct-instance policy push/verification path and never reopen the enrollment profile. An enrolled
+  guest without `mdm-state.json` fails as orphaned before any replacement CA can be created.
+- The state labels and field geometry still require the P2 macOS 27 live-validation pass before the
+  production provisioning call site is enabled.
+
 ## Implementation checkpoint — persisted Mode A state
 
 - `mdm-state.json` now retains a versioned CA, configuration, device certificate/private key,
@@ -138,8 +157,8 @@ A base is releasable only when a clean macOS 27 build proves:
   `Acknowledged`, enrollment must report User Approved, and the guest's XML profile inventory must
   contain the exact top-level identifiers before they are persisted.
 - The production provisioning call site remains intentionally disabled until the macOS 27 UAMDM UI
-  flow and guest-to-host listener binding are validated; enabling the current placeholder would
-  replace one unattended prompt failure with another.
+  labels/geometry and guest-to-host listener binding are validated; enabling unvalidated UI actions
+  would replace one unattended prompt failure with another.
 
 ## Verification notes
 

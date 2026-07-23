@@ -352,6 +352,7 @@ import Testing
         #expect(bundle.mdmStateURL.lastPathComponent == "mdm-state.json")
         #expect(bundle.mdmStateURL.deletingLastPathComponent() == bundle.root)
         #expect(bundle.mdmStateURL != bundle.metadataURL)
+        #expect(bundle.mdmDiagnosticsURL.path.hasSuffix("/Diagnostics/MDM"))
     }
 
     // MARK: - Base status (bundle.json ⇄ MacVMBaseStatus, provisioning readback)
@@ -1471,6 +1472,84 @@ import Testing
             MacVMSettings.setSelectedPackageIDs(["chrome", "xcode", "bogus"])
             #expect(MacVMSettings.selectedPackageIDs == ["chrome"])
         }
+    }
+
+    @Test func baseMDMPolicyDecisionNeverEnrollsTwiceOrReplacesAnOrphanedCA() {
+        #expect(MacVMEngine.baseMDMPolicyAction(
+            guestEnrolled: false, persistedStateExists: false) == .enroll)
+        #expect(MacVMEngine.baseMDMPolicyAction(
+            guestEnrolled: false, persistedStateExists: true) == .enroll)
+        #expect(MacVMEngine.baseMDMPolicyAction(
+            guestEnrolled: true, persistedStateExists: true) == .update)
+        #expect(MacVMEngine.baseMDMPolicyAction(
+            guestEnrolled: true, persistedStateExists: false) == .orphanedEnrollment)
+    }
+
+    // MARK: - Safe UAMDM approval recognition
+
+    @Test func uamdmClassifierNeverClicksAnUnattributedInstallButton() {
+        let install = CGRect(x: 0.7, y: 0.2, width: 0.1, height: 0.04)
+        let lines = [
+            (text: "Install", box: install),
+            (text: "Unrelated Printer Profile", box: CGRect(x: 0.2, y: 0.7, width: 0.3, height: 0.05)),
+        ]
+        #expect(MacVMEngine.uamdmApprovalAction(in: lines, expectedUser: "agent") == .unknown)
+    }
+
+    @Test func uamdmClassifierSelectsOnlyExactNucleicControls() {
+        let profile = CGRect(x: 0.2, y: 0.7, width: 0.3, height: 0.05)
+        let install = CGRect(x: 0.7, y: 0.2, width: 0.1, height: 0.04)
+        let dontInstall = CGRect(x: 0.5, y: 0.2, width: 0.15, height: 0.04)
+        let action = MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Nucleic MDM Enrollment", box: profile),
+            (text: "Don't Install", box: dontInstall),
+            (text: " Install ", box: install),
+        ], expectedUser: "agent")
+        #expect(action == .install(install))
+
+        #expect(MacVMEngine.uamdmApprovalAction(
+            in: [(text: "Nucleic MDM Enrollment", box: profile)], expectedUser: "agent")
+            == .openEnrollmentProfile(profile))
+    }
+
+    @Test func uamdmAuthenticationRequiresFullExpectedSecurityAgentContext() {
+        let password = CGRect(x: 0.35, y: 0.45, width: 0.1, height: 0.04)
+        let submit = CGRect(x: 0.7, y: 0.25, width: 0.15, height: 0.04)
+        let complete = [
+            (text: "System Settings is trying to modify your system settings.", box: .zero),
+            (text: "Enter your password to allow this.", box: .zero),
+            (text: "agent", box: .zero),
+            (text: "Password", box: password),
+            (text: "Modify Settings", box: submit),
+        ]
+        #expect(MacVMEngine.uamdmApprovalAction(in: complete, expectedUser: "agent")
+            == .authenticate(passwordLabel: password, submit: submit))
+        #expect(MacVMEngine.uamdmApprovalAction(
+            in: Array(complete.dropFirst()), expectedUser: "agent") == .unknown)
+        #expect(MacVMEngine.uamdmApprovalAction(in: complete, expectedUser: "different-user")
+            == .unknown)
+    }
+
+    @Test func uamdmClassifierDoesNotMistakeNotInstalledForSuccess() {
+        let profile = CGRect(x: 0.2, y: 0.7, width: 0.3, height: 0.05)
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Nucleic MDM Enrollment", box: profile),
+            (text: "Not Installed", box: .zero),
+        ], expectedUser: "agent") == .openEnrollmentProfile(profile))
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Nucleic MDM Enrollment", box: profile),
+            (text: "Installed", box: .zero),
+        ], expectedUser: "agent") == .installed)
+    }
+
+    @Test func uamdmPasswordPointStaysOnLabelRowAndInsideFramebuffer() {
+        let label = CGRect(x: 0.35, y: 0.40, width: 0.10, height: 0.04)
+        let point = MacVMEngine.uamdmPasswordFieldPoint(forNormalizedLabelBox: label)
+        #expect(point.x == 1210) // (0.35 + 0.10 + 0.18) × 1920, rounded
+        #expect(point.y == 696)  // (1 − 0.42) × 1200
+        let edge = MacVMEngine.uamdmPasswordFieldPoint(
+            forNormalizedLabelBox: CGRect(x: 0.88, y: 0.1, width: 0.2, height: 0.1))
+        #expect(edge.x == 1728)  // capped at 90% of 1920
     }
 
     // MARK: - Built-in MDM policy assets
