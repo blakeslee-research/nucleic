@@ -979,7 +979,7 @@ import Testing
     @Test func provisionBootstrapScriptIsNetworkFreeAndReportsStatus() {
         // The host-composed bootstrap the guest runs via HID: reads the password from the share,
         // runs the provisioner, and writes a CODE/SIP/APP/LA/TCC readback + powers off. No network.
-        let script = MacVMEngine.provisionBootstrapScript(user: "agent")
+        let script = MacVMEngine.provisionBootstrapScript(user: "agent", mountTag: nil)
         #expect(script.contains("touch \"$SHARE/STARTED\""))              // "running" sentinel
         #expect(script.contains("cat \"$SHARE/password\""))               // no typed password
         #expect(script.contains("provision-macos-guest.sh"))              // runs the provisioner
@@ -989,6 +989,55 @@ import Testing
         #expect(script.contains("> \"$SHARE/STATUS\""))                   // writes the readback
         #expect(script.contains("shutdown -h now"))                       // powers off when done
         #expect(!script.contains("ssh"))                                  // never touches SSH
+        // With no custom-mountpoint device attached the whole run stays on Apple's automount.
+        #expect(script.contains("SHARE=\"/Volumes/My Shared Files/nucleic-provision\""))
+        #expect(!script.contains("mount_virtiofs"))
+    }
+
+    @Test func provisionBootstrapMovesOffTheAutomountToASpaceFreeMountpoint() {
+        // The HID launch can only reach Apple's automount, so the bootstrap must still ENTER there…
+        let script = MacVMEngine.provisionBootstrapScript(user: "agent", mountTag: "nucleic-mount-1")
+        #expect(script.contains("SHARE=\"/Volumes/My Shared Files/nucleic-provision\""))
+        // …and then re-mount the same share at a mountpoint with no spaces to quote, adopting it only
+        // after the mount is proven to carry the staged provisioner.
+        #expect(script.contains(
+            "sudo /sbin/mount_virtiofs 'nucleic-mount-1' '/Volumes/nucleic-provision'"))
+        #expect(script.contains("[ -f '/Volumes/nucleic-provision/provision-macos-guest.sh' ]"))
+        #expect(script.contains("SHARE='/Volumes/nucleic-provision'"))
+        #expect(!MacVMEngine.provisionMountPoint.contains(" "))
+        // The provisioner runs FROM that path (so its own $0-derived lookups are space-free too) and
+        // is told which share to signal the host through.
+        #expect(script.contains("NUCLEIC_PROVISION_SHARE=\"$SHARE\""))
+        #expect(script.contains("\"$SHARE/provision-macos-guest.sh\""))
+        #expect(script.contains("> \"$SHARE/provision.log\""))
+        // Ordering: passwordless sudo is primed BEFORE the mount (mount_virtiofs needs root), and the
+        // readback is written and synced BEFORE the mount is torn down.
+        let sudoAt = try! #require(script.range(of: "NOPASSWD: ALL")).lowerBound
+        let mountAt = try! #require(script.range(of: "mount_virtiofs")).lowerBound
+        let statusAt = try! #require(script.range(of: "$SHARE/STATUS")).lowerBound
+        let umountAt = try! #require(script.range(of: "/sbin/umount")).lowerBound
+        #expect(sudoAt < mountAt)
+        #expect(statusAt < umountAt)
+        // The ephemeral mountpoint doesn't survive into the sealed base.
+        #expect(script.contains("sudo /bin/rmdir '/Volumes/nucleic-provision'"))
+    }
+
+    @Test func customGuestMountPointOverridesBothHostPathAndAutomount() {
+        let mount = MacVMSpec.Mount(
+            host: "/var/folders/tmp/nucleic-provision-abc", name: "nucleic-provision",
+            readOnly: false, recreateHostPath: false, guestPath: "/Volumes/nucleic-provision")
+        // An explicit mountpoint implies a direct (custom-tagged) device even though the share opted
+        // out of host-path re-creation…
+        #expect(MacVMEngine.directMacOSMount(mount))
+        #expect(MacVMEngine.macOSMountPoint(mount) == "/Volumes/nucleic-provision")
+        // …and the guest mounts it THERE, not at the host path and not under the automount root.
+        let script = try! #require(MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: [mount]))
+        #expect(script.contains(
+            "sudo /sbin/mount_virtiofs 'nucleic-mount-0' '/Volumes/nucleic-provision'"))
+        #expect(!script.contains("/var/folders/tmp/nucleic-provision-abc"))
+        // Without one, nothing changes: the host path stays the mountpoint.
+        let plain = MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)
+        #expect(MacVMEngine.macOSMountPoint(plain) == "/Users/me/proj")
     }
 
     @Test func macOSGuestProvisionerKeepsPasswordlessSudo() throws {

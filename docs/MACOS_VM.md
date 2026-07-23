@@ -282,6 +282,18 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 >    powers off. The host **polls the `STATUS` file** (also its proof the desktop came up), then awaits
 >    shutdown — no host↔guest network, ever.
 >
+> **The share is attached twice, and the build works from the space-free one.** Apple's automount root
+> (`/Volumes/My Shared Files`) is the only guest path reachable before anything in the guest can run, so
+> the typed launch in step 2 must enter there. But that path then has to survive quoting in every step
+> of the provisioner and in the tools it shells out to — `$0`-derived asset lookups, log redirection,
+> installer/plist tooling — where one dropped quote costs a half-hour build. So the staged directory is
+> ALSO attached as a custom-tagged single-directory device, and the first thing the bootstrap does after
+> priming sudo is `mount_virtiofs` it at **`/Volumes/nucleic-provision`** (`MacVMEngine.provisionMountPoint`,
+> a custom mountpoint — see §6) and re-point `$SHARE` there. The provisioner is launched from that path
+> and gets it as `NUCLEIC_PROVISION_SHARE`. Both steps are verified before they're adopted and fall back
+> to the automount, so this can only remove failures, never add a dependency; the mount is dropped again
+> before power-off so nothing ephemeral is sealed into the base.
+>
 > The native agent is now installed on **every** base (it is the sole exec + computer-use channel), so
 > `mac_vm_exec` and computer use both ride vsock. Best-effort: any failure publishes the installed base
 > anyway. **Reentrant**: on an already-installed base it re-runs only provisioning (a normal boot, no
@@ -347,6 +359,12 @@ sudo mount_virtiofs nucleic-mount-0 /Users/<host-user>/.../<worktree>
 Consequently the guest sees a real virtiofs mount at exactly the same absolute path as the host.
 There is no project symlink and no project copy under `/Volumes/My Shared Files`. Auxiliary mounts
 that opt out of host-path recreation may still use Apple's `macOSGuestAutomountTag`.
+
+A share may also name an explicit **custom mountpoint** (`MacVMSpec.Mount.guestPath`), which likewise
+implies a custom-tagged single-directory device but mounts it there instead of at the host path. The
+base-image build is the reason it exists: Apple's automount root contains spaces, and the provisioning
+share's path is consumed by dozens of guest shell steps, so the build re-mounts it at a space-free
+path (§4.4).
 
 Mounting is part of VM readiness, not best-effort setup. Nucleic safely migrates the precise legacy
 symlink it previously created, refuses to hide unrelated symlinks or non-empty guest directories,
