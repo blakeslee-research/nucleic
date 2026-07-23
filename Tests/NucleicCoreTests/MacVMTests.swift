@@ -347,6 +347,13 @@ import Testing
         #expect(desc.hasPrefix("Failed to provision the base VM:"))
     }
 
+    @Test func baseBundleKeepsMDMCredentialsHostSideBesideMetadata() {
+        let bundle = MacVMBundle(root: URL(fileURLWithPath: "/tmp/example.bundle"))
+        #expect(bundle.mdmStateURL.lastPathComponent == "mdm-state.json")
+        #expect(bundle.mdmStateURL.deletingLastPathComponent() == bundle.root)
+        #expect(bundle.mdmStateURL != bundle.metadataURL)
+    }
+
     // MARK: - Base status (bundle.json ⇄ MacVMBaseStatus, provisioning readback)
 
     @Test func baseStatusJSONRoundTripsAndDefaultsMissingKeys() {
@@ -1467,6 +1474,33 @@ import Testing
     }
 
     // MARK: - Built-in MDM policy assets
+
+    @Test func builtInMDMPoliciesExposeExactTopLevelIdentifiers() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let urls = try #require(MacVMEngine.builtInMDMPolicyProfileURLs(
+            bundleResourceURL: nil, devRepoRoot: repoRoot))
+        let identifiers = try MacVMEngine.configurationProfileIdentifiers(
+            in: urls.map { try Data(contentsOf: $0) })
+        #expect(identifiers == [
+            "xyz.blakeslee.nucleic.pppc.vmagent",
+            "xyz.blakeslee.nucleic.notifications.suppress",
+        ])
+    }
+
+    @Test func configurationProfileIdentifierRejectsNestedOrMalformedPayloads() throws {
+        let nestedOnly = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "PayloadType": "Configuration",
+                "PayloadContent": [["PayloadIdentifier": "nested.is.not.enough"]],
+            ], format: .xml, options: 0)
+        #expect(throws: MacVMEngine.MDMOrchestrationError.self) {
+            _ = try MacVMEngine.configurationProfileIdentifiers(in: [nestedOnly])
+        }
+        #expect(throws: MacVMEngine.MDMOrchestrationError.self) {
+            _ = try MacVMEngine.configurationProfileIdentifiers(in: [Data("not a plist".utf8)])
+        }
+    }
 
     @Test func builtInMDMPolicyResolutionRequiresACompleteSet() throws {
         let root = FileManager.default.temporaryDirectory

@@ -64,10 +64,56 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertGreaterThan(der.count, 300)
     }
 
-    func testQueueInstallProfilesEnqueues() async throws {
+    func testQueueInstallProfilesEnqueuesAndReturnsBatchIDs() async throws {
         let controller = try MDMServerController.makeFresh()
-        await controller.queueInstallProfiles([Data("a".utf8), Data("b".utf8)])
+        let ids = await controller.queueInstallProfiles([Data("a".utf8), Data("b".utf8)])
         let count = await controller.queue.pendingCount
         XCTAssertEqual(count, 2)
+        XCTAssertEqual(Set(ids).count, 2)
+    }
+
+    func testPersistedControllerRoundTripsIdentityAndRestrictsFilePermissions() async throws {
+        let controller = try MDMServerController.makeFresh(
+            config: .generate(port: 9443, topicUUID: UUID(
+                uuidString: "11111111-2222-3333-4444-555555555555")!))
+            .withProfileIdentifiers([
+                "xyz.blakeslee.nucleic.pppc.vmagent",
+                "xyz.blakeslee.nucleic.notifications.suppress",
+            ])
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-mdm-state-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stateURL = dir.appendingPathComponent("mdm-state.json")
+
+        try controller.writePersistedState(to: stateURL)
+        let restored = try MDMServerController.loadPersistedState(from: stateURL)
+
+        XCTAssertEqual(restored.config, controller.config)
+        XCTAssertEqual(try restored.caCertificateDER(), try controller.caCertificateDER())
+        XCTAssertEqual(
+            try restored.deviceIdentity.persisted().certificatePEM,
+            try controller.deviceIdentity.persisted().certificatePEM)
+        XCTAssertEqual(restored.deviceIdentity.password, controller.deviceIdentity.password)
+        XCTAssertEqual(restored.profileIdentifiers, controller.profileIdentifiers)
+
+        // The reloaded private key still signs as the same device identity under the persisted CA.
+        let body = Data("persisted identity".utf8)
+        let signature = try MDMSignatureVerifier.sign(body: body, identity: restored.deviceIdentity)
+        let signatureVerified = await MDMSignatureVerifier.verify(
+            body: body, detachedCMS: signature, ca: restored.ca)
+        XCTAssertTrue(signatureVerified)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: stateURL.path)
+        let permissions = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(permissions.map { $0 & 0o777 }, 0o600)
+    }
+
+    func testPersistedControllerRejectsUnknownVersion() throws {
+        let controller = try MDMServerController.makeFresh()
+        var state = try controller.persisted()
+        state.version = 999
+        XCTAssertThrowsError(try MDMServerController(persisted: state)) { error in
+            XCTAssertTrue(String(describing: error).contains("version 999"))
+        }
     }
 }

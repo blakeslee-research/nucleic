@@ -30,6 +30,8 @@ public struct MacVMBundle: Sendable, Equatable {
     public var diskImageURL: URL { root.appendingPathComponent("Disk.img") }
     public var macAddressURL: URL { root.appendingPathComponent("MACAddress") }
     public var metadataURL: URL { root.appendingPathComponent("bundle.json") }
+    /// Host-only MDM CA/configuration/device identity. Contains private keys; never copied into clones.
+    public var mdmStateURL: URL { root.appendingPathComponent("mdm-state.json") }
     /// The saved runtime state (full guest RAM + device state) written by a **suspend-to-disk**
     /// (`VZVirtualMachine.saveMachineState(to:)`), consumed by the next boot's
     /// `restoreMachineState(from:)`. Present only while the VM is suspended to disk; deleted the

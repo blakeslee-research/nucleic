@@ -75,6 +75,15 @@ public actor MDMCommandQueue {
     public var inFlightUUID: String? { inFlight?.uuid }
     public var completedCommands: [(command: MDMCommand, status: String)] { completed }
 
+    /// Terminal status for each requested command that has completed. Callers retain the UUIDs from
+    /// their own enqueue batch so older acknowledgements cannot make a later policy push look valid.
+    public func completionStatuses(for commandUUIDs: [String]) -> [String: String] {
+        let wanted = Set(commandUUIDs)
+        return Dictionary(uniqueKeysWithValues: completed.compactMap { entry in
+            wanted.contains(entry.command.uuid) ? (entry.command.uuid, entry.status) : nil
+        })
+    }
+
     /// Whether every enqueued command has completed and none is in flight — the signal Mode A waits
     /// on before sealing the base.
     public var isDrained: Bool { pending.isEmpty && inFlight == nil }

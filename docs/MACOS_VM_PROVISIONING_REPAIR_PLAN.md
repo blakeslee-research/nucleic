@@ -86,12 +86,12 @@ remains optional until the lightweight MDM supports Declarative Device Managemen
   1. declarative account creation and minimal exec-agent install through the automount;
   2. MDM enrollment and required policy installation;
   3. full toolchain provisioning after policy is active.
-- [ ] Refactor enrollment to operate on a direct `MacVMInstance`.
-- [ ] Persist the MDM CA, configuration, device identity, and profile identifiers beside the base
+- [x] Refactor enrollment to operate on a direct `MacVMInstance`.
+- [x] Persist the MDM CA, configuration, device identity, and profile identifiers beside the base
       metadata with credential-appropriate permissions.
 - [ ] Replace the UAMDM placeholder with a bounded, state-aware Device Management flow that enters
       the generated guest password only in the expected authentication sheet.
-- [ ] Treat enrollment false, command errors, missing profile identifiers, or failed functional
+- [x] Treat enrollment false, command errors, missing profile identifiers, or failed functional
       probes as fatal.
 - [ ] Make re-provisioning update policy without attempting a second enrollment.
 - [ ] Require `mdmEnrolled`, required profiles, agent readiness, and a production-shaped workspace
@@ -126,6 +126,20 @@ A base is releasable only when a clean macOS 27 build proves:
 - Tips/BTM noise is suppressed without disabling arbitrary app notifications;
 - re-provisioning performs no duplicate enrollment;
 - a fresh clone boots, mounts, executes, and shuts down unattended.
+
+## Implementation checkpoint — persisted Mode A state
+
+- `mdm-state.json` now retains a versioned CA, configuration, device certificate/private key,
+  PKCS#12 password, and the profile identifiers verified in the guest. It is mode `0600`, remains in
+  the golden-base directory, and is deliberately excluded by the explicit clone copier.
+- Mode A accepts a direct maintenance `MacVMInstance` and uses the existing bounded vsock/nash exec
+  channel instead of requiring the base to appear in the ordinary session registry.
+- A drained MDM queue is no longer sufficient: every UUID from the current policy batch must report
+  `Acknowledged`, enrollment must report User Approved, and the guest's XML profile inventory must
+  contain the exact top-level identifiers before they are persisted.
+- The production provisioning call site remains intentionally disabled until the macOS 27 UAMDM UI
+  flow and guest-to-host listener binding are validated; enabling the current placeholder would
+  replace one unattended prompt failure with another.
 
 ## Verification notes
 
