@@ -103,17 +103,36 @@ extension MacVMEngine {
         }
     }
 
+    /// Ceiling on the host-path re-creation exec. The script is a handful of mounts and stats — even
+    /// a slow first boot finishes it in seconds — so a run that's still going after this long is
+    /// wedged, overwhelmingly on the invisible per-user network-volumes consent prompt
+    /// (`kTCCServiceSystemPolicyNetworkVolumes`) an ungranted guest raises at the first share touch.
+    /// This exec runs INSIDE `ensureRunning`, so leaving it unbounded wedged the whole boot — and the
+    /// tool call, and the session — for as long as the dialog sat unanswered.
+    static let hostPathSetupTimeoutNanos: UInt64 = 90 * 1_000_000_000
+
     /// Re-create host paths after the guest agent answers. A required macOS mount is part of readiness
     /// and fails the boot; Linux keeps its historical best-effort behavior and share-path fallback.
     func recreateHostPaths(_ spec: MacVMSpec) async throws {
         guard let script = Self.hostPathRecreationScript(os: spec.os, mounts: spec.mounts) else { return }
         do {
-            let result = try await run(name: spec.name, command: script, workdir: nil)
+            let result = try await run(
+                name: spec.name, command: script, workdir: nil,
+                timeoutNanos: Self.hostPathSetupTimeoutNanos)
             guard result.exitCode != 0 else { return }
             let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             if spec.os == .macOS {
+                // -1 is the timeout sentinel (`MacVMEngine.finalize`): name the known cause so the
+                // failure is actionable instead of a mystery hang report.
+                let hint = result.exitCode == -1
+                    ? " The usual cause is the guest's un-granted network-volume consent "
+                        + "(kTCCServiceSystemPolicyNetworkVolumes) blocking the first share access — "
+                        + "reprovision the base (recipe v6 pre-answers it) or click Allow once on the "
+                        + "VM screen."
+                    : ""
                 throw MacVMError.startFailed(
-                    "mounting the shared workdir at its original path exited \(result.exitCode): \(detail)")
+                    "mounting the shared workdir at its original path exited \(result.exitCode): "
+                        + detail + hint)
             }
             hostPathLog.error(
                 "host-path re-creation for \(spec.name, privacy: .public) exited \(result.exitCode, privacy: .public): \(detail, privacy: .public)")

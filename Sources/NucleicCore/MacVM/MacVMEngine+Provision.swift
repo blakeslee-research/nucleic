@@ -178,15 +178,6 @@ extension MacVMEngine {
         status.agentInstalled = result.agentInstalled
         status.sipDisabled = result.sipDisabled
         status.axAgentReady = result.axAgentReady
-        // Stamp the recipe this pass provisioned under — ONLY when the pass actually landed the
-        // in-guest agent. The agent is the sole host↔guest control plane, so a pass without it left
-        // the base unusable for exec/computer-use; stamping it anyway is what once wedged bases at
-        // "recipe up to date" + `provisioned: false` — the launch staleness check saw nothing to
-        // redo, and every clone booted agentless, pinned at "Booting…" until the vsock deadline.
-        // Leaving the old stamp keeps the base detectably stale so the next launch retries.
-        if result.agentInstalled {
-            status.provisioningRecipe = Self.macOSProvisioningRecipe
-        }
         // Record what was actually staged (Settings ∪ carried-forward), so the NEXT rebuild that
         // replaces this base can carry these apps/packages forward in turn. Written even for a failed
         // pass — the settings panel shows the partial flags rather than pretending nothing ran.
@@ -201,6 +192,28 @@ extension MacVMEngine {
                     + " — clones of this base would be unreachable. Check the build monitor / "
                     + "provision log and run Settings ▸ Virtual Machines ▸ Build base image again.")
         }
+        // Answer the guest's one-time network-volumes consent before the base is declared done: with
+        // SIP on, the in-script db pre-grant can't run, so this boots the freshly provisioned base
+        // once more and clicks Allow via the surface (MacVMEngine+ConsentGrant). Without the grant
+        // every clone's first share touch — including the boot-time host-path mount — blocks on an
+        // invisible dialog, the "mac_vm_exec never returns" hang.
+        baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
+        do {
+            try await networkVolumesConsentPass(bundle: bundle)
+        } catch {
+            baseProgress = nil
+            throw MacVMError.provisionFailed(
+                "the base provisioned, but its network-volume file-access consent could not be "
+                    + "granted: \(error) The recipe stamp was withheld so the next launch retries "
+                    + "just this permission pass.")
+        }
+        // Stamp the recipe ONLY now — agent landed AND the consent granted. The agent is the sole
+        // host↔guest control plane and the consent is what keeps clones' share access from wedging;
+        // stamping without either once left bases "up to date" yet broken (agentless clones pinned
+        // at "Booting…"; granted-less clones hanging on their first repo touch). A withheld stamp
+        // keeps the base detectably stale so the next launch retries the missing piece.
+        status.provisioningRecipe = Self.macOSProvisioningRecipe
+        writeBaseStatus(bundle, status)
         baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
     }
 

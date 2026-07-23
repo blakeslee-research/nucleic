@@ -219,6 +219,10 @@ public actor MacVMEngine {
     /// (``installAppsIntoBase(appPaths:)`` — the "add an app without a full rebuild" path). Like the
     /// build/Recovery flags it must block cutting a fresh clone while the base disk is mid-write.
     var baseAppInstalling = false
+    /// True while the base is booted to answer its one-time network-volumes consent
+    /// (``grantNetworkVolumesInBase(bundle:)`` — the SIP-on `mac_vm_exec` hang fix). Blocks cloning
+    /// and other base maintenance exactly like the build/Recovery/app-injection flags.
+    var baseConsentGranting = false
     /// Whether the operator asked to watch the base-build VM in a diagnostic monitor window. Applied
     /// when the provisioning surface attaches, and toggled live via ``setBaseProvisionObserver(visible:)``.
     var baseObserverRequested = false
@@ -232,7 +236,9 @@ public actor MacVMEngine {
     /// The base disk is being written (a build/provisioning pass, a Recovery session, or an app
     /// injection), so it must not be read for a copy-on-write clone right now (a torn read would
     /// corrupt the clone).
-    var baseIsBusy: Bool { baseBuilding || baseRecoveryActive || baseAppInstalling }
+    var baseIsBusy: Bool {
+        baseBuilding || baseRecoveryActive || baseAppInstalling || baseConsentGranting
+    }
 
     /// Host-side computer-use surface (VZVirtualMachineView framebuffer capture + HID injection),
     /// injected by the app layer at startup. `nil` in headless/spike contexts. Bound to computer-use

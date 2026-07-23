@@ -1025,6 +1025,40 @@ import Testing
         #expect(script.contains(#"USER_TCC_DB="$AGENT_HOME_DIR/Library/Application Support/com.apple.TCC/TCC.db""#))
     }
 
+    // MARK: - Network-volumes consent grant (MacVMEngine+ConsentGrant)
+
+    /// The Allow-button picker must match ONLY an exact "Allow" line — "Don't Allow" (straight or
+    /// curly apostrophe) contains "Allow" and clicking it would permanently DENY the grant in the
+    /// golden base, which every clone would then inherit.
+    @Test func consentAllowMatchingIsExactAndPrefersTheLowerButton() {
+        let body = (
+            text: "“NucleicVMAgent” would like to access files on a network volume.",
+            box: CGRect(x: 0.40, y: 0.50, width: 0.20, height: 0.05))
+        let dontStraight = (
+            text: "Don't Allow", box: CGRect(x: 0.45, y: 0.30, width: 0.10, height: 0.03))
+        let dontCurly = (
+            text: "Don’t Allow", box: CGRect(x: 0.45, y: 0.30, width: 0.10, height: 0.03))
+        #expect(MacVMEngine.allowButtonBox(in: [body, dontStraight, dontCurly]) == nil)
+
+        // Exact match wins even with recognizer whitespace around it.
+        let allow = (text: " Allow ", box: CGRect(x: 0.45, y: 0.35, width: 0.10, height: 0.03))
+        #expect(MacVMEngine.allowButtonBox(in: [body, dontStraight, allow]) == allow.box)
+
+        // Two exact matches → the lower on screen (Vision boxes are bottom-left origin, so lower
+        // on screen means smaller y) — alert buttons sit at the dialog's bottom.
+        let higher = (text: "Allow", box: CGRect(x: 0.45, y: 0.60, width: 0.10, height: 0.03))
+        #expect(MacVMEngine.allowButtonBox(in: [allow, higher]) == allow.box)
+    }
+
+    /// Vision's normalized bottom-left-origin box maps to the surface's 1920×1200 top-left-origin
+    /// click space (the same space `capture` screenshots and `.click` share).
+    @Test func consentClickPointMapsNormalizedBoxToSurfaceSpace() {
+        let box = CGRect(x: 0.45, y: 0.20, width: 0.10, height: 0.10)  // center (0.5, 0.25)
+        let point = MacVMEngine.clickPoint(forNormalizedBox: box)
+        #expect(point.x == 960)   // 0.5 × 1920
+        #expect(point.y == 900)   // (1 − 0.25) × 1200
+    }
+
     @Test func macOSGuestProvisionerDownloadsMetalAfterImportedApplications() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
