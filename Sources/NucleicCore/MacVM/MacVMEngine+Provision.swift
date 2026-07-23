@@ -196,6 +196,31 @@ extension MacVMEngine {
                     + " — clones of this base would be unreachable. Check the build monitor / "
                     + "provision log and run Settings ▸ Virtual Machines ▸ Build base image again.")
         }
+
+        // Opt-in live validation for the lightweight MDM integration. This is deliberately before the
+        // production-shaped consent/readiness boot: when the policy succeeds, that existing gate proves
+        // the Network Volumes payload functionally; when it fails, no recipe stamp can publish the base.
+        // The default remains off until the macOS 27 UI/TLS/no-APNs spike has passed on real hardware.
+        if Self.mdmPolicyValidationEnabled(environment: ProcessInfo.processInfo.environment) {
+            baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
+            do {
+                let outcome = try await mdmPolicyValidationPass(bundle: bundle)
+                guard let verifiedStatus = Self.baseStatus(byApplying: outcome, to: status) else {
+                    throw MacVMError.provisionFailed(
+                        "MDM validation returned incomplete state (enrolled=\(outcome.enrolled), "
+                            + "profiles=\(outcome.profilesInstalled)/"
+                            + "\(Self.builtInMDMPolicyProfileNames.count))")
+                }
+                status = verifiedStatus
+                writeBaseStatus(bundle, status)
+            } catch {
+                baseProgress = nil
+                throw MacVMError.provisionFailed(
+                    "the opt-in MDM validation pass failed: \(error). The recipe stamp was withheld; "
+                        + "inspect the base's Diagnostics/MDM bundle, if present, before retrying.")
+            }
+        }
+
         // Answer the guest's one-time network-volumes consent before the base is declared done: with
         // SIP on, the in-script db pre-grant can't run, so this boots the freshly provisioned base
         // once more and clicks Allow via the surface (MacVMEngine+ConsentGrant). Without the grant

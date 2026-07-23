@@ -277,12 +277,18 @@ extension MacVMEngine {
         name: String,
         bundle: MacVMBundle,
         shareDir: URL,
-        hostBindAddress: String,
+        hostBindAddress: String? = nil,
         profiles: [Data],
         surface: any MacVMSurfaceHost,
         approvalTimeout: TimeInterval = 120
     ) async throws -> MDMOutcome {
         let target = MDMGuestTarget.instance(instance, name: name)
+        let bindAddress: String
+        if let hostBindAddress {
+            bindAddress = hostBindAddress
+        } else {
+            bindAddress = try await discoverMDMHostBindAddress(target: target)
+        }
         let stateExists = FileManager.default.fileExists(atPath: bundle.mdmStateURL.path)
         let enrolled = await verifyEnrolled(target: target)
         switch Self.baseMDMPolicyAction(
@@ -296,12 +302,12 @@ extension MacVMEngine {
             let controller = try loadOrCreateMDMController(for: bundle)
             return try await pushProfiles(
                 target: target, profiles: profiles, controller: controller,
-                hostBindAddress: hostBindAddress, timeout: approvalTimeout, baseBundle: bundle)
+                hostBindAddress: bindAddress, timeout: approvalTimeout, baseBundle: bundle)
         case .enroll:
             let controller = try loadOrCreateMDMController(for: bundle)
             return try await enrollBaseInMDM(
                 target: target, bundle: bundle, shareDir: shareDir,
-                hostBindAddress: hostBindAddress, profiles: profiles, surface: surface,
+                hostBindAddress: bindAddress, profiles: profiles, surface: surface,
                 controller: controller, approvalTimeout: approvalTimeout)
         }
     }
@@ -458,6 +464,50 @@ extension MacVMEngine {
     }
 
     // MARK: - Guest-side helpers
+
+    /// Accept exactly one ordinary IPv4 address reported as the guest's default gateway. The MDM
+    /// listener must bind the host-side NAT address the guest can reach; accepting shell fragments,
+    /// loopback, an unspecified address, or multicast here would make the enrollment path either
+    /// unreachable or unsafe to interpolate into diagnostics and policy state.
+    static func validatedMDMGateway(_ output: String) -> String? {
+        let candidate = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty,
+              candidate.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+        else { return nil }
+        let components = candidate.split(separator: ".", omittingEmptySubsequences: false)
+        guard components.count == 4 else { return nil }
+        var octets: [Int] = []
+        for component in components {
+            guard !component.isEmpty, component.allSatisfy(\.isNumber),
+                  let octet = Int(component), (0...255).contains(octet)
+            else { return nil }
+            octets.append(octet)
+        }
+        guard octets[0] != 0, octets[0] != 127, octets[0] < 224,
+              octets != [255, 255, 255, 255]
+        else { return nil }
+        return octets.map(String.init).joined(separator: ".")
+    }
+
+    /// Ask the running guest which NAT gateway it actually received instead of assuming bridge100's
+    /// usual 192.168.64.1. Virtualization.framework may select a different private subnet when the
+    /// default one conflicts, and the HTTPS listener has to bind that exact host-facing address.
+    private func discoverMDMHostBindAddress(target: MDMGuestTarget) async throws -> String {
+        let result = try await runMDMGuest(
+            target,
+            command: "/sbin/route -n get default 2>/dev/null "
+                + "| /usr/bin/awk '/gateway:/{print $2; exit}'")
+        guard result.exitCode == 0,
+              let address = Self.validatedMDMGateway(result.stdout)
+        else {
+            let detail = (result.stdout + result.stderr).trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            throw MDMOrchestrationError.guestCommandFailed(
+                "could not discover a usable IPv4 NAT gateway"
+                    + (detail.isEmpty ? "" : ": \(detail.prefix(400))"))
+        }
+        return address
+    }
 
     /// Nudge `mdmclient` to poll for commands. There is no single documented trigger, so try a small
     /// candidate list and report which (if any) returned cleanly — the §8.2 spike narrows this to the

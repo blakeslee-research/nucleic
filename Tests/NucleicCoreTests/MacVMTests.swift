@@ -1485,6 +1485,53 @@ import Testing
             guestEnrolled: true, persistedStateExists: false) == .orphanedEnrollment)
     }
 
+    @Test func mdmLiveValidationRequiresTheExactOptInValue() {
+        let key = MacVMEngine.mdmPolicyValidationEnvironmentKey
+        #expect(!MacVMEngine.mdmPolicyValidationEnabled(environment: [:]))
+        #expect(MacVMEngine.mdmPolicyValidationEnabled(environment: [key: "1"]))
+        #expect(!MacVMEngine.mdmPolicyValidationEnabled(environment: [key: "true"]))
+        #expect(!MacVMEngine.mdmPolicyValidationEnabled(environment: [key: " 1 "]))
+        #expect(!MacVMEngine.mdmPolicyValidationEnabled(environment: [key: "0"]))
+    }
+
+    @Test func onlyACompleteMDMOutcomeCanMarkBasePolicyReady() {
+        let base = MacVMBaseStatus(installed: true, agentInstalled: true)
+        let complete = MacVMEngine.MDMOutcome(
+            enrolled: true, profilesInstalled: 2, log: ["verified"])
+        let updated = MacVMEngine.baseStatus(byApplying: complete, to: base)
+        #expect(updated?.installed == true)
+        #expect(updated?.agentInstalled == true)
+        #expect(updated?.mdmEnrolled == true)
+        #expect(updated?.profilesInstalled == true)
+
+        #expect(MacVMEngine.baseStatus(byApplying: .init(
+            enrolled: false, profilesInstalled: 2, log: []), to: base) == nil)
+        #expect(MacVMEngine.baseStatus(byApplying: .init(
+            enrolled: true, profilesInstalled: 1, log: []), to: base) == nil)
+    }
+
+    @Test func mdmGatewayAcceptsOneOrdinaryIPv4AddressOnly() {
+        #expect(MacVMEngine.validatedMDMGateway("192.168.64.1\n") == "192.168.64.1")
+        #expect(MacVMEngine.validatedMDMGateway("10.0.0.001") == "10.0.0.1")
+        #expect(MacVMEngine.validatedMDMGateway("192.168.64.1; touch /tmp/pwned") == nil)
+        #expect(MacVMEngine.validatedMDMGateway("192.168.64.1\n10.0.0.1") == nil)
+        #expect(MacVMEngine.validatedMDMGateway("127.0.0.1") == nil)
+        #expect(MacVMEngine.validatedMDMGateway("0.0.0.0") == nil)
+        #expect(MacVMEngine.validatedMDMGateway("224.0.0.1") == nil)
+        #expect(MacVMEngine.validatedMDMGateway("192.168.64.999") == nil)
+        #expect(MacVMEngine.validatedMDMGateway("fe80::1") == nil)
+    }
+
+    @Test func mdmPolicyPassUsesOnlyTheSafeAutomount() {
+        let mount = MacVMEngine.mdmPolicyPassMount(hostDirectory: "/tmp/mdm-stage")
+        #expect(mount.host == "/tmp/mdm-stage")
+        #expect(mount.name == "nucleic-provision")
+        #expect(!mount.readOnly)
+        #expect(!mount.recreateHostPath)
+        #expect(mount.guestPath == nil)
+        #expect(!MacVMEngine.directMacOSMount(mount))
+    }
+
     // MARK: - Safe UAMDM approval recognition
 
     @Test func uamdmClassifierNeverClicksAnUnattributedInstallButton() {

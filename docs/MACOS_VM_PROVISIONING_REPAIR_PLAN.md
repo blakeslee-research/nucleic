@@ -97,7 +97,8 @@ remains optional until the lightweight MDM supports Declarative Device Managemen
       probes as fatal.
 - [x] Make re-provisioning update policy without attempting a second enrollment.
 - [ ] Require `mdmEnrolled`, required profiles, agent readiness, and a production-shaped workspace
-      mount before stamping the provisioning recipe.
+      mount before stamping the provisioning recipe. The complete gate is implemented behind
+      `NUCLEIC_MACVM_VALIDATE_MDM=1`; default activation awaits the P2 live checks.
 - [ ] Remove `MacVMEngine+ConsentGrant.swift`'s Network Volumes click path once the MDM path is proven.
 
 ### P2 — live macOS 27 validation
@@ -156,9 +157,29 @@ A base is releasable only when a clean macOS 27 build proves:
 - A drained MDM queue is no longer sufficient: every UUID from the current policy batch must report
   `Acknowledged`, enrollment must report User Approved, and the guest's XML profile inventory must
   contain the exact top-level identifiers before they are persisted.
-- The production provisioning call site remains intentionally disabled until the macOS 27 UAMDM UI
-  labels/geometry and guest-to-host listener binding are validated; enabling unvalidated UI actions
-  would replace one unattended prompt failure with another.
+- The production provisioning call site remains disabled by default until the macOS 27 UAMDM UI
+  labels/geometry and guest-to-host listener binding are validated. The explicit live-validation
+  switch below can exercise it without turning an unvalidated UI path into every build's default.
+
+## Implementation checkpoint — opt-in live Mode A validation
+
+- `NUCLEIC_MACVM_VALIDATE_MDM=1` inserts a dedicated `base-mdm-policy` maintenance boot after the
+  exec agent lands and before the existing production-shaped Network Volumes/readiness gate. Any
+  other value, including an unset variable, leaves the production build path unchanged.
+- The maintenance boot attaches only the `nucleic-provision` automount (`recreateHostPath: false`),
+  so it can stage enrollment artifacts without touching the protected custom-mount path before MDM
+  policy exists.
+- The listener bind address is discovered from the running guest's default route. The response must
+  be exactly one ordinary, non-loopback IPv4 address; whitespace-separated values, shell fragments,
+  unspecified, loopback, multicast, malformed, and IPv6 values fail closed.
+- The pass uses the direct `MacVMInstance` to enroll a clean base or update an already-enrolled base,
+  persists only verified state, and then shuts the writable base down cleanly. The normal consent
+  pass still follows it: this deliberately preserves the proven fallback and turns that pass into a
+  functional check that the new Network Volumes policy actually works.
+- When enabled, the recipe cannot be stamped until MDM reports User Approved, every built-in policy
+  command is acknowledged, the guest inventory contains both exact profile identifiers, and the
+  subsequent production-shaped workspace/agent readiness check passes. The switch must remain
+  opt-in until the P2 macOS 27 UI, TLS-listener, and no-APNs checks succeed on a real guest.
 
 ## Verification notes
 
