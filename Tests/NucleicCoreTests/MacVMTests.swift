@@ -1618,6 +1618,13 @@ import Testing
 
     // MARK: - Built-in MDM policy assets
 
+    @Test func designatedRequirementComesFromTheSignedCodeObject() throws {
+        let requirement = try #require(MacVMEngine.designatedRequirement(
+            forAgentAt: URL(fileURLWithPath: "/usr/bin/true")))
+        #expect(!requirement.isEmpty)
+        #expect(requirement.contains("identifier"))
+    }
+
     @Test func builtInMDMPoliciesExposeExactTopLevelIdentifiers() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

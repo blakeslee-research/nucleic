@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import NucleicMDM
+import Security
 
 /// Guest execution target for MDM orchestration. Base-maintenance VMs are intentionally absent from
 /// the ordinary `live` registry, so Mode A must be able to address their instance directly.
@@ -243,25 +244,27 @@ extension MacVMEngine {
         return rewritten
     }
 
-    /// Ask codesign for the same designated requirement TCC will evaluate inside the guest.
+    /// Read the same designated requirement TCC evaluates, directly from the staged code object.
+    /// Using Security.framework avoids spawning and scraping `codesign`, which can be unavailable to
+    /// the packaged app even though its own nested agent has a valid signature.
     static func designatedRequirement(forAgentAt app: URL) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        process.arguments = ["-d", "-r-", "--", app.path]
-        let stderr = Pipe()
-        process.standardOutput = Pipe()
-        process.standardError = stderr
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch { return nil }
-        guard process.terminationStatus == 0 else { return nil }
-        let text = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        return text.split(whereSeparator: \.isNewline).compactMap { line -> String? in
-            let value = line.trimmingCharacters(in: .whitespaces)
-            let prefix = "designated => "
-            return value.hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : nil
-        }.first
+        let flags = SecCSFlags(rawValue: 0)
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, flags, &staticCode) == errSecSuccess,
+              let staticCode
+        else { return nil }
+
+        var requirement: SecRequirement?
+        guard SecCodeCopyDesignatedRequirement(staticCode, flags, &requirement) == errSecSuccess,
+              let requirement
+        else { return nil }
+
+        var text: CFString?
+        guard SecRequirementCopyString(requirement, flags, &text) == errSecSuccess,
+              let text
+        else { return nil }
+        let value = text as String
+        return value.isEmpty ? nil : value
     }
 
     /// Load the exact policy payloads to queue during Mode A enrollment, bound to the actual agent.

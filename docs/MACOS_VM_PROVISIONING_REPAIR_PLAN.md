@@ -197,6 +197,11 @@ A base is releasable only when a clean macOS 27 build proves:
   best-effort refresh into a fatal command. Declarative macOS 27 first boot already requests
   auto-login, and `sysadminctl` may return nonzero when reapplying existing state. It is best-effort
   again; the following boot's bounded agent probe remains the authoritative readiness gate.
+- The captured live error showed the next synchronous blocker: the packaged app could not derive the
+  staged agent's designated requirement by spawning and scraping `/usr/bin/codesign`, so Mode A
+  aborted before its VM boot. Requirement extraction now uses Security.framework directly
+  (`SecStaticCodeCreateWithPath` → `SecCodeCopyDesignatedRequirement` →
+  `SecRequirementCopyString`), eliminating the subprocess and stderr-format dependency.
 - Both minimal and full passes label their shutdown outcome, include a bounded guest-log tail in the
   surfaced error, and copy `STATUS` plus `provision.log` with private permissions into
   `Diagnostics/Provisioning` before deleting the staging directory. No password or staged binary is
