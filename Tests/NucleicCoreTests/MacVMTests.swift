@@ -559,6 +559,21 @@ import Testing
         #expect(MacVMEngine.parseProvisionStatus("SIP=0").exitCode == -1)
     }
 
+    @Test func provisioningFailureLogTailIsBoundedAndKeepsTheNewestLines() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("provision-tail-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try (1...30).map { "line-\($0)" }.joined(separator: "\n")
+            .write(to: url, atomically: true, encoding: .utf8)
+
+        let tail = try #require(MacVMEngine.provisionLogTail(
+            at: url, maxLines: 3, maxCharacters: 100))
+        #expect(tail == "line-28\nline-29\nline-30")
+        let characterBound = try #require(MacVMEngine.provisionLogTail(
+            at: url, maxLines: 30, maxCharacters: 10))
+        #expect(characterBound == "29\nline-30")
+    }
+
     // MARK: - Settings (isolated task-local defaults suite)
 
     @Test func settingsDefaultsAndOverrides() async throws {
@@ -995,6 +1010,7 @@ import Testing
         #expect(script.contains("/etc/sudoers.d/nucleic-agent"))
         #expect(!script.contains("rm -f /etc/sudoers.d/nucleic-agent"))   // survives base sealing
         #expect(script.contains("> \"$SHARE/STATUS\""))                   // writes the readback
+        #expect(script.contains("Full provisioning failed (exit $CODE)")) // labels failed shutdown
         #expect(script.contains("shutdown -h now"))                       // powers off when done
         #expect(!script.contains("ssh"))                                  // never touches SSH
         // With no custom-mountpoint device attached the whole run stays on Apple's automount.
@@ -1468,6 +1484,9 @@ import Testing
         #expect(script.contains("/Applications/NucleicVMAgent.app"))
         #expect(script.contains("sysadminctl -autologin set"))
         #expect(script.contains("launchctl bootstrap"))
+        #expect(script.contains("tee \"$SHARE/provision.log\""))
+        #expect(script.contains("bootstrap may race launchd"))
+        #expect(script.contains("Minimal exec-agent pass failed"))
         #expect(script.contains("STATUS"))
         #expect(!script.contains("softwareupdate"))
         #expect(!script.contains("brew install"))
