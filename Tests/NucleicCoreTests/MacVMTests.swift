@@ -1483,6 +1483,8 @@ import Testing
         #expect(script.contains("/usr/local/bin/nash"))
         #expect(script.contains("/Applications/NucleicVMAgent.app"))
         #expect(script.contains("sysadminctl -autologin set"))
+        #expect(!script.contains("run_required sudo /usr/sbin/sysadminctl"))
+        #expect(script.contains("next-boot agent probe will verify it"))
         #expect(script.contains("launchctl bootstrap"))
         #expect(script.contains("tee \"$SHARE/provision.log\""))
         #expect(script.contains("bootstrap may race launchd"))

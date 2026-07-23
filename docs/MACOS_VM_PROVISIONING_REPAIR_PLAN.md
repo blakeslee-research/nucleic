@@ -193,6 +193,10 @@ A base is releasable only when a clean macOS 27 build proves:
 - Minimal-agent launch readiness now uses the final `launchctl print` state. A concurrent automatic
   `/Library/LaunchAgents` load can make an explicit `launchctl bootstrap` return nonzero even though
   the service is healthy; that benign race no longer rejects the base.
+- The new preflight had also promoted `sysadminctl -autologin set` from the old provisioner's
+  best-effort refresh into a fatal command. Declarative macOS 27 first boot already requests
+  auto-login, and `sysadminctl` may return nonzero when reapplying existing state. It is best-effort
+  again; the following boot's bounded agent probe remains the authoritative readiness gate.
 - Both minimal and full passes label their shutdown outcome, include a bounded guest-log tail in the
   surfaced error, and copy `STATUS` plus `provision.log` with private permissions into
   `Diagnostics/Provisioning` before deleting the staging directory. No password or staged binary is

@@ -317,7 +317,15 @@ extension MacVMEngine {
         run_required sudo /usr/sbin/chown root:wheel "\(plist)"
         run_required sudo /bin/chmod 0644 "\(plist)"
 
-        run_required sudo /usr/sbin/sysadminctl -autologin set -userName "\(user)" -password "$PW"
+        # Declarative first boot already requests auto-login. Reapplying it is useful for an older
+        # re-provisioned base, but sysadminctl is not an authoritative readiness signal: it can return
+        # nonzero when the requested state already exists. The next MDM boot's agent probe is the
+        # authoritative proof that an Aqua auto-login session came back.
+        if sudo /usr/sbin/sysadminctl -autologin set -userName "\(user)" -password "$PW" 2>/dev/null; then
+          echo "✓ Auto-login configured for \(user)."
+        else
+          echo "⚠ Auto-login refresh reported an error; the next-boot agent probe will verify it." >&2
+        fi
         AGENT_UID="$(/usr/bin/id -u "\(user)")"
         sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null || true
         # bootstrap may race launchd's automatic /Library/LaunchAgents load. Its exit status is not
