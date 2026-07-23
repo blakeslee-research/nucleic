@@ -28,15 +28,18 @@ extension MacVMEngine {
     // v4: if a FULL Xcode (Xcode.app OR Xcode-beta.app) is baked into the base, finish its one-time
     //     setup during provisioning — xcode-select it, accept the license, run `-runFirstLaunch`, and
     //     pre-download the Metal toolchain — so clones don't pay first-launch + Metal on every run.
-    // v5: the mac_vm_exec hang fix + nash-only exec. Provisioning now pre-grants
-    //     kTCCServiceSystemPolicyNetworkVolumes to the agent bundle in the agent USER's TCC.db —
-    //     the virtiofs share counts as a network volume, and the first share-touching child raised
-    //     an INVISIBLE per-user consent prompt that blocked every repo-touching exec until the
-    //     30-minute cap (the real "exec never returns" cause; nash was not implicated). Also
-    //     re-stages the rebuilt NucleicVMAgent (`ExecSession`: exit frame never blocks on pipe EOF,
-    //     process-group signalling, and the exec surface is nash-ONLY — a nash-less guest refuses
-    //     with an actionable spawnError instead of falling back to zsh, NASH.md §7.5).
-    public static let macOSProvisioningRecipe = 5
+    // v5: re-staged the rebuilt NucleicVMAgent (`ExecSession`: exit frame never blocks on pipe EOF,
+    //     process-group signalling; the exec surface is nash-ONLY — a nash-less guest refuses with
+    //     an actionable spawnError instead of falling back to zsh, NASH.md §7.5).
+    // v6: the "mac_vm_exec never returns" hang fix — the guest's network-volume file-access consent
+    //     (kTCCServiceSystemPolicyNetworkVolumes, prompted against the agent bundle because the
+    //     virtiofs share counts as a network volume; nash was not implicated) is now pre-answered in
+    //     the base. SIP off: provisioning writes the row into the agent user's TCC.db (Phase 7d).
+    //     SIP on (the supported macOS 27 base — no db write possible): the engine boots the base and
+    //     clicks the real consent's Allow via the host-side surface (MacVMEngine+ConsentGrant).
+    //     v5-stamped bases take a LIGHT pass (one boot + click, no full re-provision) — see
+    //     ``reprovisionStaleBaseIfNeeded(for:)``.
+    public static let macOSProvisioningRecipe = 6
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
@@ -115,6 +118,24 @@ extension MacVMEngine {
             return .grandfathered
         }
         if recorded == current, usable { return .upToDate }
+
+        // Recipe 5 → 6 is ONLY the network-volumes consent (v6 above): grant it with one boot +
+        // click instead of re-running the whole multi-hour provisioning pass. Falls back to nothing
+        // on failure — the stamp stays at 5, so the next launch retries the light pass (never the
+        // heavy one, which would re-do hours of work for a permission click).
+        #if arch(arm64)
+        if os == .macOS, usable, recorded == 5, current == 6 {
+            guard !baseIsBusy else { return .busy }
+            do {
+                try await grantNetworkVolumesInBase(bundle: bundle)
+            } catch {
+                return .reprovisionFailed(String(describing: error))
+            }
+            status.provisioningRecipe = current
+            writeBaseStatus(bundle, status)
+            return .reprovisioned
+        }
+        #endif
 
         return await reprovision(os: os, bundle: bundle, status: status)
     }

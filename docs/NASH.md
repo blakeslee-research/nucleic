@@ -50,9 +50,14 @@ mis-attributed to darwin nash. The real cause was an invisible per-user
 `kTCCServiceSystemPolicyNetworkVolumes` consent prompt against the agent bundle — the virtiofs
 workspace share counts as a network volume, so the first share-touching child blocked until the
 30-minute cap (proven via tccd logs; clicking Allow un-wedged a live clone instantly). nash was not
-implicated. Fixed by a fourth TCC pre-grant row (agent user's TCC.db) in `provision-macos-guest.sh`
-Phase 7d, carried to existing bases by `macOSProvisioningRecipe` v5 — which also re-stages the
-rebuilt `ExecSession` agent.* Host side: the M4 drain helper generalized to
+implicated. Fixed in the base per SIP posture (`macOSProvisioningRecipe` v6): SIP off → a fourth TCC
+row in the agent user's TCC.db (`provision-macos-guest.sh` Phase 7d); SIP on (the supported macOS 27
+base, where no db write exists) → the engine boots the base once and answers the real consent —
+Vision finds the alert's exact-match "Allow", the host-side virtual HID clicks it, and a bounded
+agent-attributed share touch verifies (`MacVMEngine+ConsentGrant`); v5 bases take that as a light
+one-boot pass, not a full re-provision. The boot-time host-path exec is also bounded now, so an
+ungranted clone fails fast with an error naming this consent instead of wedging the session.* Host
+side: the M4 drain helper generalized to
 `drainVMShellEvents` and is now
 polled after `mac_vm_exec` too (the drain wire is guest-OS-agnostic, so it needed no new host protocol
 code). Provisioning (`provision-macos-guest.sh`) installs the staged nash (required), mirrors the

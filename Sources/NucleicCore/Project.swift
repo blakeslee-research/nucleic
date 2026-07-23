@@ -862,8 +862,8 @@ public enum MacVMSettings {
 
     // No exec-shell setting, deliberately: nash is the only shell the guest exec surface runs
     // (docs/NASH.md §7.5 — locked). The wedge nash was briefly blamed for was an invisible
-    // kTCCServiceSystemPolicyNetworkVolumes prompt against the agent (fixed by the provisioning
-    // pre-grant, recipe v5), not the shell.
+    // kTCCServiceSystemPolicyNetworkVolumes prompt against the agent (pre-answered in the base
+    // since recipe v6 — MacVMEngine+ConsentGrant), not the shell.
 
     /// Whether the in-chat VM Monitor should follow the open chat — auto-opening in the right column
     /// while that chat has a VM up and closing when it doesn't (see ``autoOpenVMMonitorsKey``). Only
