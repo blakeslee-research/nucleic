@@ -185,6 +185,22 @@ A base is releasable only when a clean macOS 27 build proves:
   acknowledged, the guest inventory contains both exact profile identifiers, metadata records the
   account/agent/toolchain/MDM invariants, and the production-shaped workspace/agent probe passes.
 
+## Implementation checkpoint — first live provisioning retry
+
+- The first live retry exposed an unexplained `Shutdown NOW` immediately after the visible bootstrap.
+  That message is the intended phase-boundary shutdown; the actual failure occurred earlier and was
+  hidden because the guest log lived only in a temporary staging directory.
+- Minimal-agent launch readiness now uses the final `launchctl print` state. A concurrent automatic
+  `/Library/LaunchAgents` load can make an explicit `launchctl bootstrap` return nonzero even though
+  the service is healthy; that benign race no longer rejects the base.
+- Both minimal and full passes label their shutdown outcome, include a bounded guest-log tail in the
+  surfaced error, and copy `STATUS` plus `provision.log` with private permissions into
+  `Diagnostics/Provisioning` before deleting the staging directory. No password or staged binary is
+  retained.
+- A second macOS 27 live run is still required to establish the next release-gate result. The focused
+  macOS Swift test invocation was requested but not approved; materialized bootstrap scripts pass
+  `bash -n` in the Linux build environment.
+
 ## Verification notes
 
 - The two existing policy files and generated minimal-agent LaunchAgent parse as plists.

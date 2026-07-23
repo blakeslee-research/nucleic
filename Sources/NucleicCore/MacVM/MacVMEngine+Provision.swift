@@ -289,10 +289,19 @@ extension MacVMEngine {
         return """
         #!/bin/bash
         SHARE="\(entry)"
+        exec > >(/usr/bin/tee "$SHARE/provision.log") 2>&1
         touch "$SHARE/STARTED" 2>/dev/null || true
         PW="$(cat "$SHARE/password")"
         CODE=0
-        run_required() { "$@" || CODE=1; }
+        run_required() {
+          "$@"
+          RESULT=$?
+          if [ "$RESULT" -ne 0 ]; then
+            echo "✗ minimal-agent command failed (exit $RESULT): $*" >&2
+            CODE=1
+          fi
+          return 0
+        }
 
         printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; mkdir -p /etc/sudoers.d; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/nucleic-agent; chmod 0440 /etc/sudoers.d/nucleic-agent' 2>/dev/null || CODE=1
 
@@ -311,9 +320,11 @@ extension MacVMEngine {
         run_required sudo /usr/sbin/sysadminctl -autologin set -userName "\(user)" -password "$PW"
         AGENT_UID="$(/usr/bin/id -u "\(user)")"
         sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null || true
-        run_required sudo /bin/launchctl bootstrap "gui/$AGENT_UID" "\(plist)"
+        # bootstrap may race launchd's automatic /Library/LaunchAgents load. Its exit status is not
+        # authoritative; the final service lookup below is.
+        sudo /bin/launchctl bootstrap "gui/$AGENT_UID" "\(plist)" 2>/dev/null || true
         /bin/sleep 2
-        sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" >/dev/null 2>&1 || CODE=1
+        run_required sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent"
 
         test -x /usr/local/bin/nash || CODE=1
         test -d /Applications/NucleicVMAgent.app || CODE=1
@@ -324,6 +335,11 @@ extension MacVMEngine {
         TCC=$(sudo sqlite3 "\(tccDB)" "SELECT count(*) FROM access WHERE service IN ('kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServicePostEvent') AND auth_value=2;" 2>/dev/null || echo 0)
         printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s\\n' "$CODE" "$SIP" "$APP" "$LA" "$TCC" > "$SHARE/STATUS"
         sync
+        if [ "$CODE" -eq 0 ]; then
+          echo "✓ Minimal exec agent ready; shutting down for the MDM policy boot."
+        else
+          echo "✗ Minimal exec-agent pass failed; status and log were synced before shutdown." >&2
+        fi
         sudo shutdown -h now
         """
     }
@@ -400,23 +416,37 @@ extension MacVMEngine {
             await surface.setObserverVisible(
                 name: Self.baseMinimalAgentSurfaceName, visible: true)
         }
+        let statusURL = stageDir.appendingPathComponent("STATUS")
+        let logURL = stageDir.appendingPathComponent("provision.log")
         let flags = await driveHIDBootstrap(
             surface: surface, name: Self.baseMinimalAgentSurfaceName,
             phase: declarativeFirstBoot ? .firstBootSetup : .installingAgent,
             startedURL: stageDir.appendingPathComponent("STARTED"),
-            statusURL: stageDir.appendingPathComponent("STATUS"),
-            logURL: stageDir.appendingPathComponent("provision.log"),
+            statusURL: statusURL, logURL: logURL,
             timeout: 900, maintenanceActivity: "Installing minimal exec agent…")
         await surface.detach(name: Self.baseMinimalAgentSurfaceName)
         guard let flags else {
+            let diagnostic = preserveProvisioningDiagnostics(
+                bundle: bundle, phase: "minimal-agent", statusURL: statusURL, logURL: logURL)
             await instance.stop()
-            throw MacVMError.agentUnavailable(
-                "the minimal agent bootstrap never wrote its STATUS readback")
+            var message = "the minimal agent bootstrap never wrote its STATUS readback"
+            if let diagnostic { message += "; diagnostic: \(diagnostic.path)" }
+            throw MacVMError.agentUnavailable(message)
         }
         await instance.awaitStopped(timeout: 120)
+        guard flags.exitCode == 0, flags.agentApp, flags.launchAgent else {
+            let diagnostic = preserveProvisioningDiagnostics(
+                bundle: bundle, phase: "minimal-agent", statusURL: statusURL, logURL: logURL)
+            let detail = Self.provisionLogTail(at: logURL)
+            var message = "minimal exec-agent bootstrap failed (exit \(flags.exitCode), "
+                + "app=\(flags.agentApp), launchAgent=\(flags.launchAgent))"
+            if let detail { message += "; guest log:\n\(detail)" }
+            if let diagnostic { message += "; diagnostic: \(diagnostic.path)" }
+            throw MacVMError.provisionFailed(message)
+        }
         return ProvisionResult(
-            provisioned: flags.exitCode == 0,
-            agentInstalled: flags.agentApp && flags.launchAgent,
+            provisioned: true,
+            agentInstalled: true,
             sipDisabled: flags.sipDisabled,
             axAgentReady: false)
     }
@@ -583,14 +613,27 @@ extension MacVMEngine {
         await instance.awaitStopped(timeout: 120)  // the bootstrap powers off when done
 
         guard let flags else {
-            throw MacVMError.agentUnavailable(
-                "the base never reached a usable desktop during provisioning (no STATUS readback)")
+            let diagnostic = preserveProvisioningDiagnostics(
+                bundle: bundle, phase: "full", statusURL: statusURL, logURL: logURL)
+            var message = "the base never reached a usable desktop during provisioning "
+                + "(no STATUS readback)"
+            if let diagnostic { message += "; diagnostic: \(diagnostic.path)" }
+            throw MacVMError.agentUnavailable(message)
         }
-        let provisioned = flags.exitCode == 0
         let agentInstalled = agentStaged && flags.agentApp && flags.launchAgent
-        let axAgentReady = agentInstalled && flags.sipDisabled && flags.tccCount >= 3
+        guard flags.exitCode == 0, agentInstalled else {
+            let diagnostic = preserveProvisioningDiagnostics(
+                bundle: bundle, phase: "full", statusURL: statusURL, logURL: logURL)
+            let detail = Self.provisionLogTail(at: logURL)
+            var message = "guest provisioner failed (exit \(flags.exitCode), "
+                + "app=\(flags.agentApp), launchAgent=\(flags.launchAgent))"
+            if let detail { message += "; guest log:\n\(detail)" }
+            if let diagnostic { message += "; diagnostic: \(diagnostic.path)" }
+            throw MacVMError.provisionFailed(message)
+        }
+        let axAgentReady = flags.sipDisabled && flags.tccCount >= 3
         return ProvisionResult(
-            provisioned: provisioned, agentInstalled: agentInstalled,
+            provisioned: true, agentInstalled: true,
             sipDisabled: flags.sipDisabled, axAgentReady: axAgentReady,
             installedAppPaths: userApps, installedPackageIDs: stagedPackageIDs)
     }
@@ -676,6 +719,47 @@ extension MacVMEngine {
         else { return nil }
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         return trimmed.count > 140 ? String(trimmed.prefix(140)) + "…" : trimmed
+    }
+
+    /// A bounded multi-line failure excerpt for the surfaced error and persisted diagnostics.
+    static func provisionLogTail(
+        at url: URL, maxLines: Int = 20, maxCharacters: Int = 4_000
+    ) -> String? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let lines = text.split(whereSeparator: \.isNewline)
+            .suffix(max(1, maxLines)).map(String.init)
+        guard !lines.isEmpty else { return nil }
+        let joined = lines.joined(separator: "\n")
+        return joined.count > maxCharacters ? String(joined.suffix(maxCharacters)) : joined
+    }
+
+    /// Copy transient guest evidence beside the base before the staging directory is removed.
+    /// Password files and staged binaries are deliberately excluded.
+    @discardableResult
+    private func preserveProvisioningDiagnostics(
+        bundle: MacVMBundle, phase: String, statusURL: URL, logURL: URL
+    ) -> URL? {
+        let fm = FileManager.default
+        let directory = bundle.provisioningDiagnosticsURL.appendingPathComponent(
+            "\(phase)-\(UUID().uuidString.lowercased())", isDirectory: true)
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            var copied = false
+            for (source, name) in [(statusURL, "STATUS"), (logURL, "provision.log")] {
+                guard fm.fileExists(atPath: source.path) else { continue }
+                let destination = directory.appendingPathComponent(name)
+                try fm.copyItem(at: source, to: destination)
+                try fm.setAttributes(
+                    [.posixPermissions: 0o600], ofItemAtPath: destination.path)
+                copied = true
+            }
+            if copied { return directory }
+            try? fm.removeItem(at: directory)
+            return nil
+        } catch {
+            return nil
+        }
     }
 
     /// Synthesize the keystrokes that open Terminal via Spotlight and run the staged bootstrap. Timed
@@ -770,6 +854,11 @@ extension MacVMEngine {
         TCC=$(sudo sqlite3 "\(tccDB)" "\(tccQuery)" 2>/dev/null || echo 0)
         printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s\\n' "$CODE" "$SIP" "$APP" "$LA" "$TCC" > "$SHARE/STATUS"
         sync
+        if [ "$CODE" -eq 0 ]; then
+          echo "✓ Full provisioning completed; shutting down cleanly for base publication."
+        else
+          echo "✗ Full provisioning failed (exit $CODE); status and log were synced before shutdown." >&2
+        fi
         \(unmount)
         sudo shutdown -h now
         """
