@@ -1441,6 +1441,19 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleApprovalCall(_ call: MCPApprovalServer.ApprovalCall) async
         -> MCPApprovalServer.Reply
     {
+        // Provider-native asynchronous tools feed a synthetic task notification back into the
+        // still-open `claude -p` process. If the model has already delivered what reads as its final
+        // answer, that late notification starts another model pass and makes the session appear to
+        // restart by itself. Nucleic has an explicit, lifecycle-aware cross-turn mechanism
+        // (`nucleic_monitor`) for work that genuinely needs to wake a later turn; keep the provider's
+        // implicit callbacks out of the single-shot turn altogether. This must run before cached
+        // always-rules / Auto, so neither can re-enable the incompatible path.
+        if let denial = Self.nativeBackgroundToolDenial(
+            toolName: call.toolName, input: call.input)
+        {
+            return .deny(message: denial)
+        }
+
         // Block the provider-native `Monitor` tool. It can't work under Nucleic's single-shot turn
         // model: each turn is one foreground `claude -p` process that exits at end of turn, so there
         // is no harness loop to re-invoke the agent when a monitor fires — and because Nucleic pins
@@ -1463,10 +1476,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 "The native Monitor tool doesn't work here: this environment runs each turn as a "
                     + "single foreground process, so nothing re-invokes you when a monitor fires. If "
                     + "you need to wait for an external event, wait for it *within this turn* — e.g. a "
-                    + "foreground shell loop that sleeps and re-checks, or run the watch command with "
-                    + "`Bash` using `run_in_background` and an `until` loop that exits when the "
-                    + "condition is met (you get one completion notification). Don't end your turn "
-                    + "expecting to be resumed automatically.")
+                    + "foreground shell loop that sleeps and re-checks. Don't use background Bash "
+                    + "or end your turn expecting to be resumed automatically.")
         }
 
         if blockNativeSubagentSpawns, call.toolName == "Task" || call.toolName == "Agent" {
@@ -1567,6 +1578,24 @@ public actor ClaudeCodeBackend: AgentBackend {
             handle?.sendSignal(SIGINT)
         }
         return ClaudeDecisionMapping.reply(for: resolved.decision, originalInput: call.input)
+    }
+
+    /// Reject provider-native tools whose completion is delivered as an unsolicited message to the
+    /// model. Claude keeps `-p` alive for those tasks after an apparent final answer; a late callback
+    /// then triggers another inference pass, which users experience as a session spontaneously
+    /// restarting. Foreground Bash remains available, as does Nucleic's explicit `nucleic_monitor`
+    /// bridge for a deliberate cross-turn wake.
+    static func nativeBackgroundToolDenial(toolName: String, input: JSONValue) -> String? {
+        let isBackgroundBash =
+            toolName == "Bash" && input["run_in_background"]?.boolValue == true
+        let isScheduledCallback = toolName == "ScheduleWakeup" || toolName == "CronCreate"
+        guard isBackgroundBash || isScheduledCallback else { return nil }
+
+        return "This provider-native background callback is disabled in Nucleic because its late "
+            + "completion message can re-invoke the model after it has already answered, making the "
+            + "session appear to restart itself. Keep the work in the foreground if this turn must "
+            + "wait for it. If the work should outlive this turn, use `nucleic_monitor`; it is "
+            + "Nucleic's lifecycle-aware cross-turn wake mechanism."
     }
 
     // MARK: - Monitor bridge (nucleic_monitor)
