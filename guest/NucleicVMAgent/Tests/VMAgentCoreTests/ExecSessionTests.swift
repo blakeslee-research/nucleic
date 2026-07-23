@@ -43,10 +43,15 @@ import Testing
 
     /// Run one session against `request`, optionally streaming extra host frames after a short delay,
     /// and collect frames until the terminal one (or `deadline` seconds).
+    ///
+    /// `nashPath` defaults to `/bin/zsh` as a stand-in nash: the exec surface is nash-only (a missing
+    /// binary is a refusal, not a fallback — see `nashLessGuestRefusesTheExec`), and the session just
+    /// spawns `<nashPath> -lc <command>`, which zsh accepts — so the spawn/pump/signal mechanics under
+    /// test run against a shell every test machine has, independent of a locally installed nash.
     private func drive(
         request: [String: Any], laterFrames: [[String: Any]] = [],
         laterDelayMillis: UInt32 = 300, deadline: TimeInterval = 15,
-        nashPath: String = "/nonexistent/nash", pipeGraceMillis: Int32 = 1500
+        nashPath: String = "/bin/zsh", pipeGraceMillis: Int32 = 1500
     ) throws -> Outcome {
         var pair: [Int32] = [0, 0]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
@@ -194,49 +199,49 @@ import Testing
 
     // MARK: - Shell selection (docs/NASH.md §7.5)
 
-    @Test func shellInvocationDefaultsToZshAndRunsNashOnlyWhenAsked() {
+    /// A guest without nash refuses the exec outright — terminal `spawnError` carrying the
+    /// actionable rebuild-the-base message, no zsh fallback, no hang.
+    @Test func nashLessGuestRefusesTheExec() throws {
+        let outcome = try drive(
+            request: execRequest("echo hi"), nashPath: "/nonexistent/nash")
+        #expect(outcome.sawTerminal)
+        #expect(outcome.exitCode == nil)
+        let error = outcome.frames.first {
+            $0[AgentWire.Exec.tagKey] as? String == AgentWire.Exec.spawnError
+        }
+        #expect((error?[AgentWire.Exec.messageKey] as? String) == ExecSession.nashMissingMessage)
+    }
+
+    @Test func shellInvocationIsNashOnly() {
         let nash = "/usr/local/bin/nash"
-        // A bare request stays on zsh even with nash installed — the activation gate is host-side
-        // (docs/NASH.md §7.5), so binary presence alone must never flip the shell.
-        let bare = ExecSession.shellInvocation(
-            request: [:], command: "echo hi", nashPath: nash, environment: ["A": "1"],
-            isExecutable: { $0 == nash })
-        #expect(bare.path == "/bin/zsh")
-        #expect(bare.args == ["-c", "echo hi"])
-        #expect(bare.environment[ShellSpool.spoolEnvKey] == nil)
-
-        // The host's explicit shell:"nash" opts in → nash -lc with the spool env wired in.
+        // nash installed → nash -lc with the spool env wired in. No request opt-in exists: nash is
+        // the only shell the exec surface runs (docs/NASH.md §7.5 — locked).
         let picked = ExecSession.shellInvocation(
-            request: [AgentWire.Exec.shellKey: "nash"], command: "echo hi", nashPath: nash,
-            environment: ["A": "1"], isExecutable: { $0 == nash })
-        #expect(picked.path == nash)
-        #expect(picked.args == ["-lc", "echo hi"])
-        #expect(picked.environment[ShellSpool.spoolEnvKey] == ShellSpool.defaultDir)
-        #expect(picked.environment[ShellSpool.captureEnvKey] == "tap")
+            command: "echo hi", nashPath: nash, environment: ["A": "1"],
+            isExecutable: { $0 == nash })
+        #expect(picked?.path == nash)
+        #expect(picked?.args == ["-lc", "echo hi"])
+        #expect(picked?.environment[ShellSpool.spoolEnvKey] == ShellSpool.defaultDir)
+        #expect(picked?.environment[ShellSpool.captureEnvKey] == "tap")
 
-        // shell:"nash" with no binary installed degrades to zsh, untouched env.
+        // No nash → the exec is REFUSED (nil → spawnError), never silently degraded to zsh.
         let absent = ExecSession.shellInvocation(
-            request: [AgentWire.Exec.shellKey: "nash"], command: "echo hi", nashPath: nash,
-            environment: ["A": "1"], isExecutable: { _ in false })
-        #expect(absent.path == "/bin/zsh")
-        #expect(absent.args == ["-c", "echo hi"])
-        #expect(absent.environment[ShellSpool.spoolEnvKey] == nil)
+            command: "echo hi", nashPath: nash, environment: ["A": "1"],
+            isExecutable: { _ in false })
+        #expect(absent == nil)
+        #expect(ExecSession.nashMissingMessage.contains(nash))
 
-        // The explicit zsh value and the kill switch both mean zsh — the kill switch even when the
-        // host asked for nash.
-        let escaped = ExecSession.shellInvocation(
-            request: [AgentWire.Exec.shellKey: "zsh"], command: "x", nashPath: nash,
-            environment: [:], isExecutable: { _ in true })
-        #expect(escaped.path == "/bin/zsh")
+        // The in-guest operator break-glass is the sole exception: kill switch → zsh.
         let disabled = ExecSession.shellInvocation(
-            request: [AgentWire.Exec.shellKey: "nash"], command: "x", nashPath: nash,
+            command: "x", nashPath: nash,
             environment: ["NUCLEIC_NASH_DISABLE": "1"], isExecutable: { _ in true })
-        #expect(disabled.path == "/bin/zsh")
+        #expect(disabled?.path == "/bin/zsh")
+        #expect(disabled?.args == ["-c", "x"])
 
         // An existing capture preference is preserved, not clobbered to tap.
         let meta = ExecSession.shellInvocation(
-            request: [AgentWire.Exec.shellKey: "nash"], command: "x", nashPath: nash,
+            command: "x", nashPath: nash,
             environment: [ShellSpool.captureEnvKey: "meta"], isExecutable: { _ in true })
-        #expect(meta.environment[ShellSpool.captureEnvKey] == "meta")
+        #expect(meta?.environment[ShellSpool.captureEnvKey] == "meta")
     }
 }

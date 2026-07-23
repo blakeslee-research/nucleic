@@ -50,12 +50,11 @@ public enum AgentWire {
         public static let messageKey = "m"   // human message (spawnError frame)
         public static let signalKey = "n"    // signal number (signal frame)
 
-        /// Optional request field: the shell to run the command under. `"nash"` opts this exec into
-        /// the Nucleic agent shell when it's installed — the host holds nash's macOS activation gate
-        /// (docs/NASH.md §7.5), so nash runs only when the host asks. Absent, `"zsh"`, or any other
-        /// value → the historical `/bin/zsh -c` default (also the fallback when nash isn't installed
-        /// or `NUCLEIC_NASH_DISABLE=1` is set).
-        public static let shellKey = "shell"
+        // There is deliberately NO shell-selection request field: nash is the only shell the exec
+        // surface runs (docs/NASH.md §7.5 — locked), so the wire offers nothing to override it
+        // with. A legacy host that still sends `"shell"` is ignored. The lone exception is the
+        // in-guest operator break-glass `NUCLEIC_NASH_DISABLE=1` (§4.1), which is environment, not
+        // wire.
     }
 
     /// The **`shell-events`** drain op (docs/NASH.md §6.2, §7.5) — the macOS twin of the Linux agent's

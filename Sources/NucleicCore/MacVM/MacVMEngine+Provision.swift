@@ -262,12 +262,19 @@ extension MacVMEngine {
                 atPath: stageDir.appendingPathComponent("NucleicVMAgent.app").path)
         }
 
-        // Stage nash next to the provisioner (docs/NASH.md §7.5): Phase 5⅓ installs a `nash`
-        // found beside itself to /usr/local/bin, flipping the in-guest agent's exec shell from
-        // zsh to `nash -lc`; with nothing staged that phase skips and the guest keeps zsh.
-        if let nash = resolveNashBinary() {
-            try? fm.copyItem(at: nash, to: stageDir.appendingPathComponent("nash"))
+        // Stage nash next to the provisioner (docs/NASH.md §7.5): Phase 5⅓ installs the `nash`
+        // found beside itself to /usr/local/bin — the ONLY shell the in-guest agent runs commands
+        // under (no zsh fallback on the exec surface). A base without nash has a dead exec surface,
+        // so fail the build up front (Phase 5⅓ also hard-fails in-guest) rather than provisioning
+        // a guest that can't run anything.
+        guard let nash = resolveNashBinary() else {
+            throw MacVMError.provisionFailed(
+                "no darwin nash binary is available to stage — nash is the required agent shell in "
+                    + "every virtualized environment (docs/NASH.md §7.5). Build it with "
+                    + "scripts/build-nash-macos.sh (staged from shell/dist/macos/nash) or use a "
+                    + "packaged app that embeds it at Resources/macvm/nash.")
         }
+        try? fm.copyItem(at: nash, to: stageDir.appendingPathComponent("nash"))
 
         // Stage any user-picked `.app` bundles (Settings → "Included apps") into a `user-apps/`
         // subdir of the share; the provisioner copies each into the guest's `/Applications`. Best

@@ -41,14 +41,11 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
     private var exitWaiters: [CheckedContinuation<Int32, Never>] = []
 
     /// Open an exec channel over `connection`, immediately dispatching `command` (a shell script the
-    /// engine has already composed with env exports + working directory). `shell` is stamped on the
-    /// request explicitly — `"zsh"` unless the host's nash activation lever is on
-    /// (``MacVMSettings/nashShell``) — so the guest's shell choice is always the host's, never the
-    /// guest agent's own probe. The reader task starts pumping frames right away.
-    init(
-        connection: UncheckedSendableBox<VZVirtioSocketConnection>, command: String,
-        shell: String = MacVMSettings.guestExecShell
-    ) {
+    /// engine has already composed with env exports + working directory). The request carries no
+    /// shell choice: the guest runs **nash, and only nash** (docs/NASH.md §7.5 — locked; a nash-less
+    /// guest refuses with a `spawnError` naming the fix). The reader task starts pumping frames
+    /// right away.
+    init(connection: UncheckedSendableBox<VZVirtioSocketConnection>, command: String) {
         self.connection = connection
         self.fd = connection.value.fileDescriptor
         var out: AsyncThrowingStream<Data, Error>.Continuation!
@@ -64,10 +61,7 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
 
         let request = MacVMAgentWire.requestLine(
             op: MacVMAgentWire.Exec.op,
-            fields: [
-                MacVMAgentWire.Exec.commandKey: .string(command),
-                MacVMAgentWire.Exec.shellKey: .string(shell),
-            ])
+            fields: [MacVMAgentWire.Exec.commandKey: .string(command)])
         writeFrame(request)
 
         Task.detached { [weak self] in await self?.readLoop() }

@@ -290,15 +290,16 @@ EOF
 echo "  ✓ PATH written to $ZSHENV (prefix: $BREW_PREFIX)."
 
 # ── Phase 5⅓: nash — the Nucleic agent shell (docs/NASH.md §7.5) ─────────────────────────────────
-# nash is the forced default shell that makes every agent command observable (NASH.md). On macOS the
-# system shell can't be diverted (SIP), so we install nash to /usr/local/bin and the in-guest agent
-# runs commands under it (`nash -lc`) instead of `/bin/zsh -c`, falling back to zsh when nash is
-# absent. Because a non-login `nash -l` sources /etc/profile + /etc/profile.d (not /etc/zshenv), we
-# MIRROR the same toolchain PATH into a profile.d drop-in so node/npm/python/xcodebuild resolve there
-# too. Entirely guarded: when no nash binary is staged alongside this script, we skip — the agent's
-# exec path then simply stays on zsh (no regression). The universal nash binary is a build artifact
-# (NASH.md §8); stage it next to this script the way NucleicVMAgent.app is staged.
-echo "▸ [5⅓] Installing nash (the Nucleic agent shell) if staged …"
+# nash is the ONLY shell agent commands run under in a virtualized guest (locked decision: no zsh
+# fallback on the exec surface — the in-guest agent refuses to exec when nash is missing). On macOS
+# the system shell can't be diverted (SIP), so we install nash to /usr/local/bin and the agent runs
+# every command under `nash -lc`. Because a non-login `nash -l` sources /etc/profile + /etc/profile.d
+# (not /etc/zshenv), we MIRROR the same toolchain PATH into a profile.d drop-in so
+# node/npm/python/xcodebuild resolve there too. A base with no staged nash is therefore NOT a usable
+# base: this phase HARD-FAILS the provision rather than quietly producing a guest whose exec surface
+# is dead. The universal nash binary is a build artifact (NASH.md §8); stage it next to this script
+# the way NucleicVMAgent.app is staged.
+echo "▸ [5⅓] Installing nash (the Nucleic agent shell) …"
 NASH_SRC=""
 for cand in \
   "$(cd "$(dirname "$0")" && pwd)/nash" \
@@ -325,7 +326,11 @@ EOF
     echo "    ⚠ could not set login shell to nash (non-fatal; exec still uses nash directly)." >&2
   echo "  ✓ nash installed → /usr/local/bin/nash ($("/usr/local/bin/nash" --version 2>/dev/null || echo 'version unknown')); PATH mirrored to /etc/profile.d."
 else
-  echo "  ⚠ no nash binary staged — SKIPPING. The in-guest agent will run commands under /bin/zsh (NASH.md §7.5 fallback)."
+  echo "  ✗ no nash binary staged — ABORTING. nash is the required agent shell in every virtualized" >&2
+  echo "    environment (NASH.md §7.5): without it the guest's exec surface refuses to run. Build the" >&2
+  echo "    darwin binary (scripts/build-nash-macos.sh) or use a packaged app that embeds it, then" >&2
+  echo "    rebuild the base." >&2
+  exit 1
 fi
 
 # ── Phase 5½: disable sleep / display-blanking (the guest must never nod off) ─────────────────────
@@ -668,6 +673,29 @@ PLIST
          (service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified)
          VALUES('$svc','$AGENT_BUNDLE_ID',0,2,4,1,$AGENT_HEXREQ,NULL,0,'UNUSED',NULL,0,strftime('%s','now'));"
     done
+    # A FOURTH grant, in the AGENT USER's TCC.db — kTCCServiceSystemPolicyNetworkVolumes is a
+    # per-user service, not a system one. The virtiofs workspace share mounts as a NETWORK VOLUME,
+    # and the first exec'd child that touches it raises an INVISIBLE per-user consent prompt
+    # attributed to the agent (tccd: responsible_path=NucleicVMAgent.app). Nobody sees that dialog
+    # in headless use, so every share-touching `mac_vm_exec` blocked until the host's 30-minute
+    # timeout — the "exec never returns" hang (diagnosed 2026-07-23; clicking Allow on the VM
+    # screen un-wedged a live clone instantly). Pre-granting it here is what lets a fresh clone
+    # touch the repo share immediately. The db exists once the account has logged in (auto-login
+    # ran during this base build); a failed write degrades to a loud warning, not a broken base.
+    AGENT_HOME_DIR="$(dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+    AGENT_HOME_DIR="${AGENT_HOME_DIR:-/Users/$AGENT_USER}"
+    USER_TCC_DB="$AGENT_HOME_DIR/Library/Application Support/com.apple.TCC/TCC.db"
+    echo "      • kTCCServiceSystemPolicyNetworkVolumes ← $AGENT_BUNDLE_ID (user TCC.db)"
+    if sudo sqlite3 "$USER_TCC_DB" \
+      "INSERT OR REPLACE INTO access
+       (service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified)
+       VALUES('kTCCServiceSystemPolicyNetworkVolumes','$AGENT_BUNDLE_ID',0,2,4,1,$AGENT_HEXREQ,NULL,0,'UNUSED',NULL,0,strftime('%s','now'));" 2>/dev/null; then
+      :
+    else
+      echo "      ⚠ could not write the user-db network-volumes grant ($USER_TCC_DB) —" >&2
+      echo "        share-touching execs will BLOCK on an invisible consent prompt until it is" >&2
+      echo "        granted once by hand on the VM screen (System Settings → Privacy → Network Volumes)." >&2
+    fi
     rm -f /tmp/csreq-vmagent.bin 2>/dev/null || true
     # tccd must reload the db, and the agent must RESTART to pick the grants up (Screen Recording
     # in particular is only read at process start).

@@ -1002,19 +1002,27 @@ import Testing
         #expect(script.contains("chmod 0440 /private/etc/sudoers.d/nucleic-agent"))
     }
 
-    @Test func macOSGuestProvisionerInstallsStagedNashGuarded() throws {
-        // NASH.md §7.5 (M5): the provisioner installs a STAGED nash to /usr/local/bin — flipping
-        // the in-guest agent's exec shell — and must cleanly skip when none is staged, leaving
-        // the guest on zsh ("no binary, no swap"). The staging side is
-        // MacVMEngine.resolveNashBinary() → the provisioning share, next to this script.
+    @Test func macOSGuestProvisionerRequiresNashAndPreGrantsNetworkVolumes() throws {
+        // NASH.md §7.5 (M5, locked): nash is the ONLY shell the in-guest exec surface runs, so the
+        // provisioner must install the staged nash to /usr/local/bin and HARD-FAIL when none is
+        // staged — a nash-less base has a dead exec surface (the agent refuses to run commands
+        // under anything else). The staging side is MacVMEngine.resolveNashBinary() → the
+        // provisioning share (which likewise throws when no binary is available). Phase 7d must
+        // also pre-grant kTCCServiceSystemPolicyNetworkVolumes to the agent in the agent USER's
+        // TCC.db — the virtiofs share counts as a network volume, and without the grant the first
+        // share-touching child blocks on an invisible consent prompt (the real "mac_vm_exec never
+        // returns" cause).
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let provisioner = repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh")
         let script = try String(contentsOf: provisioner, encoding: .utf8)
         #expect(script.contains(#"sudo cp "$NASH_SRC" /usr/local/bin/nash"#))
         #expect(script.contains("UserShell /usr/local/bin/nash"))  // agent account login shell
-        #expect(script.contains("no nash binary staged — SKIPPING"))  // guarded, not fatal
+        #expect(script.contains("no nash binary staged — ABORTING"))  // required, not optional
+        #expect(!script.contains("SKIPPING. The in-guest agent will run commands under /bin/zsh"))
         #expect(script.contains("/etc/profile.d/nucleic-nash-path.sh"))  // PATH for `nash -l`
+        #expect(script.contains("kTCCServiceSystemPolicyNetworkVolumes"))  // the hang fix
+        #expect(script.contains(#"USER_TCC_DB="$AGENT_HOME_DIR/Library/Application Support/com.apple.TCC/TCC.db""#))
     }
 
     @Test func macOSGuestProvisionerDownloadsMetalAfterImportedApplications() throws {
@@ -1069,18 +1077,6 @@ import Testing
         }
     }
 
-    /// nash's macOS activation is this host-side lever, not nash-binary presence in the guest
-    /// (docs/NASH.md §7.5): every exec request carries an explicit shell, and it stays the
-    /// historical zsh until the lever is deliberately flipped.
-    @Test func guestExecShellDefaultsToZshUntilNashLeverFlips() async throws {
-        let suite = UserDefaults(suiteName: "macvm-shell-\(UUID().uuidString)")!
-        await ContainerServiceSettings.withDefaults(suite) {
-            #expect(MacVMSettings.nashShell == false)
-            #expect(MacVMSettings.guestExecShell == "zsh")
-            suite.set(true, forKey: MacVMSettings.nashShellKey)
-            #expect(MacVMSettings.guestExecShell == "nash")
-        }
-    }
 
     // MARK: - Linux guests
 
