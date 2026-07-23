@@ -3,20 +3,16 @@ import Foundation
 import Virtualization
 #endif
 
-/// **Toolchain + native-agent provisioning of the golden base, driven over SSH** — the second half of
-/// the one-click "Build base image" flow (docs/MACOS_VM.md §4). After the install +
-/// account provisioning (`MacVMEngine+Provision27.swift`) leaves a key-authorized `agent` account,
-/// this pass boots the base once more, stages `scripts/provision-macos-guest.sh` (+ the host public
-/// key + the native `NucleicVMAgent.app`) over a virtiofs share, and runs the provisioner
-/// unattended: dev toolchain (Xcode CLT, Homebrew, node/python, the `/etc/zshenv` PATH), then — when
-/// computer use is enabled — the agent app + LaunchAgent + its computer-use TCC grants.
+/// Three-stage provisioning of the golden macOS base: a minimal automount/HID boot installs nash and
+/// the native vsock agent; a direct-instance boot enrolls the lightweight MDM and verifies policy;
+/// only then does a final automount/HID boot run `provision-macos-guest.sh` for the toolchain, apps,
+/// packages, and optional SIP-off semantic-AX grants. The recipe stamp follows a production-shaped
+/// agent/custom-mount readiness probe, so incomplete bases never become clone sources.
 ///
-/// The provisioner's TCC writes need **SIP disabled** in the guest (docs/MACOS_VM.md §12.5), which
-/// can't be scripted over SSH; Phase 7 detects SIP and skips those grants gracefully when it's on.
-/// So this pass always makes the base **exec-ready** and, when SIP is already off, **computer-use-
-/// ready** too; otherwise it reports `computerUseReady == false` and the UI surfaces the one-time
-/// Recovery step (`bootBaseInRecovery`), after which a second Build re-runs this pass and the grants
-/// land.
+/// The full provisioner's optional semantic-AX TCC writes still need SIP disabled in the guest
+/// (docs/MACOS_VM.md §12.5); Phase 7 detects SIP and skips those rows safely when it is on. Ordinary
+/// pixel computer use remains host-side and needs none of them. MDM supplies the required FDA,
+/// Network Volumes, and notification policy in either SIP posture.
 extension MacVMEngine {
     /// What the provisioning pass achieved, folded into the base's `bundle.json`.
     struct ProvisionResult: Sendable {
@@ -75,8 +71,8 @@ extension MacVMEngine {
     }
 
     /// The signed `NucleicVMAgent.app` to bake in — bundled under `Resources/macvm/`, or, for a dev
-    /// run, the `scripts/build-vm-agent.sh` output (built on demand if absent). `nil` when neither
-    /// exists (computer use is then unavailable and the toolchain-only base is still exec-ready).
+    /// run, the `scripts/build-vm-agent.sh` output (built on demand if absent). `nil` is fatal to a
+    /// recipe-v8 base: this agent is the control plane used for mandatory Mode A enrollment.
     func resolveVMAgentApp() -> URL? {
         if let bundled = Bundle.main.resourceURL?
             .appendingPathComponent("macvm/NucleicVMAgent.app"),
@@ -161,106 +157,283 @@ extension MacVMEngine {
         bundle: MacVMBundle, base: MacVMBaseStatus, declarativeFirstBoot: Bool,
         carryAppPaths: [String] = [], carryPackageIDs: [String] = []
     ) async throws {
+        var status = base
+
+        // Phase 1: create/reuse the account and land only the control plane needed by Mode A. No
+        // protected custom mount or heavyweight network/toolchain work occurs before MDM policy.
         baseProgress = MacVMBaseProgress(
-            phase: declarativeFirstBoot ? .firstBootSetup : .provisioning, fraction: nil)
+            phase: declarativeFirstBoot ? .firstBootSetup : .installingAgent, fraction: nil)
+        let minimal: ProvisionResult
+        do {
+            minimal = try await installMinimalAgent(
+                bundle: bundle, declarativeFirstBoot: declarativeFirstBoot)
+        } catch {
+            baseProgress = nil
+            throw MacVMError.provisionFailed(
+                "the minimal exec-agent pass failed before MDM enrollment: \(error)")
+        }
+        status.accountProvisioned = minimal.provisioned
+        status.agentInstalled = minimal.agentInstalled
+        status.sipDisabled = minimal.sipDisabled
+        status.axAgentReady = false
+        writeBaseStatus(bundle, status)
+        guard minimal.provisioned, minimal.agentInstalled else {
+            baseProgress = nil
+            throw MacVMError.provisionFailed(
+                "the minimal pass did not install a reachable in-guest agent; MDM enrollment cannot "
+                    + "run and the base was not published")
+        }
+
+        // Phase 2: Mode A is a mandatory readiness invariant. Enroll a clean base or update an
+        // existing enrollment, then require acknowledgements plus the exact guest profile inventory.
+        baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
+        do {
+            let outcome = try await mdmPolicyPass(bundle: bundle)
+            guard let verifiedStatus = Self.baseStatus(byApplying: outcome, to: status) else {
+                throw MacVMError.provisionFailed(
+                    "MDM returned incomplete state (enrolled=\(outcome.enrolled), "
+                        + "profiles=\(outcome.profilesInstalled)/"
+                        + "\(Self.builtInMDMPolicyProfileNames.count))")
+            }
+            status = verifiedStatus
+            writeBaseStatus(bundle, status)
+        } catch {
+            baseProgress = nil
+            throw MacVMError.provisionFailed(
+                "mandatory MDM enrollment/policy verification failed: \(error). The recipe stamp "
+                    + "was withheld; inspect the base's Diagnostics/MDM bundle, if present, before "
+                    + "retrying.")
+        }
+
+        // Phase 3: only after policy exists, run the full toolchain/apps/packages provisioner. This
+        // second HID boot is no longer the account-creation boot, so never replay declarative setup.
+        baseProgress = MacVMBaseProgress(phase: .provisioning, fraction: nil)
         let result: ProvisionResult
         do {
-            // The native agent is the sole host↔guest control channel now, so it is ALWAYS installed
-            // (exec + computer-use ride it). Its AX *TCC grants* remain SIP-gated and are the only part
-            // `MacVMSettings.axAgentEnabled` affects downstream (see `axAgentReady`).
             result = try await provisionBase(
-                bundle: bundle, installAgent: true, declarativeFirstBoot: declarativeFirstBoot,
+                bundle: bundle,
                 carryAppPaths: carryAppPaths, carryPackageIDs: carryPackageIDs)
         } catch {
             baseProgress = nil
             throw MacVMError.provisionFailed(String(describing: error))
         }
-        var status = base
-        // Reaching a shell + running the bootstrap means the account exists and auto-login works.
-        status.accountProvisioned = status.accountProvisioned || declarativeFirstBoot
         status.provisioned = result.provisioned
         status.agentInstalled = result.agentInstalled
         status.sipDisabled = result.sipDisabled
         status.axAgentReady = result.axAgentReady
-        // Record what was actually staged (Settings ∪ carried-forward), so the NEXT rebuild that
-        // replaces this base can carry these apps/packages forward in turn. Written even for a failed
-        // pass — the settings panel shows the partial flags rather than pretending nothing ran.
         status.installedAppPaths = result.installedAppPaths
         status.installedPackageIDs = result.installedPackageIDs
         writeBaseStatus(bundle, status)
-        guard result.agentInstalled else {
+        guard result.provisioned, result.agentInstalled else {
             baseProgress = nil
             throw MacVMError.provisionFailed(
-                "the pass finished without installing the in-guest agent"
-                    + (result.provisioned ? "" : " (the provision script exited nonzero)")
-                    + " — clones of this base would be unreachable. Check the build monitor / "
-                    + "provision log and run Settings ▸ Virtual Machines ▸ Build base image again.")
+                "the full pass did not complete with the in-guest agent installed — clones would be "
+                    + "incomplete or unreachable. Check the build monitor/provision log and rebuild.")
         }
 
-        // Opt-in live validation for the lightweight MDM integration. This is deliberately before the
-        // production-shaped consent/readiness boot: when the policy succeeds, that existing gate proves
-        // the Network Volumes payload functionally; when it fails, no recipe stamp can publish the base.
-        // The default remains off until the macOS 27 UI/TLS/no-APNs spike has passed on real hardware.
-        if Self.mdmPolicyValidationEnabled(environment: ProcessInfo.processInfo.environment) {
-            baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
-            do {
-                let outcome = try await mdmPolicyValidationPass(bundle: bundle)
-                guard let verifiedStatus = Self.baseStatus(byApplying: outcome, to: status) else {
-                    throw MacVMError.provisionFailed(
-                        "MDM validation returned incomplete state (enrolled=\(outcome.enrolled), "
-                            + "profiles=\(outcome.profilesInstalled)/"
-                            + "\(Self.builtInMDMPolicyProfileNames.count))")
-                }
-                status = verifiedStatus
-                writeBaseStatus(bundle, status)
-            } catch {
-                baseProgress = nil
-                throw MacVMError.provisionFailed(
-                    "the opt-in MDM validation pass failed: \(error). The recipe stamp was withheld; "
-                        + "inspect the base's Diagnostics/MDM bundle, if present, before retrying.")
-            }
-        }
-
-        // Answer the guest's one-time network-volumes consent before the base is declared done: with
-        // SIP on, the in-script db pre-grant can't run, so this boots the freshly provisioned base
-        // once more and clicks Allow via the surface (MacVMEngine+ConsentGrant). Without the grant
-        // every clone's first share touch — including the boot-time host-path mount — blocks on an
-        // invisible dialog, the "mac_vm_exec never returns" hang.
+        // The old consent click is not allowed to rescue a broken MDM policy. Trigger the exact
+        // production-shaped custom mount and require it to succeed immediately; a prompt is failure.
         baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
         do {
             try await networkVolumesConsentPass(bundle: bundle)
         } catch {
             baseProgress = nil
             throw MacVMError.provisionFailed(
-                "the base provisioned, but its network-volume file-access consent could not be "
-                    + "granted: \(error) The recipe stamp was withheld so the next launch retries "
-                    + "just this permission pass.")
+                "MDM policy was installed, but the production-shaped network-volume readiness probe "
+                    + "failed without interactive fallback: \(error) The recipe stamp was withheld.")
         }
-        // Stamp the recipe ONLY now — agent landed AND the consent granted. The agent is the sole
-        // host↔guest control plane and the consent is what keeps clones' share access from wedging;
-        // stamping without either once left bases "up to date" yet broken (agentless clones pinned
-        // at "Booting…"; granted-less clones hanging on their first repo touch). A withheld stamp
-        // keeps the base detectably stale so the next launch retries the missing piece.
+        guard Self.baseStatusReadyForRecipe(status),
+              FileManager.default.fileExists(atPath: bundle.mdmStateURL.path)
+        else {
+            baseProgress = nil
+            throw MacVMError.provisionFailed(
+                "the base passed its functional probe but its persisted agent/MDM/toolchain status "
+                    + "or host MDM identity is incomplete; refusing to stamp the recipe")
+        }
         status.provisioningRecipe = Self.macOSProvisioningRecipe
         writeBaseStatus(bundle, status)
         baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
     }
 
-    /// Provision the base **entirely host-side + VirtioFS, no network** (docs/MACOS_VM.md §4.4):
+    /// Surface/VM label for the account + minimal exec-agent boot that precedes Mode A.
+    public static let baseMinimalAgentSurfaceName = "base-minimal-agent"
+
+    /// Canonical LaunchAgent used when a development agent build did not emit a sibling plist.
+    static let minimalAgentLaunchAgentPlist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>xyz.blakeslee.nucleic.vmagent</string>
+        <key>ProgramArguments</key>
+        <array>
+            <string>/Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent</string>
+        </array>
+        <key>RunAtLoad</key><true/>
+        <key>KeepAlive</key><true/>
+        <key>LimitLoadToSessionType</key><string>Aqua</string>
+        <key>AssociatedBundleIdentifiers</key><string>xyz.blakeslee.nucleic.vmagent</string>
+        <key>StandardOutPath</key><string>/tmp/nucleic-vmagent.log</string>
+        <key>StandardErrorPath</key><string>/tmp/nucleic-vmagent.log</string>
+    </dict>
+    </plist>
+    """
+
+    /// The only pre-MDM guest mutation: durable sudo, nash, auto-login, and the native vsock agent.
+    /// It deliberately performs no toolchain download, custom mount, TCC write, or optional app copy.
+    static func minimalAgentBootstrapScript(user: String) -> String {
+        let entry = guestSharePath(os: .macOS, name: provisionShareName)
+        let plist = "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
+        let tccDB = "/Library/Application Support/com.apple.TCC/TCC.db"
+        return """
+        #!/bin/bash
+        SHARE="\(entry)"
+        touch "$SHARE/STARTED" 2>/dev/null || true
+        PW="$(cat "$SHARE/password")"
+        CODE=0
+        run_required() { "$@" || CODE=1; }
+
+        printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; mkdir -p /etc/sudoers.d; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/nucleic-agent; chmod 0440 /etc/sudoers.d/nucleic-agent' 2>/dev/null || CODE=1
+
+        run_required sudo /bin/mkdir -p /usr/local/bin
+        run_required sudo /bin/cp "$SHARE/nash" /usr/local/bin/nash
+        run_required sudo /bin/chmod 0755 /usr/local/bin/nash
+        run_required sudo /usr/bin/dscl . -create "/Users/\(user)" UserShell /usr/local/bin/nash
+
+        run_required sudo /bin/rm -rf /Applications/NucleicVMAgent.app
+        run_required sudo /bin/cp -R "$SHARE/NucleicVMAgent.app" /Applications/NucleicVMAgent.app
+        sudo /usr/bin/xattr -dr com.apple.quarantine /Applications/NucleicVMAgent.app 2>/dev/null || true
+        run_required sudo /bin/cp "$SHARE/xyz.blakeslee.nucleic.vmagent.plist" "\(plist)"
+        run_required sudo /usr/sbin/chown root:wheel "\(plist)"
+        run_required sudo /bin/chmod 0644 "\(plist)"
+
+        run_required sudo /usr/sbin/sysadminctl -autologin set -userName "\(user)" -password "$PW"
+        AGENT_UID="$(/usr/bin/id -u "\(user)")"
+        sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null || true
+        run_required sudo /bin/launchctl bootstrap "gui/$AGENT_UID" "\(plist)"
+        /bin/sleep 2
+        sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" >/dev/null 2>&1 || CODE=1
+
+        test -x /usr/local/bin/nash || CODE=1
+        test -d /Applications/NucleicVMAgent.app || CODE=1
+        test -f "\(plist)" || CODE=1
+        SIP=$(csrutil status 2>/dev/null | grep -qi disabled && echo 1 || echo 0)
+        APP=$(test -d /Applications/NucleicVMAgent.app && echo 1 || echo 0)
+        LA=$(test -f "\(plist)" && echo 1 || echo 0)
+        TCC=$(sudo sqlite3 "\(tccDB)" "SELECT count(*) FROM access WHERE service IN ('kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServicePostEvent') AND auth_value=2;" 2>/dev/null || echo 0)
+        printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s\\n' "$CODE" "$SIP" "$APP" "$LA" "$TCC" > "$SHARE/STATUS"
+        sync
+        sudo shutdown -h now
+        """
+    }
+
+    /// First writable boot after restore: create the account when needed and install only the native
+    /// control plane that the mandatory MDM pass needs on the following boot.
+    func installMinimalAgent(
+        bundle: MacVMBundle, declarativeFirstBoot: Bool
+    ) async throws -> ProvisionResult {
+        guard let surface = surfaceHost else {
+            throw MacVMError.provisionFailed(
+                "minimal agent installation needs the app's display surface")
+        }
+        guard let app = resolveVMAgentApp() else {
+            throw MacVMError.provisionFailed(
+                "the signed NucleicVMAgent.app could not be located")
+        }
+        guard let nash = resolveNashBinary() else {
+            throw MacVMError.provisionFailed(
+                "no darwin nash binary is available for the minimal exec-agent pass")
+        }
+        let user = MacVMSettings.sshUser
+        let password = try resolveAgentPassword()
+        let fm = FileManager.default
+        let stageDir = fm.temporaryDirectory
+            .appendingPathComponent("nucleic-minimal-agent-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: stageDir)
+            baseMaintenance = nil
+        }
+
+        try password.write(
+            to: stageDir.appendingPathComponent("password"), atomically: true, encoding: .utf8)
+        try fm.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: stageDir.appendingPathComponent("password").path)
+        try fm.copyItem(at: app, to: stageDir.appendingPathComponent("NucleicVMAgent.app"))
+        try fm.copyItem(at: nash, to: stageDir.appendingPathComponent("nash"))
+        let stagedPlist = stageDir.appendingPathComponent(
+            "xyz.blakeslee.nucleic.vmagent.plist")
+        if let sourcePlist = resolveVMAgentPlist(near: app) {
+            try fm.copyItem(at: sourcePlist, to: stagedPlist)
+        } else {
+            try Self.minimalAgentLaunchAgentPlist.write(
+                to: stagedPlist, atomically: true, encoding: .utf8)
+        }
+        let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
+        try Self.minimalAgentBootstrapScript(user: user).write(
+            to: bootstrapURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
+
+        let mount = MacVMSpec.Mount(
+            host: stageDir.path, name: Self.provisionShareName, readOnly: false,
+            recreateHostPath: false)
+        let config = try Self.makeConfiguration(
+            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+            mac: Self.randomMAC(), mounts: [mount])
+        let instance = MacVMInstance(
+            configuration: config, label: Self.baseMinimalAgentSurfaceName)
+        baseMaintenance = MacVMMaintenanceInfo(
+            name: Self.baseMinimalAgentSurfaceName, os: .macOS,
+            activity: "Installing minimal exec agent…", booting: true)
+        if declarativeFirstBoot, #available(macOS 27.0, *) {
+            try await instance.startWithProvisioning(
+                fullName: "Nucleic Agent", username: user, password: password)
+        } else {
+            try await instance.start()
+        }
+        await surface.attach(
+            name: Self.baseMinimalAgentSurfaceName,
+            virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
+        if baseObserverRequested {
+            await surface.setObserverVisible(
+                name: Self.baseMinimalAgentSurfaceName, visible: true)
+        }
+        let flags = await driveHIDBootstrap(
+            surface: surface, name: Self.baseMinimalAgentSurfaceName,
+            phase: declarativeFirstBoot ? .firstBootSetup : .installingAgent,
+            startedURL: stageDir.appendingPathComponent("STARTED"),
+            statusURL: stageDir.appendingPathComponent("STATUS"),
+            logURL: stageDir.appendingPathComponent("provision.log"),
+            timeout: 900, maintenanceActivity: "Installing minimal exec agent…")
+        await surface.detach(name: Self.baseMinimalAgentSurfaceName)
+        guard let flags else {
+            await instance.stop()
+            throw MacVMError.agentUnavailable(
+                "the minimal agent bootstrap never wrote its STATUS readback")
+        }
+        await instance.awaitStopped(timeout: 120)
+        return ProvisionResult(
+            provisioned: flags.exitCode == 0,
+            agentInstalled: flags.agentApp && flags.launchAgent,
+            sipDisabled: flags.sipDisabled,
+            axAgentReady: false)
+    }
+
+    /// Run the full post-policy guest provisioning pass via the safe VirtioFS automount:
     ///   1. stage the provisioner, the signed agent app, the account password, and a host-composed
     ///      bootstrap into ONE read-write virtiofs share;
-    ///   2. boot the base (declaratively creating the account on a fresh macOS-27 install) with a
-    ///      host-side `VZVirtualMachineView` surface bound;
+    ///   2. boot the already-accounted, MDM-managed base with a host-side display surface;
     ///   3. drive the surface's synthesized keyboard to open Terminal and launch the staged bootstrap
     ///      — which primes sudo, runs `provision-macos-guest.sh` (dev toolchain + the native agent +,
     ///      when SIP is off, its TCC grants), writes a `STATUS` readback to the share, and powers off;
     ///   4. poll the share for `STATUS` (which also proves the desktop came up), then await shutdown.
     ///
-    /// Throws only when the guest never became drivable (no `STATUS` before the deadline); a run that
-    /// completes with partial results (SIP on ⇒ no TCC grants) returns partial flags, so the base is
-    /// still published exec-ready.
+    /// A missing readback or a nonzero guest result is fatal in ``provisionAndFinalize``. SIP-on may
+    /// omit only the optional semantic-AX rows; MDM-backed file/network policy is already installed.
     func provisionBase(
-        bundle: MacVMBundle, installAgent: Bool, declarativeFirstBoot: Bool,
+        bundle: MacVMBundle,
         carryAppPaths: [String] = [], carryPackageIDs: [String] = []
     ) async throws -> ProvisionResult {
         let user = MacVMSettings.sshUser
@@ -288,21 +461,22 @@ extension MacVMEngine {
         // when a long provisioning pass (or a wedged one) is actually in flight.
         defer { baseMaintenance = nil }
 
-        try? fm.copyItem(
+        try fm.copyItem(
             at: scriptURL, to: stageDir.appendingPathComponent("provision-macos-guest.sh"))
-        try password.write(
-            to: stageDir.appendingPathComponent("password"), atomically: true, encoding: .utf8)
+        let passwordURL = stageDir.appendingPathComponent("password")
+        try password.write(to: passwordURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: passwordURL.path)
 
-        var agentStaged = false
-        if installAgent, let app = resolveVMAgentApp() {
-            try? fm.copyItem(at: app, to: stageDir.appendingPathComponent("NucleicVMAgent.app"))
-            if let plist = resolveVMAgentPlist(near: app) {
-                try? fm.copyItem(
-                    at: plist, to: stageDir.appendingPathComponent(plist.lastPathComponent))
-            }
-            agentStaged = fm.fileExists(
-                atPath: stageDir.appendingPathComponent("NucleicVMAgent.app").path)
+        guard let app = resolveVMAgentApp() else {
+            throw MacVMError.provisionFailed(
+                "the mandatory NucleicVMAgent.app could not be located for full provisioning")
         }
+        try fm.copyItem(at: app, to: stageDir.appendingPathComponent("NucleicVMAgent.app"))
+        if let plist = resolveVMAgentPlist(near: app) {
+            try fm.copyItem(
+                at: plist, to: stageDir.appendingPathComponent(plist.lastPathComponent))
+        }
+        let agentStaged = true
 
         // Stage nash next to the provisioner (docs/NASH.md §7.5): Phase 5⅓ installs the `nash`
         // found beside itself to /usr/local/bin — the ONLY shell the in-guest agent runs commands
@@ -316,7 +490,7 @@ extension MacVMEngine {
                     + "scripts/build-nash-macos.sh (staged from shell/dist/macos/nash) or use a "
                     + "packaged app that embeds it at Resources/macvm/nash.")
         }
-        try? fm.copyItem(at: nash, to: stageDir.appendingPathComponent("nash"))
+        try fm.copyItem(at: nash, to: stageDir.appendingPathComponent("nash"))
 
         // Stage any user-picked `.app` bundles (Settings → "Included apps") into a `user-apps/`
         // subdir of the share; the provisioner copies each into the guest's `/Applications`. Best
@@ -360,11 +534,9 @@ extension MacVMEngine {
         //       provisioning surface binds its `VZVirtualMachineView` on the main thread, but the VM
         //       itself runs off-main like every other VM.
         let mac = Self.randomMAC()
-        // The cold bootstrap must enter through Apple's automount: no agent or MDM policy exists yet.
-        // Do not attach and mount a second, custom-tagged copy of this directory here — macOS treats
-        // that direct mount as a protected network volume and can display a permission sheet before
-        // the policy plane is available. A space-free direct mount may return only after Mode A has
-        // installed and verified the Network Volumes profile.
+        // Keep staging on Apple's automount even though MDM policy is now active. The final readiness
+        // boot exercises the custom-tagged production mount explicitly; making the long toolchain pass
+        // depend on that mount too would add no coverage and would complicate failure attribution.
         let entryMount = MacVMSpec.Mount(
             host: stageDir.path, name: Self.provisionShareName, readOnly: false,
             recreateHostPath: false)
@@ -375,7 +547,7 @@ extension MacVMEngine {
         let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
         try Self.provisionBootstrapScript(user: user, mountTag: nil).write(
             to: bootstrapURL, atomically: true, encoding: .utf8)
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
 
         let instance = MacVMInstance(
             configuration: config, label: Self.baseProvisionSurfaceName)
@@ -383,15 +555,10 @@ extension MacVMEngine {
             name: Self.baseProvisionSurfaceName, os: .macOS,
             activity: "Provisioning…", booting: true)
         do {
-            if declarativeFirstBoot, #available(macOS 27.0, *) {
-                try await instance.startWithProvisioning(
-                    fullName: "Nucleic Agent", username: user, password: password)
-            } else {
-                try await instance.start()
-            }
+            try await instance.start()
         } catch {
-            return ProvisionResult(
-                provisioned: false, agentInstalled: false, sipDisabled: false, axAgentReady: false)
+            throw MacVMError.provisionFailed(
+                "could not boot the base for full post-MDM provisioning: \(error)")
         }
 
         let surfaceName = Self.baseProvisionSurfaceName
@@ -402,8 +569,7 @@ extension MacVMEngine {
         if baseObserverRequested { await surface.setObserverVisible(name: surfaceName, visible: true) }
 
         // ── 3–4. Drive HID → launch the bootstrap → poll STATUS on the share.
-        let activePhase: MacVMBaseProgress.Phase =
-            declarativeFirstBoot ? .firstBootSetup : .installingAgent
+        let activePhase: MacVMBaseProgress.Phase = .provisioning
         baseProgress = MacVMBaseProgress(phase: activePhase, fraction: nil)
         let statusURL = stageDir.appendingPathComponent("STATUS")
         let startedURL = stageDir.appendingPathComponent("STARTED")
@@ -467,10 +633,11 @@ extension MacVMEngine {
     /// image" row, by contrast, holds a single steady "Provisioning…" for the whole build.
     private func driveHIDBootstrap(
         surface: any MacVMSurfaceHost, name: String, phase: MacVMBaseProgress.Phase,
-        startedURL: URL, statusURL: URL, logURL: URL
+        startedURL: URL, statusURL: URL, logURL: URL,
+        timeout: TimeInterval = 1800, maintenanceActivity: String = "Provisioning…"
     ) async -> ProvisionStatusFlags? {
         let fm = FileManager.default
-        let deadline = Date().addingTimeInterval(1800)  // ≤30 min: first login + toolchain install
+        let deadline = Date().addingTimeInterval(timeout)
         var running = false
         var nextLaunch = Date()
         while Date() < deadline {
@@ -493,7 +660,7 @@ extension MacVMEngine {
             // The Control panel's "Base image" row shows one steady status for the whole build; it's
             // no longer "booting" once the bootstrap has signalled STARTED.
             baseMaintenance = MacVMMaintenanceInfo(
-                name: name, os: .macOS, activity: "Provisioning…", booting: !running)
+                name: name, os: .macOS, activity: maintenanceActivity, booting: !running)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
         return nil

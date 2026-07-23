@@ -1,15 +1,8 @@
 import Foundation
 
 extension MacVMEngine {
-    /// Explicit kill-switch boundary for the live macOS 27 Mode A spike. The default base build stays
-    /// on the proven consent path until enrollment UI, TLS binding, and no-APNs drain have succeeded
-    /// on a real guest; setting this exact value inserts the MDM maintenance boot before readiness.
-    static let mdmPolicyValidationEnvironmentKey = "NUCLEIC_MACVM_VALIDATE_MDM"
+    /// Surface/VM label for the mandatory Mode A enrollment and policy-maintenance boot.
     public static let baseMDMPolicySurfaceName = "base-mdm-policy"
-
-    static func mdmPolicyValidationEnabled(environment: [String: String]) -> Bool {
-        environment[mdmPolicyValidationEnvironmentKey] == "1"
-    }
 
     /// Mode A must reach its staged artifacts through Apple's safe automount. A direct/custom mount
     /// would touch the Network Volumes TCC service before the very policy intended to grant it lands.
@@ -32,15 +25,21 @@ extension MacVMEngine {
         verified.profilesInstalled = true
         return verified
     }
+
+    /// Metadata half of the recipe gate. The following production-shaped probe supplies the
+    /// functional half; both must pass before a base can be marked current.
+    static func baseStatusReadyForRecipe(_ status: MacVMBaseStatus) -> Bool {
+        status.installed && status.accountProvisioned && status.provisioned
+            && status.agentInstalled && status.mdmEnrolled && status.profilesInstalled
+    }
 }
 
 #if arch(arm64)
 extension MacVMEngine {
     /// Boot the writable golden base once, enroll-or-update through the direct maintenance instance,
-    /// verify acknowledgements and exact guest inventory, then shut down cleanly. This pass is called
-    /// only behind ``mdmPolicyValidationEnabled(environment:)`` while the surrounding build already
-    /// owns the base-busy guard.
-    func mdmPolicyValidationPass(bundle: MacVMBundle) async throws -> MDMOutcome {
+    /// verify acknowledgements and exact guest inventory, then shut down cleanly. The surrounding
+    /// build owns the base-busy guard and cannot proceed to full provisioning until this succeeds.
+    func mdmPolicyPass(bundle: MacVMBundle) async throws -> MDMOutcome {
         guard let surface = surfaceHost else {
             throw MacVMError.provisionFailed(
                 "the MDM validation pass needs the app's display surface for User-Approved enrollment")

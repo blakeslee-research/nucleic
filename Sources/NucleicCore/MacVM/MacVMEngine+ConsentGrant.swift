@@ -8,7 +8,7 @@ import Vision
 
 private let consentLog = Logger(subsystem: "com.nucleic", category: "macvm.consent")
 
-// MARK: - The network-volumes consent grant (the SIP-on `mac_vm_exec` hang fix)
+// MARK: - Network Volumes policy/readiness validation
 //
 // On a macOS guest the virtiofs workspace share counts as a **network volume**, so the first exec'd
 // child that touches it raises a per-user `kTCCServiceSystemPolicyNetworkVolumes` consent prompt
@@ -16,20 +16,10 @@ private let consentLog = Logger(subsystem: "com.nucleic", category: "macvm.conse
 // sees that dialog, so share-touching execs — including the boot-time host-path mount step — blocked
 // until their timeout: the "mac_vm_exec never returns" hang.
 //
-// With SIP **off**, provisioning writes the grant row directly into the agent user's TCC.db
-// (provision-macos-guest.sh Phase 7d). With SIP **on** — the supported macOS 27 base — no direct db
-// write exists and PPPC requires the (not-yet-wired) MDM enrollment, so this pass drives the *real*
-// consent UI instead, once, in the GOLDEN BASE, so every clone inherits the per-app grant:
-//
-//   1. boot the base with a throwaway virtiofs share attached (any network volume works — the grant
-//      is per-app, not per-volume);
-//   2. run a **bounded** agent-attributed share touch: granted ⇒ exits 0 fast (done, e.g. the
-//      SIP-off row is present); ungranted ⇒ the child blocks and the prompt lands on the framebuffer;
-//   3. find the alert's "Allow" button by running Vision text recognition on the host-side surface
-//      capture (exact-match "Allow" — never the sibling "Don't Allow"), and click it with the
-//      host-side virtual HID, which the guest sees as real hardware input (TCC accepts it — the same
-//      surface drives Setup Assistant during the base build);
-//   4. verify functionally: the bounded share touch must now return promptly.
+// Production recipe v8 delivers this permission through User-Approved MDM. This boot remains the
+// functional, production-shaped gate: it must touch the exact custom mount successfully without UI.
+// No consent alert is answered here. The pass boots with a throwaway custom-tagged share, runs one
+// bounded agent-attributed mount/read, and fails publication if the MDM grant is not already effective.
 //
 // The pass gates the provisioning-recipe stamp: a base that provisioned but could not be granted is
 // left recipe-stale so the next launch retries, and clones of it fail their (now bounded) host-path
@@ -65,18 +55,6 @@ extension MacVMEngine {
     }
 
     // MARK: - Pure helpers (unit-tested)
-
-    /// Pick the consent alert's **Allow** button among recognized text lines. Exact trimmed match
-    /// only — the alert's other button is "Don't Allow", which contains "Allow" as a substring and
-    /// must never match. With several exact matches (never observed; belt-and-braces), prefer the
-    /// lowest on screen — alert buttons sit at the dialog's bottom, below any body text.
-    /// Boxes are Vision-normalized (0…1, **bottom-left** origin).
-    static func allowButtonBox(in lines: [(text: String, box: CGRect)]) -> CGRect? {
-        let exact = lines.filter {
-            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == "Allow"
-        }
-        return exact.min { $0.box.midY < $1.box.midY }?.box
-    }
 
     /// Convert a Vision-normalized bounding box (bottom-left origin) to a click point in the
     /// surface's coordinate space (1920×1200, top-left origin — the same space `capture` and
@@ -114,40 +92,18 @@ extension MacVMEngine {
 
 #if arch(arm64)
 extension MacVMEngine {
-    /// Grant the consent in an existing, otherwise-usable base **without** re-running the whole
-    /// without re-running the whole (hours-long) provisioning pass. Boots the base once, answers the
-    /// prompt, powers off cleanly. Publishes itself in the Control panel while it runs; refuses at
-    /// the concurrent-guest ceiling.
-    func grantNetworkVolumesInBase(bundle: MacVMBundle) async throws {
-        guard live.count < MacVMSettings.maxConcurrentVMs else {
-            throw MacVMError.provisionFailed(
-                "\(live.count) macOS VM\(live.count == 1 ? " is" : "s are") already running (the OS "
-                    + "limits concurrent guests) — the base's permission pass will retry on a later "
-                    + "launch.")
-        }
-        baseConsentGranting = true
-        syncBackgroundActivity()
-        defer {
-            baseConsentGranting = false
-            syncBackgroundActivity()
-        }
-        try await networkVolumesConsentPass(bundle: bundle)
-    }
-
-    /// Boot the base with a throwaway share, answer the network-volumes consent, verify, power off.
-    /// Callers own the busy flags/progress publishing. Throws with an actionable message when the
-    /// consent could not be granted (the base disk is unchanged on the failure path).
+    /// Boot the base with a throwaway production-shaped share, verify policy/access/readiness, and
+    /// power off. There is deliberately no interactive fallback: a broken MDM payload is fatal.
     func networkVolumesConsentPass(bundle: MacVMBundle) async throws {
         guard let surface = surfaceHost else {
             throw MacVMError.provisionFailed(
                 "the network-volumes consent pass needs the app's display surface (not available in "
                     + "this headless context)")
         }
-        // Publish the pass in the Control panel (and clear it on every exit path) — both the
-        // standalone fast path and the tail of a full provisioning pass route through here.
+        // Publish the final policy/readiness pass in the Control panel and clear it on every exit.
         baseMaintenance = MacVMMaintenanceInfo(
             name: Self.baseConsentSurfaceName, os: .macOS,
-            activity: "Granting VM file access…", booting: true)
+            activity: "Verifying VM file access…", booting: true)
         defer { baseMaintenance = nil }
         let fm = FileManager.default
         let shareDir = fm.temporaryDirectory
@@ -182,22 +138,19 @@ extension MacVMEngine {
             try await awaitAgentReady(onInstance: instance)
             baseMaintenance = MacVMMaintenanceInfo(
                 name: Self.baseConsentSurfaceName, os: .macOS,
-                activity: "Granting VM file access…", booting: false)
-            guard try await approveNetworkVolumesConsent(
-                instance: instance, surface: surface, hostPath: shareDir.path)
-            else {
+                activity: "Verifying VM file access…", booting: false)
+            // Trigger one bounded custom-mount touch, but NEVER click a dialog. A successful MDM
+            // acknowledgement with a non-functional PPPC payload must fail here, visibly.
+            guard try await shareTouchGranted(instance: instance, hostPath: shareDir.path) else {
                 consentLog.error(
-                    "network-volumes consent NOT granted: production-shaped share touch still blocked")
+                    "network-volumes access NOT ready: production-shaped share touch still blocked")
                 throw MacVMError.provisionFailed(
-                    "could not answer the guest's network-volume consent automatically (the alert's "
-                        + "\"Allow\" button was never found or the grant didn't take). Open the VM "
-                        + "monitor for \"\(Self.baseConsentSurfaceName)\" on the next attempt and "
-                        + "click Allow once, or disable SIP in the base so provisioning can write "
-                        + "the grant directly.")
+                    "the MDM Network Volumes policy did not authorize the production-shaped mount; "
+                        + "no interactive fallback exists")
             }
             // Error level so it PERSISTS in the unified log (info/debug are memory-only and were
             // absent exactly when this pass needed diagnosing).
-            consentLog.error("network-volumes consent verified against a production-shaped mount")
+            consentLog.error("network-volumes access verified against a production-shaped mount")
 
             // The readiness gate: consent is only ONE way a base can be born broken. Before anything
             // is stamped, exercise the whole production path on this same boot and refuse the base
@@ -222,40 +175,6 @@ extension MacVMEngine {
             await instance.stop()
             throw error
         }
-    }
-
-    /// Probe → trigger → click → verify. Returns whether a bounded, production-shaped share touch
-    /// succeeds by the end. `hostPath` is the share's original absolute path — the mount point a
-    /// session clone re-creates and the path the touch must exercise.
-    private func approveNetworkVolumesConsent(
-        instance: MacVMInstance, surface: any MacVMSurfaceHost, hostPath: String
-    ) async throws -> Bool {
-        // One bounded, production-shaped touch is both probe and trigger: granted ⇒ exits 0 fast
-        // (nothing to do — e.g. the SIP-off db row is already present); ungranted ⇒ the child blocks
-        // on the consent prompt, which is then on the framebuffer for the click loop below.
-        if try await shareTouchGranted(instance: instance, hostPath: hostPath) { return true }
-        for _ in 0..<6 {
-            guard let jpeg = await surface.capture(name: Self.baseConsentSurfaceName) else {
-                try await Task.sleep(nanoseconds: 1_000_000_000)
-                continue
-            }
-            let lines = await Self.recognizeTextLines(inJPEG: jpeg)
-            if let box = Self.allowButtonBox(in: lines) {
-                let point = Self.clickPoint(forNormalizedBox: box)
-                consentLog.info(
-                    "clicking consent Allow at (\(point.x, privacy: .public), \(point.y, privacy: .public))")
-                await surface.send(
-                    name: Self.baseConsentSurfaceName,
-                    .click(x: point.x, y: point.y, button: .left, count: 1))
-                try await Task.sleep(nanoseconds: 1_200_000_000)
-                if try await shareTouchGranted(instance: instance, hostPath: hostPath) { return true }
-            } else {
-                // No Allow on screen yet — the dialog may still be animating in (or the trigger's
-                // child hasn't reached the share). Give it a beat and re-capture.
-                try await Task.sleep(nanoseconds: 1_500_000_000)
-            }
-        }
-        return try await shareTouchGranted(instance: instance, hostPath: hostPath)
     }
 
     /// Bounded, agent-attributed, **production-shaped** share touch: run the very same

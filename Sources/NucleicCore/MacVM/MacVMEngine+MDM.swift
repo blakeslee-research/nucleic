@@ -201,7 +201,70 @@ extension MacVMEngine {
         }
     }
 
-    /// Load the exact policy payloads to queue during Mode A enrollment.
+    /// Rewrite PPPC entries to the designated requirement of the exact agent bundle this build will
+    /// install. Release agents retain their stable Developer ID chain; ad-hoc development agents get
+    /// their actual requirement instead of silently receiving a profile for an unrelated Team ID.
+    static func policyProfiles(
+        _ profiles: [Data], agentCodeRequirement: String
+    ) throws -> [Data] {
+        var replacements = 0
+        let rewritten = try profiles.map { data -> Data in
+            var root = try MDMPlist.parse(data)
+            guard var content = root["PayloadContent"] as? [[String: Any]] else { return data }
+            var changed = false
+            for payloadIndex in content.indices {
+                guard content[payloadIndex]["PayloadType"] as? String
+                        == "com.apple.TCC.configuration-profile-policy",
+                      var services = content[payloadIndex]["Services"] as? [String: Any]
+                else { continue }
+                for service in ["SystemPolicyAllFiles", "SystemPolicyNetworkVolumes"] {
+                    guard var entries = services[service] as? [[String: Any]] else { continue }
+                    for entryIndex in entries.indices
+                    where entries[entryIndex]["Identifier"] as? String
+                        == "xyz.blakeslee.nucleic.vmagent"
+                    {
+                        entries[entryIndex]["CodeRequirement"] = agentCodeRequirement
+                        replacements += 1
+                        changed = true
+                    }
+                    services[service] = entries
+                }
+                content[payloadIndex]["Services"] = services
+            }
+            guard changed else { return data }
+            root["PayloadContent"] = content
+            return try PropertyListSerialization.data(
+                fromPropertyList: root, format: .xml, options: 0)
+        }
+        guard replacements == 2 else {
+            throw MDMOrchestrationError.invalidPolicyProfile(
+                "expected exactly two VM-agent PPPC entries, rewrote \(replacements)")
+        }
+        return rewritten
+    }
+
+    /// Ask codesign for the same designated requirement TCC will evaluate inside the guest.
+    static func designatedRequirement(forAgentAt app: URL) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = ["-d", "-r-", "--", app.path]
+        let stderr = Pipe()
+        process.standardOutput = Pipe()
+        process.standardError = stderr
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch { return nil }
+        guard process.terminationStatus == 0 else { return nil }
+        let text = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        return text.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let value = line.trimmingCharacters(in: .whitespaces)
+            let prefix = "designated => "
+            return value.hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : nil
+        }.first
+    }
+
+    /// Load the exact policy payloads to queue during Mode A enrollment, bound to the actual agent.
     func resolveBuiltInMDMPolicyProfiles() throws -> [Data] {
         guard let urls = Self.builtInMDMPolicyProfileURLs(
             bundleResourceURL: Bundle.main.resourceURL,
@@ -209,7 +272,15 @@ extension MacVMEngine {
         else {
             throw MDMOrchestrationError.missingPolicyAssets(Self.builtInMDMPolicyProfileNames)
         }
-        return try urls.map { try Data(contentsOf: $0) }
+        guard let agent = resolveVMAgentApp(),
+              let requirement = Self.designatedRequirement(forAgentAt: agent),
+              !requirement.isEmpty
+        else {
+            throw MDMOrchestrationError.invalidPolicyProfile(
+                "could not derive the staged VM agent's designated code requirement")
+        }
+        return try Self.policyProfiles(
+            urls.map { try Data(contentsOf: $0) }, agentCodeRequirement: requirement)
     }
 
     /// Load the identity already associated with this base, or create it exactly once. A corrupt or

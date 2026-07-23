@@ -1084,32 +1084,9 @@ import Testing
 
     // MARK: - Network-volumes consent grant (MacVMEngine+ConsentGrant)
 
-    /// The Allow-button picker must match ONLY an exact "Allow" line — "Don't Allow" (straight or
-    /// curly apostrophe) contains "Allow" and clicking it would permanently DENY the grant in the
-    /// golden base, which every clone would then inherit.
-    @Test func consentAllowMatchingIsExactAndPrefersTheLowerButton() {
-        let body = (
-            text: "“NucleicVMAgent” would like to access files on a network volume.",
-            box: CGRect(x: 0.40, y: 0.50, width: 0.20, height: 0.05))
-        let dontStraight = (
-            text: "Don't Allow", box: CGRect(x: 0.45, y: 0.30, width: 0.10, height: 0.03))
-        let dontCurly = (
-            text: "Don’t Allow", box: CGRect(x: 0.45, y: 0.30, width: 0.10, height: 0.03))
-        #expect(MacVMEngine.allowButtonBox(in: [body, dontStraight, dontCurly]) == nil)
-
-        // Exact match wins even with recognizer whitespace around it.
-        let allow = (text: " Allow ", box: CGRect(x: 0.45, y: 0.35, width: 0.10, height: 0.03))
-        #expect(MacVMEngine.allowButtonBox(in: [body, dontStraight, allow]) == allow.box)
-
-        // Two exact matches → the lower on screen (Vision boxes are bottom-left origin, so lower
-        // on screen means smaller y) — alert buttons sit at the dialog's bottom.
-        let higher = (text: "Allow", box: CGRect(x: 0.45, y: 0.60, width: 0.10, height: 0.03))
-        #expect(MacVMEngine.allowButtonBox(in: [allow, higher]) == allow.box)
-    }
-
     /// Vision's normalized bottom-left-origin box maps to the surface's 1920×1200 top-left-origin
     /// click space (the same space `capture` screenshots and `.click` share).
-    @Test func consentClickPointMapsNormalizedBoxToSurfaceSpace() {
+    @Test func normalizedOCRBoxMapsToSurfaceClickSpace() {
         let box = CGRect(x: 0.45, y: 0.20, width: 0.10, height: 0.10)  // center (0.5, 0.25)
         let point = MacVMEngine.clickPoint(forNormalizedBox: box)
         #expect(point.x == 960)   // 0.5 × 1920
@@ -1485,17 +1462,27 @@ import Testing
             guestEnrolled: true, persistedStateExists: false) == .orphanedEnrollment)
     }
 
-    @Test func mdmLiveValidationRequiresTheExactOptInValue() {
-        let key = MacVMEngine.mdmPolicyValidationEnvironmentKey
-        #expect(!MacVMEngine.mdmPolicyValidationEnabled(environment: [:]))
-        #expect(MacVMEngine.mdmPolicyValidationEnabled(environment: [key: "1"]))
-        #expect(!MacVMEngine.mdmPolicyValidationEnabled(environment: [key: "true"]))
-        #expect(!MacVMEngine.mdmPolicyValidationEnabled(environment: [key: " 1 "]))
-        #expect(!MacVMEngine.mdmPolicyValidationEnabled(environment: [key: "0"]))
+    @Test func minimalAgentBootstrapDoesOnlyPreMDMControlPlaneWork() throws {
+        let script = MacVMEngine.minimalAgentBootstrapScript(user: "agent")
+        #expect(script.contains("/usr/local/bin/nash"))
+        #expect(script.contains("/Applications/NucleicVMAgent.app"))
+        #expect(script.contains("sysadminctl -autologin set"))
+        #expect(script.contains("launchctl bootstrap"))
+        #expect(script.contains("STATUS"))
+        #expect(!script.contains("softwareupdate"))
+        #expect(!script.contains("brew install"))
+        #expect(!script.contains("mount_virtiofs"))
+        #expect(!script.contains("INSERT OR REPLACE INTO access"))
+
+        let plist = Data(MacVMEngine.minimalAgentLaunchAgentPlist.utf8)
+        let parsed = try PropertyListSerialization.propertyList(
+            from: plist, options: [], format: nil) as? [String: Any]
+        #expect(parsed?["Label"] as? String == "xyz.blakeslee.nucleic.vmagent")
     }
 
     @Test func onlyACompleteMDMOutcomeCanMarkBasePolicyReady() {
-        let base = MacVMBaseStatus(installed: true, agentInstalled: true)
+        let base = MacVMBaseStatus(
+            installed: true, accountProvisioned: true, agentInstalled: true)
         let complete = MacVMEngine.MDMOutcome(
             enrolled: true, profilesInstalled: 2, log: ["verified"])
         let updated = MacVMEngine.baseStatus(byApplying: complete, to: base)
@@ -1508,6 +1495,15 @@ import Testing
             enrolled: false, profilesInstalled: 2, log: []), to: base) == nil)
         #expect(MacVMEngine.baseStatus(byApplying: .init(
             enrolled: true, profilesInstalled: 1, log: []), to: base) == nil)
+
+        var ready = updated!
+        ready.provisioned = true
+        #expect(MacVMEngine.baseStatusReadyForRecipe(ready))
+        ready.mdmEnrolled = false
+        #expect(!MacVMEngine.baseStatusReadyForRecipe(ready))
+        ready.mdmEnrolled = true
+        ready.profilesInstalled = false
+        #expect(!MacVMEngine.baseStatusReadyForRecipe(ready))
     }
 
     @Test func mdmGatewayAcceptsOneOrdinaryIPv4AddressOnly() {
@@ -1614,6 +1610,31 @@ import Testing
         ])
     }
 
+    @Test func builtInPPPCPolicyBindsToTheActuallyStagedAgentRequirement() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let urls = try #require(MacVMEngine.builtInMDMPolicyProfileURLs(
+            bundleResourceURL: nil, devRepoRoot: repoRoot))
+        let original = try urls.map { try Data(contentsOf: $0) }
+        let requirement = #"identifier "xyz.blakeslee.nucleic.vmagent" and cdhash H"1234""#
+        let rewritten = try MacVMEngine.policyProfiles(
+            original, agentCodeRequirement: requirement)
+        #expect(rewritten[1] == original[1]) // notification policy has no PPPC requirement
+
+        let root = try PropertyListSerialization.propertyList(
+            from: rewritten[0], options: [], format: nil) as? [String: Any]
+        let payloads = try #require(root?["PayloadContent"] as? [[String: Any]])
+        let tcc = try #require(payloads.first {
+            $0["PayloadType"] as? String == "com.apple.TCC.configuration-profile-policy"
+        })
+        let services = try #require(tcc["Services"] as? [String: Any])
+        for name in ["SystemPolicyAllFiles", "SystemPolicyNetworkVolumes"] {
+            let entries = try #require(services[name] as? [[String: Any]])
+            #expect(entries.count == 1)
+            #expect(entries[0]["CodeRequirement"] as? String == requirement)
+        }
+    }
+
     @Test func configurationProfileIdentifierRejectsNestedOrMalformedPayloads() throws {
         let nestedOnly = try PropertyListSerialization.data(
             fromPropertyList: [
@@ -1689,28 +1710,35 @@ import Testing
     /// even when its recipe stamp matches — a stamp proves nothing about a pass that didn't land the
     /// control plane. macOS needs the toolchain AND the in-guest agent (exec/computer-use are
     /// vsock-only); Linux bakes its agent during the provision build, so `provisioned` is the signal.
-    @Test func baseUsabilityRequiresTheControlPlane() {
-        func status(provisioned: Bool, agent: Bool) -> MacVMBaseStatus {
+    @Test func baseUsabilityRequiresTheControlPlaneAndMDMPolicy() {
+        func status(
+            provisioned: Bool, agent: Bool, mdm: Bool = false, profiles: Bool = false
+        ) -> MacVMBaseStatus {
             var s = MacVMBaseStatus()
             s.installed = true
             s.accountProvisioned = true
             s.provisioned = provisioned
             s.agentInstalled = agent
+            s.mdmEnrolled = mdm
+            s.profilesInstalled = profiles
             return s
         }
-        #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: true), os: .macOS))
-        #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .macOS))
-        #expect(!MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .macOS))
-        #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: true), os: .macOS))
+        #expect(MacVMEngine.baseIsUsable(status(
+            provisioned: true, agent: true, mdm: true, profiles: true), os: .macOS))
+        #expect(!MacVMEngine.baseIsUsable(status(
+            provisioned: true, agent: true, mdm: false, profiles: true), os: .macOS))
+        #expect(!MacVMEngine.baseIsUsable(status(
+            provisioned: true, agent: true, mdm: true, profiles: false), os: .macOS))
+        #expect(!MacVMEngine.baseIsUsable(status(
+            provisioned: true, agent: false, mdm: true, profiles: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
+        #expect(MacVMEngine.macOSProvisioningRecipe == 8)
     }
 
-    /// A complete-on-disk base whose provisioning never installed the in-guest agent must be refused
-    /// at clone time with an actionable error — a clone of it can never answer the vsock readiness
-    /// probe, so booting it would burn the whole agent deadline stuck at "Booting…". Once the status
-    /// records the agent, the same bundle resolves normally.
-    @Test func ensureBaseBundleRefusesAgentlessBase() async throws {
+    /// Clone-time admission duplicates the recipe-v8 publication invariant: neither an agentless
+    /// base nor one missing mandatory MDM policy may produce a session clone.
+    @Test func ensureBaseBundleRefusesAnIncompleteControlPlane() async throws {
         // A fresh defaults suite so a developer machine's `basePrebuiltPath` can't reroute the lookup.
         let suite = UserDefaults(suiteName: "macvm-base-\(UUID().uuidString)")!
         try await ContainerServiceSettings.withDefaults(suite) {
@@ -1728,20 +1756,29 @@ import Testing
                 try Data().write(to: artifact)
             }
 
-            func writeStatus(agentInstalled: Bool) throws {
+            func writeStatus(agentInstalled: Bool, mdmReady: Bool) throws {
                 let json: [String: Any] = [
-                    "installed": true, "accountProvisioned": true, "provisioned": false,
-                    "agentInstalled": agentInstalled, "provisioningRecipe": 4,
+                    "installed": true, "accountProvisioned": true, "provisioned": true,
+                    "agentInstalled": agentInstalled, "mdmEnrolled": mdmReady,
+                    "profilesInstalled": mdmReady, "provisioningRecipe": 8,
                 ]
                 try JSONSerialization.data(withJSONObject: json).write(to: bundle.metadataURL)
             }
 
-            try writeStatus(agentInstalled: false)
+            try writeStatus(agentInstalled: false, mdmReady: false)
+            await #expect(throws: MacVMError.self) {
+                _ = try await engine.ensureBaseBundle(for: .macOS)
+            }
+            try writeStatus(agentInstalled: true, mdmReady: false)
             await #expect(throws: MacVMError.self) {
                 _ = try await engine.ensureBaseBundle(for: .macOS)
             }
 
-            try writeStatus(agentInstalled: true)
+            try writeStatus(agentInstalled: true, mdmReady: true)
+            await #expect(throws: MacVMError.self) {
+                _ = try await engine.ensureBaseBundle(for: .macOS)
+            }
+            try Data("persisted MDM identity fixture".utf8).write(to: bundle.mdmStateURL)
             let resolved = try await engine.ensureBaseBundle(for: .macOS)
             #expect(resolved.root == baseDir)
         }
