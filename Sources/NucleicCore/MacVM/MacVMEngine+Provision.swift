@@ -1,7 +1,11 @@
 import Foundation
+import os
 #if arch(arm64)
 import Virtualization
 #endif
+
+/// Diagnostics for the host-driven base-image provisioning pass.
+private let provisionLog = Logger(subsystem: "com.nucleic", category: "macvm.provision")
 
 /// **Toolchain + native-agent provisioning of the golden base, driven over SSH** — the second half of
 /// the one-click "Build base image" flow (docs/MACOS_VM.md §4). After the install +
@@ -327,29 +331,59 @@ extension MacVMEngine {
                 atomically: true, encoding: .utf8)
         }
 
-        let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
-        try Self.provisionBootstrapScript(user: user).write(
-            to: bootstrapURL, atomically: true, encoding: .utf8)
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
-
-        // ── 2. Boot with the RW share mounted, on a dedicated background queue (never main). The
+        // ── 2. Boot with the RW share attached, on a dedicated background queue (never main). The
         //       provisioning surface binds its `VZVirtualMachineView` on the main thread, but the VM
         //       itself runs off-main like every other VM.
         let mac = Self.randomMAC()
-        // The provisioning share is auxiliary/ephemeral and MUST opt out of host-path recreation
-        // (`recreateHostPath: false`) so it retains Apple's automount at
-        // `/Volumes/My Shared Files/nucleic-provision`. Unlike a session repo — which the in-guest
-        // agent mounts at its original host path with `mount_virtiofs` once it's ready — this base
-        // build is driven entirely by HID *before any agent exists* and before sudo is passwordless,
-        // so nothing in the guest can run `mount_virtiofs`. Automount is the only way the staged
-        // bootstrap/provisioner/STATUS files become reachable at the fixed guest path the HID launch
-        // and `provisionBootstrapScript` expect. (Leaving this a default direct mount is what silently
-        // broke provisioning when the mounting system moved repo shares off `/Volumes/My Shared Files`.)
-        let mount = MacVMSpec.Mount(
-            host: stageDir.path, name: "nucleic-provision", readOnly: false, recreateHostPath: false)
-        let config = try Self.makeConfiguration(
-            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
-            mac: mac, mounts: [mount])
+        // The staged directory is attached TWICE, because the build needs two different things from it:
+        //
+        //  • an ENTRY point reachable cold. This share MUST opt out of host-path recreation
+        //    (`recreateHostPath: false`) so it retains Apple's automount at
+        //    `/Volumes/My Shared Files/nucleic-provision`. Unlike a session repo — which the in-guest
+        //    agent mounts at its original host path with `mount_virtiofs` once it's ready — this base
+        //    build is driven entirely by HID *before any agent exists* and before sudo is passwordless,
+        //    so nothing in the guest can run `mount_virtiofs` yet. Automount is the only way the staged
+        //    bootstrap becomes reachable at the fixed guest path the HID launch types. (Leaving this a
+        //    default direct mount is what silently broke provisioning when the mounting system moved
+        //    repo shares off `/Volumes/My Shared Files`.)
+        //  • a WORKING path without spaces. `/Volumes/My Shared Files/…` has to be quoted correctly by
+        //    every one of the provisioner's shell steps, and by the tools they invoke; one lost quote
+        //    fails a 30-minute build. So the same directory also gets a custom-tagged single-directory
+        //    device, which the bootstrap mounts at `provisionMountPoint` the moment it has passwordless
+        //    sudo — then runs the provisioner from THERE, so `$0`-derived lookups, the log redirection,
+        //    and the STATUS readback are all space-free. The bootstrap falls back to the automount if
+        //    that mount doesn't take, so this is an improvement, never a new dependency.
+        let entryMount = MacVMSpec.Mount(
+            host: stageDir.path, name: Self.provisionShareName, readOnly: false,
+            recreateHostPath: false)
+        let workMount = MacVMSpec.Mount(
+            host: stageDir.path, name: Self.provisionShareName, readOnly: false,
+            recreateHostPath: false, guestPath: Self.provisionMountPoint)
+        // `workMount` last: its virtiofs tag is derived from its index in this array.
+        let mounts = [entryMount, workMount]
+        var mountTag: String? = Self.macOSShareTag(index: mounts.count - 1)
+        let config: VZVirtualMachineConfiguration
+        do {
+            config = try Self.makeConfiguration(
+                bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+                mac: mac, mounts: mounts)
+        } catch {
+            // Sharing one host directory over two devices is the only novel thing here; if a future
+            // OS rejects it, provision from the automount alone rather than failing the build.
+            provisionLog.error(
+                "custom provisioning mountpoint unavailable, using the automount: \(error, privacy: .public)")
+            mountTag = nil
+            config = try Self.makeConfiguration(
+                bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+                mac: mac, mounts: [entryMount])
+        }
+
+        // Composed last: the bootstrap has to know whether the custom mountpoint is actually attached.
+        let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
+        try Self.provisionBootstrapScript(user: user, mountTag: mountTag).write(
+            to: bootstrapURL, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
+
         let instance = MacVMInstance(
             configuration: config, label: Self.baseProvisionSurfaceName)
         baseMaintenance = MacVMMaintenanceInfo(
@@ -405,6 +439,19 @@ extension MacVMEngine {
 
     /// The staged bootstrap's filename on the share.
     static let bootstrapScriptName = "nucleic-bootstrap.sh"
+
+    /// The provisioning share's logical name. Apple's automount surfaces it at
+    /// `/Volumes/My Shared Files/nucleic-provision` — the one guest path reachable before anything
+    /// in the guest can run, so it's what the HID launch types.
+    static let provisionShareName = "nucleic-provision"
+
+    /// The **custom mountpoint** the bootstrap re-mounts that same share at, and runs the whole
+    /// provisioner from. Deliberately space-free: the automount root's spaces have to survive every
+    /// shell step and every tool the provisioner shells out to, and a single dropped quote costs a
+    /// half-hour build. Under `/Volumes` to stay idiomatic for a mountpoint (and adjacent to the
+    /// automount it shadows); the empty directory left behind after the unmount is harmless in the
+    /// sealed base.
+    static let provisionMountPoint = "/Volumes/nucleic-provision"
 
     /// Surface (and VM) name for the base-build provisioning VM — the key the diagnostic monitor and
     /// the HID bootstrap both address.
@@ -503,8 +550,10 @@ extension MacVMEngine {
         // that harmless space rather than the slash (bash ignores leading whitespace before a command).
         await surface.send(name: name, .text(" "))
         await pause(0.5)
-        // Run the staged bootstrap from the share.
-        let command = " /bin/bash '/Volumes/My Shared Files/nucleic-provision/\(bootstrapScriptName)'"
+        // Run the staged bootstrap from the automount — the only share path that exists this early.
+        // (The bootstrap itself then moves to the space-free `provisionMountPoint`.)
+        let entry = guestSharePath(os: .macOS, name: provisionShareName)
+        let command = " /bin/bash '\(entry)/\(bootstrapScriptName)'"
         await surface.send(name: name, .text(command))
         await surface.send(name: name, .key(chord: "return"))
     }
@@ -514,7 +563,38 @@ extension MacVMEngine {
     /// the share, leaves the sudo drop-in installed for agent turns, and powers off. Reads the account
     /// password from the staged `password` file (no password typing). The `STARTED` sentinel tells the
     /// host to stop re-typing.
-    static func provisionBootstrapScript(user: String) -> String {
+    ///
+    /// It enters through Apple's automount (the only share path reachable cold) and, as soon as it has
+    /// passwordless sudo, re-mounts the SAME share at ``provisionMountPoint`` from `mountTag`'s device
+    /// and does everything else from there — a path with no spaces to quote. `mountTag` is `nil` when
+    /// that device isn't attached, which keeps the whole run on the automount path.
+    static func provisionBootstrapScript(
+        user: String, mountTag: String?, mountPoint: String = provisionMountPoint
+    ) -> String {
+        let entry = guestSharePath(os: .macOS, name: provisionShareName)
+        // Best effort, and verified before it's adopted: an unmountable device, or one that somehow
+        // isn't this share, leaves SHARE on the automount and the build proceeds exactly as before.
+        let remount = mountTag.map { tag in
+            """
+
+            # Everything below runs from a SPACE-FREE mountpoint. The provisioner hands its own path to
+            # dozens of shell steps (`$0`-derived asset lookups, log redirection, installer/plist
+            # tooling); on `/Volumes/My Shared Files/…` each one is a quoting bug waiting to happen.
+            # Same share, same files — just a mountpoint that can't be word-split. Best effort: if the
+            # mount doesn't take we stay on the automount path.
+            if sudo /bin/mkdir -p '\(mountPoint)' \\
+              && sudo /sbin/mount_virtiofs '\(tag)' '\(mountPoint)' \\
+              && [ -f '\(mountPoint)/provision-macos-guest.sh' ]; then
+              SHARE='\(mountPoint)'
+            fi
+            """
+        } ?? ""
+        // Leave the sealed base clean: the readback is already written and synced, so drop the
+        // ephemeral mount and its now-empty directory before powering off.
+        let unmount = mountTag == nil
+            ? ""
+            : "sudo /sbin/umount '\(mountPoint)' 2>/dev/null || true\n"
+                + "sudo /bin/rmdir '\(mountPoint)' 2>/dev/null || true"
         let plist = "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
         let tccDB = "/Library/Application Support/com.apple.TCC/TCC.db"
         let tccQuery =
@@ -523,13 +603,15 @@ extension MacVMEngine {
             + "AND auth_value=2;"
         return """
         #!/bin/bash
-        SHARE="/Volumes/My Shared Files/nucleic-provision"
+        # The HID-typed launch can only reach Apple's automount, so that's where we enter.
+        SHARE="\(entry)"
         touch "$SHARE/STARTED" 2>/dev/null || true
         PW="$(cat "$SHARE/password")"
         # Install durable passwordless sudo for the agent account. Provisioning and later agent turns
         # are both non-interactive, so neither can satisfy a password prompt.
         printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/nucleic-agent; chmod 0440 /etc/sudoers.d/nucleic-agent' 2>/dev/null
-        NUCLEIC_AGENT_PW="$PW" NUCLEIC_PROVISION_NO_SHUTDOWN=1 /bin/bash "$SHARE/provision-macos-guest.sh" "" "$PW" > "$SHARE/provision.log" 2>&1
+        \(remount)
+        NUCLEIC_AGENT_PW="$PW" NUCLEIC_PROVISION_NO_SHUTDOWN=1 NUCLEIC_PROVISION_SHARE="$SHARE" /bin/bash "$SHARE/provision-macos-guest.sh" "" "$PW" > "$SHARE/provision.log" 2>&1
         CODE=$?
         SIP=$(csrutil status 2>/dev/null | grep -qi disabled && echo 1 || echo 0)
         APP=$(test -d /Applications/NucleicVMAgent.app && echo 1 || echo 0)
@@ -537,6 +619,7 @@ extension MacVMEngine {
         TCC=$(sudo sqlite3 "\(tccDB)" "\(tccQuery)" 2>/dev/null || echo 0)
         printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s\\n' "$CODE" "$SIP" "$APP" "$LA" "$TCC" > "$SHARE/STATUS"
         sync
+        \(unmount)
         sudo shutdown -h now
         """
     }

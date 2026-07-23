@@ -119,9 +119,11 @@ them for Screen Recording.
 Nucleic already has every transport MDM needs:
 
 - **Host-driven base build over a VirtioFS share** (`MacVMEngine+Provision.swift`,
-  `+Provision27.swift`): the host stages `provision-macos-guest.sh` + assets under
-  `/Volumes/My Shared Files/nucleic-provision` and reads back a STATUS file. → We
-  stage the **CA root, enrollment profile, and enroll script** the same way.
+  `+Provision27.swift`): the host stages `provision-macos-guest.sh` + assets in one
+  read-write share — entered at `/Volumes/My Shared Files/nucleic-provision` and then
+  re-mounted at the space-free `/Volumes/nucleic-provision` for the build itself
+  (MACOS_VM.md §4.4) — and reads back a STATUS file. → We stage the **CA root,
+  enrollment profile, and enroll script** the same way.
 - **Host-side computer-use surface** (`MacVMSurfaceHost`, framebuffer + injected
   HID): → drives the System Settings **UAMDM enrollment flow** during the build,
   unattended (it already types the bootstrap launch into Terminal today).

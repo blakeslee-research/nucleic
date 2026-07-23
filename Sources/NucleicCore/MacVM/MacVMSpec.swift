@@ -28,7 +28,8 @@ public enum GuestOS: String, Sendable, Equatable, Codable {
 public struct MacVMSpec: Sendable, Equatable {
     /// One shared host directory made visible inside the guest with virtiofs. Opted-in macOS shares
     /// are custom-tagged single-directory devices mounted directly at their original host path;
-    /// auxiliary opt-outs retain Apple's `/Volumes/My Shared Files/<name>` automount.
+    /// auxiliary opt-outs retain Apple's `/Volumes/My Shared Files/<name>` automount. A share may
+    /// instead name an explicit ``Mount/guestPath`` — a custom mountpoint decoupled from both.
     public struct Mount: Sendable, Equatable {
         /// Host directory to share (the session's repo / worktree).
         public let host: String
@@ -40,11 +41,26 @@ public struct MacVMSpec: Sendable, Equatable {
         /// multi-directory share's child there; macOS mounts a custom-tagged single-directory share
         /// there with `mount_virtiofs`. Default on; set false for auxiliary automounted shares.
         public let recreateHostPath: Bool
-        public init(host: String, name: String, readOnly: Bool, recreateHostPath: Bool = true) {
+        /// An explicit **custom mountpoint** inside a macOS guest, overriding both the original host
+        /// path and the `/Volumes/My Shared Files/<name>` automount. Setting it implies a direct
+        /// (custom-tagged, single-directory) virtiofs device mounted exactly here.
+        ///
+        /// The reason this exists: Apple's automount root contains spaces, and every consumer of the
+        /// path has to quote perfectly to survive them. The base-image build stages its provisioner,
+        /// assets, and readback files in one share and then hands that path to dozens of shell steps
+        /// (`$0`-derived lookups, log redirection, installer/plist tooling) — one lost quote there
+        /// breaks a 30-minute build. Giving that share a space-free mountpoint removes the class of
+        /// failure instead of re-auditing the quoting.
+        public let guestPath: String?
+        public init(
+            host: String, name: String, readOnly: Bool, recreateHostPath: Bool = true,
+            guestPath: String? = nil
+        ) {
             self.host = host
             self.name = name
             self.readOnly = readOnly
             self.recreateHostPath = recreateHostPath
+            self.guestPath = guestPath
         }
     }
 

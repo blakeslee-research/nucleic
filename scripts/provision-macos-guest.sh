@@ -40,6 +40,10 @@ AGENT_USER="agent"
 AGENT_HOME="$(/usr/bin/dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
 AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 
+# Where this script itself is staged. Everything the host stages for us (nash, NucleicVMAgent.app,
+# install-packages.sh, user-apps/) sits beside it, so this is the anchor for those lookups.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
 # Nucleic's host PUBLIC key to authorize. Prefer the script argument; else a copy dropped next to the
 # script or into the agent home; else the shared workspace (virtiofs) if the host staged it there.
 PUBKEY_ARG="${1:-}"
@@ -47,9 +51,22 @@ SHARED_WORKSPACE="/Volumes/My Shared Files/workspace"
 # The host-provisioning share (STATUS/STARTED/provision.log live here). Used to signal the host — e.g.
 # to auto-confirm the Command Line Tools install-on-demand dialog via HID (see Phase 3). Only present
 # during a host-driven base build; harmless when absent.
-PROVISION_SHARE="/Volumes/My Shared Files/nucleic-provision"
+#
+# A host-driven build exports NUCLEIC_PROVISION_SHARE (and runs us from it) pointing at the share's
+# CUSTOM, SPACE-FREE mountpoint — see MacVMEngine.provisionMountPoint. Apple's automount root
+# ("/Volumes/My Shared Files") is only the cold-entry path and remains the fallback here for a
+# hands-on run, or one where the custom mount didn't take.
+PROVISION_SHARE="${NUCLEIC_PROVISION_SHARE:-}"
+if [ -z "$PROVISION_SHARE" ]; then
+  if [ -f "$SCRIPT_DIR/password" ] || [ -f "$SCRIPT_DIR/STARTED" ]; then
+    PROVISION_SHARE="$SCRIPT_DIR"
+  else
+    PROVISION_SHARE="/Volumes/My Shared Files/nucleic-provision"
+  fi
+fi
 
 echo "▸ Provisioning this macOS guest as Nucleic's golden base (user: $AGENT_USER, home: $AGENT_HOME)"
+echo "▸ Staged assets: $SCRIPT_DIR · provisioning share: $PROVISION_SHARE"
 
 # ── Phase 0: sanity ──────────────────────────────────────────────────────────────────────────────
 if [ "$(uname -s)" != "Darwin" ]; then
@@ -99,7 +116,7 @@ if [ "${NUCLEIC_PROVISION_ENABLE_SSH:-0}" = "1" ]; then
     PUBKEY_SRC="$PUBKEY_ARG"
   else
     for cand in \
-      "$(cd "$(dirname "$0")" && pwd)/id_ed25519.pub" \
+      "$SCRIPT_DIR/id_ed25519.pub" \
       "$AGENT_HOME/id_ed25519.pub" \
       "$SHARED_WORKSPACE/id_ed25519.pub"; do
       [ -f "$cand" ] && { PUBKEY_SRC="$cand"; break; }
@@ -302,7 +319,7 @@ echo "  ✓ PATH written to $ZSHENV (prefix: $BREW_PREFIX)."
 echo "▸ [5⅓] Installing nash (the Nucleic agent shell) …"
 NASH_SRC=""
 for cand in \
-  "$(cd "$(dirname "$0")" && pwd)/nash" \
+  "$SCRIPT_DIR/nash" \
   "$AGENT_HOME/nash" \
   "${SHARED_WORKSPACE:-}/nash"; do
   if [ -n "$cand" ] && [ -f "$cand" ]; then NASH_SRC="$cand"; break; fi
@@ -590,7 +607,7 @@ AGENT_LA_PLIST="/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
 AGENT_BUNDLE_ID="xyz.blakeslee.nucleic.vmagent"
 AGENT_APP_SRC=""
 for cand in \
-  "$(cd "$(dirname "$0")" && pwd)/NucleicVMAgent.app" \
+  "$SCRIPT_DIR/NucleicVMAgent.app" \
   "$AGENT_HOME/NucleicVMAgent.app" \
   "$SHARED_WORKSPACE/NucleicVMAgent.app"; do
   [ -d "$cand" ] && { AGENT_APP_SRC="$cand"; break; }
@@ -754,7 +771,7 @@ fi
 # staged installer (a hands-on run, or nothing selected) just skips this. Runs as `agent` (admin, so
 # /Applications is writable) — the same script the after-the-fact vsock path runs into a live guest.
 PKG_INSTALLER="$PROVISION_SHARE/install-packages.sh"
-[ -f "$PKG_INSTALLER" ] || PKG_INSTALLER="$(cd "$(dirname "$0")" && pwd)/install-packages.sh"
+[ -f "$PKG_INSTALLER" ] || PKG_INSTALLER="$SCRIPT_DIR/install-packages.sh"
 if [ -f "$PKG_INSTALLER" ]; then
   echo "▸ Installing operator-selected common packages …"
   /bin/bash "$PKG_INSTALLER" || echo "  ⚠ common-package install reported errors (continuing)." >&2

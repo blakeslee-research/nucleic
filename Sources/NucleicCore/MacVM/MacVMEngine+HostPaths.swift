@@ -38,11 +38,21 @@ extension MacVMEngine {
     /// for a spec and also keeps duplicate/user-supplied share names from colliding.
     static func macOSShareTag(index: Int) -> String { "nucleic-mount-\(index)" }
 
-    /// Whether this mount is presented directly at its original path in a macOS guest.
+    /// Where a directly-mounted share lands in a macOS guest: its explicit custom mountpoint when one
+    /// is set, else its original host path.
+    static func macOSMountPoint(_ mount: MacVMSpec.Mount) -> String {
+        mount.guestPath ?? mount.host
+    }
+
+    /// Whether this mount is presented directly (custom-tagged single-directory device) in a macOS
+    /// guest rather than left to Apple's automount. True for host-path re-creation and for any share
+    /// naming an explicit ``MacVMSpec/Mount/guestPath``.
     static func directMacOSMount(_ mount: MacVMSpec.Mount) -> Bool {
-        mount.recreateHostPath
+        let target = macOSMountPoint(mount)
+        return (mount.recreateHostPath || mount.guestPath != nil)
             && !mount.host.isEmpty
-            && mount.host != guestSharePath(os: .macOS, name: mount.name)
+            && !target.isEmpty
+            && target != guestSharePath(os: .macOS, name: mount.name)
     }
 
     /// Build the idempotent shell snippet that re-creates each opted-in mount's original host path.
@@ -65,12 +75,13 @@ extension MacVMEngine {
             // Migrate only our legacy symlink. Never hide unrelated guest state beneath a mount.
             var blocks: [String] = []
             for (index, m) in targets {
-                let host = shQuote(m.host)
+                let target = macOSMountPoint(m)
+                let host = shQuote(target)
                 let legacy = shQuote(guestSharePath(os: .macOS, name: m.name))
                 let tag = shQuote(macOSShareTag(index: index))
-                let mountMarker = shQuote(" on \(m.host) (")
-                let unrelated = shQuote("refusing to replace unrelated symlink at \(m.host)")
-                let occupied = shQuote("refusing to hide existing path at \(m.host)")
+                let mountMarker = shQuote(" on \(target) (")
+                let unrelated = shQuote("refusing to replace unrelated symlink at \(target)")
+                let occupied = shQuote("refusing to hide existing path at \(target)")
                 blocks.append(
                     "if /sbin/mount | /usr/bin/grep -Fq \(mountMarker); then :; else "
                         + "if [ -L \(host) ]; then "
