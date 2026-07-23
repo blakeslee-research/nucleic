@@ -1113,20 +1113,26 @@ import Testing
     /// surface requires, and an exec round-trip. Probing anything easier — an automount, a path the
     /// engine doesn't actually use — is what let a broken base be stamped as good.
     @Test func baseReadinessScriptExercisesTheProductionPath() throws {
-        let hostPath = "/Users/dev/proj"
-        let mount = MacVMSpec.Mount(
-            host: hostPath, name: "nucleic-consent", readOnly: false, recreateHostPath: true)
+        // The probe share is built by ONE helper, shared with the VM configuration, so the script and
+        // the attached device can't drift (the virtiofs tag is the mount's index in that array).
+        let mount = MacVMEngine.consentProbeMount(hostDirectory: "/var/folders/zz/T/nucleic-consent-1")
+        let mountPoint = MacVMEngine.macOSMountPoint(mount)
         let mountScript = try #require(
             MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: [mount]))
-        let script = MacVMEngine.baseReadinessScript(hostPath: hostPath, mountScript: mountScript)
+        let script = MacVMEngine.baseReadinessScript(
+            mountPoint: mountPoint, mountScript: mountScript)
 
-        // The production mount, verbatim: mount_virtiofs at the mount's own guest mountpoint…
-        #expect(script.contains("sudo /sbin/mount_virtiofs 'nucleic-mount-0' '\(hostPath)'"))
+        // The production MECHANISM, verbatim: mount_virtiofs of the custom-tagged device…
+        #expect(script.contains("sudo /sbin/mount_virtiofs 'nucleic-mount-0' '\(mountPoint)'"))
+        // …at an explicit guest mountpoint, NOT the host's per-run temp path (which would mount a
+        // device inside the guest's own /var/folders TMPDIR tree — the reason `guestPath` exists).
+        #expect(mountPoint == MacVMEngine.consentProbeGuestPath)
+        #expect(!script.contains("/var/folders"))
         // …and the readiness READ must target that same mountpoint. Reading the automount instead
         // (which doesn't trip the network-volume consent gate) is precisely the vacuous probe that
         // certified a base whose clones still hung. The mount script's own legacy-symlink migration
         // legitimately *mentions* the automount root, so assert on the read, not on absence.
-        #expect(script.contains("/bin/ls '\(hostPath)' >/dev/null 2>&1"))
+        #expect(script.contains("/bin/ls '\(mountPoint)' >/dev/null 2>&1"))
         #expect(!script.contains("/bin/ls '\(MacVMEngine.macOSShareRoot)"))
         // Each leg reports its own marker, so a partial failure names what broke.
         #expect(script.contains(MacVMEngine.ReadinessMarker.mounted))

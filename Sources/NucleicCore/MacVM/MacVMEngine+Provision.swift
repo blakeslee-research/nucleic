@@ -103,12 +103,16 @@ extension MacVMEngine {
     }
 
     /// The universal `nash` binary to bake into the guest (docs/NASH.md §7.5) — bundled under
-    /// `Resources/macvm/` (`scripts/package-app.sh`), or, for a dev run, the
-    /// `scripts/build-nash-macos.sh` output. `nil` when neither exists: provisioning then stages
-    /// nothing, the provisioner's nash phase cleanly skips, and the guest's exec path stays on
-    /// zsh — M5's "no binary, no swap" gate. Unlike the VM agent there is no build-on-demand
-    /// fallback: a silent multi-minute cargo build inside provisioning (on hosts that mostly have
-    /// no Rust toolchain) is worse than the honest zsh degradation.
+    /// `Resources/macvm/` (`scripts/package-app.sh`, which now *fails* rather than shipping without
+    /// it), or, for a dev run, the `scripts/build-nash-macos.sh` output.
+    ///
+    /// `nil` is a **fatal** condition for a base build, not a degradation: nash is the only shell
+    /// the guest exec surface runs (§7.5 — locked), so a base without it has a dead exec surface and
+    /// `provisionBase` refuses to provision one (the provisioner's Phase 5⅓ aborts in-guest for the
+    /// same reason). The superseded "no binary, no swap" posture silently produced zsh guests.
+    /// Unlike the VM agent there is deliberately no build-on-demand fallback: a silent multi-minute
+    /// cargo build inside provisioning (on hosts that mostly have no Rust toolchain) is worse than
+    /// failing fast with a message that names the fix.
     func resolveNashBinary() -> URL? {
         if let bundled = Bundle.main.resourceURL?.appendingPathComponent("macvm/nash"),
             FileManager.default.isExecutableFile(atPath: bundled.path)

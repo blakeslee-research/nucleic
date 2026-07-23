@@ -37,9 +37,32 @@ private let consentLog = Logger(subsystem: "com.nucleic", category: "macvm.conse
 extension MacVMEngine {
     /// Surface/VM label for the consent-grant maintenance boot (Control-panel visible).
     public static let baseConsentSurfaceName = "base-consent"
-    /// The throwaway share's name (its custom virtiofs tag; the guest mounts it at the share's
-    /// original absolute host path, exactly as a session's workspace share is mounted).
+    /// The throwaway share's name (its custom virtiofs tag's basis).
     static let consentShareName = "nucleic-consent"
+
+    /// Where the probe share is mounted **inside the guest**. An explicit mountpoint
+    /// (``MacVMSpec/Mount/guestPath``) rather than the share's own host path, for the same reason
+    /// the provisioning share has one (``provisionMountPoint``): the host path is a per-run
+    /// `FileManager.temporaryDirectory` URL, so re-creating it verbatim would mount a virtiofs
+    /// device inside the *guest's* system-managed `/var/folders` TMPDIR tree — unrepresentative of
+    /// production and needlessly fragile. This keeps the production *mechanism* (custom-tagged
+    /// single-directory device + `mount_virtiofs`) while pinning a stable path in the same
+    /// filesystem region a real workspace share lands in. The TCC network-volume grant is per-app,
+    /// so the mountpoint doesn't narrow what it covers.
+    static var consentProbeGuestPath: String {
+        "/Users/\(MacVMSettings.sshUser)/nucleic-readiness-probe"
+    }
+
+    /// The probe share, built in ONE place: the VM configuration and the in-guest mount script must
+    /// describe the same mount, and the virtiofs tag is derived from the mount's index in the
+    /// configuration's array (``macOSShareTag(index:)``) — so a second construction that drifted in
+    /// order or flags would mount the wrong device, or none. Callers pass it to
+    /// `makeConfiguration(mounts:)` as the sole mount and to `hostPathRecreationScript` unchanged.
+    static func consentProbeMount(hostDirectory: String) -> MacVMSpec.Mount {
+        MacVMSpec.Mount(
+            host: hostDirectory, name: consentShareName, readOnly: false,
+            recreateHostPath: false, guestPath: consentProbeGuestPath)
+    }
 
     // MARK: - Pure helpers (unit-tested)
 
@@ -134,16 +157,14 @@ extension MacVMEngine {
             .write(to: shareDir.appendingPathComponent("probe"))
         defer { try? fm.removeItem(at: shareDir) }
 
-        // The probe MUST replicate a session clone's mount exactly: `recreateHostPath: true`, so the
-        // share gets a custom virtiofs tag and the guest mounts it with `mount_virtiofs` at its
-        // ORIGINAL absolute host path — the same shape `recreateHostPaths` produces at every session
-        // boot. (Probing the `/Volumes/My Shared Files` automount instead is what made the first
-        // version of this pass vacuous: the automount doesn't trip the network-volume gate, so the
-        // touch succeeded with no prompt, the click loop never ran, and the recipe was stamped on a
-        // guest that still prompted for real work.) Read-write, like the real workspace share.
-        let mount = MacVMSpec.Mount(
-            host: shareDir.path, name: Self.consentShareName, readOnly: false,
-            recreateHostPath: true)
+        // The probe MUST replicate a session clone's mount MECHANISM: a custom-tagged
+        // single-directory device the guest mounts with `mount_virtiofs` at an absolute path — what
+        // `recreateHostPaths` performs at every session boot. (Probing the `/Volumes/My Shared
+        // Files` automount instead is what made the first version of this pass vacuous: the
+        // automount doesn't trip the network-volume gate, so the touch succeeded with no prompt, the
+        // click loop never ran, and the recipe was stamped on a guest that still prompted for real
+        // work.) Read-write, like the real workspace share.
+        let mount = Self.consentProbeMount(hostDirectory: shareDir.path)
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
             mac: Self.randomMAC(), mounts: [mount])
@@ -239,7 +260,7 @@ extension MacVMEngine {
 
     /// Bounded, agent-attributed, **production-shaped** share touch: run the very same
     /// `hostPathRecreationScript` a session clone runs at boot (`mount_virtiofs` of the custom-tagged
-    /// share at its original absolute path), then read that path. Exit 0 + marker ⇒ the grant is
+    /// share at an absolute mountpoint), then read that mountpoint. Exit 0 + marker ⇒ the grant is
     /// effective for the mount shape real work uses; the timeout sentinel ⇒ the consent prompt is
     /// (still) blocking the child. Two properties this must preserve:
     ///
@@ -249,11 +270,10 @@ extension MacVMEngine {
     /// * **Shape fidelity** — probing anything easier (the automount) can pass while real sessions
     ///   still prompt, which is exactly how a stamped-but-broken base shipped once already.
     private func shareTouchGranted(instance: MacVMInstance, hostPath: String) async throws -> Bool {
-        let mount = MacVMSpec.Mount(
-            host: hostPath, name: Self.consentShareName, readOnly: false, recreateHostPath: true)
+        let mount = Self.consentProbeMount(hostDirectory: hostPath)
         let mountScript = Self.hostPathRecreationScript(os: .macOS, mounts: [mount]) ?? ""
         let body = mountScript + "\n"
-            + "/bin/ls \(Self.shQuote(hostPath)) >/dev/null 2>&1 && echo GRANTED"
+            + "/bin/ls \(Self.shQuote(Self.macOSMountPoint(mount))) >/dev/null 2>&1 && echo GRANTED"
         let channel = try await openExecChannel(
             instance: instance, label: Self.baseConsentSurfaceName, workdir: nil, env: [:],
             remoteBody: body)

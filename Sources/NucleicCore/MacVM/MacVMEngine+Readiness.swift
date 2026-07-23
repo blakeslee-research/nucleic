@@ -49,9 +49,11 @@ extension MacVMEngine {
     }
 
     /// Build the probe script: mount the workspace exactly as a session does, read it, confirm nash,
-    /// and prove the exec surface round-trips. Pure, so the contract is unit-testable without a VM.
-    static func baseReadinessScript(hostPath: String, mountScript: String) -> String {
-        let quoted = shQuote(hostPath)
+    /// and prove the exec surface round-trips. `mountPoint` is where the share lands *in the guest*
+    /// (``macOSMountPoint(_:)``) — the path the read must target, since reading anything easier is
+    /// what let a broken base pass. Pure, so the contract is unit-testable without a VM.
+    static func baseReadinessScript(mountPoint: String, mountScript: String) -> String {
+        let quoted = shQuote(mountPoint)
         return """
         \(mountScript)
         /bin/ls \(quoted) >/dev/null 2>&1 && echo \(ReadinessMarker.mounted)
@@ -73,10 +75,10 @@ extension MacVMEngine {
         instance: MacVMInstance, hostPath: String
     ) async throws -> BaseReadinessReport {
         var report = BaseReadinessReport()
-        let mount = MacVMSpec.Mount(
-            host: hostPath, name: Self.consentShareName, readOnly: false, recreateHostPath: true)
+        let mount = Self.consentProbeMount(hostDirectory: hostPath)
+        let mountPoint = Self.macOSMountPoint(mount)
         let script = Self.baseReadinessScript(
-            hostPath: hostPath,
+            mountPoint: mountPoint,
             mountScript: Self.hostPathRecreationScript(os: .macOS, mounts: [mount]) ?? "")
 
         let started = Date()
@@ -113,8 +115,8 @@ extension MacVMEngine {
         }
         if !report.workspaceMounted {
             report.failures.append(
-                "the workspace share could not be mounted/read at its original host path "
-                    + "(\(hostPath)) — clones would fail or hang on their first repo access")
+                "the workspace share could not be mounted/read at \(mountPoint) — clones would fail "
+                    + "or hang on their first repo access")
         }
         readinessLog.error("base readiness: \(report.summary, privacy: .public)")
         return report
