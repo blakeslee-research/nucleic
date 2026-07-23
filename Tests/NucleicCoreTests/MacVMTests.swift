@@ -1108,6 +1108,45 @@ import Testing
         #expect(point.y == 900)   // (1 − 0.25) × 1200
     }
 
+    /// The readiness gate's probe must exercise the PRODUCTION path: the real host-path mount script
+    /// (`mount_virtiofs` at the mount's own guest mountpoint) plus a read of it, the nash the exec
+    /// surface requires, and an exec round-trip. Probing anything easier — an automount, a path the
+    /// engine doesn't actually use — is what let a broken base be stamped as good.
+    @Test func baseReadinessScriptExercisesTheProductionPath() throws {
+        let hostPath = "/Users/dev/proj"
+        let mount = MacVMSpec.Mount(
+            host: hostPath, name: "nucleic-consent", readOnly: false, recreateHostPath: true)
+        let mountScript = try #require(
+            MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: [mount]))
+        let script = MacVMEngine.baseReadinessScript(hostPath: hostPath, mountScript: mountScript)
+
+        // The production mount, verbatim: mount_virtiofs at the mount's own guest mountpoint…
+        #expect(script.contains("sudo /sbin/mount_virtiofs 'nucleic-mount-0' '\(hostPath)'"))
+        // …and the readiness READ must target that same mountpoint. Reading the automount instead
+        // (which doesn't trip the network-volume consent gate) is precisely the vacuous probe that
+        // certified a base whose clones still hung. The mount script's own legacy-symlink migration
+        // legitimately *mentions* the automount root, so assert on the read, not on absence.
+        #expect(script.contains("/bin/ls '\(hostPath)' >/dev/null 2>&1"))
+        #expect(!script.contains("/bin/ls '\(MacVMEngine.macOSShareRoot)"))
+        // Each leg reports its own marker, so a partial failure names what broke.
+        #expect(script.contains(MacVMEngine.ReadinessMarker.mounted))
+        #expect(script.contains(MacVMEngine.ReadinessMarker.nash))
+        #expect(script.contains(MacVMEngine.ReadinessMarker.exec))
+        #expect(script.contains(MacVMEngine.guestNashPath))
+    }
+
+    /// A report is ready only when every leg passed; failures carry actionable text.
+    @Test func baseReadinessReportIsReadyOnlyWithNoFailures() {
+        var report = MacVMEngine.BaseReadinessReport()
+        report.workspaceMounted = true
+        report.nashInstalled = true
+        report.execWorks = true
+        #expect(report.isReady)
+        report.failures.append("nash is missing")
+        #expect(!report.isReady)
+        #expect(report.summary.contains("nash=true"))
+    }
+
     @Test func macOSGuestProvisionerDownloadsMetalAfterImportedApplications() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
