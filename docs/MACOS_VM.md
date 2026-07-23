@@ -11,10 +11,10 @@ agent an isolated Linux userland (see [RUNTIME_ARCHITECTURE](RUNTIME_ARCHITECTUR
 gives it an isolated **Mac**: a real, disposable macOS instance where `xcodebuild`, `xcrun simctl`
 simulator runs, and `codesign` can execute end-to-end without touching the one shared host.
 
-**Status:** implemented (base build partly manual). The engine, manager, spec, settings, the
-`mac_vm_exec` MCP tool, and the `macvm-spike` prover exist and are wired end to end; producing the
-golden **base image** is a one-time, partly-hand-driven install (Setup Assistant has no unattended
-path outside MDM — §4). Apple-silicon only.
+**Status:** implemented; recipe-v8 unattended base provisioning is complete in code and awaiting
+live macOS 27 validation. The engine, manager, spec, settings, `mac_vm_exec`, lightweight MDM, and
+spike tooling are wired end to end. Engine-built bases fail closed until account, agent, policy,
+toolchain, and production-shaped readiness invariants pass. Apple-silicon only.
 
 ---
 
@@ -261,45 +261,35 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 > version-agnostic and `Virtualization.framework` is resolved at runtime from the host. (The package
 > nonetheless floors at `.macOS(27)` because the app uses macOS 27-only features elsewhere.)
 >
-> **Declarative first boot + host-side (HID) bootstrap — network-free.** On a macOS 27 host
-> installing a macOS 27+ guest, `buildBaseImage` publishes the clean install, then runs ONE
-> provisioning boot that does everything host-side + VirtioFS, **with no network at any point**
-> (`MacVMEngine+Provision27.swift` + `MacVMEngine+Provision.swift`):
+> **Declarative first boot + mandatory MDM + post-policy provisioning.** On a macOS 27 host
+> installing a macOS 27+ guest, `buildBaseImage` publishes the clean install and runs three ordered
+> writable-base boots (`MacVMEngine+Provision27.swift`, `+Provision.swift`, `+MDMPolicyPass.swift`):
 >
-> 1. **Account** — the boot carries **`VZMacGuestProvisioningOptions`** (gated `#available(macOS 27,
->    *)`) to create the `agent` account with **auto-login**. **Remote Login is deliberately NOT
->    enabled** — the control plane is vsock. The password is `MacVMSettings.agentPassword`, else
->    generated and persisted at `macvms/credentials/agent-password`.
-> 2. **HID bootstrap** — because a brand-new guest has no vsock listener yet (the agent is what we're
->    installing), the host binds a `VZVirtualMachineView` **surface** (framebuffer + synthesized HID —
->    needs no guest software) and, after auto-login, types one short command to run a staged bootstrap
->    script from a **read-write virtiofs share**. This is the only irreducible bootstrap step; vsock
->    can't help until the agent exists.
-> 3. **Provision over VirtioFS** — the bootstrap installs durable passwordless sudo for `agent` and runs
->    `scripts/provision-macos-guest.sh` (dev toolchain + the embedded `NucleicVMAgent.app` + its
->    LaunchAgent + the AX TCC grants for the optional semantic agent, written automatically), writes a
->    `STATUS` readback to the share, and
->    powers off. The host **polls the `STATUS` file** (also its proof the desktop came up), then awaits
->    shutdown — no host↔guest network, ever.
+> 1. **Minimal control plane** — `VZMacGuestProvisioningOptions` creates the `agent` account and
+>    auto-login. The host-side surface types a bootstrap from Apple's safe VirtioFS automount; it
+>    installs only durable sudo, nash, `NucleicVMAgent.app`, and its LaunchAgent, then powers off.
+>    No custom mount, toolchain download, optional app, or TCC database write occurs here.
+> 2. **Mode A policy** — a second boot reaches the direct `MacVMInstance` over the new vsock agent.
+>    It derives the host-facing NAT gateway, starts the persisted local MDM identity/server, stages
+>    enrollment artifacts through the automount, and drives only recognized User-Approved Device
+>    Management states. Both built-in policies must acknowledge and appear under their exact profile
+>    identifiers before this boot powers off.
+> 3. **Full provisioning and readiness** — the complete guest provisioner installs the toolchain,
+>    apps, packages, and optional SIP-off semantic-AX rows. A final maintenance boot then exercises
+>    the real custom-tagged workspace mount through the agent. It never clicks a Network Volumes
+>    dialog: MDM policy must already make the production-shaped mount/read succeed.
 >
-> **The share is attached twice, and the build works from the space-free one.** Apple's automount root
-> (`/Volumes/My Shared Files`) is the only guest path reachable before anything in the guest can run, so
-> the typed launch in step 2 must enter there. But that path then has to survive quoting in every step
-> of the provisioner and in the tools it shells out to — `$0`-derived asset lookups, log redirection,
-> installer/plist tooling — where one dropped quote costs a half-hour build. So the staged directory is
-> ALSO attached as a custom-tagged single-directory device, and the first thing the bootstrap does after
-> priming sudo is `mount_virtiofs` it at **`/Volumes/nucleic-provision`** (`MacVMEngine.provisionMountPoint`,
-> a custom mountpoint — see §6) and re-point `$SHARE` there. The provisioner is launched from that path
-> and gets it as `NUCLEIC_PROVISION_SHARE`. Both steps are verified before they're adopted and fall back
-> to the automount, so this can only remove failures, never add a dependency; the mount is dropped again
-> before power-off so nothing ephemeral is sealed into the base.
+> The automount is deliberately the only staging path in all pre-readiness phases. The former
+> `/Volumes/nucleic-provision` custom remount touched Network Volumes before policy existed and has
+> been removed from production. Guest downloads still use NAT during the full toolchain phase, and
+> MDM itself uses guest-to-host HTTPS; “network-free” now applies only to the irreducible first boot.
 >
-> The native agent is now installed on **every** base (it is the sole exec + computer-use channel), so
-> `mac_vm_exec` and computer use both ride vsock. Best-effort: any failure publishes the installed base
-> anyway. **Reentrant**: on an already-installed base it re-runs only provisioning (a normal boot, no
-> declarative options), so clicking Build again is safe and idempotent. `bundle.json` carries
-> `MacVMBaseStatus` (`accountProvisioned`, `provisioned`, `agentInstalled`, `sipDisabled`,
-> `axAgentReady`).
+> Every phase is fail-closed. Recipe v8 is stamped only when the account, complete toolchain, native
+> agent, User-Approved MDM state, exact profiles, persisted host MDM identity, and production-shaped
+> agent/mount probe all succeed. Engine-built bases missing any invariant are re-provisioned and are
+> refused at clone admission in the meantime. `bundle.json` carries `MacVMBaseStatus`
+> (`accountProvisioned`, `provisioned`, `agentInstalled`, `sipDisabled`, `axAgentReady`,
+> `mdmEnrolled`, `profilesInstalled`); `mdm-state.json` stays beside it and is never copied to clones.
 
 ---
 

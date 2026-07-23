@@ -1,6 +1,6 @@
 # macOS VM base-image provisioning repair
 
-**Status:** implementation in progress  
+**Status:** implementation complete; live macOS 27 validation pending
 **Opened:** 2026-07-23
 
 ## Objective
@@ -13,7 +13,9 @@ The existing lightweight MDM is the policy plane for permissions macOS allows de
 grant. Host-side display capture and virtual HID remain the default computer-use path, so guest
 Screen Recording and Accessibility are not prerequisites for an ordinary usable base.
 
-## Findings
+## Findings at investigation start
+
+The implementation checkpoints below record which of these findings have since been resolved.
 
 ### 1. MDM is implemented but disconnected
 
@@ -77,26 +79,27 @@ remains optional until the lightweight MDM supports Declarative Device Managemen
 - [x] Keep the unattended path headless; if CLT cannot be installed headlessly, fail with an
       actionable diagnostic rather than wait behind an unknown sheet.
 - [x] Do not execute the full provisioner from a custom network-volume mount before policy exists.
-- [ ] Record screenshots, recognized text, frontmost UI state, and TCC attribution when an unexpected
+- [x] Record screenshots, recognized text, frontmost UI state, and TCC attribution when an unexpected
       modal blocks progress.
 
 ### P1 — production Mode A enrollment
 
-- [ ] Split the base build into:
+- [x] Split the base build into:
   1. declarative account creation and minimal exec-agent install through the automount;
   2. MDM enrollment and required policy installation;
   3. full toolchain provisioning after policy is active.
-- [ ] Refactor enrollment to operate on a direct `MacVMInstance`.
-- [ ] Persist the MDM CA, configuration, device identity, and profile identifiers beside the base
+- [x] Refactor enrollment to operate on a direct `MacVMInstance`.
+- [x] Persist the MDM CA, configuration, device identity, and profile identifiers beside the base
       metadata with credential-appropriate permissions.
-- [ ] Replace the UAMDM placeholder with a bounded, state-aware Device Management flow that enters
+- [x] Replace the UAMDM placeholder with a bounded, state-aware Device Management flow that enters
       the generated guest password only in the expected authentication sheet.
-- [ ] Treat enrollment false, command errors, missing profile identifiers, or failed functional
+- [x] Treat enrollment false, command errors, missing profile identifiers, or failed functional
       probes as fatal.
-- [ ] Make re-provisioning update policy without attempting a second enrollment.
-- [ ] Require `mdmEnrolled`, required profiles, agent readiness, and a production-shaped workspace
+- [x] Make re-provisioning update policy without attempting a second enrollment.
+- [x] Require `mdmEnrolled`, required profiles, agent readiness, and a production-shaped workspace
       mount before stamping the provisioning recipe.
-- [ ] Remove `MacVMEngine+ConsentGrant.swift`'s Network Volumes click path once the MDM path is proven.
+- [x] Remove `MacVMEngine+ConsentGrant.swift`'s Network Volumes click path entirely. Base publication
+      performs a bounded validation-only custom-mount touch after MDM policy installation.
 
 ### P2 — live macOS 27 validation
 
@@ -127,9 +130,67 @@ A base is releasable only when a clean macOS 27 build proves:
 - re-provisioning performs no duplicate enrollment;
 - a fresh clone boots, mounts, executes, and shuts down unattended.
 
+## Implementation checkpoint — bounded UAMDM approval
+
+- The single blind Return has been replaced with an OCR-driven state machine. It acts only on the
+  exact Nucleic enrollment row, an exact Install control in Nucleic/Device Management context, or a
+  SecurityAgent sheet containing both expected system-modification phrases, the expected account,
+  an exact Password label, and an exact submit control.
+- Credentials are submitted at most once. Repeated, foreign, incomplete, or non-English screens
+  receive no speculative input and eventually fail the bounded operation.
+- Failure writes a private `Diagnostics/MDM` bundle beside the base: the last JPEG, recognized text,
+  `lsappinfo front` state, and the recent `com.apple.TCC` log tail. Password contents are never
+  included.
+- Re-provisioning now branches on the guest's actual enrollment status: enrolled bases use the
+  direct-instance policy push/verification path and never reopen the enrollment profile. An enrolled
+  guest without `mdm-state.json` fails as orphaned before any replacement CA can be created.
+- The state labels and field geometry still require the P2 macOS 27 live-validation pass. The
+  production path is enabled fail-closed: an unrecognized screen receives no input and blocks recipe
+  publication with a diagnostic rather than falling back to a permissive action.
+
+## Implementation checkpoint — persisted Mode A state
+
+- `mdm-state.json` now retains a versioned CA, configuration, device certificate/private key,
+  PKCS#12 password, and the profile identifiers verified in the guest. It is mode `0600`, remains in
+  the golden-base directory, and is deliberately excluded by the explicit clone copier.
+- Mode A accepts a direct maintenance `MacVMInstance` and uses the existing bounded vsock/nash exec
+  channel instead of requiring the base to appear in the ordinary session registry.
+- A drained MDM queue is no longer sufficient: every UUID from the current policy batch must report
+  `Acknowledged`, enrollment must report User Approved, and the guest's XML profile inventory must
+  contain the exact top-level identifiers before they are persisted.
+- The production provisioning call site is enabled unconditionally in recipe v8. Its remaining
+  uncertainty is confined to the P2 live macOS 27 checks below; failures stop publication and retain
+  diagnostics rather than falling back to speculative input or optimistic status.
+
+## Implementation checkpoint — production Mode A activation
+
+- Recipe v8 runs three ordered writable-base boots: (1) declarative account creation plus only nash,
+  durable sudo, auto-login, and `NucleicVMAgent`; (2) mandatory MDM enrollment/policy verification;
+  (3) the complete toolchain, apps, packages, and optional SIP-off semantic-AX work. No protected
+  custom mount or heavyweight provisioning occurs before policy exists.
+- The Mode A boot attaches only the `nucleic-provision` automount (`recreateHostPath: false`), so it
+  can stage enrollment artifacts without touching the protected custom-mount path before MDM policy.
+- The listener bind address is discovered from the running guest's default route. The response must
+  be exactly one ordinary, non-loopback IPv4 address; whitespace-separated values, shell fragments,
+  unspecified, loopback, multicast, malformed, and IPv6 values fail closed.
+- The pass uses the direct `MacVMInstance` to enroll a clean base or update an already-enrolled base,
+  persists only verified state, and then shuts the writable base down cleanly.
+- Before queuing policy, the host derives the designated requirement from the exact staged agent and
+  rewrites both PPPC service entries. Release Developer ID and ad-hoc development builds therefore
+  authorize the binary actually installed; packaging now fails if the mandatory agent cannot build.
+- Base publication no longer invokes the interactive Network Volumes Allow-click fallback. Its final
+  custom-mount touch is validation-only: if the MDM PPPC payload is acknowledged but non-functional,
+  the prompt remains unanswered, the probe fails boundedly, and the recipe stamp is withheld.
+- The recipe cannot be stamped until MDM reports User Approved, every built-in policy command is
+  acknowledged, the guest inventory contains both exact profile identifiers, metadata records the
+  account/agent/toolchain/MDM invariants, and the production-shaped workspace/agent probe passes.
+
 ## Verification notes
 
-- The two existing policy files parse as configuration-profile plists.
-- `scripts/provision-macos-guest.sh` and `scripts/build-macos-base.sh` pass `bash -n`.
-- The MDM protocol unit tests cover generated artifacts and a synthetic TLS command drain, but do not
-  exercise a real macOS guest or `mdmclient`.
+- The two existing policy files and generated minimal-agent LaunchAgent parse as plists.
+- `scripts/provision-macos-guest.sh`, `scripts/build-macos-base.sh`, `scripts/package-app.sh`, and the
+  materialized minimal-agent bootstrap pass `bash -n`.
+- Focused unit coverage now pins the three-pass boundary, PPPC requirement rewriting, gateway parser,
+  UAMDM classifier, persisted-status/recipe gate, clone admission, and production-shaped mount probe.
+- The Swift suites still require an approved macOS toolchain run. The MDM protocol's synthetic TLS
+  drain does not substitute for the P2 real macOS guest/`mdmclient` release gate.

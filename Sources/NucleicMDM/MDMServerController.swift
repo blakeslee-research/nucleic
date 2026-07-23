@@ -16,6 +16,8 @@ public struct MDMServerController: Sendable {
     public let ca: MDMCertificateAuthority
     public let config: MDMConfiguration
     public let deviceIdentity: MDMDeviceIdentity
+    /// Top-level policy identifiers last verified in the enrolled base. Empty before first success.
+    public let profileIdentifiers: [String]
     public let queue: MDMCommandQueue
 
     /// Staged-artifact filenames (shared by the generator here and the enroll script).
@@ -38,12 +40,90 @@ public struct MDMServerController: Sendable {
 
     public init(
         ca: MDMCertificateAuthority, config: MDMConfiguration,
-        deviceIdentity: MDMDeviceIdentity, queue: MDMCommandQueue = MDMCommandQueue()
+        deviceIdentity: MDMDeviceIdentity, profileIdentifiers: [String] = [],
+        queue: MDMCommandQueue = MDMCommandQueue()
     ) {
         self.ca = ca
         self.config = config
         self.deviceIdentity = deviceIdentity
+        self.profileIdentifiers = profileIdentifiers
         self.queue = queue
+    }
+
+    // MARK: - Persistence
+
+    /// Complete host-side state required to contact an enrolled base or one of its clones later.
+    /// Versioning makes future migrations explicit instead of silently replacing a trusted identity.
+    public struct Persisted: Codable, Sendable {
+        public var version: Int
+        public var ca: MDMCertificateAuthority.Persisted
+        public var config: MDMConfiguration
+        public var deviceIdentity: MDMDeviceIdentity.Persisted
+        public var profileIdentifiers: [String]
+
+        public init(
+            version: Int = 1, ca: MDMCertificateAuthority.Persisted,
+            config: MDMConfiguration, deviceIdentity: MDMDeviceIdentity.Persisted,
+            profileIdentifiers: [String] = []
+        ) {
+            self.version = version
+            self.ca = ca
+            self.config = config
+            self.deviceIdentity = deviceIdentity
+            self.profileIdentifiers = profileIdentifiers
+        }
+    }
+
+    public enum PersistenceError: Error, CustomStringConvertible {
+        case unsupportedVersion(Int)
+
+        public var description: String {
+            switch self {
+            case .unsupportedVersion(let version):
+                return "unsupported MDM controller state version \(version)"
+            }
+        }
+    }
+
+    public func persisted() throws -> Persisted {
+        try Persisted(
+            ca: ca.persisted(), config: config, deviceIdentity: deviceIdentity.persisted(),
+            profileIdentifiers: profileIdentifiers)
+    }
+
+    /// Return the same cryptographic identity and live queue with a newly verified policy inventory.
+    public func withProfileIdentifiers(_ identifiers: [String]) -> MDMServerController {
+        MDMServerController(
+            ca: ca, config: config, deviceIdentity: deviceIdentity,
+            profileIdentifiers: identifiers, queue: queue)
+    }
+
+    public init(persisted state: Persisted, queue: MDMCommandQueue = MDMCommandQueue()) throws {
+        guard state.version == 1 else {
+            throw PersistenceError.unsupportedVersion(state.version)
+        }
+        self.init(
+            ca: try MDMCertificateAuthority(persisted: state.ca), config: state.config,
+            deviceIdentity: try MDMDeviceIdentity(persisted: state.deviceIdentity),
+            profileIdentifiers: state.profileIdentifiers, queue: queue)
+    }
+
+    /// Atomically write the controller state and restrict it to the current host user. This file
+    /// contains the CA and device private keys; it belongs beside the base, never in the guest share.
+    public func writePersistedState(to url: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(persisted()).write(to: url, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    public static func loadPersistedState(
+        from url: URL, queue: MDMCommandQueue = MDMCommandQueue()
+    ) throws -> MDMServerController {
+        let state = try JSONDecoder().decode(Persisted.self, from: Data(contentsOf: url))
+        return try MDMServerController(persisted: state, queue: queue)
     }
 
     // MARK: - Artifacts
@@ -115,9 +195,12 @@ public struct MDMServerController: Sendable {
 
     // MARK: - Queue helpers
 
-    /// Queue `InstallProfile` for each payload (the notification-fix profiles in Mode A).
-    public func queueInstallProfiles(_ profiles: [Data]) async {
-        await queue.enqueue(profiles.map { MDMCommand.installProfile($0) })
+    /// Queue `InstallProfile` for each payload and return the command UUIDs for exact verification.
+    @discardableResult
+    public func queueInstallProfiles(_ profiles: [Data]) async -> [String] {
+        let commands = profiles.map { MDMCommand.installProfile($0) }
+        await queue.enqueue(commands)
+        return commands.map(\.uuid)
     }
 
     // MARK: - Server (Darwin only)

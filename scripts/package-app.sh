@@ -185,9 +185,10 @@ shopt -u nullglob
 # The one-click "Build base image" (Settings ▸ Virtual Machines) provisions the golden base fully:
 # it stages the native NucleicVMAgent.app (computer use over vsock) and scripts/provision-macos-guest.sh
 # into the guest. Bake them and the required MDM policy profiles into Resources/macvm so the shipped
-# app needs neither a source checkout nor a Swift toolchain at runtime. Best-effort: a build host
-# without the Swift toolchain (or a non-arm64 build) ships without the agent, so computer use is
-# unavailable but the exec-only base still works. The .app is signed inside-out below (nested code).
+# app needs neither a source checkout nor a Swift toolchain at runtime. The agent is mandatory:
+# recipe-v8 Mode A reaches the guest through its vsock exec surface before full provisioning, and the
+# PPPC payload is bound to this exact signed bundle. Packaging must fail rather than ship an app that
+# can never build a usable macOS base. The .app is signed inside-out below (nested code).
 MACVM_RES="$CONTENTS/Resources/macvm"
 VMAGENT_OUT="$ROOT/dist/.vmagent"
 mkdir -p "$MACVM_RES"
@@ -200,7 +201,9 @@ if NUCLEIC_VMAGENT_SIGN_IDENTITY="$SIGN_ID" "$ROOT/scripts/build-vm-agent.sh" "$
   cp "$VMAGENT_OUT/xyz.blakeslee.nucleic.vmagent.plist" "$MACVM_RES/" 2>/dev/null || true
   echo "  • embedded NucleicVMAgent.app + provisioner (macOS VM computer use)"
 else
-  echo "  • NucleicVMAgent.app not built (no Swift toolchain?) — computer use unavailable; provisioner still embedded"
+  echo "  ✗ NucleicVMAgent.app is required for recipe-v8 MDM bootstrap but could not be built." >&2
+  echo "    Install the Swift toolchain or inspect scripts/build-vm-agent.sh, then repackage." >&2
+  exit 1
 fi
 echo "  • embedded macOS VM policy (FDA + Network Volumes; targeted notification suppression)"
 

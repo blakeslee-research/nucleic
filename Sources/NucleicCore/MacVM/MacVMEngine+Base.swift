@@ -30,6 +30,12 @@ public struct MacVMBundle: Sendable, Equatable {
     public var diskImageURL: URL { root.appendingPathComponent("Disk.img") }
     public var macAddressURL: URL { root.appendingPathComponent("MACAddress") }
     public var metadataURL: URL { root.appendingPathComponent("bundle.json") }
+    /// Host-only MDM CA/configuration/device identity. Contains private keys; never copied into clones.
+    public var mdmStateURL: URL { root.appendingPathComponent("mdm-state.json") }
+    /// Captures and metadata retained when an expected MDM approval screen cannot be recognized.
+    public var mdmDiagnosticsURL: URL {
+        root.appendingPathComponent("Diagnostics/MDM", isDirectory: true)
+    }
     /// The saved runtime state (full guest RAM + device state) written by a **suspend-to-disk**
     /// (`VZVirtualMachine.saveMachineState(to:)`), consumed by the next boot's
     /// `restoreMachineState(from:)`. Present only while the VM is suspended to disk; deleted the
@@ -81,23 +87,24 @@ extension MacVMEngine {
         }
         let built = MacVMBundle(root: builtBaseDir)
         if built.isComplete {
-            // Refuse to clone a base whose provisioning never landed the in-guest agent: the control
-            // plane is vsock-only, so such a clone can NEVER become reachable — it would sit at
-            // "Booting…" for the whole agent deadline and then fail opaquely. Fail fast and say why.
-            // Only bundles that recorded a provisioning status are judged; a pre-metadata bundle
-            // passes through as before. The launch staleness check auto-repairs an unusable base;
-            // this error covers the window until that (or a manual rebuild) completes.
+            // A recipe-v8 engine-built base is cloneable only when its complete control plane and
+            // mandatory MDM policy landed. This duplicates the publication metadata gate at the last
+            // responsible moment, so a missed launch migration or manually damaged bundle cannot cut
+            // an unreachable/prompting clone. User-supplied prebuilt bundles bypass this managed-base
+            // gate above; every engine-built bundle, including a pre-metadata one, must migrate.
             let status = readBaseStatus(built)
-            if status.installed, !status.agentInstalled {
+            if !Self.baseStatusReadyForRecipe(status)
+                || !FileManager.default.fileExists(atPath: built.mdmStateURL.path)
+            {
                 if baseIsBusy {
                     throw MacVMError.baseBusy(
                         "the base image is being (re)provisioned right now — retry once it finishes")
                 }
                 throw MacVMError.baseImageMissing(
-                    "the base macOS image exists, but its provisioning pass didn't complete (the "
-                        + "in-guest agent is not installed), so VMs cloned from it can never be "
-                        + "reached. It will be re-provisioned automatically at the next app launch, "
-                        + "or run Settings ▸ Virtual Machines ▸ Build base image now.")
+                    "the engine-built macOS base is missing a required account, toolchain, agent, "
+                        + "User-Approved MDM enrollment, or policy profile. It will be re-provisioned "
+                        + "automatically at the next app launch, or run Settings ▸ Virtual Machines "
+                        + "▸ Build base image now.")
             }
             return built
         }
@@ -441,8 +448,8 @@ extension MacVMEngine {
         let fm = FileManager.default
 
         // Reentrancy: if the base is already installed + account-provisioned, skip the multi-GB
-        // install and (re)run only the toolchain/agent provisioning pass. This is the "disable SIP,
-        // click Build again" path, and lets a user re-provision after enabling computer use.
+        // install and rerun the recipe-v8 minimal-agent → MDM → full-provisioning sequence. This
+        // updates policy/agent identity without consuming declarative first boot again.
         let existingBase = MacVMBundle(root: builtBaseDir)
         if existingBase.isComplete, MacVMSettings.basePrebuiltPath == nil,
             readBaseStatus(existingBase).accountProvisioned
@@ -555,7 +562,7 @@ extension MacVMEngine {
             if #available(macOS 27.0, *), osv.majorVersion >= 27 {
                 // macOS 27 guest: the provisioning boot is the first boot after restore and carries
                 // `VZMacGuestProvisioningOptions` to create the `agent` account + auto-login (no Remote
-                // Login — the control plane is vsock). See `provisionBase` (docs/MACOS_VM.md §4.4).
+                // Login — the control plane is vsock). See `installMinimalAgent` (§4.4).
                 provisionTarget = (
                     MacVMBundle(root: builtBaseDir), installedStatus, true, carryApps, carryPackages)
             } else {

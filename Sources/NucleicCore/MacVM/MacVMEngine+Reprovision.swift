@@ -46,7 +46,11 @@ extension MacVMEngine {
     //     share at its original absolute host path (the real `hostPathRecreationScript`), then a read
     //     of that path — so the pass can only succeed if real work would. The bump also invalidates
     //     every falsely-stamped v6 base.
-    public static let macOSProvisioningRecipe = 7
+    // v8: the lightweight MDM is now mandatory. Provisioning is split into minimal exec-agent,
+    //     User-Approved MDM enrollment + exact policy verification, then the full toolchain pass.
+    //     The final production-shaped Network Volumes probe is validation-only and cannot click a
+    //     consent fallback. Force every v7 base through the new enrollment/readiness invariant.
+    public static let macOSProvisioningRecipe = 8
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
@@ -71,7 +75,9 @@ extension MacVMEngine {
     /// unit-tested; drives the launch staleness check's retry-on-failed-pass behavior.
     static func baseIsUsable(_ status: MacVMBaseStatus, os: GuestOS) -> Bool {
         switch os {
-        case .macOS: return status.provisioned && status.agentInstalled
+        case .macOS:
+            return status.provisioned && status.agentInstalled && status.mdmEnrolled
+                && status.profilesInstalled
         case .linux: return status.provisioned
         }
     }
@@ -112,6 +118,7 @@ extension MacVMEngine {
         // must be retried regardless, or every clone boots unreachable and sits at "Booting…" until
         // the vsock deadline.
         let usable = Self.baseIsUsable(status, os: os)
+            && (os != .macOS || FileManager.default.fileExists(atPath: bundle.mdmStateURL.path))
 
         // Grandfather a pre-tracking base: record the current recipe, don't reprovision. Only for a
         // usable base — grandfathering a half-provisioned one (e.g. a fresh install whose provisioning
@@ -125,25 +132,6 @@ extension MacVMEngine {
             return .grandfathered
         }
         if recorded == current, usable { return .upToDate }
-
-        // Recipes 5→7 and 6→7 differ ONLY by the network-volumes consent (v6/v7 above): grant it
-        // with one boot + click instead of re-running the whole multi-hour provisioning pass. A v6
-        // stamp is treated as ungranted, because v6's probe could pass without ever answering the
-        // prompt. Failure leaves the stamp alone, so the next launch retries the light pass (never
-        // the heavy one, which would re-do hours of work for a permission click).
-        #if arch(arm64)
-        if os == .macOS, usable, recorded >= 5, recorded < current, current == 7 {
-            guard !baseIsBusy else { return .busy }
-            do {
-                try await grantNetworkVolumesInBase(bundle: bundle)
-            } catch {
-                return .reprovisionFailed(String(describing: error))
-            }
-            status.provisioningRecipe = current
-            writeBaseStatus(bundle, status)
-            return .reprovisioned
-        }
-        #endif
 
         return await reprovision(os: os, bundle: bundle, status: status)
     }

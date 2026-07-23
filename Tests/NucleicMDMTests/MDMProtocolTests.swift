@@ -110,4 +110,23 @@ final class MDMCommandQueueTests: XCTestCase {
         let flight = await q.inFlightUUID
         XCTAssertEqual(flight, "X")  // still in flight
     }
+
+    func testCompletionStatusesAreScopedToTheRequestedBatch() async throws {
+        let q = MDMCommandQueue()
+        await q.enqueue([
+            MDMCommand.installProfile(Data("old".utf8), uuid: "OLD"),
+            MDMCommand.installProfile(Data("ok".utf8), uuid: "OK"),
+            MDMCommand.installProfile(Data("bad".utf8), uuid: "BAD"),
+        ])
+        _ = await q.next(afterReport: idle())
+        _ = await q.next(afterReport: ack("OLD"))
+        _ = await q.next(afterReport: ack("OK"))
+        _ = await q.next(afterReport:
+            MDMCommandStatusReport(status: "Error", commandUUID: "BAD", udid: "DEV"))
+
+        let batch = await q.completionStatuses(for: ["OK", "BAD", "MISSING"])
+        XCTAssertEqual(batch, ["OK": "Acknowledged", "BAD": "Error"])
+        XCTAssertNil(batch["OLD"])
+        XCTAssertNil(batch["MISSING"])
+    }
 }
