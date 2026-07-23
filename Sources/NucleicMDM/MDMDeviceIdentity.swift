@@ -21,6 +21,16 @@ public struct MDMDeviceIdentity: Sendable {
     /// The random PKCS#12 import password, also written into the profile's `Password` key.
     public let password: String
 
+    private init(
+        certificate: Certificate,
+        privateKey: _RSA.Signing.PrivateKey,
+        password: String
+    ) {
+        self.certificate = certificate
+        self.privateKey = privateKey
+        self.password = password
+    }
+
     /// Issue a fresh device identity from the CA.
     public static func issue(
         from ca: MDMCertificateAuthority, deviceName: String = "Nucleic macOS Guest", now: Date = Date()
