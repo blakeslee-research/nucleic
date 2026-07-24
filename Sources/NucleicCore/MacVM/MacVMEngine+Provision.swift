@@ -431,7 +431,10 @@ extension MacVMEngine {
             phase: declarativeFirstBoot ? .firstBootSetup : .installingAgent,
             startedURL: stageDir.appendingPathComponent("STARTED"),
             statusURL: statusURL, logURL: logURL,
-            timeout: 900, maintenanceActivity: "Installing minimal exec agent…")
+            timeout: 900, maintenanceActivity: "Installing minimal exec agent…",
+            // The declarative first boot lands on Setup Assistant → first login and is the slowest to
+            // present a usable desktop; give it a longer settle before the first Terminal launch.
+            initialLaunchDelay: declarativeFirstBoot ? 20 : 8)
         await surface.detach(name: Self.baseMinimalAgentSurfaceName)
         guard let flags else {
             let diagnostic = preserveProvisioningDiagnostics(
@@ -685,12 +688,17 @@ extension MacVMEngine {
     private func driveHIDBootstrap(
         surface: any MacVMSurfaceHost, name: String, phase: MacVMBaseProgress.Phase,
         startedURL: URL, statusURL: URL, logURL: URL,
-        timeout: TimeInterval = 1800, maintenanceActivity: String = "Provisioning…"
+        timeout: TimeInterval = 1800, maintenanceActivity: String = "Provisioning…",
+        initialLaunchDelay: TimeInterval = 8
     ) async -> ProvisionStatusFlags? {
         let fm = FileManager.default
         let deadline = Date().addingTimeInterval(timeout)
         var running = false
-        var nextLaunch = Date()
+        // Hold the FIRST Terminal-launch attempt for a beat: on a fresh boot the desktop/Dock/Spotlight
+        // aren't ready the instant the surface attaches, so an immediate `cmd+space` + "Terminal" is
+        // typed into nothing and wasted (then the retry is a long wait away). Let the login session
+        // settle first — larger on the declarative first boot, which is the slowest.
+        var nextLaunch = Date().addingTimeInterval(initialLaunchDelay)
         while Date() < deadline {
             if let text = try? String(contentsOf: statusURL, encoding: .utf8), text.contains("CODE=") {
                 return Self.parseProvisionStatus(text)
@@ -702,7 +710,7 @@ extension MacVMEngine {
                 // Input is delivered straight to the guest's virtual keyboard (background; no focus
                 // stealing), so we can just type whenever we retry the launch.
                 await Self.typeBootstrapLaunch(surface: surface, name: name)
-                nextLaunch = Date().addingTimeInterval(40)  // retry login-timing until STARTED appears
+                nextLaunch = Date().addingTimeInterval(25)  // retry login-timing until STARTED appears
             }
             let detail = running
                 ? (Self.lastProvisionLogLine(at: logURL) ?? "Running the provisioner in the guest…")
@@ -712,7 +720,7 @@ extension MacVMEngine {
             // no longer "booting" once the bootstrap has signalled STARTED.
             baseMaintenance = MacVMMaintenanceInfo(
                 name: name, os: .macOS, activity: maintenanceActivity, booting: !running)
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
         return nil
     }
@@ -778,13 +786,13 @@ extension MacVMEngine {
         }
         // Dismiss anything focus-stealing, open Spotlight, search + launch Terminal.
         await surface.send(name: name, .key(chord: "esc"))
-        await pause(0.5)
+        await pause(0.8)
         await surface.send(name: name, .key(chord: "cmd+space"))
-        await pause(1.0)
+        await pause(1.5)  // Spotlight can be slow to accept input on a freshly-booted desktop
         await surface.send(name: name, .text("Terminal"))
-        await pause(1.0)
+        await pause(1.2)
         await surface.send(name: name, .key(chord: "return"))
-        await pause(3.0)  // Terminal cold-launch
+        await pause(4.0)  // Terminal cold-launch
         // Terminal has just taken keyboard focus, and the FIRST synthesized keystroke after a focus
         // change is intermittently dropped by the guest — which turns "/bin/bash …" into "bin/bash …"
         // ("command not found", re-typed every retry until a keystroke finally lands). Guard the leading

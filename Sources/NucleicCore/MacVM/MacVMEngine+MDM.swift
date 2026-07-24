@@ -822,13 +822,14 @@ extension MacVMEngine {
         var lastAuthAt: Date?
         var paneIndex = 0
         var nextPaneOpen = Date()  // surface the pane on the first idle capture
+        var reachedEnrollmentUI = false
 
         while Date() < deadline {
             guard let jpeg = await surface.capture(name: target.name) else {
                 // A capture the surface can't produce at all is itself evidence — distinct from one
                 // that renders but recognizes nothing — so it gets a frame rather than a silent skip.
                 recorder?.recordFrame(jpeg: nil, lines: [], state: "no-capture", acted: false)
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
             }
             lastJPEG = jpeg
@@ -836,12 +837,17 @@ extension MacVMEngine {
             lastLines = lines
             let fingerprint = lines.map(\.text).sorted().joined(separator: "|")
             let action = Self.uamdmApprovalAction(in: lines)
+            // Once the enrollment UI (profile row / a password sheet) has appeared, stop re-opening
+            // Device Management panes: a review/install sheet can momentarily read as `.unknown`, and
+            // re-navigating then would dismiss it. Pane cycling exists only to first surface the profile.
+            if case .unknown = action {} else { reachedEnrollmentUI = true }
             var acted = false
             switch action {
             case .openEnrollmentProfile(let box):
                 if actedFingerprints.insert("open:" + fingerprint).inserted {
                     acted = true
                     let point = Self.clickPoint(forNormalizedBox: box)
+                    recorder?.note("double-click enrollment row at (\(point.x), \(point.y))")
                     await surface.send(
                         name: target.name,
                         .click(x: point.x, y: point.y, button: .left, count: 2))
@@ -850,6 +856,7 @@ extension MacVMEngine {
                 if actedFingerprints.insert("install:" + fingerprint).inserted {
                     acted = true
                     let point = Self.clickPoint(forNormalizedBox: box)
+                    recorder?.note("click Install at (\(point.x), \(point.y))")
                     await surface.send(
                         name: target.name,
                         .click(x: point.x, y: point.y, button: .left, count: 1))
@@ -869,6 +876,7 @@ extension MacVMEngine {
                     // clears any residue) → type → Return. Return activates the sheet's default button,
                     // so no button label needs to be OCR-matched (the labels mis-OCR frequently).
                     let field = Self.clickPoint(forNormalizedBox: passwordField)
+                    recorder?.note("answer password sheet: click field at (\(field.x), \(field.y))")
                     await surface.send(
                         name: target.name,
                         .click(x: field.x, y: field.y, button: .left, count: 1))
@@ -888,9 +896,10 @@ extension MacVMEngine {
                         acted: false)
                     return
                 }
-                // Nothing to act on: (re)surface the Device Management pane so the queued profile
-                // becomes visible, cycling candidate ids on a cadence.
-                if Date() >= nextPaneOpen {
+                // Nothing to act on: surface the Device Management pane so the queued profile becomes
+                // visible, cycling candidate ids on a cadence — but only until the enrollment UI has
+                // first appeared (after that, re-navigating would dismiss a review/install sheet).
+                if !reachedEnrollmentUI, Date() >= nextPaneOpen {
                     let pane = Self.deviceManagementPaneCandidates[
                         paneIndex % Self.deviceManagementPaneCandidates.count]
                     _ = try? await runMDMGuest(target, command: "open \(Self.shQuote(pane))")
@@ -903,7 +912,9 @@ extension MacVMEngine {
             // the password itself is never written — only the classified state and recognized text.
             recorder?.recordFrame(
                 jpeg: jpeg, lines: lines.map(\.text), state: Self.stateLabel(action), acted: acted)
-            try? await Task.sleep(nanoseconds: 1_250_000_000)
+            // Sample often so an element is acted on promptly after it appears. A frame we just acted on
+            // gets a slightly longer settle for the UI to react before the next capture.
+            try? await Task.sleep(nanoseconds: acted ? 900_000_000 : 400_000_000)
         }
 
         // Distinguish "the framebuffer never rendered" from "the screen rendered and we didn't know
