@@ -135,12 +135,24 @@ public struct MDMServerController: Sendable {
     // MARK: - Artifacts
 
     /// The enrollment `.mobileconfig` bytes.
-    public func enrollmentProfile(uuids: MDMEnrollmentProfile.UUIDs = MDMEnrollmentProfile.UUIDs())
-        throws -> Data
-    {
+    /// The enrollment profile as a plain XML plist (unsigned) — the inspectable form.
+    public func unsignedEnrollmentProfile(
+        uuids: MDMEnrollmentProfile.UUIDs = MDMEnrollmentProfile.UUIDs()
+    ) throws -> Data {
         try MDMEnrollmentProfile.make(
             config: config, identity: deviceIdentity,
             caCertificateDER: caCertificateDER(), uuids: uuids)
+    }
+
+    /// The enrollment `.mobileconfig` to stage: CMS-signed by a CA-issued leaf so System Settings shows
+    /// it as verified rather than "Not Signed", and so its certificate payloads are trusted rather than
+    /// merely installed. Falls back to the unsigned plist if signing fails — an unsigned profile still
+    /// installs, so a signing problem must not be the thing that breaks enrollment.
+    public func enrollmentProfile(uuids: MDMEnrollmentProfile.UUIDs = MDMEnrollmentProfile.UUIDs())
+        throws -> Data
+    {
+        let unsigned = try unsignedEnrollmentProfile(uuids: uuids)
+        return (try? MDMProfileSigner.sign(profile: unsigned, using: ca)) ?? unsigned
     }
 
     /// The CA root certificate in DER (`.cer`).

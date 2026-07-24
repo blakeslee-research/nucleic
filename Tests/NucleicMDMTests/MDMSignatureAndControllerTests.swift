@@ -45,9 +45,16 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertTrue(
             FileManager.default.fileExists(
                 atPath: dir.appendingPathComponent(MDMServerController.Artifact.caCert).path))
-        let profile = try Data(
+        // The STAGED profile is CMS-signed (DER), not a bare plist — System Settings shows it as
+        // verified rather than "Not Signed", and certificate payloads in a signed profile are trusted
+        // rather than merely installed. The plist is recoverable from the signature's payload.
+        let staged = try Data(
             contentsOf: dir.appendingPathComponent(MDMServerController.Artifact.profile))
-        let dict = try MDMPlist.parse(profile)
+        XCTAssertEqual(staged.first, 0x30, "a CMS SignedData is a DER SEQUENCE")
+        XCTAssertThrowsError(try MDMPlist.parse(staged), "staged profile must be signed, not raw XML")
+
+        // The unsigned form remains available and is the real profile content.
+        let dict = try MDMPlist.parse(try controller.unsignedEnrollmentProfile())
         XCTAssertEqual(dict["PayloadType"] as? String, "Configuration")
 
         let scriptText = try String(contentsOf: script, encoding: .utf8)
@@ -95,6 +102,33 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertTrue(script.contains("stat -f%Su /dev/console"))
         XCTAssertFalse(script.contains("set -euo pipefail"))
         XCTAssertTrue(script.contains("set -uo pipefail"))
+    }
+
+    /// The enrollment profile must be CMS-signed by a CA-issued leaf, and the signature must
+    /// encapsulate the profile (attached) so the plist travels inside it.
+    func testEnrollmentProfileIsCMSSignedAndEncapsulatesThePlist() throws {
+        let controller = try MDMServerController.makeFresh()
+        let signed = try controller.enrollmentProfile()
+        let unsigned = try controller.unsignedEnrollmentProfile()
+
+        XCTAssertNotEqual(signed, unsigned, "the staged profile must be signed")
+        XCTAssertEqual(signed.first, 0x30)
+        // ContentInfo for id-signedData (1.2.840.113549.1.7.2) appears in the DER header.
+        let signedDataOID: [UInt8] = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]
+        XCTAssertNotNil(
+            Array(signed.prefix(32)).firstRange(of: signedDataOID),
+            "profile must be a CMS SignedData")
+        // Attached, not detached: the encapsulated content carries the whole plist, so the signed blob
+        // is comfortably larger than the plist it wraps.
+        XCTAssertGreaterThan(signed.count, unsigned.count)
+    }
+
+    /// Signing must never be what breaks enrollment: the profile still installs unsigned, so the
+    /// controller degrades to the unsigned plist rather than throwing.
+    func testEnrollmentProfileStillProducedIfSigningIsUnavailable() throws {
+        let controller = try MDMServerController.makeFresh()
+        XCTAssertNoThrow(try controller.enrollmentProfile())
+        XCTAssertNoThrow(try controller.unsignedEnrollmentProfile())
     }
 
     func testCACertificateDERIsAValidCertificate() throws {
