@@ -741,6 +741,42 @@ the host (routing/firewall/binding); `ACCEPTED` then `FAILED: -9831` ⇒ the gue
 not trust the CA, so `add-trusted-cert` did not take effect; a full request flow ⇒ TLS is fine and the
 fault is elsewhere.
 
+### Twelfth live run — the decision tree resolves: everything reduces to the trust prompt
+
+The trace answered it on first use. The guest's own probes and the server's connection log agree:
+
+```
+conn id=1 ACCEPTED from=192.168.64.64:49152 — awaiting TLS handshake
+conn id=1 FAILED: -9831: unknown Cert Authority
+conn id=2 ACCEPTED → READY (TLS handshake complete)      # the --insecure probe
+http id=2 REQUEST GET /checkin → RESPONSE 400
+guest → MDM server reachability: verified: rc=60 "unable to get local issuer certificate"
+enroll trust sentinel absent
+```
+
+So **networking is entirely healthy** — the guest reaches `192.168.64.1:8443`, and the server answers
+correctly the moment certificate validation is bypassed. The single fault is that the guest does not
+trust the CA, because `add-trusted-cert` is still blocked on its SecurityAgent prompt (sentinel
+absent). Every downstream symptom chased over the last several runs — "the certificate could not be
+verified", the failed profile installation — is a consequence of that one prompt. This retires the
+competing hypotheses (payload certificates, profile signing, serial collisions, reachability) as causes
+of *this* failure, though the fixes made along the way were independently correct.
+
+Measured against the raw 1920×1200 capture, the click target is right: the Password field spans
+x≈851–910, y≈455–478 (centre ≈ 880, 466) and the loop clicked (882, 467). So this is **not** a
+targeting error. It is a focus/input race — the sheet is answered "if lucky", the operator reports it
+neither foregrounds nor accepts typing once foregrounded, and five attempts reported success while the
+field stayed empty for 397 frames.
+
+**Fixed:** the answer sequence no longer fires blind. The activation click gets a much longer settle
+(1.2 s) before the caret click, `cmd+a` is dropped (the field is empty, and it is a no-op at best in a
+non-key window), and — the substantive change — the loop now **verifies the password actually landed
+before submitting**: a secure text field replaces its placeholder with bullets once it holds text, so
+the placeholder still being recognised is direct evidence the keystrokes never reached the guest. Return
+is sent only on confirmation; otherwise the attempt is recorded `landed=false` and retried rather than
+submitting an empty field. That single line in the transcript will distinguish "keystrokes are not
+reaching the guest at all" from "they land but the sheet rejects them", which no previous run could.
+
 ## Workstream 1 — enrollment-pass blockers
 
 - [x] 1.1 Run the enroll script as the console user with per-step `sudo` (hosts pin, CA trust), so

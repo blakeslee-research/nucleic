@@ -1024,21 +1024,42 @@ extension MacVMEngine {
                     // single click leaves the caret unplaced and the keystrokes go nowhere (observed
                     // live: the sheet sat untouched until a human clicked it, after which the very same
                     // automation completed it). The first click foregrounds; the second places the
-                    // caret in the field. Both target the field, so neither can hit another control.
+                    // caret. Both target the field, so neither can hit another control. The activation
+                    // click is given a generous settle — this step is intermittent ("works if lucky"),
+                    // which is the signature of racing the window becoming key.
                     await surface.send(
                         name: target.name,
                         .click(x: field.x, y: field.y, button: .left, count: 1))
-                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
                     await surface.send(
                         name: target.name,
                         .click(x: field.x, y: field.y, button: .left, count: 1))
-                    // Let focus settle, then cmd+a (absorbs a dropped first keystroke and clears any
-                    // residue) → type → Return. Return activates the sheet's default button, so no
-                    // button label needs OCR-matching (those labels mis-OCR frequently).
-                    try? await Task.sleep(nanoseconds: 400_000_000)
-                    await surface.send(name: target.name, .key(chord: "cmd+a"))
+                    try? await Task.sleep(nanoseconds: 500_000_000)
                     await surface.send(name: target.name, .text(password))
-                    await surface.send(name: target.name, .key(chord: "return"))
+
+                    // VERIFY before submitting, rather than firing blind. A secure text field replaces
+                    // its placeholder with bullets once it holds text, so the placeholder's continued
+                    // presence is direct evidence the keystrokes never reached the guest — the exact
+                    // failure that stalled a run for 397 frames while five attempts reported success.
+                    // Return is only sent once the password is known to be in the field; otherwise the
+                    // attempt is recorded as landed=false and the retry cadence tries again.
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    var landed = false
+                    if let check = await surface.capture(name: target.name) {
+                        let after = await Self.recognizeTextLines(inJPEG: check)
+                        landed = Self.passwordFieldBox(in: after) == nil
+                    }
+                    recorder?.note(
+                        "\"\(sheet)\" attempt \(attempts + 1): password landed in field=\(landed)")
+                    if landed {
+                        await surface.send(name: target.name, .key(chord: "return"))
+                    } else {
+                        // Do not submit an empty field: it dismisses nothing, and on some sheets a
+                        // failed submit is what re-arms the "shake" that costs another attempt.
+                        recorder?.note(
+                            "\"\(sheet)\": keystrokes did not reach the field — the sheet is likely not "
+                                + "key. Retrying rather than submitting empty.")
+                    }
                 }
             case .installed:
                 recorder?.recordFrame(
