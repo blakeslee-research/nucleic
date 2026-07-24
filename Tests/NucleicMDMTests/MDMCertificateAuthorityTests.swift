@@ -115,7 +115,7 @@ final class MDMEnrollmentProfileTests: XCTestCase {
         XCTAssertEqual(Array(der), try ca.rootCertificateDER())
     }
 
-    func testMDMPayloadReferencesPKCS12IdentityAndDropsServerCapabilities() throws {
+    func testMDMPayloadReferencesPKCS12IdentityAndAdvertisesServerCapabilities() throws {
         let uuids = MDMEnrollmentProfile.UUIDs()
         let (config, identity, _, dict) = try makeProfile(uuids: uuids)
         let payloads = try XCTUnwrap(dict["PayloadContent"] as? [[String: Any]])
@@ -124,8 +124,10 @@ final class MDMEnrollmentProfileTests: XCTestCase {
         XCTAssertEqual(mdm["ServerURL"] as? String, config.serverURL)
         XCTAssertEqual(mdm["Topic"] as? String, config.topic)
         XCTAssertEqual(mdm["SignMessage"] as? Bool, true)
-        // The unimplemented per-user channel is no longer advertised (finding 7).
-        XCTAssertNil(mdm["ServerCapabilities"])
+        // ServerCapabilities is MANDATORY on macOS 27 — the install fails without it. The server acks
+        // the resulting per-user check-ins it does not model (Workstream 2.2).
+        XCTAssertEqual(
+            mdm["ServerCapabilities"] as? [String], ["com.apple.mdm.per-user-connections"])
 
         let p12 = try XCTUnwrap(
             payloads.first { $0["PayloadType"] as? String == "com.apple.security.pkcs12" })

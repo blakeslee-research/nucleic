@@ -151,11 +151,16 @@ extension MacVMEngine {
             return .authenticate(passwordField: password)
         }
 
+        // The profile-review sheet ("Are you sure you want to install this device profile?") confirms
+        // with an **Enroll** button on macOS 27, not "Install" — a live run stalled because the
+        // classifier only knew "Install". Accept both, plus the "…" variants, in a Nucleic context.
         let enrollmentContext = contains("Nucleic MDM Enrollment")
             || contains("Nucleic Device Management")
+            || contains("install this device profile")
             || (contains("Device Management") && contains("Nucleic"))
         if enrollmentContext,
-           let install = lowest(exact("Install") + exact("Install…") + exact("Install..."))
+           let install = lowest(
+            exact("Enroll") + exact("Install") + exact("Install…") + exact("Install..."))
         {
             return .install(install)
         }
